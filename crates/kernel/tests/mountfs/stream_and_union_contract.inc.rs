@@ -99,11 +99,11 @@ async fn a_parked_stream_read_does_not_freeze_the_namespace() {
     let tailer = fs.clone();
     let parked = tokio::spawn(async move {
         tailer
-            .walk(Fid::ROOT, Fid(1), &["s".into(), "out".into()])
+            .walk(Fid::ROOT, Fid::new(1), &["s".into(), "out".into()])
             .await
             .unwrap();
-        tailer.open(Fid(1), OpenMode::Read).await.unwrap();
-        tailer.read(Fid(1), 0, 64).await.unwrap()
+        tailer.open(Fid::new(1), OpenMode::Read).await.unwrap();
+        tailer.read(Fid::new(1), 0, 64).await.unwrap()
     });
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(
@@ -113,11 +113,11 @@ async fn a_parked_stream_read_does_not_freeze_the_namespace() {
 
     // A concurrent op on the same MountFs must complete despite the parked read.
     let concurrent = tokio::time::timeout(Duration::from_millis(500), async {
-        fs.walk(Fid::ROOT, Fid(2), &["data".into(), "greeting".into()])
+        fs.walk(Fid::ROOT, Fid::new(2), &["data".into(), "greeting".into()])
             .await
             .unwrap();
-        fs.open(Fid(2), OpenMode::Read).await.unwrap();
-        fs.read(Fid(2), 0, 64).await.unwrap()
+        fs.open(Fid::new(2), OpenMode::Read).await.unwrap();
+        fs.read(Fid::new(2), 0, 64).await.unwrap()
     })
     .await
     .expect("a concurrent op must not be blocked by a parked stream read");
@@ -147,11 +147,11 @@ async fn two_wrappers_sharing_a_backing_server_do_not_collide_backing_fids() {
     let fs2 = MountFs::new(ns2);
 
     // fs1 holds a live delegated fid on the shared ProcFs.
-    fs1.walk(Fid::ROOT, Fid(1), &["proc".into(), "clone".into()])
+    fs1.walk(Fid::ROOT, Fid::new(1), &["proc".into(), "clone".into()])
         .await
         .unwrap();
     // fs2's first walk must not collide with it.
-    fs2.walk(Fid::ROOT, Fid(1), &["proc".into(), "clone".into()])
+    fs2.walk(Fid::ROOT, Fid::new(1), &["proc".into(), "clone".into()])
         .await
         .unwrap();
 }
@@ -246,7 +246,7 @@ async fn a_union_mount_lists_all_contributors_merged() {
     );
     let fs = MountFs::new(ns);
 
-    let mut entries = read_lines(&fs, &["bin"], Fid(1)).await;
+    let mut entries = read_lines(&fs, &["bin"], Fid::new(1)).await;
     entries.sort();
     assert_eq!(entries, vec!["cat", "grep", "ls"]);
 }
@@ -317,9 +317,9 @@ async fn a_union_listing_surfaces_a_contributor_failure() {
     );
     let fs = MountFs::new(ns);
 
-    fs.walk(Fid::ROOT, Fid(1), &["bin".into()]).await.unwrap();
-    fs.open(Fid(1), OpenMode::Read).await.unwrap();
-    assert_eq!(fs.read(Fid(1), 0, 4096).await, Err(ErrorCode::Io));
+    fs.walk(Fid::ROOT, Fid::new(1), &["bin".into()]).await.unwrap();
+    fs.open(Fid::new(1), OpenMode::Read).await.unwrap();
+    assert_eq!(fs.read(Fid::new(1), 0, 4096).await, Err(ErrorCode::Io));
 }
 
 #[tokio::test]
@@ -327,11 +327,11 @@ async fn a_relative_walk_from_a_backing_file_is_rejected() {
     // `/data/greeting` is a file. A non-empty walk descending from it must be
     // NotDirectory, not a re-resolution that could traverse a non-directory.
     let fs = MountFs::new(ns());
-    fs.walk(Fid::ROOT, Fid(1), &["data".into(), "greeting".into()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["data".into(), "greeting".into()])
         .await
         .unwrap();
     assert_eq!(
-        fs.walk(Fid(1), Fid(2), &["child".into()]).await,
+        fs.walk(Fid::new(1), Fid::new(2), &["child".into()]).await,
         Err(ErrorCode::NotDirectory)
     );
 }
@@ -346,7 +346,7 @@ async fn a_backed_directory_lists_its_mount_point_children() {
     ns.mount("/mnt/llm", memfs(), Access::ReadWrite);
     let fs = MountFs::new(ns);
 
-    let mut entries = read_lines(&fs, &[], Fid(1)).await;
+    let mut entries = read_lines(&fs, &[], Fid::new(1)).await;
     entries.sort();
     assert_eq!(entries, vec!["clone", "greeting", "mnt", "submit"]);
 }
@@ -356,7 +356,7 @@ async fn remove_of_root_is_refused_and_preserves_the_handle() {
     let fs = MountFs::new(ns());
     assert_eq!(fs.remove(Fid::ROOT).await, Err(ErrorCode::Unsupported));
     // The root anchor survives, so the handle still resolves absolute paths.
-    fs.walk(Fid::ROOT, Fid(1), &["data".into(), "greeting".into()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["data".into(), "greeting".into()])
         .await
         .unwrap();
 }
@@ -371,28 +371,28 @@ async fn a_synthetic_parent_resolves_under_a_broad_mount() {
 
     // Walking to /mnt one component at a time must yield the synthetic parent of
     // /mnt/llm, not NotFound from the broad mount lacking `mnt`.
-    assert_eq!(read_lines(&fs, &["mnt"], Fid(1)).await, vec!["llm"]);
+    assert_eq!(read_lines(&fs, &["mnt"], Fid::new(1)).await, vec!["llm"]);
     // And the deeper mount is still reachable through it.
     fs.walk(
         Fid::ROOT,
-        Fid(2),
+        Fid::new(2),
         &["mnt".into(), "llm".into(), "greeting".into()],
     )
     .await
     .unwrap();
-    fs.open(Fid(2), OpenMode::Read).await.unwrap();
-    assert_eq!(fs.read(Fid(2), 0, 64).await.unwrap(), b"hi");
+    fs.open(Fid::new(2), OpenMode::Read).await.unwrap();
+    assert_eq!(fs.read(Fid::new(2), 0, 64).await.unwrap(), b"hi");
 }
 
 #[tokio::test]
 async fn a_clunked_fid_is_released() {
     let fs = MountFs::new(ns());
-    fs.walk(Fid::ROOT, Fid(1), &["data".into(), "greeting".into()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["data".into(), "greeting".into()])
         .await
         .unwrap();
-    fs.clunk(Fid(1)).await.unwrap();
+    fs.clunk(Fid::new(1)).await.unwrap();
     // The fid is free again: walking onto it succeeds rather than BadRequest.
-    fs.walk(Fid::ROOT, Fid(1), &["data".into(), "greeting".into()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["data".into(), "greeting".into()])
         .await
         .unwrap();
 }
@@ -461,7 +461,7 @@ async fn walk_does_not_hold_the_namespace_lock_across_the_backing_walk() {
     // Task 1 walks into the gated tree; its forwarded backing walk blocks.
     let gated = {
         let fs = fs.clone();
-        tokio::spawn(async move { fs.walk(Fid::ROOT, Fid(1), &["gated".into()]).await })
+        tokio::spawn(async move { fs.walk(Fid::ROOT, Fid::new(1), &["gated".into()]).await })
     };
     // Give task 1 a chance to enter the forwarded (blocked) backing walk.
     tokio::task::yield_now().await;
@@ -471,7 +471,7 @@ async fn walk_does_not_hold_the_namespace_lock_across_the_backing_walk() {
     // then we release the gate so task 1 finishes too.
     let concurrent = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        fs.walk(Fid::ROOT, Fid(2), &["data".into()]),
+        fs.walk(Fid::ROOT, Fid::new(2), &["data".into()]),
     )
     .await
     .expect("concurrent walk must not be blocked by the gated walk")

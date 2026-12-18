@@ -160,14 +160,14 @@ async fn clunk_atomicity_and_watch_unwatch_sync_tree_contract() {
     // Multi-chunk partial write to `ctl` before clunk MUST NOT mutate status or repos!
     walk_open_write(
         &transport,
-        Fid(101),
+        Fid::new(101),
         &["mnt", "github", "ctl"],
         b"watch acme/",
     )
     .await;
     transport
         .call(alan_ap::Request::Write {
-            fid: Fid(101),
+            fid: Fid::new(101),
             offset: 11,
             data: b"alan".to_vec(),
         })
@@ -184,7 +184,7 @@ async fn clunk_atomicity_and_watch_unwatch_sync_tree_contract() {
 
     // Clunk commits `watch acme/alan`.
     transport
-        .call(alan_ap::Request::Clunk { fid: Fid(101) })
+        .call(alan_ap::Request::Clunk { fid: Fid::new(101) })
         .await
         .unwrap();
 
@@ -252,7 +252,7 @@ async fn issues_new_comments_ctl_and_readonly_mount_boundary() {
     let full_json = br#"{"title":"TUI slash crash","body":"repro steps","labels":["bug"]}"#;
     walk_open_write(
         &transport,
-        Fid(201),
+        Fid::new(201),
         &["mnt", "github", "repos", "acme", "alan", "issues", "new"],
         &full_json[..25],
     )
@@ -266,14 +266,14 @@ async fn issues_new_comments_ctl_and_readonly_mount_boundary() {
     );
     transport
         .call(alan_ap::Request::Write {
-            fid: Fid(201),
+            fid: Fid::new(201),
             offset: 25,
             data: full_json[25..].to_vec(),
         })
         .await
         .unwrap();
     transport
-        .call(alan_ap::Request::Clunk { fid: Fid(201) })
+        .call(alan_ap::Request::Clunk { fid: Fid::new(201) })
         .await
         .unwrap();
 

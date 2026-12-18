@@ -888,7 +888,7 @@ async fn mcp_attach_returns_agent_root_pid_and_honors_default_target() {
     )
     .await
     .unwrap();
-    let expected_root_pid = host.root_pid().0;
+    let expected_root_pid = host.root_pid().as_u64();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let host_task = tokio::spawn(async move {
         host.serve_until(async {

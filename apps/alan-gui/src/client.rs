@@ -898,16 +898,18 @@ mod tests {
     async fn an_oversized_listing_preserves_every_target_without_claiming_full_coverage() {
         use alan_ap::{Fid, FileServer, reference::MemFs};
         let fs = Arc::new(MemFs::writable());
-        fs.create(Fid::ROOT, Fid(101), "agent", FileKind::Dir)
+        let agent = Fid::new(101);
+        fs.create(Fid::ROOT, agent, "agent", FileKind::Dir)
             .await
             .unwrap();
         for pid in 1..=34 {
-            fs.create(Fid(101), Fid(101 + pid), &pid.to_string(), FileKind::Dir)
+            let child = Fid::new(101 + pid);
+            fs.create(agent, child, &pid.to_string(), FileKind::Dir)
                 .await
                 .unwrap();
-            fs.clunk(Fid(101 + pid)).await.unwrap();
+            fs.clunk(child).await.unwrap();
         }
-        fs.clunk(Fid(101)).await.unwrap();
+        fs.clunk(agent).await.unwrap();
         let session = Session {
             shell: Shell::new(InProcessTransport::new(fs)),
             boot_id: "test".into(),
@@ -926,11 +928,11 @@ mod tests {
         use alan_ap::{Fid, FileServer, reference::MemFs};
         let fs = Arc::new(MemFs::writable());
         let entries = [
-            (Fid::ROOT, Fid(101), "mnt", FileKind::Dir),
-            (Fid(101), Fid(102), "branch", FileKind::Dir),
-            (Fid(102), Fid(103), "branches", FileKind::Dir),
-            (Fid(103), Fid(104), "a", FileKind::File),
-            (Fid(102), Fid(105), "selected", FileKind::File),
+            (Fid::ROOT, Fid::new(101), "mnt", FileKind::Dir),
+            (Fid::new(101), Fid::new(102), "branch", FileKind::Dir),
+            (Fid::new(102), Fid::new(103), "branches", FileKind::Dir),
+            (Fid::new(103), Fid::new(104), "a", FileKind::File),
+            (Fid::new(102), Fid::new(105), "selected", FileKind::File),
         ];
         for (base, id, name, kind) in entries {
             fs.create(base, id, name, kind).await.unwrap();

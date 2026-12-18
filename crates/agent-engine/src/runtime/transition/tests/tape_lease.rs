@@ -73,11 +73,11 @@ async fn approved_replay_and_resumed_generation_share_one_tape_lease() {
     for batch in [false, true] {
         let inner = alan_agentfs::AgentFs::new();
         let tape_path = inner
-            .walk(Fid::ROOT, Fid(9), &["machine".into(), "tape".into()])
+            .walk(Fid::ROOT, Fid::new(9), &["machine".into(), "tape".into()])
             .await
             .unwrap()
             .path;
-        inner.clunk(Fid(9)).await.unwrap();
+        inner.clunk(Fid::new(9)).await.unwrap();
         let agentfs = Arc::new(CountTapeOpens {
             inner,
             tape_path,
@@ -405,11 +405,11 @@ async fn tape_close_state(
 ) -> (RuntimeLoopState, InProcessTransport) {
     let inner = alan_agentfs::AgentFs::new();
     let tape_path = inner
-        .walk(Fid::ROOT, Fid(9), &["machine".into(), "tape".into()])
+        .walk(Fid::ROOT, Fid::new(9), &["machine".into(), "tape".into()])
         .await
         .unwrap()
         .path;
-    inner.clunk(Fid(9)).await.unwrap();
+    inner.clunk(Fid::new(9)).await.unwrap();
     let agentfs = Arc::new(CountTapeOpens {
         inner,
         tape_path,

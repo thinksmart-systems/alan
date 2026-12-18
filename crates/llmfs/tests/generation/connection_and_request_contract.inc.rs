@@ -29,40 +29,40 @@ async fn connection_view_exposes_only_the_selected_live_connection() {
     let view = fs.connection_view("selected");
 
     assert_eq!(
-        String::from_utf8(read_all(&view, &["connections"], Fid(900)).await).unwrap(),
+        String::from_utf8(read_all(&view, &["connections"], Fid::new(900)).await).unwrap(),
         "selected"
     );
     assert_eq!(
         view.walk(
             Fid::ROOT,
-            Fid(901),
+            Fid::new(901),
             &["connections".into(), "withheld".into()]
         )
         .await,
         Err(ErrorCode::NotFound)
     );
-    read_all(&fs, &["connections", "withheld", "provider"], Fid(903)).await;
+    read_all(&fs, &["connections", "withheld", "provider"], Fid::new(903)).await;
     assert_eq!(
-        view.read(Fid(903), 0, 65536).await,
+        view.read(Fid::new(903), 0, 65536).await,
         Err(ErrorCode::NotFound),
         "a narrowed view must not inherit a fid opened through another view"
     );
     view.walk(
         Fid::ROOT,
-        Fid(903),
+        Fid::new(903),
         &["connections".into(), "selected".into(), "provider".into()],
     )
     .await
     .expect("views must have independent fid namespaces");
     let narrowed_again = view.connection_view("withheld");
     assert_eq!(
-        read_all(&narrowed_again, &["connections"], Fid(904)).await,
+        read_all(&narrowed_again, &["connections"], Fid::new(904)).await,
         b"",
         "deriving a view must not widen its parent's capability"
     );
 
     fs.unregister_connection("selected").await;
-    assert_eq!(read_all(&view, &["connections"], Fid(902)).await, b"");
+    assert_eq!(read_all(&view, &["connections"], Fid::new(902)).await, b"");
 }
 
 /// Tail `events` until a terminal `done` record appears, accumulating the text.
@@ -96,18 +96,18 @@ async fn clone_open_allocates_a_generation_directory() {
     let fs = llmfs();
     fs.walk(
         Fid::ROOT,
-        Fid(1),
+        Fid::new(1),
         &["connections".into(), "default".into(), "clone".into()],
     )
     .await
     .unwrap();
-    fs.open(Fid(1), OpenMode::ReadWrite).await.unwrap();
-    let gen_id = String::from_utf8(fs.read(Fid(1), 0, 64).await.unwrap()).unwrap();
+    fs.open(Fid::new(1), OpenMode::ReadWrite).await.unwrap();
+    let gen_id = String::from_utf8(fs.read(Fid::new(1), 0, 64).await.unwrap()).unwrap();
     assert!(!gen_id.is_empty());
 
     // The allocated generation is a real, walkable directory with its files.
     let listing =
-        String::from_utf8(read_all(&fs, &["connections", "default", &gen_id], Fid(2)).await)
+        String::from_utf8(read_all(&fs, &["connections", "default", &gen_id], Fid::new(2)).await)
             .unwrap();
     for f in ["data", "events", "ctl", "status"] {
         assert!(
@@ -132,8 +132,8 @@ async fn open_clone(fs: &LlmFs, fid: Fid) -> String {
 #[tokio::test]
 async fn two_clone_opens_allocate_independent_generations() {
     let fs = llmfs();
-    let a = open_clone(&fs, Fid(1)).await;
-    let b = open_clone(&fs, Fid(2)).await;
+    let a = open_clone(&fs, Fid::new(1)).await;
+    let b = open_clone(&fs, Fid::new(2)).await;
     assert_ne!(a, b, "each clone-open allocates a distinct Generation");
 }
 
@@ -141,14 +141,14 @@ async fn two_clone_opens_allocate_independent_generations() {
 async fn drivers_expose_introspection_files() {
     let fs = llmfs();
 
-    let drivers = String::from_utf8(read_all(&fs, &["drivers"], Fid(1)).await).unwrap();
+    let drivers = String::from_utf8(read_all(&fs, &["drivers"], Fid::new(1)).await).unwrap();
     assert!(
         drivers.lines().any(|line| line == "openai_responses"),
         "drivers dir should list OpenAI Responses: {drivers:?}"
     );
 
     let driver_listing =
-        String::from_utf8(read_all(&fs, &["drivers", "openai_responses"], Fid(2)).await).unwrap();
+        String::from_utf8(read_all(&fs, &["drivers", "openai_responses"], Fid::new(2)).await).unwrap();
     for name in ["capabilities", "status"] {
         assert!(
             driver_listing.lines().any(|line| line == name),
@@ -160,7 +160,7 @@ async fn drivers_expose_introspection_files() {
         &read_all(
             &fs,
             &["drivers", "openai_responses", "capabilities"],
-            Fid(3),
+            Fid::new(3),
         )
         .await,
     )
@@ -177,7 +177,7 @@ async fn drivers_expose_introspection_files() {
     );
 
     let status: serde_json::Value = serde_json::from_slice(
-        &read_all(&fs, &["drivers", "openai_responses", "status"], Fid(5)).await,
+        &read_all(&fs, &["drivers", "openai_responses", "status"], Fid::new(5)).await,
     )
     .unwrap();
     assert_eq!(status["status"], "available");
@@ -187,7 +187,7 @@ async fn drivers_expose_introspection_files() {
     assert_eq!(
         fs.walk(
             Fid::ROOT,
-            Fid(6),
+            Fid::new(6),
             &[
                 "drivers".into(),
                 "openai_responses".into(),
@@ -205,7 +205,7 @@ async fn connections_expose_provider_and_capabilities_without_credentials() {
     let fs = llmfs();
 
     let connection_listing =
-        String::from_utf8(read_all(&fs, &["connections", "default"], Fid(1)).await).unwrap();
+        String::from_utf8(read_all(&fs, &["connections", "default"], Fid::new(1)).await).unwrap();
     for name in ["clone", "provider", "profile", "meter", "capabilities"] {
         assert!(
             connection_listing.lines().any(|line| line == name),
@@ -214,12 +214,12 @@ async fn connections_expose_provider_and_capabilities_without_credentials() {
     }
 
     let provider =
-        String::from_utf8(read_all(&fs, &["connections", "default", "provider"], Fid(2)).await)
+        String::from_utf8(read_all(&fs, &["connections", "default", "provider"], Fid::new(2)).await)
             .unwrap();
     assert_eq!(provider.trim(), "mock");
 
     let profile: serde_json::Value = serde_json::from_slice(
-        &read_all(&fs, &["connections", "default", "profile"], Fid(3)).await,
+        &read_all(&fs, &["connections", "default", "profile"], Fid::new(3)).await,
     )
     .unwrap();
     assert_eq!(profile["version"], 1);
@@ -237,7 +237,7 @@ async fn connections_expose_provider_and_capabilities_without_credentials() {
     );
 
     let capabilities: serde_json::Value = serde_json::from_slice(
-        &read_all(&fs, &["connections", "default", "capabilities"], Fid(4)).await,
+        &read_all(&fs, &["connections", "default", "capabilities"], Fid::new(4)).await,
     )
     .unwrap();
     assert_eq!(capabilities["version"], 1);
@@ -265,7 +265,7 @@ async fn connections_expose_provider_and_capabilities_without_credentials() {
 async fn connection_profiles_appear_and_disappear_as_endpoints() {
     let fs = LlmFs::new();
     assert_eq!(
-        String::from_utf8(read_all(&fs, &["connections"], Fid(1)).await).unwrap(),
+        String::from_utf8(read_all(&fs, &["connections"], Fid::new(1)).await).unwrap(),
         ""
     );
 
@@ -274,11 +274,11 @@ async fn connection_profiles_appear_and_disappear_as_endpoints() {
         ConnectionProfile::new("openai_responses", "gpt-5.4", "credential:openai-main"),
         Box::new(MockLlmProvider::new()),
     );
-    let connections = String::from_utf8(read_all(&fs, &["connections"], Fid(2)).await).unwrap();
+    let connections = String::from_utf8(read_all(&fs, &["connections"], Fid::new(2)).await).unwrap();
     assert_eq!(connections, "work");
 
     let profile: serde_json::Value =
-        serde_json::from_slice(&read_all(&fs, &["connections", "work", "profile"], Fid(3)).await)
+        serde_json::from_slice(&read_all(&fs, &["connections", "work", "profile"], Fid::new(3)).await)
             .unwrap();
     assert_eq!(profile["connection"], "work");
     assert_eq!(profile["provider"], "openai_responses");
@@ -286,15 +286,15 @@ async fn connection_profiles_appear_and_disappear_as_endpoints() {
     assert_eq!(profile["credential_ref"], "credential:openai-main");
 
     let provider =
-        String::from_utf8(read_all(&fs, &["connections", "work", "provider"], Fid(4)).await)
+        String::from_utf8(read_all(&fs, &["connections", "work", "provider"], Fid::new(4)).await)
             .unwrap();
     assert_eq!(provider.trim(), "openai_responses");
 
     fs.unregister_connection("work").await;
-    let connections = String::from_utf8(read_all(&fs, &["connections"], Fid(5)).await).unwrap();
+    let connections = String::from_utf8(read_all(&fs, &["connections"], Fid::new(5)).await).unwrap();
     assert_eq!(connections, "");
     assert_eq!(
-        fs.walk(Fid::ROOT, Fid(6), &["connections".into(), "work".into()],)
+        fs.walk(Fid::ROOT, Fid::new(6), &["connections".into(), "work".into()],)
             .await,
         Err(ErrorCode::NotFound),
         "removed connection endpoint is no longer walkable"
@@ -313,28 +313,28 @@ async fn connection_generation_limit_is_enforced_at_clone_open() {
 
     fs.walk(
         Fid::ROOT,
-        Fid(1),
+        Fid::new(1),
         &["connections".into(), "limited".into(), "clone".into()],
     )
     .await
     .unwrap();
-    fs.open(Fid(1), OpenMode::ReadWrite).await.unwrap();
+    fs.open(Fid::new(1), OpenMode::ReadWrite).await.unwrap();
 
     fs.walk(
         Fid::ROOT,
-        Fid(2),
+        Fid::new(2),
         &["connections".into(), "limited".into(), "clone".into()],
     )
     .await
     .unwrap();
     assert_eq!(
-        fs.open(Fid(2), OpenMode::ReadWrite).await,
+        fs.open(Fid::new(2), OpenMode::ReadWrite).await,
         Err(ErrorCode::NoAccess),
         "rate-limit exhaustion is a dial-time open error"
     );
 
     let meter: serde_json::Value =
-        serde_json::from_slice(&read_all(&fs, &["connections", "limited", "meter"], Fid(3)).await)
+        serde_json::from_slice(&read_all(&fs, &["connections", "limited", "meter"], Fid::new(3)).await)
             .unwrap();
     assert_eq!(meter["limits"]["max_generations"], 1);
     assert_eq!(meter["meter"]["generation_starts"], 1);
@@ -349,18 +349,18 @@ async fn writing_the_request_streams_tokens_to_events() {
     // clone-via-open → generation id
     fs.walk(
         Fid::ROOT,
-        Fid(1),
+        Fid::new(1),
         &["connections".into(), "default".into(), "clone".into()],
     )
     .await
     .unwrap();
-    fs.open(Fid(1), OpenMode::ReadWrite).await.unwrap();
-    let gen_id = String::from_utf8(fs.read(Fid(1), 0, 64).await.unwrap()).unwrap();
+    fs.open(Fid::new(1), OpenMode::ReadWrite).await.unwrap();
+    let gen_id = String::from_utf8(fs.read(Fid::new(1), 0, 64).await.unwrap()).unwrap();
 
     // write the request document to data; commit on clunk starts the generation
     fs.walk(
         Fid::ROOT,
-        Fid(2),
+        Fid::new(2),
         &[
             "connections".into(),
             "default".into(),
@@ -370,12 +370,12 @@ async fn writing_the_request_streams_tokens_to_events() {
     )
     .await
     .unwrap();
-    fs.open(Fid(2), OpenMode::Write).await.unwrap();
-    fs.write(Fid(2), 0, SIMPLE_REQUEST).await.unwrap();
-    fs.clunk(Fid(2)).await.unwrap();
+    fs.open(Fid::new(2), OpenMode::Write).await.unwrap();
+    fs.write(Fid::new(2), 0, SIMPLE_REQUEST).await.unwrap();
+    fs.clunk(Fid::new(2)).await.unwrap();
 
     // events carries the streamed tokens, ending with a done record
-    let events = drain_events(&fs, &gen_id, Fid(3)).await;
+    let events = drain_events(&fs, &gen_id, Fid::new(3)).await;
     assert!(
         events.contains("Mock response"),
         "events should carry the model tokens: {events:?}"
@@ -391,17 +391,17 @@ async fn a_malformed_request_is_rejected_at_clunk() {
     let fs = llmfs();
     fs.walk(
         Fid::ROOT,
-        Fid(1),
+        Fid::new(1),
         &["connections".into(), "default".into(), "clone".into()],
     )
     .await
     .unwrap();
-    fs.open(Fid(1), OpenMode::ReadWrite).await.unwrap();
-    let gen_id = String::from_utf8(fs.read(Fid(1), 0, 64).await.unwrap()).unwrap();
+    fs.open(Fid::new(1), OpenMode::ReadWrite).await.unwrap();
+    let gen_id = String::from_utf8(fs.read(Fid::new(1), 0, 64).await.unwrap()).unwrap();
 
     fs.walk(
         Fid::ROOT,
-        Fid(2),
+        Fid::new(2),
         &[
             "connections".into(),
             "default".into(),
@@ -411,9 +411,9 @@ async fn a_malformed_request_is_rejected_at_clunk() {
     )
     .await
     .unwrap();
-    fs.open(Fid(2), OpenMode::Write).await.unwrap();
-    fs.write(Fid(2), 0, b"{ truncated").await.unwrap();
-    assert_eq!(fs.clunk(Fid(2)).await, Err(ErrorCode::BadRequest));
+    fs.open(Fid::new(2), OpenMode::Write).await.unwrap();
+    fs.write(Fid::new(2), 0, b"{ truncated").await.unwrap();
+    assert_eq!(fs.clunk(Fid::new(2)).await, Err(ErrorCode::BadRequest));
 }
 
 // ---------------------------------------------------------------------------
@@ -634,12 +634,12 @@ async fn versioned_request_dto_maps_to_generation_request() {
     let fs = llmfs_with(RecordingProvider {
         requests: Arc::clone(&requests),
     });
-    let gen_id = clone_gen(&fs, Fid(1)).await;
+    let gen_id = clone_gen(&fs, Fid::new(1)).await;
 
     commit_request(
         &fs,
         &gen_id,
-        Fid(2),
+        Fid::new(2),
         br#"{
             "version": 2,
             "system": "system prompt",
@@ -670,7 +670,7 @@ async fn versioned_request_dto_maps_to_generation_request() {
     )
     .await
     .unwrap();
-    let _events = drain_events(&fs, &gen_id, Fid(3)).await;
+    let _events = drain_events(&fs, &gen_id, Fid::new(3)).await;
 
     let recorded = requests.lock().unwrap();
     assert_eq!(recorded.len(), 1);
@@ -705,25 +705,25 @@ async fn clone_open_requires_read_write() {
     for mode in [OpenMode::Read, OpenMode::Write] {
         fs.walk(
             Fid::ROOT,
-            Fid(1),
+            Fid::new(1),
             &["connections".into(), "default".into(), "clone".into()],
         )
         .await
         .unwrap();
-        assert_eq!(fs.open(Fid(1), mode).await, Err(ErrorCode::NoAccess));
-        fs.clunk(Fid(1)).await.ok();
+        assert_eq!(fs.open(Fid::new(1), mode).await, Err(ErrorCode::NoAccess));
+        fs.clunk(Fid::new(1)).await.ok();
     }
 }
 
 #[tokio::test]
 async fn a_non_write_data_fid_clunk_does_not_reject_the_generation() {
     let fs = llmfs();
-    let g = clone_gen(&fs, Fid(1)).await;
+    let g = clone_gen(&fs, Fid::new(1)).await;
     // An observer walks `data` and clunks it without a write-open: this must not
     // commit an empty request or mark the Generation rejected.
     fs.walk(
         Fid::ROOT,
-        Fid(2),
+        Fid::new(2),
         &[
             "connections".into(),
             "default".into(),
@@ -733,10 +733,10 @@ async fn a_non_write_data_fid_clunk_does_not_reject_the_generation() {
     )
     .await
     .unwrap();
-    fs.clunk(Fid(2)).await.unwrap();
-    assert_eq!(status_of(&fs, &g, Fid(3)).await, "open");
+    fs.clunk(Fid::new(2)).await.unwrap();
+    assert_eq!(status_of(&fs, &g, Fid::new(3)).await, "open");
     // The real writer can still start it.
-    commit_request(&fs, &g, Fid(4), SIMPLE_REQUEST)
+    commit_request(&fs, &g, Fid::new(4), SIMPLE_REQUEST)
         .await
         .unwrap();
 }
@@ -744,10 +744,10 @@ async fn a_non_write_data_fid_clunk_does_not_reject_the_generation() {
 #[tokio::test]
 async fn only_one_of_two_concurrent_data_commits_starts_the_generation() {
     let fs = llmfs();
-    let g = clone_gen(&fs, Fid(1)).await;
+    let g = clone_gen(&fs, Fid::new(1)).await;
     // Two write-opened data fids for the same Generation, both buffered before
     // either commits.
-    for fid in [Fid(2), Fid(3)] {
+    for fid in [Fid::new(2), Fid::new(3)] {
         fs.walk(
             Fid::ROOT,
             fid,
@@ -765,27 +765,27 @@ async fn only_one_of_two_concurrent_data_commits_starts_the_generation() {
     }
     // The first commit reserves the Generation; the second is refused, so only one
     // request reaches the provider.
-    fs.clunk(Fid(2)).await.unwrap();
-    assert_eq!(fs.clunk(Fid(3)).await, Err(ErrorCode::BadRequest));
+    fs.clunk(Fid::new(2)).await.unwrap();
+    assert_eq!(fs.clunk(Fid::new(3)).await, Err(ErrorCode::BadRequest));
 }
 
 #[tokio::test]
 async fn captured_connection_survives_registry_replacement_and_removal() {
     let registry = llmfs_with(HangingProvider);
     let process = registry.connection_snapshot("default");
-    let generation = open_clone(&process, Fid(910)).await;
-    commit_request(&process, &generation, Fid(911), SIMPLE_REQUEST).await.unwrap();
+    let generation = open_clone(&process, Fid::new(910)).await;
+    commit_request(&process, &generation, Fid::new(911), SIMPLE_REQUEST).await.unwrap();
     registry.unregister_connection("default").await;
     registry.register_connection("default", Box::new(MockLlmProvider::new()));
     let next_process = registry.connection_snapshot("default");
-    assert_eq!(status_of(&process, &generation, Fid(912)).await, "running");
-    let old = read_all(&process, &["connections", "default", "provider"], Fid(913)).await;
-    let new = read_all(&next_process, &["connections", "default", "provider"], Fid(914)).await;
+    assert_eq!(status_of(&process, &generation, Fid::new(912)).await, "running");
+    let old = read_all(&process, &["connections", "default", "provider"], Fid::new(913)).await;
+    let new = read_all(&next_process, &["connections", "default", "provider"], Fid::new(914)).await;
     assert_ne!(old, new);
     registry.unregister_connection("default").await;
-    assert_eq!(read_all(&process, &["connections", "default", "provider"], Fid(915)).await, old);
+    assert_eq!(read_all(&process, &["connections", "default", "provider"], Fid::new(915)).await, old);
     let narrowed = process.connection_view("withheld").connection_snapshot("default");
-    assert!(read_all(&narrowed, &["connections"], Fid(916)).await.is_empty());
+    assert!(read_all(&narrowed, &["connections"], Fid::new(916)).await.is_empty());
     process.unregister_connection("default").await;
 }
 
@@ -806,10 +806,10 @@ async fn generation_accepts_multi_mib_request_and_rejects_above_16_mib() {
     assert!(large_body.len() > (1 << 20));
     assert!(large_body.len() < alan_llmfs::MAX_GENERATION_DOC_BYTES);
 
-    let g_ok = clone_gen(&fs, Fid(920)).await;
+    let g_ok = clone_gen(&fs, Fid::new(920)).await;
     fs.walk(
         Fid::ROOT,
-        Fid(921),
+        Fid::new(921),
         &[
             "connections".into(),
             "default".into(),
@@ -819,17 +819,17 @@ async fn generation_accepts_multi_mib_request_and_rejects_above_16_mib() {
     )
     .await
     .unwrap();
-    fs.open(Fid(921), OpenMode::Write).await.unwrap();
+    fs.open(Fid::new(921), OpenMode::Write).await.unwrap();
     let chunk_size = 128 * 1024;
     let mut offset = 0_u64;
     for chunk in large_body.chunks(chunk_size) {
-        let written = fs.write(Fid(921), offset, chunk).await.unwrap();
+        let written = fs.write(Fid::new(921), offset, chunk).await.unwrap();
         assert_eq!(written as usize, chunk.len());
         offset += written as u64;
     }
-    fs.clunk(Fid(921)).await.unwrap();
-    drain_events(&fs, &g_ok, Fid(922)).await;
-    assert_eq!(status_of(&fs, &g_ok, Fid(923)).await, "done");
+    fs.clunk(Fid::new(921)).await.unwrap();
+    drain_events(&fs, &g_ok, Fid::new(922)).await;
+    assert_eq!(status_of(&fs, &g_ok, Fid::new(923)).await, "done");
     {
         let recorded = requests.lock().unwrap();
         assert_eq!(recorded.len(), 1);
@@ -838,10 +838,10 @@ async fn generation_accepts_multi_mib_request_and_rejects_above_16_mib() {
 
     // 2. A > 16 MiB Generation write fails with BadRequest, never dispatches any
     //    previously buffered valid prefix, and publishes stream_error:payload_too_large.
-    let g_big = clone_gen(&fs, Fid(924)).await;
+    let g_big = clone_gen(&fs, Fid::new(924)).await;
     fs.walk(
         Fid::ROOT,
-        Fid(925),
+        Fid::new(925),
         &[
             "connections".into(),
             "default".into(),
@@ -851,22 +851,22 @@ async fn generation_accepts_multi_mib_request_and_rejects_above_16_mib() {
     )
     .await
     .unwrap();
-    fs.open(Fid(925), OpenMode::Write).await.unwrap();
+    fs.open(Fid::new(925), OpenMode::Write).await.unwrap();
     // Write a valid prefix first, then overflow past MAX_GENERATION_DOC_BYTES.
-    fs.write(Fid(925), 0, SIMPLE_REQUEST).await.unwrap();
+    fs.write(Fid::new(925), 0, SIMPLE_REQUEST).await.unwrap();
     assert_eq!(
         fs.write(
-            Fid(925),
+            Fid::new(925),
             alan_llmfs::MAX_GENERATION_DOC_BYTES as u64,
             b"x",
         )
         .await,
         Err(ErrorCode::BadRequest)
     );
-    assert_eq!(fs.clunk(Fid(925)).await, Err(ErrorCode::BadRequest));
-    assert_eq!(status_of(&fs, &g_big, Fid(926)).await, "error");
+    assert_eq!(fs.clunk(Fid::new(925)).await, Err(ErrorCode::BadRequest));
+    assert_eq!(status_of(&fs, &g_big, Fid::new(926)).await, "error");
     let events = String::from_utf8(
-        read_all(&fs, &["connections", "default", &g_big, "events"], Fid(927)).await,
+        read_all(&fs, &["connections", "default", &g_big, "events"], Fid::new(927)).await,
     )
     .unwrap();
     assert!(

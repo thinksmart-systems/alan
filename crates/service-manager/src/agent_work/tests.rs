@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 fn invocation(namespace: Namespace, args: &[&str]) -> ProcessInvocation {
     ProcessInvocation {
-        pid: Pid(2),
-        parent: Some(Pid(1)),
+        pid: Pid::new(2),
+        parent: Some(Pid::new(1)),
         credentials: Credentials::user("test"),
         namespace,
         exec: ExecSpec {

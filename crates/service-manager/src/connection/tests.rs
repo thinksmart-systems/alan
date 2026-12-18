@@ -736,7 +736,7 @@ async fn independent_reader_refreshes_callables_and_preserves_open_snapshot() {
         })
         .await
         .unwrap();
-    let fid = Fid(42);
+    let fid = Fid::new(42);
     fs.walk(Fid::ROOT, fid, &["metadata".into()]).await.unwrap();
     fs.open(fid, OpenMode::Read).await.unwrap();
     assert_eq!(callable.ls("/connections").await.unwrap(), ["main"]);

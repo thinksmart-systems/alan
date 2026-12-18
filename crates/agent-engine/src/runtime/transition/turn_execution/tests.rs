@@ -874,7 +874,7 @@ async fn create_test_state_with_provider_and_tools_and_shell<P: LlmProvider + 's
     process_namespace.mount(
         "/proc",
         alan_ap::InProcessTransport::new(std::sync::Arc::new(procfs.for_spawner(
-            Some(alan_kernel::Pid(1)),
+            Some(alan_kernel::Pid::new(1)),
             spawn_namespace,
             alan_kernel::Credentials::user("root-agent"),
         ))),

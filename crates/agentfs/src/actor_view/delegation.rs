@@ -20,7 +20,7 @@ impl AgentRootFs {
             if state.delegate.strong_count() == 0 {
                 state.delegate = identity.clone();
                 state.granted = initial.then_some(true);
-                state.revision = Fid::fresh().0;
+                state.revision = Fid::fresh().as_u64();
                 state.bump(&crate::Node::Delegation);
             }
         }
@@ -79,7 +79,7 @@ impl AgentRootView {
             return Err(ErrorCode::NoAccess);
         }
         state.granted = Some(verb != "takeover");
-        state.revision = Fid::fresh().0;
+        state.revision = Fid::fresh().as_u64();
         state.bump(&crate::Node::Delegation);
         if verb == "takeover" {
             state.events.append(b"ctl:queue-v1 pause\n").await;

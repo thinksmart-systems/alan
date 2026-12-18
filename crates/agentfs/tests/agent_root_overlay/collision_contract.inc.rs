@@ -9,7 +9,7 @@ async fn failed_concurrent_walk_does_not_delete_winning_fid() {
     let backing = Arc::new(DelayedFailWalkFs::new());
     agent_root.bind_process(pid.clone(), backing.clone()).await;
 
-    let shared_fid = Fid(15_000);
+    let shared_fid = Fid::new(15_000);
     let (tx, mut rx) = tokio::sync::mpsc::channel(2);
     for _ in 0..2 {
         let agent_root = agent_root.clone();
@@ -47,8 +47,8 @@ async fn create_collision_rolls_back_the_losing_backing_file() {
     let backing = Arc::new(RacingCreateFs::new());
     agent_root.bind_process(pid.clone(), backing.clone()).await;
 
-    let dir_fid = Fid(16_000);
-    let shared_fid = Fid(16_001);
+    let dir_fid = Fid::new(16_000);
+    let shared_fid = Fid::new(16_001);
     agent_root
         .walk(Fid::ROOT, dir_fid, std::slice::from_ref(&pid))
         .await
@@ -102,8 +102,8 @@ async fn agent_root_tracks_created_fids_forwarded_to_backing() {
         .bind_process(pid.clone(), Arc::new(MemFs::new()))
         .await;
 
-    let dir_fid = Fid(20_000);
-    let file_fid = Fid(20_001);
+    let dir_fid = Fid::new(20_000);
+    let file_fid = Fid::new(20_001);
     agent_root
         .walk(Fid::ROOT, dir_fid, std::slice::from_ref(&pid))
         .await
@@ -135,8 +135,8 @@ async fn agent_root_releases_outer_fid_after_delegated_remove() {
         .bind_process(pid.clone(), Arc::new(MemFs::new()))
         .await;
 
-    let dir_fid = Fid(21_000);
-    let file_fid = Fid(21_001);
+    let dir_fid = Fid::new(21_000);
+    let file_fid = Fid::new(21_001);
     agent_root
         .walk(Fid::ROOT, dir_fid, std::slice::from_ref(&pid))
         .await
@@ -148,7 +148,7 @@ async fn agent_root_releases_outer_fid_after_delegated_remove() {
     agent_root.clunk(file_fid).await.unwrap();
     agent_root.clunk(dir_fid).await.unwrap();
 
-    let remove_fid = Fid(21_002);
+    let remove_fid = Fid::new(21_002);
     agent_root
         .walk(Fid::ROOT, remove_fid, &[pid.clone(), "scratch".into()])
         .await

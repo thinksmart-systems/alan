@@ -72,7 +72,7 @@ pub async fn run_q_command_with_package_service(
 
     let outcome = QuartermasterProcessRunner
         .run(ProcessInvocation {
-            pid: Pid(1),
+            pid: Pid::new(1),
             parent: None,
             credentials: Credentials::user("alan-cli"),
             namespace,

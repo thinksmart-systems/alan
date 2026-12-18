@@ -13,7 +13,7 @@ use proptest::prelude::*;
 use tokio::io::BufReader;
 
 fn arb_fid() -> impl Strategy<Value = Fid> {
-    any::<u64>().prop_map(Fid)
+    any::<u64>().prop_map(Fid::new)
 }
 
 fn arb_file_kind() -> impl Strategy<Value = FileKind> {

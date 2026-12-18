@@ -153,7 +153,7 @@ async fn ctrl_o_action_detail_formats_subagent_role_pid_state_header() {
     use alan_ap::{Fid, FileServer, OpenMode};
 
     let (shell, root, _, pid) = crate::file_backed::stdio_tests::live_root_agent().await;
-    let fid = Fid(950);
+    let fid = Fid::new(950);
     root.walk(
         Fid::ROOT,
         fid,

@@ -489,7 +489,7 @@ async fn process_server_rejects_unmounted_tool() {
     registry.register(TestTool);
     let runner = ToolProcessRunner::from_registry(&registry);
     let invocation = alan_kernel::ProcessInvocation {
-        pid: alan_kernel::Pid(1),
+        pid: alan_kernel::Pid::new(1),
         parent: None,
         credentials: alan_kernel::Credentials::user("agent"),
         namespace: alan_kernel::Namespace::new(),
@@ -538,8 +538,8 @@ async fn process_server_reconciles_late_bound_authority_before_tool_execution() 
         alan_kernel::Access::ReadOnly,
     );
     let invocation = alan_kernel::ProcessInvocation {
-        pid: alan_kernel::Pid(8),
-        parent: Some(alan_kernel::Pid(7)),
+        pid: alan_kernel::Pid::new(8),
+        parent: Some(alan_kernel::Pid::new(7)),
         credentials: alan_kernel::Credentials::user("agent"),
         namespace,
         exec: alan_kernel::ExecSpec {
@@ -593,8 +593,8 @@ async fn process_server_uses_spawning_agent_execution_binding() {
         alan_kernel::Access::ReadOnly,
     );
     let invocation = alan_kernel::ProcessInvocation {
-        pid: alan_kernel::Pid(8),
-        parent: Some(alan_kernel::Pid(7)),
+        pid: alan_kernel::Pid::new(8),
+        parent: Some(alan_kernel::Pid::new(7)),
         credentials: alan_kernel::Credentials::user("agent"),
         namespace,
         exec: alan_kernel::ExecSpec {

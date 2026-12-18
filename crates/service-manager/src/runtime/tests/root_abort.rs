@@ -108,7 +108,7 @@ async fn root_abort_stops_its_own_streaming_model_operation() {
         .unwrap();
     let pid = manager.root_pid();
     shell
-        .write(&format!("/proc/{}/ctl", pid.0), b"cancel")
+        .write(&format!("/proc/{}/ctl", pid.as_u64()), b"cancel")
         .await
         .unwrap();
     let stopped = settled(&gate.settled).await;
@@ -133,7 +133,7 @@ async fn root_abort_stops_its_own_tool_process() {
         .unwrap();
     let pid = manager.root_pid();
     shell
-        .write(&format!("/proc/{}/ctl", pid.0), b"cancel")
+        .write(&format!("/proc/{}/ctl", pid.as_u64()), b"cancel")
         .await
         .unwrap();
     let stopped = settled(&cleaned).await;

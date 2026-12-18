@@ -40,7 +40,7 @@ use tokio::sync::{Barrier, Mutex};
 static NEXT_TEST_FID: AtomicU64 = AtomicU64::new(10_000);
 
 fn next_fid() -> Fid {
-    Fid(NEXT_TEST_FID.fetch_add(1, Ordering::Relaxed))
+    Fid::new(NEXT_TEST_FID.fetch_add(1, Ordering::Relaxed))
 }
 
 fn split_path(path: &str) -> Vec<String> {
@@ -522,7 +522,7 @@ async fn e2e_client_and_child_actor_views_enforce_write_boundaries_over_mountfs(
     let env = E2eEnv::new();
     let root_pid = env.spawn_agent(None).await;
     env.agent_root.set_root_process(root_pid.clone()).await;
-    let root_pid_num = Pid(root_pid.parse().unwrap());
+    let root_pid_num = Pid::new(root_pid.parse().unwrap());
     let child_pid = env.spawn_agent(Some(root_pid_num)).await;
     let sibling_pid = env.spawn_agent(Some(root_pid_num)).await;
 

@@ -532,6 +532,7 @@ impl FileServer for MountFs {
                     }
                     return Err(ErrorCode::BadRequest);
                 }
+                debug_assert!(newfid != Fid::ROOT && backing_fid != Fid::ROOT);
                 state.fids.insert(
                     newfid,
                     Entry {
@@ -632,6 +633,7 @@ impl FileServer for MountFs {
                                 .as_ref()
                                 .is_some_and(|backing| backing.backing_fid == backing_fid)
                     }) {
+                        debug_assert!(entry.lease.is_none(), "fid must not overwrite active lease");
                         entry.lease = Some(lease);
                     }
                 }
@@ -846,6 +848,7 @@ impl FileServer for MountFs {
                 return Err(ErrorCode::BadRequest);
             }
             let entry = state.fids.remove(&fid).ok_or(ErrorCode::NotFound)?;
+            debug_assert!(state.fids.contains_key(&Fid::ROOT));
             (entry.backing, entry.lease)
         };
         match backing {
@@ -880,6 +883,7 @@ impl FileServer for MountFs {
             let Some(entry) = state.fids.remove(&fid) else {
                 return Err(ErrorCode::NotFound);
             };
+            debug_assert!(state.fids.contains_key(&Fid::ROOT));
             let pending_walk = entry.walk_cancel.is_some();
             if let Some(cancel) = entry.walk_cancel {
                 let _ = cancel.send(());

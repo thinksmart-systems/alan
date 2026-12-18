@@ -7,60 +7,60 @@ use std::sync::Arc;
 async fn queue_surface_starts_unknown_and_watch_commit_is_independent_of_activity() {
     let fs = Arc::new(AgentFs::new());
     let names = ["machine".into(), "ui".into(), "queue".into()];
-    fs.walk(Fid::ROOT, Fid(1), &names)
+    fs.walk(Fid::ROOT, Fid::new(1), &names)
         .await
         .expect("queue file exists");
-    fs.open(Fid(1), OpenMode::Read).await.unwrap();
-    let initial = fs.read(Fid(1), 0, 4096).await.unwrap();
+    fs.open(Fid::new(1), OpenMode::Read).await.unwrap();
+    let initial = fs.read(Fid::new(1), 0, 4096).await.unwrap();
     assert_eq!(initial, b"{\"version\":1,\"revision\":0,\"known\":false,\"pending_submission_ids\":[],\"active_submission_ids\":[],\"paused\":false,\"deferred\":false,\"uncertain_submission_ids\":[]}");
-    fs.clunk(Fid(1)).await.unwrap();
-    fs.walk(Fid::ROOT, Fid(2), &["events".into()])
+    fs.clunk(Fid::new(1)).await.unwrap();
+    fs.walk(Fid::ROOT, Fid::new(2), &["events".into()])
         .await
         .unwrap();
-    fs.open(Fid(2), OpenMode::Read).await.unwrap();
+    fs.open(Fid::new(2), OpenMode::Read).await.unwrap();
     let watcher = tokio::spawn({
         let fs = fs.clone();
-        async move { fs.read(Fid(2), 0, 4096).await.unwrap() }
+        async move { fs.read(Fid::new(2), 0, 4096).await.unwrap() }
     });
     let next = b"{\"version\":1,\"revision\":1,\"known\":true,\"pending_submission_ids\":[\"Q\"],\"active_submission_ids\":[],\"paused\":true,\"deferred\":false,\"uncertain_submission_ids\":[]}";
-    fs.walk(Fid::ROOT, Fid(3), &names).await.unwrap();
-    fs.open(Fid(3), OpenMode::Write).await.unwrap();
-    fs.write(Fid(3), 0, next).await.unwrap();
-    fs.clunk(Fid(3)).await.unwrap();
+    fs.walk(Fid::ROOT, Fid::new(3), &names).await.unwrap();
+    fs.open(Fid::new(3), OpenMode::Write).await.unwrap();
+    fs.write(Fid::new(3), 0, next).await.unwrap();
+    fs.clunk(Fid::new(3)).await.unwrap();
     let watched = tokio::time::timeout(std::time::Duration::from_secs(1), watcher)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(watched, b"ui:queue\n");
-    fs.walk(Fid::ROOT, Fid(4), &names).await.unwrap();
-    fs.open(Fid(4), OpenMode::Read).await.unwrap();
-    assert_eq!(fs.read(Fid(4), 0, 4096).await.unwrap(), next);
-    fs.clunk(Fid(4)).await.unwrap();
-    fs.clunk(Fid(2)).await.unwrap();
+    fs.walk(Fid::ROOT, Fid::new(4), &names).await.unwrap();
+    fs.open(Fid::new(4), OpenMode::Read).await.unwrap();
+    assert_eq!(fs.read(Fid::new(4), 0, 4096).await.unwrap(), next);
+    fs.clunk(Fid::new(4)).await.unwrap();
+    fs.clunk(Fid::new(2)).await.unwrap();
     fs.walk(
         Fid::ROOT,
-        Fid(5),
+        Fid::new(5),
         &["machine".into(), "ui".into(), "activity".into()],
     )
     .await
     .unwrap();
-    fs.open(Fid(5), OpenMode::Read).await.unwrap();
+    fs.open(Fid::new(5), OpenMode::Read).await.unwrap();
     assert_eq!(
-        fs.read(Fid(5), 0, 4096).await.unwrap(),
+        fs.read(Fid::new(5), 0, 4096).await.unwrap(),
         b"{\"version\":1,\"state\":\"idle\"}"
     );
-    fs.clunk(Fid(5)).await.unwrap();
+    fs.clunk(Fid::new(5)).await.unwrap();
 }
 
 #[tokio::test]
 async fn queue_surface_keeps_agentfs_conformance() {
     let fs = AgentFs::new();
-    fs.walk(Fid::ROOT, Fid(1), &["machine".into(), "ui".into()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["machine".into(), "ui".into()])
         .await
         .unwrap();
-    fs.open(Fid(1), OpenMode::Read).await.unwrap();
-    let listing = fs.read(Fid(1), 0, 4096).await.unwrap();
-    fs.clunk(Fid(1)).await.unwrap();
+    fs.open(Fid::new(1), OpenMode::Read).await.unwrap();
+    let listing = fs.read(Fid::new(1), 0, 4096).await.unwrap();
+    fs.clunk(Fid::new(1)).await.unwrap();
     assert!(
         String::from_utf8(listing)
             .unwrap()

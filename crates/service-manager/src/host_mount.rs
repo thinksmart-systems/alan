@@ -314,7 +314,7 @@ impl HostMountService {
                 "pass",
                 &projection.grant_id,
                 "service-manager".to_string(),
-                vec![pid.0],
+                vec![pid.as_u64()],
             );
         }
         Ok(())
@@ -364,7 +364,7 @@ impl HostMountService {
             namespace_path: format!("/mnt/project-{id}"),
             access,
             reason: "User selected a project directory".to_string(),
-            requesting_pid: requesting_pid.0,
+            requesting_pid: requesting_pid.as_u64(),
         };
         self.enqueue(request)?;
         Ok(id)
@@ -393,7 +393,7 @@ impl HostMountService {
             Grant {
                 history_id: uuid::Uuid::new_v4(),
                 public: record.clone(),
-                owner: Pid(request.requesting_pid),
+                owner: Pid::new(request.requesting_pid),
                 export,
                 projections: Vec::new(),
                 git_push_scopes: Vec::new(),
@@ -528,7 +528,7 @@ impl HostMountService {
     }
 
     pub fn project(&self, grant_id: &str, pid: u64) -> Result<()> {
-        let pid = Pid(pid);
+        let pid = Pid::new(pid);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let namespace = state
             .processes
@@ -595,7 +595,7 @@ impl HostMountService {
             "project",
             grant_id,
             "service-manager".to_string(),
-            vec![pid.0],
+            vec![pid.as_u64()],
         );
         Ok(())
     }
@@ -617,7 +617,7 @@ impl HostMountService {
             .iter()
             .map(|projection| {
                 projection.namespace.unmount(&projection.namespace_path);
-                projection.pid.0
+                projection.pid.as_u64()
             })
             .collect::<Vec<_>>();
         audit(
@@ -767,11 +767,11 @@ impl HostMountService {
             .get(id)
             .is_some_and(|grant| {
                 pid.is_none_or(|pid| {
-                    grant.owner.0 == pid
+                    grant.owner.as_u64() == pid
                         || grant
                             .projections
                             .iter()
-                            .any(|projection| projection.pid.0 == pid)
+                            .any(|projection| projection.pid.as_u64() == pid)
                 })
             })
     }
@@ -784,11 +784,11 @@ impl HostMountService {
             .iter()
             .filter(|(_, grant)| {
                 pid.is_none_or(|pid| {
-                    grant.owner.0 == pid
+                    grant.owner.as_u64() == pid
                         || grant
                             .projections
                             .iter()
-                            .any(|projection| projection.pid.0 == pid)
+                            .any(|projection| projection.pid.as_u64() == pid)
                 })
             })
             .map(|(id, _)| id.clone())
@@ -803,7 +803,7 @@ impl HostMountService {
                 && grant
                     .projections
                     .iter()
-                    .any(|p| p.pid.0 == pid && cwd.starts_with(&p.namespace_path)))
+                    .any(|p| p.pid.as_u64() == pid && cwd.starts_with(&p.namespace_path)))
             .then(|| (grant.history_id, grant.public.label.clone()))
         })
     }

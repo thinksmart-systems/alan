@@ -371,10 +371,10 @@ mod command_tests {
             assert!(read_command_output(&shell, &path, &id).await.is_err());
             for call_id in ["another-input", id.as_str()] {
                 use alan_ap::FileServer;
-                let fid = alan_ap::Fid(900_000);
+                let fid = alan_ap::Fid::new(900_000);
                 agent_root
                     .walk(
-                        alan_ap::Fid(0),
+                        alan_ap::Fid::new(0),
                         fid,
                         &[pid.clone(), "actions".into(), "clone".into()],
                     )

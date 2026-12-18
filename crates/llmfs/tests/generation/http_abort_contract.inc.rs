@@ -63,8 +63,8 @@ async fn local_http_abort_releases_silent_body() {
                     "test", &url, "test",
                 ))
             };
-            let generation = clone_gen(&fs, Fid(1)).await;
-            commit_request(&fs, &generation, Fid(2), SIMPLE_REQUEST)
+            let generation = clone_gen(&fs, Fid::new(1)).await;
+            commit_request(&fs, &generation, Fid::new(2), SIMPLE_REQUEST)
                 .await
                 .unwrap();
             tokio::time::timeout(Duration::from_secs(2), ready)
@@ -73,7 +73,7 @@ async fn local_http_abort_releases_silent_body() {
                 .unwrap();
             fs.walk(
                 Fid::ROOT,
-                Fid(3),
+                Fid::new(3),
                 &[
                     "connections".into(),
                     "default".into(),
@@ -83,13 +83,13 @@ async fn local_http_abort_releases_silent_body() {
             )
             .await
             .unwrap();
-            fs.open(Fid(3), OpenMode::Read).await.unwrap();
+            fs.open(Fid::new(3), OpenMode::Read).await.unwrap();
             let mut events = String::new();
             if prefix {
                 while !events.contains("partial") {
                     let bytes = tokio::time::timeout(
                         Duration::from_secs(2),
-                        fs.read(Fid(3), events.len() as u64, 65536),
+                        fs.read(Fid::new(3), events.len() as u64, 65536),
                     )
                     .await
                     .unwrap_or_else(|error| panic!("{case}: payload not projected: {error}"))
@@ -99,7 +99,7 @@ async fn local_http_abort_releases_silent_body() {
             }
             fs.walk(
                 Fid::ROOT,
-                Fid(4),
+                Fid::new(4),
                 &[
                     "connections".into(),
                     "default".into(),
@@ -109,10 +109,10 @@ async fn local_http_abort_releases_silent_body() {
             )
             .await
             .unwrap();
-            fs.open(Fid(4), OpenMode::Write).await.unwrap();
-            fs.write(Fid(4), 0, b"abort").await.unwrap();
+            fs.open(Fid::new(4), OpenMode::Write).await.unwrap();
+            fs.write(Fid::new(4), 0, b"abort").await.unwrap();
             assert_eq!(
-                status_of(&fs, &generation, Fid(5)).await,
+                status_of(&fs, &generation, Fid::new(5)).await,
                 "aborted",
                 "{case}"
             );
@@ -120,11 +120,11 @@ async fn local_http_abort_releases_silent_body() {
                 .await
                 .unwrap_or_else(|error| panic!("{case}: abort retained silent HTTP body: {error}"))
                 .unwrap();
-            let length = fs.stat(Fid(3)).await.unwrap().length;
+            let length = fs.stat(Fid::new(3)).await.unwrap().length;
             while (events.len() as u64) < length {
                 let bytes = fs
                     .read(
-                        Fid(3),
+                        Fid::new(3),
                         events.len() as u64,
                         (length - events.len() as u64) as u32,
                     )

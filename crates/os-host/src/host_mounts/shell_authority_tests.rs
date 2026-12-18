@@ -11,7 +11,7 @@ async fn shell_projects_only_selected_and_same_process_read_only_grants() {
     let foreign = tempfile::tempdir().unwrap();
     let service = service();
     for pid in [7, 8] {
-        service.register_process(Pid(pid), LiveNamespace::new(Namespace::new()));
+        service.register_process(Pid::new(pid), LiveNamespace::new(Namespace::new()));
     }
     let readonly = approve(
         &service,
@@ -76,7 +76,7 @@ async fn shell_projects_only_selected_and_same_process_read_only_grants() {
 async fn missing_cwd_never_selects_another_writable_grant() {
     let other = tempfile::tempdir().unwrap();
     let service = service();
-    service.register_process(Pid(7), LiveNamespace::new(Namespace::new()));
+    service.register_process(Pid::new(7), LiveNamespace::new(Namespace::new()));
     approve(
         &service,
         7,
@@ -112,7 +112,7 @@ async fn retargeted_backing_root_does_not_move_grant_authority() {
         let original = parent.path().join("original");
         std::fs::create_dir(&dependency).unwrap();
         let service = service();
-        service.register_process(Pid(7), LiveNamespace::new(Namespace::new()));
+        service.register_process(Pid::new(7), LiveNamespace::new(Namespace::new()));
         approve(
             &service,
             7,
@@ -171,20 +171,20 @@ async fn native_export_enforces_protected_subpath_writes_and_allows_project_edit
     // .git/HEAD stays readable.
     tree.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(1),
+        newfid: Fid::new(1),
         names: vec![".git".to_string(), "HEAD".to_string()],
     })
     .await
     .unwrap();
     tree.call(Request::Open {
-        fid: Fid(1),
+        fid: Fid::new(1),
         mode: OpenMode::Read,
     })
     .await
     .unwrap();
     let Response::Read { data } = tree
         .call(Request::Read {
-            fid: Fid(1),
+            fid: Fid::new(1),
             offset: 0,
             count: 64,
         })
@@ -194,7 +194,9 @@ async fn native_export_enforces_protected_subpath_writes_and_allows_project_edit
         panic!("expected Read response");
     };
     assert_eq!(data, b"ref: refs/heads/main\n");
-    tree.call(Request::Clunk { fid: Fid(1) }).await.unwrap();
+    tree.call(Request::Clunk { fid: Fid::new(1) })
+        .await
+        .unwrap();
 
     // Protected subpaths are non-writable and reject Open(Write).
     for (idx, path) in [
@@ -210,7 +212,7 @@ async fn native_export_enforces_protected_subpath_writes_and_allows_project_edit
     .into_iter()
     .enumerate()
     {
-        let fid = Fid(10 + idx as u64);
+        let fid = Fid::new(10 + idx as u64);
         tree.call(Request::Walk {
             fid: Fid::ROOT,
             newfid: fid,
@@ -237,15 +239,15 @@ async fn native_export_enforces_protected_subpath_writes_and_allows_project_edit
     // Creating a new hook inside .git/hooks fails with NoAccess.
     tree.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(20),
+        newfid: Fid::new(20),
         names: vec![".git".to_string(), "hooks".to_string()],
     })
     .await
     .unwrap();
     assert_eq!(
         tree.call(Request::Create {
-            fid: Fid(20),
-            newfid: Fid(21),
+            fid: Fid::new(20),
+            newfid: Fid::new(21),
             name: "post-checkout".to_string(),
             kind: FileKind::File,
         })
@@ -253,34 +255,42 @@ async fn native_export_enforces_protected_subpath_writes_and_allows_project_edit
         .unwrap_err(),
         ErrorCode::NoAccess
     );
-    tree.call(Request::Clunk { fid: Fid(20) }).await.unwrap();
+    tree.call(Request::Clunk { fid: Fid::new(20) })
+        .await
+        .unwrap();
 
     // Ordinary project files remain writable.
     tree.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(30),
+        newfid: Fid::new(30),
         names: vec!["src".to_string(), "main.rs".to_string()],
     })
     .await
     .unwrap();
-    let Response::Stat { stat } = tree.call(Request::Stat { fid: Fid(30) }).await.unwrap() else {
+    let Response::Stat { stat } = tree
+        .call(Request::Stat { fid: Fid::new(30) })
+        .await
+        .unwrap()
+    else {
         panic!("expected Stat response");
     };
     assert!(stat.writable);
     tree.call(Request::Open {
-        fid: Fid(30),
+        fid: Fid::new(30),
         mode: OpenMode::Write,
     })
     .await
     .unwrap();
     tree.call(Request::Write {
-        fid: Fid(30),
+        fid: Fid::new(30),
         offset: 0,
         data: b"fn main() { println!(\"ok\"); }\n".to_vec(),
     })
     .await
     .unwrap();
-    tree.call(Request::Clunk { fid: Fid(30) }).await.unwrap();
+    tree.call(Request::Clunk { fid: Fid::new(30) })
+        .await
+        .unwrap();
     assert_eq!(
         std::fs::read_to_string(project.path().join("src/main.rs")).unwrap(),
         "fn main() { println!(\"ok\"); }\n"
@@ -296,7 +306,7 @@ async fn shell_execution_at_resolves_subdirectory_or_sibling_mount_with_single_g
     let dependency = tempfile::tempdir().unwrap();
 
     let service = service();
-    service.register_process(Pid(7), LiveNamespace::new(Namespace::new()));
+    service.register_process(Pid::new(7), LiveNamespace::new(Namespace::new()));
     approve(
         &service,
         7,

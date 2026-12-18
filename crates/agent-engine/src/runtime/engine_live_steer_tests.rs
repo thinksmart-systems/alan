@@ -457,13 +457,13 @@ async fn steering_tape_failure_settles_dispatched_input_with_original_turn() {
     let tape_path = inner
         .walk(
             alan_ap::Fid::ROOT,
-            alan_ap::Fid(9),
+            alan_ap::Fid::new(9),
             &["machine".into(), "tape".into()],
         )
         .await
         .unwrap()
         .path;
-    inner.clunk(alan_ap::Fid(9)).await.unwrap();
+    inner.clunk(alan_ap::Fid::new(9)).await.unwrap();
     let fault = Arc::new(SteerTapeFaultFs {
         inner,
         tape_path,

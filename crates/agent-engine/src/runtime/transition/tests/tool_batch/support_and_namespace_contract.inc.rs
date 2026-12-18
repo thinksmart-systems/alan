@@ -224,7 +224,7 @@ impl ProcessRunner for JsonToolRunner {
                 br#"{"success":false,"error":"executable is not mounted"}"#.to_vec(),
             );
         };
-        let fid = Fid(70_000 + invocation.pid.0);
+        let fid = Fid::new(70_000 + invocation.pid.as_u64());
         let reachable = resolved
             .call(Request::Walk {
                 fid: Fid::ROOT,
@@ -466,7 +466,7 @@ async fn create_namespace_test_state_and_shell_with_package(
     root_namespace.mount(
         "/proc",
         InProcessTransport::new(Arc::new(procfs.for_spawner(
-            Some(Pid(1)),
+            Some(Pid::new(1)),
             spawn_namespace,
             Credentials::user("root-agent"),
         ))),
@@ -669,7 +669,7 @@ async fn create_test_state_with_native_runner<P: LlmProvider + 'static>(
     process_namespace.mount(
         "/proc",
         InProcessTransport::new(Arc::new(procfs.for_spawner(
-            Some(Pid(process_pid)),
+            Some(Pid::new(process_pid)),
             spawn_namespace,
             Credentials::user("root-agent"),
         ))),
@@ -694,7 +694,7 @@ async fn create_test_state_with_native_runner<P: LlmProvider + 'static>(
 async fn spawn_parent_process(procfs: &ProcFs, namespace: &Namespace, process_pid: u64) {
     for expected_pid in 1..=process_pid {
         let spawner = procfs.for_spawner(None, namespace.clone(), Credentials::user("root-agent"));
-        let fid = Fid(70_000 + expected_pid);
+        let fid = Fid::new(70_000 + expected_pid);
         spawner
             .walk(Fid::ROOT, fid, &["clone".to_string()])
             .await

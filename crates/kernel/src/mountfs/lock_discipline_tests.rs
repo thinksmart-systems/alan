@@ -157,7 +157,7 @@ async fn an_unpolled_waiter_holds_the_permit_and_a_different_task_starves() {
         let waiter_id = waiter_id.clone();
         tokio::spawn(async move {
             *waiter_id.lock().expect("id slot") = task_id();
-            let walk = fs.walk(Fid::ROOT, Fid(50_001), &names);
+            let walk = fs.walk(Fid::ROOT, Fid::new(50_001), &names);
             tokio::pin!(walk);
             // One poll: the lock acquisition joins the FIFO queue, then this future is
             // parked for good while the task awaits the gate instead.
@@ -215,7 +215,7 @@ async fn an_unpolled_waiter_holds_the_permit_and_a_different_task_starves() {
         .expect("walker task must not panic")
         .expect("walk must succeed");
     assert_mount_table_is_free(&fs).await;
-    let _ = fs.clunk(Fid(50_001)).await;
+    let _ = fs.clunk(Fid::new(50_001)).await;
 }
 
 /// The cancel pressure the product path applies: walks cancelled mid-acquisition and
@@ -227,7 +227,7 @@ async fn walk_clunk_and_cancel_rounds_never_strand_the_mount_table() {
     let fs = mounted_fs(gated.clone());
     let names = vec!["data".to_string()];
     for round in 0..200u64 {
-        let fid = Fid(60_000 + round);
+        let fid = Fid::new(60_000 + round);
         if round % 3 == 0 {
             // Cancel while the backing walk is parked inside the gated server.
             gated.hold();

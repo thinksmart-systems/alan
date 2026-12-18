@@ -68,34 +68,34 @@ impl Tool for AppNoteTool {
             let body = arguments["content"].as_str().unwrap_or("");
             ns.call(Request::Walk {
                 fid: Fid::ROOT,
-                newfid: Fid(1),
+                newfid: Fid::new(1),
                 names: vec!["mnt".to_string(), dir.to_string()],
             })
             .await
             .map_err(|code| anyhow::anyhow!("walk /mnt/{dir}: {code}"))?;
             ns.call(Request::Create {
-                fid: Fid(1),
-                newfid: Fid(2),
+                fid: Fid::new(1),
+                newfid: Fid::new(2),
                 name: file.to_string(),
                 kind: FileKind::File,
             })
             .await
             .map_err(|code| anyhow::anyhow!("create /mnt/{dir}/{file}: {code}"))?;
             ns.call(Request::Open {
-                fid: Fid(2),
+                fid: Fid::new(2),
                 mode: OpenMode::Write,
             })
             .await
             .map_err(|code| anyhow::anyhow!("open /mnt/{dir}/{file}: {code}"))?;
             ns.call(Request::Write {
-                fid: Fid(2),
+                fid: Fid::new(2),
                 offset: 0,
                 data: body.as_bytes().to_vec(),
             })
             .await
             .map_err(|code| anyhow::anyhow!("write /mnt/{dir}/{file}: {code}"))?;
-            let _ = ns.call(Request::Clunk { fid: Fid(2) }).await;
-            let _ = ns.call(Request::Clunk { fid: Fid(1) }).await;
+            let _ = ns.call(Request::Clunk { fid: Fid::new(2) }).await;
+            let _ = ns.call(Request::Clunk { fid: Fid::new(1) }).await;
             Ok(json!({ "written": body }))
         })
     }

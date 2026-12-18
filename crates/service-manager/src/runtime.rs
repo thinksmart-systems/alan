@@ -248,7 +248,7 @@ impl ServiceManager {
             workspace_isolation_port: config.workspace_isolation_port,
         })
         .await?;
-        let root_pid = Arc::new(AtomicU64::new(assembled.root.pid().0));
+        let root_pid = Arc::new(AtomicU64::new(assembled.root.pid().as_u64()));
         let state = assembled.state.clone();
         let procfs = assembled.procfs.clone();
         let manager_pid = assembled.manager_pid;
@@ -352,7 +352,7 @@ impl ServiceManager {
     }
 
     pub fn root_pid(&self) -> Pid {
-        Pid(self.root_pid.load(Ordering::Acquire))
+        Pid::new(self.root_pid.load(Ordering::Acquire))
     }
 
     pub fn root_pid_atomic(&self) -> Arc<AtomicU64> {
@@ -372,7 +372,7 @@ impl ServiceManager {
             .unit(name)
             .and_then(|unit| unit.pid)
             .with_context(|| format!("unit `{name}` is not running"))?;
-        self.procfs.record_exit(Pid(pid), exit_code).await;
+        self.procfs.record_exit(Pid::new(pid), exit_code).await;
         Ok(())
     }
 
@@ -551,7 +551,7 @@ async fn assemble_environment(inputs: AssembleInputs) -> Result<SupervisorEnviro
     )
     .await?;
     ensure!(
-        manager_pid == Pid(1),
+        manager_pid == Pid::new(1),
         "Service Manager must be the first Process"
     );
     procfs
@@ -662,7 +662,7 @@ async fn assemble_environment(inputs: AssembleInputs) -> Result<SupervisorEnviro
                         .unit(&unit.name)
                         .and_then(|unit| unit.pid);
                     if let Some(pid) = pid {
-                        procfs.record_exit(Pid(pid), 1).await;
+                        procfs.record_exit(Pid::new(pid), 1).await;
                     } else {
                         state
                             .lock()

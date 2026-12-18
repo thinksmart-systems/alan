@@ -84,15 +84,15 @@ async fn spawn_at_boot_root(root: &KernelRoot, fid: Fid, exec: &str) -> String {
 async fn kernel_boot_root_contains_only_proc_and_srv() {
     let root = KernelRoot::new();
 
-    let listing = read_path(&root, Fid(1), &[]).await;
+    let listing = read_path(&root, Fid::new(1), &[]).await;
     let mut names = listing.lines().collect::<Vec<_>>();
     names.sort();
     assert_eq!(names, vec!["proc", "srv"]);
 
-    let proc_listing = read_path(&root, Fid(2), &["proc"]).await;
+    let proc_listing = read_path(&root, Fid::new(2), &["proc"]).await;
     assert_eq!(proc_listing.lines().collect::<Vec<_>>(), vec!["clone"]);
 
-    let srv_listing = read_path(&root, Fid(3), &["srv"]).await;
+    let srv_listing = read_path(&root, Fid::new(3), &["srv"]).await;
     assert_eq!(srv_listing, "");
 }
 
@@ -112,9 +112,9 @@ async fn boot_proc_clone_uses_the_boot_namespace_context() {
     })
     .to_string();
 
-    let pid = spawn_at_boot_root(&root, Fid(20), &exec).await;
+    let pid = spawn_at_boot_root(&root, Fid::new(20), &exec).await;
 
-    let namespace = read_path(&root, Fid(21), &["proc", &pid, "namespace"]).await;
+    let namespace = read_path(&root, Fid::new(21), &["proc", &pid, "namespace"]).await;
     assert!(
         namespace.lines().any(|line| line == "/proc rw"),
         "boot-spawned process must inherit /proc: {namespace:?}"
@@ -136,10 +136,10 @@ async fn user_space_mounts_later_trees_through_srv_handles_not_kernel_boot() {
         )
         .await;
 
-    let srv_listing = read_path(&root, Fid(10), &["srv"]).await;
+    let srv_listing = read_path(&root, Fid::new(10), &["srv"]).await;
     assert_eq!(srv_listing.lines().collect::<Vec<_>>(), vec!["agent"]);
 
-    let root_listing = read_path(&root, Fid(11), &[]).await;
+    let root_listing = read_path(&root, Fid::new(11), &[]).await;
     assert!(
         !root_listing.lines().any(|line| line == "agent"),
         "posting a handle in /srv must not mount the higher-level tree into the kernel boot root"

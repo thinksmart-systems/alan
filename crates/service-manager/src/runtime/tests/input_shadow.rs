@@ -142,7 +142,9 @@ async fn explicit_root_evaluator_publishes_advice_without_replacing_generation()
                 }
             })
             .await;
-            let profile = manager.connection().selected_profile(manager.root_pid().0);
+            let profile = manager
+                .connection()
+                .selected_profile(manager.root_pid().as_u64());
             let default_profile = manager.connection().default_profile();
             manager.shutdown().await.unwrap();
             let observation = observation.expect("Root evaluation was not published");

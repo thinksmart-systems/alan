@@ -331,14 +331,14 @@ async fn root_agent_is_replaced_without_pid_continuity() {
     ))
     .await
     .unwrap();
-    assert_eq!(manager.manager_pid(), Pid(1));
+    assert_eq!(manager.manager_pid(), Pid::new(1));
     let old_pid = manager.root_pid();
 
     manager.terminate_unit("root-agent", 0).await.unwrap();
     let new_pid = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let pid = manager.root_pid();
-            if pid != Pid(0) && pid != old_pid {
+            if pid != Pid::new(0) && pid != old_pid {
                 break pid;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -356,7 +356,7 @@ async fn root_agent_is_replaced_without_pid_continuity() {
         Some((Status::Running, None))
     );
     let unit = manager.state().lock().await.unit("root-agent").unwrap();
-    assert_eq!(unit.pid, Some(new_pid.0));
+    assert_eq!(unit.pid, Some(new_pid.as_u64()));
     assert_eq!(unit.attempts, 2);
     assert_eq!(unit.status, crate::UnitStatus::Ready);
 
@@ -367,7 +367,7 @@ async fn root_agent_is_replaced_without_pid_continuity() {
     assert_eq!(
         String::from_utf8(
             shell
-                .cat(&format!("/proc/{}/parent", new_pid.0))
+                .cat(&format!("/proc/{}/parent", new_pid.as_u64()))
                 .await
                 .unwrap()
         )
@@ -422,7 +422,7 @@ async fn root_agent_is_replaced_without_pid_continuity() {
     assert_eq!(
         serde_json::from_slice::<BTreeMap<u32, String>>(
             &shell
-                .cat(&format!("/proc/{}/descriptors", new_pid.0))
+                .cat(&format!("/proc/{}/descriptors", new_pid.as_u64()))
                 .await
                 .unwrap()
         )
@@ -525,7 +525,7 @@ async fn child_agent_executes_through_proc_clone_and_cleans_up_agentfs() {
     tokio::time::timeout(Duration::from_secs(5), entered.notified())
         .await
         .unwrap();
-    let namespace_path = format!("/proc/{}/namespace", root_pid.0);
+    let namespace_path = format!("/proc/{}/namespace", root_pid.as_u64());
     let before_generation = shell.stat(&namespace_path).await.unwrap().qid.version;
     let namespace = String::from_utf8(shell.cat(&namespace_path).await.unwrap()).unwrap();
     let generation = shell.stat(&namespace_path).await.unwrap().qid.version;
@@ -609,7 +609,7 @@ async fn child_agent_executes_through_proc_clone_and_cleans_up_agentfs() {
                 .unwrap()
         )
         .unwrap(),
-        root_pid.0.to_string()
+        root_pid.as_u64().to_string()
     );
     assert_eq!(
         serde_json::from_slice::<BTreeMap<u32, String>>(
@@ -826,20 +826,14 @@ async fn exited_file_service_is_restarted_and_republishes_handles() {
     ))
     .await
     .unwrap();
-    let old_pid = Pid(manager
-        .state()
-        .lock()
-        .await
-        .unit("connection")
-        .unwrap()
-        .pid
-        .unwrap());
+    let unit = manager.state().lock().await.unit("connection").unwrap();
+    let old_pid = Pid::new(unit.pid.unwrap());
     manager.terminate_unit("connection", 1).await.unwrap();
     let new_pid = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let unit = manager.state().lock().await.unit("connection").unwrap();
-            if unit.status == crate::UnitStatus::Ready && unit.pid != Some(old_pid.0) {
-                break Pid(unit.pid.unwrap());
+            if unit.status == crate::UnitStatus::Ready && unit.pid != Some(old_pid.as_u64()) {
+                break Pid::new(unit.pid.unwrap());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -893,14 +887,8 @@ async fn package_service_process_restart_republishes_its_catalog_handle() {
             .exit_code,
         0
     );
-    let old_pid = Pid(manager
-        .state()
-        .lock()
-        .await
-        .unit("package")
-        .unwrap()
-        .pid
-        .unwrap());
+    let unit = manager.state().lock().await.unit("package").unwrap();
+    let old_pid = Pid::new(unit.pid.unwrap());
     manager.terminate_unit("package", 1).await.unwrap();
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
@@ -939,8 +927,8 @@ async fn package_service_process_restart_republishes_its_catalog_handle() {
     let new_pid = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let unit = manager.state().lock().await.unit("package").unwrap();
-            if unit.status == crate::UnitStatus::Ready && unit.pid != Some(old_pid.0) {
-                break Pid(unit.pid.unwrap());
+            if unit.status == crate::UnitStatus::Ready && unit.pid != Some(old_pid.as_u64()) {
+                break Pid::new(unit.pid.unwrap());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

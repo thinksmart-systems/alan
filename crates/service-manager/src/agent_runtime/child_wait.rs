@@ -62,7 +62,7 @@ async fn settled(shell: &alan_shell::Shell, pid: Pid, events: &str, length: u64)
     }
     let queue: UiQueueSnapshot = serde_json::from_slice(
         &shell
-            .cat(&format!("/agent/{}/machine/ui/queue", pid.0))
+            .cat(&format!("/agent/{}/machine/ui/queue", pid.as_u64()))
             .await?,
     )?;
     // The initial executable Turn can settle before any queued input
@@ -88,9 +88,9 @@ pub(super) async fn wait_for_child_terminal(
     // Process stops being answerable.
     let deadline = run_timeout.map(|timeout| std::time::Instant::now() + timeout);
     let shell = alan_shell::Shell::new(root.clone());
-    let activity_path = format!("/agent/{}/machine/ui/activity", pid.0);
-    let events_path = format!("/agent/{}/machine/ui/events", pid.0);
-    let notice_path = format!("/agent/{}/machine/ui/notice", pid.0);
+    let activity_path = format!("/agent/{}/machine/ui/activity", pid.as_u64());
+    let events_path = format!("/agent/{}/machine/ui/events", pid.as_u64());
+    let notice_path = format!("/agent/{}/machine/ui/notice", pid.as_u64());
     loop {
         if controller.is_finished() {
             anyhow::bail!("child Agent Machine stopped before publishing a terminal result");
@@ -106,9 +106,12 @@ pub(super) async fn wait_for_child_terminal(
             ) {
                 let notice: UiNoticeSnapshot =
                     serde_json::from_slice(&shell.cat(&notice_path).await?)?;
-                let output_text =
-                    String::from_utf8(shell.cat(&format!("/agent/{}/io/output", pid.0)).await?)
-                        .context("child Agent output is utf8")?;
+                let output_text = String::from_utf8(
+                    shell
+                        .cat(&format!("/agent/{}/io/output", pid.as_u64()))
+                        .await?,
+                )
+                .context("child Agent output is utf8")?;
                 let warnings = (notice.kind == UiNoticeKind::Warning)
                     .then(|| notice.message.clone())
                     .into_iter()

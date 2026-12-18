@@ -258,31 +258,31 @@ async fn basic_operations_and_clean_exit_on_handle_drop() {
 
     // Walk, open, read, write, stat, clunk on existing file.
     server
-        .walk(Fid::ROOT, Fid(1), &["note".to_string()])
+        .walk(Fid::ROOT, Fid::new(1), &["note".to_string()])
         .await
         .expect("walk note");
     server
-        .open(Fid(1), OpenMode::ReadWrite)
+        .open(Fid::new(1), OpenMode::ReadWrite)
         .await
         .expect("open note");
-    assert_eq!(server.read(Fid(1), 0, 64).await.unwrap(), b"initial");
-    assert_eq!(server.write(Fid(1), 0, b"updated").await.unwrap(), 7);
-    assert_eq!(server.read(Fid(1), 0, 64).await.unwrap(), b"updated");
-    assert_eq!(server.stat(Fid(1)).await.unwrap().length, 7);
-    server.clunk(Fid(1)).await.expect("clunk note");
+    assert_eq!(server.read(Fid::new(1), 0, 64).await.unwrap(), b"initial");
+    assert_eq!(server.write(Fid::new(1), 0, b"updated").await.unwrap(), 7);
+    assert_eq!(server.read(Fid::new(1), 0, 64).await.unwrap(), b"updated");
+    assert_eq!(server.stat(Fid::new(1)).await.unwrap().length, 7);
+    server.clunk(Fid::new(1)).await.expect("clunk note");
 
     // Create, write, read, remove dynamic file.
     server
-        .create(Fid::ROOT, Fid(2), "temp", FileKind::File)
+        .create(Fid::ROOT, Fid::new(2), "temp", FileKind::File)
         .await
         .expect("create temp");
     server
-        .open(Fid(2), OpenMode::ReadWrite)
+        .open(Fid::new(2), OpenMode::ReadWrite)
         .await
         .expect("open temp");
-    server.write(Fid(2), 0, b"ephemeral").await.unwrap();
-    assert_eq!(server.read(Fid(2), 0, 64).await.unwrap(), b"ephemeral");
-    server.remove(Fid(2)).await.expect("remove temp");
+    server.write(Fid::new(2), 0, b"ephemeral").await.unwrap();
+    assert_eq!(server.read(Fid::new(2), 0, 64).await.unwrap(), b"ephemeral");
+    server.remove(Fid::new(2)).await.expect("remove temp");
 
     // Dropping the last FileServer handle stops the actor cleanly.
     drop(server);
@@ -301,21 +301,21 @@ async fn blocked_stream_readers_do_not_starve_actor_mailbox() {
 
     // Open two independent stream readers before any bytes exist.
     server
-        .walk(Fid::ROOT, Fid(1), &["events".to_string()])
+        .walk(Fid::ROOT, Fid::new(1), &["events".to_string()])
         .await
         .unwrap();
-    server.open(Fid(1), OpenMode::Read).await.unwrap();
+    server.open(Fid::new(1), OpenMode::Read).await.unwrap();
 
     server
-        .walk(Fid::ROOT, Fid(2), &["events".to_string()])
+        .walk(Fid::ROOT, Fid::new(2), &["events".to_string()])
         .await
         .unwrap();
-    server.open(Fid(2), OpenMode::Read).await.unwrap();
+    server.open(Fid::new(2), OpenMode::Read).await.unwrap();
 
     let s1 = Arc::clone(&server);
-    let reader1 = tokio::spawn(async move { s1.read(Fid(1), 0, 1024).await });
+    let reader1 = tokio::spawn(async move { s1.read(Fid::new(1), 0, 1024).await });
     let s2 = Arc::clone(&server);
-    let reader2 = tokio::spawn(async move { s2.read(Fid(2), 0, 1024).await });
+    let reader2 = tokio::spawn(async move { s2.read(Fid::new(2), 0, 1024).await });
 
     // Let both readers execute through the actor and park on Stream::read outside the loop.
     tokio::task::yield_now().await;
@@ -326,21 +326,27 @@ async fn blocked_stream_readers_do_not_starve_actor_mailbox() {
     // Concurrent walk, stat, and write must complete with zero starvation.
     timeout(Duration::from_secs(1), async {
         server
-            .walk(Fid::ROOT, Fid(3), &["note".to_string()])
+            .walk(Fid::ROOT, Fid::new(3), &["note".to_string()])
             .await
             .unwrap();
-        let stat = server.stat(Fid(3)).await.unwrap();
+        let stat = server.stat(Fid::new(3)).await.unwrap();
         assert_eq!(stat.name, "note");
-        server.open(Fid(3), OpenMode::Write).await.unwrap();
-        server.write(Fid(3), 0, b"still responsive").await.unwrap();
-        server.clunk(Fid(3)).await.unwrap();
+        server.open(Fid::new(3), OpenMode::Write).await.unwrap();
+        server
+            .write(Fid::new(3), 0, b"still responsive")
+            .await
+            .unwrap();
+        server.clunk(Fid::new(3)).await.unwrap();
 
         server
-            .walk(Fid::ROOT, Fid(4), &["events".to_string()])
+            .walk(Fid::ROOT, Fid::new(4), &["events".to_string()])
             .await
             .unwrap();
-        server.open(Fid(4), OpenMode::Write).await.unwrap();
-        server.write(Fid(4), 0, b"first-event\n").await.unwrap();
+        server.open(Fid::new(4), OpenMode::Write).await.unwrap();
+        server
+            .write(Fid::new(4), 0, b"first-event\n")
+            .await
+            .unwrap();
     })
     .await
     .expect("actor mailbox must not starve under blocked stream readers");
@@ -360,11 +366,15 @@ async fn blocked_stream_readers_do_not_starve_actor_mailbox() {
 
     // Resume from offset at live edge and append a second chunk.
     let s1 = Arc::clone(&server);
-    let next_reader = tokio::spawn(async move { s1.read(Fid(1), bytes1.len() as u64, 1024).await });
+    let next_reader =
+        tokio::spawn(async move { s1.read(Fid::new(1), bytes1.len() as u64, 1024).await });
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(!next_reader.is_finished());
 
-    server.write(Fid(4), 0, b"second-event\n").await.unwrap();
+    server
+        .write(Fid::new(4), 0, b"second-event\n")
+        .await
+        .unwrap();
     let bytes_next = timeout(Duration::from_secs(1), next_reader)
         .await
         .expect("second read wakes")
@@ -425,15 +435,15 @@ impl FileServerActor for GateActor {
                 let _ = rx.recv();
             }
             if self.panic_on_release {
-                panic!("synthetic actor failure on fid {}", fid.0);
+                panic!("synthetic actor failure on fid {}", fid.as_u64());
             }
         }
         Ok(Stat {
-            name: format!("fid-{}", fid.0),
+            name: format!("fid-{}", fid.as_u64()),
             qid: Qid {
                 kind: FileKind::File,
                 version: 0,
-                path: fid.0,
+                path: fid.as_u64(),
             },
             length: 0,
             executable: false,
@@ -471,7 +481,7 @@ async fn bounded_mailbox_applies_async_backpressure_without_rejecting() {
     let processed = Arc::new(StdMutex::new(Vec::new()));
 
     let actor = GateActor {
-        hold_fid: Fid(1),
+        hold_fid: Fid::new(1),
         panic_on_release: false,
         entered_tx: Some(entered_tx),
         release_rx: Some(release_rx),
@@ -484,7 +494,7 @@ async fn bounded_mailbox_applies_async_backpressure_without_rejecting() {
     let (server, exit_handle) = spawn_file_actor(actor, 1);
 
     let s1 = Arc::clone(&server);
-    let req1 = tokio::spawn(async move { s1.stat(Fid(1)).await });
+    let req1 = tokio::spawn(async move { s1.stat(Fid::new(1)).await });
     tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(1)))
         .await
         .unwrap()
@@ -492,14 +502,14 @@ async fn bounded_mailbox_applies_async_backpressure_without_rejecting() {
 
     // Fill the single bounded mailbox slot.
     let s2 = Arc::clone(&server);
-    let req2 = tokio::spawn(async move { s2.stat(Fid(2)).await });
+    let req2 = tokio::spawn(async move { s2.stat(Fid::new(2)).await });
     tokio::time::sleep(Duration::from_millis(25)).await;
     assert!(!req2.is_finished());
 
     // A third concurrent caller must apply async backpressure at `send().await`
     // rather than being rejected or overflowing capacity.
     let s3 = Arc::clone(&server);
-    let req3 = tokio::spawn(async move { s3.stat(Fid(3)).await });
+    let req3 = tokio::spawn(async move { s3.stat(Fid::new(3)).await });
     tokio::time::sleep(Duration::from_millis(25)).await;
     assert!(!req3.is_finished());
 
@@ -518,7 +528,7 @@ async fn bounded_mailbox_applies_async_backpressure_without_rejecting() {
     let mut burst = Vec::new();
     for id in 10..22 {
         let s = Arc::clone(&server);
-        burst.push(tokio::spawn(async move { s.stat(Fid(id)).await }));
+        burst.push(tokio::spawn(async move { s.stat(Fid::new(id)).await }));
     }
     for (idx, handle) in burst.into_iter().enumerate() {
         let stat = timeout(Duration::from_secs(1), handle)
@@ -530,10 +540,10 @@ async fn bounded_mailbox_applies_async_backpressure_without_rejecting() {
     }
 
     let seen = processed.lock().unwrap().clone();
-    assert_eq!(seen[0], Fid(1));
-    assert_eq!(seen[1], Fid(2));
+    assert_eq!(seen[0], Fid::new(1));
+    assert_eq!(seen[1], Fid::new(2));
     assert!(
-        !seen.contains(&Fid(3)),
+        !seen.contains(&Fid::new(3)),
         "cancelled backpressured caller must not have entered mailbox"
     );
     assert_eq!(seen.len(), 2 + 12);
@@ -550,7 +560,7 @@ async fn actor_panic_isolates_state_fails_inflight_and_future_calls_and_notifies
     let dropped = Arc::new(AtomicBool::new(false));
 
     let actor = GateActor {
-        hold_fid: Fid(10),
+        hold_fid: Fid::new(10),
         panic_on_release: true,
         entered_tx: Some(entered_tx),
         release_rx: Some(release_rx),
@@ -563,20 +573,20 @@ async fn actor_panic_isolates_state_fails_inflight_and_future_calls_and_notifies
 
     // Park a stream reader outside the actor loop before the panic occurs.
     let s_stream = Arc::clone(&server);
-    let stream_reader = tokio::spawn(async move { s_stream.read(Fid(1), 0, 1024).await });
+    let stream_reader = tokio::spawn(async move { s_stream.read(Fid::new(1), 0, 1024).await });
     tokio::time::sleep(Duration::from_millis(25)).await;
     assert!(!stream_reader.is_finished());
 
-    // Enter the actor on Fid(10), hold it, and queue an in-flight request Fid(11).
+    // Enter the actor on Fid::new(10), hold it, and queue an in-flight request Fid::new(11).
     let s1 = Arc::clone(&server);
-    let panicking_req = tokio::spawn(async move { s1.stat(Fid(10)).await });
+    let panicking_req = tokio::spawn(async move { s1.stat(Fid::new(10)).await });
     tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(1)))
         .await
         .unwrap()
         .expect("panicking request entered actor");
 
     let s2 = Arc::clone(&server);
-    let queued_req = tokio::spawn(async move { s2.stat(Fid(11)).await });
+    let queued_req = tokio::spawn(async move { s2.stat(Fid::new(11)).await });
     tokio::time::sleep(Duration::from_millis(25)).await;
     assert!(!queued_req.is_finished());
 
@@ -633,7 +643,7 @@ async fn actor_panic_isolates_state_fails_inflight_and_future_calls_and_notifies
 
     // Every subsequent FileServer operation must fail cleanly with ErrorCode::Io.
     assert_eq!(
-        server.walk(Fid::ROOT, Fid(20), &[]).await,
+        server.walk(Fid::ROOT, Fid::new(20), &[]).await,
         Err(ErrorCode::Io)
     );
     assert_eq!(
@@ -644,9 +654,11 @@ async fn actor_panic_isolates_state_fails_inflight_and_future_calls_and_notifies
     assert_eq!(server.write(Fid::ROOT, 0, b"x").await, Err(ErrorCode::Io));
     assert_eq!(server.stat(Fid::ROOT).await, Err(ErrorCode::Io));
     assert_eq!(
-        server.create(Fid::ROOT, Fid(21), "x", FileKind::File).await,
+        server
+            .create(Fid::ROOT, Fid::new(21), "x", FileKind::File)
+            .await,
         Err(ErrorCode::Io)
     );
-    assert_eq!(server.remove(Fid(20)).await, Err(ErrorCode::Io));
-    assert_eq!(server.clunk(Fid(20)).await, Err(ErrorCode::Io));
+    assert_eq!(server.remove(Fid::new(20)).await, Err(ErrorCode::Io));
+    assert_eq!(server.clunk(Fid::new(20)).await, Err(ErrorCode::Io));
 }

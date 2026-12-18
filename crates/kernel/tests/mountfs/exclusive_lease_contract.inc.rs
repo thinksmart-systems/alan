@@ -149,14 +149,14 @@ async fn interposing_file_server_cannot_bypass_active_exclusive_lease() {
 
     // Owning engine acquires an exclusive write lease on /agent/1/machine/tape.
     engine_fs
-        .walk(Fid::ROOT, Fid(1), &tape_path)
+        .walk(Fid::ROOT, Fid::new(1), &tape_path)
         .await
         .unwrap();
     engine_fs
-        .open(Fid(1), OpenMode::WriteExclusive)
+        .open(Fid::new(1), OpenMode::WriteExclusive)
         .await
         .unwrap();
-    engine_fs.write(Fid(1), 0, b"entry-1\n").await.unwrap();
+    engine_fs.write(Fid::new(1), 0, b"entry-1\n").await.unwrap();
 
     // Mount a naive interposing FileServer ahead of /agent on the shared live
     // namespace AND another deeper interposer on a derived child namespace.
@@ -189,7 +189,7 @@ async fn interposing_file_server_cannot_bypass_active_exclusive_lease() {
         .into_iter()
         .enumerate()
         {
-            let fid = Fid(10 + idx as u64);
+            let fid = Fid::new(10 + idx as u64);
             contender.walk(Fid::ROOT, fid, &tape_path).await.unwrap();
             assert_eq!(
                 contender.open(fid, mode).await,
@@ -217,15 +217,15 @@ async fn interposing_file_server_cannot_bypass_active_exclusive_lease() {
     );
     let reader_fs = MountFs::new(reader_direct_ns);
     reader_fs
-        .walk(Fid::ROOT, Fid(3), &tape_path)
+        .walk(Fid::ROOT, Fid::new(3), &tape_path)
         .await
         .unwrap();
-    reader_fs.open(Fid(3), OpenMode::Read).await.unwrap();
-    assert_eq!(reader_fs.read(Fid(3), 0, 64).await.unwrap(), b"entry-1\n");
+    reader_fs.open(Fid::new(3), OpenMode::Read).await.unwrap();
+    assert_eq!(reader_fs.read(Fid::new(3), 0, 64).await.unwrap(), b"entry-1\n");
 
-    let tail = tokio::spawn(async move { reader_fs.read(Fid(3), 8, 64).await.unwrap() });
+    let tail = tokio::spawn(async move { reader_fs.read(Fid::new(3), 8, 64).await.unwrap() });
     tokio::task::yield_now().await;
-    engine_fs.write(Fid(1), 8, b"entry-2\n").await.unwrap();
+    engine_fs.write(Fid::new(1), 8, b"entry-2\n").await.unwrap();
     let tailed = tokio::time::timeout(std::time::Duration::from_secs(1), tail)
         .await
         .expect("reader tail must not block under active exclusive lease")
@@ -233,16 +233,16 @@ async fn interposing_file_server_cannot_bypass_active_exclusive_lease() {
     assert_eq!(tailed, b"entry-2\n");
 
     // Once the holder clunks its fid, a new exclusive open succeeds.
-    engine_fs.clunk(Fid(1)).await.unwrap();
+    engine_fs.clunk(Fid::new(1)).await.unwrap();
     live_contender
-        .walk(Fid::ROOT, Fid(30), &tape_path)
+        .walk(Fid::ROOT, Fid::new(30), &tape_path)
         .await
         .unwrap();
     live_contender
-        .open(Fid(30), OpenMode::WriteExclusive)
+        .open(Fid::new(30), OpenMode::WriteExclusive)
         .await
         .unwrap();
-    live_contender.clunk(Fid(30)).await.unwrap();
+    live_contender.clunk(Fid::new(30)).await.unwrap();
 }
 
 #[tokio::test]
@@ -271,31 +271,31 @@ async fn exclusive_lease_releases_on_transport_drop_and_wire_disconnect() {
     holder_transport
         .call(alan_ap::Request::Walk {
             fid: Fid::ROOT,
-            newfid: Fid(1),
+            newfid: Fid::new(1),
             names: output_path.to_vec(),
         })
         .await
         .unwrap();
     holder_transport
         .call(alan_ap::Request::Open {
-            fid: Fid(1),
+            fid: Fid::new(1),
             mode: OpenMode::WriteExclusive,
         })
         .await
         .unwrap();
 
-    peer.walk(Fid::ROOT, Fid(2), &output_path).await.unwrap();
+    peer.walk(Fid::ROOT, Fid::new(2), &output_path).await.unwrap();
     assert_eq!(
-        peer.open(Fid(2), OpenMode::WriteExclusive).await,
+        peer.open(Fid::new(2), OpenMode::WriteExclusive).await,
         Err(ErrorCode::NoAccess)
     );
 
     drop(holder_transport);
 
-    peer.open(Fid(2), OpenMode::WriteExclusive)
+    peer.open(Fid::new(2), OpenMode::WriteExclusive)
         .await
         .expect("dropping the holding transport must release the exclusive lease");
-    peer.clunk(Fid(2)).await.unwrap();
+    peer.clunk(Fid::new(2)).await.unwrap();
 
     // 2. Wire disconnect triggers `clunk_all` / server drop and releases the lease.
     let exported_fs = Arc::new(MountFs::from_live_namespace(live.clone()));
@@ -318,28 +318,28 @@ async fn exclusive_lease_releases_on_transport_drop_and_wire_disconnect() {
         client_write,
     );
     imported
-        .walk(Fid::ROOT, Fid(5), &output_path)
+        .walk(Fid::ROOT, Fid::new(5), &output_path)
         .await
         .unwrap();
     imported
-        .open(Fid(5), OpenMode::WriteExclusive)
+        .open(Fid::new(5), OpenMode::WriteExclusive)
         .await
         .unwrap();
 
-    peer.walk(Fid::ROOT, Fid(6), &output_path).await.unwrap();
+    peer.walk(Fid::ROOT, Fid::new(6), &output_path).await.unwrap();
     assert_eq!(
-        peer.open(Fid(6), OpenMode::WriteExclusive).await,
+        peer.open(Fid::new(6), OpenMode::WriteExclusive).await,
         Err(ErrorCode::NoAccess)
     );
 
-    // Drop the wire client without clunking Fid(5).
+    // Drop the wire client without clunking Fid::new(5).
     drop(imported);
     server_task.await.unwrap();
 
-    peer.open(Fid(6), OpenMode::WriteExclusive)
+    peer.open(Fid::new(6), OpenMode::WriteExclusive)
         .await
         .expect("wire disconnect must release the exclusive lease");
-    peer.clunk(Fid(6)).await.unwrap();
+    peer.clunk(Fid::new(6)).await.unwrap();
 }
 
 #[tokio::test]
@@ -381,81 +381,81 @@ async fn exclusive_lease_enforces_aliases_shared_writers_and_read_only_boundarie
     let non_canonical_path = ["".to_string(), "agent/1/./machine/tape".to_string()];
 
     // Read-only clamped view and synthetic directories reject WriteExclusive at dial time.
-    ro_fs.walk(Fid::ROOT, Fid(1), &tape_path).await.unwrap();
+    ro_fs.walk(Fid::ROOT, Fid::new(1), &tape_path).await.unwrap();
     assert_eq!(
-        ro_fs.open(Fid(1), OpenMode::WriteExclusive).await,
+        ro_fs.open(Fid::new(1), OpenMode::WriteExclusive).await,
         Err(ErrorCode::NoAccess)
     );
-    ro_fs.clunk(Fid(1)).await.unwrap();
+    ro_fs.clunk(Fid::new(1)).await.unwrap();
     assert_eq!(
         fs.open(Fid::ROOT, OpenMode::WriteExclusive).await,
         Err(ErrorCode::NoAccess)
     );
 
     // Non-exclusive writers coexist, but block WriteExclusive until all clunk.
-    fs.walk(Fid::ROOT, Fid(2), &tape_path).await.unwrap();
-    fs.walk(Fid::ROOT, Fid(3), &tape_path).await.unwrap();
-    fs.walk(Fid::ROOT, Fid(4), &tape_path).await.unwrap();
-    fs.open(Fid(2), OpenMode::Write).await.unwrap();
-    fs.open(Fid(3), OpenMode::ReadWrite).await.unwrap();
+    fs.walk(Fid::ROOT, Fid::new(2), &tape_path).await.unwrap();
+    fs.walk(Fid::ROOT, Fid::new(3), &tape_path).await.unwrap();
+    fs.walk(Fid::ROOT, Fid::new(4), &tape_path).await.unwrap();
+    fs.open(Fid::new(2), OpenMode::Write).await.unwrap();
+    fs.open(Fid::new(3), OpenMode::ReadWrite).await.unwrap();
     assert_eq!(
-        fs.open(Fid(4), OpenMode::WriteExclusive).await,
+        fs.open(Fid::new(4), OpenMode::WriteExclusive).await,
         Err(ErrorCode::NoAccess)
     );
-    fs.clunk(Fid(2)).await.unwrap();
+    fs.clunk(Fid::new(2)).await.unwrap();
     assert_eq!(
-        fs.open(Fid(4), OpenMode::WriteExclusive).await,
+        fs.open(Fid::new(4), OpenMode::WriteExclusive).await,
         Err(ErrorCode::NoAccess)
     );
-    fs.clunk(Fid(3)).await.unwrap();
+    fs.clunk(Fid::new(3)).await.unwrap();
 
     // Failed backing open must not leak a lease.
     backing.set_fail_open(true);
     assert_eq!(
-        fs.open(Fid(4), OpenMode::WriteExclusive).await,
+        fs.open(Fid::new(4), OpenMode::WriteExclusive).await,
         Err(ErrorCode::Io)
     );
     backing.set_fail_open(false);
 
     // Acquiring WriteExclusive blocks bound aliases, projected mounts, and non-canonical walks.
-    fs.open(Fid(4), OpenMode::WriteExclusive).await.unwrap();
+    fs.open(Fid::new(4), OpenMode::WriteExclusive).await.unwrap();
 
-    fs.walk(Fid::ROOT, Fid(5), &alias_path).await.unwrap();
+    fs.walk(Fid::ROOT, Fid::new(5), &alias_path).await.unwrap();
     assert_eq!(
-        fs.open(Fid(5), OpenMode::WriteExclusive).await,
+        fs.open(Fid::new(5), OpenMode::WriteExclusive).await,
         Err(ErrorCode::NoAccess)
     );
-    fs.clunk(Fid(5)).await.unwrap();
+    fs.clunk(Fid::new(5)).await.unwrap();
 
     projected_fs
-        .walk(Fid::ROOT, Fid(6), &projected_path)
+        .walk(Fid::ROOT, Fid::new(6), &projected_path)
         .await
         .unwrap();
     assert_eq!(
-        projected_fs.open(Fid(6), OpenMode::Write).await,
+        projected_fs.open(Fid::new(6), OpenMode::Write).await,
         Err(ErrorCode::NoAccess)
     );
-    projected_fs.clunk(Fid(6)).await.unwrap();
+    projected_fs.clunk(Fid::new(6)).await.unwrap();
 
-    fs.walk(Fid::ROOT, Fid(7), &non_canonical_path)
+    fs.walk(Fid::ROOT, Fid::new(7), &non_canonical_path)
         .await
         .unwrap();
     assert_eq!(
-        fs.open(Fid(7), OpenMode::ReadWrite).await,
+        fs.open(Fid::new(7), OpenMode::ReadWrite).await,
         Err(ErrorCode::NoAccess)
     );
-    fs.clunk(Fid(7)).await.unwrap();
+    fs.clunk(Fid::new(7)).await.unwrap();
 
-    fs.clunk(Fid(4)).await.unwrap();
+    fs.clunk(Fid::new(4)).await.unwrap();
 
     // After clunk, projected alias can acquire WriteExclusive cleanly.
     projected_fs
-        .walk(Fid::ROOT, Fid(8), &projected_path)
+        .walk(Fid::ROOT, Fid::new(8), &projected_path)
         .await
         .unwrap();
     projected_fs
-        .open(Fid(8), OpenMode::WriteExclusive)
+        .open(Fid::new(8), OpenMode::WriteExclusive)
         .await
         .unwrap();
-    projected_fs.clunk(Fid(8)).await.unwrap();
+    projected_fs.clunk(Fid::new(8)).await.unwrap();
 }

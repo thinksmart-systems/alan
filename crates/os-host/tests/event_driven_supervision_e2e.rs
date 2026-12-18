@@ -253,7 +253,7 @@ async fn live_service_manager_restart_recovery_is_event_driven_not_polled() {
         transport
             .call(Request::Walk {
                 fid: Fid::ROOT,
-                newfid: Fid(201),
+                newfid: Fid::new(201),
                 names: vec!["mnt".into(), "package".into(), "status".into()],
             })
             .await,
@@ -324,11 +324,11 @@ async fn live_service_manager_restart_recovery_is_event_driven_not_polled() {
 
     // Pre-restart fids are rejected; fresh walks bind to the rebound generation.
     assert_eq!(
-        transport.call(Request::Stat { fid: Fid(201) }).await,
+        transport.call(Request::Stat { fid: Fid::new(201) }).await,
         Err(ErrorCode::Io)
     );
     assert_eq!(
-        transport.call(Request::Clunk { fid: Fid(201) }).await,
+        transport.call(Request::Clunk { fid: Fid::new(201) }).await,
         Err(ErrorCode::Io)
     );
     assert!(shell.cat("/mnt/package/status").await.is_ok());
@@ -399,7 +399,7 @@ impl ProcessRunner for HoldingRunner {
 }
 
 async fn commit_process(procfs: &ProcFs, namespace: &Namespace, link_parent: bool) -> Pid {
-    let fid = Fid(1);
+    let fid = Fid::new(1);
     procfs
         .walk(Fid::ROOT, fid, &["clone".to_string()])
         .await
@@ -425,13 +425,17 @@ async fn commit_process(procfs: &ProcFs, namespace: &Namespace, link_parent: boo
         .await
         .expect("write exec spec");
     procfs.clunk(fid).await.expect("commit /proc/clone");
-    Pid(allocated)
+    Pid::new(allocated)
 }
 
 async fn cancel_process(procfs: &ProcFs, pid: Pid) {
-    let fid = Fid(2);
+    let fid = Fid::new(2);
     procfs
-        .walk(Fid::ROOT, fid, &[pid.0.to_string(), "ctl".to_string()])
+        .walk(
+            Fid::ROOT,
+            fid,
+            &[pid.as_u64().to_string(), "ctl".to_string()],
+        )
         .await
         .expect("walk /proc/<pid>/ctl");
     procfs
@@ -491,16 +495,16 @@ async fn link_parent_cascade_closes_child_wait_and_spares_detached_sibling() {
     wait_view
         .walk(
             Fid::ROOT,
-            Fid(3),
-            &[linked.0.to_string(), "wait".to_string()],
+            Fid::new(3),
+            &[linked.as_u64().to_string(), "wait".to_string()],
         )
         .await
         .expect("walk linked child /proc/<pid>/wait");
     wait_view
-        .open(Fid(3), OpenMode::Read)
+        .open(Fid::new(3), OpenMode::Read)
         .await
         .expect("open linked child /proc/<pid>/wait");
-    let wait_task = tokio::spawn(async move { wait_view.read(Fid(3), 0, 4096).await });
+    let wait_task = tokio::spawn(async move { wait_view.read(Fid::new(3), 0, 4096).await });
 
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
@@ -518,7 +522,7 @@ async fn link_parent_cascade_closes_child_wait_and_spares_detached_sibling() {
         .expect("wait reader task panicked")
         .expect("wait stream read failed");
     let record = parse_wait_record(&bytes);
-    assert_eq!(record.pid, linked.0);
+    assert_eq!(record.pid, linked.as_u64());
     assert_eq!(record.status, "exited");
     assert_eq!(record.exit_code, CANCELLED_EXIT_CODE);
     assert_eq!(record.reason, ExitReason::Cancelled);
@@ -528,13 +532,13 @@ async fn link_parent_cascade_closes_child_wait_and_spares_detached_sibling() {
     post_view
         .walk(
             Fid::ROOT,
-            Fid(4),
-            &[linked.0.to_string(), "wait".to_string()],
+            Fid::new(4),
+            &[linked.as_u64().to_string(), "wait".to_string()],
         )
         .await
         .unwrap();
-    post_view.open(Fid(4), OpenMode::Read).await.unwrap();
-    let direct = post_view.read(Fid(4), 0, 4096).await.unwrap();
+    post_view.open(Fid::new(4), OpenMode::Read).await.unwrap();
+    let direct = post_view.read(Fid::new(4), 0, 4096).await.unwrap();
     assert_eq!(parse_wait_record(&direct), record);
 
     // A write open on the read-only wait stream is refused at dial time.
@@ -542,13 +546,13 @@ async fn link_parent_cascade_closes_child_wait_and_spares_detached_sibling() {
     read_only_view
         .walk(
             Fid::ROOT,
-            Fid(5),
-            &[linked.0.to_string(), "wait".to_string()],
+            Fid::new(5),
+            &[linked.as_u64().to_string(), "wait".to_string()],
         )
         .await
         .unwrap();
     assert!(matches!(
-        read_only_view.open(Fid(5), OpenMode::Write).await,
+        read_only_view.open(Fid::new(5), OpenMode::Write).await,
         Err(ErrorCode::NoAccess)
     ));
 

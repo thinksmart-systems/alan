@@ -509,7 +509,7 @@ mod tests {
             &transport,
             Request::Walk {
                 fid: Fid::ROOT,
-                newfid: Fid(1),
+                newfid: Fid::new(1),
                 names: vec!["requests".into(), "clone".into()],
             },
         )
@@ -519,7 +519,7 @@ mod tests {
             call(
                 &transport,
                 Request::Open {
-                    fid: Fid(1),
+                    fid: Fid::new(1),
                     mode: OpenMode::ReadWrite,
                 },
             )
@@ -547,7 +547,7 @@ mod tests {
             &global,
             Request::Walk {
                 fid: Fid::ROOT,
-                newfid: Fid(1),
+                newfid: Fid::new(1),
                 names: vec!["requests".into(), request_id.clone(), "status".into()],
             },
         )
@@ -557,7 +557,7 @@ mod tests {
             call(
                 &global,
                 Request::Open {
-                    fid: Fid(1),
+                    fid: Fid::new(1),
                     mode: OpenMode::Write,
                 },
             )
@@ -570,7 +570,7 @@ mod tests {
             &owner,
             Request::Walk {
                 fid: Fid::ROOT,
-                newfid: Fid(2),
+                newfid: Fid::new(2),
                 names: vec!["requests".into(), request_id.clone(), "status".into()],
             },
         )
@@ -579,7 +579,7 @@ mod tests {
         call(
             &owner,
             Request::Open {
-                fid: Fid(2),
+                fid: Fid::new(2),
                 mode: OpenMode::Write,
             },
         )
@@ -588,7 +588,7 @@ mod tests {
         call(
             &owner,
             Request::Write {
-                fid: Fid(2),
+                fid: Fid::new(2),
                 offset: 0,
                 data: b"approved\n".to_vec(),
             },
@@ -596,7 +596,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            call(&owner, Request::Clunk { fid: Fid(2) }).await,
+            call(&owner, Request::Clunk { fid: Fid::new(2) }).await,
             Err(ErrorCode::BadRequest),
             "requesters may never approve their own Host Mount"
         );
@@ -609,7 +609,7 @@ mod tests {
             &owner,
             Request::Walk {
                 fid: Fid::ROOT,
-                newfid: Fid(3),
+                newfid: Fid::new(3),
                 names: vec!["requests".into(), request_id.clone(), "status".into()],
             },
         )
@@ -618,7 +618,7 @@ mod tests {
         call(
             &owner,
             Request::Open {
-                fid: Fid(3),
+                fid: Fid::new(3),
                 mode: OpenMode::Write,
             },
         )
@@ -627,14 +627,16 @@ mod tests {
         call(
             &owner,
             Request::Write {
-                fid: Fid(3),
+                fid: Fid::new(3),
                 offset: 0,
                 data: b"cancelled\n".to_vec(),
             },
         )
         .await
         .unwrap();
-        call(&owner, Request::Clunk { fid: Fid(3) }).await.unwrap();
+        call(&owner, Request::Clunk { fid: Fid::new(3) })
+            .await
+            .unwrap();
         assert_eq!(
             service.request_snapshot(&request_id).unwrap().status,
             crate::host_mount::HostMountStatus::Cancelled
@@ -649,7 +651,7 @@ mod tests {
             &transport,
             Request::Walk {
                 fid: Fid::ROOT,
-                newfid: Fid(1),
+                newfid: Fid::new(1),
                 names: vec!["requests".into(), "clone".into()],
             },
         )
@@ -658,7 +660,7 @@ mod tests {
         call(
             &transport,
             Request::Open {
-                fid: Fid(1),
+                fid: Fid::new(1),
                 mode: OpenMode::ReadWrite,
             },
         )
@@ -667,7 +669,7 @@ mod tests {
         let request_id = match call(
             &transport,
             Request::Read {
-                fid: Fid(1),
+                fid: Fid::new(1),
                 offset: 0,
                 count: 128,
             },
@@ -682,7 +684,7 @@ mod tests {
         call(
             &transport,
             Request::Write {
-                fid: Fid(1),
+                fid: Fid::new(1),
                 offset: 0,
                 data: document.to_vec(),
             },
@@ -690,7 +692,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            call(&transport, Request::Clunk { fid: Fid(1) }).await,
+            call(&transport, Request::Clunk { fid: Fid::new(1) }).await,
             Err(ErrorCode::BadRequest)
         );
         assert!(!service.has_request(&request_id));
@@ -710,7 +712,7 @@ mod tests {
         {
             let service = HostMountService::unavailable();
             let transport = InProcessTransport::new(service.file_server_for_process(7));
-            let fid = Fid(index as u64 + 1);
+            let fid = Fid::new(index as u64 + 1);
             call(
                 &transport,
                 Request::Walk {
@@ -762,7 +764,7 @@ mod tests {
             &owner,
             Request::Walk {
                 fid: Fid::ROOT,
-                newfid: Fid(1),
+                newfid: Fid::new(1),
                 names: vec!["requests".into(), "clone".into()],
             },
         )
@@ -771,7 +773,7 @@ mod tests {
         call(
             &owner,
             Request::Open {
-                fid: Fid(1),
+                fid: Fid::new(1),
                 mode: OpenMode::ReadWrite,
             },
         )
@@ -780,7 +782,7 @@ mod tests {
         let request_id = match call(
             &owner,
             Request::Read {
-                fid: Fid(1),
+                fid: Fid::new(1),
                 offset: 0,
                 count: 128,
             },
@@ -794,7 +796,7 @@ mod tests {
         call(
             &owner,
             Request::Write {
-                fid: Fid(1),
+                fid: Fid::new(1),
                 offset: 0,
                 data: br#"{"namespace_path":"/mnt/project","access":"read_only","reason":"read"}"#
                     .to_vec(),
@@ -802,7 +804,9 @@ mod tests {
         )
         .await
         .unwrap();
-        call(&owner, Request::Clunk { fid: Fid(1) }).await.unwrap();
+        call(&owner, Request::Clunk { fid: Fid::new(1) })
+            .await
+            .unwrap();
 
         let other = InProcessTransport::new(service.file_server_for_process(8));
         let shell = alan_shell::Shell::new(other);
@@ -836,7 +840,7 @@ mod tests {
             &transport,
             Request::Walk {
                 fid: Fid::ROOT,
-                newfid: Fid(1),
+                newfid: Fid::new(1),
                 names: vec!["requests".into(), "clone".into()],
             },
         )
@@ -845,7 +849,7 @@ mod tests {
         call(
             &transport,
             Request::Open {
-                fid: Fid(1),
+                fid: Fid::new(1),
                 mode: OpenMode::ReadWrite,
             },
         )
@@ -854,7 +858,7 @@ mod tests {
         let request_id = match call(
             &transport,
             Request::Read {
-                fid: Fid(1),
+                fid: Fid::new(1),
                 offset: 0,
                 count: 128,
             },
@@ -869,14 +873,14 @@ mod tests {
         call(
             &transport,
             Request::Write {
-                fid: Fid(1),
+                fid: Fid::new(1),
                 offset: 0,
                 data: document.to_vec(),
             },
         )
         .await
         .unwrap();
-        call(&transport, Request::Clunk { fid: Fid(1) })
+        call(&transport, Request::Clunk { fid: Fid::new(1) })
             .await
             .unwrap();
 

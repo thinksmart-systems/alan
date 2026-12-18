@@ -33,9 +33,9 @@ impl ApClient {
     fn alloc_fid(&self) -> Fid {
         let raw = self.next_fid.fetch_add(1, Ordering::Relaxed);
         if raw == 0 {
-            Fid(self.next_fid.fetch_add(1, Ordering::Relaxed))
+            Fid::new(self.next_fid.fetch_add(1, Ordering::Relaxed))
         } else {
-            Fid(raw)
+            Fid::new(raw)
         }
     }
 
@@ -227,7 +227,7 @@ impl ApTail {
             .server
             .read(self.fid, self.offset, max_bytes)
             .await
-            .map_err(|code| anyhow::anyhow!("read stream fid {}: {code}", self.fid.0))?;
+            .map_err(|code| anyhow::anyhow!("read stream fid {}: {code}", self.fid.as_u64()))?;
         self.offset += chunk.len() as u64;
         Ok(chunk)
     }

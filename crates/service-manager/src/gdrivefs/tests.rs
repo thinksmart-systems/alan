@@ -39,7 +39,7 @@ fn sample_meta(id: &str, name: &str, mime_type: &str, parents: Vec<&str>) -> Dri
 static NEXT_TEST_FID: AtomicU64 = AtomicU64::new(100);
 
 fn next_fid() -> Fid {
-    Fid(NEXT_TEST_FID.fetch_add(1, Ordering::Relaxed))
+    Fid::new(NEXT_TEST_FID.fetch_add(1, Ordering::Relaxed))
 }
 
 async fn walk_path(fs: &dyn FileServer, path: &str) -> Result<Fid, ErrorCode> {
@@ -218,7 +218,7 @@ async fn workspace_export_above_10mb_fails_explicitly() {
     );
     let gdrive = Arc::new(GdriveFs::new(backend));
 
-    let fid = Fid(1);
+    let fid = Fid::new(1);
     gdrive
         .walk(
             Fid::ROOT,
@@ -235,7 +235,7 @@ async fn workspace_export_above_10mb_fails_explicitly() {
     assert_eq!(gdrive.stat(fid).await.unwrap_err(), ErrorCode::BadRequest);
     gdrive.clunk(fid).await.unwrap();
 
-    let status_fid = Fid(2);
+    let status_fid = Fid::new(2);
     gdrive
         .walk(Fid::ROOT, status_fid, &["status".into()])
         .await
@@ -267,7 +267,7 @@ async fn binary_range_reads_verify_revision_and_etag() {
     );
     let gdrive = Arc::new(GdriveFs::new(backend.clone()));
 
-    let fid = Fid(10);
+    let fid = Fid::new(10);
     gdrive
         .walk(
             Fid::ROOT,

@@ -455,7 +455,7 @@ async fn parent_owned_child_launch_sets_link_parent_and_cascades_while_detached_
         )]),
         link_parent: false,
     };
-    let fid = alan_ap::Fid(777);
+    let fid = alan_ap::Fid::new(777);
     alan_ap::FileServer::walk(&bootstrap, alan_ap::Fid::ROOT, fid, &["clone".to_string()])
         .await
         .unwrap();
@@ -472,9 +472,9 @@ async fn parent_owned_child_launch_sets_link_parent_and_cascades_while_detached_
     .unwrap();
     alan_ap::FileServer::clunk(&bootstrap, fid).await.unwrap();
 
-    // Bind parent's /proc view so clones record parent = Pid(1).
+    // Bind parent's /proc view so clones record parent = Pid::new(1).
     let parent_procfs = procfs.for_spawner(
-        Some(Pid(1)),
+        Some(Pid::new(1)),
         parent_ns.clone(),
         Credentials::user("root-agent"),
     );
@@ -513,7 +513,7 @@ async fn parent_owned_child_launch_sets_link_parent_and_cascades_while_detached_
     .spawn()
     .await
     .unwrap();
-    let linked_pid = Pid(linked_child_pid.parse().unwrap());
+    let linked_pid = Pid::new(linked_child_pid.parse().unwrap());
     agent_root
         .bind_process(linked_child_pid.clone(), Arc::new(AgentFs::new()))
         .await;
@@ -529,7 +529,7 @@ async fn parent_owned_child_launch_sets_link_parent_and_cascades_while_detached_
         )
         .await
         .unwrap();
-    let detached_pid = Pid(detached_pid_str.parse().unwrap());
+    let detached_pid = Pid::new(detached_pid_str.parse().unwrap());
 
     // Wait until runner recorded both invocations.
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -571,7 +571,7 @@ async fn parent_owned_child_launch_sets_link_parent_and_cascades_while_detached_
         .expect("linked child /proc/<pid>/wait must fire on parent cancel")
         .unwrap()
         .unwrap();
-    assert_eq!(wait_event.pid, linked_pid.0);
+    assert_eq!(wait_event.pid, linked_pid.as_u64());
     assert_eq!(wait_event.status, "exited");
     assert_eq!(wait_event.exit_code, alan_kernel::CANCELLED_EXIT_CODE);
     assert_eq!(wait_event.reason, "cancelled");
@@ -690,7 +690,7 @@ async fn delegated_skill_child_launch_through_proc_clone_with_role_mounts_and_mu
         )]),
         link_parent: false,
     };
-    let fid = alan_ap::Fid(778);
+    let fid = alan_ap::Fid::new(778);
     alan_ap::FileServer::walk(&bootstrap, alan_ap::Fid::ROOT, fid, &["clone".to_string()])
         .await
         .unwrap();
@@ -708,7 +708,7 @@ async fn delegated_skill_child_launch_through_proc_clone_with_role_mounts_and_mu
     alan_ap::FileServer::clunk(&bootstrap, fid).await.unwrap();
 
     let parent_procfs = procfs.for_spawner(
-        Some(Pid(1)),
+        Some(Pid::new(1)),
         parent_ns.clone(),
         Credentials::user("root-agent"),
     );
@@ -821,7 +821,7 @@ async fn delegated_skill_child_launch_through_proc_clone_with_role_mounts_and_mu
     .spawn()
     .await
     .expect("delegated skill launch through /proc/clone must succeed with role mounts and multi-grant host_mounts");
-    let child_pid = Pid(child_pid_str.parse().unwrap());
+    let child_pid = Pid::new(child_pid_str.parse().unwrap());
     assert_eq!(
         decision.expect("delegated capability decision").recovery,
         alan_agent_protocol::DelegatedCapabilityRecovery::Satisfied

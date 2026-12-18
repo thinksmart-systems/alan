@@ -516,10 +516,10 @@ mod tests {
         use alan_ap::{Fid, FileKind, FileServer, InProcessTransport, reference::MemFs};
         use std::sync::Arc;
         let fs = Arc::new(MemFs::writable());
-        fs.create(Fid::ROOT, Fid(99201), "events", FileKind::File)
+        fs.create(Fid::ROOT, Fid::new(99201), "events", FileKind::File)
             .await
             .unwrap();
-        fs.clunk(Fid(99201)).await.unwrap();
+        fs.clunk(Fid::new(99201)).await.unwrap();
         let shell = alan_shell::Shell::new(InProcessTransport::new(fs.clone()));
         let other =
             r#"{"type":"input_completed","submission_ids":["different"],"status":"completed"}"#;
@@ -527,10 +527,10 @@ mod tests {
         let data = format!("{}\n{other}\n{mine}\n", "x".repeat(4096 * 17 - 100));
         shell.write("/events", data.as_bytes()).await.unwrap();
         let tail = shell.tail("/events").await.unwrap();
-        fs.walk(Fid::ROOT, Fid(99202), &["events".into()])
+        fs.walk(Fid::ROOT, Fid::new(99202), &["events".into()])
             .await
             .unwrap();
-        fs.remove(Fid(99202)).await.unwrap();
+        fs.remove(Fid::new(99202)).await.unwrap();
         assert!(shell.cat("/events").await.is_err());
         assert_eq!(
             wait_for_input(tail, "mine").await,

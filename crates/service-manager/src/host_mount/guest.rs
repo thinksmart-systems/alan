@@ -69,7 +69,7 @@ impl HostMountService {
             "/agent/self",
             InProcessTransport::new(Arc::new(MemFs::with_read_only_file(
                 "pid",
-                format!("{}\n", pid.0),
+                format!("{}\n", pid.as_u64()),
             ))),
             Access::ReadOnly,
         );

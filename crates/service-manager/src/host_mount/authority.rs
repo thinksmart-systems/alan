@@ -91,7 +91,7 @@ impl HostMountService {
             "grant_direct",
             &id,
             "host-delegation".to_string(),
-            vec![pid.0],
+            vec![pid.as_u64()],
         );
         drop(state);
         self.bump_generation();
@@ -100,7 +100,7 @@ impl HostMountService {
                 "type": "grant_activated",
                 "grant_id": id,
             }),
-            &[pid.0],
+            &[pid.as_u64()],
         );
         Ok(record)
     }
@@ -116,7 +116,7 @@ impl ToolExecutionAuthority for HostMountService {
                 grant
                     .projections
                     .iter()
-                    .filter(move |p| grant.public.active && p.pid.0 == pid)
+                    .filter(move |p| grant.public.active && p.pid.as_u64() == pid)
                     .map(move |p| (id, &p.namespace_path, p.access))
             })
             .collect::<Vec<_>>();
@@ -134,7 +134,7 @@ impl ToolExecutionAuthority for HostMountService {
         let Ok(state) = self.state.lock() else {
             return Vec::new();
         };
-        let pid = Pid(pid);
+        let pid = Pid::new(pid);
         state
             .grants
             .values()
@@ -153,7 +153,7 @@ impl ToolExecutionAuthority for HostMountService {
         let Ok(state) = self.state.lock() else {
             return Vec::new();
         };
-        let pid = Pid(pid);
+        let pid = Pid::new(pid);
         let mut roots = state
             .grants
             .values()
@@ -176,7 +176,7 @@ impl ToolExecutionAuthority for HostMountService {
         pid: u64,
         mut binding: ToolExecutionBinding,
     ) -> Result<ToolExecutionBinding> {
-        let pid = Pid(pid);
+        let pid = Pid::new(pid);
         let requested_namespace_cwd = binding.namespace_cwd.clone();
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut cwd_grants = Vec::new();

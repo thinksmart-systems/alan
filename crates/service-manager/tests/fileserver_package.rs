@@ -428,7 +428,7 @@ async fn confined_fileserver_lifecycle_enforces_clunk_atomicity_mounts_and_confi
 
     // Partial write on ReadWrite ctl does NOT commit until clunk!
     let rw_mount_fs = MountFs::from_live_namespace(rw_live.clone());
-    let ctl_fid = Fid(101);
+    let ctl_fid = Fid::new(101);
     rw_mount_fs
         .walk(
             Fid::ROOT,
@@ -470,7 +470,7 @@ async fn confined_fileserver_lifecycle_enforces_clunk_atomicity_mounts_and_confi
     let events_raw = String::from_utf8(rw_shell.cat("/mnt/extfs/events").await.unwrap()).unwrap();
     assert!(events_raw.contains("first-item"), "{events_raw}");
 
-    let stream_fid = Fid(102);
+    let stream_fid = Fid::new(102);
     rw_mount_fs
         .walk(
             Fid::ROOT,
@@ -483,7 +483,7 @@ async fn confined_fileserver_lifecycle_enforces_clunk_atomicity_mounts_and_confi
     let initial_len = rw_mount_fs.stat(stream_fid).await.unwrap().length;
     assert_eq!(initial_len as usize, events_raw.len());
     let reader_mount = Arc::new(MountFs::from_live_namespace(rw_live.clone()));
-    let reader_fid = Fid(103);
+    let reader_fid = Fid::new(103);
     reader_mount
         .walk(
             Fid::ROOT,

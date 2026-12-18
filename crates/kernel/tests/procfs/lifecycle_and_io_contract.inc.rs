@@ -106,7 +106,7 @@ impl ProcessRunner for EchoRunner {
         let Ok(resolved) = invocation.namespace.resolve(&invocation.exec.executable) else {
             return ProcessOutcome::exited(127, b"executable is not mounted\n".to_vec());
         };
-        let fid = Fid(50_000 + invocation.pid.0);
+        let fid = Fid::new(50_000 + invocation.pid.as_u64());
         let reachable = resolved
             .call(Request::Walk {
                 fid: Fid::ROOT,
@@ -334,7 +334,7 @@ impl CaptureRunner {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        panic!("runner did not receive invocation for pid {}", pid.0);
+        panic!("runner did not receive invocation for pid {}", pid.as_u64());
     }
 }
 
@@ -349,7 +349,7 @@ impl ProcessRunner for CaptureRunner {
 #[tokio::test]
 async fn empty_proc_lists_only_clone() {
     let fs = proc();
-    let listing = read_at(&fs, &[], Fid(1)).await.unwrap();
+    let listing = read_at(&fs, &[], Fid::new(1)).await.unwrap();
     let text = String::from_utf8(listing).unwrap();
     assert_eq!(text.lines().collect::<Vec<_>>(), vec!["clone"]);
 }
@@ -359,15 +359,15 @@ async fn spawn_via_clone_open_write_clunk_makes_a_public_process() {
     let fs = proc();
 
     // open /proc/clone → the pending pid is returned by reading the clone fid.
-    fs.walk(Fid::ROOT, Fid(10), &["clone".to_string()])
+    fs.walk(Fid::ROOT, Fid::new(10), &["clone".to_string()])
         .await
         .unwrap();
-    fs.open(Fid(10), OpenMode::ReadWrite).await.unwrap();
-    let pid_name = String::from_utf8(fs.read(Fid(10), 0, 64).await.unwrap()).unwrap();
+    fs.open(Fid::new(10), OpenMode::ReadWrite).await.unwrap();
+    let pid_name = String::from_utf8(fs.read(Fid::new(10), 0, 64).await.unwrap()).unwrap();
     assert!(!pid_name.is_empty());
 
     // The pending slot is not yet visible in public /proc.
-    let before = String::from_utf8(read_at(&fs, &[], Fid(11)).await.unwrap()).unwrap();
+    let before = String::from_utf8(read_at(&fs, &[], Fid::new(11)).await.unwrap()).unwrap();
     assert!(
         !before.lines().any(|l| l == pid_name),
         "pending slot is fid-private"
@@ -375,31 +375,31 @@ async fn spawn_via_clone_open_write_clunk_makes_a_public_process() {
 
     // Write the exec spec (commit-on-clunk) and clunk to start.
     fs.write(
-        Fid(10),
+        Fid::new(10),
         0,
         br#"{"executable":"/bin/agent","args":[],"namespace":{"generation": 0,"mounts":[]}}"#,
     )
         .await
         .unwrap();
-    assert_eq!(fs.clunk(Fid(10)).await, Ok(()));
+    assert_eq!(fs.clunk(Fid::new(10)).await, Ok(()));
 
     // Now /proc/<pid> is public and its status reads "running".
-    let after = String::from_utf8(read_at(&fs, &[], Fid(12)).await.unwrap()).unwrap();
+    let after = String::from_utf8(read_at(&fs, &[], Fid::new(12)).await.unwrap()).unwrap();
     assert!(
         after.lines().any(|l| l == pid_name),
         "committed process is public: {after:?}"
     );
 
     let status =
-        String::from_utf8(read_at(&fs, &[&pid_name, "status"], Fid(13)).await.unwrap()).unwrap();
+        String::from_utf8(read_at(&fs, &[&pid_name, "status"], Fid::new(13)).await.unwrap()).unwrap();
     assert_eq!(status.trim(), "running");
 }
 
 #[tokio::test]
 async fn process_input_commits_one_framed_unit_on_clunk() {
     let fs = proc();
-    let pid = spawn(&fs, Fid(10)).await;
-    let input_fid = Fid(11);
+    let pid = spawn(&fs, Fid::new(10)).await;
+    let input_fid = Fid::new(11);
     fs.walk(
         Fid::ROOT,
         input_fid,
@@ -414,7 +414,7 @@ async fn process_input_commits_one_framed_unit_on_clunk() {
     fs.clunk(input_fid).await.unwrap();
 
     assert_eq!(
-        read_at(&fs, &[&pid, "io", "input"], Fid(12)).await.unwrap(),
+        read_at(&fs, &[&pid, "io", "input"], Fid::new(12)).await.unwrap(),
         b"11\nhello world"
     );
 }
@@ -422,8 +422,8 @@ async fn process_input_commits_one_framed_unit_on_clunk() {
 #[tokio::test]
 async fn failed_oversize_process_input_is_not_committed_on_clunk() {
     let fs = proc();
-    let pid = spawn(&fs, Fid(10)).await;
-    let input_fid = Fid(11);
+    let pid = spawn(&fs, Fid::new(10)).await;
+    let input_fid = Fid::new(11);
     fs.walk(
         Fid::ROOT,
         input_fid,
@@ -442,7 +442,7 @@ async fn failed_oversize_process_input_is_not_committed_on_clunk() {
     assert!(
         tokio::time::timeout(
             std::time::Duration::from_millis(20),
-            read_at(&fs, &[&pid, "io", "input"], Fid(12)),
+            read_at(&fs, &[&pid, "io", "input"], Fid::new(12)),
         )
         .await
         .is_err(),
@@ -454,8 +454,8 @@ async fn failed_oversize_process_input_is_not_committed_on_clunk() {
 async fn child_namespace_rebinds_proc_clone_to_the_child_spawn_context() {
     let runner = Arc::new(CaptureRunner::new());
     let fs = ProcFs::new().with_runner(runner.clone());
-    let parent = spawn(&fs, Fid(10)).await;
-    let parent_pid = Pid(parent.parse::<u64>().unwrap());
+    let parent = spawn(&fs, Fid::new(10)).await;
+    let parent_pid = Pid::new(parent.parse::<u64>().unwrap());
 
     let mut namespace = Namespace::new();
     namespace.mount(
@@ -470,11 +470,11 @@ async fn child_namespace_rebinds_proc_clone_to_the_child_spawn_context() {
     let spawner = fs.for_spawner(Some(parent_pid), namespace, Credentials::user("alan"));
     let child = spawn_with_mounts(
         &spawner,
-        Fid(20),
+        Fid::new(20),
         serde_json::json!([{"path": "/proc", "access": "rw"}]),
     )
     .await;
-    let child_pid = Pid(child.parse::<u64>().unwrap());
+    let child_pid = Pid::new(child.parse::<u64>().unwrap());
     let child_invocation = runner.wait_for(child_pid).await;
     let proc_clone = child_invocation
         .namespace
@@ -484,21 +484,21 @@ async fn child_namespace_rebinds_proc_clone_to_the_child_spawn_context() {
     proc_clone
         .call(Request::Walk {
             fid: Fid::ROOT,
-            newfid: Fid(30),
+            newfid: Fid::new(30),
             names: proc_clone.rel.clone(),
         })
         .await
         .unwrap();
     proc_clone
         .call(Request::Open {
-            fid: Fid(30),
+            fid: Fid::new(30),
             mode: OpenMode::ReadWrite,
         })
         .await
         .unwrap();
     let grandchild = match proc_clone
         .call(Request::Read {
-            fid: Fid(30),
+            fid: Fid::new(30),
             offset: 0,
             count: 64,
         })
@@ -510,19 +510,19 @@ async fn child_namespace_rebinds_proc_clone_to_the_child_spawn_context() {
     };
     proc_clone
         .call(Request::Write {
-            fid: Fid(30),
+            fid: Fid::new(30),
             offset: 0,
             data: br#"{"executable":"/bin/grandchild","args":[],"namespace":{"generation": 0,"mounts":[{"path":"/proc","access":"rw"}]}}"#.to_vec(),
         })
         .await
         .unwrap();
     proc_clone
-        .call(Request::Clunk { fid: Fid(30) })
+        .call(Request::Clunk { fid: Fid::new(30) })
         .await
         .unwrap();
 
     let recorded_parent = String::from_utf8(
-        read_at(&fs, &[&grandchild, "parent"], Fid(31))
+        read_at(&fs, &[&grandchild, "parent"], Fid::new(31))
             .await
             .unwrap(),
     )
@@ -536,9 +536,9 @@ async fn child_namespace_rebinds_proc_clone_to_the_child_spawn_context() {
 #[tokio::test]
 async fn late_io_event_subscribers_replay_existing_events() {
     let fs = proc();
-    let pid = spawn(&fs, Fid(10)).await;
+    let pid = spawn(&fs, Fid::new(10)).await;
 
-    let input_fid = Fid(11);
+    let input_fid = Fid::new(11);
     fs.walk(
         Fid::ROOT,
         input_fid,
@@ -550,7 +550,7 @@ async fn late_io_event_subscribers_replay_existing_events() {
     fs.write(input_fid, 0, b"early input").await.unwrap();
     fs.clunk(input_fid).await.unwrap();
 
-    let output_fid = Fid(12);
+    let output_fid = Fid::new(12);
     fs.walk(
         Fid::ROOT,
         output_fid,
@@ -578,9 +578,9 @@ async fn late_io_event_subscribers_replay_existing_events() {
 #[tokio::test]
 async fn process_event_replay_precedes_live_events_for_late_subscribers() {
     let fs = proc();
-    let pid = spawn(&fs, Fid(10)).await;
+    let pid = spawn(&fs, Fid::new(10)).await;
 
-    let output_fid = Fid(11);
+    let output_fid = Fid::new(11);
     fs.walk(
         Fid::ROOT,
         output_fid,
@@ -607,7 +607,7 @@ async fn process_event_replay_precedes_live_events_for_late_subscribers() {
     let live_fs = fs.clone();
     let live_pid = pid.clone();
     let live_write = tokio::spawn(async move {
-        let input_fid = Fid(12);
+        let input_fid = Fid::new(12);
         live_fs
             .walk(
                 Fid::ROOT,
@@ -645,8 +645,8 @@ async fn process_event_replay_precedes_live_events_for_late_subscribers() {
 #[tokio::test]
 async fn host_recorded_exit_publishes_terminal_status_event() {
     let fs = proc();
-    let pid = spawn(&fs, Fid(20)).await;
-    fs.record_exit(Pid(pid.parse().unwrap()), 0).await;
+    let pid = spawn(&fs, Fid::new(20)).await;
+    fs.record_exit(Pid::new(pid.parse().unwrap()), 0).await;
 
     let sink = Arc::new(RecordingProcessEventSink::default());
     fs.subscribe_process_events(&pid, sink.clone())
@@ -676,13 +676,13 @@ async fn host_recorded_exit_publishes_terminal_status_event() {
 async fn host_recorded_exit_aborts_active_runner_task() {
     let runner = Arc::new(DelayedOutputRunner::new("late runner output\n"));
     let fs = ProcFs::new().with_runner(runner.clone());
-    let pid = spawn(&fs, Fid(30)).await;
+    let pid = spawn(&fs, Fid::new(30)).await;
 
-    fs.record_exit(Pid(pid.parse().unwrap()), 124).await;
+    fs.record_exit(Pid::new(pid.parse().unwrap()), 124).await;
     runner.release();
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-    let output_fid = Fid(31);
+    let output_fid = Fid::new(31);
     fs.walk(
         Fid::ROOT,
         output_fid,
@@ -691,7 +691,7 @@ async fn host_recorded_exit_aborts_active_runner_task() {
     .await
     .unwrap();
     let output_stat = fs.stat(output_fid).await.unwrap();
-    let exit = String::from_utf8(read_at(&fs, &[&pid, "exit"], Fid(32)).await.unwrap()).unwrap();
+    let exit = String::from_utf8(read_at(&fs, &[&pid, "exit"], Fid::new(32)).await.unwrap()).unwrap();
     assert_eq!(output_stat.length, 0);
     assert_eq!(exit, "124");
 }
@@ -700,8 +700,8 @@ async fn host_recorded_exit_aborts_active_runner_task() {
 async fn delegated_proc_clone_mount_rebinds_to_the_child_spawn_context() {
     let runner = Arc::new(CaptureRunner::new());
     let fs = ProcFs::new().with_runner(runner.clone());
-    let parent = spawn(&fs, Fid(10)).await;
-    let parent_pid = Pid(parent.parse::<u64>().unwrap());
+    let parent = spawn(&fs, Fid::new(10)).await;
+    let parent_pid = Pid::new(parent.parse::<u64>().unwrap());
 
     let mut namespace = Namespace::new();
     namespace.mount(
@@ -716,11 +716,11 @@ async fn delegated_proc_clone_mount_rebinds_to_the_child_spawn_context() {
     let spawner = fs.for_spawner(Some(parent_pid), namespace, Credentials::user("alan"));
     let child = spawn_with_mounts(
         &spawner,
-        Fid(20),
+        Fid::new(20),
         serde_json::json!([{"path": "/proc/clone", "access": "rw"}]),
     )
     .await;
-    let child_pid = Pid(child.parse::<u64>().unwrap());
+    let child_pid = Pid::new(child.parse::<u64>().unwrap());
     let child_invocation = runner.wait_for(child_pid).await;
     assert!(
         child_invocation.namespace.resolve("/proc").is_err(),
@@ -734,21 +734,21 @@ async fn delegated_proc_clone_mount_rebinds_to_the_child_spawn_context() {
     proc_clone
         .call(Request::Walk {
             fid: Fid::ROOT,
-            newfid: Fid(40),
+            newfid: Fid::new(40),
             names: proc_clone.rel.clone(),
         })
         .await
         .unwrap();
     proc_clone
         .call(Request::Open {
-            fid: Fid(40),
+            fid: Fid::new(40),
             mode: OpenMode::ReadWrite,
         })
         .await
         .unwrap();
     let grandchild = match proc_clone
         .call(Request::Read {
-            fid: Fid(40),
+            fid: Fid::new(40),
             offset: 0,
             count: 64,
         })
@@ -760,19 +760,19 @@ async fn delegated_proc_clone_mount_rebinds_to_the_child_spawn_context() {
     };
     proc_clone
         .call(Request::Write {
-            fid: Fid(40),
+            fid: Fid::new(40),
             offset: 0,
             data: br#"{"executable":"/bin/grandchild","args":[],"namespace":{"generation": 0,"mounts":[{"path":"/proc/clone","access":"rw"}]}}"#.to_vec(),
         })
         .await
         .unwrap();
     proc_clone
-        .call(Request::Clunk { fid: Fid(40) })
+        .call(Request::Clunk { fid: Fid::new(40) })
         .await
         .unwrap();
 
     let recorded_parent = String::from_utf8(
-        read_at(&fs, &[&grandchild, "parent"], Fid(41))
+        read_at(&fs, &[&grandchild, "parent"], Fid::new(41))
             .await
             .unwrap(),
     )
@@ -786,8 +786,8 @@ async fn delegated_proc_clone_mount_rebinds_to_the_child_spawn_context() {
 #[tokio::test]
 async fn delegated_proc_clone_root_open_allocates_a_pending_pid() {
     let fs = proc();
-    let parent = spawn(&fs, Fid(10)).await;
-    let parent_pid = Pid(parent.parse::<u64>().unwrap());
+    let parent = spawn(&fs, Fid::new(10)).await;
+    let parent_pid = Pid::new(parent.parse::<u64>().unwrap());
     let proc_clone = fs.clone_file_for_spawner(
         Some(parent_pid),
         Namespace::new(),
@@ -810,7 +810,7 @@ async fn delegated_proc_clone_root_open_allocates_a_pending_pid() {
     proc_clone.clunk(Fid::ROOT).await.unwrap();
 
     let recorded_parent =
-        String::from_utf8(read_at(&fs, &[&child, "parent"], Fid(42)).await.unwrap()).unwrap();
+        String::from_utf8(read_at(&fs, &[&child, "parent"], Fid::new(42)).await.unwrap()).unwrap();
     assert_eq!(
         recorded_parent, parent,
         "opening a delegated /proc/clone root should spawn under its spawner context"
@@ -820,8 +820,8 @@ async fn delegated_proc_clone_root_open_allocates_a_pending_pid() {
 #[tokio::test]
 async fn delegated_proc_clone_root_open_does_not_pollute_other_proc_roots() {
     let fs = proc();
-    let parent = spawn(&fs, Fid(10)).await;
-    let parent_pid = Pid(parent.parse::<u64>().unwrap());
+    let parent = spawn(&fs, Fid::new(10)).await;
+    let parent_pid = Pid::new(parent.parse::<u64>().unwrap());
     let proc_clone = fs.clone_file_for_spawner(
         Some(parent_pid),
         Namespace::new(),
@@ -833,7 +833,7 @@ async fn delegated_proc_clone_root_open_does_not_pollute_other_proc_roots() {
         .await
         .unwrap();
     let pending = String::from_utf8(proc_clone.read(Fid::ROOT, 0, 64).await.unwrap()).unwrap();
-    let listing = String::from_utf8(read_at(&fs, &[], Fid(43)).await.unwrap()).unwrap();
+    let listing = String::from_utf8(read_at(&fs, &[], Fid::new(43)).await.unwrap()).unwrap();
     assert!(
         listing.lines().any(|line| line == "clone"),
         "normal /proc root remains a listing while delegated clone root is open: {listing:?}"
@@ -847,8 +847,8 @@ async fn delegated_proc_clone_root_open_does_not_pollute_other_proc_roots() {
 #[tokio::test]
 async fn for_spawner_from_clone_view_resets_the_root_to_proc() {
     let fs = proc();
-    let parent = spawn(&fs, Fid(10)).await;
-    let parent_pid = Pid(parent.parse::<u64>().unwrap());
+    let parent = spawn(&fs, Fid::new(10)).await;
+    let parent_pid = Pid::new(parent.parse::<u64>().unwrap());
     let proc_clone = fs.clone_file_for_spawner(
         Some(parent_pid),
         Namespace::new(),
@@ -872,18 +872,18 @@ async fn for_spawner_from_clone_view_resets_the_root_to_proc() {
 async fn a_malformed_exec_spec_is_rejected_at_clunk_and_leaks_nothing() {
     let fs = proc();
 
-    fs.walk(Fid::ROOT, Fid(20), &["clone".to_string()])
+    fs.walk(Fid::ROOT, Fid::new(20), &["clone".to_string()])
         .await
         .unwrap();
-    fs.open(Fid(20), OpenMode::ReadWrite).await.unwrap();
-    let pid_name = String::from_utf8(fs.read(Fid(20), 0, 64).await.unwrap()).unwrap();
+    fs.open(Fid::new(20), OpenMode::ReadWrite).await.unwrap();
+    let pid_name = String::from_utf8(fs.read(Fid::new(20), 0, 64).await.unwrap()).unwrap();
 
     // Truncated exec spec: rejected at the commit point, not before.
-    fs.write(Fid(20), 0, b"{ truncated").await.unwrap();
-    assert_eq!(fs.clunk(Fid(20)).await, Err(ErrorCode::BadRequest));
+    fs.write(Fid::new(20), 0, b"{ truncated").await.unwrap();
+    assert_eq!(fs.clunk(Fid::new(20)).await, Err(ErrorCode::BadRequest));
 
     // The fid-private slot was discarded; public /proc never shows it.
-    let listing = String::from_utf8(read_at(&fs, &[], Fid(21)).await.unwrap()).unwrap();
+    let listing = String::from_utf8(read_at(&fs, &[], Fid::new(21)).await.unwrap()).unwrap();
     assert!(
         !listing.lines().any(|l| l == pid_name),
         "rejected spawn leaks nothing"
@@ -897,14 +897,14 @@ async fn a_malformed_exec_spec_is_rejected_at_clunk_and_leaks_nothing() {
 async fn proc_output_serves_the_stream() {
     use std::time::Duration;
     let fs = proc();
-    let pid = spawn(&fs, Fid(10)).await;
+    let pid = spawn(&fs, Fid::new(10)).await;
 
-    fs.walk(Fid::ROOT, Fid(11), &[pid, "io".into(), "output".into()])
+    fs.walk(Fid::ROOT, Fid::new(11), &[pid, "io".into(), "output".into()])
         .await
         .unwrap();
-    fs.open(Fid(11), OpenMode::Read).await.unwrap();
+    fs.open(Fid::new(11), OpenMode::Read).await.unwrap();
     // Empty output stream → the read blocks; it must NOT return Unsupported.
-    let r = tokio::time::timeout(Duration::from_millis(30), fs.read(Fid(11), 0, 64)).await;
+    let r = tokio::time::timeout(Duration::from_millis(30), fs.read(Fid::new(11), 0, 64)).await;
     assert!(
         r.is_err(),
         "reading io/output should block on the stream, not error"
@@ -914,9 +914,9 @@ async fn proc_output_serves_the_stream() {
 #[tokio::test]
 async fn proc_io_lists_generic_streams() {
     let fs = proc();
-    let pid = spawn(&fs, Fid(10)).await;
+    let pid = spawn(&fs, Fid::new(10)).await;
 
-    let listing = String::from_utf8(read_at(&fs, &[&pid, "io"], Fid(11)).await.unwrap()).unwrap();
+    let listing = String::from_utf8(read_at(&fs, &[&pid, "io"], Fid::new(11)).await.unwrap()).unwrap();
 
     assert_eq!(
         listing.lines().collect::<Vec<_>>(),
@@ -927,26 +927,26 @@ async fn proc_io_lists_generic_streams() {
 #[tokio::test]
 async fn proc_input_accepts_write_intent_and_records_io_event() {
     let fs = proc();
-    let pid = spawn(&fs, Fid(10)).await;
+    let pid = spawn(&fs, Fid::new(10)).await;
 
     fs.walk(
         Fid::ROOT,
-        Fid(11),
+        Fid::new(11),
         &[pid.clone(), "io".into(), "input".into()],
     )
     .await
     .unwrap();
-    fs.open(Fid(11), OpenMode::Write).await.unwrap();
-    fs.write(Fid(11), 0, b"hello proc").await.unwrap();
-    fs.clunk(Fid(11)).await.unwrap();
+    fs.open(Fid::new(11), OpenMode::Write).await.unwrap();
+    fs.write(Fid::new(11), 0, b"hello proc").await.unwrap();
+    fs.clunk(Fid::new(11)).await.unwrap();
 
     assert_eq!(
-        String::from_utf8(read_at(&fs, &[&pid, "io", "input"], Fid(12)).await.unwrap()).unwrap(),
+        String::from_utf8(read_at(&fs, &[&pid, "io", "input"], Fid::new(12)).await.unwrap()).unwrap(),
         "10\nhello proc"
     );
     assert_eq!(
         String::from_utf8(
-            read_at(&fs, &[&pid, "io", "events"], Fid(13))
+            read_at(&fs, &[&pid, "io", "events"], Fid::new(13))
                 .await
                 .unwrap()
         )
@@ -958,22 +958,22 @@ async fn proc_input_accepts_write_intent_and_records_io_event() {
 #[tokio::test]
 async fn proc_output_accepts_write_intent() {
     let fs = proc();
-    let pid = spawn(&fs, Fid(10)).await;
+    let pid = spawn(&fs, Fid::new(10)).await;
 
     fs.walk(
         Fid::ROOT,
-        Fid(11),
+        Fid::new(11),
         &[pid.clone(), "io".into(), "output".into()],
     )
     .await
     .unwrap();
-    fs.open(Fid(11), OpenMode::Write).await.unwrap();
-    fs.write(Fid(11), 0, b"hello proc").await.unwrap();
-    fs.clunk(Fid(11)).await.unwrap();
+    fs.open(Fid::new(11), OpenMode::Write).await.unwrap();
+    fs.write(Fid::new(11), 0, b"hello proc").await.unwrap();
+    fs.clunk(Fid::new(11)).await.unwrap();
 
     assert_eq!(
         String::from_utf8(
-            read_at(&fs, &[&pid, "io", "output"], Fid(12))
+            read_at(&fs, &[&pid, "io", "output"], Fid::new(12))
                 .await
                 .unwrap()
         )
@@ -982,7 +982,7 @@ async fn proc_output_accepts_write_intent() {
     );
     assert_eq!(
         String::from_utf8(
-            read_at(&fs, &[&pid, "io", "events"], Fid(13))
+            read_at(&fs, &[&pid, "io", "events"], Fid::new(13))
                 .await
                 .unwrap()
         )

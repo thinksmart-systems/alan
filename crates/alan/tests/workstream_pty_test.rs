@@ -239,8 +239,8 @@ async fn install_routefs_rule(
     name: &str,
     rule_json: &[u8],
 ) -> Result<()> {
-    let dir_fid = Fid(81_001);
-    let rule_fid = Fid(81_002);
+    let dir_fid = Fid::new(81_001);
+    let rule_fid = Fid::new(81_002);
     transport
         .call(Request::Walk {
             fid: Fid::ROOT,

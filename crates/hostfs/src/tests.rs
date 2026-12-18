@@ -16,14 +16,14 @@ async fn reads_host_file() {
     let qid = fs
         .walk(
             Fid::ROOT,
-            Fid(1),
+            Fid::new(1),
             &["notes".to_string(), "today.txt".to_string()],
         )
         .await
         .unwrap();
     assert_eq!(qid.kind, FileKind::File);
-    fs.open(Fid(1), OpenMode::Read).await.unwrap();
-    let bytes = fs.read(Fid(1), 0, 1024).await.unwrap();
+    fs.open(Fid::new(1), OpenMode::Read).await.unwrap();
+    let bytes = fs.read(Fid::new(1), 0, 1024).await.unwrap();
     assert_eq!(bytes, b"hello");
 }
 
@@ -33,11 +33,11 @@ async fn ranged_reads_do_not_require_full_file_buffering() {
     std::fs::write(temp.path().join("large.txt"), b"0123456789abcdef").unwrap();
     let fs = HostDirFs::new(temp.path(), HostDirAccess::ReadOnly).unwrap();
 
-    fs.walk(Fid::ROOT, Fid(1), &["large.txt".to_string()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["large.txt".to_string()])
         .await
         .unwrap();
-    fs.open(Fid(1), OpenMode::Read).await.unwrap();
-    let bytes = fs.read(Fid(1), 10, 3).await.unwrap();
+    fs.open(Fid::new(1), OpenMode::Read).await.unwrap();
+    let bytes = fs.read(Fid::new(1), 10, 3).await.unwrap();
     assert_eq!(bytes, b"abc");
 }
 
@@ -47,44 +47,44 @@ async fn revoked_export_rejects_old_fids_and_discards_unsaved_writes() {
     let path = temp.path().join("notes.txt");
     std::fs::write(&path, b"original").unwrap();
     let fs = HostDirFs::new(temp.path(), HostDirAccess::ReadWrite).unwrap();
-    fs.walk(Fid::ROOT, Fid(1), &["notes.txt".into()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["notes.txt".into()])
         .await
         .unwrap();
-    fs.open(Fid(1), OpenMode::ReadWrite).await.unwrap();
-    fs.write(Fid(1), 0, b"modified").await.unwrap();
+    fs.open(Fid::new(1), OpenMode::ReadWrite).await.unwrap();
+    fs.write(Fid::new(1), 0, b"modified").await.unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"original");
 
-    assert_eq!(fs.read(Fid(1), 2, 3).await.unwrap(), b"dif");
-    fs.walk(Fid::ROOT, Fid(2), &["notes.txt".into()])
+    assert_eq!(fs.read(Fid::new(1), 2, 3).await.unwrap(), b"dif");
+    fs.walk(Fid::ROOT, Fid::new(2), &["notes.txt".into()])
         .await
         .unwrap();
-    fs.open(Fid(2), OpenMode::Read).await.unwrap();
-    assert_eq!(fs.read(Fid(2), 0, 100).await.unwrap(), b"original");
+    fs.open(Fid::new(2), OpenMode::Read).await.unwrap();
+    assert_eq!(fs.read(Fid::new(2), 0, 100).await.unwrap(), b"original");
     fs.revoke();
     fs.revoke();
     assert!(fs.state.lock().unwrap().fids.is_empty());
-    assert_eq!(fs.read(Fid(1), 0, 100).await, Err(ErrorCode::NoAccess));
+    assert_eq!(fs.read(Fid::new(1), 0, 100).await, Err(ErrorCode::NoAccess));
     assert_eq!(fs.read(Fid::ROOT, 0, 100).await, Err(ErrorCode::NoAccess));
-    assert_eq!(fs.stat(Fid(1)).await, Err(ErrorCode::NoAccess));
+    assert_eq!(fs.stat(Fid::new(1)).await, Err(ErrorCode::NoAccess));
     assert_eq!(
-        fs.open(Fid(1), OpenMode::Read).await,
+        fs.open(Fid::new(1), OpenMode::Read).await,
         Err(ErrorCode::NoAccess)
     );
     assert_eq!(
-        fs.walk(Fid::ROOT, Fid(2), &["notes.txt".into()]).await,
+        fs.walk(Fid::ROOT, Fid::new(2), &["notes.txt".into()]).await,
         Err(ErrorCode::NoAccess)
     );
     assert_eq!(
-        fs.write(Fid(1), 0, b"forbidden").await,
+        fs.write(Fid::new(1), 0, b"forbidden").await,
         Err(ErrorCode::NoAccess)
     );
     assert_eq!(
-        fs.create(Fid::ROOT, Fid(2), "forbidden", FileKind::File)
+        fs.create(Fid::ROOT, Fid::new(2), "forbidden", FileKind::File)
             .await,
         Err(ErrorCode::NoAccess)
     );
-    assert_eq!(fs.remove(Fid(1)).await, Err(ErrorCode::NoAccess));
-    assert_eq!(fs.clunk(Fid(1)).await, Err(ErrorCode::NoAccess));
+    assert_eq!(fs.remove(Fid::new(1)).await, Err(ErrorCode::NoAccess));
+    assert_eq!(fs.clunk(Fid::new(1)).await, Err(ErrorCode::NoAccess));
     assert_eq!(fs.clunk(Fid::ROOT).await, Err(ErrorCode::NoAccess));
     assert_eq!(std::fs::read(&path).unwrap(), b"original");
     assert!(!temp.path().join("forbidden").exists());
@@ -92,15 +92,15 @@ async fn revoked_export_rejects_old_fids_and_discards_unsaved_writes() {
     // Independently authorized exports of the same backing remain usable.
     let fresh = HostDirFs::new(temp.path(), HostDirAccess::ReadWrite).unwrap();
     fresh
-        .walk(Fid::ROOT, Fid(1), &["notes.txt".into()])
+        .walk(Fid::ROOT, Fid::new(1), &["notes.txt".into()])
         .await
         .unwrap();
-    fresh.open(Fid(1), OpenMode::ReadWrite).await.unwrap();
-    assert_eq!(fresh.read(Fid(1), 0, 100).await.unwrap(), b"original");
-    fresh.write(Fid(1), 0, b"approved").await.unwrap();
-    fresh.clunk(Fid(1)).await.unwrap();
+    fresh.open(Fid::new(1), OpenMode::ReadWrite).await.unwrap();
+    assert_eq!(fresh.read(Fid::new(1), 0, 100).await.unwrap(), b"original");
+    fresh.write(Fid::new(1), 0, b"approved").await.unwrap();
+    fresh.clunk(Fid::new(1)).await.unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"approved");
-    assert_eq!(fs.read(Fid(1), 0, 100).await, Err(ErrorCode::NoAccess));
+    assert_eq!(fs.read(Fid::new(1), 0, 100).await, Err(ErrorCode::NoAccess));
 }
 
 #[cfg(unix)]
@@ -117,7 +117,7 @@ async fn walk_rejects_fifo_without_blocking() {
 
     let walked = tokio::time::timeout(
         Duration::from_millis(100),
-        fs.walk(Fid::ROOT, Fid(1), &["pipe".to_string()]),
+        fs.walk(Fid::ROOT, Fid::new(1), &["pipe".to_string()]),
     )
     .await
     .unwrap();
@@ -143,21 +143,21 @@ async fn writes_creates_and_removes_files() {
     let temp = tempfile::tempdir().unwrap();
     let fs = HostDirFs::new(temp.path(), HostDirAccess::ReadWrite).unwrap();
 
-    fs.create(Fid::ROOT, Fid(1), "draft.txt", FileKind::File)
+    fs.create(Fid::ROOT, Fid::new(1), "draft.txt", FileKind::File)
         .await
         .unwrap();
-    fs.open(Fid(1), OpenMode::Write).await.unwrap();
-    fs.write(Fid(1), 0, b"draft").await.unwrap();
-    fs.clunk(Fid(1)).await.unwrap();
+    fs.open(Fid::new(1), OpenMode::Write).await.unwrap();
+    fs.write(Fid::new(1), 0, b"draft").await.unwrap();
+    fs.clunk(Fid::new(1)).await.unwrap();
     assert_eq!(
         std::fs::read(temp.path().join("draft.txt")).unwrap(),
         b"draft"
     );
 
-    fs.walk(Fid::ROOT, Fid(2), &["draft.txt".to_string()])
+    fs.walk(Fid::ROOT, Fid::new(2), &["draft.txt".to_string()])
         .await
         .unwrap();
-    fs.remove(Fid(2)).await.unwrap();
+    fs.remove(Fid::new(2)).await.unwrap();
     assert!(!temp.path().join("draft.txt").exists());
 }
 
@@ -166,12 +166,12 @@ async fn rejects_sparse_writes_beyond_buffer_limit() {
     let temp = tempfile::tempdir().unwrap();
     let fs = HostDirFs::new(temp.path(), HostDirAccess::ReadWrite).unwrap();
 
-    fs.create(Fid::ROOT, Fid(1), "draft.txt", FileKind::File)
+    fs.create(Fid::ROOT, Fid::new(1), "draft.txt", FileKind::File)
         .await
         .unwrap();
-    fs.open(Fid(1), OpenMode::Write).await.unwrap();
+    fs.open(Fid::new(1), OpenMode::Write).await.unwrap();
     let offset = Offset::try_from(MAX_BUFFERED_FILE_BYTES + 1).unwrap();
-    let err = fs.write(Fid(1), offset, b"x").await.unwrap_err();
+    let err = fs.write(Fid::new(1), offset, b"x").await.unwrap_err();
     assert_eq!(err, ErrorCode::BadRequest);
 }
 
@@ -185,10 +185,10 @@ async fn readwrite_rejects_seed_files_beyond_buffer_limit() {
         .unwrap();
     let fs = HostDirFs::new(temp.path(), HostDirAccess::ReadWrite).unwrap();
 
-    fs.walk(Fid::ROOT, Fid(1), &["large.txt".to_string()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["large.txt".to_string()])
         .await
         .unwrap();
-    let err = fs.open(Fid(1), OpenMode::ReadWrite).await.unwrap_err();
+    let err = fs.open(Fid::new(1), OpenMode::ReadWrite).await.unwrap_err();
     assert_eq!(err, ErrorCode::BadRequest);
 }
 
@@ -207,19 +207,19 @@ async fn write_intent_open_rejects_host_file_without_write_permission() {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
     let fs = HostDirFs::new(temp.path(), HostDirAccess::ReadWrite).unwrap();
 
-    fs.walk(Fid::ROOT, Fid(1), &["readonly.txt".to_string()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["readonly.txt".to_string()])
         .await
         .unwrap();
     assert_eq!(
-        fs.open(Fid(1), OpenMode::Write).await.unwrap_err(),
+        fs.open(Fid::new(1), OpenMode::Write).await.unwrap_err(),
         ErrorCode::NoAccess
     );
 
-    fs.walk(Fid::ROOT, Fid(2), &["readonly.txt".to_string()])
+    fs.walk(Fid::ROOT, Fid::new(2), &["readonly.txt".to_string()])
         .await
         .unwrap();
     assert_eq!(
-        fs.open(Fid(2), OpenMode::ReadWrite).await.unwrap_err(),
+        fs.open(Fid::new(2), OpenMode::ReadWrite).await.unwrap_err(),
         ErrorCode::NoAccess
     );
 }
@@ -235,12 +235,12 @@ async fn write_open_allows_host_file_without_read_permission() {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
     let fs = HostDirFs::new(temp.path(), HostDirAccess::ReadWrite).unwrap();
 
-    fs.walk(Fid::ROOT, Fid(1), &["writeonly.txt".to_string()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["writeonly.txt".to_string()])
         .await
         .unwrap();
-    fs.open(Fid(1), OpenMode::Write).await.unwrap();
-    fs.write(Fid(1), 0, b"new").await.unwrap();
-    fs.clunk(Fid(1)).await.unwrap();
+    fs.open(Fid::new(1), OpenMode::Write).await.unwrap();
+    fs.write(Fid::new(1), 0, b"new").await.unwrap();
+    fs.clunk(Fid::new(1)).await.unwrap();
 
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(std::fs::read_to_string(path).unwrap(), "new");
@@ -257,10 +257,10 @@ async fn stat_allows_host_file_without_read_permission() {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
     let fs = HostDirFs::new(temp.path(), HostDirAccess::ReadWrite).unwrap();
 
-    fs.walk(Fid::ROOT, Fid(1), &["writeonly.txt".to_string()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["writeonly.txt".to_string()])
         .await
         .unwrap();
-    let stat = fs.stat(Fid(1)).await.unwrap();
+    let stat = fs.stat(Fid::new(1)).await.unwrap();
 
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(stat.name, "writeonly.txt");
@@ -280,19 +280,19 @@ async fn write_intent_open_rejects_multiply_linked_host_file() {
     std::fs::hard_link(&path, &outside_alias).unwrap();
     let fs = HostDirFs::new(temp.path(), HostDirAccess::ReadWrite).unwrap();
 
-    fs.walk(Fid::ROOT, Fid(1), &["linked.txt".to_string()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["linked.txt".to_string()])
         .await
         .unwrap();
     assert_eq!(
-        fs.open(Fid(1), OpenMode::Write).await.unwrap_err(),
+        fs.open(Fid::new(1), OpenMode::Write).await.unwrap_err(),
         ErrorCode::NoAccess
     );
 
-    fs.walk(Fid::ROOT, Fid(2), &["linked.txt".to_string()])
+    fs.walk(Fid::ROOT, Fid::new(2), &["linked.txt".to_string()])
         .await
         .unwrap();
     assert_eq!(
-        fs.open(Fid(2), OpenMode::ReadWrite).await.unwrap_err(),
+        fs.open(Fid::new(2), OpenMode::ReadWrite).await.unwrap_err(),
         ErrorCode::NoAccess
     );
     assert_eq!(std::fs::read_to_string(outside_alias).unwrap(), "linked");
@@ -308,14 +308,17 @@ async fn clunk_rejects_multiply_linked_host_file_created_after_open() {
     std::fs::write(&path, "safe").unwrap();
     let fs = HostDirFs::new(temp.path(), HostDirAccess::ReadWrite).unwrap();
 
-    fs.walk(Fid::ROOT, Fid(1), &["target.txt".to_string()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["target.txt".to_string()])
         .await
         .unwrap();
-    fs.open(Fid(1), OpenMode::Write).await.unwrap();
-    fs.write(Fid(1), 0, b"changed").await.unwrap();
+    fs.open(Fid::new(1), OpenMode::Write).await.unwrap();
+    fs.write(Fid::new(1), 0, b"changed").await.unwrap();
     std::fs::hard_link(&path, &outside_alias).unwrap();
 
-    assert_eq!(fs.clunk(Fid(1)).await.unwrap_err(), ErrorCode::NoAccess);
+    assert_eq!(
+        fs.clunk(Fid::new(1)).await.unwrap_err(),
+        ErrorCode::NoAccess
+    );
     assert_eq!(std::fs::read_to_string(path).unwrap(), "safe");
     assert_eq!(std::fs::read_to_string(outside_alias).unwrap(), "safe");
 }
@@ -327,15 +330,18 @@ async fn clunk_rejects_host_file_replaced_after_open() {
     std::fs::write(&path, "safe").unwrap();
     let fs = HostDirFs::new(temp.path(), HostDirAccess::ReadWrite).unwrap();
 
-    fs.walk(Fid::ROOT, Fid(1), &["target.txt".to_string()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["target.txt".to_string()])
         .await
         .unwrap();
-    fs.open(Fid(1), OpenMode::Write).await.unwrap();
-    fs.write(Fid(1), 0, b"changed").await.unwrap();
+    fs.open(Fid::new(1), OpenMode::Write).await.unwrap();
+    fs.write(Fid::new(1), 0, b"changed").await.unwrap();
     std::fs::remove_file(&path).unwrap();
     std::fs::write(&path, "external").unwrap();
 
-    assert_eq!(fs.clunk(Fid(1)).await.unwrap_err(), ErrorCode::NoAccess);
+    assert_eq!(
+        fs.clunk(Fid::new(1)).await.unwrap_err(),
+        ErrorCode::NoAccess
+    );
     assert_eq!(std::fs::read_to_string(path).unwrap(), "external");
 }
 
@@ -355,14 +361,17 @@ async fn failed_clunk_staging_preserves_original_host_file() {
     std::fs::write(&path, "safe").unwrap();
     let fs = HostDirFs::new(&mounted, HostDirAccess::ReadWrite).unwrap();
 
-    fs.walk(Fid::ROOT, Fid(1), &["target.txt".to_string()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["target.txt".to_string()])
         .await
         .unwrap();
-    fs.open(Fid(1), OpenMode::Write).await.unwrap();
-    fs.write(Fid(1), 0, b"changed").await.unwrap();
+    fs.open(Fid::new(1), OpenMode::Write).await.unwrap();
+    fs.write(Fid::new(1), 0, b"changed").await.unwrap();
     std::fs::set_permissions(&mounted, std::fs::Permissions::from_mode(0o555)).unwrap();
 
-    assert_eq!(fs.clunk(Fid(1)).await.unwrap_err(), ErrorCode::NoAccess);
+    assert_eq!(
+        fs.clunk(Fid::new(1)).await.unwrap_err(),
+        ErrorCode::NoAccess
+    );
     std::fs::set_permissions(&mounted, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(std::fs::read_to_string(path).unwrap(), "safe");
 }
@@ -383,15 +392,15 @@ async fn read_only_rejects_mutation() {
     std::fs::write(temp.path().join("a.txt"), "a").unwrap();
     let fs = HostDirFs::new(temp.path(), HostDirAccess::ReadOnly).unwrap();
 
-    fs.walk(Fid::ROOT, Fid(1), &["a.txt".to_string()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["a.txt".to_string()])
         .await
         .unwrap();
     assert_eq!(
-        fs.open(Fid(1), OpenMode::Write).await.unwrap_err(),
+        fs.open(Fid::new(1), OpenMode::Write).await.unwrap_err(),
         ErrorCode::NoAccess
     );
     assert_eq!(
-        fs.create(Fid::ROOT, Fid(2), "b.txt", FileKind::File)
+        fs.create(Fid::ROOT, Fid::new(2), "b.txt", FileKind::File)
             .await
             .unwrap_err(),
         ErrorCode::NoAccess
@@ -414,7 +423,7 @@ async fn rejects_symlink_escape() {
     let fs = HostDirFs::new(temp.path(), HostDirAccess::ReadOnly).unwrap();
 
     assert_eq!(
-        fs.walk(Fid::ROOT, Fid(1), &["secret-link".to_string()])
+        fs.walk(Fid::ROOT, Fid::new(1), &["secret-link".to_string()])
             .await
             .unwrap_err(),
         ErrorCode::NoAccess
@@ -432,10 +441,10 @@ async fn read_rejects_symlink_replacement_after_open() {
     std::fs::write(outside.path().join("secret.txt"), "secret").unwrap();
     let fs = HostDirFs::new(temp.path(), HostDirAccess::ReadOnly).unwrap();
 
-    fs.walk(Fid::ROOT, Fid(1), &["notes.txt".to_string()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["notes.txt".to_string()])
         .await
         .unwrap();
-    fs.open(Fid(1), OpenMode::Read).await.unwrap();
+    fs.open(Fid::new(1), OpenMode::Read).await.unwrap();
     std::fs::remove_file(temp.path().join("notes.txt")).unwrap();
     symlink(
         outside.path().join("secret.txt"),
@@ -444,7 +453,7 @@ async fn read_rejects_symlink_replacement_after_open() {
     .unwrap();
 
     assert_eq!(
-        fs.read(Fid(1), 0, 1024).await.unwrap_err(),
+        fs.read(Fid::new(1), 0, 1024).await.unwrap_err(),
         ErrorCode::NoAccess
     );
 }
@@ -461,15 +470,18 @@ async fn clunk_rejects_symlink_replacement_before_commit() {
     std::fs::write(&outside_secret, "secret").unwrap();
     let fs = HostDirFs::new(temp.path(), HostDirAccess::ReadWrite).unwrap();
 
-    fs.walk(Fid::ROOT, Fid(1), &["draft.txt".to_string()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["draft.txt".to_string()])
         .await
         .unwrap();
-    fs.open(Fid(1), OpenMode::Write).await.unwrap();
-    fs.write(Fid(1), 0, b"changed").await.unwrap();
+    fs.open(Fid::new(1), OpenMode::Write).await.unwrap();
+    fs.write(Fid::new(1), 0, b"changed").await.unwrap();
     std::fs::remove_file(temp.path().join("draft.txt")).unwrap();
     symlink(&outside_secret, temp.path().join("draft.txt")).unwrap();
 
-    assert_eq!(fs.clunk(Fid(1)).await.unwrap_err(), ErrorCode::NoAccess);
+    assert_eq!(
+        fs.clunk(Fid::new(1)).await.unwrap_err(),
+        ErrorCode::NoAccess
+    );
     assert_eq!(std::fs::read_to_string(outside_secret).unwrap(), "secret");
 }
 
@@ -483,14 +495,14 @@ async fn create_rejects_symlink_parent_replacement() {
     std::fs::create_dir(temp.path().join("dir")).unwrap();
     let fs = HostDirFs::new(temp.path(), HostDirAccess::ReadWrite).unwrap();
 
-    fs.walk(Fid::ROOT, Fid(1), &["dir".to_string()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["dir".to_string()])
         .await
         .unwrap();
     std::fs::remove_dir(temp.path().join("dir")).unwrap();
     symlink(outside.path(), temp.path().join("dir")).unwrap();
 
     assert_eq!(
-        fs.create(Fid(1), Fid(2), "escaped.txt", FileKind::File)
+        fs.create(Fid::new(1), Fid::new(2), "escaped.txt", FileKind::File)
             .await
             .unwrap_err(),
         ErrorCode::NoAccess
@@ -510,10 +522,10 @@ async fn remove_unlinks_symlink_entry_without_removing_target() {
     symlink("target.txt", &alias).unwrap();
     let fs = HostDirFs::new(temp.path(), HostDirAccess::ReadWrite).unwrap();
 
-    fs.walk(Fid::ROOT, Fid(1), &["alias.txt".to_string()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["alias.txt".to_string()])
         .await
         .unwrap();
-    fs.remove(Fid(1)).await.unwrap();
+    fs.remove(Fid::new(1)).await.unwrap();
 
     assert!(!alias.exists());
     assert_eq!(std::fs::read_to_string(target).unwrap(), "target");
@@ -525,7 +537,7 @@ async fn rejects_parent_traversal_components() {
     let fs = HostDirFs::new(temp.path(), HostDirAccess::ReadOnly).unwrap();
 
     assert_eq!(
-        fs.walk(Fid::ROOT, Fid(1), &["..".to_string()])
+        fs.walk(Fid::ROOT, Fid::new(1), &["..".to_string()])
             .await
             .unwrap_err(),
         ErrorCode::BadRequest
@@ -539,17 +551,17 @@ async fn failed_multi_chunk_write_never_commits_partial_bytes_on_clunk() {
     std::fs::write(&target, "original").unwrap();
     let fs = HostDirFs::new(temp.path(), HostDirAccess::ReadWrite).unwrap();
 
-    fs.walk(Fid::ROOT, Fid(1), &["notes.txt".to_string()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["notes.txt".to_string()])
         .await
         .unwrap();
-    fs.open(Fid(1), OpenMode::Write).await.unwrap();
-    fs.write(Fid(1), 0, b"partial").await.unwrap();
+    fs.open(Fid::new(1), OpenMode::Write).await.unwrap();
+    fs.write(Fid::new(1), 0, b"partial").await.unwrap();
     assert_eq!(
-        fs.write(Fid(1), MAX_BUFFERED_FILE_BYTES as u64, b"overflow")
+        fs.write(Fid::new(1), MAX_BUFFERED_FILE_BYTES as u64, b"overflow")
             .await,
         Err(ErrorCode::BadRequest)
     );
-    fs.clunk(Fid(1)).await.unwrap();
+    fs.clunk(Fid::new(1)).await.unwrap();
 
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
 }
@@ -587,17 +599,17 @@ async fn host_dir_policy_hides_and_blocks_read_denied_subpaths() {
         root_listing.len() as u64
     );
 
-    fs.walk(Fid::ROOT, Fid(1), &[".config".to_string()])
+    fs.walk(Fid::ROOT, Fid::new(1), &[".config".to_string()])
         .await
         .unwrap();
-    fs.open(Fid(1), OpenMode::Read).await.unwrap();
-    let cfg_listing = String::from_utf8(fs.read(Fid(1), 0, 4096).await.unwrap()).unwrap();
+    fs.open(Fid::new(1), OpenMode::Read).await.unwrap();
+    let cfg_listing = String::from_utf8(fs.read(Fid::new(1), 0, 4096).await.unwrap()).unwrap();
     assert_eq!(cfg_listing, "app");
     assert_eq!(
-        fs.stat(Fid(1)).await.unwrap().length,
+        fs.stat(Fid::new(1)).await.unwrap().length,
         cfg_listing.len() as u64
     );
-    fs.clunk(Fid(1)).await.unwrap();
+    fs.clunk(Fid::new(1)).await.unwrap();
 
     for denied in [
         vec![".ssh".to_string()],
@@ -610,7 +622,7 @@ async fn host_dir_policy_hides_and_blocks_read_denied_subpaths() {
         ],
     ] {
         assert_eq!(
-            fs.walk(Fid::ROOT, Fid(2), &denied).await.unwrap_err(),
+            fs.walk(Fid::ROOT, Fid::new(2), &denied).await.unwrap_err(),
             ErrorCode::NoAccess,
             "expected NoAccess for {denied:?}"
         );
@@ -618,7 +630,7 @@ async fn host_dir_policy_hides_and_blocks_read_denied_subpaths() {
 
     // Creating a non-existent read-denied directory (.aws) must also fail.
     assert_eq!(
-        fs.create(Fid::ROOT, Fid(3), ".aws", FileKind::Dir)
+        fs.create(Fid::ROOT, Fid::new(3), ".aws", FileKind::Dir)
             .await
             .unwrap_err(),
         ErrorCode::NoAccess
@@ -628,7 +640,7 @@ async fn host_dir_policy_hides_and_blocks_read_denied_subpaths() {
     // Non-denied sibling under .config stays readable.
     fs.walk(
         Fid::ROOT,
-        Fid(4),
+        Fid::new(4),
         &[
             ".config".to_string(),
             "app".to_string(),
@@ -637,9 +649,9 @@ async fn host_dir_policy_hides_and_blocks_read_denied_subpaths() {
     )
     .await
     .unwrap();
-    fs.open(Fid(4), OpenMode::Read).await.unwrap();
-    assert_eq!(fs.read(Fid(4), 0, 64).await.unwrap(), b"ok = true");
-    fs.clunk(Fid(4)).await.unwrap();
+    fs.open(Fid::new(4), OpenMode::Read).await.unwrap();
+    assert_eq!(fs.read(Fid::new(4), 0, 64).await.unwrap(), b"ok = true");
+    fs.clunk(Fid::new(4)).await.unwrap();
 
     // Mounting a root inside a denied subtree denies the whole export.
     let sub_root = home.join(".ssh/keys");
@@ -656,7 +668,10 @@ async fn host_dir_policy_hides_and_blocks_read_denied_subpaths() {
         ErrorCode::NoAccess
     );
     assert_eq!(
-        denied_fs.walk(Fid::ROOT, Fid(1), &[]).await.unwrap_err(),
+        denied_fs
+            .walk(Fid::ROOT, Fid::new(1), &[])
+            .await
+            .unwrap_err(),
         ErrorCode::NoAccess
     );
 }
@@ -682,16 +697,20 @@ async fn host_dir_policy_blocks_protected_subpath_writes_while_allowing_reads() 
         .with_policy(policy);
 
     // Reads under .git stay permitted, while stat marks protected files non-writable.
-    fs.walk(Fid::ROOT, Fid(1), &[".git".to_string(), "HEAD".to_string()])
-        .await
-        .unwrap();
-    assert!(!fs.stat(Fid(1)).await.unwrap().writable);
-    fs.open(Fid(1), OpenMode::Read).await.unwrap();
+    fs.walk(
+        Fid::ROOT,
+        Fid::new(1),
+        &[".git".to_string(), "HEAD".to_string()],
+    )
+    .await
+    .unwrap();
+    assert!(!fs.stat(Fid::new(1)).await.unwrap().writable);
+    fs.open(Fid::new(1), OpenMode::Read).await.unwrap();
     assert_eq!(
-        fs.read(Fid(1), 0, 64).await.unwrap(),
+        fs.read(Fid::new(1), 0, 64).await.unwrap(),
         b"ref: refs/heads/main\n"
     );
-    fs.clunk(Fid(1)).await.unwrap();
+    fs.clunk(Fid::new(1)).await.unwrap();
 
     for (idx, path) in [
         vec![".git".to_string(), "config".to_string()],
@@ -706,7 +725,7 @@ async fn host_dir_policy_blocks_protected_subpath_writes_while_allowing_reads() 
     .into_iter()
     .enumerate()
     {
-        let fid = Fid(10 + idx as u64);
+        let fid = Fid::new(10 + idx as u64);
         fs.walk(Fid::ROOT, fid, &path).await.unwrap();
         assert!(!fs.stat(fid).await.unwrap().writable);
         assert_eq!(
@@ -724,44 +743,44 @@ async fn host_dir_policy_blocks_protected_subpath_writes_while_allowing_reads() 
     // Creating new files under protected dirs or creating protected dir names is blocked.
     fs.walk(
         Fid::ROOT,
-        Fid(30),
+        Fid::new(30),
         &[".git".to_string(), "hooks".to_string()],
     )
     .await
     .unwrap();
     assert_eq!(
-        fs.create(Fid(30), Fid(31), "post-checkout", FileKind::File)
+        fs.create(Fid::new(30), Fid::new(31), "post-checkout", FileKind::File)
             .await
             .unwrap_err(),
         ErrorCode::NoAccess
     );
-    fs.clunk(Fid(30)).await.unwrap();
+    fs.clunk(Fid::new(30)).await.unwrap();
 
-    fs.walk(Fid::ROOT, Fid(32), &["src".to_string()])
+    fs.walk(Fid::ROOT, Fid::new(32), &["src".to_string()])
         .await
         .unwrap();
     assert_eq!(
-        fs.create(Fid(32), Fid(33), ".git", FileKind::Dir)
+        fs.create(Fid::new(32), Fid::new(33), ".git", FileKind::Dir)
             .await
             .unwrap_err(),
         ErrorCode::NoAccess
     );
-    fs.clunk(Fid(32)).await.unwrap();
+    fs.clunk(Fid::new(32)).await.unwrap();
 
     // Ordinary project files remain writable.
     fs.walk(
         Fid::ROOT,
-        Fid(40),
+        Fid::new(40),
         &["src".to_string(), "main.rs".to_string()],
     )
     .await
     .unwrap();
-    assert!(fs.stat(Fid(40)).await.unwrap().writable);
-    fs.open(Fid(40), OpenMode::Write).await.unwrap();
-    fs.write(Fid(40), 0, b"fn main() { println!(\"ok\"); }\n")
+    assert!(fs.stat(Fid::new(40)).await.unwrap().writable);
+    fs.open(Fid::new(40), OpenMode::Write).await.unwrap();
+    fs.write(Fid::new(40), 0, b"fn main() { println!(\"ok\"); }\n")
         .await
         .unwrap();
-    fs.clunk(Fid(40)).await.unwrap();
+    fs.clunk(Fid::new(40)).await.unwrap();
     assert_eq!(
         std::fs::read_to_string(project.join("src/main.rs")).unwrap(),
         "fn main() { println!(\"ok\"); }\n"
@@ -775,17 +794,17 @@ async fn host_dir_policy_blocks_protected_subpath_writes_while_allowing_reads() 
         .unwrap()
         .with_policy(git_root_policy);
     git_fs
-        .walk(Fid::ROOT, Fid(50), &["config".to_string()])
+        .walk(Fid::ROOT, Fid::new(50), &["config".to_string()])
         .await
         .unwrap();
-    assert!(!git_fs.stat(Fid(50)).await.unwrap().writable);
+    assert!(!git_fs.stat(Fid::new(50)).await.unwrap().writable);
     assert_eq!(
-        git_fs.open(Fid(50), OpenMode::Write).await,
+        git_fs.open(Fid::new(50), OpenMode::Write).await,
         Err(ErrorCode::NoAccess)
     );
     assert_eq!(
         git_fs
-            .create(Fid::ROOT, Fid(51), "newfile", FileKind::File)
+            .create(Fid::ROOT, Fid::new(51), "newfile", FileKind::File)
             .await
             .unwrap_err(),
         ErrorCode::NoAccess

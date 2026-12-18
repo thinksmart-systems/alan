@@ -187,7 +187,7 @@ impl FileServer for InProcessBranchServer {
         Ok(Qid {
             kind,
             version: 0,
-            path: newfid.0,
+            path: newfid.as_u64(),
         })
     }
 
@@ -198,7 +198,7 @@ impl FileServer for InProcessBranchServer {
         Ok(Qid {
             kind: FileKind::File,
             version: 0,
-            path: fid.0,
+            path: fid.as_u64(),
         })
     }
 
@@ -280,7 +280,7 @@ impl FileServer for InProcessBranchServer {
                     FileKind::File
                 },
                 version: 0,
-                path: fid.0,
+                path: fid.as_u64(),
             },
             length,
             executable: false,

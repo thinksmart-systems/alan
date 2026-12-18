@@ -28,7 +28,7 @@ async fn event_stream_drains_preceding_output_before_turn_finished() {
     let fs = Arc::new(MemFs::writable());
     let client = ApClient::new(fs);
 
-    let root_fid = alan_ap::Fid(100);
+    let root_fid = alan_ap::Fid::new(100);
     for dir in [
         vec!["agent"],
         vec!["agent", "root"],
@@ -45,7 +45,7 @@ async fn event_stream_drains_preceding_output_before_turn_finished() {
             .walk(alan_ap::Fid::ROOT, root_fid, &parent_parts)
             .await
             .unwrap();
-        let new_fid = alan_ap::Fid(101);
+        let new_fid = alan_ap::Fid::new(101);
         client
             .server()
             .create(root_fid, new_fid, name, alan_ap::FileKind::Dir)
@@ -107,7 +107,7 @@ async fn event_stream_drains_preceding_output_before_turn_finished() {
 async fn event_stream_decodes_action_result_json_and_updates_pending_requests() {
     let fs = Arc::new(MemFs::writable());
     let client = ApClient::new(fs);
-    let root_fid = alan_ap::Fid(200);
+    let root_fid = alan_ap::Fid::new(200);
     for dir in [
         vec!["agent"],
         vec!["agent", "root"],
@@ -126,7 +126,7 @@ async fn event_stream_decodes_action_result_json_and_updates_pending_requests() 
             .walk(alan_ap::Fid::ROOT, root_fid, &parent_parts)
             .await
             .unwrap();
-        let new_fid = alan_ap::Fid(201);
+        let new_fid = alan_ap::Fid::new(201);
         client
             .server()
             .create(root_fid, new_fid, name, alan_ap::FileKind::Dir)

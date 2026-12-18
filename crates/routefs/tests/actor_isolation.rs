@@ -150,20 +150,20 @@ async fn blocked_port_and_log_readers_do_not_stall_send_commits_or_metadata_ops(
     let shell = Shell::new(InProcessTransport::new(mount.clone()));
 
     // Park independent subscribers at offset 0 on both /mnt/route/ports/root and /mnt/route/log.
-    open_stream_fid(&mount, "/mnt/route/ports/root", Fid(100_001))
+    open_stream_fid(&mount, "/mnt/route/ports/root", Fid::new(100_001))
         .await
         .unwrap();
-    open_stream_fid(&mount, "/mnt/route/log", Fid(100_002))
+    open_stream_fid(&mount, "/mnt/route/log", Fid::new(100_002))
         .await
         .unwrap();
 
     let port_reader = {
         let mount = Arc::clone(&mount);
-        tokio::spawn(async move { mount.read(Fid(100_001), 0, 4096).await })
+        tokio::spawn(async move { mount.read(Fid::new(100_001), 0, 4096).await })
     };
     let log_reader = {
         let mount = Arc::clone(&mount);
-        tokio::spawn(async move { mount.read(Fid(100_002), 0, 4096).await })
+        tokio::spawn(async move { mount.read(Fid::new(100_002), 0, 4096).await })
     };
 
     tokio::task::yield_now().await;
@@ -219,7 +219,7 @@ async fn blocked_port_and_log_readers_do_not_stall_send_commits_or_metadata_ops(
     let next_offset = port_bytes.len() as u64;
     let next_port_reader = {
         let mount = Arc::clone(&mount);
-        tokio::spawn(async move { mount.read(Fid(100_001), next_offset, 4096).await })
+        tokio::spawn(async move { mount.read(Fid::new(100_001), next_offset, 4096).await })
     };
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(!next_port_reader.is_finished());
@@ -246,8 +246,8 @@ async fn blocked_port_and_log_readers_do_not_stall_send_commits_or_metadata_ops(
         "corr-unblocked-2"
     );
 
-    mount.clunk(Fid(100_001)).await.unwrap();
-    mount.clunk(Fid(100_002)).await.unwrap();
+    mount.clunk(Fid::new(100_001)).await.unwrap();
+    mount.clunk(Fid::new(100_002)).await.unwrap();
     drop(shell);
     drop(mount);
 
@@ -284,25 +284,25 @@ async fn concurrent_readers_and_writers_preserve_routing_dead_letter_and_loop_gu
     let root_reader = tokio::spawn(read_exact_jsonl_records(
         Arc::clone(&mount),
         "/mnt/route/ports/root".to_string(),
-        Fid(100_010),
+        Fid::new(100_010),
         PER_CATEGORY,
     ));
     let alerts_reader = tokio::spawn(read_exact_jsonl_records(
         Arc::clone(&mount),
         "/mnt/route/ports/alerts".to_string(),
-        Fid(100_011),
+        Fid::new(100_011),
         PER_CATEGORY,
     ));
     let dead_letter_reader = tokio::spawn(read_exact_jsonl_records(
         Arc::clone(&mount),
         format!("/mnt/route/ports/{DEAD_LETTER_PORT}"),
-        Fid(100_012),
+        Fid::new(100_012),
         PER_CATEGORY * 2,
     ));
     let log_reader = tokio::spawn(read_exact_jsonl_records(
         Arc::clone(&mount),
         "/mnt/route/log".to_string(),
-        Fid(100_013),
+        Fid::new(100_013),
         PER_CATEGORY * 4,
     ));
 
@@ -575,32 +575,40 @@ async fn routefs_panic_isolates_failure_to_io_without_poisoning_kernel_mounts() 
     let mount = Arc::new(MountFs::new(ns));
 
     // Park a blocked stream reader on /mnt/route/ports/root before triggering the panic.
-    open_stream_fid(&mount, "/mnt/route/ports/root", Fid(100_021))
+    open_stream_fid(&mount, "/mnt/route/ports/root", Fid::new(100_021))
         .await
         .unwrap();
     let blocked_reader = {
         let mount = Arc::clone(&mount);
-        tokio::spawn(async move { mount.read(Fid(100_021), 0, 4096).await })
+        tokio::spawn(async move { mount.read(Fid::new(100_021), 0, 4096).await })
     };
     tokio::time::sleep(Duration::from_millis(25)).await;
     assert!(!blocked_reader.is_finished());
 
     // Walk fids for the panicking request and a queued in-flight request before arming the gate.
     mount
-        .walk(Fid::ROOT, Fid(100_022), &path_segments("/mnt/route/send"))
+        .walk(
+            Fid::ROOT,
+            Fid::new(100_022),
+            &path_segments("/mnt/route/send"),
+        )
         .await
         .unwrap();
     mount
-        .walk(Fid::ROOT, Fid(100_023), &path_segments("/mnt/route/rules"))
+        .walk(
+            Fid::ROOT,
+            Fid::new(100_023),
+            &path_segments("/mnt/route/rules"),
+        )
         .await
         .unwrap();
 
-    // Arm the panic gate so Fid(100_022)'s stat enters and holds inside the actor loop.
+    // Arm the panic gate so Fid::new(100_022)'s stat enters and holds inside the actor loop.
     arm_next_stat.store(true, Ordering::SeqCst);
 
     let panicking_req = {
         let mount = Arc::clone(&mount);
-        tokio::spawn(async move { mount.stat(Fid(100_022)).await })
+        tokio::spawn(async move { mount.stat(Fid::new(100_022)).await })
     };
     tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(1)))
         .await
@@ -609,7 +617,7 @@ async fn routefs_panic_isolates_failure_to_io_without_poisoning_kernel_mounts() 
 
     let queued_req = {
         let mount = Arc::clone(&mount);
-        tokio::spawn(async move { mount.stat(Fid(100_023)).await })
+        tokio::spawn(async move { mount.stat(Fid::new(100_023)).await })
     };
     tokio::time::sleep(Duration::from_millis(25)).await;
     assert!(!queued_req.is_finished());
@@ -659,7 +667,7 @@ async fn routefs_panic_isolates_failure_to_io_without_poisoning_kernel_mounts() 
     // Every direct FileServer call on the crashed RouteFs actor fails cleanly with ErrorCode::Io.
     assert_eq!(
         panicking_route_direct
-            .walk(Fid::ROOT, Fid(900), &["send".to_string()])
+            .walk(Fid::ROOT, Fid::new(900), &["send".to_string()])
             .await,
         Err(ErrorCode::Io)
     );
@@ -681,36 +689,48 @@ async fn routefs_panic_isolates_failure_to_io_without_poisoning_kernel_mounts() 
     );
     assert_eq!(
         panicking_route_direct
-            .create(Fid::ROOT, Fid(901), "r", FileKind::File)
+            .create(Fid::ROOT, Fid::new(901), "r", FileKind::File)
             .await,
         Err(ErrorCode::Io)
     );
     assert_eq!(
-        panicking_route_direct.remove(Fid(900)).await,
+        panicking_route_direct.remove(Fid::new(900)).await,
         Err(ErrorCode::Io)
     );
     assert_eq!(
-        panicking_route_direct.clunk(Fid(900)).await,
+        panicking_route_direct.clunk(Fid::new(900)).await,
         Err(ErrorCode::Io)
     );
 
     // Existing MountFs fids targeting the crashed /mnt/route mount also fail with ErrorCode::Io,
     // and new MountFs walks fail cleanly without hanging or poisoning the mount table.
-    assert_eq!(mount.stat(Fid(100_022)).await, Err(ErrorCode::Io));
+    assert_eq!(mount.stat(Fid::new(100_022)).await, Err(ErrorCode::Io));
     assert_eq!(
-        mount.open(Fid(100_022), OpenMode::Write).await,
+        mount.open(Fid::new(100_022), OpenMode::Write).await,
         Err(ErrorCode::Io)
     );
-    assert_eq!(mount.read(Fid(100_021), 0, 4096).await, Err(ErrorCode::Io));
+    assert_eq!(
+        mount.read(Fid::new(100_021), 0, 4096).await,
+        Err(ErrorCode::Io)
+    );
     assert_eq!(
         mount
-            .create(Fid(100_023), Fid(100_025), "99-after", FileKind::File)
+            .create(
+                Fid::new(100_023),
+                Fid::new(100_025),
+                "99-after",
+                FileKind::File
+            )
             .await,
         Err(ErrorCode::Io)
     );
     assert!(
         mount
-            .walk(Fid::ROOT, Fid(100_024), &path_segments("/mnt/route/send"))
+            .walk(
+                Fid::ROOT,
+                Fid::new(100_024),
+                &path_segments("/mnt/route/send")
+            )
             .await
             .is_err()
     );
@@ -751,9 +771,12 @@ async fn write_exclusive_and_rule_replacement_behave_consistently_on_actor_route
 
     // WriteExclusive on read-only nodes is rejected at dial time.
     for (fid, path) in [
-        (Fid(1), vec!["ports".to_string(), ROOT_PORT.to_string()]),
-        (Fid(2), vec!["log".to_string()]),
-        (Fid(3), vec!["rules".to_string()]),
+        (
+            Fid::new(1),
+            vec!["ports".to_string(), ROOT_PORT.to_string()],
+        ),
+        (Fid::new(2), vec!["log".to_string()]),
+        (Fid::new(3), vec!["rules".to_string()]),
     ] {
         fs.walk(Fid::ROOT, fid, &path).await.unwrap();
         assert_eq!(
@@ -772,10 +795,10 @@ async fn write_exclusive_and_rule_replacement_behave_consistently_on_actor_route
         .unwrap();
 
     // A pending rule create still blocks install_rule with BadRequest.
-    fs.walk(Fid::ROOT, Fid(4), &["rules".to_string()])
+    fs.walk(Fid::ROOT, Fid::new(4), &["rules".to_string()])
         .await
         .unwrap();
-    fs.create(Fid(4), Fid(5), "20-pending", FileKind::File)
+    fs.create(Fid::new(4), Fid::new(5), "20-pending", FileKind::File)
         .await
         .unwrap();
     assert_eq!(
@@ -783,33 +806,35 @@ async fn write_exclusive_and_rule_replacement_behave_consistently_on_actor_route
             .await,
         Err(ErrorCode::BadRequest)
     );
-    fs.clunk(Fid(5)).await.unwrap();
-    fs.clunk(Fid(4)).await.unwrap();
+    fs.clunk(Fid::new(5)).await.unwrap();
+    fs.clunk(Fid::new(4)).await.unwrap();
 
     // WriteExclusive on send commits to the replaced rule's destination port.
-    fs.walk(Fid::ROOT, Fid(6), &["send".to_string()])
+    fs.walk(Fid::ROOT, Fid::new(6), &["send".to_string()])
         .await
         .unwrap();
-    fs.open(Fid(6), OpenMode::WriteExclusive).await.unwrap();
+    fs.open(Fid::new(6), OpenMode::WriteExclusive)
+        .await
+        .unwrap();
     let doc = serde_json::to_vec(&json!({
         "version": 1,
         "type": "job",
         "content": "exclusive write"
     }))
     .unwrap();
-    fs.write(Fid(6), 0, &doc).await.unwrap();
-    fs.clunk(Fid(6)).await.unwrap();
+    fs.write(Fid::new(6), 0, &doc).await.unwrap();
+    fs.clunk(Fid::new(6)).await.unwrap();
 
     fs.walk(
         Fid::ROOT,
-        Fid(7),
+        Fid::new(7),
         &["ports".to_string(), "port-b".to_string()],
     )
     .await
     .unwrap();
-    fs.open(Fid(7), OpenMode::Read).await.unwrap();
-    let routed = String::from_utf8(fs.read(Fid(7), 0, 4096).await.unwrap()).unwrap();
-    fs.clunk(Fid(7)).await.unwrap();
+    fs.open(Fid::new(7), OpenMode::Read).await.unwrap();
+    let routed = String::from_utf8(fs.read(Fid::new(7), 0, 4096).await.unwrap()).unwrap();
+    fs.clunk(Fid::new(7)).await.unwrap();
     assert!(routed.contains(r#""port":"port-b""#), "{routed}");
 
     drop(fs);

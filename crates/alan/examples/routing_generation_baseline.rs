@@ -43,7 +43,7 @@ async fn main() -> Result<()> {
     let result = async {
         let profile = manager
             .connection()
-            .selected_profile(manager.root_pid().0)
+            .selected_profile(manager.root_pid().as_u64())
             .context("no generation profile selected")?;
         let captured = manager.connection().capture_connection(&profile).await?;
         // The caller can reach only this captured Connection, never /proc or Tools.

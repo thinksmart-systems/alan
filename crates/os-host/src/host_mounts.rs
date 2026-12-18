@@ -457,21 +457,21 @@ mod tests {
         transport
             .call(Request::Walk {
                 fid: Fid::ROOT,
-                newfid: Fid(1),
+                newfid: Fid::new(1),
                 names: vec!["requests".to_string(), "clone".to_string()],
             })
             .await
             .unwrap();
         transport
             .call(Request::Open {
-                fid: Fid(1),
+                fid: Fid::new(1),
                 mode: OpenMode::ReadWrite,
             })
             .await
             .unwrap();
         let Response::Read { data } = transport
             .call(Request::Read {
-                fid: Fid(1),
+                fid: Fid::new(1),
                 offset: 0,
                 count: 128,
             })
@@ -489,14 +489,14 @@ mod tests {
         .unwrap();
         transport
             .call(Request::Write {
-                fid: Fid(1),
+                fid: Fid::new(1),
                 offset: 0,
                 data: document,
             })
             .await
             .unwrap();
         transport
-            .call(Request::Clunk { fid: Fid(1) })
+            .call(Request::Clunk { fid: Fid::new(1) })
             .await
             .unwrap();
         request_id
@@ -540,7 +540,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), source.join("escape")).unwrap();
         let service = service();
         let namespace = LiveNamespace::new(Namespace::new());
-        service.register_process(Pid(7), namespace);
+        service.register_process(Pid::new(7), namespace);
         let project_grant = approve(
             &service,
             7,
@@ -644,7 +644,7 @@ mod tests {
         std::fs::write(host.path().join("notes.txt"), "hello").unwrap();
         let service = service();
         let namespace = LiveNamespace::new(Namespace::new());
-        service.register_process(Pid(7), namespace.clone());
+        service.register_process(Pid::new(7), namespace.clone());
 
         let record = approve(
             &service,
@@ -666,7 +666,7 @@ mod tests {
             Access::ReadWrite
         );
         let root = InProcessTransport::new(Arc::new(MountFs::new(namespace.snapshot())));
-        assert_file_bytes(&root, Fid(10), &["mnt", "project", "notes.txt"], b"hello").await;
+        assert_file_bytes(&root, 10, &["mnt", "project", "notes.txt"], b"hello").await;
 
         let execution = service.reconcile(7, binding("/mnt/project")).unwrap();
         let adapter = execution.adapter().unwrap();
@@ -703,7 +703,7 @@ mod tests {
         std::fs::write(host.path().join("manual.txt"), "read me").unwrap();
         let service = service();
         let namespace = LiveNamespace::new(Namespace::new());
-        service.register_process(Pid(7), namespace.clone());
+        service.register_process(Pid::new(7), namespace.clone());
 
         approve(
             &service,
@@ -721,14 +721,14 @@ mod tests {
         let root = InProcessTransport::new(Arc::new(MountFs::new(namespace.snapshot())));
         root.call(Request::Walk {
             fid: Fid::ROOT,
-            newfid: Fid(20),
+            newfid: Fid::new(20),
             names: vec!["mnt".into(), "docs".into(), "manual.txt".into()],
         })
         .await
         .unwrap();
         assert_eq!(
             root.call(Request::Open {
-                fid: Fid(20),
+                fid: Fid::new(20),
                 mode: OpenMode::Write,
             })
             .await,
@@ -749,7 +749,7 @@ mod tests {
         std::fs::write(host.path().join("notes.txt"), "original").unwrap();
         let service = service();
         let namespace = LiveNamespace::new(Namespace::new());
-        service.register_process(Pid(7), namespace.clone());
+        service.register_process(Pid::new(7), namespace.clone());
         let grant = approve(
             &service,
             7,
@@ -759,7 +759,8 @@ mod tests {
         )
         .await;
         let root = InProcessTransport::new(Arc::new(MountFs::from_live_namespace(namespace)));
-        for (fid, mode) in [(Fid(30), OpenMode::Read), (Fid(31), OpenMode::Write)] {
+        for (raw, mode) in [(30, OpenMode::Read), (31, OpenMode::Write)] {
+            let fid = Fid::new(raw);
             root.call(Request::Walk {
                 fid: Fid::ROOT,
                 newfid: fid,
@@ -770,7 +771,7 @@ mod tests {
             root.call(Request::Open { fid, mode }).await.unwrap();
         }
         root.call(Request::Write {
-            fid: Fid(31),
+            fid: Fid::new(31),
             offset: 0,
             data: b"modified".to_vec(),
         })
@@ -783,7 +784,7 @@ mod tests {
         service.revoke(&grant.id, "test").unwrap();
         assert_eq!(
             root.call(Request::Read {
-                fid: Fid(30),
+                fid: Fid::new(30),
                 offset: 0,
                 count: 100
             })
@@ -792,7 +793,7 @@ mod tests {
         );
         assert_eq!(
             root.call(Request::Write {
-                fid: Fid(31),
+                fid: Fid::new(31),
                 offset: 0,
                 data: b"forbidden".to_vec()
             })
@@ -800,7 +801,7 @@ mod tests {
             Err(ErrorCode::NoAccess)
         );
         assert_eq!(
-            root.call(Request::Clunk { fid: Fid(31) }).await,
+            root.call(Request::Clunk { fid: Fid::new(31) }).await,
             Err(ErrorCode::NoAccess)
         );
         assert_eq!(
@@ -815,7 +816,7 @@ mod tests {
         let cwd_host = tempfile::tempdir().unwrap();
         std::fs::create_dir(cwd_host.path().join("work")).unwrap();
         let service = service();
-        service.register_process(Pid(7), LiveNamespace::new(Namespace::new()));
+        service.register_process(Pid::new(7), LiveNamespace::new(Namespace::new()));
         approve(
             &service,
             7,
@@ -849,7 +850,7 @@ mod tests {
         let nested = parent.path().join("nested");
         std::fs::create_dir(&nested).unwrap();
         let service = service();
-        service.register_process(Pid(7), LiveNamespace::new(Namespace::new()));
+        service.register_process(Pid::new(7), LiveNamespace::new(Namespace::new()));
         for (namespace, root) in [
             ("/mnt/parent", parent.path()),
             ("/mnt/nested", nested.as_path()),
@@ -885,7 +886,7 @@ mod tests {
         let nested = host.path().join("nested");
         std::fs::create_dir(&nested).unwrap();
         let service = service();
-        service.register_process(Pid(7), LiveNamespace::new(Namespace::new()));
+        service.register_process(Pid::new(7), LiveNamespace::new(Namespace::new()));
         approve(
             &service,
             7,
@@ -905,7 +906,7 @@ mod tests {
     async fn namespace_path_resolution_cannot_escape_delegated_mounts() {
         let host = tempfile::tempdir().unwrap();
         let service = service();
-        service.register_process(Pid(7), LiveNamespace::new(Namespace::new()));
+        service.register_process(Pid::new(7), LiveNamespace::new(Namespace::new()));
         approve(
             &service,
             7,
@@ -936,7 +937,7 @@ mod tests {
     async fn invalid_native_selection_fails_without_returning_a_grant() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let service = service();
-        service.register_process(Pid(7), LiveNamespace::new(Namespace::new()));
+        service.register_process(Pid::new(7), LiveNamespace::new(Namespace::new()));
         let request_id = request(&service, 7, "/mnt/project", HostMountAccess::ReadOnly).await;
 
         let error = approve_host_mount(
@@ -956,12 +957,8 @@ mod tests {
         assert!(service.pending_request(&request_id).is_none());
     }
 
-    async fn assert_file_bytes(
-        root: &InProcessTransport,
-        fid: Fid,
-        path: &[&str],
-        expected: &[u8],
-    ) {
+    async fn assert_file_bytes(root: &InProcessTransport, fid: u64, path: &[&str], want: &[u8]) {
+        let fid = Fid::new(fid);
         root.call(Request::Walk {
             fid: Fid::ROOT,
             newfid: fid,
@@ -986,7 +983,7 @@ mod tests {
         else {
             panic!("unexpected Host Mount read response");
         };
-        assert_eq!(data, expected);
+        assert_eq!(data, want);
     }
 }
 

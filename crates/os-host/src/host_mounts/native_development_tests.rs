@@ -104,7 +104,7 @@ fn authorized_build_is_isolated() {{
         std::fs::write(project.join(path), content).unwrap();
     }
     let service = service();
-    service.register_process(Pid(7), LiveNamespace::new(Namespace::new()));
+    service.register_process(Pid::new(7), LiveNamespace::new(Namespace::new()));
     let grant = approve(
         &service,
         7,
@@ -306,7 +306,7 @@ async fn native_bash_git_red_green_uses_selected_project_grant() {
     }
     let git_config = std::fs::read(project.join(".git/config")).unwrap();
     let service = service();
-    service.register_process(Pid(7), LiveNamespace::new(Namespace::new()));
+    service.register_process(Pid::new(7), LiveNamespace::new(Namespace::new()));
     let grant = approve(
         &service,
         7,
@@ -420,7 +420,7 @@ async fn native_bash_git_red_green_uses_selected_project_grant() {
         &other,
     )
     .await;
-    service.register_process(Pid(8), LiveNamespace::new(Namespace::new()));
+    service.register_process(Pid::new(8), LiveNamespace::new(Namespace::new()));
     approve(
         &service,
         8,

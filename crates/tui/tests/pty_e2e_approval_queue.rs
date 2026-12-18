@@ -272,7 +272,7 @@ fn write_master(master: &Arc<Mutex<std::fs::File>>, data: &[u8]) -> Result<()> {
 }
 
 async fn allocate_clone_id(transport: &InProcessTransport, path: &str) -> Result<String> {
-    let fid = Fid(92_000);
+    let fid = Fid::new(92_000);
     let names = path
         .split('/')
         .filter(|s| !s.is_empty())

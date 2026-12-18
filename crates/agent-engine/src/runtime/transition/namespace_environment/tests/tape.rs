@@ -113,7 +113,7 @@ async fn engine_writers_use_write_exclusive_and_reject_non_exclusive_or_contendi
             Err(ErrorCode::NoAccess),
             "{path} must reject non-exclusive Write"
         );
-        let fid = Fid(700);
+        let fid = Fid::new(700);
         let names: Vec<String> = path
             .split('/')
             .filter(|segment| !segment.is_empty())
@@ -163,7 +163,7 @@ async fn engine_writers_use_write_exclusive_and_reject_non_exclusive_or_contendi
         ("/agent/1/io/output", true),
         ("/agent/1/machine/ui/events", false),
     ] {
-        let holder = Fid(710);
+        let holder = Fid::new(710);
         let names: Vec<String> = path
             .split('/')
             .filter(|segment| !segment.is_empty())

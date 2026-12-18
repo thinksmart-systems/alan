@@ -285,9 +285,9 @@ impl ConnectionScopedFileServer {
     fn alloc_server_fid(&self) -> Fid {
         let raw = self.next_server_fid.fetch_add(1, Ordering::Relaxed);
         if raw == 0 {
-            Fid(self.next_server_fid.fetch_add(1, Ordering::Relaxed))
+            Fid::new(self.next_server_fid.fetch_add(1, Ordering::Relaxed))
         } else {
-            Fid(raw)
+            Fid::new(raw)
         }
     }
 
@@ -553,8 +553,8 @@ mod tests {
         let c1 = connect().await;
         c1.create_and_write("/shared.txt", b"v1").await.unwrap();
 
-        // Hold an open fid (Fid(1) on c1's server-local numbering) while c2 connects
-        // and also allocates Fid(1) on its own connection.
+        // Hold an open fid (Fid::new(1) on c1's server-local numbering) while c2 connects
+        // and also allocates Fid::new(1) on its own connection.
         let tail1 = c1.tail("/shared.txt").await.unwrap();
         let c2 = connect().await;
         assert_eq!(c2.read_file("/shared.txt").await.unwrap(), b"v1");

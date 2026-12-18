@@ -544,7 +544,7 @@ impl ProcFs {
         let (mut child_namespace, generation) = self
             .spawn_context
             .namespace
-            .child_with_path_substitution(CHILD_PID_PLACEHOLDER, &pid.0.to_string());
+            .child_with_path_substitution(CHILD_PID_PLACEHOLDER, &pid.as_u64().to_string());
         self.rebind_proc_spawners(&mut child_namespace, pid);
         (child_namespace, generation)
     }
@@ -644,7 +644,7 @@ impl ProcFs {
                     .unwrap_or_default(),
             )
         };
-        let pid = pid.0.to_string();
+        let pid = pid.as_u64().to_string();
         match &event {
             ProcessEvent::Input { count } => {
                 for observer in input_observers {
@@ -702,7 +702,7 @@ impl ProcessOutputEventSource for ProcFs {
                 .entry(pid)
                 .or_default()
                 .push(sink.clone());
-            (pid.0.to_string(), replay)
+            (pid.as_u64().to_string(), replay)
         };
         for count in replay {
             sink.output_appended(&pid_text, count).await;
@@ -739,7 +739,7 @@ impl ProcessInputEventSource for ProcFs {
                 .entry(pid)
                 .or_default()
                 .push(sink.clone());
-            (pid.0.to_string(), replay)
+            (pid.as_u64().to_string(), replay)
         };
         for count in replay {
             sink.input_appended(&pid_text, count).await;
@@ -781,7 +781,7 @@ impl ProcessIoEventSource for ProcFs {
                 .entry(pid)
                 .or_default()
                 .push(observer_for_state);
-            (pid.0.to_string(), replay)
+            (pid.as_u64().to_string(), replay)
         };
         for (kind, count) in replay {
             replay_sink.io_appended(&pid_text, kind, count).await;
@@ -814,7 +814,7 @@ impl ProcessEventSource for ProcFs {
                 .entry(pid)
                 .or_default()
                 .push(observer_for_state);
-            (pid.0.to_string(), replay)
+            (pid.as_u64().to_string(), replay)
         };
         for event in replay {
             replay_sink.process_event(&pid_text, event).await;
@@ -836,7 +836,7 @@ fn next_view_id() -> u64 {
 }
 
 fn parse_pid(name: &str) -> Option<Pid> {
-    name.parse::<u64>().ok().map(Pid)
+    name.parse::<u64>().ok().map(Pid::new)
 }
 
 fn append_io_event_sync(events: &Stream, kind: &str, count: u32) {

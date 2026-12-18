@@ -298,7 +298,7 @@ impl AgentConformanceChecker {
     }
 
     async fn walk(&self, path: &str) -> Result<Fid, ErrorCode> {
-        let fid = Fid(self.next_fid.fetch_add(1, Ordering::Relaxed));
+        let fid = Fid::new(self.next_fid.fetch_add(1, Ordering::Relaxed));
         self.call(Request::Walk {
             fid: Fid::ROOT,
             newfid: fid,

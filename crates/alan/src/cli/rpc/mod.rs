@@ -292,8 +292,11 @@ pub(crate) async fn boot_owned_host_instance(
         base_config.with_project_startup_context(startup)
     };
     let host = AlanOsHost::boot(config, paths.clone()).await?;
-    let (boot_id, host_pid, root_pid) =
-        (host.status().boot_id, host.status().pid, host.root_pid().0);
+    let (boot_id, host_pid, root_pid) = (
+        host.status().boot_id,
+        host.status().pid,
+        host.root_pid().as_u64(),
+    );
     let (automation, connection) = host.initial_automation().await?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let server_task = tokio::spawn(async move {

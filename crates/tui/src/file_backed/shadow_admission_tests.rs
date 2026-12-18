@@ -97,7 +97,7 @@ async fn frozen_pending_responses_use_request_files_without_creating_input() {
         for _repeat in 0..3 {
             let original = case["input"].as_str().unwrap().to_owned();
             // The fixture acts as the request owner; the response uses the product client path.
-            let fid = Fid(1_000_000);
+            let fid = Fid::new(1_000_000);
             root.walk(
                 Fid::ROOT,
                 fid,

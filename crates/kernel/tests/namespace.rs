@@ -65,14 +65,14 @@ async fn read_only_mount_enforces_access_on_calls() {
     // Read-opens and reads pass through.
     ro.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(1),
+        newfid: Fid::new(1),
         names: vec!["greeting".into()],
     })
     .await
     .unwrap();
     assert!(matches!(
         ro.call(Request::Open {
-            fid: Fid(1),
+            fid: Fid::new(1),
             mode: OpenMode::Read
         })
         .await,
@@ -81,7 +81,7 @@ async fn read_only_mount_enforces_access_on_calls() {
     // Mutating calls are rejected by the mount, before reaching the tree.
     assert_eq!(
         ro.call(Request::Open {
-            fid: Fid(2),
+            fid: Fid::new(2),
             mode: OpenMode::Write
         })
         .await,
@@ -89,7 +89,7 @@ async fn read_only_mount_enforces_access_on_calls() {
     );
     assert_eq!(
         ro.call(Request::Open {
-            fid: Fid(2),
+            fid: Fid::new(2),
             mode: OpenMode::WriteExclusive
         })
         .await,
@@ -97,7 +97,7 @@ async fn read_only_mount_enforces_access_on_calls() {
     );
     assert_eq!(
         ro.call(Request::Open {
-            fid: Fid(2),
+            fid: Fid::new(2),
             mode: OpenMode::ReadWrite
         })
         .await,
@@ -105,7 +105,7 @@ async fn read_only_mount_enforces_access_on_calls() {
     );
     assert_eq!(
         ro.call(Request::Write {
-            fid: Fid(1),
+            fid: Fid::new(1),
             offset: 0,
             data: b"x".to_vec()
         })
@@ -117,14 +117,14 @@ async fn read_only_mount_enforces_access_on_calls() {
     let rw = ns.resolve("/mnt/llm/submit").unwrap();
     rw.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(3),
+        newfid: Fid::new(3),
         names: vec!["submit".into()],
     })
     .await
     .unwrap();
     assert!(matches!(
         rw.call(Request::Open {
-            fid: Fid(3),
+            fid: Fid::new(3),
             mode: OpenMode::Write
         })
         .await,
@@ -153,7 +153,7 @@ async fn resolve_candidates_searches_union_contributors() {
         candidates[0]
             .call(Request::Walk {
                 fid: Fid::ROOT,
-                newfid: Fid(1),
+                newfid: Fid::new(1),
                 names: vec!["greeting".into()]
             })
             .await
@@ -163,7 +163,7 @@ async fn resolve_candidates_searches_union_contributors() {
     candidates[1]
         .call(Request::Walk {
             fid: Fid::ROOT,
-            newfid: Fid(2),
+            newfid: Fid::new(2),
             names: vec!["greeting".into()],
         })
         .await
@@ -185,12 +185,12 @@ async fn read_only_mount_masks_stat_writability() {
     let ro = ns.resolve("/proc-ro/clone").unwrap();
     ro.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(1),
+        newfid: Fid::new(1),
         names: vec!["clone".into()],
     })
     .await
     .unwrap();
-    let Response::Stat { stat } = ro.call(Request::Stat { fid: Fid(1) }).await.unwrap() else {
+    let Response::Stat { stat } = ro.call(Request::Stat { fid: Fid::new(1) }).await.unwrap() else {
         panic!("expected stat");
     };
     assert!(
@@ -201,12 +201,12 @@ async fn read_only_mount_masks_stat_writability() {
     let rw = ns.resolve("/proc-rw/clone").unwrap();
     rw.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(2),
+        newfid: Fid::new(2),
         names: vec!["clone".into()],
     })
     .await
     .unwrap();
-    let Response::Stat { stat } = rw.call(Request::Stat { fid: Fid(2) }).await.unwrap() else {
+    let Response::Stat { stat } = rw.call(Request::Stat { fid: Fid::new(2) }).await.unwrap() else {
         panic!("expected stat");
     };
     assert!(
@@ -233,7 +233,7 @@ async fn resolve_candidates_keeps_only_the_longest_prefix() {
         candidates[0]
             .call(Request::Walk {
                 fid: Fid::ROOT,
-                newfid: Fid(1),
+                newfid: Fid::new(1),
                 names: vec!["greeting".into()]
             })
             .await
@@ -255,21 +255,21 @@ async fn resolve_routes_a_path_into_the_mounted_tree() {
     resolved
         .call(Request::Walk {
             fid: Fid::ROOT,
-            newfid: Fid(1),
+            newfid: Fid::new(1),
             names: resolved.rel.clone(),
         })
         .await
         .unwrap();
     resolved
         .call(Request::Open {
-            fid: Fid(1),
+            fid: Fid::new(1),
             mode: OpenMode::Read,
         })
         .await
         .unwrap();
     let read = resolved
         .call(Request::Read {
-            fid: Fid(1),
+            fid: Fid::new(1),
             offset: 0,
             count: 64,
         })
@@ -310,21 +310,21 @@ async fn bind_aliases_a_mounted_tree_under_a_new_path() {
     resolved
         .call(Request::Walk {
             fid: Fid::ROOT,
-            newfid: Fid(1),
+            newfid: Fid::new(1),
             names: resolved.rel.clone(),
         })
         .await
         .unwrap();
     resolved
         .call(Request::Open {
-            fid: Fid(1),
+            fid: Fid::new(1),
             mode: OpenMode::Read,
         })
         .await
         .unwrap();
     let read = resolved
         .call(Request::Read {
-            fid: Fid(1),
+            fid: Fid::new(1),
             offset: 0,
             count: 64,
         })

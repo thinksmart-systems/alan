@@ -343,7 +343,7 @@ async fn renderer_hydration_retries_all_streams_after_root_pid_changes() {
     );
 
     assert_eq!(
-        create_request(&agent_root, &old_pid, Fid(50_001)).await,
+        create_request(&agent_root, &old_pid, Fid::new(50_001)).await,
         "r0"
     );
     assert!(
@@ -356,7 +356,7 @@ async fn renderer_hydration_retries_all_streams_after_root_pid_changes() {
         "renderer must not retain a request tail from the previous PID"
     );
     assert_eq!(
-        create_request(&agent_root, &new_pid, Fid(50_002)).await,
+        create_request(&agent_root, &new_pid, Fid::new(50_002)).await,
         "r0"
     );
     assert_eq!(

@@ -159,7 +159,7 @@ async fn one_for_one_leaf_self_heals_without_dropping_live_root_or_local_entry_s
         transport
             .call(Request::Walk {
                 fid: Fid::ROOT,
-                newfid: Fid(201),
+                newfid: Fid::new(201),
                 names: vec!["mnt".into(), "package".into(), "status".into()],
             })
             .await,
@@ -176,7 +176,7 @@ async fn one_for_one_leaf_self_heals_without_dropping_live_root_or_local_entry_s
     // Downstream units and live sessions must NOT have been restarted or dropped.
     assert_eq!(manager.root_pid(), root_pid_before);
     for (untouched, expected_pid) in [
-        ("root-agent", root_pid_before.0),
+        ("root-agent", root_pid_before.as_u64()),
         ("local-entry", local_entry_pid_before),
         ("agent-runtime", agent_runtime_pid_before),
     ] {
@@ -189,7 +189,7 @@ async fn one_for_one_leaf_self_heals_without_dropping_live_root_or_local_entry_s
 
     // Active interactive session and local-entry shell remain healthy.
     assert_eq!(
-        read_trimmed(&shell, &format!("/proc/{}/status", session.pid.0)).await,
+        read_trimmed(&shell, &format!("/proc/{}/status", session.pid.as_u64())).await,
         "running"
     );
     assert!(shell.ls(&session.agent_path).await.is_ok());
@@ -197,20 +197,20 @@ async fn one_for_one_leaf_self_heals_without_dropping_live_root_or_local_entry_s
 
     // Pre-restart fid walked against /mnt/package/status must fail cleanly with ErrorCode::Io.
     assert_eq!(
-        transport.call(Request::Stat { fid: Fid(201) }).await,
+        transport.call(Request::Stat { fid: Fid::new(201) }).await,
         Err(ErrorCode::Io)
     );
     assert_eq!(
         transport
             .call(Request::Open {
-                fid: Fid(201),
+                fid: Fid::new(201),
                 mode: OpenMode::Read,
             })
             .await,
         Err(ErrorCode::Io)
     );
     assert_eq!(
-        transport.call(Request::Clunk { fid: Fid(201) }).await,
+        transport.call(Request::Clunk { fid: Fid::new(201) }).await,
         Err(ErrorCode::Io)
     );
 
@@ -279,7 +279,7 @@ async fn opt_in_rest_for_one_restarts_downstream_dependents_in_topological_order
         .unwrap()
         .pid
         .unwrap();
-    let old_root_pid = manager.root_pid().0;
+    let old_root_pid = manager.root_pid().as_u64();
     let mut upstream_pids = Vec::new();
     for name in ["connection", "package", "route", "host-mount"] {
         let pid = manager
@@ -307,7 +307,7 @@ async fn opt_in_rest_for_one_restarts_downstream_dependents_in_topological_order
     assert_ne!(new_ar_pid, old_ar_pid);
     assert_ne!(new_le_pid, old_le_pid);
     assert_ne!(new_root_pid, old_root_pid);
-    assert_eq!(manager.root_pid(), Pid(new_root_pid));
+    assert_eq!(manager.root_pid(), Pid::new(new_root_pid));
     assert_eq!(manager.state().lock().await.status(), SystemStatus::Ready);
 
     // Downstream dependents must reflect cascade restart telemetry without counting as failures.

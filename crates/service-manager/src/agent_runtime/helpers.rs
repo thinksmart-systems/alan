@@ -52,7 +52,7 @@ pub(super) async fn read_clone_pid(server: &impl FileServer, fid: Fid) -> Result
     let pid = String::from_utf8(server.read(fid, 0, 64).await?)?
         .parse::<u64>()
         .context("Agent Process clone PID is invalid")?;
-    Ok(Pid(pid))
+    Ok(Pid::new(pid))
 }
 
 pub(super) async fn commit_clone(

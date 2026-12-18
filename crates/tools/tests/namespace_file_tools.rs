@@ -33,7 +33,7 @@ fn tool_ctx_with_view(namespace_cwd: &str, view: Arc<MountFs>) -> ToolContext {
 async fn writable_tree_with_files(files: &[(&str, &[u8])]) -> InProcessTransport {
     let fs = Arc::new(RefMemFs::writable());
     for (idx, (name, bytes)) in files.iter().enumerate() {
-        let fid = Fid(idx as u64 + 1);
+        let fid = Fid::new(idx as u64 + 1);
         fs.create(Fid::ROOT, fid, name, FileKind::File)
             .await
             .unwrap();
@@ -428,7 +428,7 @@ async fn memory_and_embedded_app_mounts_work_uniformly_without_host_adapter() {
 }
 
 async fn spawn_proc_entry(procfs: &ProcFs) -> u64 {
-    let fid = Fid(1);
+    let fid = Fid::new(1);
     procfs
         .walk(Fid::ROOT, fid, &["clone".to_string()])
         .await

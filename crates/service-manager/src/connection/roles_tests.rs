@@ -114,15 +114,17 @@ async fn blocked_role_events_do_not_hold_the_fid_lock() {
         Arc::new(llmfs.operation_view()),
         "accounts/acc1/call/gpt-5.4",
     );
-    fs.walk(Fid::ROOT, Fid(1), &["clone".into()]).await.unwrap();
-    fs.open(Fid(1), OpenMode::ReadWrite).await.unwrap();
-    let id = String::from_utf8(fs.read(Fid(1), 0, 64).await.unwrap()).unwrap();
-    fs.walk(Fid::ROOT, Fid(2), &[id.clone(), "events".into()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["clone".into()])
         .await
         .unwrap();
-    fs.open(Fid(2), OpenMode::Read).await.unwrap();
+    fs.open(Fid::new(1), OpenMode::ReadWrite).await.unwrap();
+    let id = String::from_utf8(fs.read(Fid::new(1), 0, 64).await.unwrap()).unwrap();
+    fs.walk(Fid::ROOT, Fid::new(2), &[id.clone(), "events".into()])
+        .await
+        .unwrap();
+    fs.open(Fid::new(2), OpenMode::Read).await.unwrap();
 
-    let read = fs.read(Fid(2), 0, 4096);
+    let read = fs.read(Fid::new(2), 0, 4096);
     tokio::pin!(read);
     poll_fn(|cx| {
         assert!(read.as_mut().poll(cx).is_pending());
@@ -130,11 +132,11 @@ async fn blocked_role_events_do_not_hold_the_fid_lock() {
     })
     .await;
     tokio::time::timeout(Duration::from_secs(1), async {
-        fs.walk(Fid::ROOT, Fid(3), &[id, "ctl".into()])
+        fs.walk(Fid::ROOT, Fid::new(3), &[id, "ctl".into()])
             .await
             .unwrap();
-        fs.open(Fid(3), OpenMode::Write).await.unwrap();
-        fs.write(Fid(3), 0, b"abort").await.unwrap();
+        fs.open(Fid::new(3), OpenMode::Write).await.unwrap();
+        fs.write(Fid::new(3), 0, b"abort").await.unwrap();
         assert!(
             String::from_utf8(read.await.unwrap())
                 .unwrap()
@@ -177,21 +179,21 @@ async fn role_mounts_narrow_child_access_and_isolate_operations() {
     resolved
         .call(alan_ap::Request::Walk {
             fid: Fid::ROOT,
-            newfid: Fid(41),
+            newfid: Fid::new(41),
             names: vec!["clone".into()],
         })
         .await
         .unwrap();
     resolved
         .call(alan_ap::Request::Open {
-            fid: Fid(41),
+            fid: Fid::new(41),
             mode: OpenMode::ReadWrite,
         })
         .await
         .unwrap();
     let alan_ap::Response::Read { data } = resolved
         .call(alan_ap::Request::Read {
-            fid: Fid(41),
+            fid: Fid::new(41),
             offset: 0,
             count: 64,
         })
@@ -290,21 +292,21 @@ async fn role_mount_injects_role_default_reasoning_effort_into_generation() {
     resolved
         .call(alan_ap::Request::Walk {
             fid: Fid::ROOT,
-            newfid: Fid(51),
+            newfid: Fid::new(51),
             names: vec!["clone".into()],
         })
         .await
         .unwrap();
     resolved
         .call(alan_ap::Request::Open {
-            fid: Fid(51),
+            fid: Fid::new(51),
             mode: OpenMode::ReadWrite,
         })
         .await
         .unwrap();
     let alan_ap::Response::Read { data } = resolved
         .call(alan_ap::Request::Read {
-            fid: Fid(51),
+            fid: Fid::new(51),
             offset: 0,
             count: 64,
         })
@@ -315,20 +317,20 @@ async fn role_mount_injects_role_default_reasoning_effort_into_generation() {
     };
     let gen_id = String::from_utf8(data).unwrap();
     resolved
-        .call(alan_ap::Request::Clunk { fid: Fid(51) })
+        .call(alan_ap::Request::Clunk { fid: Fid::new(51) })
         .await
         .unwrap();
     resolved
         .call(alan_ap::Request::Walk {
             fid: Fid::ROOT,
-            newfid: Fid(52),
+            newfid: Fid::new(52),
             names: vec![gen_id, "data".into()],
         })
         .await
         .unwrap();
     resolved
         .call(alan_ap::Request::Open {
-            fid: Fid(52),
+            fid: Fid::new(52),
             mode: OpenMode::Write,
         })
         .await
@@ -339,14 +341,14 @@ async fn role_mount_injects_role_default_reasoning_effort_into_generation() {
     });
     resolved
         .call(alan_ap::Request::Write {
-            fid: Fid(52),
+            fid: Fid::new(52),
             offset: 0,
             data: serde_json::to_vec(&req).unwrap(),
         })
         .await
         .unwrap();
     resolved
-        .call(alan_ap::Request::Clunk { fid: Fid(52) })
+        .call(alan_ap::Request::Clunk { fid: Fid::new(52) })
         .await
         .unwrap();
     let recorded = tokio::time::timeout(std::time::Duration::from_secs(2), async {

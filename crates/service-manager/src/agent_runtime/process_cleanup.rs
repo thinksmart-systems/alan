@@ -37,19 +37,19 @@ impl Drop for ProcessCleanup {
                     if let Err(error) =
                         wait_for_process_exit(&service.procfs, pid, Duration::from_secs(12)).await
                     {
-                        tracing::warn!(pid = pid.0, %error, "Agent Process cleanup deferred");
+                        tracing::warn!(pid = pid.as_u64(), %error, "Agent Process cleanup deferred");
                         return;
                     }
                     let managed_root = service
                         .root_runtime_handles
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .contains_key(&pid.0);
+                        .contains_key(&pid.as_u64());
                     if managed_root {
                         return;
                     }
                     if let Err(error) = service.release_process(pid).await {
-                        tracing::warn!(pid = pid.0, %error, "Agent Process cleanup failed");
+                        tracing::warn!(pid = pid.as_u64(), %error, "Agent Process cleanup failed");
                     }
                 }
             });

@@ -15,14 +15,14 @@ async fn connection_models_file_falls_back_to_provider_baseline_and_updates_live
 
     // `models` is listed under `connections/<conn>/` and is read-only.
     let listing =
-        String::from_utf8(read_all(&fs, &["connections", "vertex-main"], Fid(200)).await).unwrap();
+        String::from_utf8(read_all(&fs, &["connections", "vertex-main"], Fid::new(200)).await).unwrap();
     assert!(
         listing.lines().any(|line| line == "models"),
         "connection dir should list models: {listing:?}"
     );
     fs.walk(
         Fid::ROOT,
-        Fid(201),
+        Fid::new(201),
         &[
             "connections".into(),
             "vertex-main".into(),
@@ -31,12 +31,12 @@ async fn connection_models_file_falls_back_to_provider_baseline_and_updates_live
     )
     .await
     .unwrap();
-    assert_eq!(fs.open(Fid(201), OpenMode::Write).await, Err(ErrorCode::NoAccess));
-    let initial_stat = fs.stat(Fid(201)).await.unwrap();
+    assert_eq!(fs.open(Fid::new(201), OpenMode::Write).await, Err(ErrorCode::NoAccess));
+    let initial_stat = fs.stat(Fid::new(201)).await.unwrap();
 
     // Before live catalog publication, falls back to canonical provider baseline.
     let baseline_doc: serde_json::Value = serde_json::from_slice(
-        &read_all(&fs, &["connections", "vertex-main", "models"], Fid(202)).await,
+        &read_all(&fs, &["connections", "vertex-main", "models"], Fid::new(202)).await,
     )
     .unwrap();
     assert_eq!(baseline_doc["version"], 1);
@@ -67,7 +67,7 @@ async fn connection_models_file_falls_back_to_provider_baseline_and_updates_live
         &read_all(
             &fs,
             &["drivers", "gemini_generate_content", "capabilities"],
-            Fid(203),
+            Fid::new(203),
         )
         .await,
     )
@@ -77,7 +77,7 @@ async fn connection_models_file_falls_back_to_provider_baseline_and_updates_live
     assert!(
         fs.walk(
             Fid::ROOT,
-            Fid(207),
+            Fid::new(207),
             &[
                 "drivers".into(),
                 "gemini_generate_content".into(),
@@ -118,7 +118,7 @@ async fn connection_models_file_falls_back_to_provider_baseline_and_updates_live
     assert!(fs.set_connection_models("vertex-main", live_models.clone()));
     assert!(!fs.set_connection_models("missing", live_models));
 
-    let updated_stat = fs.stat(Fid(201)).await.unwrap();
+    let updated_stat = fs.stat(Fid::new(201)).await.unwrap();
     assert!(
         updated_stat.qid.version > initial_stat.qid.version,
         "publishing live models must bump models qid version"
@@ -126,10 +126,10 @@ async fn connection_models_file_falls_back_to_provider_baseline_and_updates_live
 
     for conn in ["vertex-main", "default"] {
         let live_doc: serde_json::Value = serde_json::from_slice(
-            &read_all(&fs, &["connections", conn, "models"], Fid(204)).await,
+            &read_all(&fs, &["connections", conn, "models"], Fid::new(204)).await,
         )
         .unwrap();
-        fs.clunk(Fid(204)).await.unwrap();
+        fs.clunk(Fid::new(204)).await.unwrap();
         assert_eq!(live_doc["version"], 1);
         assert_eq!(live_doc["connection"], conn);
         assert_eq!(live_doc["provider"], "google_gemini_generate_content");
@@ -147,7 +147,7 @@ async fn connection_models_file_falls_back_to_provider_baseline_and_updates_live
     // Narrowed views and snapshots inherit the live model catalog cleanly.
     let snapshot = fs.connection_snapshot("vertex-main");
     let snap_doc: serde_json::Value = serde_json::from_slice(
-        &read_all(&snapshot, &["connections", "vertex-main", "models"], Fid(205)).await,
+        &read_all(&snapshot, &["connections", "vertex-main", "models"], Fid::new(205)).await,
     )
     .unwrap();
     assert_eq!(snap_doc["source"], "live");
@@ -156,7 +156,7 @@ async fn connection_models_file_falls_back_to_provider_baseline_and_updates_live
     // Clearing live models falls back cleanly to provider baseline again.
     assert!(fs.clear_connection_models("vertex-main"));
     let cleared_doc: serde_json::Value = serde_json::from_slice(
-        &read_all(&fs, &["connections", "vertex-main", "models"], Fid(206)).await,
+        &read_all(&fs, &["connections", "vertex-main", "models"], Fid::new(206)).await,
     )
     .unwrap();
     assert_eq!(cleared_doc["source"], "bundled-gemini");

@@ -87,29 +87,33 @@ async fn stale_handoff_is_refused_and_branch_status_is_read_only() {
         .await
         .unwrap();
     branches
-        .walk(Fid::ROOT, Fid(1), &["ctl".into()])
+        .walk(Fid::ROOT, Fid::new(1), &["ctl".into()])
         .await
         .unwrap();
-    branches.open(Fid(1), OpenMode::Write).await.unwrap();
+    branches.open(Fid::new(1), OpenMode::Write).await.unwrap();
     let command = serde_json::json!({"op":"fork","id":"candidate","from":"base","delta":"edit","workspace_ref":id,"backing_kind":"native_cow"});
     branches
-        .write(Fid(1), 0, command.to_string().as_bytes())
+        .write(Fid::new(1), 0, command.to_string().as_bytes())
         .await
         .unwrap();
-    branches.clunk(Fid(1)).await.unwrap();
+    branches.clunk(Fid::new(1)).await.unwrap();
     branches
-        .walk(Fid::ROOT, Fid(2), &["branches".into(), "candidate".into()])
+        .walk(
+            Fid::ROOT,
+            Fid::new(2),
+            &["branches".into(), "candidate".into()],
+        )
         .await
         .unwrap();
-    let original = branches.open(Fid(2), OpenMode::Read).await.unwrap();
+    let original = branches.open(Fid::new(2), OpenMode::Read).await.unwrap();
     fs::write(record.tree_path.join("a"), "changed after review").unwrap();
     let old = manager.prepared_handoff(id).unwrap().patch_file_name;
     assert!(manager.sync_expected(id, &prov, &old).is_err());
-    let bytes = branches.read(Fid(2), 0, 4096).await.unwrap();
+    let bytes = branches.read(Fid::new(2), 0, 4096).await.unwrap();
     let branch: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(branch["delivery"], "recovery_required");
     assert!(!String::from_utf8_lossy(&bytes).contains(&*temp.path().to_string_lossy()));
-    assert_ne!(branches.stat(Fid(2)).await.unwrap().qid, original);
+    assert_ne!(branches.stat(Fid::new(2)).await.unwrap().qid, original);
     assert_eq!(fs::read(record.host_root.join("a")).unwrap(), b"old");
     let new = manager.prepare_handoff(id, &prov).unwrap();
     assert!(manager.sync_expected(id, &prov, &old).is_err());

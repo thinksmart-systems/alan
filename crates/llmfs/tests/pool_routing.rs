@@ -236,14 +236,14 @@ async fn pre_stream_retryable_failure_fails_over_to_second_account() {
         false,
     );
 
-    let id = open_clone(&fs, &["pools", "coding", "clone"], Fid(1))
+    let id = open_clone(&fs, &["pools", "coding", "clone"], Fid::new(1))
         .await
         .unwrap();
-    commit(&fs, &["pools", "coding", &id, "data"], Fid(2), REQUEST)
+    commit(&fs, &["pools", "coding", &id, "data"], Fid::new(2), REQUEST)
         .await
         .unwrap();
 
-    let events = drain_events(&fs, &["pools", "coding", &id, "events"], Fid(3)).await;
+    let events = drain_events(&fs, &["pools", "coding", &id, "events"], Fid::new(3)).await;
     assert!(
         events.contains("\"done\""),
         "second account completed: {events}"
@@ -251,18 +251,18 @@ async fn pre_stream_retryable_failure_fails_over_to_second_account() {
     assert_eq!(first_calls.load(Ordering::SeqCst), 1);
 
     // Provenance names the account that actually served the request.
-    let status = read_status(&fs, &["pools", "coding", &id, "status"], Fid(4)).await;
+    let status = read_status(&fs, &["pools", "coding", &id, "status"], Fid::new(4)).await;
     assert_eq!(status["status"], "done");
     assert_eq!(status["provenance"]["actual_account"], "acc2");
     assert_eq!(status["provenance"]["actual_model"], "m1");
 
     // A cooldown was recorded for the failing account and is inspectable.
-    let cooldown = read_status(&fs, &["accounts", "acc1", "cooldown"], Fid(5)).await;
+    let cooldown = read_status(&fs, &["accounts", "acc1", "cooldown"], Fid::new(5)).await;
     assert_eq!(cooldown["cooldown"]["active"], true);
     assert_eq!(cooldown["cooldown"]["kind"], "quota_window_exhausted");
 
     // The routing event stream carries cooldown + fallback + selection records.
-    let routing = read_routing_events(&fs, Fid(6)).await;
+    let routing = read_routing_events(&fs, Fid::new(6)).await;
     let kinds: Vec<&str> = routing
         .iter()
         .filter_map(|record| record["kind"].as_str())
@@ -286,15 +286,15 @@ async fn fail_closed_error_does_not_retry_or_fall_back() {
         false,
     );
 
-    let id = open_clone(&fs, &["pools", "coding", "clone"], Fid(1))
+    let id = open_clone(&fs, &["pools", "coding", "clone"], Fid::new(1))
         .await
         .unwrap();
     // A fail-closed pool surfaces the failure at commit time (clunk), not as a
     // silent success.
-    let commit_result = commit(&fs, &["pools", "coding", &id, "data"], Fid(2), REQUEST).await;
+    let commit_result = commit(&fs, &["pools", "coding", &id, "data"], Fid::new(2), REQUEST).await;
     assert_eq!(commit_result, Err(ErrorCode::Io));
 
-    let events = drain_events(&fs, &["pools", "coding", &id, "events"], Fid(3)).await;
+    let events = drain_events(&fs, &["pools", "coding", &id, "events"], Fid::new(3)).await;
     assert!(events.contains("\"error\""), "fail-closed error: {events}");
     assert_eq!(first_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -316,14 +316,14 @@ async fn mid_stream_failure_fails_closed_without_retry() {
         false,
     );
 
-    let id = open_clone(&fs, &["pools", "coding", "clone"], Fid(1))
+    let id = open_clone(&fs, &["pools", "coding", "clone"], Fid::new(1))
         .await
         .unwrap();
-    commit(&fs, &["pools", "coding", &id, "data"], Fid(2), REQUEST)
+    commit(&fs, &["pools", "coding", &id, "data"], Fid::new(2), REQUEST)
         .await
         .unwrap();
 
-    let events = drain_events(&fs, &["pools", "coding", &id, "events"], Fid(3)).await;
+    let events = drain_events(&fs, &["pools", "coding", &id, "events"], Fid::new(3)).await;
     assert!(
         events.contains("partial"),
         "streamed before failure: {events}"
@@ -372,14 +372,14 @@ async fn cross_model_fallback_is_not_attempted_without_explicit_rules() {
         ),
     );
 
-    let id = open_clone(&fs, &["pools", "coding", "clone"], Fid(1))
+    let id = open_clone(&fs, &["pools", "coding", "clone"], Fid::new(1))
         .await
         .unwrap();
     // Without explicit cross-model rules the pool fails closed at commit time.
-    let commit_result = commit(&fs, &["pools", "coding", &id, "data"], Fid(2), REQUEST).await;
+    let commit_result = commit(&fs, &["pools", "coding", &id, "data"], Fid::new(2), REQUEST).await;
     assert_eq!(commit_result, Err(ErrorCode::Io));
 
-    let events = drain_events(&fs, &["pools", "coding", &id, "events"], Fid(3)).await;
+    let events = drain_events(&fs, &["pools", "coding", &id, "events"], Fid::new(3)).await;
     assert!(
         events.contains("\"error\""),
         "no cross-model fallback without explicit rules: {events}"
@@ -421,17 +421,17 @@ async fn explicit_cross_model_fallback_reports_provenance() {
         .with_cross_model_fallback(true),
     );
 
-    let id = open_clone(&fs, &["pools", "coding", "clone"], Fid(1))
+    let id = open_clone(&fs, &["pools", "coding", "clone"], Fid::new(1))
         .await
         .unwrap();
-    commit(&fs, &["pools", "coding", &id, "data"], Fid(2), REQUEST)
+    commit(&fs, &["pools", "coding", &id, "data"], Fid::new(2), REQUEST)
         .await
         .unwrap();
 
-    let events = drain_events(&fs, &["pools", "coding", &id, "events"], Fid(3)).await;
+    let events = drain_events(&fs, &["pools", "coding", &id, "events"], Fid::new(3)).await;
     assert!(events.contains("\"done\""), "fallback completed: {events}");
 
-    let status = read_status(&fs, &["pools", "coding", &id, "status"], Fid(4)).await;
+    let status = read_status(&fs, &["pools", "coding", &id, "status"], Fid::new(4)).await;
     assert_eq!(status["provenance"]["actual_account"], "acc2");
     assert_eq!(status["provenance"]["actual_model"], "m2");
 }
@@ -446,20 +446,20 @@ async fn pool_events_stream_records_selection_and_cooldown() {
         ok_provider(),
         false,
     );
-    let id = open_clone(&fs, &["pools", "coding", "clone"], Fid(1))
+    let id = open_clone(&fs, &["pools", "coding", "clone"], Fid::new(1))
         .await
         .unwrap();
-    commit(&fs, &["pools", "coding", &id, "data"], Fid(2), REQUEST)
+    commit(&fs, &["pools", "coding", &id, "data"], Fid::new(2), REQUEST)
         .await
         .unwrap();
-    let _ = drain_events(&fs, &["pools", "coding", &id, "events"], Fid(3)).await;
+    let _ = drain_events(&fs, &["pools", "coding", &id, "events"], Fid::new(3)).await;
 
     // Read the routing event log from offset 0.
-    fs.walk(Fid::ROOT, Fid(4), &["events".into()])
+    fs.walk(Fid::ROOT, Fid::new(4), &["events".into()])
         .await
         .unwrap();
-    fs.open(Fid(4), OpenMode::Read).await.unwrap();
-    let bytes = fs.read(Fid(4), 0, 65536).await.unwrap();
+    fs.open(Fid::new(4), OpenMode::Read).await.unwrap();
+    let bytes = fs.read(Fid::new(4), 0, 65536).await.unwrap();
     let text = String::from_utf8(bytes).unwrap();
     let kinds: Vec<String> = text
         .lines()
@@ -481,10 +481,10 @@ async fn account_call_and_pool_are_duck_typed() {
     ] {
         let listing = {
             let names: Vec<String> = path.iter().map(|s| s.to_string()).collect();
-            fs.walk(Fid::ROOT, Fid(1), &names).await.unwrap();
-            fs.open(Fid(1), OpenMode::Read).await.unwrap();
-            let bytes = fs.read(Fid(1), 0, 4096).await.unwrap();
-            fs.clunk(Fid(1)).await.unwrap();
+            fs.walk(Fid::ROOT, Fid::new(1), &names).await.unwrap();
+            fs.open(Fid::new(1), OpenMode::Read).await.unwrap();
+            let bytes = fs.read(Fid::new(1), 0, 4096).await.unwrap();
+            fs.clunk(Fid::new(1)).await.unwrap();
             String::from_utf8(bytes).unwrap()
         };
         for entry in ["clone", "evaluate", "decide", "capabilities", "meter"] {
@@ -547,18 +547,18 @@ async fn asynchronous_handshake_errors_fail_over_before_selection_and_meter_the_
             ok_provider(),
             false,
         );
-        let id = open_clone(&fs, &["pools", "coding", "clone"], Fid(1))
+        let id = open_clone(&fs, &["pools", "coding", "clone"], Fid::new(1))
             .await
             .unwrap();
-        commit(&fs, &["pools", "coding", &id, "data"], Fid(2), REQUEST)
+        commit(&fs, &["pools", "coding", &id, "data"], Fid::new(2), REQUEST)
             .await
             .unwrap();
         assert!(
-            drain_events(&fs, &["pools", "coding", &id, "events"], Fid(3))
+            drain_events(&fs, &["pools", "coding", &id, "events"], Fid::new(3))
                 .await
                 .contains("\"done\"")
         );
-        let routing = read_routing_events(&fs, Fid(4)).await;
+        let routing = read_routing_events(&fs, Fid::new(4)).await;
         assert_eq!(
             routing
                 .iter()
@@ -573,12 +573,12 @@ async fn asynchronous_handshake_errors_fail_over_before_selection_and_meter_the_
             (vec!["accounts", "acc1", "call", "m1", "meter"], 0, 0),
             (vec!["accounts", "acc2", "call", "m1", "meter"], 1, 2),
         ] {
-            let meter = read_status(&fs, &path, Fid(5)).await;
+            let meter = read_status(&fs, &path, Fid::new(5)).await;
             assert_eq!(meter["meter"]["generation_starts"], starts);
             assert_eq!(meter["meter"]["total_tokens"], tokens);
         }
         assert!(
-            read_status(&fs, &["pools", "coding", "capabilities"], Fid(6)).await["capabilities"]
+            read_status(&fs, &["pools", "coding", "capabilities"], Fid::new(6)).await["capabilities"]
                 .is_object()
         );
     }
@@ -604,10 +604,10 @@ async fn configured_primary_survives_pin_and_unavailability() {
         ],
     );
     fs.register_pool("coding", rules.clone().with_cross_model_fallback(true));
-    commit(&fs, &["pools", "coding", "ctl"], Fid(1), b"pin other")
+    commit(&fs, &["pools", "coding", "ctl"], Fid::new(1), b"pin other")
         .await
         .unwrap();
-    let status = read_status(&fs, &["pools", "coding", "status"], Fid(2)).await;
+    let status = read_status(&fs, &["pools", "coding", "status"], Fid::new(2)).await;
     assert_eq!(status["order"][0]["account"], "acc1");
     assert_eq!(status["order"][1]["account"], "acc2");
     assert_eq!(status["order"][2]["account"], "other");
@@ -619,19 +619,29 @@ async fn configured_primary_survives_pin_and_unavailability() {
         Duration::from_secs(30),
         "test",
     );
-    commit(&fs, &["accounts", "acc2", "ctl"], Fid(3), b"disable")
+    commit(&fs, &["accounts", "acc2", "ctl"], Fid::new(3), b"disable")
         .await
         .unwrap();
     assert_eq!(
-        open_clone(&fs, &["pools", "coding", "clone"], Fid(4)).await,
+        open_clone(&fs, &["pools", "coding", "clone"], Fid::new(4)).await,
         Err(ErrorCode::NoAccess)
     );
     assert_eq!(
-        open_clone(&fs, &["accounts", "acc1", "call", "m1", "clone"], Fid(5)).await,
+        open_clone(
+            &fs,
+            &["accounts", "acc1", "call", "m1", "clone"],
+            Fid::new(5)
+        )
+        .await,
         Err(ErrorCode::NoAccess)
     );
     assert_eq!(
-        open_clone(&fs, &["accounts", "acc2", "call", "m1", "clone"], Fid(6)).await,
+        open_clone(
+            &fs,
+            &["accounts", "acc2", "call", "m1", "clone"],
+            Fid::new(6)
+        )
+        .await,
         Err(ErrorCode::NoAccess)
     );
 }
@@ -667,22 +677,27 @@ async fn default_role_generation_routes_using_live_candidate_quota() {
     for (refresh, expected) in [(None, "acc2"), (Some(20.), "acc1")] {
         if let Some(amount) = refresh {
             // Clear the live sticky preference before ranking the refreshed quota.
-            commit(&fs, &["pools", "coding", "ctl"], Fid(5), b"clear-affinity")
-                .await
-                .unwrap();
+            commit(
+                &fs,
+                &["pools", "coding", "ctl"],
+                Fid::new(5),
+                b"clear-affinity",
+            )
+            .await
+            .unwrap();
             fs.set_account_quota("acc1", quota(amount));
         }
-        let id = open_clone(&role, &["clone"], Fid(1)).await.unwrap();
-        commit(&role, &[&id, "data"], Fid(2), REQUEST)
+        let id = open_clone(&role, &["clone"], Fid::new(1)).await.unwrap();
+        commit(&role, &[&id, "data"], Fid::new(2), REQUEST)
             .await
             .unwrap();
         assert!(
-            drain_events(&role, &[&id, "events"], Fid(3))
+            drain_events(&role, &[&id, "events"], Fid::new(3))
                 .await
                 .contains(r#""done""#)
         );
-        role.clunk(Fid(3)).await.unwrap();
-        let status = read_status(&role, &[&id, "status"], Fid(4)).await;
+        role.clunk(Fid::new(3)).await.unwrap();
+        let status = read_status(&role, &[&id, "status"], Fid::new(4)).await;
         assert_eq!(status["provenance"]["actual_account"], expected);
     }
 }
@@ -715,13 +730,13 @@ async fn quota_ranking_compares_matching_balances_and_window_bases() {
         Some(snapshot(QuotaUnit::Tokens, 1_000_000., 1., "USD")),
     );
     fs.set_account_quota("acc2", Some(snapshot(QuotaUnit::Requests, 1., 2., "USD")));
-    let status = read_status(&fs, &["pools", "coding", "status"], Fid(1)).await;
+    let status = read_status(&fs, &["pools", "coding", "status"], Fid::new(1)).await;
     assert_eq!(status["order"][0]["account"], "acc2");
     fs.set_account_quota("acc2", Some(snapshot(QuotaUnit::Requests, 1., 2., "EUR")));
-    let status = read_status(&fs, &["pools", "coding", "status"], Fid(1)).await;
+    let status = read_status(&fs, &["pools", "coding", "status"], Fid::new(1)).await;
     assert_eq!(status["order"][0]["account"], "acc1");
     fs.set_account_quota("acc1", Some(snapshot(QuotaUnit::Requests, 0., 1., "USD")));
-    let status = read_status(&fs, &["pools", "coding", "status"], Fid(1)).await;
+    let status = read_status(&fs, &["pools", "coding", "status"], Fid::new(1)).await;
     assert_eq!(status["order"][0]["account"], "acc2");
 }
 
@@ -729,7 +744,7 @@ async fn quota_ranking_compares_matching_balances_and_window_bases() {
 async fn restoring_affinity_replaces_previous_values_and_versions_status() {
     let fs = pool_fs(ok_provider(), ok_provider(), false);
     let path = ["pools", "coding", "status"].map(str::to_owned);
-    let fid = Fid(1);
+    let fid = Fid::new(1);
     fs.walk(Fid::ROOT, fid, &path).await.unwrap();
     let initial = fs.stat(fid).await.unwrap().qid.version;
 
@@ -741,7 +756,7 @@ async fn restoring_affinity_replaces_previous_values_and_versions_status() {
 
     fs.restore_pool_affinity("coding", None, Some("outside-pool"));
     assert_ne!(fs.stat(fid).await.unwrap().qid.version, pinned);
-    let status = read_status(&fs, &["pools", "coding", "status"], Fid(2)).await;
+    let status = read_status(&fs, &["pools", "coding", "status"], Fid::new(2)).await;
     assert!(status["pin"].is_null());
     assert!(status["sticky"].is_null());
 }
@@ -749,24 +764,28 @@ async fn restoring_affinity_replaces_previous_values_and_versions_status() {
 #[tokio::test]
 async fn invalid_pool_request_is_terminal_and_retired_operations_are_unreachable() {
     let fs = pool_fs(ok_provider(), ok_provider(), false);
-    let id = open_clone(&fs, &["pools", "coding", "clone"], Fid(1))
+    let id = open_clone(&fs, &["pools", "coding", "clone"], Fid::new(1))
         .await
         .unwrap();
     let data = ["pools", "coding", &id, "data"];
     assert_eq!(
-        commit(&fs, &data, Fid(2), br#"{"version":2,"messages":[]}"#).await,
+        commit(&fs, &data, Fid::new(2), br#"{"version":2,"messages":[]}"#).await,
         Err(ErrorCode::BadRequest)
     );
-    let status = read_status(&fs, &["pools", "coding", &id, "status"], Fid(3)).await;
+    let status = read_status(&fs, &["pools", "coding", &id, "status"], Fid::new(3)).await;
     assert_eq!(status["status"], "rejected");
 
-    let direct = open_clone(&fs, &["accounts", "acc1", "call", "m1", "clone"], Fid(4))
-        .await
-        .unwrap();
+    let direct = open_clone(
+        &fs,
+        &["accounts", "acc1", "call", "m1", "clone"],
+        Fid::new(4),
+    )
+    .await
+    .unwrap();
     commit(
         &fs,
         &["accounts", "acc1", "call", "m1", &direct, "data"],
-        Fid(5),
+        Fid::new(5),
         REQUEST,
     )
     .await
@@ -774,18 +793,18 @@ async fn invalid_pool_request_is_terminal_and_retired_operations_are_unreachable
     drain_events(
         &fs,
         &["accounts", "acc1", "call", "m1", &direct, "events"],
-        Fid(6),
+        Fid::new(6),
     )
     .await;
     let status = read_status(
         &fs,
         &["accounts", "acc1", "call", "m1", &direct, "status"],
-        Fid(7),
+        Fid::new(7),
     )
     .await;
     assert_eq!(status["provenance"]["actual_account"], "acc1");
 
-    commit(&fs, &["pools", "coding", "ctl"], Fid(8), b"pin acc1")
+    commit(&fs, &["pools", "coding", "ctl"], Fid::new(8), b"pin acc1")
         .await
         .unwrap();
     fs.record_cooldown(
@@ -803,11 +822,11 @@ async fn invalid_pool_request_is_terminal_and_retired_operations_are_unreachable
         vec![("m1".into(), ok_provider())],
     );
     assert!(fs.active_cooldowns().is_empty());
-    assert!(read_status(&fs, &["pools", "coding", "affinity"], Fid(9)).await["pin"].is_null());
+    assert!(read_status(&fs, &["pools", "coding", "affinity"], Fid::new(9)).await["pin"].is_null());
     assert_eq!(
         fs.walk(
             Fid::ROOT,
-            Fid(10),
+            Fid::new(10),
             &[
                 "accounts".into(),
                 "acc1".into(),
@@ -826,8 +845,12 @@ async fn invalid_pool_request_is_terminal_and_retired_operations_are_unreachable
         PoolRules::new(PoolStrategy::Ordered, vec![Candidate::new("acc1", "m1")]),
     );
     assert_eq!(
-        fs.walk(Fid::ROOT, Fid(11), &["pools".into(), "coding".into(), id])
-            .await,
+        fs.walk(
+            Fid::ROOT,
+            Fid::new(11),
+            &["pools".into(), "coding".into(), id]
+        )
+        .await,
         Err(ErrorCode::NotFound)
     );
 }
@@ -839,13 +862,17 @@ async fn direct_stream_cooldown_uses_the_account_id_and_does_not_emit_fallback()
         ok_provider(),
         false,
     );
-    let id = open_clone(&fs, &["accounts", "acc1", "call", "m1", "clone"], Fid(1))
-        .await
-        .unwrap();
+    let id = open_clone(
+        &fs,
+        &["accounts", "acc1", "call", "m1", "clone"],
+        Fid::new(1),
+    )
+    .await
+    .unwrap();
     commit(
         &fs,
         &["accounts", "acc1", "call", "m1", &id, "data"],
-        Fid(2),
+        Fid::new(2),
         REQUEST,
     )
     .await
@@ -853,7 +880,7 @@ async fn direct_stream_cooldown_uses_the_account_id_and_does_not_emit_fallback()
     let events = drain_events(
         &fs,
         &["accounts", "acc1", "call", "m1", &id, "events"],
-        Fid(3),
+        Fid::new(3),
     )
     .await;
     assert!(events.contains("stream_error:authentication"));
@@ -862,7 +889,7 @@ async fn direct_stream_cooldown_uses_the_account_id_and_does_not_emit_fallback()
         cooling.keys().map(String::as_str).collect::<Vec<_>>(),
         ["acc1"]
     );
-    let routing = read_routing_events(&fs, Fid(4)).await;
+    let routing = read_routing_events(&fs, Fid::new(4)).await;
     assert_eq!(routing.len(), 1);
     assert_eq!(routing[0]["kind"], "cooldown");
     assert_eq!(routing[0]["account"], "acc1");
@@ -903,14 +930,14 @@ async fn fallback_rechecks_candidate_health_after_the_first_attempt() {
         ok_provider(),
         false,
     );
-    let id = open_clone(&fs, &["pools", "coding", "clone"], Fid(1))
+    let id = open_clone(&fs, &["pools", "coding", "clone"], Fid::new(1))
         .await
         .unwrap();
     let path = ["pools", "coding", &id, "data"];
-    let operation = commit(&fs, &path, Fid(2), REQUEST);
+    let operation = commit(&fs, &path, Fid::new(2), REQUEST);
     let disable = async {
         entered.notified().await;
-        commit(&fs, &["accounts", "acc2", "ctl"], Fid(3), b"disable")
+        commit(&fs, &["accounts", "acc2", "ctl"], Fid::new(3), b"disable")
             .await
             .unwrap();
         release.notify_one();
@@ -921,7 +948,7 @@ async fn fallback_rechecks_candidate_health_after_the_first_attempt() {
     .await
     .unwrap();
     assert_eq!(result, Err(ErrorCode::Io));
-    let routing = read_routing_events(&fs, Fid(4)).await;
+    let routing = read_routing_events(&fs, Fid::new(4)).await;
     assert_eq!(
         routing
             .iter()

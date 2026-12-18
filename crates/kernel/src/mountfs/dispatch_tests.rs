@@ -91,13 +91,14 @@ async fn exported_walk_clunk_cannot_precede_accepted_reservation() {
             1,
             &Request::Walk {
                 fid: Fid::ROOT,
-                newfid: Fid(100),
+                newfid: Fid::new(100),
                 names: vec!["data".into()],
             },
         )
         .unwrap();
         frames.extend(
-            alan_ap::encode_tagged_request_frame(2, &Request::Clunk { fid: Fid(100) }).unwrap(),
+            alan_ap::encode_tagged_request_frame(2, &Request::Clunk { fid: Fid::new(100) })
+                .unwrap(),
         );
         writer.write_all(&frames).await.unwrap();
         let started = tokio::time::timeout(Duration::from_secs(2), async {
@@ -119,9 +120,9 @@ async fn exported_walk_clunk_cannot_precede_accepted_reservation() {
             result
         })
         .await;
-        let installed = fs.state.lock().await.fids.contains_key(&Fid(100));
+        let installed = fs.state.lock().await.fids.contains_key(&Fid::new(100));
         // Clean up even the OLD leaking implementation before asserting the RED.
-        let _ = fs.clunk(Fid(100)).await;
+        let _ = fs.clunk(Fid::new(100)).await;
         export.abort();
         let _ = export.await;
         started.expect("both exported requests must enter without head-of-line blocking");
@@ -139,10 +140,10 @@ async fn exported_walk_clunk_cannot_precede_accepted_reservation() {
             backing.live.lock().unwrap().is_empty(),
             "backing fid must be released"
         );
-        fs.walk(Fid::ROOT, Fid(100), &["data".into()])
+        fs.walk(Fid::ROOT, Fid::new(100), &["data".into()])
             .await
             .unwrap();
-        fs.clunk(Fid(100)).await.unwrap();
+        fs.clunk(Fid::new(100)).await.unwrap();
         assert!(
             backing.live.lock().unwrap().is_empty(),
             "legitimate fid reuse must work"
@@ -161,7 +162,7 @@ async fn ready_walk_cancellation_never_sends_a_late_backing_walk() {
     );
     let resolved = ns.resolve_candidates("/data").remove(0);
     let fs = MountFs::new(ns);
-    let mut owner = PendingWalk::new(fs.state.clone(), Fid(100), resolved, Fid(200));
+    let mut owner = PendingWalk::new(fs.state.clone(), Fid::new(100), resolved, Fid::new(200));
     let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
     cancel.send(()).unwrap();
     let result = owner.wait(&mut cancelled).await;
@@ -182,10 +183,10 @@ async fn ready_walk_cancellation_never_sends_a_late_backing_walk() {
 async fn read_only_prefixes_clamp_system_mounts_while_tracking_live_data_mounts() {
     let ctl_tree = Arc::new(alan_ap::reference::MemFs::writable());
     ctl_tree
-        .create(Fid::ROOT, Fid(1), "ctl", FileKind::File)
+        .create(Fid::ROOT, Fid::new(1), "ctl", FileKind::File)
         .await
         .unwrap();
-    ctl_tree.clunk(Fid(1)).await.unwrap();
+    ctl_tree.clunk(Fid::new(1)).await.unwrap();
 
     let sibling_tree = Arc::new(alan_ap::reference::MemFs::writable());
     let live = LiveNamespace::new(Namespace::new());
@@ -206,21 +207,21 @@ async fn read_only_prefixes_clamp_system_mounts_while_tracking_live_data_mounts(
     // Clamped mount is readable, reports writable=false, and refuses write/create/remove.
     view.walk(
         Fid::ROOT,
-        Fid(10),
+        Fid::new(10),
         &["mnt".into(), "connections".into(), "ctl".into()],
     )
     .await
     .unwrap();
-    assert!(!view.stat(Fid(10)).await.unwrap().writable);
+    assert!(!view.stat(Fid::new(10)).await.unwrap().writable);
     assert_eq!(
-        view.open(Fid(10), OpenMode::Write).await,
+        view.open(Fid::new(10), OpenMode::Write).await,
         Err(ErrorCode::NoAccess)
     );
     assert_eq!(
-        view.open(Fid(10), OpenMode::ReadWrite).await,
+        view.open(Fid::new(10), OpenMode::ReadWrite).await,
         Err(ErrorCode::NoAccess)
     );
-    assert_eq!(view.remove(Fid(10)).await, Err(ErrorCode::NoAccess));
+    assert_eq!(view.remove(Fid::new(10)).await, Err(ErrorCode::NoAccess));
 
     // Non-canonical Walk segments (leading empty segment or slash-joined segment) must stay clamped.
     for (fid_num, names) in [
@@ -235,7 +236,7 @@ async fn read_only_prefixes_clamp_system_mounts_while_tracking_live_data_mounts(
         ),
         (16, vec!["mnt/connections/ctl".to_string()]),
     ] {
-        let fid = Fid(fid_num);
+        let fid = Fid::new(fid_num);
         view.walk(Fid::ROOT, fid, &names).await.unwrap();
         assert!(!view.stat(fid).await.unwrap().writable, "{names:?}");
         assert_eq!(
@@ -246,31 +247,36 @@ async fn read_only_prefixes_clamp_system_mounts_while_tracking_live_data_mounts(
         view.clunk(fid).await.unwrap();
     }
 
-    view.walk(Fid::ROOT, Fid(11), &["mnt".into(), "connections".into()])
-        .await
-        .unwrap();
+    view.walk(
+        Fid::ROOT,
+        Fid::new(11),
+        &["mnt".into(), "connections".into()],
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        view.create(Fid(11), Fid(12), "new", FileKind::File).await,
+        view.create(Fid::new(11), Fid::new(12), "new", FileKind::File)
+            .await,
         Err(ErrorCode::NoAccess)
     );
-    view.clunk(Fid(11)).await.unwrap();
+    view.clunk(Fid::new(11)).await.unwrap();
 
     // Sibling prefix sharing only a string prefix (not component boundary) remains writable.
     view.walk(
         Fid::ROOT,
-        Fid(13),
+        Fid::new(13),
         &["mnt".into(), "connections-app".into()],
     )
     .await
     .unwrap();
-    view.create(Fid(13), Fid(14), "note.md", FileKind::File)
+    view.create(Fid::new(13), Fid::new(14), "note.md", FileKind::File)
         .await
         .unwrap();
-    assert!(view.stat(Fid(14)).await.unwrap().writable);
-    view.open(Fid(14), OpenMode::Write).await.unwrap();
-    view.write(Fid(14), 0, b"ok").await.unwrap();
-    view.clunk(Fid(14)).await.unwrap();
-    view.clunk(Fid(13)).await.unwrap();
+    assert!(view.stat(Fid::new(14)).await.unwrap().writable);
+    view.open(Fid::new(14), OpenMode::Write).await.unwrap();
+    view.write(Fid::new(14), 0, b"ok").await.unwrap();
+    view.clunk(Fid::new(14)).await.unwrap();
+    view.clunk(Fid::new(13)).await.unwrap();
 
     // Live mount/unmount updates are visible immediately through the same view.
     let dynamic_tree = Arc::new(alan_ap::reference::MemFs::writable());
@@ -279,22 +285,26 @@ async fn read_only_prefixes_clamp_system_mounts_while_tracking_live_data_mounts(
         InProcessTransport::new(dynamic_tree),
         crate::Access::ReadWrite,
     );
-    view.walk(Fid::ROOT, Fid(20), &["mnt".into(), "project-live".into()])
+    view.walk(
+        Fid::ROOT,
+        Fid::new(20),
+        &["mnt".into(), "project-live".into()],
+    )
+    .await
+    .unwrap();
+    view.create(Fid::new(20), Fid::new(21), "hello.txt", FileKind::File)
         .await
         .unwrap();
-    view.create(Fid(20), Fid(21), "hello.txt", FileKind::File)
-        .await
-        .unwrap();
-    view.open(Fid(21), OpenMode::Write).await.unwrap();
-    view.write(Fid(21), 0, b"live").await.unwrap();
-    view.clunk(Fid(21)).await.unwrap();
-    view.clunk(Fid(20)).await.unwrap();
+    view.open(Fid::new(21), OpenMode::Write).await.unwrap();
+    view.write(Fid::new(21), 0, b"live").await.unwrap();
+    view.clunk(Fid::new(21)).await.unwrap();
+    view.clunk(Fid::new(20)).await.unwrap();
 
     live.unmount("/mnt/project-live");
     assert_eq!(
         view.walk(
             Fid::ROOT,
-            Fid(22),
+            Fid::new(22),
             &["mnt".into(), "project-live".into(), "hello.txt".into()]
         )
         .await,

@@ -184,7 +184,7 @@ impl View {
             .map_err(|_| Errno::EIO)?
             .get(&path)
             .copied();
-        let response = if let Some(fid) = fh.map(|h| Fid(h.0)).or(writer) {
+        let response = if let Some(fid) = fh.map(|h| Fid::new(h.0)).or(writer) {
             self.call(Op::Stat { fid })
         } else {
             let fid = self.walk(path.clone())?;
@@ -304,7 +304,7 @@ impl Filesystem for View {
             Ok(fid)
         };
         match open() {
-            Ok(fid) => reply.opened(FileHandle(fid.0), FopenFlags::FOPEN_DIRECT_IO),
+            Ok(fid) => reply.opened(FileHandle(fid.as_u64()), FopenFlags::FOPEN_DIRECT_IO),
             Err(e) => reply.error(e),
         }
     }
@@ -320,7 +320,7 @@ impl Filesystem for View {
         reply: ReplyData,
     ) {
         match self.call(Op::Read {
-            fid: Fid(fh.0),
+            fid: Fid::new(fh.0),
             offset,
             count: size.min(CHUNK),
         }) {
@@ -342,7 +342,7 @@ impl Filesystem for View {
         reply: ReplyWrite,
     ) {
         match self.call(Op::Write {
-            fid: Fid(fh.0),
+            fid: Fid::new(fh.0),
             offset,
             data: data.to_vec(),
         }) {
@@ -362,7 +362,9 @@ impl Filesystem for View {
         _: bool,
         reply: ReplyEmpty,
     ) {
-        let result = self.call(Op::Clunk { fid: Fid(fh.0) });
+        let result = self.call(Op::Clunk {
+            fid: Fid::new(fh.0),
+        });
         if flags.acc_mode() != OpenAccMode::O_RDONLY {
             // Linux ignores release errors. Fail the workload on a lost commit.
             if result.is_err() {
@@ -372,7 +374,7 @@ impl Filesystem for View {
             let mut writers = active
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            writers.retain(|_, fid| fid.0 != fh.0);
+            writers.retain(|_, fid| fid.as_u64() != fh.0);
             if writers.is_empty() {
                 drained.notify_one();
             }

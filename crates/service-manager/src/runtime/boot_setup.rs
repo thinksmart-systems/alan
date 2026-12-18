@@ -106,13 +106,17 @@ pub(crate) async fn open_proc_wait(
     pid: Pid,
 ) -> Result<(alan_kernel::ProcFs, Fid)> {
     let view = procfs.for_spawner(None, Namespace::new(), Credentials::system());
-    let fid = Fid(1);
-    view.walk(Fid::ROOT, fid, &[pid.0.to_string(), "wait".to_string()])
-        .await
-        .map_err(|err| anyhow::anyhow!("walk /proc/{}/wait: {err:?}", pid.0))?;
+    let fid = Fid::new(1);
+    view.walk(
+        Fid::ROOT,
+        fid,
+        &[pid.as_u64().to_string(), "wait".to_string()],
+    )
+    .await
+    .map_err(|err| anyhow::anyhow!("walk /proc/{}/wait: {err:?}", pid.as_u64()))?;
     if let Err(err) = view.open(fid, OpenMode::Read).await {
         let _ = view.clunk(fid).await;
-        anyhow::bail!("open /proc/{}/wait: {err:?}", pid.0);
+        anyhow::bail!("open /proc/{}/wait: {err:?}", pid.as_u64());
     }
     Ok((view, fid))
 }
@@ -129,7 +133,7 @@ pub(crate) async fn read_opened_wait_record(
         let chunk = view
             .read(fid, offset, 4096)
             .await
-            .map_err(|err| anyhow::anyhow!("read /proc/{}/wait: {err:?}", pid.0))?;
+            .map_err(|err| anyhow::anyhow!("read /proc/{}/wait: {err:?}", pid.as_u64()))?;
         if chunk.is_empty() {
             break;
         }
@@ -140,12 +144,12 @@ pub(crate) async fn read_opened_wait_record(
         }
     }
     let line = std::str::from_utf8(&bytes)
-        .with_context(|| format!("decode /proc/{}/wait utf8", pid.0))?
+        .with_context(|| format!("decode /proc/{}/wait utf8", pid.as_u64()))?
         .lines()
         .next()
-        .with_context(|| format!("empty /proc/{}/wait stream", pid.0))?;
+        .with_context(|| format!("empty /proc/{}/wait stream", pid.as_u64()))?;
     serde_json::from_str::<ProcessWaitRecord>(line)
-        .with_context(|| format!("parse /proc/{}/wait record", pid.0))
+        .with_context(|| format!("parse /proc/{}/wait record", pid.as_u64()))
 }
 
 /// Wait for all handles declared by `unit` to appear in `/srv` without polling,

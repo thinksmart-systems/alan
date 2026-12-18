@@ -39,7 +39,7 @@ async fn event_len(fs: &BranchFs, fid: Fid) -> u64 {
 #[tokio::test]
 async fn root_lists_branch_files() {
     let fs = BranchFs::new();
-    let root = read_text(&fs, &[], Fid(1)).await;
+    let root = read_text(&fs, &[], Fid::new(1)).await;
     for entry in ["ctl", "branches", "selected", "events"] {
         assert!(root.lines().any(|line| line == entry), "{root}");
     }
@@ -53,11 +53,11 @@ async fn base_branch_is_visible_as_json() {
         .await
         .unwrap();
 
-    let branches = read_text(&fs, &["branches"], Fid(1)).await;
+    let branches = read_text(&fs, &["branches"], Fid::new(1)).await;
     assert_eq!(branches.trim(), "base");
 
     let branch: BranchRecord =
-        serde_json::from_str(&read_text(&fs, &["branches", "base"], Fid(2)).await).unwrap();
+        serde_json::from_str(&read_text(&fs, &["branches", "base"], Fid::new(2)).await).unwrap();
     assert_eq!(branch.id, "base");
     assert_eq!(branch.base, None);
     assert_eq!(branch.root, root);
@@ -76,7 +76,7 @@ async fn fork_creates_candidate_with_shared_base_blocks_and_event() {
 
     write_ctl(
         &fs,
-        Fid(1),
+        Fid::new(1),
         json!({"op": "fork", "id": "candidate-a", "from": "base", "delta": "c\n"}),
     )
     .await
@@ -86,12 +86,13 @@ async fn fork_creates_candidate_with_shared_base_blocks_and_event() {
     assert_eq!(fs.node_count().await, initial_nodes + 1);
 
     let candidate: BranchRecord =
-        serde_json::from_str(&read_text(&fs, &["branches", "candidate-a"], Fid(2)).await).unwrap();
+        serde_json::from_str(&read_text(&fs, &["branches", "candidate-a"], Fid::new(2)).await)
+            .unwrap();
     assert_eq!(candidate.id, "candidate-a");
     assert_eq!(candidate.base.as_deref(), Some("base"));
     assert_ne!(candidate.root, base);
 
-    let events = read_text(&fs, &["events"], Fid(3)).await;
+    let events = read_text(&fs, &["events"], Fid::new(3)).await;
     assert!(events.contains(r#""type":"fork""#), "{events}");
     assert!(events.contains(r#""id":"candidate-a""#), "{events}");
 }
@@ -105,14 +106,14 @@ async fn fork_rejects_unknown_source_branch() {
 
     let err = write_ctl(
         &fs,
-        Fid(1),
+        Fid::new(1),
         json!({"op": "fork", "id": "candidate-a", "from": "missing", "delta": "b\n"}),
     )
     .await
     .unwrap_err();
 
     assert_eq!(err, ErrorCode::NotFound);
-    let branches = read_text(&fs, &["branches"], Fid(2)).await;
+    let branches = read_text(&fs, &["branches"], Fid::new(2)).await;
     assert!(!branches.lines().any(|line| line == "candidate-a"));
 }
 
@@ -124,7 +125,7 @@ async fn score_and_select_are_explicit_and_inspectable() {
         .unwrap();
     write_ctl(
         &fs,
-        Fid(1),
+        Fid::new(1),
         json!({"op": "fork", "id": "candidate-a", "from": "base", "delta": "b\n"}),
     )
     .await
@@ -132,27 +133,32 @@ async fn score_and_select_are_explicit_and_inspectable() {
 
     write_ctl(
         &fs,
-        Fid(2),
+        Fid::new(2),
         json!({"op": "score", "id": "candidate-a", "score": 0.82, "summary": "best trace"}),
     )
     .await
     .unwrap();
-    write_ctl(&fs, Fid(3), json!({"op": "select", "id": "candidate-a"}))
-        .await
-        .unwrap();
+    write_ctl(
+        &fs,
+        Fid::new(3),
+        json!({"op": "select", "id": "candidate-a"}),
+    )
+    .await
+    .unwrap();
 
     let branch: BranchRecord =
-        serde_json::from_str(&read_text(&fs, &["branches", "candidate-a"], Fid(4)).await).unwrap();
+        serde_json::from_str(&read_text(&fs, &["branches", "candidate-a"], Fid::new(4)).await)
+            .unwrap();
     assert_eq!(branch.score, Some(0.82));
     assert_eq!(branch.summary.as_deref(), Some("best trace"));
     assert_eq!(branch.status, BranchStatus::Selected);
 
-    let selected: Value =
-        serde_json::from_str(&read_text(&fs, &["selected"], Fid(5)).await).expect("selected json");
+    let selected: Value = serde_json::from_str(&read_text(&fs, &["selected"], Fid::new(5)).await)
+        .expect("selected json");
     assert_eq!(selected["id"], "candidate-a");
     assert_eq!(selected["score"], 0.82);
 
-    let events = read_text(&fs, &["events"], Fid(6)).await;
+    let events = read_text(&fs, &["events"], Fid::new(6)).await;
     assert!(events.contains(r#""type":"score""#), "{events}");
     assert!(events.contains(r#""type":"select""#), "{events}");
 }
@@ -165,38 +171,42 @@ async fn scoring_selected_branch_bumps_selected_qid_version() {
         .unwrap();
     write_ctl(
         &fs,
-        Fid(1),
+        Fid::new(1),
         json!({"op": "fork", "id": "candidate-a", "from": "base", "delta": "b\n"}),
     )
     .await
     .unwrap();
-    write_ctl(&fs, Fid(2), json!({"op": "select", "id": "candidate-a"}))
-        .await
-        .unwrap();
+    write_ctl(
+        &fs,
+        Fid::new(2),
+        json!({"op": "select", "id": "candidate-a"}),
+    )
+    .await
+    .unwrap();
 
-    fs.walk(Fid::ROOT, Fid(3), &["selected".into()])
+    fs.walk(Fid::ROOT, Fid::new(3), &["selected".into()])
         .await
         .unwrap();
-    let before = fs.stat(Fid(3)).await.unwrap().qid.version;
-    fs.clunk(Fid(3)).await.unwrap();
+    let before = fs.stat(Fid::new(3)).await.unwrap().qid.version;
+    fs.clunk(Fid::new(3)).await.unwrap();
 
     write_ctl(
         &fs,
-        Fid(4),
+        Fid::new(4),
         json!({"op": "score", "id": "candidate-a", "score": 0.91, "summary": "higher"}),
     )
     .await
     .unwrap();
 
-    fs.walk(Fid::ROOT, Fid(5), &["selected".into()])
+    fs.walk(Fid::ROOT, Fid::new(5), &["selected".into()])
         .await
         .unwrap();
-    let after = fs.stat(Fid(5)).await.unwrap().qid.version;
-    fs.clunk(Fid(5)).await.unwrap();
+    let after = fs.stat(Fid::new(5)).await.unwrap().qid.version;
+    fs.clunk(Fid::new(5)).await.unwrap();
 
     assert!(after > before, "selected qid version did not advance");
-    let selected: Value =
-        serde_json::from_str(&read_text(&fs, &["selected"], Fid(6)).await).expect("selected json");
+    let selected: Value = serde_json::from_str(&read_text(&fs, &["selected"], Fid::new(6)).await)
+        .expect("selected json");
     assert_eq!(selected["score"], 0.91);
 }
 
@@ -208,29 +218,33 @@ async fn discard_hides_branch_but_retains_event() {
         .unwrap();
     write_ctl(
         &fs,
-        Fid(1),
+        Fid::new(1),
         json!({"op": "fork", "id": "candidate-a", "from": "base", "delta": "b\n"}),
     )
     .await
     .unwrap();
 
-    write_ctl(&fs, Fid(2), json!({"op": "discard", "id": "candidate-a"}))
-        .await
-        .unwrap();
+    write_ctl(
+        &fs,
+        Fid::new(2),
+        json!({"op": "discard", "id": "candidate-a"}),
+    )
+    .await
+    .unwrap();
 
-    let branches = read_text(&fs, &["branches"], Fid(3)).await;
+    let branches = read_text(&fs, &["branches"], Fid::new(3)).await;
     assert!(!branches.lines().any(|line| line == "candidate-a"));
     let err = fs
         .walk(
             Fid::ROOT,
-            Fid(4),
+            Fid::new(4),
             &["branches".into(), "candidate-a".into()],
         )
         .await
         .unwrap_err();
     assert_eq!(err, ErrorCode::NotFound);
 
-    let events = read_text(&fs, &["events"], Fid(5)).await;
+    let events = read_text(&fs, &["events"], Fid::new(5)).await;
     assert!(events.contains(r#""type":"discard""#), "{events}");
     assert!(events.contains(r#""id":"candidate-a""#), "{events}");
 }
@@ -241,16 +255,18 @@ async fn event_read_blocks_until_branch_activity_is_appended() {
     fs.install_base_branch("base", [b"a\n".to_vec()])
         .await
         .unwrap();
-    let start = event_len(&fs, Fid(1)).await;
+    let start = event_len(&fs, Fid::new(1)).await;
 
-    fs.walk(Fid::ROOT, Fid(2), &["events".into()])
+    fs.walk(Fid::ROOT, Fid::new(2), &["events".into()])
         .await
         .expect("walk events");
-    fs.open(Fid(2), OpenMode::Read).await.expect("open events");
+    fs.open(Fid::new(2), OpenMode::Read)
+        .await
+        .expect("open events");
 
     let reader = {
         let fs = fs.clone();
-        tokio::spawn(async move { fs.read(Fid(2), start, 4096).await })
+        tokio::spawn(async move { fs.read(Fid::new(2), start, 4096).await })
     };
     assert!(
         tokio::time::timeout(Duration::from_millis(30), reader)
@@ -261,12 +277,12 @@ async fn event_read_blocks_until_branch_activity_is_appended() {
 
     write_ctl(
         &fs,
-        Fid(3),
+        Fid::new(3),
         json!({"op": "fork", "id": "candidate-a", "from": "base", "delta": "b\n"}),
     )
     .await
     .unwrap();
-    let events = read_text(&fs, &["events"], Fid(4)).await;
+    let events = read_text(&fs, &["events"], Fid::new(4)).await;
     assert!(events.contains(r#""type":"fork""#), "{events}");
 }
 
@@ -338,7 +354,7 @@ async fn branch_record_and_selected_publish_opaque_workspace_metadata() {
 
     write_ctl(
         &fs,
-        Fid(1),
+        Fid::new(1),
         json!({
             "op": "fork",
             "id": "cand-a",
@@ -355,7 +371,7 @@ async fn branch_record_and_selected_publish_opaque_workspace_metadata() {
 
     write_ctl(
         &fs,
-        Fid(2),
+        Fid::new(2),
         json!({
             "op": "score",
             "id": "cand-a",
@@ -367,12 +383,12 @@ async fn branch_record_and_selected_publish_opaque_workspace_metadata() {
     )
     .await
     .unwrap();
-    write_ctl(&fs, Fid(3), json!({"op": "select", "id": "cand-a"}))
+    write_ctl(&fs, Fid::new(3), json!({"op": "select", "id": "cand-a"}))
         .await
         .unwrap();
 
     let record: BranchRecord =
-        serde_json::from_str(&read_text(&fs, &["branches", "cand-a"], Fid(4)).await).unwrap();
+        serde_json::from_str(&read_text(&fs, &["branches", "cand-a"], Fid::new(4)).await).unwrap();
     assert_eq!(record.workspace_ref.as_deref(), Some("ws-cand-a"));
     assert_eq!(
         record.backing_kind,
@@ -391,11 +407,11 @@ async fn branch_record_and_selected_publish_opaque_workspace_metadata() {
     );
 
     let selected: Value =
-        serde_json::from_str(&read_text(&fs, &["selected"], Fid(5)).await).unwrap();
+        serde_json::from_str(&read_text(&fs, &["selected"], Fid::new(5)).await).unwrap();
     assert_eq!(selected["workspace_ref"], "ws-cand-a");
     assert_eq!(selected["backing_kind"], "native_cow");
 
-    let events = read_text(&fs, &["events"], Fid(6)).await;
+    let events = read_text(&fs, &["events"], Fid::new(6)).await;
     assert!(
         events.contains(r#""workspace_ref":"ws-cand-a""#),
         "{events}"
@@ -423,7 +439,7 @@ async fn ctl_rejects_raw_host_paths_across_all_fields() {
     ] {
         let err = write_ctl(
             &fs,
-            Fid(1),
+            Fid::new(1),
             json!({
                 "op": "fork",
                 "id": "cand-bad-ref",
@@ -451,7 +467,7 @@ async fn ctl_rejects_raw_host_paths_across_all_fields() {
     ] {
         let err = write_ctl(
             &fs,
-            Fid(2),
+            Fid::new(2),
             json!({
                 "op": "fork",
                 "id": "cand-bad-diff",
@@ -467,7 +483,7 @@ async fn ctl_rejects_raw_host_paths_across_all_fields() {
 
         let err = write_ctl(
             &fs,
-            Fid(3),
+            Fid::new(3),
             json!({
                 "op": "fork",
                 "id": "cand-bad-delta",
@@ -481,9 +497,9 @@ async fn ctl_rejects_raw_host_paths_across_all_fields() {
     }
 
     // Verify none of the rejected commands created branches or polluted events.
-    let branches = read_text(&fs, &["branches"], Fid(4)).await;
+    let branches = read_text(&fs, &["branches"], Fid::new(4)).await;
     assert_eq!(branches.trim(), "base");
-    let events = read_text(&fs, &["events"], Fid(5)).await;
+    let events = read_text(&fs, &["events"], Fid::new(5)).await;
     assert!(!events.contains("/Users/"), "{events}");
     assert!(!events.contains("/tmp/"), "{events}");
     assert!(!events.contains("System Store/workspaces"), "{events}");
@@ -500,14 +516,14 @@ async fn workspace_port_coordinates_fork_immediate_discard_and_exit_flush() {
     // Fork two candidates without pre-supplied workspace_ref -> port provisions them.
     write_ctl(
         &fs,
-        Fid(1),
+        Fid::new(1),
         json!({"op": "fork", "id": "cand-a", "from": "base", "delta": "delta-a\n"}),
     )
     .await
     .unwrap();
     write_ctl(
         &fs,
-        Fid(2),
+        Fid::new(2),
         json!({"op": "fork", "id": "cand-b", "from": "base", "delta": "delta-b\n"}),
     )
     .await
@@ -521,7 +537,7 @@ async fn workspace_port_coordinates_fork_immediate_discard_and_exit_flush() {
     // Score both, select cand-a, and immediately discard losing clones.
     write_ctl(
         &fs,
-        Fid(3),
+        Fid::new(3),
         json!({
             "op": "score",
             "id": "cand-a",
@@ -535,12 +551,12 @@ async fn workspace_port_coordinates_fork_immediate_discard_and_exit_flush() {
     .unwrap();
     write_ctl(
         &fs,
-        Fid(4),
+        Fid::new(4),
         json!({"op": "score", "id": "cand-b", "score": 0.40, "summary": "loser"}),
     )
     .await
     .unwrap();
-    write_ctl(&fs, Fid(5), json!({"op": "select", "id": "cand-a"}))
+    write_ctl(&fs, Fid::new(5), json!({"op": "select", "id": "cand-a"}))
         .await
         .unwrap();
 
@@ -566,7 +582,7 @@ async fn workspace_port_coordinates_fork_immediate_discard_and_exit_flush() {
         "purged winner workspace_ref should be cleared"
     );
 
-    let events = read_text(&fs, &["events"], Fid(6)).await;
+    let events = read_text(&fs, &["events"], Fid::new(6)).await;
     assert!(events.contains(r#""type":"exit_flush""#), "{events}");
     assert!(
         events.contains(r#""patch_artifact_ref":"patch-cand-a.patch""#),
@@ -587,7 +603,7 @@ async fn workspace_port_leaking_host_path_is_rejected_and_purged() {
 
     let err = write_ctl(
         &fs,
-        Fid(1),
+        Fid::new(1),
         json!({"op": "fork", "id": "cand-leak", "from": "base", "delta": "delta\n"}),
     )
     .await

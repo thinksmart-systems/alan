@@ -188,7 +188,7 @@ fn test_export(host_root: PathBuf) -> Arc<dyn HostMountExport> {
 
 fn register(service: &HostMountService, pid: u64) -> LiveNamespace {
     let namespace = LiveNamespace::new(Namespace::new());
-    service.register_process(Pid(pid), namespace.clone());
+    service.register_process(Pid::new(pid), namespace.clone());
     namespace
 }
 
@@ -325,7 +325,7 @@ fn child_receives_no_host_authority_by_default() {
     let child = LiveNamespace::new(Namespace::new());
 
     service
-        .register_child_process(Pid(1), Pid(2), child.clone(), &[])
+        .register_child_process(Pid::new(1), Pid::new(2), child.clone(), &[])
         .unwrap();
 
     assert!(child.snapshot().resolve("/mnt/source").is_err());
@@ -349,7 +349,7 @@ fn child_cannot_smuggle_an_ambient_parent_projection() {
     let forged = LiveNamespace::new(parent.snapshot());
 
     let error = service
-        .register_child_process(Pid(1), Pid(2), forged, &[])
+        .register_child_process(Pid::new(1), Pid::new(2), forged, &[])
         .unwrap_err();
 
     assert!(error.to_string().contains("ambient parent Host Mount"));
@@ -373,8 +373,8 @@ fn knowing_a_grant_id_is_not_authority() {
 
     let error = service
         .register_child_process(
-            Pid(2),
-            Pid(3),
+            Pid::new(2),
+            Pid::new(3),
             LiveNamespace::new(Namespace::new()),
             &[selection(
                 "grant-parent",
@@ -404,8 +404,8 @@ fn explicit_child_handle_can_remap_and_narrow_authority() {
 
     service
         .register_child_process(
-            Pid(1),
-            Pid(2),
+            Pid::new(1),
+            Pid::new(2),
             child.clone(),
             &[selection(
                 "grant-source",
@@ -421,8 +421,8 @@ fn explicit_child_handle_can_remap_and_narrow_authority() {
         Access::ReadOnly
     );
     assert!(service.grant_is_visible_to("grant-source", Some(2)));
-    assert!(service.process_can_write_grant(Pid(1), "grant-source"));
-    assert!(!service.process_can_write_grant(Pid(2), "grant-source"));
+    assert!(service.process_can_write_grant(Pid::new(1), "grant-source"));
+    assert!(!service.process_can_write_grant(Pid::new(2), "grant-source"));
     let adapter = service
         .reconcile(2, binding("/mnt/review"))
         .unwrap()
@@ -453,8 +453,8 @@ fn child_delegation_cannot_amplify_read_only_authority() {
 
     let error = service
         .register_child_process(
-            Pid(1),
-            Pid(2),
+            Pid::new(1),
+            Pid::new(2),
             LiveNamespace::new(Namespace::new()),
             &[selection(
                 "grant-read-only",
@@ -483,8 +483,8 @@ fn revocation_reaches_every_explicit_child_projection() {
     let child = LiveNamespace::new(Namespace::new());
     service
         .register_child_process(
-            Pid(1),
-            Pid(2),
+            Pid::new(1),
+            Pid::new(2),
             child.clone(),
             &[selection(
                 "grant-shared",
@@ -528,7 +528,7 @@ fn owner_projection_is_idempotent_and_fresh_bindings_recover_the_handle() {
         .unwrap()
         .projections
         .iter()
-        .filter(|projection| projection.pid == Pid(1))
+        .filter(|projection| projection.pid == Pid::new(1))
         .count();
     assert_eq!(projection_count, 1);
     assert!(
@@ -607,8 +607,8 @@ fn exact_path_replacement_uses_the_effective_child_projection_path() {
     let child = LiveNamespace::new(Namespace::new());
     service
         .register_child_process(
-            Pid(1),
-            Pid(2),
+            Pid::new(1),
+            Pid::new(2),
             child.clone(),
             &[selection(
                 "grant-delegated",
@@ -701,8 +701,8 @@ fn strict_namespace_overlap_uses_the_effective_child_projection_path() {
     let child = LiveNamespace::new(Namespace::new());
     service
         .register_child_process(
-            Pid(1),
-            Pid(2),
+            Pid::new(1),
+            Pid::new(2),
             child.clone(),
             &[selection(
                 "grant-delegated",

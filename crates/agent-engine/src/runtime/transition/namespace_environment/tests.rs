@@ -31,7 +31,7 @@ impl ProcessRunner for EchoRunner {
         let Ok(resolved) = invocation.namespace.resolve(&invocation.exec.executable) else {
             return ProcessOutcome::exited(127, b"executable is not mounted\n".to_vec());
         };
-        let fid = Fid(60_000 + invocation.pid.0);
+        let fid = Fid::new(60_000 + invocation.pid.as_u64());
         let reachable = resolved
             .call(Request::Walk {
                 fid: Fid::ROOT,
@@ -171,7 +171,7 @@ pub(super) async fn tool_test_root(runner: Arc<dyn ProcessRunner>) -> Arc<dyn Fi
 
     let credentials = Credentials::user("root-agent");
     let bootstrap = procfs.for_spawner(None, child_namespace.clone(), credentials.clone());
-    let fid = Fid(9_999);
+    let fid = Fid::new(9_999);
     bootstrap
         .walk(Fid::ROOT, fid, &["clone".to_string()])
         .await
@@ -191,7 +191,8 @@ pub(super) async fn tool_test_root(runner: Arc<dyn ProcessRunner>) -> Arc<dyn Fi
     bootstrap.clunk(fid).await.unwrap();
 
     let procfs = procfs.with_runner(runner);
-    let spawner_procfs = Arc::new(procfs.for_spawner(Some(Pid(1)), child_namespace, credentials));
+    let spawner_procfs =
+        Arc::new(procfs.for_spawner(Some(Pid::new(1)), child_namespace, credentials));
     let mut root_namespace = Namespace::new();
     root_namespace.mount(
         "/proc",

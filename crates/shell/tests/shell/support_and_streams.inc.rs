@@ -404,30 +404,30 @@ async fn command_shell() -> Shell {
         Credentials::user("shell-test"),
     );
     bootstrap
-        .walk(Fid::ROOT, Fid(499_000), &["clone".to_string()])
+        .walk(Fid::ROOT, Fid::new(499_000), &["clone".to_string()])
         .await
         .unwrap();
     bootstrap
-        .open(Fid(499_000), OpenMode::ReadWrite)
+        .open(Fid::new(499_000), OpenMode::ReadWrite)
         .await
         .unwrap();
-    let parent_pid = String::from_utf8(bootstrap.read(Fid(499_000), 0, 64).await.unwrap())
+    let parent_pid = String::from_utf8(bootstrap.read(Fid::new(499_000), 0, 64).await.unwrap())
         .unwrap()
         .parse::<u64>()
         .unwrap();
     bootstrap
         .write(
-            Fid(499_000),
+            Fid::new(499_000),
             0,
             br#"{"executable":"/bin/argv","args":[],"namespace":{"generation": 0,"mounts":[{"path":"/bin/argv","access":"ro"}]}}"#,
         )
         .await
         .unwrap();
-    bootstrap.clunk(Fid(499_000)).await.unwrap();
+    bootstrap.clunk(Fid::new(499_000)).await.unwrap();
 
     let procfs = procfs.with_runner(Arc::new(ArgvRunner));
     let spawner = procfs.for_spawner(
-        Some(Pid(parent_pid)),
+        Some(Pid::new(parent_pid)),
         namespace.clone(),
         Credentials::user("shell-test"),
     );

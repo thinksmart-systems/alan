@@ -44,7 +44,7 @@ fuzz_target!(|data: &[u8]| {
         s.is_empty() || s == "." || s == ".." || s.contains('/') || s.contains('\0')
     });
 
-    let result = shared_runtime().block_on(fs.walk(Fid::ROOT, Fid(1), &segments));
+    let result = shared_runtime().block_on(fs.walk(Fid::ROOT, Fid::new(1), &segments));
     if has_forbidden_segment {
         assert!(
             result.is_err(),

@@ -9,7 +9,7 @@ pub(super) async fn spawn_turn_test_parent(
         namespace.clone(),
         alan_kernel::Credentials::user("root-agent"),
     );
-    let fid = Fid(75_000);
+    let fid = Fid::new(75_000);
     spawner
         .walk(Fid::ROOT, fid, &["clone".to_string()])
         .await

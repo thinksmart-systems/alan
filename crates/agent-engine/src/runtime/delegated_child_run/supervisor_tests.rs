@@ -49,7 +49,7 @@ async fn setup_fixture(
         descriptors: Default::default(),
         link_parent: false,
     };
-    let fid = alan_ap::Fid(900);
+    let fid = alan_ap::Fid::new(900);
     alan_ap::FileServer::walk(&bootstrap, alan_ap::Fid::ROOT, fid, &["clone".to_string()])
         .await
         .unwrap();
@@ -320,7 +320,7 @@ async fn supervisor_wakes_immediately_on_registry_termination_request() {
     assert_eq!(
         fixture
             .procfs
-            .try_observe_process_lifecycle(Pid(1))
+            .try_observe_process_lifecycle(Pid::new(1))
             .map(|(status, _)| status),
         Some(alan_kernel::Status::Exited)
     );
@@ -368,7 +368,7 @@ async fn supervisor_wakes_on_proc_wait_completed_result_and_records_warnings() {
         descriptors: Default::default(),
         link_parent: false,
     };
-    let fid = alan_ap::Fid(901);
+    let fid = alan_ap::Fid::new(901);
     alan_ap::FileServer::walk(&bootstrap, alan_ap::Fid::ROOT, fid, &["clone".to_string()])
         .await
         .unwrap();

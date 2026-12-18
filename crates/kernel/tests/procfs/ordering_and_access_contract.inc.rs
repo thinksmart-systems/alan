@@ -65,7 +65,7 @@ fn parse_io_events(bytes: &[u8]) -> Vec<(alan_ap::ProcessIoEventKind, u32)> {
 #[tokio::test]
 async fn procfs_open_rejects_write_modes_on_read_only_nodes_at_dial_time() {
     let fs = proc();
-    let pid = spawn(&fs, Fid(10)).await;
+    let pid = spawn(&fs, Fid::new(10)).await;
 
     // Root fid is read-only.
     for mode in [
@@ -103,7 +103,7 @@ async fn procfs_open_rejects_write_modes_on_read_only_nodes_at_dial_time() {
             OpenMode::WriteExclusive,
             OpenMode::ReadWrite,
         ] {
-            let fid = Fid(next_fid);
+            let fid = Fid::new(next_fid);
             next_fid += 1;
             fs.walk(Fid::ROOT, fid, path).await.unwrap();
             assert_eq!(
@@ -114,7 +114,7 @@ async fn procfs_open_rejects_write_modes_on_read_only_nodes_at_dial_time() {
             fs.clunk(fid).await.unwrap();
         }
 
-        let read_fid = Fid(next_fid);
+        let read_fid = Fid::new(next_fid);
         next_fid += 1;
         fs.walk(Fid::ROOT, read_fid, path).await.unwrap();
         fs.open(read_fid, OpenMode::Read)
@@ -124,7 +124,7 @@ async fn procfs_open_rejects_write_modes_on_read_only_nodes_at_dial_time() {
     }
 
     // Writable nodes (such as io/output) still accept OpenMode::WriteExclusive and write bytes.
-    let out_fid = Fid(next_fid);
+    let out_fid = Fid::new(next_fid);
     fs.walk(
         Fid::ROOT,
         out_fid,
@@ -136,7 +136,7 @@ async fn procfs_open_rejects_write_modes_on_read_only_nodes_at_dial_time() {
     assert_eq!(fs.write(out_fid, 0, b"exclusive-out").await.unwrap(), 13);
     fs.clunk(out_fid).await.unwrap();
     assert_eq!(
-        read_at(&fs, &[&pid, "io", "output"], Fid(next_fid + 1))
+        read_at(&fs, &[&pid, "io", "output"], Fid::new(next_fid + 1))
             .await
             .unwrap(),
         b"exclusive-out"
@@ -148,7 +148,7 @@ async fn concurrent_procfs_io_input_clunks_preserve_exact_cross_stream_order() {
     use alan_ap::ProcessIoEventSource;
 
     let fs = proc();
-    let pid = spawn(&fs, Fid(10)).await;
+    let pid = spawn(&fs, Fid::new(10)).await;
 
     let process_sink = Arc::new(YieldingProcessEventSink::default());
     let io_sink = Arc::new(YieldingIoEventSink::default());
@@ -167,7 +167,7 @@ async fn concurrent_procfs_io_input_clunks_preserve_exact_cross_stream_order() {
         let fs = fs.clone();
         let pid = pid.clone();
         let barrier = barrier.clone();
-        let fid = Fid(100 + index as u64);
+        let fid = Fid::new(100 + index as u64);
         let payload = vec![b'a' + (index % 26) as u8; index + 1];
         handles.push(tokio::spawn(async move {
             fs.walk(Fid::ROOT, fid, &[pid, "io".into(), "input".into()])
@@ -184,10 +184,10 @@ async fn concurrent_procfs_io_input_clunks_preserve_exact_cross_stream_order() {
         handle.await.unwrap();
     }
 
-    let input_bytes = read_at(&fs, &[&pid, "io", "input"], Fid(500))
+    let input_bytes = read_at(&fs, &[&pid, "io", "input"], Fid::new(500))
         .await
         .unwrap();
-    let io_events_bytes = read_at(&fs, &[&pid, "io", "events"], Fid(501))
+    let io_events_bytes = read_at(&fs, &[&pid, "io", "events"], Fid::new(501))
         .await
         .unwrap();
 
@@ -241,7 +241,7 @@ async fn concurrent_procfs_input_and_output_preserve_exact_cross_stream_order() 
     use alan_ap::ProcessIoEventSource;
 
     let fs = proc();
-    let pid = spawn(&fs, Fid(10)).await;
+    let pid = spawn(&fs, Fid::new(10)).await;
 
     let process_sink = Arc::new(YieldingProcessEventSink::default());
     let io_sink = Arc::new(YieldingIoEventSink::default());
@@ -261,7 +261,7 @@ async fn concurrent_procfs_input_and_output_preserve_exact_cross_stream_order() 
         let fs_in = fs.clone();
         let pid_in = pid.clone();
         let barrier_in = barrier.clone();
-        let fid_in = Fid(200 + index as u64);
+        let fid_in = Fid::new(200 + index as u64);
         let payload_in = vec![b'i'; 101 + index];
         handles.push(tokio::spawn(async move {
             fs_in
@@ -278,7 +278,7 @@ async fn concurrent_procfs_input_and_output_preserve_exact_cross_stream_order() 
         let fs_out = fs.clone();
         let pid_out = pid.clone();
         let barrier_out = barrier.clone();
-        let fid_out = Fid(300 + index as u64);
+        let fid_out = Fid::new(300 + index as u64);
         let marker = b'A' + index as u8;
         let payload_out = vec![marker; 201 + index];
         let mode = if index % 2 == 0 {
@@ -302,13 +302,13 @@ async fn concurrent_procfs_input_and_output_preserve_exact_cross_stream_order() 
         handle.await.unwrap();
     }
 
-    let input_bytes = read_at(&fs, &[&pid, "io", "input"], Fid(600))
+    let input_bytes = read_at(&fs, &[&pid, "io", "input"], Fid::new(600))
         .await
         .unwrap();
-    let output_bytes = read_at(&fs, &[&pid, "io", "output"], Fid(601))
+    let output_bytes = read_at(&fs, &[&pid, "io", "output"], Fid::new(601))
         .await
         .unwrap();
-    let io_events_bytes = read_at(&fs, &[&pid, "io", "events"], Fid(602))
+    let io_events_bytes = read_at(&fs, &[&pid, "io", "events"], Fid::new(602))
         .await
         .unwrap();
 
