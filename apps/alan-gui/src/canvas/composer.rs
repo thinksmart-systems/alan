@@ -695,6 +695,10 @@ pub(super) fn composer(store: Store) -> View {
         .child(mention_popover)
         .child(crate::desktop::delegation::control_row(store))
         .child(crate::submissions::status(store))
+        .child(crate::settings::memory::morning_brief_card(
+            store,
+            move || store.active_memory_domain(),
+        ))
         .child(when(
             move || store.parked_count() > 0,
             move || {

@@ -363,6 +363,14 @@ pub(super) fn render(store: Store, id: Id) -> View {
             _ => Environment::Home,
         })
     };
+    let brief_domain = move || match env() {
+        Environment::Project(k) => format!("project:{k}"),
+        Environment::Boot(k) => store
+            .matched_project_for_instance(&k)
+            .map(|p| format!("project:{}", p.project_key))
+            .unwrap_or_else(|| "default".to_string()),
+        Environment::Home => "default".to_string(),
+    };
     let profile = move || store.default_profile();
     let connect = move || !draft().trim_start().starts_with('!') && profile().is_none();
     let submit = move || {
@@ -380,8 +388,14 @@ pub(super) fn render(store: Store, id: Id) -> View {
         }
         if connect() {
             store.open_settings_tab(SettingsTab::Routing);
-        } else if let Err(message) = store.ask_from_view(id) {
-            store.toast.set(Some((message, false)));
+        } else {
+            let domain = brief_domain();
+            if store.has_due_memory_brief(&domain) {
+                store.dismiss_memory_brief(domain);
+            }
+            if let Err(message) = store.ask_from_view(id) {
+                store.toast.set(Some((message, false)));
+            }
         }
     };
     on_key_with(
@@ -531,6 +545,9 @@ pub(super) fn render(store: Store, id: Id) -> View {
                 )
                 .child(view().h(move || px((window_height() * 0.057).min(62.))))
         })
+        .child(crate::canvas::reading(
+            crate::settings::memory::morning_brief_card(store, brief_domain),
+        ))
         .child(crate::canvas::reading(
             composer_frame()
                 .child(when(active, move || {

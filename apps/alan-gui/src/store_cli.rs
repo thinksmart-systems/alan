@@ -4,15 +4,80 @@
 
 use std::path::{Path, PathBuf};
 
+use anyhow::{Context, Result};
 use nsh_core::prelude::*;
+use serde::Deserialize;
 
 use crate::cli_bridge::{
     ProjectInboxDto, ProjectRecordDto, ack_project_inbox_sync, archive_workstream_sync,
     create_workstream_sync, disable_package_sync, enable_package_sync, install_mcp_json_sync,
     list_host_grants_sync, list_memory_sync, list_packages_sync, list_project_inbox_sync,
-    list_projects_sync, load_routing_sync, show_memory_sync, uninstall_package_sync,
+    list_projects_sync, load_routing_sync, run_alan_sync, show_memory_sync, uninstall_package_sync,
 };
-use crate::state::{Store, same_dir};
+use crate::state::{SettingsTab, Store, same_dir};
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct DreamBriefConflictDto {
+    pub target_path: String,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct PendingMorningBriefDto {
+    pub updated_at: String,
+    pub rollouts_consolidated: usize,
+    #[serde(default)]
+    pub highlights: Vec<String>,
+    #[serde(default)]
+    pub conflicts: Vec<DreamBriefConflictDto>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct MemoryBriefReport {
+    pub domain: String,
+    pub due: bool,
+    pub dismissed: bool,
+    pub brief_time: String,
+    #[serde(default)]
+    pub last_brief_local_date: Option<String>,
+    #[serde(default)]
+    pub last_commit_revisions: Vec<String>,
+    #[serde(default)]
+    pub brief: Option<PendingMorningBriefDto>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct MemoryRevertRevisionDto {
+    pub revision_id: String,
+    pub bytes: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct MemoryRevertReport {
+    pub domain: String,
+    pub relative_path: String,
+    pub restored_revision: MemoryRevertRevisionDto,
+}
+
+pub fn fetch_memory_brief_sync(domain: &str) -> Result<MemoryBriefReport> {
+    let out = run_alan_sync(&["memory", "brief", "--domain", domain, "--json"])?;
+    serde_json::from_str(&out).context("decode `alan memory brief --json`")
+}
+
+pub fn dismiss_memory_brief_sync(domain: &str) -> Result<MemoryBriefReport> {
+    let out = run_alan_sync(&["memory", "brief", "--domain", domain, "--dismiss", "--json"])?;
+    serde_json::from_str(&out).context("decode `alan memory brief --dismiss --json`")
+}
+
+pub fn revert_memory_sync(domain: &str, target: &str) -> Result<MemoryRevertReport> {
+    let mut args = vec!["memory", "revert", target, "--json"];
+    if !domain.trim().is_empty() && domain != "all" {
+        args.push("--domain");
+        args.push(domain);
+    }
+    let out = run_alan_sync(&args)?;
+    serde_json::from_str(&out).context("decode `alan memory revert --json`")
+}
 
 fn inbox_matches_project(focused: Option<&ProjectRecordDto>, dir: &Path, report_key: &str) -> bool {
     focused.is_some_and(|p| p.project_key == report_key && same_dir(&p.canonical_root_path, dir))
@@ -102,6 +167,10 @@ impl Store {
                             .as_ref()
                             .is_some_and(|key| projects.iter().any(|p| &p.project_key == key));
                         store.projects.set(projects.clone());
+                        store.refresh_memory_brief("default".to_string());
+                        for proj in projects.iter().take(8) {
+                            store.refresh_memory_brief(format!("project:{}", proj.project_key));
+                        }
                         if !still_present {
                             if let Some(dir) = store.focused().and_then(|i| i.project_dir) {
                                 if let Some(matched) = projects
@@ -148,6 +217,8 @@ impl Store {
             self.project_inbox.set(Inbox::Unavailable);
             return;
         };
+        let key = p.project_key.clone();
+        self.refresh_memory_brief(format!("project:{key}"));
         let seq = NEXT.fetch_add(1, Ordering::Relaxed);
         self.project_inbox.set(Inbox::Loading(seq));
         let store = *self;
@@ -403,15 +474,166 @@ impl Store {
         store.cli_busy.set(true);
         Owner::detached().run(move || {
             drop(spawn(async move {
-                let res = blocking(move || show_memory_sync(Some(&domain), &target)).await;
+                let res = blocking(move || {
+                    let report = show_memory_sync(Some(&domain), &target)?;
+                    let revisions = list_memory_sync(Some(&report.domain), None)
+                        .ok()
+                        .and_then(|list| {
+                            list.entries
+                                .into_iter()
+                                .find(|e| {
+                                    e.domain == report.domain
+                                        && e.relative_path == report.relative_path
+                                })
+                                .map(|e| e.revisions)
+                        })
+                        .unwrap_or(0);
+                    Ok::<_, anyhow::Error>((report, revisions))
+                })
+                .await;
                 store.cli_busy.set(false);
                 match res {
-                    Ok(Ok(report)) => store.memory_show.set(Some(report)),
+                    Ok(Ok((report, revisions))) => {
+                        store.memory_show_revisions.set(revisions);
+                        store.memory_show.set(Some(report));
+                    }
                     Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
                     Err(err) => store.toast.set(Some((format!("{err}"), false))),
                 }
             }));
         });
+    }
+
+    pub fn active_memory_domain(&self) -> String {
+        self.focused_project()
+            .map(|p| format!("project:{}", p.project_key))
+            .unwrap_or_else(|| "default".to_string())
+    }
+
+    pub fn due_memory_brief(&self, domain: &str) -> Option<MemoryBriefReport> {
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        self.memory_briefs.with(|map| {
+            map.get(domain)
+                .filter(|(date, r)| date == &today && r.due && r.brief.is_some())
+                .map(|(_, r)| r.clone())
+        })
+    }
+
+    pub fn has_due_memory_brief(&self, domain: &str) -> bool {
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        self.memory_briefs.with(|map| {
+            map.get(domain)
+                .is_some_and(|(date, r)| date == &today && r.due && r.brief.is_some())
+        })
+    }
+
+    fn is_memory_brief_presented_today(&self, domain: &str) -> bool {
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        self.memory_briefs_presented
+            .with(|map| map.get(domain).is_some_and(|d| d == &today))
+    }
+
+    pub fn refresh_memory_brief(&self, domain: String) {
+        if self.is_memory_brief_presented_today(&domain) {
+            return;
+        }
+        let store = *self;
+        Owner::detached().run(move || {
+            drop(spawn(async move {
+                let query_domain = domain.clone();
+                let fetched_date = chrono::Local::now().format("%Y-%m-%d").to_string();
+                if let Ok(Ok(report)) =
+                    blocking(move || fetch_memory_brief_sync(&query_domain)).await
+                {
+                    if store.is_memory_brief_presented_today(&domain) {
+                        return;
+                    }
+                    store.memory_briefs.update(|map| {
+                        if report.due && report.brief.is_some() {
+                            map.insert(domain, (fetched_date, report));
+                        } else {
+                            map.remove(&domain);
+                        }
+                    });
+                }
+            }));
+        });
+    }
+
+    /// Persist once-per-local-day presentation when a Morning Brief card actually becomes visible,
+    /// while retaining the displayed payload locally until the user dismisses it or submits a task.
+    pub fn mark_memory_brief_presented(&self, domain: String) {
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let newly_presented = self.memory_briefs_presented.with(|map| {
+            map.insert(domain.clone(), today.clone()).as_deref() != Some(today.as_str())
+        });
+        if !newly_presented {
+            return;
+        }
+        Owner::detached().run(move || {
+            drop(spawn(async move {
+                let _ = blocking(move || dismiss_memory_brief_sync(&domain)).await;
+            }));
+        });
+    }
+
+    pub fn dismiss_memory_brief(&self, domain: String) {
+        self.memory_briefs.update(|map| {
+            map.remove(&domain);
+        });
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let newly_acknowledged = self.memory_briefs_presented.with(|map| {
+            map.insert(domain.clone(), today.clone()).as_deref() != Some(today.as_str())
+        });
+        if !newly_acknowledged {
+            return;
+        }
+        Owner::detached().run(move || {
+            drop(spawn(async move {
+                let _ = blocking(move || dismiss_memory_brief_sync(&domain)).await;
+            }));
+        });
+    }
+
+    pub fn revert_memory(&self, domain: String, target: String) {
+        let store = *self;
+        store.cli_busy.set(true);
+        Owner::detached().run(move || {
+            drop(spawn(async move {
+                let d = domain.clone();
+                let t = target.clone();
+                let res = blocking(move || revert_memory_sync(&d, &t)).await;
+                store.cli_busy.set(false);
+                match res {
+                    Ok(Ok(report)) => {
+                        store.toast.set(Some((
+                            format!(
+                                "Reverted {} to {}",
+                                report.relative_path, report.restored_revision.revision_id
+                            ),
+                            true,
+                        )));
+                        store.refresh_memory(
+                            store.memory_domain.get_untracked(),
+                            store.memory_query.get_untracked(),
+                        );
+                        store.inspect_memory(domain, target);
+                    }
+                    Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
+                    Err(err) => store.toast.set(Some((format!("{err}"), false))),
+                }
+            }));
+        });
+    }
+
+    pub fn open_memory_settings_for(&self, domain: String) {
+        self.memory_domain.set(domain.clone());
+        self.memory_query.set(String::new());
+        self.memory_show.set(None);
+        self.memory_show_revisions.set(0);
+        self.settings_tab.set(SettingsTab::Memory);
+        self.open_tile(crate::desktop::Target::Settings, false);
+        self.refresh_memory(domain, String::new());
     }
 }
 
@@ -510,5 +732,58 @@ mod tests {
             Path::new("/tmp/proj-b"),
             "proj-b"
         ));
+    }
+
+    #[test]
+    fn decodes_memory_brief_and_revert_reports_and_tracks_due_state() {
+        let brief_json = r#"{
+            "domain": "project:alpha",
+            "due": true,
+            "dismissed": false,
+            "brief_time": "09:00",
+            "last_brief_local_date": null,
+            "last_commit_revisions": ["MEMORY.md:rev-0001"],
+            "brief": {
+                "updated_at": "2026-12-18T01:00:00Z",
+                "rollouts_consolidated": 3,
+                "highlights": ["Updated deploy note"],
+                "conflicts": [{"target_path": "topics/deploy.md", "summary": "Two staging URLs"}]
+            }
+        }"#;
+        let report: MemoryBriefReport = serde_json::from_str(brief_json).expect("decode brief");
+        assert!(report.due);
+        assert_eq!(report.brief.as_ref().unwrap().rollouts_consolidated, 3);
+
+        let revert_json = r#"{
+            "domain": "default",
+            "relative_path": "MEMORY.md",
+            "restored_revision": {"revision_id": "rev-0001", "bytes": 42}
+        }"#;
+        let reverted: MemoryRevertReport =
+            serde_json::from_str(revert_json).expect("decode revert");
+        assert_eq!(reverted.restored_revision.revision_id, "rev-0001");
+
+        let (mut harness, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        harness.with_agent(move |_| {
+            let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+            assert!(!store.has_due_memory_brief("project:alpha"));
+            store.memory_briefs.update(|m| {
+                m.insert(
+                    "project:alpha".into(),
+                    ("1999-01-01".into(), report.clone()),
+                );
+            });
+            assert!(
+                !store.has_due_memory_brief("project:alpha"),
+                "stale previous-day brief payload must not appear due today"
+            );
+            store.memory_briefs.update(|m| {
+                m.insert("project:alpha".into(), (today, report));
+            });
+            assert!(store.has_due_memory_brief("project:alpha"));
+            assert!(store.due_memory_brief("project:alpha").is_some());
+            assert!(!store.has_due_memory_brief("default"));
+        });
     }
 }
