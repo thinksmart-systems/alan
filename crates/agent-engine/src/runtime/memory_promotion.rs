@@ -394,8 +394,11 @@ async fn apply_memory_promotion_candidates(
     ensure_memory_promotion_not_cancelled(cancel)?;
     for candidate in candidates {
         ensure_memory_promotion_not_cancelled(cancel)?;
+        // Dream owns MEMORY.md/topics/*; only USER.md promotes immediately.
+        let promote_now = candidate.disposition == PromotionDisposition::PromoteNow
+            && candidate.draft.target == MEMORY_USER_FILENAME;
         let inbox_path = stage_inbox_entry(memory_dir, candidate.draft, now).await?;
-        if candidate.disposition == PromotionDisposition::PromoteNow {
+        if promote_now {
             ensure_memory_promotion_not_cancelled(cancel)?;
             promote_inbox_entry(memory_dir, &inbox_path, now, cancel).await?;
         }

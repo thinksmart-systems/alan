@@ -22,11 +22,13 @@ use crate::rollout::{
 };
 
 mod engine;
+pub mod hygiene;
 pub mod reflection;
 pub mod reflection_judge;
 pub(super) use engine::run_deferred_dream_action;
 pub use engine::{MEMORY_INDEX_FILENAME, run_memory_dream_with_client, validate_organize_plan};
 pub(crate) use engine::{MemoryDreamJob, build_opportunistic_memory_dream_job};
+pub use hygiene::{MemoryHygienePolicy, MemoryHygieneReport, run_memory_store_hygiene};
 pub use reflection::{
     AppliedReflectionOutcome, DEFAULT_REFLECTION_MIN_ROLLOUTS, DecisionPointEvalDelta,
     DreamAnalyzedReflection, DreamReflectionProposal, MAX_BRIEF_REFLECTIONS,

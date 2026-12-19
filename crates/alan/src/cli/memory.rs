@@ -5,6 +5,7 @@
 //! `alan_agent_engine::redact_secret_tokens`, and atomically snapshots prior
 //! versions in store-local `.revisions/` before updating or reverting.
 
+mod gc;
 mod reflect;
 mod revisions;
 
@@ -24,6 +25,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 
+pub use gc::MemoryGcArgs;
 pub use reflect::MemoryReflectArgs;
 pub use revisions::MemoryRevisionEntry;
 use revisions::{
@@ -132,6 +134,8 @@ pub enum MemoryAction {
     },
     /// Inspect, apply, or dismiss offline dreaming behavioral reflection proposals.
     Reflect(MemoryReflectArgs),
+    /// Reclaim expired transient memory files (`working/`, aged `daily/`/`episodic/`, processed `inbox/`).
+    Gc(MemoryGcArgs),
 }
 
 /// Entry returned when listing files without `--query`.
@@ -291,6 +295,7 @@ pub fn run_with_stores_root(
             bail!("`alan memory dream` requires async execution via `run_with_stores_and_rollouts`")
         }
         MemoryAction::Reflect(reflect_args) => reflect::run_reflect(stores_root, reflect_args),
+        MemoryAction::Gc(gc_args) => gc::run_gc(stores_root, gc_args),
     }
 }
 

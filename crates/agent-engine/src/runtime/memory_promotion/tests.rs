@@ -857,6 +857,74 @@ async fn stage_and_promote_scrub_secret_tokens_on_write() {
     assert!(promoted.contains("[REDACTED"), "{promoted}");
 }
 
+#[tokio::test]
+async fn apply_promotion_candidates_stages_memory_md_for_dream_and_promotes_user_md() {
+    let temp = TempDir::new().unwrap();
+    let memory_dir = temp.path().join("memory-store");
+    ensure_memory_store_layout_at(&memory_dir).unwrap();
+
+    let candidates = vec![
+        MemoryPromotionCandidate {
+            disposition: PromotionDisposition::PromoteNow,
+            draft: InboxEntryDraft {
+                kind: "workflow_rule",
+                target: MEMORY_STORE_FILENAME.to_string(),
+                confidence: "high",
+                observation: "Keep every Rust file under 1000 lines.".to_string(),
+                evidence: vec!["source size check".to_string()],
+                promotion_rationale: "Recurring workspace rule".to_string(),
+                source_processes: vec!["/agent/1".to_string()],
+            },
+        },
+        MemoryPromotionCandidate {
+            disposition: PromotionDisposition::PromoteNow,
+            draft: InboxEntryDraft {
+                kind: "user_preference",
+                target: MEMORY_USER_FILENAME.to_string(),
+                confidence: "high",
+                observation: "Prefer concise Chinese summaries.".to_string(),
+                evidence: vec!["User requested concise Chinese.".to_string()],
+                promotion_rationale: "Explicit user preference".to_string(),
+                source_processes: vec!["/agent/1".to_string()],
+            },
+        },
+    ];
+
+    apply_memory_promotion_candidates(&memory_dir, candidates, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    // MEMORY.md stays clean (single-writer Dream owns it); rule is staged in inbox as observed.
+    let memory_md = tokio::fs::read_to_string(memory_dir.join(MEMORY_STORE_FILENAME))
+        .await
+        .unwrap();
+    assert!(
+        !memory_md.contains("Keep every Rust file under 1000 lines."),
+        "MEMORY.md should not be directly appended by online turn promotion: {memory_md}"
+    );
+
+    // USER.md still receives immediate promotion.
+    let user_md = tokio::fs::read_to_string(memory_dir.join(MEMORY_USER_FILENAME))
+        .await
+        .unwrap();
+    assert!(
+        user_md.contains("Prefer concise Chinese summaries."),
+        "USER.md should still promote immediately: {user_md}"
+    );
+
+    let inbox_entries = collect_markdown_files_recursively(&memory_dir.join(MEMORY_INBOX_DIRNAME));
+    assert_eq!(inbox_entries.len(), 2);
+    let mut observed_memory_entries = 0usize;
+    for path in inbox_entries {
+        let body = tokio::fs::read_to_string(&path).await.unwrap();
+        if body.contains("Keep every Rust file under 1000 lines.") {
+            assert!(body.contains("status: observed"), "{body}");
+            observed_memory_entries += 1;
+        }
+    }
+    assert_eq!(observed_memory_entries, 1);
+}
+
 fn mock_generation_response(content: String) -> GenerationResponse {
     GenerationResponse {
         content,
