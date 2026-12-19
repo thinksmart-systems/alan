@@ -931,10 +931,12 @@ mod tests {
     #[tokio::test]
     async fn extension_provider_requires_installed_package_before_selection() {
         let packages = PackageService::ephemeral().unwrap();
-        assert!(
+        // Built-in wire protocols need no Quartermaster package.
+        let (builtin, pkg) =
             provider_packages::resolve_provider_selection("anthropic_messages", Some(&packages))
-                .is_err()
-        );
+                .unwrap();
+        assert_eq!(builtin, LlmProvider::AnthropicMessages);
+        assert!(pkg.is_none());
         assert!(
             provider_packages::resolve_provider_selection(
                 "pkg:anthropic-provider",

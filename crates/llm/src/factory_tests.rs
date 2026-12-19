@@ -191,3 +191,40 @@ fn preset_configs_route_to_expected_provider_types_and_drivers() {
         assert_eq!(config.model, "model");
     }
 }
+
+#[test]
+fn gemini_custom_base_url_with_api_key_routes_to_compatible_client() {
+    let mut headers = std::collections::HashMap::new();
+    headers.insert("X-Org-Id".to_string(), "acme".to_string());
+    let config = ProviderConfig::google_gemini_express("gk-custom", "gemini-2.5-pro")
+        .with_base_url("https://proxy.example.com/v1beta")
+        .with_headers(headers);
+    let provider = create_provider(config).expect("gemini compatible client");
+    assert!(provider.supports_generation());
+    assert!(!provider.supports_decisions());
+}
+
+#[test]
+fn loopback_and_explicit_no_auth_openai_providers_build_without_api_key() {
+    let mut compat_local = ProviderConfig::openai_chat_completions_compatible("", "llama3.2")
+        .with_base_url("http://127.0.0.1:11434/v1");
+    compat_local.api_key = None;
+    assert!(create_provider(compat_local).is_ok());
+
+    let mut responses_local =
+        ProviderConfig::openai_responses("", "llama3.2").with_base_url("http://localhost:8000/v1");
+    responses_local.api_key = None;
+    assert!(create_provider(responses_local).is_ok());
+
+    let mut compat_explicit = ProviderConfig::openai_chat_completions_compatible("", "vllm-model")
+        .with_base_url("http://10.0.0.2:8000/v1")
+        .with_no_auth(true);
+    compat_explicit.api_key = None;
+    assert!(create_provider(compat_explicit).is_ok());
+
+    // Remote without allow_no_auth still fails without an API key.
+    let mut remote = ProviderConfig::openai_chat_completions_compatible("", "model")
+        .with_base_url("https://api.example.com/v1");
+    remote.api_key = None;
+    assert!(create_provider(remote).is_err());
+}

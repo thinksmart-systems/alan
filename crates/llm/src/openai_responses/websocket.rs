@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, mpsc};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
+use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderName};
+use tokio_tungstenite::tungstenite::http::{HeaderMap, HeaderValue};
 use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tracing::{debug, warn};
@@ -122,6 +122,7 @@ impl ResponsesWebSocket {
     pub(crate) async fn stream(
         &self,
         api_key: &str,
+        custom_headers: &[(String, String)],
         request: &OpenAiResponsesRequest,
         tx: &mpsc::Sender<StreamChunk>,
         ready: &mut Option<tokio::sync::oneshot::Sender<Result<()>>>,
@@ -150,7 +151,7 @@ impl ResponsesWebSocket {
             let reused = cached.is_some();
             let mut connection = match cached {
                 Some(connection) => connection,
-                None => match self.connect(url, api_key).await {
+                None => match self.connect(url, api_key, custom_headers).await {
                     Ok(connection) => connection,
                     Err(error) => {
                         warn!(error = %error, "Responses WebSocket connect failed; falling back to SSE");
@@ -195,10 +196,16 @@ impl ResponsesWebSocket {
         }
     }
 
-    async fn connect(&self, url: &str, api_key: &str) -> Result<Connection> {
+    async fn connect(
+        &self,
+        url: &str,
+        api_key: &str,
+        custom_headers: &[(String, String)],
+    ) -> Result<Connection> {
         let mut request = url
             .into_client_request()
             .context("Invalid Responses WebSocket URL")?;
+        apply_custom_headers(request.headers_mut(), custom_headers);
         if !api_key.trim().is_empty() {
             request.headers_mut().insert(
                 AUTHORIZATION,
@@ -218,6 +225,40 @@ impl ResponsesWebSocket {
             connected_at: Instant::now(),
         })
     }
+}
+
+/// Copy configured custom headers onto the WebSocket upgrade request.
+///
+/// `Authorization` is owned by the connection's credential and the handshake
+/// headers are owned by tungstenite, so neither can be set or overridden here.
+/// Invalid names or values are skipped without logging the value.
+pub(crate) fn apply_custom_headers(headers: &mut HeaderMap, custom_headers: &[(String, String)]) {
+    for (name, value) in custom_headers {
+        let Ok(header_name) = HeaderName::from_bytes(name.trim().as_bytes()) else {
+            warn!(header = %name, "Skipping invalid custom header name for Responses WebSocket");
+            continue;
+        };
+        if is_reserved_handshake_header(&header_name) {
+            warn!(header = %header_name, "Skipping reserved custom header for Responses WebSocket");
+            continue;
+        }
+        let Ok(header_value) = HeaderValue::from_str(value) else {
+            warn!(header = %header_name, "Skipping invalid custom header value for Responses WebSocket");
+            continue;
+        };
+        headers.insert(header_name, header_value);
+    }
+}
+
+fn is_reserved_handshake_header(name: &HeaderName) -> bool {
+    let name = name.as_str();
+    name == AUTHORIZATION.as_str()
+        || crate::custom_headers::is_forbidden_custom_header(name)
+        || matches!(
+            name,
+            "host" | "connection" | "upgrade" | "proxy-authorization"
+        )
+        || name.starts_with("sec-websocket-")
 }
 
 async fn run_turn(

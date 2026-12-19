@@ -77,6 +77,9 @@ pub use failure::{
     safe_finish_reason,
 };
 pub use failure_kind::{ProviderFailure, ProviderFailureKind, parse_retry_after_secs};
+// Used by every HTTP provider client; unused only in provider-less builds.
+#[cfg_attr(not(feature = "provider-openai"), allow(dead_code))]
+mod custom_headers;
 mod provider;
 mod provider_meta;
 pub mod quota;

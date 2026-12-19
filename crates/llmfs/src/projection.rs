@@ -144,7 +144,13 @@ pub(crate) fn computed_bytes(
         Node::ConnectionModels(name) => {
             let connection = legacy(shared, name)?;
             let live = connection.live_models();
-            connection_models_doc(name, &connection.provider_name, live.as_deref()).into_bytes()
+            connection_models_doc(
+                name,
+                &connection.provider_name,
+                connection.model.as_deref(),
+                live.as_deref(),
+            )
+            .into_bytes()
         }
         Node::Callable(callable) => {
             let mut names = vec![

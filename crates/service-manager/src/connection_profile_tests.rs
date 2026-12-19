@@ -490,3 +490,240 @@ fn normalize_profile_settings_and_resolve_migrate_retired_codex_base_url() {
         Some("http://127.0.0.1:8080/v1")
     );
 }
+
+#[test]
+fn builtin_protocol_drivers_resolve_without_quartermaster_package() {
+    use crate::connection::provider_packages::resolve_provider_selection;
+
+    let cases = [
+        ("openai_chat", LlmProvider::OpenAiChatCompletionsCompatible),
+        (
+            "openai_chat_completions_compatible",
+            LlmProvider::OpenAiChatCompletionsCompatible,
+        ),
+        (
+            "openai-compatible",
+            LlmProvider::OpenAiChatCompletionsCompatible,
+        ),
+        ("openai_responses", LlmProvider::OpenAiResponses),
+        ("anthropic_messages", LlmProvider::AnthropicMessages),
+        ("anthropic", LlmProvider::AnthropicMessages),
+        (
+            "gemini_generate_content",
+            LlmProvider::GoogleGeminiGenerateContent,
+        ),
+        ("gemini", LlmProvider::GoogleGeminiGenerateContent),
+    ];
+    for (selector, expected) in cases {
+        let (provider, pkg) = resolve_provider_selection(selector, None).unwrap();
+        assert_eq!(provider, expected, "selector `{selector}`");
+        assert!(
+            pkg.is_none(),
+            "selector `{selector}` should not require pkg"
+        );
+    }
+}
+
+#[test]
+fn custom_headers_validation_accepts_non_auth_and_forbids_secret_headers() {
+    use crate::connection::provider_packages::{format_custom_headers, parse_custom_headers};
+
+    let valid = BTreeMap::from([
+        ("X-Org-Id".to_string(), "acme".to_string()),
+        ("X-Env".to_string(), "staging".to_string()),
+    ]);
+    let encoded = format_custom_headers(&valid).unwrap();
+    assert_eq!(parse_custom_headers(&encoded).unwrap(), valid);
+
+    let settings = BTreeMap::from([
+        (
+            "base_url".to_string(),
+            "https://proxy.example.com/v1".to_string(),
+        ),
+        ("model".to_string(), "custom-model".to_string()),
+        ("custom_headers".to_string(), encoded.clone()),
+    ]);
+    validate_profile_settings(LlmProvider::OpenAiChatCompletionsCompatible, &settings).unwrap();
+    validate_profile_settings(LlmProvider::AnthropicMessages, &settings).unwrap();
+
+    // Forbidden auth headers must be rejected case-insensitively.
+    for forbidden in [
+        "Authorization",
+        "authorization",
+        "Proxy-Authorization",
+        "x-api-key",
+        "X-Goog-Api-Key",
+        "Cookie",
+    ] {
+        let bad = BTreeMap::from([(forbidden.to_string(), "secret".to_string())]);
+        assert!(
+            format_custom_headers(&bad).is_err(),
+            "expected `{forbidden}` to be rejected"
+        );
+        let raw_json = serde_json::json!({ forbidden: "secret" }).to_string();
+        assert!(
+            parse_custom_headers(&raw_json).is_err(),
+            "expected JSON `{forbidden}` to be rejected"
+        );
+        let bad_settings = BTreeMap::from([
+            (
+                "base_url".to_string(),
+                "https://proxy.example.com/v1".to_string(),
+            ),
+            ("model".to_string(), "custom-model".to_string()),
+            ("custom_headers".to_string(), raw_json),
+        ]);
+        assert!(
+            validate_profile_settings(LlmProvider::OpenAiChatCompletionsCompatible, &bad_settings)
+                .is_err()
+        );
+    }
+
+    // Invalid header names and values (CRLF injection) must be rejected.
+    assert!(parse_custom_headers(r#"{"Bad Header":"ok"}"#).is_err());
+    assert!(parse_custom_headers("{\"X-Test\":\"a\\r\\nb\"}").is_err());
+
+    // TypeSafe rejects custom_headers.
+    let ts_settings = BTreeMap::from([
+        ("model".to_string(), "jev-1.13.0".to_string()),
+        ("custom_headers".to_string(), encoded),
+    ]);
+    assert!(validate_profile_settings(LlmProvider::TypesafeEvaluation, &ts_settings).is_err());
+}
+
+#[test]
+fn loopback_and_explicit_no_auth_allow_credential_less_openai_profiles() {
+    for (provider, base_url, auth_mode) in [
+        (
+            LlmProvider::OpenAiChatCompletionsCompatible,
+            "http://localhost:11434/v1",
+            None,
+        ),
+        (
+            LlmProvider::OpenAiChatCompletionsCompatible,
+            "http://127.0.0.1:8000/v1",
+            None,
+        ),
+        (LlmProvider::OpenAiResponses, "http://[::1]:8000/v1", None),
+        (
+            LlmProvider::OpenAiChatCompletionsCompatible,
+            "http://10.0.0.5:8000/v1",
+            Some("none"),
+        ),
+        (
+            LlmProvider::OpenAiResponses,
+            "http://10.0.0.5:8000/v1",
+            Some("none"),
+        ),
+    ] {
+        let mut settings = BTreeMap::from([
+            ("base_url".to_string(), base_url.to_string()),
+            ("model".to_string(), "llama3.2".to_string()),
+        ]);
+        if let Some(mode) = auth_mode {
+            settings.insert("auth_mode".to_string(), mode.to_string());
+        }
+        let file = ConnectionsFile {
+            profiles: BTreeMap::from([(
+                "local".to_string(),
+                ConnectionProfile {
+                    provider,
+                    label: None,
+                    credential_id: None,
+                    created_at: default_profile_timestamp(),
+                    updated_at: default_profile_timestamp(),
+                    source: default_profile_source(),
+                    settings,
+                },
+            )]),
+            ..ConnectionsFile::default()
+        };
+        let mut config = Config::default();
+        let resolved = file
+            .apply_profile_metadata_to_config(Some("local"), &mut config)
+            .unwrap();
+        assert!(resolved.credential_id.is_none());
+        assert!(config.llm_allow_no_auth);
+        assert!(config.has_llm_config());
+        assert!(config.to_provider_config().is_ok());
+    }
+
+    // Remote non-loopback without auth_mode = "none" still requires a credential.
+    let remote_file = ConnectionsFile {
+        profiles: BTreeMap::from([(
+            "remote".to_string(),
+            ConnectionProfile {
+                provider: LlmProvider::OpenAiChatCompletionsCompatible,
+                label: None,
+                credential_id: None,
+                created_at: default_profile_timestamp(),
+                updated_at: default_profile_timestamp(),
+                source: default_profile_source(),
+                settings: BTreeMap::from([
+                    (
+                        "base_url".to_string(),
+                        "https://api.example.com/v1".to_string(),
+                    ),
+                    ("model".to_string(), "custom".to_string()),
+                ]),
+            },
+        )]),
+        ..ConnectionsFile::default()
+    };
+    assert!(remote_file.resolve_profile(Some("remote")).is_err());
+}
+
+#[test]
+fn gemini_custom_base_url_with_api_key_does_not_require_project_id() {
+    let file = ConnectionsFile {
+        credentials: BTreeMap::from([(
+            "gemini-proxy".to_string(),
+            ConnectionCredential {
+                kind: CredentialKind::SecretString,
+                provider_family: LlmProvider::GoogleGeminiGenerateContent,
+                label: "Gemini proxy key".to_string(),
+                backend: SECRET_STORE_BACKEND.to_string(),
+            },
+        )]),
+        profiles: BTreeMap::from([(
+            "gemini-proxy".to_string(),
+            ConnectionProfile {
+                provider: LlmProvider::GoogleGeminiGenerateContent,
+                label: None,
+                credential_id: Some("gemini-proxy".to_string()),
+                created_at: default_profile_timestamp(),
+                updated_at: default_profile_timestamp(),
+                source: default_profile_source(),
+                settings: BTreeMap::from([
+                    (
+                        "base_url".to_string(),
+                        "https://gemini.proxy.example/v1beta".to_string(),
+                    ),
+                    ("model".to_string(), "gemini-2.5-pro".to_string()),
+                    (
+                        "custom_headers".to_string(),
+                        r#"{"X-Tenant":"team-a"}"#.to_string(),
+                    ),
+                ]),
+            },
+        )]),
+        ..ConnectionsFile::default()
+    };
+    let mut config = Config::default();
+    let resolved = file
+        .apply_profile_metadata_to_config(Some("gemini-proxy"), &mut config)
+        .unwrap();
+    assert_eq!(resolved.credential_kind, CredentialKind::SecretString);
+    assert_eq!(
+        config.google_gemini_generate_content_base_url.as_deref(),
+        Some("https://gemini.proxy.example/v1beta")
+    );
+    assert!(config.google_gemini_generate_content_project_id.is_none());
+    assert_eq!(
+        config
+            .llm_custom_headers
+            .get("X-Tenant")
+            .map(String::as_str),
+        Some("team-a")
+    );
+}

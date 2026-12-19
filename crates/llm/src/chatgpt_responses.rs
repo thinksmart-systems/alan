@@ -80,7 +80,7 @@ impl ChatgptResponsesClient {
             auth_manager,
             base_url: base_url.trim_end_matches('/').to_string(),
             model: model.to_string(),
-            custom_headers,
+            custom_headers: crate::custom_headers::allowed_custom_headers(custom_headers).collect(),
             expected_account_id,
             prompt_cache_key: new_chatgpt_session_id(),
             decision_fallback: false,

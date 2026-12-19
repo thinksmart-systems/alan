@@ -5,7 +5,6 @@
 
 use alan_auth::opencode::OpenCodeAuthManager;
 use anyhow::{Context, Result};
-#[cfg(test)]
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -94,10 +93,6 @@ pub(crate) enum OpenAiChatCompletionsApiFlavor {
     Compatible,
 }
 
-// ============================================================================
-// Client Implementation
-// ============================================================================
-
 impl OpenAiChatCompletionsClient {
     fn instruction_role_name(&self) -> &'static str {
         match self.api_flavor {
@@ -134,6 +129,13 @@ impl OpenAiChatCompletionsClient {
     /// [`CalibrationKind::Uncalibrated`] (never [`CalibrationKind::Calibrated`]).
     pub fn with_decision_fallback(mut self, enabled: bool) -> Self {
         self.decision_fallback = enabled;
+        self
+    }
+
+    /// Attach custom HTTP headers sent on every request.
+    pub fn with_headers(mut self, headers: HashMap<String, String>) -> Self {
+        self.extra_headers
+            .extend(crate::custom_headers::allowed_custom_headers(headers));
         self
     }
 

@@ -270,6 +270,12 @@ pub fn apply_profile_to_config(
         return Ok(resolved);
     }
     let Some(credential_id) = resolved.credential_id.as_deref() else {
+        if alan_service_manager::provider_packages::profile_allows_no_auth(
+            resolved.provider,
+            &resolved.settings,
+        ) {
+            return Ok(resolved);
+        }
         anyhow::bail!("Profile `{}` is missing a credential", resolved.profile_id);
     };
     let api_key = secret_store.load(credential_id)?.ok_or_else(|| {
@@ -693,5 +699,58 @@ mod tests {
         }
         drop(adc_file);
         assert!(!adc_path.exists());
+    }
+
+    #[test]
+    fn host_projection_allows_local_no_auth_custom_endpoints() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SecretStore::from_directory(temp.path()).unwrap();
+        let connections = ConnectionsFile {
+            profiles: BTreeMap::from([(
+                "ollama".to_string(),
+                ConnectionProfile {
+                    provider: LlmProvider::OpenAiChatCompletionsCompatible,
+                    label: Some("Local Ollama".to_string()),
+                    credential_id: None,
+                    created_at: "2026-01-01T00:00:00Z".parse().unwrap(),
+                    updated_at: "2026-01-01T00:00:00Z".parse().unwrap(),
+                    source: "managed".to_string(),
+                    settings: BTreeMap::from([
+                        (
+                            "base_url".to_string(),
+                            "http://localhost:11434/v1".to_string(),
+                        ),
+                        ("model".to_string(), "llama3.2".to_string()),
+                        (
+                            "custom_headers".to_string(),
+                            r#"{"X-Local":"yes"}"#.to_string(),
+                        ),
+                    ]),
+                },
+            )]),
+            ..ConnectionsFile::default()
+        };
+
+        let mut config = Config::default();
+        let resolved =
+            apply_profile_to_config(&connections, Some("ollama"), &store, &mut config).unwrap();
+        assert!(resolved.credential_id.is_none());
+        assert!(config.openai_chat_completions_compatible_api_key.is_none());
+        assert!(config.llm_allow_no_auth);
+        assert_eq!(
+            config.llm_custom_headers.get("X-Local").map(String::as_str),
+            Some("yes")
+        );
+        let provider_cfg = config.to_provider_config().unwrap();
+        assert!(provider_cfg.api_key.is_none());
+        assert!(provider_cfg.allow_no_auth);
+        assert_eq!(
+            provider_cfg
+                .custom_headers
+                .as_ref()
+                .and_then(|h| h.get("X-Local"))
+                .map(String::as_str),
+            Some("yes")
+        );
     }
 }

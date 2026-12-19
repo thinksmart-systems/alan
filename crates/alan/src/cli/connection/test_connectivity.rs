@@ -92,8 +92,15 @@ pub(super) async fn verify_connection_connectivity(
             let mut req = client.get(&url);
             if let Some(key) = key {
                 req = req.bearer_auth(key);
-            } else if !matches!(provider, LlmProvider::OpenAiChatCompletionsCompatible) {
-                anyhow::bail!("profile `{profile_id}` has no API key configured");
+            } else {
+                let allow_no_auth = matches!(
+                    provider,
+                    LlmProvider::OpenAiChatCompletionsCompatible | LlmProvider::OpenAiResponses
+                ) && (config.llm_allow_no_auth
+                    || alan_service_manager::provider_packages::is_loopback_base_url(base));
+                if !allow_no_auth {
+                    anyhow::bail!("profile `{profile_id}` has no API key configured");
+                }
             }
             if provider == LlmProvider::OpenRouter {
                 if let Some(referer) = require_non_empty(&config.openrouter_http_referer) {
@@ -127,8 +134,14 @@ pub(super) async fn verify_connection_connectivity(
         }
         LlmProvider::GoogleGeminiGenerateContent => {
             if let Some(key) = require_non_empty(&config.google_gemini_generate_content_api_key) {
-                let url = "https://aiplatform.googleapis.com/v1/publishers/google/models";
-                client.get(url).header("x-goog-api-key", key)
+                let url = if let Some(base) =
+                    require_non_empty(&config.google_gemini_generate_content_base_url)
+                {
+                    format!("{}/models", base.trim_end_matches('/'))
+                } else {
+                    "https://aiplatform.googleapis.com/v1/publishers/google/models".to_string()
+                };
+                client.get(&url).header("x-goog-api-key", key)
             } else {
                 let access_token = if let Some(credential_id) = credential_id {
                     alan_auth::google::GoogleAuthManager::with_credential_id(
@@ -172,6 +185,11 @@ pub(super) async fn verify_connection_connectivity(
         LlmProvider::TypesafeEvaluation => unreachable!(),
     };
 
+    let mut request = request;
+    for (name, value) in &config.llm_custom_headers {
+        request = request.header(name, value);
+    }
+
     let response = request.send().await.map_err(|err| {
         anyhow::anyhow!("connection test failed for profile `{profile_id}`: {err}")
     })?;
@@ -180,9 +198,47 @@ pub(super) async fn verify_connection_connectivity(
         anyhow::bail!("authentication failed for profile `{profile_id}` (HTTP {status})");
     }
     if !status.is_success() {
+        if is_custom_endpoint(provider, config)
+            && matches!(
+                status,
+                reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
+            )
+        {
+            return Ok(());
+        }
         anyhow::bail!("connection test failed for profile `{profile_id}` (HTTP {status})");
     }
     Ok(())
+}
+
+fn is_custom_endpoint(provider: LlmProvider, config: &Config) -> bool {
+    match provider {
+        LlmProvider::OpenAiChatCompletionsCompatible => {
+            !config.openai_chat_completions_compatible_managed_oauth
+                && !config
+                    .openai_chat_completions_compatible_base_url
+                    .trim()
+                    .trim_end_matches('/')
+                    .eq_ignore_ascii_case("https://api.openai.com/v1")
+        }
+        LlmProvider::OpenAiResponses => !config
+            .openai_responses_base_url
+            .trim()
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case("https://api.openai.com/v1"),
+        LlmProvider::AnthropicMessages => {
+            let trimmed = config
+                .anthropic_messages_base_url
+                .trim()
+                .trim_end_matches('/');
+            !trimmed.eq_ignore_ascii_case("https://api.anthropic.com/v1")
+                && !trimmed.eq_ignore_ascii_case("https://api.anthropic.com")
+        }
+        LlmProvider::GoogleGeminiGenerateContent => {
+            require_non_empty(&config.google_gemini_generate_content_base_url).is_some()
+        }
+        _ => false,
+    }
 }
 
 fn opencode_models_url(base: &str) -> Result<reqwest::Url> {
@@ -237,5 +293,23 @@ mod tests {
         ] {
             assert!(opencode_models_url(base).is_err(), "{base}");
         }
+    }
+
+    #[test]
+    fn custom_endpoint_detection_matches_non_default_urls() {
+        let mut config = Config::default();
+        assert!(!is_custom_endpoint(LlmProvider::OpenAiResponses, &config));
+        assert!(!is_custom_endpoint(
+            LlmProvider::GoogleGeminiGenerateContent,
+            &config
+        ));
+        config.openai_responses_base_url = "http://localhost:8000/v1".to_string();
+        assert!(is_custom_endpoint(LlmProvider::OpenAiResponses, &config));
+        config.google_gemini_generate_content_base_url =
+            Some("https://gemini.proxy.example/v1beta".to_string());
+        assert!(is_custom_endpoint(
+            LlmProvider::GoogleGeminiGenerateContent,
+            &config
+        ));
     }
 }
