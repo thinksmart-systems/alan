@@ -307,6 +307,28 @@ where
         }
     }
 
+    // Aggregate recurring multi-rollout reflection candidates and run the Phase 3
+    // decision-point eval gate read-only before committing state.
+    let all_reflections: Vec<_> = patches
+        .iter()
+        .flat_map(|patch| patch.reflections.iter().cloned())
+        .collect();
+    let raw_proposals = super::aggregate_recurring_reflections(
+        &all_reflections,
+        super::DEFAULT_REFLECTION_MIN_ROLLOUTS,
+    );
+    let reflection_proposals = if raw_proposals.is_empty() {
+        Vec::new()
+    } else {
+        let rollout_items =
+            super::load_rollout_items_for_proposals(rollouts_dir, &raw_proposals).await;
+        super::filter_proposals_by_decision_point_eval(
+            raw_proposals,
+            &rollout_items,
+            super::deterministic_decision_point_evaluator,
+        )
+    };
+
     let rollout_ids: Vec<String> = rollouts.iter().map(|r| r.rollout_id.clone()).collect();
     let (files_committed, revision_ids, inbox_processed) = commit_dream_transaction(
         memory_dir,
@@ -318,19 +340,9 @@ where
         &rollout_ids,
         plan.highlights,
         plan.conflicts,
+        &reflection_proposals,
     )?;
 
-    // Phase 1 read-only behavioral reflection: aggregate recurring multi-rollout
-    // friction candidates and persist inert JSON proposals under `proposals/reflections/`
-    // without mutating skills, `USER.md`, or built-in prompts.
-    let all_reflections: Vec<_> = patches
-        .iter()
-        .flat_map(|patch| patch.reflections.iter().cloned())
-        .collect();
-    let reflection_proposals = super::aggregate_recurring_reflections(
-        &all_reflections,
-        super::DEFAULT_REFLECTION_MIN_ROLLOUTS,
-    );
     let reflections_proposed =
         super::persist_reflection_proposals(memory_dir, &reflection_proposals)?.len();
 
@@ -667,6 +679,7 @@ fn commit_dream_transaction(
     rollout_ids: &[String],
     highlights: Vec<String>,
     conflicts: Vec<DreamBriefConflict>,
+    reflections: &[super::DreamReflectionProposal],
 ) -> Result<(Vec<String>, Vec<String>, usize)> {
     let _dream_lock = super::acquire_dream_store_lock(memory_dir, false)?;
 
@@ -782,13 +795,24 @@ fn commit_dream_transaction(
             inbox_count += 1;
         }
         let mut next_state = state.clone();
+        let now = Utc::now();
         next_state.record_committed_dream(
-            Utc::now(),
+            now,
             rollout_ids,
             revisions.clone(),
             highlights,
             conflicts,
         );
+        if !reflections.is_empty() {
+            next_state.record_pending_reflections(
+                now,
+                reflections
+                    .iter()
+                    .take(super::MAX_BRIEF_REFLECTIONS)
+                    .cloned()
+                    .collect(),
+            );
+        }
         save_dream_state_atomic(memory_dir, &next_state)?;
         *state = next_state;
         Ok(inbox_count)
