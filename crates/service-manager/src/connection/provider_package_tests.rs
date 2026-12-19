@@ -166,12 +166,16 @@ async fn bundled_anthropic_provider_install_bind_invoke_and_uninstall_revokes_av
     let connections = ConnectionService::ephemeral().unwrap();
     connections.attach_package_service(Arc::clone(&packages));
 
-    // Before installing `anthropic-provider`, both `pkg:anthropic-provider` and `anthropic` fail!
+    // Before installing `anthropic-provider`, `pkg:anthropic-provider` fails,
+    // while the built-in `anthropic` protocol driver resolves directly without a package.
     assert!(
         provider_packages::resolve_provider_selection("pkg:anthropic-provider", Some(&packages))
             .is_err()
     );
-    assert!(provider_packages::resolve_provider_selection("anthropic", Some(&packages)).is_err());
+    assert_eq!(
+        provider_packages::resolve_provider_selection("anthropic", Some(&packages)).unwrap(),
+        (ProviderId::AnthropicMessages, None)
+    );
 
     // Install bundled `anthropic-provider` cleanly through `/bin/q` + `/mnt/package`.
     let q_res = crate::run_q_command_with_package_service(
@@ -459,5 +463,8 @@ async fn bundled_anthropic_provider_install_bind_invoke_and_uninstall_revokes_av
     );
     assert!(authority.capture_initial().await.unwrap().is_none());
     assert!(authority.capture(None).await.is_err());
-    assert!(provider_packages::resolve_provider_selection("anthropic", Some(&packages)).is_err());
+    assert!(
+        provider_packages::resolve_provider_selection("pkg:anthropic-provider", Some(&packages))
+            .is_err()
+    );
 }

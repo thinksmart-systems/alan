@@ -56,6 +56,7 @@ impl GoogleGeminiGenerateContentClient {
                 http: reqwest::Client::new(),
                 auth: AuthState::ApiKey(Arc::from(key)),
                 endpoint: Endpoint::compatible(base_url, model)?,
+                custom_headers: Vec::new(),
             },
         })
     }
@@ -140,8 +141,17 @@ impl GoogleGeminiGenerateContentClient {
                 http: reqwest::Client::new(),
                 endpoint,
                 auth: auth_state,
+                custom_headers: Vec::new(),
             },
         })
+    }
+
+    /// Attach custom HTTP headers sent on every request.
+    pub fn with_headers(mut self, headers: std::collections::HashMap<String, String>) -> Self {
+        self.transport
+            .custom_headers
+            .extend(crate::custom_headers::allowed_custom_headers(headers));
+        self
     }
 
     /// Override the default decision model used for native `POST /v1beta/decisions`

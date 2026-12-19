@@ -81,6 +81,8 @@ pub struct OpenAiResponsesClient {
     prompt_cache_retention: PromptCacheRetention,
     transport: OpenAiResponsesTransport,
     websocket: Arc<ResponsesWebSocket>,
+    /// Custom headers also sent on the WebSocket upgrade request.
+    custom_headers: Vec<(String, String)>,
     decision_model: Option<String>,
 }
 
@@ -99,8 +101,20 @@ impl OpenAiResponsesClient {
             prompt_cache_retention: PromptCacheRetention::Auto,
             transport: OpenAiResponsesTransport::Auto,
             websocket: Arc::new(ResponsesWebSocket::new(ws_url, DEFAULT_COOLDOWN)),
+            custom_headers: Vec::new(),
             decision_model: None,
         }
+    }
+
+    /// Attach custom headers sent on every HTTP request and WebSocket upgrade.
+    pub fn with_headers(mut self, headers: std::collections::HashMap<String, String>) -> Self {
+        self.custom_headers.extend(
+            headers
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone())),
+        );
+        self.inner = self.inner.with_headers(headers);
+        self
     }
 
     /// Override the default decision model used for native `POST /v1/decisions`
@@ -189,6 +203,7 @@ impl OpenAiResponsesClient {
             prompt_cache_retention: self.prompt_cache_retention.clone(),
             transport: self.transport,
             websocket: Arc::clone(&self.websocket),
+            custom_headers: self.custom_headers.clone(),
             decision_model: self.decision_model.clone(),
         }
     }
@@ -277,7 +292,11 @@ impl OpenAiResponsesClient {
         if self.should_try_websocket(&request)
             && let Some(api_key) = self.inner.static_api_key()
         {
-            match self.websocket.stream(api_key, &request, &tx, ready).await? {
+            match self
+                .websocket
+                .stream(api_key, &self.custom_headers, &request, &tx, ready)
+                .await?
+            {
                 WebSocketOutcome::Done => return Ok(()),
                 WebSocketOutcome::Fallback => {}
             }

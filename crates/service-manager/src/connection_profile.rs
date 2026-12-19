@@ -468,6 +468,11 @@ impl ConnectionsFile {
                 );
             }
             credential.kind
+        } else if crate::connection::provider_packages::profile_allows_no_auth(
+            profile.provider,
+            &normalized,
+        ) {
+            descriptor.credential_kind
         } else {
             if !descriptor.credential_optional
                 && descriptor.credential_kind != CredentialKind::AmbientCloudAuth
@@ -569,7 +574,7 @@ const ANTHROPIC_DEFAULTS: &[(&str, &str)] = &[
 ];
 
 const GEMINI_REQUIRED: &[&str] = &["location", "model"];
-const GEMINI_OPTIONAL: &[&str] = &["project_id"];
+const GEMINI_OPTIONAL: &[&str] = &["project_id", "base_url"];
 const GEMINI_DEFAULTS: &[(&str, &str)] = &[
     ("project_id", ""),
     ("location", "global"),
@@ -767,6 +772,29 @@ pub fn validate_profile_settings(
             "driver does not match provider adapter"
         );
     }
+    if let Some(raw_headers) = settings.get("custom_headers") {
+        anyhow::ensure!(
+            provider != LlmProvider::TypesafeEvaluation,
+            "Provider `{}` does not support setting `custom_headers`",
+            provider.as_str()
+        );
+        crate::connection::provider_packages::parse_custom_headers(raw_headers)?;
+    }
+    if let Some(auth_mode) = settings.get("auth_mode") {
+        let mode = auth_mode.trim();
+        anyhow::ensure!(
+            matches!(
+                provider,
+                LlmProvider::OpenAiChatCompletionsCompatible | LlmProvider::OpenAiResponses
+            ),
+            "Provider `{}` does not support setting `auth_mode`",
+            provider.as_str()
+        );
+        anyhow::ensure!(
+            mode.eq_ignore_ascii_case("none") || mode.eq_ignore_ascii_case("api_key"),
+            "unsupported auth_mode `{auth_mode}` (expected `none` or `api_key`)"
+        );
+    }
     for key in descriptor.required_settings {
         let value = settings
             .get(*key)
@@ -787,7 +815,12 @@ pub fn validate_profile_settings(
         .copied()
         .collect();
     for key in settings.keys() {
-        if !allowed_keys.contains(key.as_str()) && !matches!(key.as_str(), "preset" | "driver") {
+        if !allowed_keys.contains(key.as_str())
+            && !matches!(
+                key.as_str(),
+                "preset" | "driver" | "custom_headers" | "auth_mode"
+            )
+        {
             anyhow::bail!(
                 "Provider `{}` does not support setting `{}`",
                 provider.as_str(),
@@ -851,6 +884,15 @@ fn apply_resolved_profile_metadata_to_config(
         .settings
         .get("preset")
         .and_then(|name| alan_llm::routing::ProviderPreset::from_name(name));
+    config.llm_allow_no_auth = crate::connection::provider_packages::profile_allows_no_auth(
+        resolved.provider,
+        &resolved.settings,
+    );
+    config.llm_custom_headers = resolved
+        .settings
+        .get("custom_headers")
+        .and_then(|raw| crate::connection::provider_packages::parse_custom_headers(raw).ok())
+        .unwrap_or_default();
     match resolved.provider {
         LlmProvider::TypesafeEvaluation => {
             config.llm_provider = LlmProvider::TypesafeEvaluation;
@@ -934,6 +976,11 @@ fn apply_resolved_profile_metadata_to_config(
         }
         LlmProvider::GoogleGeminiGenerateContent => {
             config.llm_provider = LlmProvider::GoogleGeminiGenerateContent;
+            config.google_gemini_generate_content_base_url = resolved
+                .settings
+                .get("base_url")
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
             config.google_gemini_generate_content_project_id = resolved
                 .settings
                 .get("project_id")

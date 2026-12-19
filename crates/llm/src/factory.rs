@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -45,6 +46,8 @@ pub struct ProviderConfig {
     /// Opt-in generation-based uncalibrated decision fallback for generation-only
     /// providers. Defaults to `false`.
     pub decision_fallback: bool,
+    /// Permit unauthenticated requests (no API key) for local/custom OpenAI-compatible endpoints.
+    pub allow_no_auth: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +87,7 @@ impl ProviderConfig {
             x_title: None,
             app_categories: None,
             decision_fallback: false,
+            allow_no_auth: false,
         }
     }
 
@@ -108,6 +112,7 @@ impl ProviderConfig {
             x_title: None,
             app_categories: None,
             decision_fallback: false,
+            allow_no_auth: false,
         }
     }
 
@@ -132,6 +137,7 @@ impl ProviderConfig {
             x_title: None,
             app_categories: None,
             decision_fallback: false,
+            allow_no_auth: false,
         }
     }
 
@@ -156,6 +162,7 @@ impl ProviderConfig {
             x_title: None,
             app_categories: None,
             decision_fallback: false,
+            allow_no_auth: false,
         }
     }
 
@@ -180,6 +187,7 @@ impl ProviderConfig {
             x_title: None,
             app_categories: None,
             decision_fallback: false,
+            allow_no_auth: false,
         }
     }
 
@@ -204,6 +212,7 @@ impl ProviderConfig {
             x_title: None,
             app_categories: None,
             decision_fallback: false,
+            allow_no_auth: false,
         }
     }
 
@@ -231,6 +240,7 @@ impl ProviderConfig {
             x_title: None,
             app_categories: None,
             decision_fallback: false,
+            allow_no_auth: false,
         }
     }
 
@@ -266,6 +276,7 @@ impl ProviderConfig {
             x_title: None,
             app_categories: None,
             decision_fallback: false,
+            allow_no_auth: false,
         }
     }
 
@@ -290,6 +301,7 @@ impl ProviderConfig {
             x_title: None,
             app_categories: None,
             decision_fallback: false,
+            allow_no_auth: false,
         }
     }
 
@@ -371,6 +383,12 @@ impl ProviderConfig {
         self
     }
 
+    /// Enable or disable unauthenticated requests for local/custom OpenAI-compatible endpoints.
+    pub fn with_no_auth(mut self, enabled: bool) -> Self {
+        self.allow_no_auth = enabled;
+        self
+    }
+
     /// Enable or disable opt-in generation-based uncalibrated decision fallback.
     ///
     /// For generation-only adapters (`AnthropicMessages`, `ChatgptResponses`,
@@ -447,6 +465,7 @@ impl ProviderConfig {
             x_title: None,
             app_categories: None,
             decision_fallback: false,
+            allow_no_auth: false,
         })
     }
 
@@ -561,23 +580,36 @@ fn create_adapter(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
         ProviderType::GoogleGeminiGenerateContent => {
             #[cfg(feature = "provider-vertex")]
             {
-                if config.preset_driver
+                let trimmed_base_url = config
+                    .base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|url| !url.is_empty());
+                let trimmed_api_key = config
+                    .api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|key| !key.is_empty());
+                let is_opencode_gemini = config.preset_driver
                     == Some((
                         ProviderPreset::OpenCodeGo,
                         ProtocolDriver::GeminiGenerateContent,
-                    ))
+                    ));
+                if is_opencode_gemini
+                    || (trimmed_base_url.is_some()
+                        && trimmed_api_key.is_some()
+                        && config.credential_id.is_none())
                 {
-                    let client = GoogleGeminiGenerateContentClient::compatible(
-                        config
-                            .api_key
-                            .as_deref()
+                    let mut client = GoogleGeminiGenerateContentClient::compatible(
+                        trimmed_api_key
                             .ok_or_else(|| anyhow::anyhow!("Gemini driver requires api_key"))?,
-                        config
-                            .base_url
-                            .as_deref()
+                        trimmed_base_url
                             .ok_or_else(|| anyhow::anyhow!("Gemini driver requires base_url"))?,
                         &config.model,
                     )?;
+                    if let Some(headers) = config.custom_headers {
+                        client = client.with_headers(headers);
+                    }
                     return Ok(Box::new(client));
                 }
                 anyhow::ensure!(
@@ -585,12 +617,7 @@ fn create_adapter(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
                     "choose one Google OAuth credential or API key"
                 );
                 let location = config.location.unwrap_or_else(|| "global".to_string());
-                let auth = match config
-                    .api_key
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|key| !key.is_empty())
-                {
+                let auth = match trimmed_api_key {
                     Some(api_key) => crate::google_gemini_generate_content::VertexAuth::ApiKey(
                         api_key.to_string(),
                     ),
@@ -613,7 +640,7 @@ fn create_adapter(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
                         }
                     }
                 };
-                let client =
+                let mut client =
                     GoogleGeminiGenerateContentClient::from_vertex_config_with_auth_storage(
                         crate::google_gemini_generate_content::VertexClientConfig {
                             project_id: config.project_id,
@@ -624,6 +651,9 @@ fn create_adapter(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
                         },
                         config.chatgpt_auth_storage_path,
                     )?;
+                if let Some(headers) = config.custom_headers {
+                    client = client.with_headers(headers);
+                }
                 Ok(Box::new(client))
             }
             #[cfg(not(feature = "provider-vertex"))]
@@ -662,18 +692,25 @@ fn create_adapter(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
         ProviderType::OpenAiResponses => {
             #[cfg(feature = "provider-openai")]
             {
-                let api_key = config
-                    .api_key
-                    .ok_or_else(|| anyhow::anyhow!("OpenAI Responses provider requires api_key"))?;
                 let base_url = config
                     .base_url
                     .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
-
-                Ok(Box::new(OpenAiResponsesClient::with_params(
-                    &api_key,
-                    &base_url,
-                    &config.model,
-                )))
+                let api_key = match config
+                    .api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|key| !key.is_empty())
+                {
+                    Some(key) => key.to_string(),
+                    None if config.allow_no_auth || is_loopback_url(&base_url) => String::new(),
+                    None => anyhow::bail!("OpenAI Responses provider requires api_key"),
+                };
+                let mut client =
+                    OpenAiResponsesClient::with_params(&api_key, &base_url, &config.model);
+                if let Some(headers) = config.custom_headers {
+                    client = client.with_headers(headers);
+                }
+                Ok(Box::new(client))
             }
             #[cfg(not(feature = "provider-openai"))]
             {
@@ -692,14 +729,16 @@ fn create_adapter(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
                 let base_url = config
                     .base_url
                     .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
-
+                let mut client = OpenAiChatCompletionsClient::official_with_params(
+                    &api_key,
+                    &base_url,
+                    &config.model,
+                );
+                if let Some(headers) = config.custom_headers {
+                    client = client.with_headers(headers);
+                }
                 Ok(Box::new(
-                    OpenAiChatCompletionsClient::official_with_params(
-                        &api_key,
-                        &base_url,
-                        &config.model,
-                    )
-                    .with_decision_fallback(config.decision_fallback),
+                    client.with_decision_fallback(config.decision_fallback),
                 ))
             }
             #[cfg(not(feature = "provider-openai"))]
@@ -713,13 +752,14 @@ fn create_adapter(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
         ProviderType::OpenAiChatCompletionsCompatible => {
             #[cfg(feature = "provider-openai")]
             {
+                let effective_base_url = config
+                    .base_url
+                    .as_deref()
+                    .unwrap_or("https://api.openai.com/v1");
                 let mut client = match (config.api_key, config.credential_id) {
                     (Some(key), _) => OpenAiChatCompletionsClient::compatible_with_params(
                         &key,
-                        config
-                            .base_url
-                            .as_deref()
-                            .unwrap_or("https://api.openai.com/v1"),
+                        effective_base_url,
                         &config.model,
                     ),
                     (None, Some(id)) => {
@@ -740,11 +780,21 @@ fn create_adapter(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
                             &config.model,
                         )?
                     }
+                    (None, None) if config.allow_no_auth || is_loopback_url(effective_base_url) => {
+                        OpenAiChatCompletionsClient::compatible_with_params(
+                            "",
+                            effective_base_url,
+                            &config.model,
+                        )
+                    }
                     (None, None) => anyhow::bail!(
                         "OpenAI Chat Completions API-compatible provider requires api_key or managed OpenCode credential_id"
                     ),
                 };
 
+                if let Some(headers) = config.custom_headers {
+                    client = client.with_headers(headers);
+                }
                 if let Some(header) = session_id_header {
                     client = client.with_session_id_header(header);
                 }
@@ -831,6 +881,23 @@ fn create_adapter(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
             }
         }
     }
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 mod capabilities;

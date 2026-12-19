@@ -169,9 +169,17 @@ pub(super) struct Transport {
     pub(super) http: reqwest::Client,
     pub(super) endpoint: Endpoint,
     pub(super) auth: AuthState,
+    pub(super) custom_headers: Vec<(String, String)>,
 }
 
 impl Transport {
+    fn apply_custom_headers(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        self.custom_headers
+            .iter()
+            .fold(builder, |builder, (name, value)| {
+                builder.header(name, value)
+            })
+    }
     pub(super) fn is_express_mode(&self) -> bool {
         matches!(self.auth, AuthState::ApiKey(_))
     }
@@ -204,7 +212,7 @@ impl Transport {
     }
 
     async fn send_catalog_get(&self, url: &reqwest::Url, token: &str) -> Result<reqwest::Response> {
-        let mut request = self.http.get(url.clone()).bearer_auth(token);
+        let mut request = self.apply_custom_headers(self.http.get(url.clone()).bearer_auth(token));
         if let Some(project) = self.endpoint.user_project() {
             request = request.header("x-goog-user-project", project);
         }
@@ -224,9 +232,9 @@ impl Transport {
         match &self.auth {
             AuthState::ApiKey(key) => {
                 let response = self
-                    .http
-                    .post(&url)
-                    .header("x-goog-api-key", key.as_ref())
+                    .apply_custom_headers(
+                        self.http.post(&url).header("x-goog-api-key", key.as_ref()),
+                    )
                     .json(request)
                     .send()
                     .await
@@ -256,9 +264,7 @@ impl Transport {
         token: &str,
         request: &GoogleGeminiGenerateContentRequest,
     ) -> Result<reqwest::Response> {
-        self.http
-            .post(url)
-            .bearer_auth(token)
+        self.apply_custom_headers(self.http.post(url).bearer_auth(token))
             .json(request)
             .send()
             .await
@@ -277,9 +283,7 @@ impl Transport {
         debug!(%url, "Sending Vertex AI decisions request");
         let response = match &self.auth {
             AuthState::ApiKey(key) => self
-                .http
-                .post(url)
-                .header("x-goog-api-key", key.as_ref())
+                .apply_custom_headers(self.http.post(url).header("x-goog-api-key", key.as_ref()))
                 .json(body)
                 .send()
                 .await
@@ -311,7 +315,7 @@ impl Transport {
         token: &str,
         body: &serde_json::Value,
     ) -> Result<reqwest::Response> {
-        let mut request = self.http.post(url).bearer_auth(token);
+        let mut request = self.apply_custom_headers(self.http.post(url).bearer_auth(token));
         if let Some(project) = self.endpoint.user_project() {
             request = request.header("x-goog-user-project", project);
         }

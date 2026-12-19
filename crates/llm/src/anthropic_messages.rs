@@ -73,7 +73,7 @@ impl AnthropicMessagesClient {
 
     /// Set custom headers to be included in all requests
     pub fn with_headers(mut self, headers: HashMap<String, String>) -> Self {
-        for (key, value) in headers {
+        for (key, value) in crate::custom_headers::allowed_custom_headers(headers) {
             if let (Ok(name), Ok(val)) = (
                 HeaderName::from_bytes(key.as_bytes()),
                 HeaderValue::from_str(&value),

@@ -5,6 +5,7 @@ use crate::skills::{SkillOverride, merge_skill_overrides};
 use alan_agent_protocol::ReasoningEffort;
 use anyhow::Context;
 use serde::{Deserialize, Serialize, de};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -208,12 +209,24 @@ pub struct Config {
     #[serde(skip, default)]
     pub llm_provider_preset: Option<alan_llm::routing::ProviderPreset>,
 
+    /// Whether the active profile explicitly permits unauthenticated requests (local/custom endpoints).
+    #[serde(skip, default)]
+    pub llm_allow_no_auth: bool,
+
+    /// Extra non-auth HTTP headers resolved from the active connection profile (`custom_headers`).
+    #[serde(skip, default)]
+    pub llm_custom_headers: BTreeMap<String, String>,
+
     // ========================================================================
     // Google Gemini GenerateContent API Configuration
     // ========================================================================
     /// Optional Vertex Express Mode API key (`x-goog-api-key`).
     #[serde(skip, default)]
     pub google_gemini_generate_content_api_key: Option<String>,
+
+    /// Optional custom base URL for Gemini GenerateContent-compatible endpoints.
+    #[serde(skip, default)]
+    pub google_gemini_generate_content_base_url: Option<String>,
 
     /// GOOGLE_GEMINI_GENERATE_CONTENT_PROJECT_ID (required for ADC; optional for Express Mode)
     #[serde(skip, default)]
@@ -539,7 +552,10 @@ impl Default for Config {
             guardian: GuardianConfig::default(),
             llm_provider: default_llm_provider(),
             llm_provider_preset: None,
+            llm_allow_no_auth: false,
+            llm_custom_headers: BTreeMap::new(),
             google_gemini_generate_content_api_key: None,
+            google_gemini_generate_content_base_url: None,
             google_gemini_generate_content_project_id: None,
             google_gemini_generate_content_location:
                 default_google_gemini_generate_content_location(),
@@ -599,7 +615,10 @@ impl Config {
     pub fn reset_internal_provider_config(&mut self) {
         self.llm_provider = default_llm_provider();
         self.llm_provider_preset = None;
+        self.llm_allow_no_auth = false;
+        self.llm_custom_headers.clear();
         self.google_gemini_generate_content_api_key = None;
+        self.google_gemini_generate_content_base_url = None;
         self.google_gemini_generate_content_project_id = None;
         self.google_gemini_generate_content_location =
             default_google_gemini_generate_content_location();
@@ -636,8 +655,13 @@ impl Config {
 
     fn copy_internal_provider_config_from(&mut self, other: &Self) {
         self.llm_provider = other.llm_provider;
+        self.llm_provider_preset = other.llm_provider_preset;
+        self.llm_allow_no_auth = other.llm_allow_no_auth;
+        self.llm_custom_headers = other.llm_custom_headers.clone();
         self.google_gemini_generate_content_api_key =
             other.google_gemini_generate_content_api_key.clone();
+        self.google_gemini_generate_content_base_url =
+            other.google_gemini_generate_content_base_url.clone();
         self.google_gemini_generate_content_project_id =
             other.google_gemini_generate_content_project_id.clone();
         self.google_gemini_generate_content_location =

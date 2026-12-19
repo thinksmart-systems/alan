@@ -696,3 +696,94 @@ async fn test_websocket_close_before_first_chunk_falls_back_to_sse() {
 
     server.abort();
 }
+
+/// Start a one-connection mock Responses WebSocket server that records the
+/// upgrade request headers and answers one turn.
+#[allow(
+    clippy::result_large_err,
+    reason = "tungstenite handshake callback returns its own http::Response error type in test mock"
+)]
+async fn spawn_header_capturing_ws_server() -> (
+    std::net::SocketAddr,
+    tokio::sync::oneshot::Receiver<axum::http::HeaderMap>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (headers_tx, headers_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut headers_tx = Some(headers_tx);
+        let mut ws =
+            tokio_tungstenite::accept_hdr_async(stream, |req: &Request, resp: Response| {
+                if let Some(tx) = headers_tx.take() {
+                    let _ = tx.send(req.headers().clone());
+                }
+                Ok(resp)
+            })
+            .await
+            .unwrap();
+        if let Some(Ok(Message::Text(_))) = ws.next().await {
+            for event in sample_turn_events("resp_hdr", "Hi", "there") {
+                ws.send(Message::text(event.to_string())).await.unwrap();
+            }
+        }
+    });
+    (addr, headers_rx, server)
+}
+
+fn header_test_headers() -> std::collections::HashMap<String, String> {
+    std::collections::HashMap::from([
+        ("X-Gateway-Tenant".to_string(), "tenant-42".to_string()),
+        ("HTTP-Referer".to_string(), "https://alan.local".to_string()),
+        // Must never override or leak through the credential-owned header.
+        ("Authorization".to_string(), "Bearer smuggled".to_string()),
+        // Handshake-owned and malformed entries are skipped, not fatal.
+        ("Sec-WebSocket-Key".to_string(), "bogus".to_string()),
+        ("bad header".to_string(), "x".to_string()),
+    ])
+}
+
+async fn run_header_turn(api_key: &str) -> axum::http::HeaderMap {
+    let (addr, headers_rx, server) = spawn_header_capturing_ws_server().await;
+    let mut client =
+        OpenAiResponsesClient::with_params(api_key, &format!("http://{addr}/v1"), "gpt-5.4")
+            .with_transport(OpenAiResponsesTransport::WebSocket)
+            .with_headers(header_test_headers());
+    let rx = client
+        .generate_stream(GenerationRequest::new().with_user_message("hello"))
+        .await
+        .unwrap();
+    let chunks = collect_chunks(rx).await;
+    assert!(
+        chunks.iter().any(|chunk| chunk
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("Hi"))),
+        "turn should complete over WebSocket: {chunks:?}"
+    );
+    assert_eq!(client.ws_connections_opened(), 1);
+    let headers = headers_rx.await.unwrap();
+    server.await.unwrap();
+    headers
+}
+
+#[tokio::test]
+async fn test_websocket_upgrade_carries_custom_headers_with_bearer_key() {
+    let headers = run_header_turn("secret-token").await;
+    assert_eq!(headers.get("x-gateway-tenant").unwrap(), "tenant-42");
+    assert_eq!(headers.get("http-referer").unwrap(), "https://alan.local");
+    let auth: Vec<_> = headers.get_all("authorization").iter().collect();
+    assert_eq!(auth, vec!["Bearer secret-token"]);
+    assert_ne!(headers.get("sec-websocket-key").unwrap(), "bogus");
+}
+
+#[tokio::test]
+async fn test_websocket_upgrade_without_key_omits_authorization() {
+    let headers = run_header_turn("").await;
+    assert_eq!(headers.get("x-gateway-tenant").unwrap(), "tenant-42");
+    assert!(
+        headers.get("authorization").is_none(),
+        "no-auth loopback must not send Authorization: {headers:?}"
+    );
+}

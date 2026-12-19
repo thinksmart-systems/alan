@@ -213,7 +213,9 @@ fn connection_cli_uses_the_connection_service_without_starting_a_host_or_root() 
     let secrets = alan_os_host::SecretStore::from_directory(&host.credentials).unwrap();
     assert!(secrets.load("replacement-secret").unwrap().as_deref() == Some("sk-unauthorized"));
 
-    // Non-first-party Anthropic is excluded from `connection add` and `connection list` built-ins.
+    // Anthropic is not a first-party catalog provider, but its wire protocol is built in:
+    // `connection add anthropic` works without a Quartermaster package and is not listed
+    // among `first_party_providers`.
     let anthropic_add = Command::new(env!("CARGO_BIN_EXE_alan"))
         .env("HOME", &home)
         .env("XDG_DATA_HOME", &xdg_data)
@@ -223,12 +225,12 @@ fn connection_cli_uses_the_connection_service_without_starting_a_host_or_root() 
         .args(["connection", "add", "anthropic"])
         .output()
         .unwrap();
-    assert!(!anthropic_add.status.success());
+    assert!(anthropic_add.status.success());
     let listed = alan_command(&home, &xdg_data, &runtime, &["connection", "list"]);
     let listed_out = String::from_utf8_lossy(&listed.stdout);
     assert!(listed_out.contains("openai-main | provider=openai_responses | credential=configured"));
     assert!(listed_out.contains("first_party_providers: openai_responses"));
-    assert!(!listed_out.contains("anthropic_messages"));
+    assert!(!listed_out.contains("first_party_providers: openai_responses, anthropic"));
 
     assert!(
         !paths.root.exists(),

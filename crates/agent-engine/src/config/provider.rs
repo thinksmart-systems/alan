@@ -165,6 +165,8 @@ impl Config {
 
     pub fn has_openai_responses_config(&self) -> bool {
         self.openai_responses_api_key.is_some()
+            || self.llm_allow_no_auth
+            || is_loopback_url(&self.openai_responses_base_url)
     }
 
     pub fn has_openai_chat_completions_config(&self) -> bool {
@@ -174,6 +176,8 @@ impl Config {
     pub fn has_openai_chat_completions_compatible_config(&self) -> bool {
         self.openai_chat_completions_compatible_api_key.is_some()
             || self.openai_chat_completions_compatible_managed_oauth
+            || self.llm_allow_no_auth
+            || is_loopback_url(&self.openai_chat_completions_compatible_base_url)
     }
 
     pub fn has_openrouter_config(&self) -> bool {
@@ -300,14 +304,21 @@ impl Config {
     pub fn to_provider_config(&self) -> anyhow::Result<crate::llm::ProviderConfig> {
         use crate::llm::factory::ProviderConfig;
 
-        match self.llm_provider {
-            LlmProvider::TypesafeEvaluation => Ok(ProviderConfig::typesafe_evaluation(
-                self.typesafe_api_key.clone().ok_or_else(|| {
-                    anyhow::anyhow!("TypeSafe requires a Host-resolved credential")
-                })?,
-                &self.typesafe_model,
-            )),
+        let mut provider_config = match self.llm_provider {
+            LlmProvider::TypesafeEvaluation => {
+                return Ok(ProviderConfig::typesafe_evaluation(
+                    self.typesafe_api_key.clone().ok_or_else(|| {
+                        anyhow::anyhow!("TypeSafe requires a Host-resolved credential")
+                    })?,
+                    &self.typesafe_model,
+                ));
+            }
             LlmProvider::GoogleGeminiGenerateContent => {
+                let custom_base_url = self
+                    .google_gemini_generate_content_base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|url| !url.is_empty());
                 if let Some(api_key) = self
                     .google_gemini_generate_content_api_key
                     .as_deref()
@@ -327,23 +338,31 @@ impl Config {
                     {
                         config.project_id = Some(project_id.to_string());
                     }
-                    return Ok(config);
+                    if let Some(base_url) = custom_base_url {
+                        config = config.with_base_url(base_url);
+                    }
+                    config
+                } else {
+                    let project_id = self
+                        .google_gemini_generate_content_project_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|project| !project.is_empty())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Google Gemini GenerateContent API provider requires google_gemini_generate_content_project_id (or a Vertex Express API key)"
+                            )
+                        })?;
+                    let mut config = ProviderConfig::google_gemini_generate_content(
+                        project_id,
+                        &self.google_gemini_generate_content_model,
+                    )
+                    .with_location(&self.google_gemini_generate_content_location);
+                    if let Some(base_url) = custom_base_url {
+                        config = config.with_base_url(base_url);
+                    }
+                    config
                 }
-                let project_id = self
-                    .google_gemini_generate_content_project_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|project| !project.is_empty())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Google Gemini GenerateContent API provider requires google_gemini_generate_content_project_id (or a Vertex Express API key)"
-                        )
-                    })?;
-                Ok(ProviderConfig::google_gemini_generate_content(
-                    project_id,
-                    &self.google_gemini_generate_content_model,
-                )
-                .with_location(&self.google_gemini_generate_content_location))
             }
             LlmProvider::Chatgpt => {
                 let mut provider_config = ProviderConfig::chatgpt(&self.chatgpt_model)
@@ -351,25 +370,50 @@ impl Config {
                 if let Some(account_id) = &self.chatgpt_account_id {
                     provider_config = provider_config.with_chatgpt_account_id(account_id);
                 }
-                Ok(provider_config)
+                provider_config
             }
             LlmProvider::OpenAiResponses => {
-                let api_key = self.openai_responses_api_key.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "OpenAI Responses API provider requires openai_responses_api_key"
-                    )
-                })?;
-                validate_supported_model(
-                    self.resolved_model_catalog(),
-                    "OpenAI Responses API",
-                    ModelCatalogProvider::OpenAiResponses,
-                    self.resolved_openai_responses_model(),
-                )?;
-                Ok(ProviderConfig::openai_responses(
-                    api_key,
-                    self.resolved_openai_responses_model(),
-                )
-                .with_base_url(&self.openai_responses_base_url))
+                let is_default_endpoint = self
+                    .openai_responses_base_url
+                    .trim()
+                    .trim_end_matches('/')
+                    .eq_ignore_ascii_case(default_openai_responses_base_url().as_str());
+                let model = self.resolved_openai_responses_model().trim();
+                anyhow::ensure!(
+                    !model.is_empty(),
+                    "OpenAI Responses API provider requires openai_responses_model"
+                );
+                if is_default_endpoint {
+                    validate_supported_model(
+                        self.resolved_model_catalog(),
+                        "OpenAI Responses API",
+                        ModelCatalogProvider::OpenAiResponses,
+                        model,
+                    )?;
+                }
+                let allow_no_auth =
+                    self.llm_allow_no_auth || is_loopback_url(&self.openai_responses_base_url);
+                let mut config = match self
+                    .openai_responses_api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|key| !key.is_empty())
+                {
+                    Some(api_key) => ProviderConfig::openai_responses(api_key, model),
+                    None if allow_no_auth => {
+                        let mut cfg = ProviderConfig::openai_responses("", model);
+                        cfg.api_key = None;
+                        cfg.allow_no_auth = true;
+                        cfg
+                    }
+                    None => {
+                        anyhow::bail!(
+                            "OpenAI Responses API provider requires openai_responses_api_key"
+                        );
+                    }
+                };
+                config = config.with_base_url(&self.openai_responses_base_url);
+                config
             }
             LlmProvider::OpenAiChatCompletions => {
                 let api_key = self
@@ -386,11 +430,11 @@ impl Config {
                     ModelCatalogProvider::OpenAiChatCompletions,
                     self.resolved_openai_chat_completions_model(),
                 )?;
-                Ok(ProviderConfig::openai_chat_completions(
+                ProviderConfig::openai_chat_completions(
                     api_key,
                     self.resolved_openai_chat_completions_model(),
                 )
-                .with_base_url(&self.openai_chat_completions_base_url))
+                .with_base_url(&self.openai_chat_completions_base_url)
             }
             LlmProvider::OpenAiChatCompletionsCompatible => {
                 let model = self.openai_chat_completions_compatible_model.trim();
@@ -401,33 +445,47 @@ impl Config {
                 if self.openai_chat_completions_compatible_managed_oauth
                     && self.openai_chat_completions_compatible_api_key.is_none()
                 {
-                    return Ok(
-                        ProviderConfig::openai_chat_completions_compatible_managed_oauth(
+                    ProviderConfig::openai_chat_completions_compatible_managed_oauth(
+                        &self.openai_chat_completions_compatible_model,
+                    )
+                    .with_base_url(&self.openai_chat_completions_compatible_base_url)
+                } else {
+                    let allow_no_auth = self.llm_allow_no_auth
+                        || is_loopback_url(&self.openai_chat_completions_compatible_base_url);
+                    let mut config = match self
+                        .openai_chat_completions_compatible_api_key
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|key| !key.is_empty())
+                    {
+                        Some(api_key) => ProviderConfig::openai_chat_completions_compatible(
+                            api_key,
                             &self.openai_chat_completions_compatible_model,
-                        )
-                        .with_base_url(&self.openai_chat_completions_compatible_base_url),
-                    );
+                        ),
+                        None if allow_no_auth => {
+                            let mut cfg = ProviderConfig::openai_chat_completions_compatible(
+                                "",
+                                &self.openai_chat_completions_compatible_model,
+                            );
+                            cfg.api_key = None;
+                            cfg.allow_no_auth = true;
+                            cfg
+                        }
+                        None => {
+                            anyhow::bail!(
+                                "OpenAI Chat Completions API-compatible provider requires openai_chat_completions_compatible_api_key"
+                            );
+                        }
+                    }
+                    .with_base_url(&self.openai_chat_completions_compatible_base_url);
+                    if let Some(header) = self
+                        .llm_provider_preset
+                        .and_then(alan_llm::routing::ProviderPreset::session_id_header)
+                    {
+                        config = config.with_session_id_header(header);
+                    }
+                    config
                 }
-                let api_key = self
-                    .openai_chat_completions_compatible_api_key
-                    .as_ref()
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "OpenAI Chat Completions API-compatible provider requires openai_chat_completions_compatible_api_key"
-                        )
-                    })?;
-                let mut config = ProviderConfig::openai_chat_completions_compatible(
-                    api_key,
-                    &self.openai_chat_completions_compatible_model,
-                )
-                .with_base_url(&self.openai_chat_completions_compatible_base_url);
-                if let Some(header) = self
-                    .llm_provider_preset
-                    .and_then(alan_llm::routing::ProviderPreset::session_id_header)
-                {
-                    config = config.with_session_id_header(header);
-                }
-                Ok(config)
             }
             LlmProvider::OpenRouter => {
                 let api_key = self.openrouter_api_key.as_ref().ok_or_else(|| {
@@ -447,7 +505,7 @@ impl Config {
                 if !self.openrouter_app_categories.is_empty() {
                     config = config.with_app_categories(self.openrouter_app_categories.clone());
                 }
-                Ok(config)
+                config
             }
             LlmProvider::AnthropicMessages => {
                 let api_key = self.anthropic_messages_api_key.as_ref().ok_or_else(|| {
@@ -472,9 +530,18 @@ impl Config {
                     config = config.with_session_id_header(header);
                 }
 
-                Ok(config)
+                config
             }
+        };
+        if !self.llm_custom_headers.is_empty() {
+            provider_config = provider_config.with_headers(
+                self.llm_custom_headers
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            );
         }
+        Ok(provider_config)
     }
 
     /// Resolve canonical model metadata, using an explicit catalog or the bundled catalog.
@@ -498,6 +565,23 @@ fn inferred_context_window_tokens(provider: LlmProvider) -> u32 {
         | LlmProvider::OpenAiChatCompletionsCompatible
         | LlmProvider::OpenRouter => 32_768,
     }
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 fn validate_supported_model(

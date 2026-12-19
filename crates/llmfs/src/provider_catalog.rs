@@ -97,9 +97,13 @@ pub(super) fn connection_profile_doc(
 pub(super) fn connection_models_doc(
     connection: &str,
     provider: &str,
+    configured_model: Option<&str>,
     live_models: Option<&[LiveProviderModel]>,
 ) -> String {
-    let (source, models) = if let Some(live_models) = live_models {
+    let configured = configured_model
+        .map(str::trim)
+        .filter(|model| !model.is_empty());
+    let (source, mut models) = if let Some(live_models) = live_models {
         (
             "live",
             live_models.iter().map(live_model_json).collect::<Vec<_>>(),
@@ -108,9 +112,20 @@ pub(super) fn connection_models_doc(
         ("bundled-gemini", gemini_baseline_models_json())
     } else if let Some(catalog) = provider_model_catalog(provider) {
         (catalog.source, static_models_json(catalog.models))
+    } else if let Some(model) = configured {
+        ("configured", vec![configured_model_json(model)])
     } else {
         ("unavailable", Vec::new())
     };
+    if live_models.is_none()
+        && provider == "openai_chat_completions_compatible"
+        && let Some(model) = configured
+        && !models
+            .iter()
+            .any(|entry| entry.get("slug").and_then(serde_json::Value::as_str) == Some(model))
+    {
+        models.insert(0, configured_model_json(model));
+    }
     render_json_doc(serde_json::json!({
         "version": 1,
         "connection": connection,
@@ -118,6 +133,13 @@ pub(super) fn connection_models_doc(
         "source": source,
         "models": models,
     }))
+}
+
+fn configured_model_json(slug: &str) -> serde_json::Value {
+    serde_json::json!({
+        "slug": slug,
+        "source": "configured",
+    })
 }
 
 fn live_model_json(model: &LiveProviderModel) -> serde_json::Value {
@@ -338,5 +360,33 @@ fn provider_model_catalog(provider: &str) -> Option<ProviderModelCatalog> {
             models: OPENROUTER_MODELS,
         }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_account_falls_back_to_configured_model_when_live_models_unavailable() {
+        let doc = connection_models_doc(
+            "ollama",
+            "openai_chat_completions_compatible",
+            Some("llama3.2:latest"),
+            None,
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&doc).unwrap();
+        let slugs: Vec<&str> = parsed["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["slug"].as_str())
+            .collect();
+        assert_eq!(slugs.first().copied(), Some("llama3.2:latest"));
+
+        let unknown_doc = connection_models_doc("custom", "custom_driver", Some("my-model"), None);
+        let unknown_parsed: serde_json::Value = serde_json::from_str(&unknown_doc).unwrap();
+        assert_eq!(unknown_parsed["source"], "configured");
+        assert_eq!(unknown_parsed["models"][0]["slug"], "my-model");
     }
 }
