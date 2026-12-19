@@ -228,7 +228,9 @@ fn connection_cli_uses_the_connection_service_without_starting_a_host_or_root() 
     assert!(anthropic_add.status.success());
     let listed = alan_command(&home, &xdg_data, &runtime, &["connection", "list"]);
     let listed_out = String::from_utf8_lossy(&listed.stdout);
-    assert!(listed_out.contains("openai-main | provider=openai_responses | credential=configured"));
+    assert!(listed_out.contains(
+        "openai-main | provider=openai_responses | endpoint=https://example.test/v1 | credential=configured"
+    ));
     assert!(listed_out.contains("first_party_providers: openai_responses"));
     assert!(!listed_out.contains("first_party_providers: openai_responses, anthropic"));
 

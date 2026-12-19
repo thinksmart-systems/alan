@@ -395,7 +395,7 @@ fn prompt_preset_key(login: ApiKeyLoginPreset, profile: Option<&str>) -> Result<
     prompt_secret_line(profile.unwrap_or(login.preset.as_str()))
 }
 
-async fn reload_selected_instance() -> Result<()> {
+pub(crate) async fn reload_selected_instance() -> Result<()> {
     if std::env::var_os(super::host::INSTANCE_RUNTIME_DIR_ENV).is_some() {
         HostCommandPlane::new(super::host::explicit_instance_paths()?)
             .reload_connections()

@@ -247,3 +247,22 @@ fn removing_opencode_account_removes_only_its_unshared_managed_grant() {
     assert_eq!(auth.opencode_auth("go-grant").unwrap(), None);
     assert_eq!(auth.opencode_auth("other-grant").unwrap(), Some(grant));
 }
+
+#[test]
+fn account_credential_state_reports_none_for_no_auth_endpoints() {
+    use alan_agent_engine::LlmProvider;
+    let mut local = profile(LlmProvider::OpenAiChatCompletionsCompatible);
+    local
+        .settings
+        .insert("base_url".into(), "http://127.0.0.1:11434/v1".into());
+    assert_eq!(credential_state(&local), "none");
+
+    let mut remote = profile(LlmProvider::OpenAiChatCompletionsCompatible);
+    remote
+        .settings
+        .insert("base_url".into(), "https://api.example.com/v1".into());
+    assert_eq!(credential_state(&remote), "unset");
+
+    remote.credential_id = Some("remote".into());
+    assert_eq!(credential_state(&remote), "configured");
+}

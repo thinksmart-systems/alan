@@ -206,7 +206,7 @@ pub(crate) async fn save_preset_login(
 }
 
 // A new account stages its own key before metadata CAS, even if logins race on the name.
-pub(super) fn secret_login_credential_id(
+pub(crate) fn secret_login_credential_id(
     connections: &ConnectionsFile,
     profile_id: &str,
 ) -> String {
@@ -256,7 +256,7 @@ async fn connection_metadata() -> Result<(Shell, ConnectionsFile)> {
     connection_metadata_at(&system.connection_bindings()?).await
 }
 
-pub(super) async fn connection_metadata_at(
+pub(crate) async fn connection_metadata_at(
     bindings: &ConnectionStoreBindings,
 ) -> Result<(Shell, ConnectionsFile)> {
     let shell = open_connection_shell(bindings)?;
@@ -270,6 +270,39 @@ pub(super) async fn connection_metadata_at(
 }
 
 pub(super) async fn persist_profile(
+    metadata: (Shell, ConnectionsFile),
+    profile_id: &str,
+    provider: LlmProvider,
+    credential_id: Option<&str>,
+    secret: Option<&str>,
+    overrides: BTreeMap<String, String>,
+    set_default: bool,
+) -> Result<Option<String>> {
+    persist_profile_with(
+        metadata,
+        profile_id,
+        provider,
+        credential_id,
+        secret,
+        overrides,
+        set_default,
+        ProfileExtras::default(),
+    )
+    .await
+}
+
+/// Optional profile fields beyond provider settings (custom endpoints set both).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ProfileExtras {
+    pub(crate) source: Option<String>,
+    pub(crate) label: Option<String>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors persist_profile plus optional extras"
+)]
+pub(crate) async fn persist_profile_with(
     (shell, mut connections): (Shell, ConnectionsFile),
     profile_id: &str,
     provider: LlmProvider,
@@ -277,6 +310,7 @@ pub(super) async fn persist_profile(
     secret: Option<&str>,
     overrides: BTreeMap<String, String>,
     set_default: bool,
+    extras: ProfileExtras,
 ) -> Result<Option<String>> {
     let expected = connections.fingerprint()?;
     let effective_model = prepare_profile(
@@ -288,6 +322,14 @@ pub(super) async fn persist_profile(
         overrides,
         set_default,
     )?;
+    if let Some(profile) = connections.profiles.get_mut(profile_id) {
+        if let Some(source) = extras.source {
+            profile.source = source;
+        }
+        if let Some(label) = extras.label.filter(|label| !label.trim().is_empty()) {
+            profile.label = Some(label);
+        }
+    }
 
     // Write secret only after metadata validation succeeded, before ctl commit triggers reload.
     if let (Some(cred_id), Some(secret_value)) = (
