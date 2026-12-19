@@ -4,8 +4,9 @@
 //! never reads or writes credential files directly from the GUI.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -93,14 +94,7 @@ pub struct RoutingOverview {
     pub connections: Vec<String>,
 }
 
-pub fn run_alan_sync(args: &[&str]) -> Result<String> {
-    let bin = resolve_alan_bin().ok_or_else(|| {
-        anyhow::anyhow!("could not locate `alan` CLI binary beside Alan.app or on PATH")
-    })?;
-    let out = Command::new(&bin)
-        .args(args)
-        .output()
-        .with_context(|| format!("run `{} {}`", bin.display(), args.join(" ")))?;
+fn finish_alan_output(args: &[&str], out: Output) -> Result<String> {
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     if !out.status.success() {
@@ -120,6 +114,41 @@ pub fn run_alan_sync(args: &[&str]) -> Result<String> {
         );
     }
     Ok(stdout)
+}
+
+pub fn run_alan_sync(args: &[&str]) -> Result<String> {
+    let bin = resolve_alan_bin().ok_or_else(|| {
+        anyhow::anyhow!("could not locate `alan` CLI binary beside Alan.app or on PATH")
+    })?;
+    let out = Command::new(&bin)
+        .args(args)
+        .output()
+        .with_context(|| format!("run `{} {}`", bin.display(), args.join(" ")))?;
+    finish_alan_output(args, out)
+}
+
+/// Runs `alan` with `stdin_payload` piped over child stdin and closed before
+/// waiting for exit. Never logs or embeds `stdin_payload` in error messages.
+pub fn run_alan_sync_with_stdin(args: &[&str], stdin_payload: &str) -> Result<String> {
+    let bin = resolve_alan_bin().ok_or_else(|| {
+        anyhow::anyhow!("could not locate `alan` CLI binary beside Alan.app or on PATH")
+    })?;
+    let mut child = Command::new(&bin)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("spawn `{} {}`", bin.display(), args.join(" ")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(stdin_payload.as_bytes())
+            .context("write secret payload to `alan` stdin")?;
+    }
+    let out = child
+        .wait_with_output()
+        .with_context(|| format!("wait for `{} {}`", bin.display(), args.join(" ")))?;
+    finish_alan_output(args, out)
 }
 
 pub fn parse_q_list(raw: &str) -> Vec<PackageEntry> {
