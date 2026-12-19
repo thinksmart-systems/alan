@@ -281,6 +281,14 @@ where
                     .map(|b| b.conflicts)
                     .unwrap_or_default()
             });
+            let reflections = computed(move || {
+                report
+                    .get()
+                    .and_then(|r| r.brief)
+                    .map(|b| b.reflections)
+                    .unwrap_or_default()
+            });
+            let expanded_diff_id: Signal<Option<String>> = signal(None);
             card()
                 .p(px(14.0))
                 .mb(px(8.0))
@@ -340,6 +348,132 @@ where
                                                 .text_color(ink::wait),
                                         )
                                         .child(mono(conflict.target_path))
+                                },
+                            ))
+                    },
+                ))
+                .child(when(
+                    move || !reflections.with(Vec::is_empty),
+                    move || {
+                        column()
+                            .gap(px(6.0))
+                            .pt(px(4.0))
+                            .child(caption("Suggested improvements"))
+                            .child(each(
+                                move || reflections.get(),
+                                |r| r.id.clone(),
+                                move |r, _| {
+                                    let item = r.get();
+                                    let diff_id = item.id.clone();
+                                    let diff_id_label = item.id.clone();
+                                    let diff_id_show = item.id.clone();
+                                    let apply_id = item.id.clone();
+                                    let apply_kind = item.target_kind.clone();
+                                    let dismiss_id = item.id.clone();
+                                    let can_apply = item.target_kind != "system_diagnostic";
+                                    let diff_text = item.unified_diff.clone();
+                                    let eval_delta = item.eval_delta_summary.clone();
+                                    column()
+                                        .gap(px(4.0))
+                                        .child(
+                                            row()
+                                                .gap(px(6.0))
+                                                .items_center()
+                                                .child(small(format!("• {}", item.summary)))
+                                                .child(mono(item.target_path.clone())),
+                                        )
+                                        .child(when(
+                                            move || eval_delta.is_some(),
+                                            move || {
+                                                caption(
+                                                    item.eval_delta_summary
+                                                        .clone()
+                                                        .unwrap_or_default(),
+                                                )
+                                            },
+                                        ))
+                                        .child(
+                                            row()
+                                                .gap(px(6.0))
+                                                .items_center()
+                                                .child(when(
+                                                    {
+                                                        let has_diff = diff_text.is_some();
+                                                        move || has_diff
+                                                    },
+                                                    move || {
+                                                        let toggle_id = diff_id.clone();
+                                                        let label_id = diff_id_label.clone();
+                                                        button_sized(
+                                                            move || {
+                                                                if expanded_diff_id.get().as_deref()
+                                                                    == Some(label_id.as_str())
+                                                                {
+                                                                    "Hide diff"
+                                                                } else {
+                                                                    "View diff"
+                                                                }
+                                                            },
+                                                            Tone::Quiet,
+                                                            BtnSize::Xs,
+                                                            move || {
+                                                                expanded_diff_id.update(|cur| {
+                                                                    if cur.as_deref()
+                                                                        == Some(toggle_id.as_str())
+                                                                    {
+                                                                        *cur = None;
+                                                                    } else {
+                                                                        *cur =
+                                                                            Some(toggle_id.clone());
+                                                                    }
+                                                                });
+                                                            },
+                                                        )
+                                                    },
+                                                ))
+                                                .child(when(
+                                                    move || can_apply,
+                                                    move || {
+                                                        let aid = apply_id.clone();
+                                                        let akind = apply_kind.clone();
+                                                        button_sized(
+                                                            "Apply",
+                                                            Tone::Quiet,
+                                                            BtnSize::Xs,
+                                                            move || {
+                                                                store.apply_reflection(
+                                                                    domain(),
+                                                                    aid.clone(),
+                                                                    akind.clone(),
+                                                                );
+                                                            },
+                                                        )
+                                                    },
+                                                ))
+                                                .child(button_sized(
+                                                    "Dismiss",
+                                                    Tone::Quiet,
+                                                    BtnSize::Xs,
+                                                    move || {
+                                                        store.dismiss_reflection(
+                                                            domain(),
+                                                            dismiss_id.clone(),
+                                                        );
+                                                    },
+                                                )),
+                                        )
+                                        .child(when(
+                                            move || {
+                                                diff_text.is_some()
+                                                    && expanded_diff_id.get().as_deref()
+                                                        == Some(diff_id_show.as_str())
+                                            },
+                                            move || {
+                                                card().p(px(8.0)).child(mono(
+                                                    item.unified_diff.clone().unwrap_or_default(),
+                                                ))
+                                            },
+                                        ))
                                 },
                             ))
                     },
