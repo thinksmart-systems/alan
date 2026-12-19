@@ -361,6 +361,15 @@ where
     let reflections_proposed =
         super::persist_reflection_proposals(memory_dir, &reflection_proposals)?.len();
 
+    if let Err(err) = super::run_memory_store_hygiene(
+        memory_dir,
+        super::MemoryHygienePolicy::default(),
+        Utc::now(),
+        false,
+    ) {
+        tracing::warn!(%err, "Post-dream memory hygiene skipped due to I/O error");
+    }
+
     Ok(DreamRunOutcome {
         rollouts_processed: rollout_ids.len(),
         inbox_processed,
