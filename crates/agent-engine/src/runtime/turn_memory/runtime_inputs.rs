@@ -9,6 +9,7 @@ pub(crate) struct TurnMemoryRuntime<'a> {
     pub(super) process_path: String,
     pub(super) project_cwd: Option<String>,
     pub(super) llm_request_timeout_secs: u64,
+    pub(super) dream_llm_eval_judge: bool,
 }
 
 impl<'a> TurnMemoryRuntime<'a> {
@@ -24,11 +25,17 @@ impl<'a> TurnMemoryRuntime<'a> {
             process_path,
             project_cwd: None,
             llm_request_timeout_secs,
+            dream_llm_eval_judge: false,
         }
     }
 
     pub(crate) fn with_project_cwd(mut self, project_cwd: Option<String>) -> Self {
         self.project_cwd = project_cwd;
+        self
+    }
+
+    pub(crate) fn with_dream_llm_eval_judge(mut self, enabled: bool) -> Self {
+        self.dream_llm_eval_judge = enabled;
         self
     }
 }

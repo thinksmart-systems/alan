@@ -338,6 +338,7 @@ pub(super) fn turn_memory_runtime(
         .default_cwd()
         .map(|cwd| cwd.to_string_lossy().into_owned());
     let llm_request_timeout_secs = state.runtime_config.llm_request_timeout_secs;
+    let dream_llm_eval_judge = state.core_config.memory.dream_llm_eval_judge;
     super::turn_memory::TurnMemoryRuntime::new(
         &mut state.machine,
         memory_dir,
@@ -345,6 +346,7 @@ pub(super) fn turn_memory_runtime(
         llm_request_timeout_secs,
     )
     .with_project_cwd(project_cwd)
+    .with_dream_llm_eval_judge(dream_llm_eval_judge)
 }
 
 #[cfg(test)]

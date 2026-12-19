@@ -53,6 +53,7 @@ pub(crate) fn build_opportunistic_memory_dream_job(
     machine: &AgentMachine,
     memory_dir: Option<PathBuf>,
     llm_request_timeout_secs: u64,
+    llm_eval_judge: bool,
     warning_context: &'static str,
 ) -> Option<MemoryDreamJob> {
     let memory_dir = memory_dir?;
@@ -71,7 +72,10 @@ pub(crate) fn build_opportunistic_memory_dream_job(
         memory_dir,
         rollouts_dir,
         llm_request_timeout_secs,
-        dream_budget: DreamBudget::default(),
+        dream_budget: DreamBudget {
+            llm_eval_judge,
+            ..DreamBudget::default()
+        },
         warning_context,
     })
 }
@@ -322,11 +326,22 @@ where
     } else {
         let rollout_items =
             super::load_rollout_items_for_proposals(rollouts_dir, &raw_proposals).await;
-        super::filter_proposals_by_decision_point_eval(
-            raw_proposals,
-            &rollout_items,
-            super::deterministic_decision_point_evaluator,
-        )
+        if budget.llm_eval_judge {
+            super::filter_proposals_with_blind_llm_judge(
+                raw_proposals,
+                &rollout_items,
+                super::DEFAULT_BLIND_JUDGE_MAX_FAILURE_FRAMES,
+                super::DEFAULT_BLIND_JUDGE_MAX_CONTROL_FRAMES,
+                &invoke_llm,
+            )
+            .await
+        } else {
+            super::filter_proposals_by_decision_point_eval(
+                raw_proposals,
+                &rollout_items,
+                super::deterministic_decision_point_evaluator,
+            )
+        }
     };
 
     let rollout_ids: Vec<String> = rollouts.iter().map(|r| r.rollout_id.clone()).collect();

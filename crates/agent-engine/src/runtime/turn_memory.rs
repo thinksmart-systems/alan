@@ -39,6 +39,7 @@ pub(super) async fn finalize_turn_memory_best_effort(
         runtime.machine,
         runtime.memory_dir,
         runtime.llm_request_timeout_secs,
+        runtime.dream_llm_eval_judge,
         request.promotion_context,
     );
 

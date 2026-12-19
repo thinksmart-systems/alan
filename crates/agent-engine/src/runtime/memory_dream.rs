@@ -23,6 +23,7 @@ use crate::rollout::{
 
 mod engine;
 pub mod reflection;
+pub mod reflection_judge;
 pub(super) use engine::run_deferred_dream_action;
 pub use engine::{MEMORY_INDEX_FILENAME, run_memory_dream_with_client, validate_organize_plan};
 pub(crate) use engine::{MemoryDreamJob, build_opportunistic_memory_dream_job};
@@ -35,6 +36,11 @@ pub use reflection::{
     load_reflection_proposal, load_reflection_proposals, load_rollout_items_for_proposals,
     persist_reflection_proposals, revert_applied_reflection,
 };
+pub use reflection_judge::{
+    BlindJudgeVerdict, BlindJudgeWinner, DEFAULT_BLIND_JUDGE_MAX_CONTROL_FRAMES,
+    DEFAULT_BLIND_JUDGE_MAX_FAILURE_FRAMES, filter_proposals_with_blind_llm_judge,
+    parse_blind_judge_verdict, proposed_is_slot_a,
+};
 
 /// Built-in safety budget for one opportunistic or on-demand dreaming pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +51,8 @@ pub struct DreamBudget {
     pub max_total_input_chars: usize,
     /// Maximum total LLM calls (Analyze + Organize) allowed in one pass.
     pub max_llm_calls: usize,
+    /// Opt-in single-model blind A/B judge over cited `Failure` and control decision points.
+    pub llm_eval_judge: bool,
 }
 
 impl Default for DreamBudget {
@@ -53,6 +61,7 @@ impl Default for DreamBudget {
             max_rollouts_per_pass: 5,
             max_total_input_chars: 120_000,
             max_llm_calls: 8,
+            llm_eval_judge: false,
         }
     }
 }
