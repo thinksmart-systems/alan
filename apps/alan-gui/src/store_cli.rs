@@ -23,6 +23,23 @@ pub struct DreamBriefConflictDto {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct DreamReflectionProposalDto {
+    pub id: String,
+    pub target_kind: String,
+    pub target_path: String,
+    pub pattern_key: String,
+    pub summary: String,
+    #[serde(default)]
+    pub evidence_rollouts: Vec<String>,
+    #[serde(default)]
+    pub unified_diff: Option<String>,
+    #[serde(default)]
+    pub eval_delta_summary: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct PendingMorningBriefDto {
     pub updated_at: String,
     pub rollouts_consolidated: usize,
@@ -30,6 +47,8 @@ pub struct PendingMorningBriefDto {
     pub highlights: Vec<String>,
     #[serde(default)]
     pub conflicts: Vec<DreamBriefConflictDto>,
+    #[serde(default)]
+    pub reflections: Vec<DreamReflectionProposalDto>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -77,6 +96,48 @@ pub fn revert_memory_sync(domain: &str, target: &str) -> Result<MemoryRevertRepo
     }
     let out = run_alan_sync(&args)?;
     serde_json::from_str(&out).context("decode `alan memory revert --json`")
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ReflectionApplyReport {
+    pub domain: String,
+    pub id: String,
+    pub target_path: String,
+}
+
+pub fn apply_reflection_sync(
+    domain: &str,
+    id: &str,
+    skills_dir: Option<&Path>,
+) -> Result<ReflectionApplyReport> {
+    let mut args: Vec<String> = vec![
+        "memory".into(),
+        "reflect".into(),
+        "apply".into(),
+        id.into(),
+        "--json".into(),
+    ];
+    if !domain.trim().is_empty() && domain != "all" {
+        args.push("--domain".into());
+        args.push(domain.into());
+    }
+    if let Some(dir) = skills_dir {
+        args.push("--skills-dir".into());
+        args.push(dir.to_string_lossy().into_owned());
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = run_alan_sync(&arg_refs)?;
+    serde_json::from_str(&out).context("decode `alan memory reflect apply --json`")
+}
+
+pub fn dismiss_reflection_sync(domain: &str, id: &str) -> Result<()> {
+    let mut args = vec!["memory", "reflect", "dismiss", id, "--json"];
+    if !domain.trim().is_empty() && domain != "all" {
+        args.push("--domain");
+        args.push(domain);
+    }
+    let _ = run_alan_sync(&args)?;
+    Ok(())
 }
 
 fn inbox_matches_project(focused: Option<&ProjectRecordDto>, dir: &Path, report_key: &str) -> bool {
@@ -626,6 +687,84 @@ impl Store {
         });
     }
 
+    fn remove_reflection_from_cached_brief(&self, domain: &str, id: &str) {
+        self.memory_briefs.update(|map| {
+            if let Some((_, report)) = map.get_mut(domain)
+                && let Some(brief) = report.brief.as_mut()
+            {
+                brief.reflections.retain(|r| r.id != id);
+            }
+        });
+    }
+
+    pub fn apply_reflection(&self, domain: String, id: String, target_kind: String) {
+        let needs_skills_dir = matches!(target_kind.as_str(), "skill_patch" | "skill_draft");
+        let skills_dir = if needs_skills_dir {
+            let Some(project) = self.focused_project() else {
+                self.toast.set(Some((
+                    format!(
+                        "Open a bound project or run `alan memory reflect apply {id} --skills-dir <PATH>`."
+                    ),
+                    false,
+                )));
+                return;
+            };
+            Some(project.canonical_root_path)
+        } else {
+            None
+        };
+
+        let store = *self;
+        store.cli_busy.set(true);
+        Owner::detached().run(move || {
+            drop(spawn(async move {
+                let d = domain.clone();
+                let rid = id.clone();
+                let res =
+                    blocking(move || apply_reflection_sync(&d, &rid, skills_dir.as_deref())).await;
+                store.cli_busy.set(false);
+                match res {
+                    Ok(Ok(report)) => {
+                        store.remove_reflection_from_cached_brief(&domain, &id);
+                        store.toast.set(Some((
+                            format!("Applied reflection to {}", report.target_path),
+                            true,
+                        )));
+                        store.refresh_memory(
+                            store.memory_domain.get_untracked(),
+                            store.memory_query.get_untracked(),
+                        );
+                    }
+                    Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
+                    Err(err) => store.toast.set(Some((format!("{err}"), false))),
+                }
+            }));
+        });
+    }
+
+    pub fn dismiss_reflection(&self, domain: String, id: String) {
+        let store = *self;
+        store.cli_busy.set(true);
+        Owner::detached().run(move || {
+            drop(spawn(async move {
+                let d = domain.clone();
+                let rid = id.clone();
+                let res = blocking(move || dismiss_reflection_sync(&d, &rid)).await;
+                store.cli_busy.set(false);
+                match res {
+                    Ok(Ok(())) => {
+                        store.remove_reflection_from_cached_brief(&domain, &id);
+                        store
+                            .toast
+                            .set(Some(("Dismissed reflection suggestion".into(), true)));
+                    }
+                    Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
+                    Err(err) => store.toast.set(Some((format!("{err}"), false))),
+                }
+            }));
+        });
+    }
+
     pub fn open_memory_settings_for(&self, domain: String) {
         self.memory_domain.set(domain.clone());
         self.memory_query.set(String::new());
@@ -784,6 +923,55 @@ mod tests {
             assert!(store.has_due_memory_brief("project:alpha"));
             assert!(store.due_memory_brief("project:alpha").is_some());
             assert!(!store.has_due_memory_brief("default"));
+        });
+    }
+
+    #[test]
+    fn decodes_brief_reflections_and_removes_applied_or_dismissed_item() {
+        let brief_json = r#"{
+            "domain": "default",
+            "due": true,
+            "dismissed": false,
+            "brief_time": "09:00",
+            "brief": {
+                "updated_at": "2026-12-19T01:00:00Z",
+                "rollouts_consolidated": 2,
+                "highlights": [],
+                "conflicts": [],
+                "reflections": [
+                    {
+                        "id": "refl-abc123",
+                        "target_kind": "skill_patch",
+                        "target_path": "skills/tm/SKILL.md",
+                        "pattern_key": "missing-fmt",
+                        "summary": "Run cargo fmt before push",
+                        "evidence_rollouts": ["r1", "r2"],
+                        "unified_diff": "+Run cargo fmt --check",
+                        "eval_delta_summary": "2/2 failure frames addressed, 0 regressions",
+                        "created_at": "2026-12-19T01:00:00Z"
+                    }
+                ]
+            }
+        }"#;
+        let report: MemoryBriefReport = serde_json::from_str(brief_json).expect("decode brief");
+        let brief = report.brief.as_ref().unwrap();
+        assert_eq!(brief.reflections.len(), 1);
+        assert_eq!(brief.reflections[0].id, "refl-abc123");
+        assert_eq!(
+            brief.reflections[0].unified_diff.as_deref(),
+            Some("+Run cargo fmt --check")
+        );
+
+        let (mut harness, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        harness.with_agent(move |_| {
+            let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+            store.memory_briefs.update(|m| {
+                m.insert("default".into(), (today, report));
+            });
+            store.remove_reflection_from_cached_brief("default", "refl-abc123");
+            let updated = store.due_memory_brief("default").expect("brief cached");
+            assert!(updated.brief.unwrap().reflections.is_empty());
         });
     }
 }
