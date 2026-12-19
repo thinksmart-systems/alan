@@ -41,13 +41,14 @@ where
             }
             // Durable dispatch makes this input part of the active turn even if
             // the subsequent namespace Tape projection fails.
-            machine.accept_steering_submission(submission.id.clone());
+            machine.accept_steering_submission(submission.id.clone(), submission.input_source);
             writer
-                .append_record(
-                    "user",
+                .append_input_record(
                     &crate::tape::parts_to_text(parts),
                     Some(&submission.id),
                     &[],
+                    None,
+                    submission.input_source,
                 )
                 .await?;
             machine.note_resumed_user_input();

@@ -22,6 +22,7 @@ async fn completed_or_legacy_recovery_accepts_fresh_agent_question_without_proje
         if !legacy {
             for id in ["completed-command", "unknown-command"] {
                 let input = Submission {
+                    input_source: None,
                     id: id.into(),
                     intent: alan_agent_protocol::InputIntent::Command,
                     op: Op::Input {

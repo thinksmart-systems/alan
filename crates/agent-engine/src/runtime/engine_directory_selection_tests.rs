@@ -172,6 +172,7 @@ async fn directory_selection_preserves_recovered_paused_work_until_continue(
             .handle
             .submission_tx
             .try_send(Submission {
+                input_source: None,
                 id: id.clone(),
                 intent: alan_agent_protocol::InputIntent::Agent,
                 op: Op::SelectProjectDirectory {

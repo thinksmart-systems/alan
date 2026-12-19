@@ -123,7 +123,7 @@ fn accepted_submission_identity_is_machine_owned() {
     machine.accept_submission("sub-1");
     assert_eq!(machine.current_submission_id(), Some("sub-1"));
 
-    machine.accept_steering_submission("sub-2".into());
+    machine.accept_steering_submission("sub-2".into(), None);
     assert_eq!(machine.current_submission_id(), Some("sub-2"));
     assert_eq!(machine.related_submission_ids(), &["sub-1"]);
     machine.accept_submission("sub-3");

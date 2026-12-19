@@ -41,6 +41,7 @@ impl NewAgentRequest {
     pub fn into_submission(self) -> Result<crate::Submission, &'static str> {
         self.validate()?;
         Ok(crate::Submission {
+            input_source: None,
             id: self.id.to_string(),
             intent: crate::InputIntent::ForceAgent,
             op: crate::Op::Input {
@@ -102,6 +103,7 @@ impl PromoteAgentRequest {
             return Err("invalid promotion identity or name");
         }
         Ok(crate::Submission {
+            input_source: None,
             id: self.id.to_string(),
             intent: crate::InputIntent::ForceAgent,
             op: crate::Op::Input {
@@ -169,6 +171,7 @@ impl ResumeWorkRequest {
     pub fn into_submission(self) -> Result<crate::Submission, &'static str> {
         self.validate()?;
         Ok(crate::Submission {
+            input_source: None,
             id: self.id.to_string(),
             intent: crate::InputIntent::ForceAgent,
             op: crate::Op::Input {

@@ -49,6 +49,7 @@ async fn rollout_recovery_preserves_advice_identity_without_consuming_pending_in
         let mut start = started();
         start.identity.source_rollout_id = source.rollout_id().unwrap().into();
         let input = Submission {
+            input_source: None,
             id: start.identity.submission_id.clone(),
             intent: alan_agent_protocol::InputIntent::Agent,
             op: Op::Input {

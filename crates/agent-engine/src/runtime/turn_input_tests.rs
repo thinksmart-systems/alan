@@ -86,6 +86,7 @@ async fn test_turn_input_broker_roundtrip_and_drain() {
     assert!(
         broker
             .push(Submission {
+                input_source: None,
                 intent: Default::default(),
                 id: "sub-1".to_string(),
                 op: Op::Resume {
@@ -105,6 +106,7 @@ async fn test_turn_input_broker_roundtrip_and_drain() {
     assert!(
         broker
             .push(Submission {
+                input_source: None,
                 intent: Default::default(),
                 id: "sub-2".to_string(),
                 op: Op::Input {
@@ -120,6 +122,7 @@ async fn test_turn_input_broker_roundtrip_and_drain() {
     assert!(
         broker
             .push(Submission {
+                input_source: None,
                 intent: Default::default(),
                 id: "sub-3".to_string(),
                 op: Op::Resume {
@@ -145,6 +148,7 @@ async fn test_turn_input_broker_caps_user_inputs_but_allows_resume_submissions()
         assert!(
             broker
                 .push(Submission {
+                    input_source: None,
                     intent: Default::default(),
                     id: format!("u-{idx}"),
                     op: Op::Input {
@@ -159,6 +163,7 @@ async fn test_turn_input_broker_caps_user_inputs_but_allows_resume_submissions()
     assert!(
         !broker
             .push(Submission {
+                input_source: None,
                 intent: Default::default(),
                 id: "u-overflow".to_string(),
                 op: Op::Input {
@@ -171,6 +176,7 @@ async fn test_turn_input_broker_caps_user_inputs_but_allows_resume_submissions()
     assert!(
         broker
             .push(Submission {
+                input_source: None,
                 intent: Default::default(),
                 id: "resume-1".to_string(),
                 op: Op::Resume {
@@ -264,6 +270,7 @@ async fn test_emit_dropped_in_turn_submissions_reports_count() {
     assert!(
         broker
             .push(Submission {
+                input_source: None,
                 intent: Default::default(),
                 id: "u-2".into(),
                 op: Op::Input {
@@ -274,6 +281,7 @@ async fn test_emit_dropped_in_turn_submissions_reports_count() {
             .await
     );
     machine.push_buffered_inband_submission(Submission {
+        input_source: None,
         intent: Default::default(),
         id: "u-1".to_string(),
         op: Op::Input {
@@ -284,6 +292,7 @@ async fn test_emit_dropped_in_turn_submissions_reports_count() {
     assert!(
         broker
             .push(Submission {
+                input_source: None,
                 intent: Default::default(),
                 id: "c-1".to_string(),
                 op: Op::Resume {

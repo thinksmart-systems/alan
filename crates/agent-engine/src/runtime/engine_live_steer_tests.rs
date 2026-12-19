@@ -115,6 +115,7 @@ async fn admission_recovery_live_compatible_steer_consumed_by_next_actual_a_requ
         mode: InputMode::FollowUp,
     });
     let steer = Submission {
+        input_source: None,
         id: "exact-live-compatible-steer".into(),
         intent: Default::default(),
         op: Op::Input {
@@ -512,6 +513,7 @@ async fn steering_tape_failure_settles_dispatched_input_with_original_turn() {
         mode: InputMode::FollowUp,
     });
     let steer = Submission {
+        input_source: None,
         id: "tape-fault-steer".into(),
         intent: Default::default(),
         op: Op::Input {

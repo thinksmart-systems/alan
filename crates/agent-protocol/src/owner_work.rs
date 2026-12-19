@@ -27,6 +27,7 @@ impl OwnerWorkControl {
     pub fn into_submission(self) -> Result<crate::Submission, serde_json::Error> {
         self.encode()?;
         Ok(crate::Submission {
+            input_source: None,
             id: self.id.to_string(),
             intent: crate::InputIntent::ForceAgent,
             op: crate::Op::Input {

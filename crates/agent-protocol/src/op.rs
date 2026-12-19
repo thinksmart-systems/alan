@@ -223,6 +223,9 @@ pub struct TurnContext {
 /// A submission wrapping an operation with an ID
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Submission {
+    /// Display provenance only. Never used to authorize an operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_source: Option<crate::InputSource>,
     /// Unique submission ID
     pub id: String,
     /// One-shot interpretation, independent of the operation scheduling mode.
@@ -237,6 +240,7 @@ impl Submission {
     pub fn new(op: Op) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
+            input_source: None,
             intent: InputIntent::Agent,
             op,
         }
@@ -247,6 +251,7 @@ impl Submission {
     pub fn with_id(id: &str, op: Op) -> Self {
         Self {
             id: id.to_string(),
+            input_source: None,
             intent: InputIntent::Agent,
             op,
         }

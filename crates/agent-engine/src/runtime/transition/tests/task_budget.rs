@@ -59,6 +59,7 @@ async fn retry_budget_deadline(streaming: bool) {
             handle_submission_with_cancel(
                 &mut state,
                 Submission {
+                    input_source: None,
                     id: "retry-deadline".into(),
                     intent: alan_agent_protocol::InputIntent::ForceAgent,
                     op: Op::Turn {
@@ -127,6 +128,7 @@ async fn budget_retry_exhaustion_pauses_real_submission_and_explicit_extension_r
     state.core_config.openai_responses_model = "budget-mock".into();
     state.core_config.task_budget.model_calls = NonZeroU64::new(1).unwrap();
     let submission = Submission {
+        input_source: None,
         id: "budget-task".into(),
         intent: alan_agent_protocol::InputIntent::ForceAgent,
         op: Op::Turn {
@@ -158,6 +160,7 @@ async fn budget_retry_exhaustion_pauses_real_submission_and_explicit_extension_r
     assert_eq!(paused.model_calls, 1);
     assert_eq!(paused.phase, Phase::Paused);
     let resume = Submission {
+        input_source: None,
         id: "budget-reply".into(),
         intent: alan_agent_protocol::InputIntent::ForceAgent,
         op: Op::Resume {
