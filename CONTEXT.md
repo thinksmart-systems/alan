@@ -49,9 +49,13 @@ no authority, credential or mount.
 
 **First-party provider** — A built-in provider preset:
 OpenAI Responses/Codex, ChatGPT, Google Cloud Vertex AI, OpenRouter, and the
-subscription/API presets (TypeSafe, Command Code, OpenCode Go/Zen, DeepSeek). Other
-protocols, including Anthropic Messages, are protocol adapters offered through `q`
-provider packages. Connection Service still owns profile metadata.
+subscription/API presets (TypeSafe, Command Code, OpenCode Go/Zen, DeepSeek).
+The four built-in generation wire protocol drivers (`openai_chat`,
+`openai_responses`, `anthropic_messages`, `gemini_generate_content`) are also
+directly usable for custom endpoints (including local no-auth servers and
+non-secret custom headers) without requiring a `q` package; Quartermaster (`q`)
+provider packages remain the extension hub for non-standardized or third-party
+vendor packages. Connection Service still owns profile metadata.
 _Avoid_: Default provider list, built-in protocol set
 
 **Service Handle Registry (`/srv`)** — The rendezvous tree where a running file
