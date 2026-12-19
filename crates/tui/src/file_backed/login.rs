@@ -67,6 +67,10 @@ pub enum LoginInputField {
     AuthCode,
     /// Explicit connection profile id.
     ProfileId,
+    /// Extra HTTP headers for a custom endpoint (`Key:Value, Key2:Value2`).
+    CustomHeaders,
+    /// Manually typed model id for a custom endpoint.
+    Model,
 }
 
 /// Live progress event sent from a running [`LoginControl::Submit`] future to the TUI.
@@ -142,6 +146,10 @@ pub struct LoginSubmission {
     pub auth_code: Option<String>,
     /// Optional manual cloud project id.
     pub project_id: Option<String>,
+    /// Optional custom endpoint headers line (`Key:Value, Key2:Value2`; empty means none).
+    pub custom_headers: Option<String>,
+    /// Optional manually entered model id (custom endpoints).
+    pub model: Option<String>,
     /// Live progress channel while waiting.
     pub progress: LoginProgressSender,
 }
@@ -161,6 +169,8 @@ impl LoginSubmission {
             selections: Vec::new(),
             auth_code: None,
             project_id: None,
+            custom_headers: None,
+            model: None,
             progress,
         }
     }
@@ -177,6 +187,11 @@ impl std::fmt::Debug for LoginSubmission {
             .field("selections", &self.selections)
             .field("auth_code", &self.auth_code.as_ref().map(|_| "<redacted>"))
             .field("project_id", &self.project_id)
+            .field(
+                "custom_headers",
+                &self.custom_headers.as_ref().map(|_| "<redacted>"),
+            )
+            .field("model", &self.model)
             .finish()
     }
 }

@@ -1,6 +1,8 @@
 //! Host-local interactive `/login` handler wired into the file-backed TUI.
 
-use super::login_providers::{preset_provider_choice, submit_preset, submit_typesafe};
+use super::login_providers::{
+    custom_provider_choice, preset_provider_choice, submit_custom, submit_preset, submit_typesafe,
+};
 use crate::cli::connection_setup::{
     ApiKeyLoginPreset, atomic_upsert_profile_and_reload, fresh_login_profile_id,
     load_connections_readonly, prioritize_gcp_projects, resolve_valid_vertex_token,
@@ -120,6 +122,7 @@ fn provider_choices(connections: &ConnectionsFile) -> Vec<LoginProviderChoice> {
             allow_base_url: false,
         },
     });
+    choices.push(custom_provider_choice(connections));
     choices
 }
 
@@ -167,6 +170,7 @@ async fn submit_login(paths: &HostEndpointPaths, mut sub: LoginSubmission) -> Re
         }
         "openai" | "openai_responses" => submit_openai(paths, sub).await,
         "typesafe" | "jev" => submit_typesafe(paths, sub).await,
+        "custom" => submit_custom(paths, sub).await,
         other => match ApiKeyLoginPreset::from_name(other) {
             Some(login) => submit_preset(paths, sub, login).await,
             None => Ok(LoginResult::Failed {
