@@ -213,7 +213,34 @@ Work splits into five sequential implementation slices tracked in `add-file-nati
 - No automatic cross-model fallback unless explicitly configured in pool rules.
 - No retry/fallback after mid-stream output, `BadRequest`, `MalformedDecisionResponse`, `Cancelled`, or `TimedOut`.
 
+## Amendment (2026-12-19): Direct custom endpoints over built-in protocol drivers
+
+Clarifies Section 1 without changing the Host credential boundary
+([ADR-0051](0051-connection-service-owns-profiles-host-adapters-own-secrets.md))
+or desktop boundary
+([ADR-0064](0064-file-tree-native-alan-gui.md)):
+
+- **Direct built-in wire protocols**: All four built-in generation protocol
+  drivers (`openai_chat`, `openai_responses`, `anthropic_messages`,
+  `gemini_generate_content`) are directly usable for custom endpoints without
+  installing a Quartermaster (`q`) provider package. Quartermaster (`pkg:<id>`)
+  remains the extension mechanism for non-standardized or third-party vendor
+  packages.
+- **Gemini custom endpoints**: `gemini_generate_content` supports custom
+  `base_url` with an API key (`x-goog-api-key`) without requiring Vertex
+  `project_id`, while preserving Vertex ADC.
+- **Local no-auth endpoints**: `openai_chat` and `openai_responses` permit
+  `credential_id: None` for loopback hosts (`localhost`, `127.0.0.1`, `::1`) or
+  explicit `auth_mode = "none"` / `--no-auth`, omitting the `Authorization`
+  header.
+- **Non-secret custom headers**: `ConnectionProfile.settings["custom_headers"]`
+  stores a validated JSON map of extra HTTP headers propagated to all four wire
+  clients and connectivity probes, strictly forbidding auth headers
+  (`Authorization`, `Proxy-Authorization`, `x-api-key`, `x-goog-api-key`,
+  `Cookie`) so secrets remain exclusively in Host `SecretStore`.
+
 ## Owning change
 
 - [File-native provider routing OpenSpec proposal](../../openspec/changes/archive/2026-11-29-add-file-native-provider-routing/proposal.md)
+- [Custom endpoint connections OpenSpec proposal](../../openspec/changes/add-custom-endpoint-connections/proposal.md)
 - [Personal daily-use roadmap](../../openspec/changes/qualify-personal-daily-development/roadmap.md)
