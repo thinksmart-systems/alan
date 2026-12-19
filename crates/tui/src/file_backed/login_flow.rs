@@ -674,6 +674,10 @@ impl FileBackedApp {
                             LoginInputField::ProfileId => {
                                 next_submission.profile_id = Some(trimmed)
                             }
+                            LoginInputField::CustomHeaders => {
+                                next_submission.custom_headers = Some(trimmed)
+                            }
+                            LoginInputField::Model => next_submission.model = Some(trimmed),
                         }
                         buffer.clear();
                         *cursor = 0;

@@ -14,7 +14,7 @@ use super::app::humanize_protocol_message;
 use super::help::try_render_help_lines;
 use super::login::{
     LoginInputField, LoginMethod, LoginProgress, LoginProviderChoice, LoginResult,
-    LoginSelectOption,
+    LoginSelectOption, LoginSubmission,
 };
 use super::man_view;
 use super::stdio_runner::{StdioTaskSnapshot, finish_stdio_task_if_ready};
@@ -730,4 +730,151 @@ fn nondispatched_failed_submission_clears_unchanged_composer_and_preserves_edite
     observe_root_agent_completion(&mut pending2, &failed2, &mut app);
     app.apply_ui_event(failed2);
     assert_eq!(app.composer.text(), "newer draft");
+}
+
+fn login_gen_of(action: Option<FileBackedAction>) -> (u64, LoginSubmission) {
+    match action {
+        Some(FileBackedAction::LoginSubmit {
+            generation,
+            submission,
+            ..
+        }) => (generation, submission),
+        other => panic!("expected LoginSubmit, got {other:?}"),
+    }
+}
+
+fn type_and_submit(app: &mut FileBackedApp, text: &str) -> (u64, LoginSubmission) {
+    for ch in text.chars() {
+        app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    login_gen_of(app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE)))
+}
+
+fn needs_input(field: LoginInputField, masked: bool, allow_empty: bool) -> LoginResult {
+    LoginResult::NeedsInput {
+        field,
+        title: "Custom API Endpoint".into(),
+        prompt: "…".into(),
+        masked,
+        allow_empty,
+        default_value: None,
+    }
+}
+
+#[test]
+fn custom_endpoint_login_collects_protocol_url_key_headers_model_and_profile() {
+    let mut app = ready_app();
+    app.login_available = true;
+    let action = app.handle_command("/login").expect("provider list");
+    let FileBackedAction::LoginListProviders { generation } = action else {
+        panic!("expected LoginListProviders, got {action:?}");
+    };
+    app.apply_login_providers(
+        generation,
+        Ok(LoginResult::Providers(vec![LoginProviderChoice {
+            id: "custom".into(),
+            label: "Custom API Endpoint (OpenAI / Anthropic / Gemini protocol)".into(),
+            detail: "Base URL".into(),
+            default_profile: String::new(),
+            method: LoginMethod::ApiKey {
+                allow_base_url: true,
+            },
+        }])),
+    );
+    let (gen1, sub) = login_gen_of(app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE)));
+    assert_eq!(sub.provider_id, "custom");
+
+    // 1) protocol selection.
+    app.apply_login_step_result(
+        gen1,
+        Ok(LoginResult::NeedsSelection {
+            title: "Custom API Endpoint".into(),
+            prompt: "Choose the endpoint's wire protocol:".into(),
+            options: ["openai_chat", "anthropic_messages"]
+                .map(|id| LoginSelectOption {
+                    id: id.into(),
+                    label: id.into(),
+                    detail: None,
+                })
+                .into(),
+        }),
+    );
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    let (gen2, sub) = login_gen_of(app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE)));
+    assert_eq!(sub.selections, ["anthropic_messages"]);
+
+    // 2) base URL (plain text), 3) masked secret that may be empty, 4) headers.
+    app.apply_login_step_result(
+        gen2,
+        Ok(needs_input(LoginInputField::BaseUrl, false, false)),
+    );
+    let (gen3, sub) = type_and_submit(&mut app, "https://proxy.example.com/v1");
+    assert_eq!(
+        sub.base_url.as_deref(),
+        Some("https://proxy.example.com/v1")
+    );
+
+    app.apply_login_step_result(gen3, Ok(needs_input(LoginInputField::Secret, true, true)));
+    let (gen4, sub) = login_gen_of(app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE)));
+    assert_eq!(
+        sub.secret.as_deref(),
+        Some(""),
+        "empty key allowed when host says so"
+    );
+
+    app.apply_login_step_result(
+        gen4,
+        Ok(needs_input(LoginInputField::CustomHeaders, false, true)),
+    );
+    let (gen5, sub) = type_and_submit(&mut app, "X-Org-Id:acme");
+    assert_eq!(sub.custom_headers.as_deref(), Some("X-Org-Id:acme"));
+    assert!(
+        !format!("{sub:?}").contains("acme"),
+        "headers are redacted in Debug"
+    );
+
+    // 5) model picker with a manual escape hatch.
+    app.apply_login_step_result(
+        gen5,
+        Ok(LoginResult::NeedsSelection {
+            title: "Custom Endpoint Model".into(),
+            prompt: "Choose a model:".into(),
+            options: ["claude-x", "__manual__"]
+                .map(|id| LoginSelectOption {
+                    id: id.into(),
+                    label: id.into(),
+                    detail: None,
+                })
+                .into(),
+        }),
+    );
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    let (gen6, sub) = login_gen_of(app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE)));
+    assert_eq!(sub.selections, ["anthropic_messages", "__manual__"]);
+
+    app.apply_login_step_result(gen6, Ok(needs_input(LoginInputField::Model, false, false)));
+    let (gen7, sub) = type_and_submit(&mut app, "claude-custom");
+    assert_eq!(sub.model.as_deref(), Some("claude-custom"));
+
+    // 6) profile id, then Connected.
+    app.apply_login_step_result(
+        gen7,
+        Ok(needs_input(LoginInputField::ProfileId, false, false)),
+    );
+    let (gen8, sub) = type_and_submit(&mut app, "proxy-example-com");
+    assert_eq!(sub.profile_id.as_deref(), Some("proxy-example-com"));
+    let synced = app.apply_login_step_result(
+        gen8,
+        Ok(LoginResult::Connected {
+            profile: "proxy-example-com".into(),
+            provider: "anthropic_messages".into(),
+            model: Some("claude-custom".into()),
+            message: None,
+        }),
+    );
+    assert_eq!(
+        synced,
+        Some(("proxy-example-com".into(), Some("claude-custom".into())))
+    );
+    assert!(!app.login.is_active());
 }
