@@ -368,3 +368,191 @@ fn startup_morning_brief_presents_once_per_day_and_respects_ephemeral_and_off() 
         prepare_startup_morning_brief_in(&stores, &MemoryDomain::Default, "00:00", false).is_none()
     );
 }
+
+#[test]
+fn memory_reflect_cli_list_show_apply_dismiss_and_brief_surfacing() {
+    use super::reflect::{
+        MemoryReflectAction, MemoryReflectApplyReport, MemoryReflectDismissReport,
+        MemoryReflectListReport,
+    };
+    use alan_agent_engine::{
+        DreamReflectionProposal, DreamState, ReflectionTargetKind, persist_reflection_proposals,
+        revert_applied_reflection, save_dream_state_atomic,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let stores = tmp.path().join("stores");
+    let default_store = stores.join("default");
+    let skills_root = tmp.path().join("skills");
+    std::fs::create_dir_all(&default_store).unwrap();
+    std::fs::create_dir_all(skills_root.join("tm")).unwrap();
+    std::fs::write(default_store.join("USER.md"), "# User\n- Base\n").unwrap();
+    std::fs::write(skills_root.join("tm/SKILL.md"), "# TM\n- Base\n").unwrap();
+
+    let user_prop = DreamReflectionProposal {
+        id: "refl-cliuser00001".to_string(),
+        target_kind: ReflectionTargetKind::UserPreference,
+        target_path: "USER.md".to_string(),
+        pattern_key: "concise".to_string(),
+        summary: "Prefer concise bullet answers".to_string(),
+        evidence_rollouts: vec!["r1".to_string(), "r2".to_string()],
+        unified_diff: Some("+- Prefer concise bullet answers".to_string()),
+        eval_delta_summary: Some("2/2 failure frames addressed, 0 regressions".to_string()),
+        created_at: "2026-12-19T00:00:00Z".to_string(),
+    };
+    let skill_prop = DreamReflectionProposal {
+        id: "refl-cliskill0002".to_string(),
+        target_kind: ReflectionTargetKind::SkillPatch,
+        target_path: "tm/SKILL.md".to_string(),
+        pattern_key: "fmt-check".to_string(),
+        summary: "Run cargo fmt before push".to_string(),
+        evidence_rollouts: vec!["r1".to_string(), "r2".to_string()],
+        unified_diff: Some("+- Run cargo fmt --check".to_string()),
+        eval_delta_summary: Some("2/2 failure frames addressed, 0 regressions".to_string()),
+        created_at: "2026-12-19T00:00:00Z".to_string(),
+    };
+    let diag_prop = DreamReflectionProposal {
+        id: "refl-clidiag00003".to_string(),
+        target_kind: ReflectionTargetKind::SystemDiagnostic,
+        target_path: "system/diagnostic".to_string(),
+        pattern_key: "failure-bash".to_string(),
+        summary: "Repeated bash timeout".to_string(),
+        evidence_rollouts: vec!["r1".to_string(), "r2".to_string()],
+        unified_diff: None,
+        eval_delta_summary: None,
+        created_at: "2026-12-19T00:00:00Z".to_string(),
+    };
+
+    persist_reflection_proposals(
+        &default_store,
+        &[user_prop.clone(), skill_prop.clone(), diag_prop.clone()],
+    )
+    .unwrap();
+
+    // Surface top 2 proposals in PendingMorningBrief and check plain-text brief output.
+    let mut state = DreamState::default();
+    state.record_pending_reflections(
+        chrono::Utc::now(),
+        vec![user_prop.clone(), skill_prop.clone(), diag_prop.clone()],
+    );
+    save_dream_state_atomic(&default_store, &state).unwrap();
+
+    let brief_text = run_with_stores_root(
+        &stores,
+        MemoryArgs {
+            action: MemoryAction::Brief {
+                domain: None,
+                brief_time: Some("00:00".to_string()),
+                dismiss: false,
+                json: false,
+            },
+        },
+        None,
+    )
+    .unwrap();
+    assert!(brief_text.contains("Reflection suggestions (2):"));
+    assert!(brief_text.contains(&user_prop.id));
+    assert!(brief_text.contains(&skill_prop.id));
+    assert!(!brief_text.contains(&diag_prop.id));
+
+    // `reflect list --json` returns all 3 proposals.
+    let list_json = run_with_stores_root(
+        &stores,
+        MemoryArgs {
+            action: MemoryAction::Reflect(MemoryReflectArgs {
+                action: MemoryReflectAction::List {
+                    domain: None,
+                    json: true,
+                },
+            }),
+        },
+        None,
+    )
+    .unwrap();
+    let list_report: MemoryReflectListReport = serde_json::from_str(&list_json).unwrap();
+    assert_eq!(list_report.proposals.len(), 3);
+
+    // `reflect show` displays proposal details and diff.
+    let show_text = run_with_stores_root(
+        &stores,
+        MemoryArgs {
+            action: MemoryAction::Reflect(MemoryReflectArgs {
+                action: MemoryReflectAction::Show {
+                    id: user_prop.id,
+                    domain: None,
+                    json: false,
+                },
+            }),
+        },
+        None,
+    )
+    .unwrap();
+    assert!(show_text.contains("Prefer concise bullet answers"));
+    assert!(show_text.contains("2/2 failure frames addressed, 0 regressions"));
+
+    // `reflect apply` refuses SystemDiagnostic.
+    let diag_err = run_with_stores_root(
+        &stores,
+        MemoryArgs {
+            action: MemoryAction::Reflect(MemoryReflectArgs {
+                action: MemoryReflectAction::Apply {
+                    id: diag_prop.id.clone(),
+                    skills_dir: Some(skills_root.clone()),
+                    domain: None,
+                    json: false,
+                },
+            }),
+        },
+        None,
+    )
+    .unwrap_err();
+    assert!(diag_err.to_string().contains("read-only"));
+
+    // `reflect dismiss` removes SystemDiagnostic.
+    let dismiss_json = run_with_stores_root(
+        &stores,
+        MemoryArgs {
+            action: MemoryAction::Reflect(MemoryReflectArgs {
+                action: MemoryReflectAction::Dismiss {
+                    id: diag_prop.id,
+                    domain: None,
+                    json: true,
+                },
+            }),
+        },
+        None,
+    )
+    .unwrap();
+    let dismiss_report: MemoryReflectDismissReport = serde_json::from_str(&dismiss_json).unwrap();
+    assert!(dismiss_report.dismissed);
+
+    // `reflect apply` applies SkillPatch into skills_root with pre-image snapshot and atomic revert.
+    let apply_json = run_with_stores_root(
+        &stores,
+        MemoryArgs {
+            action: MemoryAction::Reflect(MemoryReflectArgs {
+                action: MemoryReflectAction::Apply {
+                    id: skill_prop.id,
+                    skills_dir: Some(skills_root.clone()),
+                    domain: None,
+                    json: true,
+                },
+            }),
+        },
+        None,
+    )
+    .unwrap();
+    let apply_report: MemoryReflectApplyReport = serde_json::from_str(&apply_json).unwrap();
+    assert_eq!(apply_report.outcome.relative_target, "tm/SKILL.md");
+    assert!(apply_report.outcome.snapshot_path.is_some());
+    assert!(
+        std::fs::read_to_string(skills_root.join("tm/SKILL.md"))
+            .unwrap()
+            .contains("Run cargo fmt --check")
+    );
+    revert_applied_reflection(&apply_report.outcome).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(skills_root.join("tm/SKILL.md")).unwrap(),
+        "# TM\n- Base\n"
+    );
+}

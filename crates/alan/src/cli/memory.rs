@@ -5,6 +5,7 @@
 //! `alan_agent_engine::redact_secret_tokens`, and atomically snapshots prior
 //! versions in store-local `.revisions/` before updating or reverting.
 
+mod reflect;
 mod revisions;
 
 use std::fs;
@@ -23,6 +24,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 
+pub use reflect::MemoryReflectArgs;
 pub use revisions::MemoryRevisionEntry;
 use revisions::{
     collect_domain_files, ensure_domain_dir_is_real, ensure_safe_existing_file,
@@ -128,6 +130,8 @@ pub enum MemoryAction {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Inspect, apply, or dismiss offline dreaming behavioral reflection proposals.
+    Reflect(MemoryReflectArgs),
 }
 
 /// Entry returned when listing files without `--query`.
@@ -286,6 +290,7 @@ pub fn run_with_stores_root(
         MemoryAction::Dream { .. } => {
             bail!("`alan memory dream` requires async execution via `run_with_stores_and_rollouts`")
         }
+        MemoryAction::Reflect(reflect_args) => reflect::run_reflect(stores_root, reflect_args),
     }
 }
 
@@ -734,6 +739,12 @@ fn prepare_startup_morning_brief_in(
             conflict.summary, conflict.target_path
         ));
     }
+    for proposal in brief.reflections.iter().take(2) {
+        lines.push(format!(
+            "* REFLECTION [{}]: {} ({})",
+            proposal.id, proposal.summary, proposal.target_path
+        ));
+    }
     Some(lines)
 }
 
@@ -817,6 +828,23 @@ fn run_brief(
             out.push_str(&format!(
                 "  ! {} ({})\n",
                 conflict.summary, conflict.target_path
+            ));
+        }
+    }
+    if !brief.reflections.is_empty() {
+        out.push_str(&format!(
+            "Reflection suggestions ({}):\n",
+            brief.reflections.len()
+        ));
+        for proposal in &brief.reflections {
+            let eval_note = proposal
+                .eval_delta_summary
+                .as_deref()
+                .map(|s| format!(" [{s}]"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "  * [{}] {} ({}){eval_note}\n",
+                proposal.id, proposal.summary, proposal.target_path
             ));
         }
     }

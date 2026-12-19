@@ -7,8 +7,8 @@
 - [x] Add unit tests covering single-rollout suppression, multi-rollout aggregation, path-traversal rejection, secret redaction, and deterministic `Failure` frame signal extraction.
 
 ## Phase 2: Morning Brief Surfacing & Explicit Apply/Revert
-- [ ] Surface top 1–2 reflection proposals in `PendingMorningBrief` (CLI / TUI / Alan GUI) with `View diff`, `Apply`, `Dismiss`, and atomic `Revert`.
-- [ ] Add `alan memory reflect list | show | apply | dismiss` CLI subcommands with strict allowed-root path confinement.
+- [x] Surface top 1–2 reflection proposals in `PendingMorningBrief` (CLI / TUI / Alan GUI) with `View diff`, `Apply`, `Dismiss`, and atomic `Revert`.
+- [x] Add `alan memory reflect list | show | apply | dismiss` CLI subcommands with strict allowed-root path confinement.
 
 ## Phase 3: Eval-Gated Proposal Filtering
-- [ ] Run `rollout::decision_point_eval` offline comparison on cited `Failure` frames and healthy control frames before promoting proposals to Morning Brief.
+- [x] Run `rollout::decision_point_eval` offline comparison on cited `Failure` frames and healthy control frames before promoting proposals to Morning Brief.

@@ -27,9 +27,13 @@ pub(super) use engine::run_deferred_dream_action;
 pub use engine::{MEMORY_INDEX_FILENAME, run_memory_dream_with_client, validate_organize_plan};
 pub(crate) use engine::{MemoryDreamJob, build_opportunistic_memory_dream_job};
 pub use reflection::{
-    DEFAULT_REFLECTION_MIN_ROLLOUTS, DreamAnalyzedReflection, DreamReflectionProposal,
+    AppliedReflectionOutcome, DEFAULT_REFLECTION_MIN_ROLLOUTS, DecisionPointEvalDelta,
+    DreamAnalyzedReflection, DreamReflectionProposal, MAX_BRIEF_REFLECTIONS,
     REFLECTION_PROPOSALS_DIR, ReflectionTargetKind, aggregate_recurring_reflections,
-    extract_deterministic_failure_signals, persist_reflection_proposals,
+    apply_reflection_proposal, deterministic_decision_point_evaluator, dismiss_reflection_proposal,
+    extract_deterministic_failure_signals, filter_proposals_by_decision_point_eval,
+    load_reflection_proposal, load_reflection_proposals, load_rollout_items_for_proposals,
+    persist_reflection_proposals, revert_applied_reflection,
 };
 
 /// Built-in safety budget for one opportunistic or on-demand dreaming pass.
@@ -189,6 +193,9 @@ pub struct PendingMorningBrief {
     /// Unresolved conflicts needing optional user confirmation.
     #[serde(default)]
     pub conflicts: Vec<DreamBriefConflict>,
+    /// Top eval-verified behavioral reflection proposals (capped at 2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reflections: Vec<DreamReflectionProposal>,
     /// Number of rollouts consolidated into this pending brief.
     #[serde(default)]
     pub rollouts_consolidated: usize,
@@ -197,9 +204,9 @@ pub struct PendingMorningBrief {
 }
 
 impl PendingMorningBrief {
-    /// Returns `true` when there is at least one highlight or conflict worth surfacing.
+    /// Returns `true` when there is at least one highlight, conflict, or reflection worth surfacing.
     pub fn has_substantive_content(&self) -> bool {
-        !self.highlights.is_empty() || !self.conflicts.is_empty()
+        !self.highlights.is_empty() || !self.conflicts.is_empty() || !self.reflections.is_empty()
     }
 }
 
@@ -328,6 +335,30 @@ impl DreamState {
             if brief.has_substantive_content() {
                 self.pending_brief = Some(brief);
             }
+        }
+    }
+
+    /// Merge up to [`MAX_BRIEF_REFLECTIONS`] top reflection proposals into `pending_brief`.
+    pub fn record_pending_reflections(
+        &mut self,
+        now: DateTime<Utc>,
+        reflections: Vec<DreamReflectionProposal>,
+    ) {
+        if reflections.is_empty() {
+            return;
+        }
+        let mut brief = self.pending_brief.take().unwrap_or_default();
+        for proposal in reflections {
+            if brief.reflections.len() >= MAX_BRIEF_REFLECTIONS {
+                break;
+            }
+            if !brief.reflections.iter().any(|p| p.id == proposal.id) {
+                brief.reflections.push(proposal);
+            }
+        }
+        brief.updated_at = now.to_rfc3339();
+        if brief.has_substantive_content() {
+            self.pending_brief = Some(brief);
         }
     }
 
