@@ -242,5 +242,5 @@ or desktop boundary
 ## Owning change
 
 - [File-native provider routing OpenSpec proposal](../../openspec/changes/archive/2026-11-29-add-file-native-provider-routing/proposal.md)
-- [Custom endpoint connections OpenSpec proposal](../../openspec/changes/add-custom-endpoint-connections/proposal.md)
+- [Custom endpoint connections OpenSpec proposal](../../openspec/changes/archive/2026-12-20-add-custom-endpoint-connections/proposal.md)
 - [Personal daily-use roadmap](../../openspec/changes/qualify-personal-daily-development/roadmap.md)

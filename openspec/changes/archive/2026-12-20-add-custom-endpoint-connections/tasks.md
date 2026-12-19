@@ -24,5 +24,5 @@
 
 ## 5. Verification, Review & Archive Readiness
 - [x] 5.1 Run `just openspec-check`, `just quality`, targeted workspace `cargo test`, and `apps/alan-gui` offline `cargo test --offline --locked` + `cargo clippy --all-targets --offline --locked -- -D warnings`.
-- [ ] 5.2 Open PR with `Operated runtime:` declaration, pass CI and `@codex review`.
-- [ ] 5.3 After merge, sync delta specs into `openspec/specs/{connection-service,provider-connection-contract,file-tree-native-alan-gui}/spec.md` and archive this change under `openspec/changes/archive/YYYY-MM-DD-add-custom-endpoint-connections/`.
+- [x] 5.2 Open PRs (#1425, #1426, #1428, #1429, #1427) with `Operated runtime:` declarations and pass CI; `@codex review` replaced by documented self-review under a user-authorized override while Codex review quota was exhausted.
+- [x] 5.3 After merge, sync delta specs into `openspec/specs/{connection-service,provider-connection-contract,file-tree-native-alan-gui}/spec.md` and archive this change under `openspec/changes/archive/YYYY-MM-DD-add-custom-endpoint-connections/`.
