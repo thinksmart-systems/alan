@@ -338,7 +338,14 @@ pub(super) fn suggested_profile_id(
 }
 
 pub(super) fn prompt_secret_line(profile_id: &str) -> Result<String> {
-    print!("Secret for {}: ", display_identifier(profile_id));
+    let value = prompt_secret_input(&format!("Secret for {}: ", display_identifier(profile_id)))?;
+    anyhow::ensure!(!value.is_empty(), "Secret must not be empty");
+    Ok(value)
+}
+
+/// Read one masked line (possibly empty) after printing `prompt`.
+pub(super) fn prompt_secret_input(prompt: &str) -> Result<String> {
+    print!("{prompt}");
     io::stdout().flush()?;
     #[cfg(feature = "tui")]
     let (read_res, value) = {
@@ -365,9 +372,7 @@ pub(super) fn prompt_secret_line(profile_id: &str) -> Result<String> {
         (read_res, value)
     };
     read_res?;
-    let value = value.trim().to_string();
-    anyhow::ensure!(!value.is_empty(), "Secret must not be empty");
-    Ok(value)
+    Ok(value.trim().to_string())
 }
 
 fn print_profile(profile_id: &str, profile: &ConnectionProfile, is_default: bool) {
@@ -407,19 +412,12 @@ pub async fn run_connection_list() -> Result<()> {
     } else {
         for (profile_id, profile) in &connections.profiles {
             println!(
-                "{} | provider={} | credential={}{}",
-                display_identifier(profile_id),
-                profile.provider.as_str(),
-                if profile.credential_id.is_some() {
-                    "configured"
-                } else {
-                    "unset"
-                },
-                if connections.default_profile.as_deref() == Some(profile_id) {
-                    " | default"
-                } else {
-                    ""
-                }
+                "{}",
+                super::custom_endpoint::profile_list_line(
+                    profile_id,
+                    profile,
+                    connections.default_profile.as_deref() == Some(profile_id)
+                )
             );
         }
     }
@@ -497,6 +495,8 @@ pub(super) async fn add_connection_profile(
     let descriptor = ConnectionsFile::profile_descriptor(provider);
     let credential_id = if descriptor.credential_kind == CredentialKind::AmbientCloudAuth
         || descriptor.credential_optional
+        || (credential_id.is_none()
+            && provider_packages::profile_allows_no_auth(provider, &settings))
     {
         credential_id
             .map(|id| validated_profile_id(&id))

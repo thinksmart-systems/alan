@@ -12,6 +12,7 @@ use super::connection::{
     add_connection_profile, connection_profile, display_identifier, load_connections,
     run_connection_add, run_connection_login, run_connection_logout, validated_profile_id,
 };
+use super::custom_endpoint::credential_state;
 use super::login_providers::managed_opencode_preset;
 use alan_agent_engine::LlmProvider;
 use alan_service_manager::{
@@ -46,11 +47,7 @@ pub async fn run_account_list() -> Result<()> {
             display_identifier(id),
             profile.provider.as_str(),
             model,
-            if profile.credential_id.is_some() {
-                "configured"
-            } else {
-                "unset"
-            },
+            credential_state(profile),
             quota_list_fields(snapshot),
             if connections.default_profile.as_deref() == Some(id) {
                 " | default"
@@ -68,14 +65,7 @@ pub async fn run_account_show(account_id: &str) -> Result<()> {
     let profile = connection_profile(&connections, account_id)?;
     println!("account: {}", display_identifier(account_id));
     println!("provider: {}", profile.provider.as_str());
-    println!(
-        "credential: {}",
-        if profile.credential_id.is_some() {
-            "configured"
-        } else {
-            "unset"
-        }
-    );
+    println!("credential: {}", credential_state(profile));
     if profile.settings.is_empty() {
         println!("settings: none");
     } else {

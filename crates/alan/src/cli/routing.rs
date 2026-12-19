@@ -26,6 +26,24 @@ pub enum AccountAction {
         /// Make this the default generation account
         #[arg(long)]
         default: bool,
+        /// `custom`: wire protocol (openai_chat, openai_responses, anthropic_messages, gemini_generate_content)
+        #[arg(long)]
+        protocol: Option<String>,
+        /// `custom`: endpoint base URL
+        #[arg(long = "base-url")]
+        base_url: Option<String>,
+        /// `custom`: default model id
+        #[arg(long)]
+        model: Option<String>,
+        /// `custom`: extra HTTP header `Key:Value` (repeatable; auth headers are rejected)
+        #[arg(long = "header")]
+        headers: Vec<String>,
+        /// `custom`: read the API key from the first line of stdin
+        #[arg(long = "api-key-stdin")]
+        api_key_stdin: bool,
+        /// `custom`: no API key (local OpenAI-compatible servers)
+        #[arg(long = "no-auth", conflicts_with = "api_key_stdin")]
+        no_auth: bool,
     },
     /// Remove an account and any unshared credential
     Remove { account_id: String },
@@ -147,8 +165,31 @@ pub async fn dispatch_account(action: AccountAction) -> Result<()> {
             label,
             settings,
             default,
+            protocol,
+            base_url,
+            model,
+            headers,
+            api_key_stdin,
+            no_auth,
         } => {
-            account::run_account_add(&provider, account, label, &settings, default).await?;
+            if provider.eq_ignore_ascii_case("custom") {
+                super::custom_endpoint::run_account_add_custom(
+                    super::custom_endpoint::AccountAddCustom {
+                        protocol,
+                        base_url,
+                        model,
+                        account,
+                        label,
+                        headers,
+                        api_key_stdin,
+                        no_auth,
+                        make_default: default,
+                    },
+                )
+                .await?;
+            } else {
+                account::run_account_add(&provider, account, label, &settings, default).await?;
+            }
         }
         AccountAction::Remove { account_id } => account::run_account_remove(&account_id)?,
         AccountAction::Login {

@@ -41,6 +41,7 @@ enum LoginProviderTarget {
     OpenAi,
     Preset(ApiKeyLoginPreset),
     Typesafe,
+    Custom,
 }
 
 impl LoginProviderTarget {
@@ -53,6 +54,7 @@ impl LoginProviderTarget {
             }
             "openai" | "openai_responses" => Ok(Self::OpenAi),
             "typesafe" | "jev" => Ok(Self::Typesafe),
+            "custom" => Ok(Self::Custom),
             other => ApiKeyLoginPreset::from_name(other)
                 .map(Self::Preset)
                 .with_context(|| {
@@ -72,6 +74,7 @@ fn login_provider_names() -> String {
         "vertex",
         "openai",
         "typesafe (jev)",
+        "custom",
     ]
     .into_iter()
     .chain(ApiKeyLoginPreset::ALL.map(|login| login.preset.as_str()))
@@ -114,6 +117,9 @@ pub async fn run_login(
             login_preset_command(login, profile_override.as_deref(), open_browser).await
         }
         LoginProviderTarget::Typesafe => login_typesafe_command(profile_override.as_deref()).await,
+        LoginProviderTarget::Custom => {
+            super::custom_endpoint::run_login_custom(profile_override.as_deref()).await
+        }
     }
 }
 
@@ -177,7 +183,11 @@ async fn prompt_provider_menu() -> Result<LoginProviderTarget> {
         "  {typesafe_choice}) typesafe (jev) - TypeSafe Jev API key{}",
         status(LlmProvider::TypesafeEvaluation)
     );
-    print!("Choice [1-{typesafe_choice}]: ");
+    let custom_choice = typesafe_choice + 1;
+    println!(
+        "  {custom_choice}) custom - Custom API Endpoint (OpenAI / Anthropic / Gemini protocol)"
+    );
+    print!("Choice [1-{custom_choice}]: ");
     io::stdout().flush()?;
     let mut choice = String::new();
     io::stdin().read_line(&mut choice)?;
@@ -189,6 +199,9 @@ async fn prompt_provider_menu() -> Result<LoginProviderTarget> {
         "4" => Ok(LoginProviderTarget::OpenAi),
         other if other.parse::<usize>().ok() == Some(typesafe_choice) => {
             Ok(LoginProviderTarget::Typesafe)
+        }
+        other if other.parse::<usize>().ok() == Some(custom_choice) => {
+            Ok(LoginProviderTarget::Custom)
         }
         other => {
             let preset = other
