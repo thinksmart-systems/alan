@@ -460,6 +460,7 @@ async fn run_memory_dream_budget_halt_leaves_store_and_watermark_untouched() {
         max_rollouts_per_pass: 5,
         max_total_input_chars: 10,
         max_llm_calls: 8,
+        ..DreamBudget::default()
     };
 
     let outcome = run_memory_dream_with_client(
@@ -788,6 +789,7 @@ async fn run_memory_dream_selects_bounded_prefix_instead_of_halting_on_aggregate
         max_rollouts_per_pass: 5,
         max_total_input_chars: 550,
         max_llm_calls: 8,
+        ..DreamBudget::default()
     };
     let outcome =
         run_memory_dream_with_client(&mut client, &memory_dir, &rollouts_dir, budget, &cancel)

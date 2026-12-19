@@ -22,6 +22,10 @@ pub struct MemoryConfig {
     /// Local-timezone morning alignment brief time (`"HH:MM"`, default `"09:00"`, or `"off"`).
     #[serde(default = "default_memory_brief_time")]
     pub brief_time: String,
+    /// Opt-in single-model blind A/B LLM judge for Dream reflection proposal gating
+    /// (default `false` so daily dreaming stays zero-extra-cost deterministic).
+    #[serde(default)]
+    pub dream_llm_eval_judge: bool,
 }
 
 fn default_memory_brief_time() -> String {
@@ -35,6 +39,7 @@ impl Default for MemoryConfig {
             store_dir: None,
             strict_store: true,
             brief_time: default_memory_brief_time(),
+            dream_llm_eval_judge: false,
         }
     }
 }
