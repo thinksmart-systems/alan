@@ -6,9 +6,11 @@ use nsh_core::prelude::*;
 use crate::components::*;
 use crate::state::Store;
 
+use super::custom_endpoint::{self, CustomEndpointForm};
 use super::{page_header, page_shell, pill_tag, section_head, status_pill};
 
 pub fn render(store: Store) -> View {
+    let custom_form = CustomEndpointForm::new();
     let connections = move || {
         store
             .routing
@@ -138,8 +140,15 @@ pub fn render(store: Store) -> View {
                 row()
                     .child(login("ChatGPT", "chatgpt"))
                     .child(login("OpenRouter", "openrouter"))
-                    .child(login("Vertex AI", "vertex")),
+                    .child(login("Vertex AI", "vertex"))
+                    .child(button("+ Custom Endpoint", Tone::Plain, move || {
+                        custom_form.toggle()
+                    })),
             )
+            .child(when(
+                move || custom_form.open.get(),
+                move || custom_endpoint::render_card(store, custom_form),
+            ))
             .child(when(
                 move || store.cli_busy.get(),
                 || small("Waiting for Alan…"),
@@ -151,7 +160,16 @@ pub fn render(store: Store) -> View {
     )
 }
 
-fn parsed_profile_row(line: &str) -> View {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedProfileRow {
+    name: String,
+    subtitle: String,
+    driver: Option<String>,
+    is_default: bool,
+    cred_state: Option<(&'static str, bool)>,
+}
+
+fn parse_profile_row(line: &str) -> ParsedProfileRow {
     let parts: Vec<&str> = line
         .split('|')
         .map(str::trim)
@@ -160,6 +178,8 @@ fn parsed_profile_row(line: &str) -> View {
     let name = parts.first().copied().unwrap_or(line).to_string();
     let mut is_default = false;
     let mut cred_state: Option<(&'static str, bool)> = None;
+    let mut driver: Option<String> = None;
+    let mut endpoint: Option<&str> = None;
     let mut details = Vec::new();
     for part in parts.iter().skip(1) {
         if *part == "default" {
@@ -168,12 +188,39 @@ fn parsed_profile_row(line: &str) -> View {
             cred_state = Some(("configured", true));
         } else if *part == "credential=unset" {
             cred_state = Some(("unset", false));
+        } else if *part == "credential=none" {
+            cred_state = Some(("no auth", true));
+        } else if let Some(v) = part.strip_prefix("driver=") {
+            if !v.is_empty() {
+                driver = Some(v.to_string());
+            }
+        } else if let Some(v) = part.strip_prefix("endpoint=") {
+            if !v.is_empty() {
+                endpoint = Some(v);
+            }
         } else {
             details.push(part.strip_prefix("provider=").unwrap_or(part));
         }
     }
-    let subtitle = details.join(" · ");
-    let has_subtitle = !subtitle.is_empty();
+    if let Some(ep) = endpoint {
+        details.push(ep);
+    }
+    ParsedProfileRow {
+        name,
+        subtitle: details.join(" · "),
+        driver,
+        is_default,
+        cred_state,
+    }
+}
+
+fn parsed_profile_row(line: &str) -> View {
+    let parsed = parse_profile_row(line);
+    let has_subtitle = !parsed.subtitle.is_empty();
+    let driver = parsed.driver;
+    let has_driver = driver.is_some();
+    let is_default = parsed.is_default;
+    let cred_state = parsed.cred_state;
 
     row()
         .py(px(12.0))
@@ -183,9 +230,16 @@ fn parsed_profile_row(line: &str) -> View {
                 .flex_1()
                 .min_w(px(0.0))
                 .gap(px(2.0))
-                .child(body(name).font_weight(FontWeight::MEDIUM))
-                .child(when(move || has_subtitle, move || path(subtitle.clone()))),
+                .child(body(parsed.name).font_weight(FontWeight::MEDIUM))
+                .child(when(
+                    move || has_subtitle,
+                    move || path(parsed.subtitle.clone()),
+                )),
         )
+        .child(when(
+            move || has_driver,
+            move || pill_tag(driver.clone().unwrap_or_default(), false),
+        ))
         .child(when(move || is_default, || pill_tag("default", true)))
         .child(when(
             move || cred_state.is_some(),
@@ -249,5 +303,32 @@ fn plain_or_piped_row(line: &str) -> View {
                 .min_w(px(0.0))
                 .child(mono(line.to_string()).text_size(px(12.0))),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_profile_row_with_driver_and_endpoint_metadata() {
+        let row = parse_profile_row(
+            "ollama | provider=custom | driver=openai_chat | endpoint=http://localhost:11434/v1 | default | credential=none",
+        );
+        assert_eq!(row.name, "ollama");
+        assert_eq!(row.driver.as_deref(), Some("openai_chat"));
+        assert_eq!(row.subtitle, "custom · http://localhost:11434/v1");
+        assert!(row.is_default);
+        assert_eq!(row.cred_state, Some(("no auth", true)));
+    }
+
+    #[test]
+    fn parses_standard_profile_row_without_driver_or_endpoint() {
+        let row = parse_profile_row("work-openai | provider=openai | credential=configured");
+        assert_eq!(row.name, "work-openai");
+        assert_eq!(row.driver, None);
+        assert_eq!(row.subtitle, "openai");
+        assert!(!row.is_default);
+        assert_eq!(row.cred_state, Some(("configured", true)));
     }
 }

@@ -1,6 +1,7 @@
 //! Full-page Settings (`⌘,`): General first (appearance, defaults for new
 //! projects, command line), then connections and extensions.
 
+mod custom_endpoint;
 mod general;
 mod mcp;
 pub(crate) mod memory;
