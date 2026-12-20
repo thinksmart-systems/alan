@@ -78,3 +78,5 @@ async fn prefix_opt_in_reuses_the_generation_session_and_definitions() {
         );
     }
 }
+
+mod horizon;

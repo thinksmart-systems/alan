@@ -22,6 +22,24 @@ The autonomy suite now covers Process-scoped effect deduplication and recovery
 governance. It does not emulate a host server, scheduled wakeup, remote client,
 or restart manager.
 
+## Local compaction experiments
+
+- [Long-horizon dispatch](../../scripts/harness/long_horizon.py) runs the same
+  100-job queue with full history, scheduled compaction and prefix reuse. Run
+  `python3 scripts/harness/long_horizon.py --seeds 3` for the offline control.
+  Use `--replay DIR` with the original seed count to rescore a trace directory.
+  Only `--live --max-calls N` uses Command Code with `COMMAND_CODE_API_KEY`.
+  Live runs accept 1–3 seeds sharing one explicit request budget (up to 630
+  times the seed count), with at most 512 output tokens per request.
+  Add `--require-handoffs` to fail if a treatment lacks a committed checkpoint
+  in its next request at jobs 17, 34, 51, 68 or 85. Old traces with counters
+  alone cannot establish exposure. Each window starts with its boundary job.
+  `post_handoff_sustained` covers jobs 17–100 after all five verified handoffs,
+  `sustained` checks actions from job 1, and `strict` also checks every reply.
+  Inspect meter coverage before interpreting differences.
+- [Chinese token calibration](../../scripts/harness/chinese_tokens.py) compares
+  text estimates with pinned tokenizer data. See the script for setup.
+
 ## Scenario contract
 
 Each fixture contains:
