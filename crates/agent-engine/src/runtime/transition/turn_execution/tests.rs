@@ -981,9 +981,9 @@ use support::*;
 mod process_fixture;
 use process_fixture::spawn_turn_test_parent;
 
-mod namespace_generation;
-
+mod evidence_roundtrip;
 mod host_mount_evidence;
+mod namespace_generation;
 mod turn_execution;
 
 mod confirmation;

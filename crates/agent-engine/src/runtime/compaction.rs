@@ -1,4 +1,5 @@
 mod context;
+mod evidence_index;
 mod pressure;
 mod runtime_inputs;
 
@@ -28,14 +29,17 @@ pub(crate) use self::context::{
     DEGRADED_COMPACTION_SUMMARY_MAX_CHARS, sanitize_tool_text_for_compaction,
 };
 use self::context::{
-    CompactionErrorClass, CompactionEvidencePointer, CompactionUsageSummary,
-    append_evidence_index_if_missing, build_prefix_preserving_compaction_request,
-    classify_compaction_error, collect_compaction_evidence_pointers, compaction_input_token_budget,
-    estimate_llm_messages_tokens, split_interaction_boundary,
+    CompactionErrorClass, CompactionUsageSummary, build_prefix_preserving_compaction_request,
+    classify_compaction_error, compaction_input_token_budget, estimate_llm_messages_tokens,
+    split_interaction_boundary,
 };
 pub(crate) use self::context::{
     build_degraded_compaction_summary, build_tool_free_llm_messages,
     sanitize_messages_for_compaction,
+};
+use self::evidence_index::{
+    CompactionEvidencePointer, append_evidence_index_if_missing,
+    collect_compaction_evidence_pointers,
 };
 use self::pressure::{CompactionPressure, evaluate_compaction_pressure};
 pub(crate) use self::runtime_inputs::{
@@ -57,7 +61,7 @@ enum CompactionGenerationOutcome {
         summary: String,
         retry_count: usize,
         usage: CompactionUsageSummary,
-        kv_cache_prefix_reused: bool,
+        prefix_request_used: bool,
     },
     Cancelled,
     Failed {
@@ -136,7 +140,7 @@ async fn roll_compaction_chunks(
                     summary,
                     retry_count: prior_retries + first_retries + retry_count,
                     usage,
-                    kv_cache_prefix_reused: false,
+                    prefix_request_used: false,
                 }
             }
             CompactionGenerationOutcome::Failed {
@@ -240,7 +244,7 @@ fn generate_compaction_summary_transactional<'a>(
                             summary: text,
                             retry_count: total_retries,
                             usage,
-                            kv_cache_prefix_reused: use_prefix_reuse,
+                            prefix_request_used: use_prefix_reuse,
                         });
                     }
                     (anyhow::anyhow!("compaction summary was empty"), true)
@@ -251,6 +255,7 @@ fn generate_compaction_summary_transactional<'a>(
                     {
                         return Err(err);
                     }
+                    usage.observe(None);
                     (err, false)
                 }
             };
@@ -775,7 +780,11 @@ where
     }
 
     let compaction_count = runtime.machine.compaction_count();
-    let evidence_pointers = collect_compaction_evidence_pointers(&to_summarize);
+    let evidence_pointers = collect_compaction_evidence_pointers(
+        &to_summarize,
+        runtime.machine.tape_summary(),
+        &runtime.memory.process_path,
+    );
     let sanitized_to_summarize = sanitize_messages_for_compaction(&to_summarize);
     let memory_flush_attempt_id = maybe_flush_memory_before_compaction(
         &mut runtime,
@@ -833,7 +842,7 @@ where
         )));
     }
 
-    let (summary, retry_count, compaction_usage, kv_cache_prefix_reused) =
+    let (summary, retry_count, compaction_usage, prefix_request_used) =
         match generate_compaction_summary_transactional(
             &mut runtime.generation,
             preamble,
@@ -850,8 +859,8 @@ where
                 summary,
                 retry_count,
                 usage,
-                kv_cache_prefix_reused,
-            } => (summary, retry_count, usage, kv_cache_prefix_reused),
+                prefix_request_used,
+            } => (summary, retry_count, usage, prefix_request_used),
             CompactionGenerationOutcome::Cancelled => {
                 return Ok(skipped_outcome(
                     request,
@@ -904,10 +913,10 @@ where
         input_prompt_tokens,
         output_prompt_tokens,
         retry_count,
-        kv_cache_prefix_reused,
+        prefix_request_used,
         compaction_usage_calls = compaction_usage.observed_calls,
         compaction_prompt_tokens = compaction_usage.prompt_tokens,
-        compaction_cached_prompt_tokens = compaction_usage.cached_prompt_tokens,
+        compaction_cached_prompt_tokens = compaction_usage.cached_tokens(),
         compaction_uncached_prompt_tokens = compaction_usage.uncached_prompt_tokens(),
         compaction_completion_tokens = compaction_usage.completion_tokens,
         "Compaction completed"

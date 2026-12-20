@@ -207,9 +207,10 @@ pub fn evaluate_compaction_retention(
         })
         .count();
 
+    let visible: BTreeSet<_> = crate::evidence::action_evidence_paths(&final_corpus).collect();
     let evidence_pointers_preserved = pre_compaction_evidence
         .iter()
-        .filter(|path| final_corpus.contains(path.as_str()))
+        .filter(|path| visible.contains(path.as_str()))
         .count();
 
     CompactionRetentionReport {
@@ -353,7 +354,7 @@ fn collect_evidence_paths_from_messages(messages: &[Message]) -> Vec<String> {
                         && let Some(reference) = projection.reference
                     {
                         let trimmed = reference.path.trim();
-                        if !trimmed.is_empty() {
+                        if crate::evidence::action_evidence_owner(trimmed).is_some() {
                             paths.insert(trimmed.to_string());
                         }
                     }
@@ -423,7 +424,7 @@ mod tests {
                 "stderr": "error[E0308]: mismatched types in crates/agent-engine/src/tape.rs"
             }),
             Some(NamespaceEvidenceReference {
-                path: "/agent/root/actions/act-42/output.txt".to_string(),
+                path: "/agent/1/actions/act-42/output".to_string(),
                 offset: Some(0),
                 length: Some(4096),
             }),
@@ -463,7 +464,7 @@ mod tests {
             ),
             RolloutItem::Compacted(CompactedItem {
                 retained_messages: Some(vec![Message::user("Summarize what failed.")]),
-                message: "## User Constraints & Corrections\n- Do NOT modify production code.\n\n[Evidence Index — recoverable via bounded namespace evidence read]\n- `/agent/root/actions/act-42/output.txt` (offset=0, length=4096) [exit_code=1]".to_string(),
+                message: "## User Constraints & Corrections\n- Do NOT modify production code.\n\n[Evidence Index — recoverable via bounded namespace evidence read]\n- `/agent/1/actions/act-42/output` (offset=0, length=4096) [exit_code=1]".to_string(),
                 ..CompactedItem::new("")
             }),
             record_msg(
@@ -472,7 +473,7 @@ mod tests {
                     parts: vec![
                         ContentPart::thinking("another private thought"),
                         ContentPart::text(
-                            "The build failed with E0308; full log is at /agent/root/actions/act-42/output.txt.",
+                            "The build failed with E0308; full log is at /agent/1/actions/act-42/output.",
                         ),
                     ],
                     tool_requests: Vec::new(),
@@ -501,7 +502,7 @@ mod tests {
             recovery_frame
                 .visible_evidence_paths
                 .iter()
-                .any(|p| p == "/agent/root/actions/act-42/output.txt")
+                .any(|p| p == "/agent/1/actions/act-42/output")
         );
         for msg in &recovery_frame.prefix_messages {
             assert!(!msg.text_content().contains("secret chain of thought"));

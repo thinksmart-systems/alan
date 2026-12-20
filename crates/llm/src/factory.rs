@@ -558,6 +558,7 @@ impl LlmProvider for DecisionsOnly {
 }
 
 fn create_adapter(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
+    #[cfg(any(feature = "provider-openai", feature = "provider-anthropic-adapter"))]
     let session_id_header = config.session_id_header.clone().or_else(|| {
         config
             .preset_driver

@@ -581,7 +581,7 @@ async fn compaction_appends_missing_namespace_evidence_index_deterministically()
             "stderr": "error[E0308]: mismatched types"
         }),
         Some(crate::evidence::NamespaceEvidenceReference {
-            path: "/agent/root/actions/act-99/output.txt".to_string(),
+            path: "/agent/1/actions/act-99/output".to_string(),
             offset: Some(0),
             length: Some(4096),
         }),
@@ -629,8 +629,8 @@ async fn compaction_appends_missing_namespace_evidence_index_deterministically()
     assert!(matches!(outcome, CompactionOutcome::Applied(_)));
     let summary = state.machine.tape_summary().expect("compacted summary");
     assert!(summary.contains("Do not modify production code."));
-    assert!(summary.contains(super::context::COMPACTION_EVIDENCE_INDEX_HEADER));
-    assert!(summary.contains("/agent/root/actions/act-99/output.txt"));
+    assert!(summary.contains(super::evidence_index::COMPACTION_EVIDENCE_INDEX_HEADER));
+    assert!(summary.contains("/agent/1/actions/act-99/output"));
     assert!(summary.contains("exit_code=1"));
 }
 
