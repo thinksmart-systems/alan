@@ -1,0 +1,15 @@
+{
+  "id": "compaction/retry_audit",
+  "category": "compaction",
+  "description": "Record retry after a transient failure.",
+  "blocking": true,
+  "command": "cargo test -p alan-agent-engine --lib runtime::transition::tests::test_compaction_retry_result_is_audited_after_transient_failure -- --exact",
+  "assertions": [
+    "CompactionResult is Retry",
+    "Attempt and compacted rollout agree on retry count"
+  ],
+  "kpi_tags": [
+    "retry_path",
+    "surface_consistency"
+  ]
+}

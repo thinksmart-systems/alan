@@ -1,0 +1,16 @@
+{
+  "id": "compaction/evidence_roundtrip",
+  "category": "compaction",
+  "description": "Recover retained action output after two compactions.",
+  "blocking": true,
+  "command": "cargo test -p alan-agent-engine --lib runtime::transition::turn_execution::tests::evidence_roundtrip::retained_action_can_be_read_after_repeated_compaction -- --exact",
+  "assertions": [
+    "The owner reads an exact marker outside the preview",
+    "Another owner cannot read the path",
+    "Offline evaluation counts one real reference and the required constraint after each compaction"
+  ],
+  "kpi_tags": [
+    "evidence_retention",
+    "constraint_retention"
+  ]
+}

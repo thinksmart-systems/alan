@@ -13,20 +13,8 @@ pub(crate) async fn read_action_evidence(
     offset: u64,
     length: u64,
 ) -> Result<Value> {
-    let parts = path.split('/').collect::<Vec<_>>();
     ensure!(
-        owner > 0
-            && parts.len() == 6
-            && parts[0].is_empty()
-            && parts[1] == "agent"
-            && parts[2] == owner.to_string()
-            && parts[3] == "actions"
-            && !parts[4].is_empty()
-            && parts[4].len() <= 64
-            && parts[4]
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            && parts[5] == "output",
+        crate::evidence::action_evidence_owner(path) == Some(owner),
         "Only the receiving Agent's concrete Action output path can be read"
     );
     ensure!(

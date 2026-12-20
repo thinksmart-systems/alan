@@ -1,13 +1,13 @@
 {
   "id": "compaction/failure_preserves_tape",
   "category": "compaction",
-  "description": "Validate compaction failure keeps tape state intact while still surfacing the failed attempt durably and externally.",
+  "description": "Validate a failed manual compaction below the hard threshold preserves the tape and warns the user.",
   "blocking": true,
-  "command": "cargo test -p alan-agent-engine --lib runtime::transition::tests::test_compaction_failure_without_fallback_escalates_warning_and_preserves_tape -- --exact",
+  "command": "cargo test -p alan-agent-engine --lib runtime::transition::tests::test_manual_compaction_failure_below_hard_threshold_preserves_tape -- --exact",
   "assertions": [
     "failed compaction emits CompactionResult::Failure",
     "failure path does not mutate tape or durable compacted summary state",
-    "failed attempt remains available in Agent Machine and rollout evidence"
+    "rollout records a failed attempt with tape_mutated false and no Compacted item"
   ],
   "kpi_tags": [
     "failure_path",

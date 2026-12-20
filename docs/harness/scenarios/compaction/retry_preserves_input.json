@@ -1,0 +1,14 @@
+{
+  "id": "compaction/retry_preserves_input",
+  "category": "compaction",
+  "description": "Retry empty summaries without deleting history.",
+  "blocking": true,
+  "command": "cargo test -p alan-agent-engine --lib runtime::compaction::tests::empty_summary_retries_preserving_all_messages_and_directive -- --exact",
+  "assertions": [
+    "Every retry keeps the first user constraint and directive"
+  ],
+  "kpi_tags": [
+    "retry_path",
+    "constraint_retention"
+  ]
+}

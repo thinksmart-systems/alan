@@ -80,7 +80,7 @@ async fn test_manual_compaction_records_audit_fields() {
 }
 
 #[tokio::test]
-async fn test_compaction_retry_result_is_audited_when_trimming_succeeds() {
+async fn test_compaction_retry_result_is_audited_after_transient_failure() {
     let temp_dir = TempDir::new_in(std::env::temp_dir()).unwrap();
     let config = Config::default();
     let mut machine =

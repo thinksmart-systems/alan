@@ -15,6 +15,27 @@ const MAX_EVIDENCE_PREVIEW_BYTES: usize = 8_000;
 const MAX_EVIDENCE_METADATA_VALUE_BYTES: usize = 512;
 pub(crate) const RETENTION_EXPIRED_RECORD_TYPE: &str = "evidence_retention_expired";
 
+/// Canonical path grammar shared by the reader, compaction and offline evaluation.
+/// A parsed path alone does not authorize a read.
+pub(crate) fn action_evidence_owner(path: &str) -> Option<u64> {
+    let (owner, action) = path.strip_prefix("/agent/")?.split_once("/actions/")?;
+    let pid = owner.parse::<u64>().ok()?;
+    let id = action.strip_suffix("/output")?;
+    (pid > 0
+        && owner == pid.to_string()
+        && (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+    .then_some(pid)
+}
+
+pub(crate) fn action_evidence_paths(text: &str) -> impl DoubleEndedIterator<Item = &str> {
+    text.split(|ch: char| ch.is_whitespace() || "`\"'(),[]{}<>".contains(ch))
+        .map(|word| word.trim_end_matches(['.', ':', '。', '，']))
+        .filter(|path| action_evidence_owner(path).is_some())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NamespaceEvidenceReference {
     pub path: String,

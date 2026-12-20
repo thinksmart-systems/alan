@@ -515,7 +515,8 @@ fn truncate_text_with_suffix(text: &str, max_chars: usize, suffix: &str) -> Stri
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CompactionUsageSummary {
     pub(super) prompt_tokens: u64,
-    pub(super) cached_prompt_tokens: u64,
+    cached_prompt_tokens: u64,
+    missing_cache_usage: bool,
     pub(super) completion_tokens: u64,
     pub(super) observed_calls: usize,
 }
@@ -523,18 +524,21 @@ pub(super) struct CompactionUsageSummary {
 impl CompactionUsageSummary {
     pub(super) fn observe(&mut self, usage: Option<&crate::llm::TokenUsage>) {
         let Some(usage) = usage else {
+            self.missing_cache_usage = true;
             return;
         };
         self.observed_calls += 1;
         self.prompt_tokens = self
             .prompt_tokens
             .saturating_add(u64::try_from(usage.prompt_tokens).unwrap_or(0));
-        self.cached_prompt_tokens = self.cached_prompt_tokens.saturating_add(
-            usage
-                .cached_prompt_tokens
-                .and_then(|v| u64::try_from(v).ok())
-                .unwrap_or(0),
-        );
+        if let Some(value) = usage
+            .cached_prompt_tokens
+            .filter(|v| (0..=usage.prompt_tokens).contains(v))
+        {
+            self.cached_prompt_tokens = self.cached_prompt_tokens.saturating_add(value as u64);
+        } else {
+            self.missing_cache_usage = true;
+        }
         self.completion_tokens = self
             .completion_tokens
             .saturating_add(u64::try_from(usage.completion_tokens).unwrap_or(0));
@@ -549,140 +553,17 @@ impl CompactionUsageSummary {
             .completion_tokens
             .saturating_add(other.completion_tokens);
         self.observed_calls = self.observed_calls.saturating_add(other.observed_calls);
+        self.missing_cache_usage |= other.missing_cache_usage;
     }
 
-    pub(super) fn uncached_prompt_tokens(&self) -> u64 {
-        self.prompt_tokens.saturating_sub(self.cached_prompt_tokens)
-    }
-}
-
-const MAX_COMPACTION_EVIDENCE_POINTERS: usize = 16;
-pub(crate) const COMPACTION_EVIDENCE_INDEX_HEADER: &str =
-    "[Evidence Index — recoverable via bounded namespace evidence read]";
-
-/// Bounded namespace evidence pointer extracted from compacted tool outputs so
-/// recovery paths survive compaction even if the summarization model omits them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CompactionEvidencePointer {
-    pub(crate) path: String,
-    pub(crate) offset: Option<u64>,
-    pub(crate) length: Option<u64>,
-    pub(crate) status_hint: Option<String>,
-}
-
-/// Extract deduplicated `NamespaceEvidenceReference` pointers from messages about
-/// to be compacted, keeping up to the most recent `MAX_COMPACTION_EVIDENCE_POINTERS`.
-pub(crate) fn collect_compaction_evidence_pointers(
-    messages: &[crate::tape::Message],
-) -> Vec<CompactionEvidencePointer> {
-    let mut ordered = Vec::new();
-    let mut seen_paths = std::collections::HashSet::new();
-
-    for message in messages.iter().rev() {
-        let crate::tape::Message::Tool { responses } = message else {
-            continue;
-        };
-        for response in responses.iter().rev() {
-            for part in response.content.iter().rev() {
-                let projection = match part {
-                    crate::tape::ContentPart::Structured { data } => {
-                        serde_json::from_value::<crate::evidence::EvidenceProjection>(data.clone())
-                            .ok()
-                    }
-                    crate::tape::ContentPart::Text { text } => {
-                        serde_json::from_str::<crate::evidence::EvidenceProjection>(text).ok()
-                    }
-                    _ => None,
-                };
-                let Some(projection) = projection else {
-                    continue;
-                };
-                if projection.record_type != "evidence_projection" {
-                    continue;
-                }
-                let Some(reference) = projection.reference else {
-                    continue;
-                };
-                let path = reference.path.trim().to_string();
-                if path.is_empty() || !seen_paths.insert(path.clone()) {
-                    continue;
-                }
-                let status_hint = format_evidence_status_hint(&projection.metadata);
-                ordered.push(CompactionEvidencePointer {
-                    path,
-                    offset: reference.offset,
-                    length: reference.length,
-                    status_hint,
-                });
-                if ordered.len() >= MAX_COMPACTION_EVIDENCE_POINTERS {
-                    ordered.reverse();
-                    return ordered;
-                }
-            }
-        }
+    pub(super) fn cached_tokens(&self) -> Option<u64> {
+        (self.observed_calls > 0 && !self.missing_cache_usage).then_some(self.cached_prompt_tokens)
     }
 
-    ordered.reverse();
-    ordered
-}
-
-fn format_evidence_status_hint(
-    metadata: &serde_json::Map<String, serde_json::Value>,
-) -> Option<String> {
-    let mut tags = Vec::new();
-    if let Some(exit_code) = metadata.get("exit_code").and_then(|v| v.as_i64()) {
-        tags.push(format!("exit_code={exit_code}"));
+    pub(super) fn uncached_prompt_tokens(&self) -> Option<u64> {
+        self.cached_tokens()
+            .map(|cached| self.prompt_tokens.saturating_sub(cached))
     }
-    if let Some(status) = metadata.get("status").and_then(|v| v.as_str())
-        && !status.trim().is_empty()
-    {
-        tags.push(format!("status={}", status.trim()));
-    }
-    (!tags.is_empty()).then(|| tags.join(", "))
-}
-
-/// Append a deterministic read-only `[Evidence Index]` section for any evidence
-/// pointers not already mentioned verbatim in `summary`.
-pub(crate) fn append_evidence_index_if_missing(
-    mut summary: String,
-    pointers: &[CompactionEvidencePointer],
-) -> String {
-    let missing: Vec<&CompactionEvidencePointer> = pointers
-        .iter()
-        .filter(|pointer| !summary.contains(&pointer.path))
-        .collect();
-    if missing.is_empty() {
-        return summary;
-    }
-
-    if !summary.ends_with('\n') && !summary.is_empty() {
-        summary.push('\n');
-    }
-    if !summary.is_empty() {
-        summary.push('\n');
-    }
-    summary.push_str(COMPACTION_EVIDENCE_INDEX_HEADER);
-    for pointer in missing {
-        summary.push_str("\n- `");
-        summary.push_str(&pointer.path);
-        summary.push('`');
-        match (pointer.offset, pointer.length) {
-            (Some(offset), Some(length)) => {
-                summary.push_str(&format!(" (offset={offset}, length={length})"));
-            }
-            (Some(offset), None) => {
-                summary.push_str(&format!(" (offset={offset})"));
-            }
-            (None, Some(length)) => {
-                summary.push_str(&format!(" (length={length})"));
-            }
-            (None, None) => {}
-        }
-        if let Some(hint) = pointer.status_hint.as_deref() {
-            summary.push_str(&format!(" [{hint}]"));
-        }
-    }
-    summary
 }
 
 /// Estimate total tokens for a projected LLM message list (used to decide when
@@ -856,7 +737,7 @@ mod tests {
     #[test]
     fn compaction_usage_summary_accumulates_and_computes_uncached_tokens() {
         let mut summary = CompactionUsageSummary::default();
-        summary.observe(None);
+
         summary.observe(Some(&crate::llm::TokenUsage {
             prompt_tokens: 1_000,
             cached_prompt_tokens: Some(750),
@@ -864,6 +745,7 @@ mod tests {
             total_tokens: 1_120,
             ..Default::default()
         }));
+        assert_eq!(summary.uncached_prompt_tokens(), Some(250));
         let mut second = CompactionUsageSummary::default();
         second.observe(Some(&crate::llm::TokenUsage {
             prompt_tokens: 600,
@@ -877,72 +759,29 @@ mod tests {
         assert_eq!(summary.observed_calls, 2);
         assert_eq!(summary.prompt_tokens, 1_600);
         assert_eq!(summary.cached_prompt_tokens, 750);
-        assert_eq!(summary.uncached_prompt_tokens(), 850);
+        assert_eq!(summary.cached_tokens(), None);
+        assert_eq!(summary.uncached_prompt_tokens(), None);
         assert_eq!(summary.completion_tokens, 200);
     }
 
     #[test]
-    fn collect_and_append_evidence_index_preserves_missing_pointers_without_duplication() {
-        let projection_a = crate::evidence::project_evidence_payload(
-            &json!({"success": false, "exit_code": 1, "stderr": "compile failed"}),
-            Some(crate::evidence::NamespaceEvidenceReference {
-                path: "/agent/root/actions/act-1/output.txt".to_string(),
-                offset: Some(0),
-                length: Some(4096),
-            }),
-            Vec::new(),
-            None,
-        );
-        let projection_b = crate::evidence::project_evidence_payload(
-            &json!({"status": "ok", "stdout": "test log"}),
-            Some(crate::evidence::NamespaceEvidenceReference {
-                path: "/agent/root/actions/act-2/output.txt".to_string(),
-                offset: None,
-                length: Some(1024),
-            }),
-            Vec::new(),
-            None,
-        );
-        let messages = vec![
-            Message::Tool {
-                responses: vec![crate::tape::ToolResponse {
-                    id: "call_1".to_string(),
-                    content: vec![ContentPart::Structured { data: projection_a }],
-                }],
-            },
-            Message::Tool {
-                responses: vec![crate::tape::ToolResponse {
-                    id: "call_2".to_string(),
-                    content: vec![ContentPart::Text {
-                        text: projection_b.to_string(),
-                    }],
-                }],
-            },
-        ];
-
-        let pointers = collect_compaction_evidence_pointers(&messages);
-        assert_eq!(pointers.len(), 2);
-        assert_eq!(pointers[0].path, "/agent/root/actions/act-1/output.txt");
-        assert_eq!(pointers[1].path, "/agent/root/actions/act-2/output.txt");
-
-        // Model remembered act-1 but omitted act-2: only act-2 should be appended.
-        let summary = append_evidence_index_if_missing(
-            "## Key Evidence Pointers\n- `/agent/root/actions/act-1/output.txt`".to_string(),
-            &pointers,
-        );
-        assert!(summary.contains(COMPACTION_EVIDENCE_INDEX_HEADER));
-        assert_eq!(
-            summary
-                .matches("/agent/root/actions/act-1/output.txt")
-                .count(),
-            1
-        );
-        assert_eq!(
-            summary
-                .matches("/agent/root/actions/act-2/output.txt")
-                .count(),
-            1
-        );
-        assert!(summary.contains("(length=1024) [status=ok]"));
+    fn cache_telemetry_distinguishes_zero_from_incomplete_or_invalid_usage() {
+        let mut summary = CompactionUsageSummary::default();
+        let usage = crate::llm::TokenUsage {
+            prompt_tokens: 40,
+            cached_prompt_tokens: Some(0),
+            ..Default::default()
+        };
+        summary.observe(Some(&usage));
+        assert_eq!(summary.cached_tokens(), Some(0));
+        assert_eq!(summary.uncached_prompt_tokens(), Some(40));
+        let mut invalid = summary;
+        invalid.observe(Some(&crate::llm::TokenUsage {
+            cached_prompt_tokens: Some(41),
+            ..usage
+        }));
+        assert_eq!(invalid.cached_tokens(), None);
+        summary.observe(None);
+        assert_eq!(summary.uncached_prompt_tokens(), None);
     }
 }
