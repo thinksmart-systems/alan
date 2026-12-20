@@ -144,12 +144,14 @@ impl LlmProvider for Probe {
             trace.calls.push(entry);
             trace.calls.len() - 1
         };
+        // Verify the engine bound for every attempt, including offline summaries.
+        // A probe-side clamp would conceal production regressions.
+        anyhow::ensure!(matches!(req.max_tokens, Some(1..=512)), "unbounded request");
         let response = if let Some(provider) = &mut self.live {
             anyhow::ensure!(
                 !prompt.contains("/Users/") && !prompt.contains("/private/"),
                 "host path"
             );
-            anyhow::ensure!(matches!(req.max_tokens, Some(1..=512)), "unbounded request");
             req.extra_params.clear();
             req.temperature = Some(0.0);
             // Keep cache affinity within an arm, never across arms.
