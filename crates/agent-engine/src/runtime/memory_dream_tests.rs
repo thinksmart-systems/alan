@@ -980,3 +980,16 @@ fn dismiss_morning_brief_serializes_with_dream_lock() {
     assert!(final_state.pending_brief.is_none());
     assert!(final_state.last_brief_local_date.is_some());
 }
+
+#[test]
+fn dream_error_records_scrubbed_diagnostic_and_clears_on_commit() {
+    let mut state = DreamState::default();
+    state.record_dream_error(Utc::now(), "failed with sk-ant-secret1234567890 token");
+    assert!(state.last_dream_at.is_none());
+    let err = state.last_dream_error.as_deref().unwrap_or("");
+    assert!(!err.contains("sk-ant-secret1234567890"), "{err}");
+    assert!(state.last_dream_error_at.is_some());
+    state.record_committed_dream(Utc::now(), &["r-ok".to_string()], vec![], vec![], vec![]);
+    assert!(state.last_dream_error.is_none());
+    assert!(state.last_dream_error_at.is_none());
+}

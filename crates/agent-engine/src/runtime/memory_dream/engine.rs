@@ -34,8 +34,8 @@ use super::{
 pub const MEMORY_INDEX_FILENAME: &str = "_index.md";
 
 const MAX_ORGANIZED_FILE_BYTES: usize = 102_400; // 100 KiB
-const MAX_ANALYZE_OUTPUT_TOKENS: i32 = 2048;
-const MAX_ORGANIZE_OUTPUT_TOKENS: i32 = 4096;
+const MAX_ANALYZE_OUTPUT_TOKENS: i32 = 16384;
+const MAX_ORGANIZE_OUTPUT_TOKENS: i32 = 32768;
 
 /// Deferred job enqueued into `DeferredRuntimeAction` for opportunistic dreaming.
 #[derive(Debug, Clone)]
@@ -133,6 +133,7 @@ pub(in crate::runtime) async fn run_deferred_dream_action(
         Ok(_) => DeferredRuntimeActionExit::Completed,
         Err(_) if cancel.is_cancelled() => DeferredRuntimeActionExit::Cancelled,
         Err(err) => {
+            super::record_dream_failure_best_effort(&job.memory_dir, &format!("{err:#}"));
             tracing::warn!(
                 error = %err,
                 context = job.warning_context,
@@ -409,7 +410,7 @@ fn select_bounded_batch(
     if analyze_calls_left > 0 {
         for item in inbox {
             let chars = item.content.chars().count();
-            if used + chars <= max_chars {
+            if selected_inbox.len() < 5 && used + chars <= max_chars {
                 used += chars;
                 selected_inbox.push(item);
             }
@@ -562,6 +563,15 @@ fn parse_json_payload<T: for<'de> Deserialize<'de>>(raw: &str) -> Result<T> {
         .and_then(|s| s.strip_suffix("```"))
         .map(str::trim)
         .unwrap_or(trimmed);
+    if let Ok(parsed) = serde_json::from_str::<T>(stripped) {
+        return Ok(parsed);
+    }
+    if let (Some(start), Some(end)) = (stripped.find('{'), stripped.rfind('}'))
+        && start < end
+    {
+        return serde_json::from_str::<T>(&stripped[start..=end])
+            .context("invalid JSON response from dreaming model");
+    }
     serde_json::from_str::<T>(stripped).context("invalid JSON response from dreaming model")
 }
 

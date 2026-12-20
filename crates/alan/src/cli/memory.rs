@@ -217,6 +217,10 @@ pub struct MemoryDreamInspectReport {
     pub last_dream_at: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub last_commit_revisions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_dream_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_dream_error_at: Option<String>,
 }
 
 /// Execute `alan memory ...` against the current installation's System Store.
@@ -891,6 +895,8 @@ async fn run_dream_inspect(
         pending_inbox_items: pending_inbox,
         last_dream_at: state.last_dream_at,
         last_commit_revisions: state.last_commit_revisions,
+        last_dream_error: state.last_dream_error,
+        last_dream_error_at: state.last_dream_error_at,
     };
 
     if json {
@@ -898,13 +904,17 @@ async fn run_dream_inspect(
     }
 
     let mode = if dry_run { "dry-run" } else { "status" };
-    Ok(format!(
+    let mut out = format!(
         "memory dream ({mode}) [{}]: unconsolidated_rollouts={} pending_inbox={} should_trigger={}\n",
         report.domain,
         report.unconsolidated_rollouts,
         report.pending_inbox_items,
         report.should_trigger
-    ))
+    );
+    if let Some(err) = &report.last_dream_error {
+        out.push_str(&format!("  last_error: {err}\n"));
+    }
+    Ok(out)
 }
 
 fn count_observed_inbox_files(domain_dir: &Path) -> usize {
