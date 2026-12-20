@@ -152,18 +152,9 @@ pub(crate) struct CompactionSettings {
 }
 
 impl CompactionSettings {
-    pub(crate) fn with_generation_limits(
-        mut self,
-        limit: u32,
-        provider: &str,
-        model: &str,
-    ) -> Self {
+    pub(crate) fn with_generation_limits(mut self, limit: u32, supports_no_thinking: bool) -> Self {
         self.max_output_tokens = limit.min(super::COMPACTION_MAX_TOKENS as u32) as i32;
-        self.supports_no_thinking = provider == "openai_chat_completions_compatible"
-            && matches!(
-                model,
-                "deepseek/deepseek-v4.1-flash" | "deepseek-v4.1-flash"
-            );
+        self.supports_no_thinking = supports_no_thinking;
         self
     }
 

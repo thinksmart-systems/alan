@@ -219,7 +219,10 @@ pub(super) fn compaction_runtime(
         state.runtime_config.compaction_soft_trigger_ratio,
         state.runtime_config.compaction_hard_trigger_ratio,
     )
-    .with_generation_limits(state.runtime_config.max_tokens, &provider, &model);
+    .with_generation_limits(
+        state.runtime_config.max_tokens,
+        alan_llm::supports_non_reasoning_checkpoint(&provider, &model),
+    );
     let memory = super::compaction::CompactionMemory::new(
         state.core_config.memory.enabled,
         state.core_config.memory.store_dir.clone(),

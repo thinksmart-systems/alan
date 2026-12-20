@@ -53,7 +53,7 @@ fn token_trigger_threshold(context_window_tokens: usize, ratio: f32) -> usize {
     }
 }
 
-/// Delay elective compaction for long Chinese inputs on the measured tokenizer.
+/// Apply adapter calibration exclusively to elective pre-turn compaction.
 /// Only discount the pending text, never measured history, tool JSON or definitions.
 /// Keep the original hard trigger, generation limits and window checks intact.
 pub(crate) fn pre_turn_pressure_tokens(
@@ -63,24 +63,13 @@ pub(crate) fn pre_turn_pressure_tokens(
     model: &str,
     pending: Option<&[crate::tape::ContentPart]>,
 ) -> usize {
-    if !matches!(
-        model,
-        "deepseek/deepseek-v4.1-flash" | "deepseek-v4.1-flash"
-    ) || estimate >= token_trigger_threshold(window as usize, hard_ratio.clamp(0.0, 1.0))
-    {
+    if estimate >= token_trigger_threshold(window as usize, hard_ratio.clamp(0.0, 1.0)) {
         return estimate;
     }
     let mut adjusted = estimate;
     for part in pending.unwrap_or_default() {
-        if let crate::tape::ContentPart::Text { text } = part
-            && text.len() >= 128 * 3
-        {
-            let han = text.chars().filter(|ch| ('一'..='鿿').contains(ch)).count();
-            if han >= 128 && han * 10 >= text.chars().count() * 3 {
-                // 10/8 -> 7/8 tokens per Han character. Reproduce with
-                // scripts/harness/chinese_tokens.py. Round the discount down.
-                adjusted = adjusted.saturating_sub(han * 3 / 8);
-            }
+        if let crate::tape::ContentPart::Text { text } = part {
+            adjusted = adjusted.saturating_sub(alan_llm::elective_text_token_discount(model, text));
         }
     }
     adjusted

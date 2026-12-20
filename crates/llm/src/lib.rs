@@ -116,7 +116,9 @@ pub use openai_responses::{OpenAiResponsesClient, OpenAiResponsesTransport};
 #[cfg(feature = "provider-openrouter")]
 pub use openrouter::OpenRouterClient;
 pub use provider::{LlmProvider, ProviderModel, SharedLlmProvider};
-pub use provider_meta::ReasoningEffortMap;
+pub use provider_meta::{
+    ReasoningEffortMap, elective_text_token_discount, supports_non_reasoning_checkpoint,
+};
 #[cfg(any(
     feature = "provider-openai",
     feature = "provider-vertex",

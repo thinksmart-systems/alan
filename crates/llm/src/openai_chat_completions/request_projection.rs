@@ -298,10 +298,8 @@ pub(super) fn build_chat_completions_request_for_model(
     let (tools, tool_choice) = convert_tools_for_openai_chat_completions(request_tools);
     let mut reasoning_effort = build_reasoning_effort(reasoning.effort, &mut extra_params);
     // DeepSeek chat uses a separate switch, not an effort level, to disable thinking.
-    if matches!(
-        model.as_str(),
-        "deepseek/deepseek-v4.1-flash" | "deepseek-v4.1-flash"
-    ) && reasoning_effort.as_deref() == Some("none")
+    if crate::provider_meta::is_deepseek_v41_flash(&model)
+        && reasoning_effort.as_deref() == Some("none")
     {
         reasoning_effort = None;
         extra_params
