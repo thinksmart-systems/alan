@@ -16,6 +16,34 @@ pub(super) struct TimedCompactionResult {
     pub(super) timed_out: bool,
 }
 
+pub(super) async fn bounded_output_tokens<E, F>(
+    window: u32,
+    input: usize,
+    limit: u32,
+    emit: &mut E,
+) -> Result<u32>
+where
+    E: FnMut(Event) -> F,
+    F: std::future::Future<Output = ()>,
+{
+    if window == 0 {
+        return Ok(limit);
+    }
+    let remaining = (window as usize).saturating_sub(input);
+    if remaining > 0 {
+        return Ok(limit.min(remaining as u32));
+    }
+    let message = format!(
+        "stream_error:context_length_exceeded: Estimated input ({input} tokens) fills the active context window ({window}). Shorten the input, try /compact or select a larger model."
+    );
+    emit(Event::Error {
+        message: message.clone(),
+        recoverable: true,
+    })
+    .await;
+    anyhow::bail!(message)
+}
+
 pub(super) fn estimate_runtime_system_instruction_tokens(instruction: &str) -> usize {
     crate::tape::estimate_text_tokens(instruction).saturating_add(1)
 }

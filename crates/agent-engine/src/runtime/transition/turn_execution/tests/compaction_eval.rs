@@ -12,11 +12,14 @@ fn recorder(requests: &Arc<Mutex<Vec<GenerationRequest>>>) -> NamedRecordingStre
 async fn oversized_input_stops_before_generation() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let mut state = create_test_state_with_provider(recorder(&requests));
-    state.runtime_config.context_window_tokens = 512;
+    state.runtime_config.context_window_tokens = 4096;
+    state.machine.add_user_message("Preserve this task.");
+    state.machine.add_assistant_message("Task accepted.", None);
+    let before = state.machine.messages().to_vec();
     state
         .prompt_cache
         .set_system_prompt_mode(crate::SystemPromptMode::Replace {
-            prompt: "system ".repeat(500),
+            prompt: "system ".repeat(2500),
         });
     let err = run_turn_with_cancel(
         &mut state,
@@ -29,7 +32,12 @@ async fn oversized_input_stops_before_generation() {
     .await
     .unwrap_err();
     assert!(err.to_string().contains("active context window"), "{err}");
-    assert!(requests.lock().unwrap().is_empty());
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "no reason to compact when fixed overhead alone cannot fit"
+    );
+    assert_eq!(state.machine.messages(), before);
+    assert!(state.machine.tape_summary().is_none());
 }
 
 #[tokio::test]

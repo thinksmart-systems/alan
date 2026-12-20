@@ -39,7 +39,7 @@ pub use response_schema::validate_response_schema;
 
 use live_stream::{LiveTurnStream, guardrail_probe};
 use mid_turn_compaction::{
-    COMPACTION_TIMEOUT_SECS, estimate_pending_turn_prompt_tokens,
+    COMPACTION_TIMEOUT_SECS, bounded_output_tokens, estimate_pending_turn_prompt_tokens,
     estimate_request_prompt_overhead_tokens, maybe_compact_context_with_turn_timeout,
     maybe_compact_mid_turn_if_needed, should_skip_auto_compaction_for_responses_continuation,
 };
@@ -307,6 +307,18 @@ where
             Some(active_response_schema.as_ref()),
             additional_prompt_tokens,
         );
+        // A summary cannot reduce the incoming task or its fixed definitions.
+        // Avoid rewriting prior turns for an impossible request. Honor a fitting
+        // provider measurement even when local definition estimates run high.
+        if calibrated_prompt_tokens >= context_window_tokens as usize {
+            bounded_output_tokens(
+                context_window_tokens,
+                additional_prompt_tokens,
+                state.runtime_config.max_tokens,
+                emit,
+            )
+            .await?;
+        }
         let mut compaction_request = CompactionRequest::automatic_pre_turn()
             .with_additional_prompt_tokens(additional_prompt_tokens)
             .with_calibrated_prompt_tokens(calibrated_prompt_tokens);
@@ -516,23 +528,13 @@ where
         }
         // Check the actual next turn again after compaction, including retained
         // history, summary, evidence, current definitions and trailing instructions.
-        let mut output_limit = state.runtime_config.max_tokens;
-        if context_window_tokens != 0 {
-            let remaining =
-                (context_window_tokens as usize).saturating_sub(estimated_prompt_tokens);
-            if remaining == 0 {
-                let message = format!(
-                    "stream_error:context_length_exceeded: Estimated input ({estimated_prompt_tokens} tokens) fills the active context window ({context_window_tokens}). Try /compact, shorten the input or select a larger model."
-                );
-                emit(Event::Error {
-                    message: message.clone(),
-                    recoverable: true,
-                })
-                .await;
-                anyhow::bail!(message);
-            }
-            output_limit = output_limit.min(remaining as u32);
-        }
+        let output_limit = bounded_output_tokens(
+            context_window_tokens,
+            estimated_prompt_tokens,
+            state.runtime_config.max_tokens,
+            emit,
+        )
+        .await?;
         let mut request = build_generation_request(
             Some(system_prompt.clone()),
             llm_messages,
