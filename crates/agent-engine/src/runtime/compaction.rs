@@ -27,9 +27,9 @@ pub(crate) use self::context::{
     DEGRADED_COMPACTION_SUMMARY_MAX_CHARS, sanitize_tool_text_for_compaction,
 };
 use self::context::{
-    CompactionErrorClass, CompactionUsageSummary, build_prefix_preserving_compaction_request,
-    classify_compaction_error, compaction_input_token_budget, estimate_llm_messages_tokens,
-    split_interaction_boundary,
+    CompactionErrorClass, CompactionUsageSummary, apply_tape_compaction,
+    build_prefix_preserving_compaction_request, classify_compaction_error,
+    compaction_input_token_budget, estimate_llm_messages_tokens, split_interaction_boundary,
 };
 pub(crate) use self::context::{
     build_degraded_compaction_summary, build_tool_free_llm_messages, prompt_definition_tokens,
@@ -603,7 +603,7 @@ where
         .await;
 
         let retention_start = machine.compaction_retention_start(keep_last);
-        apply_tape_compaction(machine, &summary, keep_last, retention_start);
+        let summary = apply_tape_compaction(machine, summary, keep_last, retention_start);
         machine.clear_responses_continuation("compaction");
         let output_prompt_tokens = machine
             .estimated_prompt_tokens()
@@ -699,16 +699,6 @@ where
     record_and_emit_compaction_attempt(machine, agent_files, emit, attempt, None).await;
 
     Ok(failed_outcome(request, input_prompt_tokens, retry_count))
-}
-
-fn apply_tape_compaction(
-    machine: &mut AgentMachine,
-    summary: &str,
-    keep_last: usize,
-    retention_start: usize,
-) {
-    machine.compact_tape(summary.to_string(), keep_last);
-    machine.note_tape_compaction(retention_start);
 }
 
 pub(crate) async fn maybe_compact_context_for_request<E, F>(
@@ -913,7 +903,7 @@ where
     let success_result = compaction_success_result(retry_count);
     let reference_context_revision = runtime.machine.context_revision();
     let attempt_id = uuid::Uuid::new_v4().to_string();
-    apply_tape_compaction(&mut *runtime.machine, &summary, keep_last, retention_start);
+    let summary = apply_tape_compaction(runtime.machine, summary, keep_last, retention_start);
     runtime.machine.clear_responses_continuation("compaction");
     let output_prompt_tokens = runtime
         .machine

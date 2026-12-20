@@ -52,7 +52,7 @@ Merge any prior checkpoint into the current state. Use the user's language. Omit
 ## Confirmed Decisions
 ## Open Tasks
 ## Key Evidence Pointers
-Preserve exact prohibitions, conditional rules (including defaults), latest corrections, and identifiers or values needed later. Keep the original wording of triggers and required replies. Record completed effects once as ranges or counts so they will not be repeated. Keep exact evidence paths. No transcript, examples, speculation, or commentary.
+Keep standing rules separate from current values. Preserve exact prohibitions, conditions, defaults, latest user changes and identifiers needed later. A past action is not a rule. Do not copy the historical user list. Keep the original wording of triggers and required replies. Record completed effects once as ranges or counts so they will not be repeated. Keep exact evidence paths. No transcript, examples, speculation, or commentary.
 "#;
 
 /// Memory-flush prompt for persisting durable context before automatic compaction.
