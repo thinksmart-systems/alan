@@ -321,7 +321,13 @@ where
         }
         let mut compaction_request = CompactionRequest::automatic_pre_turn()
             .with_additional_prompt_tokens(additional_prompt_tokens)
-            .with_calibrated_prompt_tokens(calibrated_prompt_tokens);
+            .with_calibrated_prompt_tokens(crate::runtime::compaction::pre_turn_pressure_tokens(
+                calibrated_prompt_tokens,
+                context_window_tokens,
+                state.runtime_config.compaction_hard_trigger_ratio,
+                &model,
+                user_input_for_skills.as_deref(),
+            ));
         if state.runtime_config.compaction_preserve_kv_cache_prefix
             && active_response_schema.is_none()
         {

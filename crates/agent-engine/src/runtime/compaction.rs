@@ -39,6 +39,7 @@ use self::evidence_index::{
     CompactionEvidencePointer, append_evidence_index_if_missing,
     collect_compaction_evidence_pointers,
 };
+pub(crate) use self::pressure::pre_turn_pressure_tokens;
 use self::pressure::{CompactionPressure, evaluate_compaction_pressure};
 pub(crate) use self::runtime_inputs::{
     CompactionMemory, CompactionPrefixReuse, CompactionRequest, CompactionRuntime,
