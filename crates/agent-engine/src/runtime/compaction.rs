@@ -51,10 +51,7 @@ use self::runtime_inputs::{
 };
 
 const COMPACTION_MAX_TOKENS: i32 = 8_192;
-const COMPACTION_TRAILING_DIRECTIVE: &str =
-    "Summarize the conversation above into a concise checkpoint handoff.";
-
-const MAX_EMPTY_SUMMARY_RETRIES: usize = 2;
+const MAX_INVALID_SUMMARY_RETRIES: usize = 2;
 const MAX_TRANSIENT_RETRIES: usize = 2;
 const MAX_ROLLING_SPLIT_DEPTH: usize = 3;
 
@@ -82,7 +79,7 @@ async fn roll_compaction_chunks(
     focus: Option<&str>,
     first_half: &[Message],
     second_half: &[Message],
-    context_window_tokens: u32,
+    settings: CompactionSettings,
     cancel: &CancellationToken,
     depth: usize,
     prior_retries: usize,
@@ -94,7 +91,7 @@ async fn roll_compaction_chunks(
             preamble,
             focus,
             first_half,
-            context_window_tokens,
+            settings,
             None,
             cancel,
             depth + 1,
@@ -124,7 +121,7 @@ async fn roll_compaction_chunks(
             second_preamble,
             focus,
             second_half,
-            context_window_tokens,
+            settings,
             None,
             cancel,
             depth + 1,
@@ -166,7 +163,7 @@ fn generate_compaction_summary_transactional<'a>(
     preamble: Vec<crate::llm::Message>,
     focus: Option<&'a str>,
     sanitized: &'a [Message],
-    context_window_tokens: u32,
+    settings: CompactionSettings,
     prefix_reuse: Option<&'a CompactionPrefixReuse>,
     cancel: &'a CancellationToken,
     depth: usize,
@@ -174,15 +171,14 @@ fn generate_compaction_summary_transactional<'a>(
     Box<dyn std::future::Future<Output = Result<CompactionGenerationOutcome>> + Send + 'a>,
 > {
     Box::pin(async move {
-        let llm_messages = build_tool_free_llm_messages(
-            preamble.clone(),
-            sanitized,
-            COMPACTION_TRAILING_DIRECTIVE,
-        );
+        let context_window_tokens = settings.context_window_tokens;
+        let limit = settings.max_output_tokens;
+        let directive = CompactionSettings::directive(limit, 0);
+        let llm_messages = build_tool_free_llm_messages(preamble.clone(), sanitized, &directive);
 
         let compact_input = estimate_llm_messages_tokens(&llm_messages)
             + prompt_definition_tokens(prompts::COMPACT_PROMPT, &[], None);
-        let ceiling = compaction_input_token_budget(context_window_tokens, COMPACTION_MAX_TOKENS);
+        let ceiling = compaction_input_token_budget(context_window_tokens, limit);
         if depth < MAX_ROLLING_SPLIT_DEPTH
             && let Some(input_budget) = ceiling
             && compact_input > input_budget
@@ -202,7 +198,7 @@ fn generate_compaction_summary_transactional<'a>(
                 focus,
                 first_half,
                 second_half,
-                context_window_tokens,
+                settings,
                 cancel,
                 depth,
                 0,
@@ -214,6 +210,7 @@ fn generate_compaction_summary_transactional<'a>(
         let (mut empty_retries, mut transient_retries, mut total_retries) =
             (0usize, 0usize, 0usize);
         let mut usage = CompactionUsageSummary::default();
+        let mut truncations = 0;
 
         loop {
             let mut req = build_generation_request(
@@ -221,7 +218,7 @@ fn generate_compaction_summary_transactional<'a>(
                 llm_messages.clone(),
                 Vec::new(),
                 Some(0.2),
-                Some(COMPACTION_MAX_TOKENS),
+                Some(limit),
             );
             let mut input = compact_input;
             let mut use_prefix_reuse = false;
@@ -233,7 +230,8 @@ fn generate_compaction_summary_transactional<'a>(
                     prefix,
                     preamble.clone(),
                     sanitized,
-                    COMPACTION_MAX_TOKENS,
+                    limit,
+                    &directive,
                 );
                 let cost = prompt_definition_tokens(&prefix.system_prompt, &prefix.tools, None)
                     + crate::tape::estimate_text_tokens(
@@ -245,16 +243,11 @@ fn generate_compaction_summary_transactional<'a>(
                     use_prefix_reuse = true;
                 }
             }
-            if context_window_tokens != 0 {
-                let remaining = (context_window_tokens as usize).saturating_sub(input);
-                if remaining == 0 {
-                    return Ok(CompactionGenerationOutcome::Failed {
-                        retry_count: total_retries,
-                        error_message:
-                            "No space for a summary without splitting a tool interaction".into(),
-                    });
-                }
-                req.max_tokens = Some(remaining.min(COMPACTION_MAX_TOKENS as usize) as i32);
+            if !settings.bound_request(&mut req, input, truncations, use_prefix_reuse) {
+                return Ok(CompactionGenerationOutcome::Failed {
+                    retry_count: total_retries,
+                    error_message: "No output budget for compaction".into(),
+                });
             }
             let (step_error, is_empty) = match generation
                 .generate_once_with_cancel(req, cancel, "Compaction cancelled")
@@ -263,10 +256,24 @@ fn generate_compaction_summary_transactional<'a>(
                 Ok(resp) => {
                     usage.observe(resp.usage.as_ref());
                     let text = resp.content.trim().to_string();
-                    if !text.is_empty()
-                        && resp.tool_calls.is_empty()
-                        && resp.finish_reason.as_deref() != Some("length")
-                    {
+                    if matches!(
+                        resp.finish_reason.as_deref(),
+                        Some("length" | "max_tokens" | "MAX_TOKENS")
+                    ) {
+                        if cancel.is_cancelled() {
+                            return Ok(CompactionGenerationOutcome::Cancelled);
+                        }
+                        if truncations + empty_retries >= MAX_INVALID_SUMMARY_RETRIES {
+                            return Ok(CompactionGenerationOutcome::Failed {
+                                retry_count: total_retries,
+                                error_message: "compaction summary was truncated".into(),
+                            });
+                        }
+                        truncations += 1;
+                        total_retries += 1;
+                        continue;
+                    }
+                    if !text.is_empty() && resp.tool_calls.is_empty() {
                         return Ok(CompactionGenerationOutcome::Summary {
                             summary: text,
                             retry_count: total_retries,
@@ -275,9 +282,7 @@ fn generate_compaction_summary_transactional<'a>(
                         });
                     }
                     (
-                        anyhow::anyhow!(
-                            "compaction summary was empty, truncated or requested tools"
-                        ),
+                        anyhow::anyhow!("compaction summary was empty or requested tools"),
                         true,
                     )
                 }
@@ -296,7 +301,9 @@ fn generate_compaction_summary_transactional<'a>(
             }
 
             match classify_compaction_error(&step_error, is_empty) {
-                CompactionErrorClass::EmptySummary if empty_retries < MAX_EMPTY_SUMMARY_RETRIES => {
+                CompactionErrorClass::EmptySummary
+                    if truncations + empty_retries < MAX_INVALID_SUMMARY_RETRIES =>
+                {
                     empty_retries += 1;
                     total_retries += 1;
                     warn!(error = %step_error, empty_retries, "Compaction returned empty summary; retrying with full input intact");
@@ -328,7 +335,7 @@ fn generate_compaction_summary_transactional<'a>(
                         focus,
                         first_half,
                         second_half,
-                        context_window_tokens,
+                        settings,
                         cancel,
                         depth,
                         total_retries + 1,
@@ -767,7 +774,8 @@ where
     let window = runtime.settings.context_window_tokens;
     if request.mode() == CompactionMode::AutoPreTurn
         && estimated_prompt_tokens >= window as usize
-        && let Some(budget) = compaction_input_token_budget(window, COMPACTION_MAX_TOKENS)
+        && let Some(budget) =
+            compaction_input_token_budget(window, runtime.settings.max_output_tokens)
     {
         keep_last = runtime.machine.bounded_tail_len(
             keep_last,
@@ -854,7 +862,7 @@ where
             preamble,
             request.focus(),
             &sanitized_to_summarize,
-            runtime.settings.context_window_tokens,
+            runtime.settings,
             request.prefix_reuse(),
             cancel,
             0,

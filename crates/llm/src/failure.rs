@@ -132,7 +132,7 @@ pub fn safe_finish_reason(reason: &str) -> &'static str {
         "end_turn" => "end_turn",
         "tool_calls" => "tool_calls",
         "tool_use" => "tool_use",
-        "length" => "length",
+        "length" | "max_output_tokens" => "length",
         "max_tokens" => "max_tokens",
         "stop_sequence" => "stop_sequence",
         "completed" => "completed",

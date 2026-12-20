@@ -620,11 +620,9 @@ pub(super) fn build_prefix_preserving_compaction_request(
     preamble: Vec<crate::llm::Message>,
     sanitized: &[crate::tape::Message],
     max_tokens: i32,
+    instruction: &str,
 ) -> crate::llm::GenerationRequest {
-    let directive = format!(
-        "{}\nDo not call any tools. Output only the structured checkpoint handoff summary.",
-        crate::prompts::COMPACT_PROMPT.trim()
-    );
+    let directive = format!("{}\n{instruction}", crate::prompts::COMPACT_PROMPT.trim());
     let mut llm_messages = preamble;
     llm_messages.extend(crate::llm::project_messages(sanitized, false));
     llm_messages.push(crate::llm::Message::user(directive));

@@ -80,25 +80,6 @@ pub(super) fn estimate_pending_turn_prompt_tokens(
         ))
 }
 
-pub(super) fn active_provider_and_model(state: &RuntimeLoopState) -> (String, String) {
-    let captured = state
-        .environment
-        .active_binding
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((_, callable)) = captured.as_ref() {
-        (
-            callable.identity.provider.clone(),
-            callable.identity.model.clone(),
-        )
-    } else {
-        (
-            state.core_config.llm_provider.as_str().to_string(),
-            state.core_config.effective_model().to_string(),
-        )
-    }
-}
-
 pub(super) fn should_skip_auto_compaction_for_responses_continuation(
     _state: &mut RuntimeLoopState,
 ) -> bool {
@@ -161,7 +142,7 @@ where
         return Ok(());
     }
 
-    let (provider, model) = active_provider_and_model(state);
+    let (provider, model) = state.active_provider_and_model();
     let active_response_schema = state
         .machine
         .active_turn_response_schema()

@@ -296,7 +296,18 @@ pub(super) fn build_chat_completions_request_for_model(
     );
 
     let (tools, tool_choice) = convert_tools_for_openai_chat_completions(request_tools);
-    let reasoning_effort = build_reasoning_effort(reasoning.effort, &mut extra_params);
+    let mut reasoning_effort = build_reasoning_effort(reasoning.effort, &mut extra_params);
+    // DeepSeek chat uses a separate switch, not an effort level, to disable thinking.
+    if matches!(
+        model.as_str(),
+        "deepseek/deepseek-v4.1-flash" | "deepseek-v4.1-flash"
+    ) && reasoning_effort.as_deref() == Some("none")
+    {
+        reasoning_effort = None;
+        extra_params
+            .entry("thinking".into())
+            .or_insert_with(|| serde_json::json!({"type":"disabled"}));
+    }
     let reasoning_active = reasoning_effort
         .as_deref()
         .is_some_and(|effort| !effort.eq_ignore_ascii_case("none"));
@@ -495,6 +506,27 @@ pub(crate) fn build_max_completion_tokens(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deepseek_compact_request_disables_thinking_only_when_explicit() {
+        let build = |model: &str, req| {
+            build_chat_completions_request_for_model(model.into(), "system", req, false).unwrap()
+        };
+        let request = GenerationRequest::new()
+            .with_user_message("summarize")
+            .with_max_tokens(512);
+        let model = "deepseek/deepseek-v4.1-flash";
+        let ordinary = build(model, request.clone());
+        assert!(!ordinary.extra_params.contains_key("thinking"));
+        let bounded = request.with_reasoning_effort(ReasoningEffort::None);
+        let wire = serde_json::to_value(build(model, bounded.clone())).unwrap();
+        assert_eq!(wire["thinking"]["type"], "disabled");
+        assert_eq!(wire["max_completion_tokens"], 512);
+        assert!(wire.get("reasoning_effort").is_none());
+        let other = build("another-model", bounded);
+        assert_eq!(other.reasoning_effort.as_deref(), Some("none"));
+        assert!(!other.extra_params.contains_key("thinking"));
+    }
 
     #[test]
     fn chat_request_builder_owns_instruction_role_and_stream_contract() {
