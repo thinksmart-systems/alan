@@ -1,7 +1,7 @@
 use super::*;
 use crate::runtime::compaction::{CompactionRequest, maybe_compact_context_for_request};
 
-fn reply(content: &str, tool_calls: Vec<ToolCall>) -> GenerationResponse {
+pub(super) fn reply(content: &str, tool_calls: Vec<ToolCall>) -> GenerationResponse {
     GenerationResponse {
         content: content.into(),
         thinking: None,
