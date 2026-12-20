@@ -9,6 +9,10 @@ pub(super) enum CompactionErrorClass {
     Transient,
 }
 
+pub(super) fn is_truncated(finish_reason: Option<&str>) -> bool {
+    matches!(finish_reason, Some("length" | "max_tokens" | "MAX_TOKENS"))
+}
+
 pub(super) fn classify_compaction_error(
     err: &anyhow::Error,
     is_empty_summary: bool,
@@ -634,22 +638,6 @@ pub(super) fn build_prefix_preserving_compaction_request(
         Some(max_tokens),
     )
     .with_session_key(prefix.session_key.clone())
-}
-
-pub(super) fn apply_tape_compaction(
-    machine: &mut crate::agent_machine::AgentMachine,
-    summary: String,
-    keep_last: usize,
-    retention_start: usize,
-) -> String {
-    let summary = preserve_user_history(
-        summary,
-        machine.tape_summary(),
-        &machine.messages()[..retention_start],
-    );
-    machine.compact_tape(summary.clone(), keep_last);
-    machine.note_tape_compaction(retention_start);
-    summary
 }
 
 // Keep short, verbatim user turns as historical context. A model can otherwise

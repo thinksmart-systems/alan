@@ -27,9 +27,9 @@ pub(crate) use self::context::{
     DEGRADED_COMPACTION_SUMMARY_MAX_CHARS, sanitize_tool_text_for_compaction,
 };
 use self::context::{
-    CompactionErrorClass, CompactionUsageSummary, apply_tape_compaction,
-    build_prefix_preserving_compaction_request, classify_compaction_error,
-    compaction_input_token_budget, estimate_llm_messages_tokens, split_interaction_boundary,
+    CompactionErrorClass, CompactionUsageSummary, build_prefix_preserving_compaction_request,
+    classify_compaction_error, compaction_input_token_budget, estimate_llm_messages_tokens,
+    split_interaction_boundary,
 };
 pub(crate) use self::context::{
     build_degraded_compaction_summary, build_tool_free_llm_messages, prompt_definition_tokens,
@@ -256,10 +256,7 @@ fn generate_compaction_summary_transactional<'a>(
                 Ok(resp) => {
                     usage.observe(resp.usage.as_ref());
                     let text = resp.content.trim().to_string();
-                    if matches!(
-                        resp.finish_reason.as_deref(),
-                        Some("length" | "max_tokens" | "MAX_TOKENS")
-                    ) {
+                    if context::is_truncated(resp.finish_reason.as_deref()) {
                         if cancel.is_cancelled() {
                             return Ok(CompactionGenerationOutcome::Cancelled);
                         }
@@ -699,6 +696,19 @@ where
     record_and_emit_compaction_attempt(machine, agent_files, emit, attempt, None).await;
 
     Ok(failed_outcome(request, input_prompt_tokens, retry_count))
+}
+
+fn apply_tape_compaction(
+    machine: &mut AgentMachine,
+    summary: String,
+    keep_last: usize,
+    retention_start: usize,
+) -> String {
+    let removed = &machine.messages()[..retention_start];
+    let summary = context::preserve_user_history(summary, machine.tape_summary(), removed);
+    machine.compact_tape(summary.clone(), keep_last);
+    machine.note_tape_compaction(retention_start);
+    summary
 }
 
 pub(crate) async fn maybe_compact_context_for_request<E, F>(
