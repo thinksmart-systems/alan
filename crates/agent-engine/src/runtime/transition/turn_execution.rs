@@ -39,7 +39,7 @@ pub use response_schema::validate_response_schema;
 
 use live_stream::{LiveTurnStream, guardrail_probe};
 use mid_turn_compaction::{
-    COMPACTION_TIMEOUT_SECS, estimate_pending_turn_prompt_tokens,
+    COMPACTION_TIMEOUT_SECS, bounded_output_tokens, estimate_pending_turn_prompt_tokens,
     estimate_request_prompt_overhead_tokens, maybe_compact_context_with_turn_timeout,
     maybe_compact_mid_turn_if_needed, should_skip_auto_compaction_for_responses_continuation,
 };
@@ -150,16 +150,13 @@ where
     E: FnMut(Event) -> F,
     F: std::future::Future<Output = ()>,
 {
+    let context_window_tokens = state.context_window_tokens();
     if matches!(turn_kind, TurnRunKind::NewTurn) {
         state.machine.reset_auto_mid_turn_compaction_state();
         crate::runtime::ui_surfaces::turn_started(&state.agent_files())
             .await
             .context("write turn-start UI state")?;
-        usage_surface::begin_turn(
-            &state.agent_files(),
-            u64::from(state.runtime_config.context_window_tokens),
-        )
-        .await;
+        usage_surface::begin_turn(&state.agent_files(), u64::from(context_window_tokens)).await;
         crate::runtime::smart_approval::publish_state_system1(state).await;
         emit(Event::TurnStarted {}).await;
     } else {
@@ -282,13 +279,26 @@ where
         .cloned()
         .or_else(|| state.runtime_config.response_schema.clone());
 
+    let session_key = state
+        .machine
+        .rollout_path()
+        .and_then(|path| path.file_stem())
+        .and_then(|stem| stem.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| state.process_path());
+    let definition_tokens = crate::runtime::compaction::prompt_definition_tokens(
+        &system_prompt,
+        &tools,
+        active_response_schema.as_ref(),
+    );
     if !should_skip_auto_compaction_for_responses_continuation(state) {
-        let additional_prompt_tokens = estimate_pending_turn_prompt_tokens(
-            user_input_for_skills.as_deref(),
-            turn_recall_bundle.as_deref(),
-            initial_directory_instruction.as_deref(),
-            initial_service_instruction.as_deref(),
-        );
+        let additional_prompt_tokens = definition_tokens
+            + estimate_pending_turn_prompt_tokens(
+                user_input_for_skills.as_deref(),
+                turn_recall_bundle.as_deref(),
+                initial_directory_instruction.as_deref(),
+                initial_service_instruction.as_deref(),
+            );
         let calibrated_prompt_tokens = state.machine.calibrated_prompt_tokens(
             Some(effective_provider),
             Some(&model),
@@ -297,12 +307,29 @@ where
             Some(active_response_schema.as_ref()),
             additional_prompt_tokens,
         );
+        // A summary cannot reduce the incoming task or its fixed definitions.
+        // Avoid rewriting prior turns for an impossible request. Honor a fitting
+        // provider measurement even when local definition estimates run high.
+        if calibrated_prompt_tokens >= context_window_tokens as usize {
+            bounded_output_tokens(
+                context_window_tokens,
+                additional_prompt_tokens,
+                state.runtime_config.max_tokens,
+                emit,
+            )
+            .await?;
+        }
         let mut compaction_request = CompactionRequest::automatic_pre_turn()
             .with_additional_prompt_tokens(additional_prompt_tokens)
             .with_calibrated_prompt_tokens(calibrated_prompt_tokens);
-        if state.runtime_config.compaction_preserve_kv_cache_prefix {
-            compaction_request =
-                compaction_request.with_prefix_reuse(system_prompt.clone(), tools.clone());
+        if state.runtime_config.compaction_preserve_kv_cache_prefix
+            && active_response_schema.is_none()
+        {
+            compaction_request = compaction_request.with_prefix_reuse(
+                session_key.clone(),
+                system_prompt.clone(),
+                tools.clone(),
+            );
         }
         let compaction = Box::pin(maybe_compact_context_with_turn_timeout(
             state,
@@ -410,6 +437,7 @@ where
     // Mirrors the single regeneration `ResponseGuardrails::default()` allows per turn.
     let mut guardrail_regenerated = false;
     let mut schema_retried = false;
+    let mut follow_up = false;
     let mut pending_guardrail_instruction: Option<String> = None;
     loop {
         if check_turn_cancelled(
@@ -437,14 +465,38 @@ where
         let directory_instruction = process_directory_instruction(&tool_execution);
         let service_instruction =
             service_activation_instruction(state.environment.service_activation());
+        let request_overhead_tokens = definition_tokens
+            + estimate_request_prompt_overhead_tokens(
+                turn_recall_bundle.as_deref(),
+                pending_guardrail_instruction.as_deref(),
+                directory_instruction.as_deref(),
+                service_instruction.as_deref(),
+            );
+        if follow_up {
+            Box::pin(maybe_compact_mid_turn_if_needed(
+                state,
+                emit,
+                cancel,
+                request_overhead_tokens,
+                &system_prompt,
+                &tools,
+            ))
+            .await?;
+            if check_turn_cancelled(
+                &mut state.machine,
+                &agent_files,
+                &host_mount_requests,
+                emit,
+                cancel,
+            )
+            .await?
+            {
+                return Ok(TurnExecutionOutcome::Finished);
+            }
+        }
+        follow_up = true;
         let tape_len_before_request = state.machine.tape_len();
         let prompt_view = state.machine.prompt_view();
-        let request_overhead_tokens = estimate_request_prompt_overhead_tokens(
-            turn_recall_bundle.as_deref(),
-            pending_guardrail_instruction.as_deref(),
-            directory_instruction.as_deref(),
-            service_instruction.as_deref(),
-        );
         let estimated_prompt_tokens = state.machine.calibrated_prompt_tokens(
             Some(effective_provider),
             Some(&model),
@@ -474,30 +526,24 @@ where
                 trailing_context_parts.join("\n\n"),
             ));
         }
-        let llm_tools: Vec<crate::llm::ToolDefinition> = tools
-            .iter()
-            .map(|t| {
-                crate::llm::ToolDefinition::new(&t.name, &t.description)
-                    .with_parameters(t.parameters.clone())
-            })
-            .collect();
-
+        // Check the actual next turn again after compaction, including retained
+        // history, summary, evidence, current definitions and trailing instructions.
+        let output_limit = bounded_output_tokens(
+            context_window_tokens,
+            estimated_prompt_tokens,
+            state.runtime_config.max_tokens,
+            emit,
+        )
+        .await?;
         let mut request = build_generation_request(
             Some(system_prompt.clone()),
             llm_messages,
-            llm_tools,
+            tools.clone(),
             Some(state.runtime_config.temperature),
-            Some(state.runtime_config.max_tokens as i32),
+            Some(output_limit as i32),
         );
         request.response_schema = active_response_schema.clone();
         let request_controls = turn_request_controls.clone();
-        let session_key = state
-            .machine
-            .rollout_path()
-            .and_then(|path| path.file_stem())
-            .and_then(|stem| stem.to_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| state.process_path());
         let wire_reasoning = if effective_provider == "pool"
             && matches!(
                 request_controls.source,
@@ -510,7 +556,7 @@ where
         };
         request = request
             .with_reasoning_controls(wire_reasoning)
-            .with_session_key(session_key);
+            .with_session_key(session_key.clone());
 
         let reasoning_effort_log = request_controls
             .reasoning_effort()
@@ -597,7 +643,7 @@ where
 
         agent_files.observe(crate::runtime::metrics::Observation::generation(
             response.usage.as_ref(),
-            u64::from(state.runtime_config.context_window_tokens),
+            u64::from(context_window_tokens),
         ));
         if let Some(usage) = response.usage {
             if let Ok(prompt_tokens) = usize::try_from(usage.prompt_tokens) {
@@ -622,7 +668,7 @@ where
             usage_surface::record(
                 &agent_files,
                 &usage,
-                u64::from(state.runtime_config.context_window_tokens),
+                u64::from(context_window_tokens),
                 generation_ms,
             )
             .await;
@@ -680,29 +726,6 @@ where
                     .context("write guardrail warning UI state")?;
                 emit(Event::Warning { message }).await;
                 pending_guardrail_instruction = Some(instruction);
-                Box::pin(maybe_compact_mid_turn_if_needed(
-                    state,
-                    emit,
-                    cancel,
-                    estimate_request_prompt_overhead_tokens(
-                        turn_recall_bundle.as_deref(),
-                        pending_guardrail_instruction.as_deref(),
-                        directory_instruction.as_deref(),
-                        service_instruction.as_deref(),
-                    ),
-                ))
-                .await?;
-                if check_turn_cancelled(
-                    &mut state.machine,
-                    &agent_files,
-                    &host_mount_requests,
-                    emit,
-                    cancel,
-                )
-                .await?
-                {
-                    return Ok(TurnExecutionOutcome::Finished);
-                }
                 continue;
             }
         }
@@ -800,32 +823,7 @@ where
             ))
             .await?
             {
-                ToolBatchOrchestratorOutcome::ContinueTurnLoop { .. } => {
-                    Box::pin(maybe_compact_mid_turn_if_needed(
-                        state,
-                        emit,
-                        cancel,
-                        estimate_request_prompt_overhead_tokens(
-                            turn_recall_bundle.as_deref(),
-                            pending_guardrail_instruction.as_deref(),
-                            process_directory_instruction(&tool_execution).as_deref(),
-                            service_activation_instruction(state.environment.service_activation())
-                                .as_deref(),
-                        ),
-                    ))
-                    .await?;
-                    if check_turn_cancelled(
-                        &mut state.machine,
-                        &agent_files,
-                        &host_mount_requests,
-                        emit,
-                        cancel,
-                    )
-                    .await?
-                    {
-                        return Ok(TurnExecutionOutcome::Finished);
-                    }
-                }
+                ToolBatchOrchestratorOutcome::ContinueTurnLoop { .. } => {}
                 ToolBatchOrchestratorOutcome::PauseTurn => return Ok(TurnExecutionOutcome::Paused),
                 ToolBatchOrchestratorOutcome::EndTurn { surfaces_refreshed } => {
                     if !cancel.is_cancelled() {

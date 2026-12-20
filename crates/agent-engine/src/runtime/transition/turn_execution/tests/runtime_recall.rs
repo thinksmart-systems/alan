@@ -264,16 +264,21 @@ async fn test_run_turn_pre_turn_compaction_accounts_for_runtime_recall_budget() 
     );
     state.core_config.memory.store_dir = Some(memory_dir.clone());
     state.prompt_cache = prompt_cache_for_definition_root(&definition_root, Vec::new());
+    state
+        .prompt_cache
+        .set_system_prompt_mode(crate::SystemPromptMode::Replace {
+            prompt: "Recall.".into(),
+        });
     state.runtime_config.compaction_keep_last = 2;
     state.runtime_config.compaction_trigger_messages = usize::MAX;
     state.runtime_config.compaction_soft_trigger_ratio = 1.0;
     state.runtime_config.compaction_hard_trigger_ratio = 1.0;
-    for idx in 0..3 {
+    for idx in 0..2 {
         state
             .machine
-            .add_user_message(&format!("Earlier user context {idx} {}", "u".repeat(220)));
+            .add_user_message(&format!("Earlier user context {idx} {}", "u".repeat(3200)));
         state.machine.add_assistant_message(
-            &format!("Earlier assistant context {idx} {}", "a".repeat(220)),
+            &format!("Earlier assistant context {idx} {}", "a".repeat(3200)),
             None,
         );
     }
@@ -512,9 +517,15 @@ async fn test_maybe_compact_mid_turn_accounts_for_runtime_prompt_overhead() {
 
     let cancel = CancellationToken::new();
     let mut emit = |_event: Event| async {};
-    let result =
-        maybe_compact_mid_turn_if_needed(&mut state, &mut emit, &cancel, additional_prompt_tokens)
-            .await;
+    let result = maybe_compact_mid_turn_if_needed(
+        &mut state,
+        &mut emit,
+        &cancel,
+        additional_prompt_tokens,
+        "",
+        &[],
+    )
+    .await;
 
     assert!(result.is_ok());
     assert_eq!(

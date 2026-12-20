@@ -604,6 +604,31 @@ impl Tape {
         self.summary_token_estimate = 0;
     }
 
+    /// Limit the raw tail before applying the normal semantic retention rules.
+    /// If the boundary lands on a tool result, summarize the whole tool block.
+    pub(crate) fn bounded_tail_len(&self, keep_last: usize, budget: usize) -> usize {
+        let mut remaining = budget.saturating_sub(self.reference_context.rendered_token_estimate);
+        let count = self
+            .messages
+            .iter()
+            .rev()
+            .take(keep_last)
+            .take_while(|msg| {
+                if let Some(rest) = remaining.checked_sub(estimate_message_tokens(msg)) {
+                    remaining = rest;
+                    true
+                } else {
+                    false
+                }
+            })
+            .count();
+        let mut start = self.len() - count;
+        while matches!(self.messages.get(start), Some(Message::Tool { .. })) {
+            start += 1;
+        }
+        self.len() - start
+    }
+
     pub(crate) fn compaction_retention_start(&self, keep_last: usize) -> usize {
         compaction_retention_start(&self.messages, keep_last)
     }
@@ -720,7 +745,7 @@ fn semantic_message_spans(messages: &[Message]) -> Vec<MessageSpan> {
     spans
 }
 
-fn is_non_control_user_turn_boundary(message: &Message) -> bool {
+pub(crate) fn is_non_control_user_turn_boundary(message: &Message) -> bool {
     message.is_user() && !is_internal_control_message(message)
 }
 

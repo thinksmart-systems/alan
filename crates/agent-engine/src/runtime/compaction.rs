@@ -4,10 +4,8 @@ mod pressure;
 mod runtime_inputs;
 
 use alan_agent_protocol::{
-    AppliedCompactionOutcome, CompactionAttemptSnapshot, CompactionMode, CompactionOutcome,
-    CompactionPressureLevel, CompactionResult, CompactionSkipReason, Event,
-    FailedCompactionOutcome, MemoryFlushAttemptSnapshot, MemoryFlushResult,
-    SkippedCompactionOutcome,
+    CompactionAttemptSnapshot, CompactionMode, CompactionOutcome, CompactionPressureLevel,
+    CompactionResult, CompactionSkipReason, Event, MemoryFlushAttemptSnapshot, MemoryFlushResult,
 };
 use anyhow::Result;
 use tokio_util::sync::CancellationToken;
@@ -34,7 +32,7 @@ use self::context::{
     split_interaction_boundary,
 };
 pub(crate) use self::context::{
-    build_degraded_compaction_summary, build_tool_free_llm_messages,
+    build_degraded_compaction_summary, build_tool_free_llm_messages, prompt_definition_tokens,
     sanitize_messages_for_compaction,
 };
 use self::evidence_index::{
@@ -46,7 +44,10 @@ pub(crate) use self::runtime_inputs::{
     CompactionMemory, CompactionPrefixReuse, CompactionRequest, CompactionRuntime,
     CompactionSettings,
 };
-use self::runtime_inputs::{compaction_success_result, compaction_warning_message};
+use self::runtime_inputs::{
+    applied_outcome, compaction_success_result, compaction_warning_message, failed_outcome,
+    skipped_outcome,
+};
 
 const COMPACTION_MAX_TOKENS: i32 = 8_192;
 const COMPACTION_TRAILING_DIRECTIVE: &str =
@@ -178,13 +179,12 @@ fn generate_compaction_summary_transactional<'a>(
             COMPACTION_TRAILING_DIRECTIVE,
         );
 
-        // Proactive rolling split when downgrading to a smaller context window:
-        // avoid sending a doomed oversized compaction request when we can cleanly
-        // split along a complete User -> Assistant/Tool interaction boundary first.
+        let compact_input = estimate_llm_messages_tokens(&llm_messages)
+            + prompt_definition_tokens(prompts::COMPACT_PROMPT, &[], None);
+        let ceiling = compaction_input_token_budget(context_window_tokens, COMPACTION_MAX_TOKENS);
         if depth < MAX_ROLLING_SPLIT_DEPTH
-            && let Some(input_budget) =
-                compaction_input_token_budget(context_window_tokens, COMPACTION_MAX_TOKENS)
-            && estimate_llm_messages_tokens(&llm_messages) > input_budget
+            && let Some(input_budget) = ceiling
+            && compact_input > input_budget
             && let Some(split_at) = split_interaction_boundary(sanitized)
         {
             let (first_half, second_half) = sanitized.split_at(split_at);
@@ -215,23 +215,46 @@ fn generate_compaction_summary_transactional<'a>(
         let mut usage = CompactionUsageSummary::default();
 
         loop {
-            let use_prefix_reuse = depth == 0 && empty_retries == 0 && prefix_reuse.is_some();
-            let req = if use_prefix_reuse && let Some(prefix) = prefix_reuse {
-                build_prefix_preserving_compaction_request(
+            let mut req = build_generation_request(
+                Some(prompts::COMPACT_PROMPT.to_string()),
+                llm_messages.clone(),
+                Vec::new(),
+                Some(0.2),
+                Some(COMPACTION_MAX_TOKENS),
+            );
+            let mut input = compact_input;
+            let mut use_prefix_reuse = false;
+            if depth == 0
+                && total_retries == 0
+                && let Some(prefix) = prefix_reuse
+            {
+                let candidate = build_prefix_preserving_compaction_request(
                     prefix,
                     preamble.clone(),
                     sanitized,
                     COMPACTION_MAX_TOKENS,
-                )
-            } else {
-                build_generation_request(
-                    Some(prompts::COMPACT_PROMPT.to_string()),
-                    llm_messages.clone(),
-                    Vec::new(),
-                    Some(0.2),
-                    Some(COMPACTION_MAX_TOKENS),
-                )
-            };
+                );
+                let cost = prompt_definition_tokens(&prefix.system_prompt, &prefix.tools, None)
+                    + crate::tape::estimate_text_tokens(
+                        &serde_json::json!(candidate.messages).to_string(),
+                    );
+                if ceiling.is_none_or(|limit| cost <= limit) {
+                    req = candidate;
+                    input = cost;
+                    use_prefix_reuse = true;
+                }
+            }
+            if context_window_tokens != 0 {
+                let remaining = (context_window_tokens as usize).saturating_sub(input);
+                if remaining == 0 {
+                    return Ok(CompactionGenerationOutcome::Failed {
+                        retry_count: total_retries,
+                        error_message:
+                            "No space for a summary without splitting a tool interaction".into(),
+                    });
+                }
+                req.max_tokens = Some(remaining.min(COMPACTION_MAX_TOKENS as usize) as i32);
+            }
             let (step_error, is_empty) = match generation
                 .generate_once_with_cancel(req, cancel, "Compaction cancelled")
                 .await
@@ -239,7 +262,10 @@ fn generate_compaction_summary_transactional<'a>(
                 Ok(resp) => {
                     usage.observe(resp.usage.as_ref());
                     let text = resp.content.trim().to_string();
-                    if !text.is_empty() {
+                    if !text.is_empty()
+                        && resp.tool_calls.is_empty()
+                        && resp.finish_reason.as_deref() != Some("length")
+                    {
                         return Ok(CompactionGenerationOutcome::Summary {
                             summary: text,
                             retry_count: total_retries,
@@ -247,7 +273,12 @@ fn generate_compaction_summary_transactional<'a>(
                             prefix_request_used: use_prefix_reuse,
                         });
                     }
-                    (anyhow::anyhow!("compaction summary was empty"), true)
+                    (
+                        anyhow::anyhow!(
+                            "compaction summary was empty, truncated or requested tools"
+                        ),
+                        true,
+                    )
                 }
                 Err(err) => {
                     if err.is::<super::NamespaceOperationUncertainty>()
@@ -279,6 +310,10 @@ fn generate_compaction_summary_transactional<'a>(
                         _ = cancel.cancelled() => return Ok(CompactionGenerationOutcome::Cancelled),
                         _ = tokio::time::sleep(backoff) => {}
                     }
+                }
+                CompactionErrorClass::ContextWindowExceeded if use_prefix_reuse => {
+                    // Retry the full text-only input before splitting history.
+                    total_retries += 1;
                 }
                 CompactionErrorClass::ContextWindowExceeded
                     if depth < MAX_ROLLING_SPLIT_DEPTH
@@ -324,47 +359,6 @@ struct CompactionFailureContext<'a> {
     retry_count: u32,
     error_message: String,
     started_at: std::time::Instant,
-}
-
-fn skipped_outcome(
-    request: &CompactionRequest,
-    input_prompt_tokens: usize,
-    reason: CompactionSkipReason,
-) -> CompactionOutcome {
-    CompactionOutcome::Skipped(SkippedCompactionOutcome {
-        request: request.metadata(),
-        input_prompt_tokens,
-        reason,
-    })
-}
-
-fn applied_outcome(
-    request: &CompactionRequest,
-    input_prompt_tokens: usize,
-    output_prompt_tokens: usize,
-    retry_count: u32,
-    result: CompactionResult,
-) -> CompactionOutcome {
-    CompactionOutcome::Applied(AppliedCompactionOutcome {
-        request: request.metadata(),
-        input_prompt_tokens,
-        output_prompt_tokens,
-        retry_count,
-        result,
-    })
-}
-
-fn failed_outcome(
-    request: &CompactionRequest,
-    input_prompt_tokens: usize,
-    retry_count: u32,
-) -> CompactionOutcome {
-    CompactionOutcome::Failed(FailedCompactionOutcome {
-        request: request.metadata(),
-        input_prompt_tokens,
-        retry_count,
-        result: CompactionResult::Failure,
-    })
 }
 
 fn duration_ms_since(started_at: std::time::Instant) -> u64 {
@@ -603,7 +597,9 @@ where
         let retention_start = machine.compaction_retention_start(keep_last);
         apply_tape_compaction(machine, &summary, keep_last, retention_start);
         machine.clear_responses_continuation("compaction");
-        let output_prompt_tokens = machine.estimated_prompt_tokens();
+        let output_prompt_tokens = machine
+            .estimated_prompt_tokens()
+            .saturating_add(request.additional_prompt_tokens());
         let output_messages = machine.tape_len();
         let timestamp = chrono::Utc::now().to_rfc3339();
         let duration_ms = duration_ms_since(started_at);
@@ -730,17 +726,14 @@ where
     E: FnMut(Event) -> F,
     F: std::future::Future<Output = ()>,
 {
-    let keep_last = runtime.settings.keep_last;
     let message_count = runtime.machine.tape_len();
     let estimated_prompt_tokens = request.calibrated_prompt_tokens().unwrap_or_else(|| {
-        runtime.machine.calibrated_prompt_tokens(
-            None,
-            None,
-            None,
-            None,
-            None,
-            request.additional_prompt_tokens(),
-        )
+        // Without an assembled request there is no model or definition identity
+        // against which a previous provider measurement could be validated.
+        runtime
+            .machine
+            .estimated_prompt_tokens()
+            .saturating_add(request.additional_prompt_tokens())
     });
     let pressure = evaluate_compaction_pressure(
         &runtime.settings,
@@ -767,9 +760,21 @@ where
         ));
     }
 
-    let messages = runtime.machine.messages().to_vec();
+    // After a model downgrade even the configured tail can exceed the new
+    // window. Only adjust completed turns, before admitting the new input.
+    let mut keep_last = runtime.settings.keep_last;
+    let window = runtime.settings.context_window_tokens;
+    if request.mode() == CompactionMode::AutoPreTurn
+        && estimated_prompt_tokens >= window as usize
+        && let Some(budget) = compaction_input_token_budget(window, COMPACTION_MAX_TOKENS)
+    {
+        keep_last = runtime.machine.bounded_tail_len(
+            keep_last,
+            budget.saturating_sub(request.additional_prompt_tokens()),
+        );
+    }
     let retention_start = runtime.machine.compaction_retention_start(keep_last);
-    let to_summarize = messages[..retention_start].to_vec();
+    let to_summarize = runtime.machine.messages()[..retention_start].to_vec();
 
     if to_summarize.is_empty() {
         return Ok(skipped_outcome(

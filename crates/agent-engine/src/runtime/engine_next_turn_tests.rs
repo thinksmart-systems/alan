@@ -25,8 +25,15 @@ async fn next_turn_status(
     .await?
 }
 
-async fn next_turn_flow(select_b: bool) {
-    let temp = TempDir::new().unwrap();
+fn spawn_pair(
+    temp: &TempDir,
+    small_window: Option<u32>,
+) -> (
+    RuntimeController,
+    NamespaceRuntimeEnvironment,
+    MockLlmProvider,
+    MockLlmProvider,
+) {
     let a = MockLlmProvider::new();
     let b = MockLlmProvider::new();
     let registry = alan_llmfs::LlmFs::new();
@@ -44,7 +51,7 @@ async fn next_turn_flow(select_b: bool) {
         alan_kernel::Access::ReadWrite,
     );
     let root = InProcessTransport::new(Arc::new(alan_kernel::MountFs::new(ns)));
-    let shell = alan_shell::Shell::new(root.clone());
+
     let mut core = crate::Config::default();
     core.memory.enabled = false;
     core.streaming_mode = crate::config::StreamingMode::Off;
@@ -59,7 +66,14 @@ async fn next_turn_flow(select_b: bool) {
         },
         root: root.clone(),
         connection: model.into(),
-        config: core.clone(),
+        config: crate::Config {
+            context_window_tokens: if model == "B" {
+                small_window
+            } else {
+                core.context_window_tokens
+            },
+            ..core.clone()
+        },
     };
     let authority = Arc::new(GatedSelection {
         a: make("A"),
@@ -70,7 +84,7 @@ async fn next_turn_flow(select_b: bool) {
     authority.release.notify_one();
     let env = NamespaceRuntimeEnvironment::new(root, "/agent/1", "A")
         .with_connection_authority(authority);
-    let mut runtime = spawn_with_namespace_environment(
+    let runtime = spawn_with_namespace_environment(
         AgentProcessConfig {
             agent_config: crate::AgentConfig::from(core.clone()),
             store_bindings: Some(crate::AgentRuntimeStoreBindings {
@@ -87,6 +101,13 @@ async fn next_turn_flow(select_b: bool) {
         crate::provider_capabilities_for_config(&core),
     )
     .unwrap();
+    (runtime, env, a, b)
+}
+
+async fn next_turn_flow(select_b: bool) {
+    let temp = TempDir::new().unwrap();
+    let (mut runtime, env, a, b) = spawn_pair(&temp, None);
+    let shell = alan_shell::Shell::new(env.root_transport());
     let path = runtime
         .wait_until_ready()
         .await
@@ -152,4 +173,73 @@ async fn next_turn_selected_b_rejects_merge_retaining_exact_a() {
 #[tokio::test]
 async fn next_turn_compatible_merge_completes_and_recovers_correlated_ids() {
     next_turn_flow(false).await;
+}
+
+#[tokio::test]
+async fn model_selection_bounds_compaction_and_next_generation() {
+    const WINDOW: u32 = 8192;
+    let temp = TempDir::new().unwrap();
+    let (mut runtime, env, a, b) = spawn_pair(&temp, Some(WINDOW));
+    let shell = alan_shell::Shell::new(env.root_transport());
+    runtime.wait_until_ready().await.unwrap();
+    let result: anyhow::Result<()> = async {
+        let turn = |text: String| {
+            Submission::new(Op::Turn {
+                parts: vec![ContentPart::text(text)],
+                context: None,
+            })
+        };
+        for input in [
+            turn(format!("Investigate only. {}", "a".repeat(18000))),
+            turn("b".repeat(18000)),
+            turn("c".repeat(18000)),
+            Submission::new(Op::SelectModel { model: "B".into() }),
+            turn("Continue on B".into()),
+        ] {
+            runtime.handle.submission_tx.send(input.clone()).await?;
+            completed(&shell, &input.id).await?;
+        }
+        Ok(())
+    }
+    .await;
+    runtime.shutdown().await.unwrap();
+    result.unwrap();
+    assert_eq!(a.recorded_requests().len(), 3);
+    let requests = b.recorded_requests();
+    assert!(
+        requests.len() >= 3,
+        "expected rolling summaries and a turn, got {}",
+        requests.len()
+    );
+    assert!(
+        requests[0]
+            .messages
+            .iter()
+            .any(|m| m.content.contains("Investigate only."))
+    );
+    assert!(
+        requests
+            .last()
+            .unwrap()
+            .messages
+            .iter()
+            .any(|m| m.content.contains("Continue on B"))
+    );
+    for req in requests {
+        let definitions = crate::runtime::compaction::prompt_definition_tokens(
+            req.system_prompt.as_deref().unwrap_or_default(),
+            &req.tools,
+            req.response_schema.as_ref(),
+        );
+        let history = req
+            .messages
+            .iter()
+            .map(|m| crate::tape::estimate_text_tokens(&m.content) + 4)
+            .sum::<usize>();
+        let output = req.max_tokens.unwrap();
+        assert!(
+            output > 0 && definitions + history + output as usize <= WINDOW as usize,
+            "input {definitions}+{history}, output {output}"
+        );
+    }
 }

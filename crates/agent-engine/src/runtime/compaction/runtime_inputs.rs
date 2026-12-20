@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
 use alan_agent_protocol::{
-    CompactionMode, CompactionReason, CompactionRequestMetadata, CompactionResult,
-    CompactionTrigger,
+    AppliedCompactionOutcome, CompactionMode, CompactionOutcome, CompactionReason,
+    CompactionRequestMetadata, CompactionResult, CompactionSkipReason, CompactionTrigger,
+    FailedCompactionOutcome, SkippedCompactionOutcome,
 };
 
 use crate::agent_machine::AgentMachine;
@@ -13,6 +14,7 @@ use super::super::transition::{NamespaceAgentFiles, NamespaceGeneration};
 /// opt-in KV-cache prefix reuse is enabled.
 #[derive(Debug, Clone)]
 pub(crate) struct CompactionPrefixReuse {
+    pub(crate) session_key: String,
     pub(crate) system_prompt: String,
     pub(crate) tools: Vec<crate::llm::ToolDefinition>,
 }
@@ -77,10 +79,12 @@ impl CompactionRequest {
 
     pub(crate) fn with_prefix_reuse(
         mut self,
+        session_key: String,
         system_prompt: String,
         tools: Vec<crate::llm::ToolDefinition>,
     ) -> Self {
         self.prefix_reuse = Some(CompactionPrefixReuse {
+            session_key,
             system_prompt,
             tools,
         });
@@ -236,4 +240,45 @@ pub(super) fn compaction_success_result(retry_count: usize) -> CompactionResult 
     } else {
         CompactionResult::Success
     }
+}
+
+pub(super) fn skipped_outcome(
+    request: &CompactionRequest,
+    input_prompt_tokens: usize,
+    reason: CompactionSkipReason,
+) -> CompactionOutcome {
+    CompactionOutcome::Skipped(SkippedCompactionOutcome {
+        request: request.metadata(),
+        input_prompt_tokens,
+        reason,
+    })
+}
+
+pub(super) fn applied_outcome(
+    request: &CompactionRequest,
+    input_prompt_tokens: usize,
+    output_prompt_tokens: usize,
+    retry_count: u32,
+    result: CompactionResult,
+) -> CompactionOutcome {
+    CompactionOutcome::Applied(AppliedCompactionOutcome {
+        request: request.metadata(),
+        input_prompt_tokens,
+        output_prompt_tokens,
+        retry_count,
+        result,
+    })
+}
+
+pub(super) fn failed_outcome(
+    request: &CompactionRequest,
+    input_prompt_tokens: usize,
+    retry_count: u32,
+) -> CompactionOutcome {
+    CompactionOutcome::Failed(FailedCompactionOutcome {
+        request: request.metadata(),
+        input_prompt_tokens,
+        retry_count,
+        result: CompactionResult::Failure,
+    })
 }

@@ -1,0 +1,15 @@
+{
+  "id": "compaction/model_downgrade",
+  "category": "compaction",
+  "description": "Switch a running process to a smaller context window.",
+  "blocking": true,
+  "command": "cargo test -p alan-agent-engine --lib runtime::engine::tests::model_binding::contention::next_turn::model_selection_bounds_compaction_and_next_generation -- --exact",
+  "assertions": [
+    "Rolling summaries and subsequent generation fit the selected window",
+    "The first constraint reaches summarization and the next input reaches generation"
+  ],
+  "kpi_tags": [
+    "model_selection",
+    "context_budget"
+  ]
+}

@@ -16,6 +16,34 @@ pub(super) struct TimedCompactionResult {
     pub(super) timed_out: bool,
 }
 
+pub(super) async fn bounded_output_tokens<E, F>(
+    window: u32,
+    input: usize,
+    limit: u32,
+    emit: &mut E,
+) -> Result<u32>
+where
+    E: FnMut(Event) -> F,
+    F: std::future::Future<Output = ()>,
+{
+    if window == 0 {
+        return Ok(limit);
+    }
+    let remaining = (window as usize).saturating_sub(input);
+    if remaining > 0 {
+        return Ok(limit.min(remaining as u32));
+    }
+    let message = format!(
+        "stream_error:context_length_exceeded: Estimated input ({input} tokens) fills the active context window ({window}). Shorten the input, try /compact or select a larger model."
+    );
+    emit(Event::Error {
+        message: message.clone(),
+        recoverable: true,
+    })
+    .await;
+    anyhow::bail!(message)
+}
+
 pub(super) fn estimate_runtime_system_instruction_tokens(instruction: &str) -> usize {
     crate::tape::estimate_text_tokens(instruction).saturating_add(1)
 }
@@ -122,6 +150,8 @@ pub(super) async fn maybe_compact_mid_turn_if_needed<E, F>(
     emit: &mut E,
     cancel: &CancellationToken,
     additional_prompt_tokens: usize,
+    system: &str,
+    tools: &[crate::llm::ToolDefinition],
 ) -> Result<()>
 where
     E: FnMut(Event) -> F,
@@ -139,12 +169,12 @@ where
     let estimated_prompt_tokens = state.machine.calibrated_prompt_tokens(
         Some(provider.as_str()),
         Some(model.as_str()),
-        None,
-        None,
+        Some(system),
+        Some(tools),
         Some(active_response_schema),
         additional_prompt_tokens,
     );
-    let context_window_tokens = state.runtime_config.context_window_tokens as usize;
+    let context_window_tokens = state.context_window_tokens() as usize;
     if !state
         .machine
         .can_auto_mid_turn_compact(estimated_prompt_tokens, context_window_tokens)
