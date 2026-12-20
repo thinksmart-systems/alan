@@ -647,22 +647,45 @@ async fn proactive_rolling_compaction_splits_before_sending_when_downgraded_to_s
     });
     state.core_config.memory.enabled = false;
     state.runtime_config.compaction_keep_last = 2;
-    // Simulate downgrading to a small window that fits each interaction chunk (~165 tokens)
-    // but cannot hold both interaction groups (~310 tokens) at once.
-    state.runtime_config.context_window_tokens = 240;
+    // The callable changes while the launch window stays large.
+    use crate::runtime::model_binding::{CallableIdentity, CapturedCallable, InputBinding};
+    let identity = CallableIdentity {
+        profile: "small".into(),
+        provider: "mock".into(),
+        model: "small".into(),
+        revision: "2".into(),
+        credential_ref: None,
+    };
+    let callable = CapturedCallable {
+        root: state.environment.root_transport(),
+        connection: "default".into(),
+        config: Config {
+            context_window_tokens: Some(4096),
+            ..Config::default()
+        },
+        identity: identity.clone(),
+    };
+    *state.environment.active_binding.write().unwrap() = Some((
+        InputBinding {
+            callable_binding: identity,
+            request_controls: Default::default(),
+        },
+        callable,
+    ));
+    assert!(state.runtime_config.context_window_tokens > 4096);
     state.machine.add_user_message(&format!(
         "Do not edit files; investigate only. {}",
-        "a".repeat(260)
+        "a".repeat(3500)
     ));
     state
         .machine
-        .add_assistant_message(&format!("Checked logs. {}", "b".repeat(260)), None);
+        .add_assistant_message(&format!("Checked logs. {}", "b".repeat(3500)), None);
     state
         .machine
-        .add_user_message(&format!("Now inspect compaction.rs {}", "c".repeat(260)));
+        .add_user_message(&format!("Now inspect compaction.rs {}", "c".repeat(3500)));
     state
         .machine
-        .add_assistant_message(&format!("Reading compaction.rs {}", "d".repeat(260)), None);
+        .add_assistant_message(&format!("Reading compaction.rs {}", "d".repeat(3500)), None);
     state.machine.add_user_message("keep-user");
     state.machine.add_assistant_message("keep-assistant", None);
 
@@ -671,7 +694,7 @@ async fn proactive_rolling_compaction_splits_before_sending_when_downgraded_to_s
     let outcome = maybe_compact_context_with_cancel(
         runtime,
         &mut emit,
-        &CompactionRequest::manual(None),
+        &CompactionRequest::automatic_pre_turn(),
         &CancellationToken::new(),
     )
     .await
@@ -681,6 +704,15 @@ async fn proactive_rolling_compaction_splits_before_sending_when_downgraded_to_s
     let recorded = requests.lock().unwrap();
     // Proactively split into 2 chunks without ever sending an oversized combined request.
     assert_eq!(recorded.len(), 2);
+    for request in recorded.iter() {
+        let input = estimate_llm_messages_tokens(&request.messages)
+            + prompt_definition_tokens(
+                request.system_prompt.as_deref().unwrap(),
+                &request.tools,
+                None,
+            );
+        assert!(input + request.max_tokens.unwrap() as usize <= 4096);
+    }
     assert!(
         recorded[0]
             .messages
@@ -718,8 +750,11 @@ async fn prefix_preserving_compaction_reuses_system_prompt_and_tools_and_falls_b
         crate::llm::ToolDefinition::new("read_file", "Read file")
             .with_parameters(serde_json::json!({})),
     ];
-    let request = CompactionRequest::manual(None)
-        .with_prefix_reuse("Active Turn System Prompt".to_string(), tools.clone());
+    let request = CompactionRequest::manual(None).with_prefix_reuse(
+        "session".into(),
+        "Active Turn System Prompt".to_string(),
+        tools.clone(),
+    );
 
     let mut emit = |_event: Event| async {};
     let runtime = crate::runtime::transition::compaction_runtime(&mut state);
@@ -738,6 +773,7 @@ async fn prefix_preserving_compaction_reuses_system_prompt_and_tools_and_falls_b
 
     let recorded = requests.lock().unwrap();
     assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].session_key.as_deref(), Some("session"));
     // Attempt 1 preserved the exact turn system prompt & tools for KV-cache prefix reuse.
     assert_eq!(
         recorded[0].system_prompt.as_deref(),
@@ -751,4 +787,32 @@ async fn prefix_preserving_compaction_reuses_system_prompt_and_tools_and_falls_b
         Some(crate::prompts::COMPACT_PROMPT)
     );
     assert!(recorded[1].tools.is_empty());
+}
+
+#[test]
+fn rolling_compaction_never_separates_calls_from_their_results() {
+    let call = Message::assistant_with_tools(
+        "",
+        vec![crate::tape::ToolRequest {
+            id: "read".into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({}),
+        }],
+    );
+    let messages = [
+        Message::user("investigate only"),
+        call,
+        Message::tool_text("read", "the output"),
+        Message::assistant("done"),
+    ];
+    assert_eq!(split_interaction_boundary(&messages[1..3]), None);
+    assert!(matches!(split_interaction_boundary(&messages), Some(1 | 3)));
+}
+
+#[test]
+fn compaction_reserves_output_even_for_small_models() {
+    let budget = |n| compaction_input_token_budget(n, COMPACTION_MAX_TOKENS).unwrap();
+    assert!(budget(8192) < 8192);
+    assert!(budget(16383) <= budget(16384));
+    assert_eq!(budget(32768), 32768 - 8192);
 }

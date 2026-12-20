@@ -632,7 +632,12 @@ async fn test_run_turn_performs_mid_turn_compaction_before_follow_up_generation(
     let mut state = create_test_state_with_provider_and_tools(provider, tools).await;
     state.runtime_config.compaction_trigger_messages = 1_000;
     state.runtime_config.compaction_keep_last = 1;
-    state.runtime_config.context_window_tokens = 512;
+    state
+        .prompt_cache
+        .set_system_prompt_mode(crate::SystemPromptMode::Replace {
+            prompt: "Use the tool.".into(),
+        });
+    state.runtime_config.context_window_tokens = 5600;
     state.runtime_config.compaction_hard_trigger_ratio = 0.5;
 
     let cancel = CancellationToken::new();
@@ -734,7 +739,12 @@ async fn test_run_turn_resets_mid_turn_compaction_budget_for_new_turns() {
     let mut state = create_test_state_with_provider_and_tools(provider, tools).await;
     state.runtime_config.compaction_trigger_messages = 1_000;
     state.runtime_config.compaction_keep_last = 1;
-    state.runtime_config.context_window_tokens = 512;
+    state
+        .prompt_cache
+        .set_system_prompt_mode(crate::SystemPromptMode::Replace {
+            prompt: "Use the tool.".into(),
+        });
+    state.runtime_config.context_window_tokens = 5600;
     state.runtime_config.compaction_hard_trigger_ratio = 0.5;
     state.machine.record_auto_mid_turn_compaction(256);
     state.machine.record_auto_mid_turn_compaction(512);

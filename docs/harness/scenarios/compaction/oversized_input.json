@@ -1,0 +1,13 @@
+{
+  "id": "compaction/oversized_input",
+  "category": "compaction",
+  "description": "Stop before sending an oversized prompt.",
+  "blocking": true,
+  "command": "cargo test -p alan-agent-engine --lib runtime::transition::turn_execution::tests::compaction_eval::oversized_input_stops_before_generation -- --exact",
+  "assertions": [
+    "No generation is issued when definitions exhaust the window"
+  ],
+  "kpi_tags": [
+    "context_budget"
+  ]
+}

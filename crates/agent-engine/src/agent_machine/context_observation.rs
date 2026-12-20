@@ -83,13 +83,13 @@ impl AgentMachine {
             && response_schema
                 .is_none_or(|s| anchor.response_schema_hash == s.map(fingerprint_json_value))
         {
-            let base = anchor
+            // Cancel the unchanged definitions before saturating. A conservative
+            // local estimate may be higher than the measured input.
+            return anchor
                 .reported_prompt_tokens
-                .saturating_sub(anchor.request_overhead_tokens);
-            let delta = self.tape.estimate_messages_tokens_from(anchor.tape_len);
-            return base
-                .saturating_add(delta)
-                .saturating_add(additional_prompt_tokens);
+                .saturating_add(additional_prompt_tokens)
+                .saturating_sub(anchor.request_overhead_tokens)
+                .saturating_add(self.tape.estimate_messages_tokens_from(anchor.tape_len));
         }
 
         self.tape

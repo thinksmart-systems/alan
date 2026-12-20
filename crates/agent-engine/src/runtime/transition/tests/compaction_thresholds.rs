@@ -81,13 +81,13 @@ async fn test_maybe_compact_context_with_mock_llm() {
 async fn test_maybe_compact_context_triggers_on_estimated_token_budget() {
     let config = Config::default();
     let mut machine = AgentMachine::new();
-    machine.add_user_message(&"x".repeat(1200));
-    machine.add_assistant_message(&"y".repeat(1200), None);
+    machine.add_user_message(&"x".repeat(3600));
+    machine.add_assistant_message(&"y".repeat(3600), None);
 
     let mut runtime_config = super::RuntimeConfig::default();
     runtime_config.compaction_trigger_messages = 100; // avoid message-count trigger
     runtime_config.compaction_keep_last = 1;
-    runtime_config.context_window_tokens = 256;
+    runtime_config.context_window_tokens = 2048;
     runtime_config.compaction_hard_trigger_ratio = 0.8;
 
     let mut state = RuntimeLoopState {
@@ -119,7 +119,7 @@ async fn test_maybe_compact_context_triggers_on_estimated_token_budget() {
     }));
     assert_eq!(
         state.machine.messages()[0].text_content(),
-        "y".repeat(1200)
+        "y".repeat(3600)
     );
 }
 
@@ -225,14 +225,7 @@ async fn test_auto_pre_turn_soft_compaction_flushes_memory_before_compaction() {
     let mut config = Config::default();
     config.memory.store_dir = Some(memory_dir.clone());
 
-    let mut machine = AgentMachine::new();
-    for i in 0..6 {
-        machine.add_user_message(&format!("Investigate blocker {i} in runtime compaction."));
-        machine.add_assistant_message(
-            &format!("Need to preserve file paths and next steps for blocker {i}."),
-            None,
-        );
-    }
+    let machine = compaction_history_with_retained_reply();
 
     let estimated_prompt_tokens = machine.estimated_prompt_tokens();
     let runtime_config = super::RuntimeConfig {
@@ -315,14 +308,7 @@ async fn test_auto_pre_turn_soft_compaction_continues_after_memory_flush_failure
     let mut config = Config::default();
     config.memory.store_dir = Some(memory_dir.clone());
 
-    let mut machine = AgentMachine::new();
-    for i in 0..6 {
-        machine.add_user_message(&format!("Investigate blocker {i} in runtime compaction."));
-        machine.add_assistant_message(
-            &format!("Need to preserve file paths and next steps for blocker {i}."),
-            None,
-        );
-    }
+    let machine = compaction_history_with_retained_reply();
 
     let estimated_prompt_tokens = machine.estimated_prompt_tokens();
     let runtime_config = super::RuntimeConfig {
@@ -408,14 +394,7 @@ async fn test_auto_pre_turn_soft_compaction_skips_memory_flush_when_nothing_is_d
     let mut config = Config::default();
     config.memory.store_dir = Some(memory_dir.clone());
 
-    let mut machine = AgentMachine::new();
-    for i in 0..6 {
-        machine.add_user_message(&format!("Investigate blocker {i} in runtime compaction."));
-        machine.add_assistant_message(
-            &format!("Need to preserve file paths and next steps for blocker {i}."),
-            None,
-        );
-    }
+    let machine = compaction_history_with_retained_reply();
 
     let estimated_prompt_tokens = machine.estimated_prompt_tokens();
     let runtime_config = super::RuntimeConfig {
@@ -504,14 +483,7 @@ async fn test_auto_pre_turn_soft_compaction_records_already_flushed_cycle_skip()
     let mut config = Config::default();
     config.memory.store_dir = Some(memory_dir.clone());
 
-    let mut machine = AgentMachine::new();
-    for i in 0..6 {
-        machine.add_user_message(&format!("Investigate blocker {i} in runtime compaction."));
-        machine.add_assistant_message(
-            &format!("Need to preserve file paths and next steps for blocker {i}."),
-            None,
-        );
-    }
+    let mut machine = compaction_history_with_retained_reply();
     machine.note_auto_memory_flush_attempt();
 
     let estimated_prompt_tokens = machine.estimated_prompt_tokens();
@@ -595,14 +567,7 @@ async fn test_auto_pre_turn_hard_compaction_skips_memory_flush() {
     let mut config = Config::default();
     config.memory.store_dir = Some(memory_dir);
 
-    let mut machine = AgentMachine::new();
-    for i in 0..6 {
-        machine.add_user_message(&format!("Investigate blocker {i} in runtime compaction."));
-        machine.add_assistant_message(
-            &format!("Need to preserve file paths and next steps for blocker {i}."),
-            None,
-        );
-    }
+    let machine = compaction_history_with_retained_reply();
 
     let estimated_prompt_tokens = machine.estimated_prompt_tokens();
     let runtime_config = super::RuntimeConfig {
@@ -850,4 +815,18 @@ async fn test_unknown_window_falls_back_to_message_threshold_for_auto_compaction
         state.machine.tape_summary(),
         Some("Unknown window compaction summary")
     );
+}
+
+fn compaction_history_with_retained_reply() -> AgentMachine {
+    let mut machine = AgentMachine::new();
+    for i in 0..6 {
+        machine.add_user_message(&format!("Investigate blocker {i} in runtime compaction."));
+        machine.add_assistant_message(
+            &format!("Need to preserve file paths and next steps for blocker {i}."),
+            None,
+        );
+    }
+    // Reserve room for the summary instructions and response at either threshold.
+    machine.add_assistant_message(&"retained output ".repeat(256), None);
+    machine
 }

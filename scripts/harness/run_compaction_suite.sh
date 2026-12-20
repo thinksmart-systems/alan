@@ -38,6 +38,9 @@ executed_scenarios_file="$artifact_root/.executed_scenarios.txt"
 : >"$executed_scenarios_file"
 
 fixtures=(
+    "docs/harness/scenarios/compaction/model_downgrade.json"
+    "docs/harness/scenarios/compaction/prefix_opt_in.json"
+    "docs/harness/scenarios/compaction/oversized_input.json"
     "docs/harness/scenarios/compaction/manual_success.json"
     "docs/harness/scenarios/compaction/soft_flush_success.json"
     "docs/harness/scenarios/compaction/soft_flush_skipped_no_durable_content.json"

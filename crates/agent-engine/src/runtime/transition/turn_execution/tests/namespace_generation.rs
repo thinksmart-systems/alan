@@ -479,7 +479,7 @@ async fn test_namespace_turn_omits_provider_local_responses_continuation_fields(
     };
     let mut state = create_test_state_with_provider(provider);
     state.runtime_config.streaming_mode = crate::config::StreamingMode::Off;
-    state.runtime_config.context_window_tokens = 1000;
+    state.runtime_config.context_window_tokens = 16_384;
     state.runtime_config.compaction_soft_trigger_ratio = 0.5;
     state.machine.add_user_message("Earlier input");
     state.machine.add_assistant_message("Earlier output", None);
@@ -828,7 +828,7 @@ async fn test_namespace_turn_does_not_use_provider_managed_compaction() {
     let mut state = create_test_state_with_provider(provider);
     state.runtime_config.streaming_mode = crate::config::StreamingMode::Off;
     state.runtime_config.compaction_trigger_messages = 0;
-    state.runtime_config.context_window_tokens = 1;
+    state.runtime_config.context_window_tokens = 16_384;
     state.runtime_config.compaction_soft_trigger_ratio = 0.0;
     state.runtime_config.compaction_hard_trigger_ratio = 0.0;
     state.machine.add_user_message("Earlier input");
@@ -880,7 +880,7 @@ async fn compaction_timeout_aborts_namespace_generation_before_continuing() {
     )
     .await;
     state.runtime_config.compaction_trigger_messages = 0;
-    state.runtime_config.context_window_tokens = 1;
+    state.runtime_config.context_window_tokens = 16_384;
     state.runtime_config.compaction_soft_trigger_ratio = 0.0;
     state.runtime_config.compaction_hard_trigger_ratio = 0.0;
     state.runtime_config.compaction_keep_last = 1;
@@ -934,7 +934,7 @@ async fn test_namespace_chatgpt_request_omits_provider_local_projection_fields()
     };
     let mut state = create_test_state_with_provider(provider);
     state.runtime_config.streaming_mode = crate::config::StreamingMode::Off;
-    state.runtime_config.context_window_tokens = 1000;
+    state.runtime_config.context_window_tokens = 16_384;
     state.runtime_config.compaction_soft_trigger_ratio = 0.5;
     state.machine.add_user_message("Earlier input");
     state.machine.add_assistant_message("Earlier output", None);

@@ -1,0 +1,13 @@
+{
+  "id": "compaction/prefix_opt_in",
+  "category": "compaction",
+  "description": "Compare the requests sent with prefix preservation off and on.",
+  "blocking": true,
+  "command": "cargo test -p alan-agent-engine --lib runtime::transition::turn_execution::tests::compaction_eval::prefix_opt_in_reuses_the_generation_session_and_definitions -- --exact",
+  "assertions": [
+    "Session, system and tool declarations match the generation request only when enabled"
+  ],
+  "kpi_tags": [
+    "prefix_request"
+  ]
+}

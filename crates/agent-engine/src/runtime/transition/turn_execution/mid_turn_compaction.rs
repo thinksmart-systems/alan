@@ -122,6 +122,8 @@ pub(super) async fn maybe_compact_mid_turn_if_needed<E, F>(
     emit: &mut E,
     cancel: &CancellationToken,
     additional_prompt_tokens: usize,
+    system: &str,
+    tools: &[crate::llm::ToolDefinition],
 ) -> Result<()>
 where
     E: FnMut(Event) -> F,
@@ -139,12 +141,12 @@ where
     let estimated_prompt_tokens = state.machine.calibrated_prompt_tokens(
         Some(provider.as_str()),
         Some(model.as_str()),
-        None,
-        None,
+        Some(system),
+        Some(tools),
         Some(active_response_schema),
         additional_prompt_tokens,
     );
-    let context_window_tokens = state.runtime_config.context_window_tokens as usize;
+    let context_window_tokens = state.context_window_tokens() as usize;
     if !state
         .machine
         .can_auto_mid_turn_compact(estimated_prompt_tokens, context_window_tokens)

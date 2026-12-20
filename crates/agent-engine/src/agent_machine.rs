@@ -156,6 +156,10 @@ impl AgentMachine {
         self.tape.compaction_count()
     }
 
+    pub(crate) fn bounded_tail_len(&self, keep_last: usize, budget: usize) -> usize {
+        self.tape.bounded_tail_len(keep_last, budget)
+    }
+
     pub(crate) fn compaction_retention_start(&self, keep_last: usize) -> usize {
         self.tape.compaction_retention_start(keep_last)
     }

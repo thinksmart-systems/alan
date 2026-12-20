@@ -342,6 +342,8 @@ async fn oversized_generation_turn_surfaces_payload_too_large_with_compact_hint(
         async {}
     };
 
+    // Exercise the independent transport limit even without a known model window.
+    state.runtime_config.context_window_tokens = 0;
     // Exceed MAX_GENERATION_DOC_BYTES (16 MiB).
     let oversized_input = "a".repeat((16 << 20) + 1024);
     let err = run_turn_with_cancel(

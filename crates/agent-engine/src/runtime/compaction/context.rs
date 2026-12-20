@@ -86,9 +86,15 @@ pub(super) fn split_interaction_boundary(messages: &[crate::tape::Message]) -> O
     }
     let mid = messages.len() / 2;
     (1..messages.len())
-        .filter(|&i| messages[i].is_user())
+        .filter(|&i| crate::tape::is_non_control_user_turn_boundary(&messages[i]))
         .min_by_key(|&i| i.abs_diff(mid))
-        .or(Some(mid))
+        .or_else(|| {
+            // Inside a long single turn keep each assistant call and all its
+            // results together. An indivisible block has no safe split.
+            (1..messages.len())
+                .filter(|&i| !matches!(messages[i], crate::tape::Message::Tool { .. }))
+                .min_by_key(|&i| i.abs_diff(mid))
+        })
 }
 
 pub(crate) const COMPACTION_TOOL_OUTPUT_CHAR_LIMIT: usize = 4_000;
@@ -705,14 +711,24 @@ pub(super) fn compaction_input_token_budget(
     }
     let window = context_window_tokens as usize;
     let output_reserve = usize::try_from(max_output_tokens).unwrap_or(0);
-    // Reserve full output budget on real model windows (>= 16K); on smaller
-    // windows keep the full window ceiling so tiny synthetic test windows do
-    // not prematurely split under-window inputs.
-    if window >= 16_384 {
-        Some(window.saturating_sub(output_reserve))
-    } else {
-        Some(window)
+    Some(window.saturating_sub(output_reserve.min(window.div_ceil(4))))
+}
+
+/// Non-history fields present on the wire, including tool schemas.
+pub(crate) fn prompt_definition_tokens(
+    system: &str,
+    tools: &[crate::llm::ToolDefinition],
+    schema: Option<&serde_json::Value>,
+) -> usize {
+    use crate::tape::estimate_text_tokens;
+    let mut tokens = estimate_text_tokens(system);
+    if !tools.is_empty() {
+        tokens += estimate_text_tokens(&serde_json::json!(tools).to_string());
     }
+    if let Some(schema) = schema {
+        tokens += estimate_text_tokens(&schema.to_string());
+    }
+    tokens
 }
 
 /// Build a KV-cache prefix-preserving compaction request that keeps the active
@@ -728,7 +744,9 @@ pub(super) fn build_prefix_preserving_compaction_request(
         "{}\nDo not call any tools. Output only the structured checkpoint handoff summary.",
         crate::prompts::COMPACT_PROMPT.trim()
     );
-    let llm_messages = build_tool_free_llm_messages(preamble, sanitized, &directive);
+    let mut llm_messages = preamble;
+    llm_messages.extend(crate::llm::project_messages(sanitized, false));
+    llm_messages.push(crate::llm::Message::user(directive));
     crate::llm::build_generation_request(
         Some(prefix.system_prompt.clone()),
         llm_messages,
@@ -736,6 +754,7 @@ pub(super) fn build_prefix_preserving_compaction_request(
         Some(0.2),
         Some(max_tokens),
     )
+    .with_session_key(prefix.session_key.clone())
 }
 
 #[cfg(test)]

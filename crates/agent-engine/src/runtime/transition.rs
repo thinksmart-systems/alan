@@ -131,6 +131,18 @@ pub(super) enum TurnExecutionOutcome {
 }
 
 impl RuntimeLoopState {
+    pub(crate) fn context_window_tokens(&self) -> u32 {
+        self.environment
+            .active_binding
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map_or(
+                self.runtime_config.context_window_tokens,
+                |(_, callable)| callable.config.effective_context_window_tokens(),
+            )
+    }
+
     /// Authoritative AgentFS path for the Process that owns this runtime state.
     pub(crate) fn process_path(&self) -> String {
         self.process_files()
@@ -183,7 +195,7 @@ pub(super) fn compaction_runtime(
     let settings = super::compaction::CompactionSettings::new(
         state.runtime_config.compaction_trigger_messages,
         state.runtime_config.compaction_keep_last,
-        state.runtime_config.context_window_tokens,
+        state.context_window_tokens(),
         state.runtime_config.compaction_soft_trigger_ratio,
         state.runtime_config.compaction_hard_trigger_ratio,
     );

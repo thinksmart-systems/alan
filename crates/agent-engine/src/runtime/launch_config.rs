@@ -23,6 +23,7 @@ struct ExplicitRuntimeOverrides {
     context_window_tokens: bool,
     compaction_soft_trigger_ratio: bool,
     compaction_hard_trigger_ratio: bool,
+    compaction_preserve_kv_cache_prefix: bool,
     request_control_intent: bool,
     streaming_mode: bool,
     partial_stream_recovery_mode: bool,
@@ -245,6 +246,7 @@ fn merge_runtime_config_from_core_overlay(
     sync_if_unmodified!(context_window_tokens);
     sync_if_unmodified!(compaction_soft_trigger_ratio);
     sync_if_unmodified!(compaction_hard_trigger_ratio);
+    sync_if_unmodified!(compaction_preserve_kv_cache_prefix);
     sync_if_unmodified!(request_control_intent);
     sync_if_unmodified!(streaming_mode);
     sync_if_unmodified!(partial_stream_recovery_mode);
