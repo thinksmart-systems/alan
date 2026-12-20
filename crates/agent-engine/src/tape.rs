@@ -870,7 +870,7 @@ fn render_context_items(items: &[ContextItem]) -> (Vec<Message>, usize) {
     (rendered_messages, token_estimate)
 }
 
-fn estimate_message_tokens(message: &Message) -> usize {
+pub(crate) fn estimate_message_tokens(message: &Message) -> usize {
     // Rough heuristic: ~4 chars/token plus a small per-message framing overhead.
     let parts_tokens: usize = message
         .parts()

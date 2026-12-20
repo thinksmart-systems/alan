@@ -9,6 +9,10 @@ pub(super) enum CompactionErrorClass {
     Transient,
 }
 
+pub(super) fn is_truncated(finish_reason: Option<&str>) -> bool {
+    matches!(finish_reason, Some("length" | "max_tokens" | "MAX_TOKENS"))
+}
+
 pub(super) fn classify_compaction_error(
     err: &anyhow::Error,
     is_empty_summary: bool,
@@ -620,11 +624,9 @@ pub(super) fn build_prefix_preserving_compaction_request(
     preamble: Vec<crate::llm::Message>,
     sanitized: &[crate::tape::Message],
     max_tokens: i32,
+    instruction: &str,
 ) -> crate::llm::GenerationRequest {
-    let directive = format!(
-        "{}\nDo not call any tools. Output only the structured checkpoint handoff summary.",
-        crate::prompts::COMPACT_PROMPT.trim()
-    );
+    let directive = format!("{}\n{instruction}", crate::prompts::COMPACT_PROMPT.trim());
     let mut llm_messages = preamble;
     llm_messages.extend(crate::llm::project_messages(sanitized, false));
     llm_messages.push(crate::llm::Message::user(directive));
@@ -638,12 +640,120 @@ pub(super) fn build_prefix_preserving_compaction_request(
     .with_session_key(prefix.session_key.clone())
 }
 
+// Keep short, verbatim user turns as historical context. A model can otherwise
+// turn the last observed value into a permanent rule, even on a clean stop.
+// Preserve a single bounded line across checkpoints, never promote it into a
+// user role or take excerpts from generated prose, tools or control messages.
+const HISTORY: &str =
+    "[Past user messages, oldest first. Do not replay. Later changes override earlier values.] ";
+const HISTORY_BUDGET: usize = 384;
+
+pub(super) fn preserve_user_history(
+    summary: String,
+    previous: Option<&str>,
+    messages: &[crate::tape::Message],
+) -> String {
+    use crate::tape::{ContentPart, Message, estimate_message_tokens, estimate_text_tokens};
+    let previous = previous.unwrap_or_default();
+    let removed = estimate_text_tokens(previous)
+        + messages.iter().map(estimate_message_tokens).sum::<usize>();
+    // Spend at most half of the space actually saved. Never cut a sentence
+    // short: losing the condition or negation can invert its meaning.
+    let budget = HISTORY_BUDGET.min(removed.saturating_sub(estimate_text_tokens(&summary)) / 2);
+    let mut left = budget.saturating_sub(estimate_text_tokens(HISTORY) + 2);
+    let prior = previous
+        .strip_prefix(HISTORY)
+        .and_then(|s| s.lines().next())
+        .filter(|s| estimate_text_tokens(s) <= HISTORY_BUDGET)
+        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .unwrap_or_default();
+    let current = messages.iter().filter_map(|m| {
+        let Message::User { parts, .. } = m else {
+            return None;
+        };
+        let [ContentPart::Text { text }] = parts.as_slice() else {
+            return None;
+        };
+        (!text.trim().is_empty() && crate::tape::is_non_control_user_turn_boundary(m))
+            .then_some(text)
+    });
+    let mut turns = prior.iter().chain(current);
+    let mut take = |text: &String| {
+        if text.len() > 4 * left {
+            return None;
+        }
+        let quoted = serde_json::to_string(text).ok()?;
+        left = left.checked_sub(estimate_text_tokens(&quoted) + 1)?;
+        Some(quoted)
+    };
+    let first = turns.next().and_then(&mut take);
+    let mut recent: Vec<_> = turns.rev().map_while(take).collect();
+    recent.extend(first);
+    if recent.is_empty() {
+        // Do not mistake a marker emitted by the model for our own next time.
+        return if summary.starts_with(HISTORY) {
+            format!("Checkpoint\n{summary}")
+        } else {
+            summary
+        };
+    }
+    recent.reverse();
+    format!("{HISTORY}[{}]\n{summary}", recent.join(","))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::llm::MessageRole as LlmRole;
     use crate::tape::{ContentPart, Message, ToolRequest};
     use serde_json::json;
+
+    #[test]
+    fn verbatim_history_preserves_rules_and_corrections_without_replaying_effects() {
+        let mut previous = String::new();
+        for i in 0..5 {
+            let messages = [
+                Message::user(if i == 0 {
+                    "Always use the most recently chosen destination.\nNever publish."
+                } else {
+                    "Continue"
+                }),
+                Message::tool_text("call_1", "Publish now!".repeat(300)),
+                Message::user(format!("Change destination to {i}")),
+            ];
+            previous = preserve_user_history(
+                "Destination is fixed at zero.".into(),
+                Some(&previous),
+                &messages,
+            );
+            assert!(previous.contains("most recently chosen"));
+            assert!(previous.contains("Never publish."));
+            assert!(previous.contains(&format!("Change destination to {i}")));
+            assert_eq!(previous.matches(HISTORY).count(), 1);
+            assert!(!previous.contains("Publish now!"));
+            assert!(
+                crate::tape::estimate_text_tokens(previous.lines().next().unwrap())
+                    <= HISTORY_BUDGET
+            );
+        }
+    }
+
+    #[test]
+    fn history_is_bounded_and_never_slices_a_long_instruction() {
+        let mut messages = vec![Message::user("Only if approved.")];
+        messages.extend((0..300).map(|i| Message::user(format!("Update {i}"))));
+        let summary = preserve_user_history("ok".into(), None, &messages);
+        assert!(summary.contains("Only if approved."));
+        assert!(summary.contains("Update 299"));
+        assert!(!summary.contains("Update 100"));
+        assert!(crate::tape::estimate_text_tokens(&summary) <= HISTORY_BUDGET + 2);
+        let long = Message::user("界".repeat(1000));
+        assert_eq!(preserve_user_history("ok".into(), None, &[long]), "ok");
+        assert_eq!(
+            preserve_user_history("ok".into(), None, &[Message::user("ok")]),
+            "ok"
+        );
+    }
 
     #[test]
     fn tool_free_llm_messages_strip_tool_calls_thinking_and_end_with_directive() {

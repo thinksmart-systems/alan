@@ -143,11 +143,12 @@ async fn compaction_generation_uses_namespace_llmfs() {
     );
     let last = recorded[0].messages.last().unwrap();
     assert_eq!(last.role, crate::llm::MessageRole::User);
-    assert_eq!(last.content, COMPACTION_TRAILING_DIRECTIVE);
+    assert!(last.content.contains("within 1024 tokens"));
 }
 
 struct SequencedRecordingProvider {
     requests: Arc<Mutex<Vec<GenerationRequest>>>,
+    finishes: std::collections::VecDeque<&'static str>,
     responses: Arc<Mutex<std::collections::VecDeque<String>>>,
 }
 
@@ -172,6 +173,7 @@ impl LlmProvider for SequencedRecordingProvider {
             .unwrap()
             .pop_front()
             .unwrap_or_default();
+        let finish = self.finishes.pop_front().unwrap_or("stop");
         let (tx, rx) = mpsc::channel(4);
         tokio::spawn(async move {
             let _ = tx
@@ -186,7 +188,7 @@ impl LlmProvider for SequencedRecordingProvider {
                     sequence_number: None,
                     tool_call_delta: None,
                     is_finished: true,
-                    finish_reason: Some("stop".to_string()),
+                    finish_reason: Some(finish.to_string()),
                 })
                 .await;
         });
@@ -207,6 +209,7 @@ async fn empty_summary_retries_preserving_all_messages_and_directive() {
         "recovered summary after empty responses".to_string(),
     ])));
     let mut state = namespace_state_with_provider(SequencedRecordingProvider {
+        finishes: Default::default(),
         requests: Arc::clone(&requests),
         responses,
     });
@@ -267,7 +270,7 @@ async fn empty_summary_retries_preserving_all_messages_and_directive() {
         assert_eq!(req.messages[0].role, crate::llm::MessageRole::Context);
         let last = req.messages.last().unwrap();
         assert_eq!(last.role, crate::llm::MessageRole::User);
-        assert_eq!(last.content, COMPACTION_TRAILING_DIRECTIVE);
+        assert!(last.content.contains("within 1024 tokens"));
     }
     assert_eq!(recorded[0].messages.len(), 6);
     assert_eq!(recorded[1].messages.len(), 6);
@@ -291,6 +294,7 @@ async fn persistent_empty_summary_exhausts_retries_without_mutating_tape_below_h
         String::new(),
     ])));
     let mut state = namespace_state_with_provider(SequencedRecordingProvider {
+        finishes: Default::default(),
         requests: Arc::clone(&requests),
         responses,
     });
@@ -317,7 +321,7 @@ async fn persistent_empty_summary_exhausts_retries_without_mutating_tape_below_h
 
     match outcome {
         CompactionOutcome::Failed(failed) => {
-            // Retries up to MAX_EMPTY_SUMMARY_RETRIES (2) without dropping messages.
+            // Retries up to MAX_INVALID_SUMMARY_RETRIES (2) without dropping messages.
             assert_eq!(failed.retry_count, 2);
             assert_eq!(failed.result, CompactionResult::Failure);
         }
@@ -815,4 +819,59 @@ fn compaction_reserves_output_even_for_small_models() {
     assert!(budget(8192) < 8192);
     assert!(budget(16383) <= budget(16384));
     assert_eq!(budget(32768), 32768 - 8192);
+}
+
+#[tokio::test]
+async fn bounded_handoffs_shorten_on_truncation_and_never_apply_partial_text() {
+    for final_reason in ["stop", "max_output_tokens", "MAX_TOKENS"] {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut state = namespace_state_with_provider(SequencedRecordingProvider {
+            requests: requests.clone(),
+            finishes: ["length", "max_tokens", final_reason].into(),
+            responses: Arc::new(Mutex::new(
+                [
+                    "partial".into(),
+                    "short partial".into(),
+                    "Read only.".into(),
+                ]
+                .into(),
+            )),
+        });
+        state.runtime_config.max_tokens = 512;
+        state.core_config.memory.enabled = false;
+        state.machine.add_user_message("Read only.");
+        state.machine.add_assistant_message("Acknowledged", None);
+        state.machine.add_user_message("Next");
+        let original = state.machine.messages().to_vec();
+        let runtime = crate::runtime::transition::compaction_runtime(&mut state);
+        let outcome = maybe_compact_context_with_cancel(
+            runtime,
+            &mut |_: Event| async {},
+            &CompactionRequest::manual(None),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let calls = requests.lock().unwrap();
+        assert_eq!(calls.len(), 3, "{final_reason} {outcome:?}");
+        for (call, target) in calls.iter().zip([256, 128, 64]) {
+            assert_eq!(call.max_tokens, Some(512));
+            assert!(
+                call.messages
+                    .last()
+                    .unwrap()
+                    .content
+                    .contains(&format!("within {target} tokens"))
+            );
+            assert!(call.messages.iter().any(|m| m.content == "Read only."));
+        }
+        if final_reason == "stop" {
+            assert!(matches!(outcome, CompactionOutcome::Applied(_)));
+            assert_eq!(state.machine.tape_summary(), Some("Read only."));
+        } else {
+            assert!(matches!(outcome, CompactionOutcome::Failed(_)));
+            assert_eq!(state.machine.messages(), original);
+            assert!(state.machine.tape_summary().is_none());
+        }
+    }
 }

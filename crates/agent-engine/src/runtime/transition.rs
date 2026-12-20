@@ -131,6 +131,25 @@ pub(super) enum TurnExecutionOutcome {
 }
 
 impl RuntimeLoopState {
+    fn active_provider_and_model(&self) -> (String, String) {
+        let captured = self
+            .environment
+            .active_binding
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, callable)) = captured.as_ref() {
+            (
+                callable.identity.provider.clone(),
+                callable.identity.model.clone(),
+            )
+        } else {
+            (
+                self.core_config.llm_provider.as_str().to_string(),
+                self.core_config.effective_model().to_string(),
+            )
+        }
+    }
+
     pub(crate) fn context_window_tokens(&self) -> u32 {
         self.environment
             .active_binding
@@ -192,12 +211,17 @@ pub(super) fn compaction_runtime(
     let generation = state.namespace_generation();
     let agent_files = state.agent_files();
     let process_path = state.process_path();
+    let (provider, model) = state.active_provider_and_model();
     let settings = super::compaction::CompactionSettings::new(
         state.runtime_config.compaction_trigger_messages,
         state.runtime_config.compaction_keep_last,
         state.context_window_tokens(),
         state.runtime_config.compaction_soft_trigger_ratio,
         state.runtime_config.compaction_hard_trigger_ratio,
+    )
+    .with_generation_limits(
+        state.runtime_config.max_tokens,
+        alan_llm::supports_non_reasoning_checkpoint(&provider, &model),
     );
     let memory = super::compaction::CompactionMemory::new(
         state.core_config.memory.enabled,

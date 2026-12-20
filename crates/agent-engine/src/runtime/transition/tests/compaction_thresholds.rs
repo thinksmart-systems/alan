@@ -811,10 +811,9 @@ async fn test_unknown_window_falls_back_to_message_threshold_for_auto_compaction
     .await
     .unwrap();
     assert!(matches!(outcome, CompactionOutcome::Applied(_)));
-    assert_eq!(
-        state.machine.tape_summary(),
-        Some("Unknown window compaction summary")
-    );
+    let summary = state.machine.tape_summary().unwrap();
+    assert!(summary.contains(r#""Short message 0""#));
+    assert_eq!(summary.lines().last(), Some("Unknown window compaction summary"));
 }
 
 fn compaction_history_with_retained_reply() -> AgentMachine {

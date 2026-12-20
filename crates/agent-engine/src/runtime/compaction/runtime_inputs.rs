@@ -142,6 +142,8 @@ fn normalize_compaction_focus(focus: Option<String>) -> Option<String> {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CompactionSettings {
+    pub(super) max_output_tokens: i32,
+    pub(super) supports_no_thinking: bool,
     pub(super) trigger_messages: usize,
     pub(super) keep_last: usize,
     pub(super) context_window_tokens: u32,
@@ -150,6 +152,53 @@ pub(crate) struct CompactionSettings {
 }
 
 impl CompactionSettings {
+    pub(crate) fn with_generation_limits(mut self, limit: u32, supports_no_thinking: bool) -> Self {
+        self.max_output_tokens = limit.min(super::COMPACTION_MAX_TOKENS as u32) as i32;
+        self.supports_no_thinking = supports_no_thinking;
+        self
+    }
+
+    pub(super) fn bound_request(
+        &self,
+        req: &mut alan_llm::GenerationRequest,
+        input: usize,
+        truncations: usize,
+        prefix: bool,
+    ) -> bool {
+        let mut output = self.max_output_tokens;
+        if self.context_window_tokens != 0 {
+            output = (output as usize)
+                .min((self.context_window_tokens as usize).saturating_sub(input))
+                as i32;
+        }
+        if output == 0 {
+            return false;
+        }
+        req.max_tokens = Some(output);
+        if self.supports_no_thinking && (output <= 1024 || truncations > 0) {
+            req.reasoning.effort = Some(alan_llm::ReasoningEffort::None);
+        }
+        if (truncations > 0 || output < self.max_output_tokens)
+            && let Some(last) = req.messages.last_mut()
+        {
+            let directive = Self::directive(output, truncations);
+            last.content = if prefix {
+                format!("{}\n{directive}", crate::prompts::COMPACT_PROMPT.trim())
+            } else {
+                directive
+            };
+        }
+        true
+    }
+
+    pub(super) fn directive(limit: i32, truncations: usize) -> String {
+        // Leave room for formatting, tokenizer variance and provider reasoning.
+        let target = (limit.min(2048) / (2 << truncations)).max(1);
+        format!(
+            "Summarize the conversation above. Output only a checkpoint within {target} tokens. Use fragments, not a turn-by-turn list. No tool calls."
+        )
+    }
+
     pub(crate) fn new(
         trigger_messages: usize,
         keep_last: usize,
@@ -158,6 +207,8 @@ impl CompactionSettings {
         hard_trigger_ratio: f32,
     ) -> Self {
         Self {
+            max_output_tokens: super::COMPACTION_MAX_TOKENS,
+            supports_no_thinking: false,
             trigger_messages,
             keep_last,
             context_window_tokens,

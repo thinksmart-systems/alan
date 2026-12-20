@@ -53,6 +53,28 @@ fn token_trigger_threshold(context_window_tokens: usize, ratio: f32) -> usize {
     }
 }
 
+/// Apply adapter calibration exclusively to elective pre-turn compaction.
+/// Only discount the pending text, never measured history, tool JSON or definitions.
+/// Keep the original hard trigger, generation limits and window checks intact.
+pub(crate) fn pre_turn_pressure_tokens(
+    estimate: usize,
+    window: u32,
+    hard_ratio: f32,
+    model: &str,
+    pending: Option<&[crate::tape::ContentPart]>,
+) -> usize {
+    if estimate >= token_trigger_threshold(window as usize, hard_ratio.clamp(0.0, 1.0)) {
+        return estimate;
+    }
+    let mut adjusted = estimate;
+    for part in pending.unwrap_or_default() {
+        if let crate::tape::ContentPart::Text { text } = part {
+            adjusted = adjusted.saturating_sub(alan_llm::elective_text_token_discount(model, text));
+        }
+    }
+    adjusted
+}
+
 pub(super) fn evaluate_compaction_pressure(
     settings: &super::CompactionSettings,
     request: &CompactionRequest,
@@ -125,6 +147,63 @@ pub(super) fn evaluate_compaction_pressure(
 mod tests {
     use super::*;
     use crate::runtime::compaction::CompactionSettings;
+
+    #[test]
+    fn chinese_input_can_defer_soft_compaction_but_never_a_hard_trigger() {
+        let settings = CompactionSettings::new(60, 12, 10_000, 0.70, 0.80);
+        let model = "deepseek/deepseek-v4.1-flash";
+        let pressure = |estimate, model, input| {
+            let adjusted = pre_turn_pressure_tokens(
+                estimate,
+                10_000,
+                0.80,
+                model,
+                Some(&[crate::tape::ContentPart::text(input)]),
+            );
+            evaluate_compaction_pressure(
+                &settings,
+                &CompactionRequest::automatic_pre_turn(),
+                10,
+                adjusted,
+            )
+            .level
+        };
+        let text = "继续核对原始约束".repeat(200);
+        assert_eq!(
+            pressure(7300, model, &text),
+            CompactionPressureLevel::BelowSoft
+        );
+        assert_eq!(pressure(8001, model, &text), CompactionPressureLevel::Hard);
+        assert_eq!(
+            pressure(7300, "other", &text),
+            CompactionPressureLevel::Soft
+        );
+        assert_eq!(
+            pressure(7300, model, &"a".repeat(2000)),
+            CompactionPressureLevel::Soft
+        );
+    }
+
+    #[test]
+    #[ignore = "offline corpus supplied by scripts/harness/chinese_tokens.py"]
+    fn chinese_token_corpus() {
+        let Ok(path) = std::env::var("ALAN_TOKEN_CORPUS") else {
+            return;
+        };
+        let samples: Vec<String> =
+            serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+        for text in samples {
+            let base = crate::tape::estimate_text_tokens(&text);
+            let soft = pre_turn_pressure_tokens(
+                base,
+                1_000_000,
+                0.8,
+                "deepseek/deepseek-v4.1-flash",
+                Some(&[crate::tape::ContentPart::text(text)]),
+            );
+            println!("ESTIMATE {base} {soft}");
+        }
+    }
 
     #[test]
     fn known_window_ignores_message_count_when_token_utilization_is_low() {

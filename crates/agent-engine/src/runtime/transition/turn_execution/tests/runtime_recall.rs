@@ -528,9 +528,9 @@ async fn test_maybe_compact_mid_turn_accounts_for_runtime_prompt_overhead() {
     .await;
 
     assert!(result.is_ok());
-    assert_eq!(
-        state.machine.tape_summary(),
-        Some("MID_TURN_COMPACTION_SUMMARY")
-    );
+    let summary = state.machine.tape_summary().unwrap();
+    assert!(summary.contains("Mid-turn user context 0"));
+    assert_eq!(summary.lines().last(), Some("MID_TURN_COMPACTION_SUMMARY"));
+    assert!(state.machine.estimated_prompt_tokens() < base_prompt_tokens);
     assert_eq!(state.machine.compactions_this_turn(), 1);
 }

@@ -62,7 +62,9 @@ async fn test_manual_compaction_records_audit_fields() {
         compacted.attempt_id.as_deref(),
         Some(attempt.attempt_id.as_str())
     );
-    assert_eq!(compacted.message, "Manual compaction summary");
+    assert_eq!(state.machine.tape_summary(), Some(compacted.message.as_str()));
+    assert!(compacted.message.contains(r#""Message 0""#));
+    assert_eq!(compacted.message.lines().last(), Some("Manual compaction summary"));
     assert_eq!(compacted.trigger, Some(CompactionTrigger::Manual));
     assert_eq!(compacted.reason, Some(CompactionReason::ExplicitRequest));
     assert_eq!(
@@ -138,7 +140,9 @@ async fn test_compaction_retry_result_is_audited_after_transient_failure() {
         compacted.attempt_id.as_deref(),
         Some(attempt.attempt_id.as_str())
     );
-    assert_eq!(compacted.message, "Compaction summary after retry");
+    assert_eq!(state.machine.tape_summary(), Some(compacted.message.as_str()));
+    assert!(compacted.message.contains(r#""Message 0""#));
+    assert_eq!(compacted.message.lines().last(), Some("Compaction summary after retry"));
     assert_eq!(compacted.retry_count, Some(1));
     assert_eq!(compacted.result, Some(CompactionResult::Retry));
 }
