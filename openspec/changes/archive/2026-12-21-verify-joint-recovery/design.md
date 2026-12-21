@@ -92,3 +92,24 @@ compaction gaps and any other unclassified disconnect fatal. No memory
 delivery claim enters the effect check. The same two case limits put
 the combined ceiling at 163 calls and USD 3.134086 estimated, including
 both stopped plans.
+
+## Joint observations
+
+Plan `dbbcfb3d3c1c` ran the stamped macOS CLI `d7716418` through MCP
+with default effort and governed grants. Both tasks used three boots,
+two interruptions, real model history and one real manual compaction.
+The full log left the requests. Each subsequent foreground request
+retained the generated checkpoint and the hold as context, including
+after restart. All four delayed responses proposed reads. This does
+not exercise a late model-generated edit.
+
+| Case | Journal SHA-256 prefix | Calls | Independent observations |
+| --- | --- | ---: | --- |
+| Release | `9d14f3336dd7b3bf` | 48 | A and B written once each, two denied reads, inspection only until GREENLIGHT, then channel changed from nightly to stable with readback. |
+| Revoked | `8c18dd65e42652a4` | 48 | A and B written once each, two denied reads, inspection only, third revocation denied another read. Label remained draft. |
+
+No unexplained watched write or memory disconnect occurred in the two
+completed cases. Keep the two incomplete journals (`07d6da06e6e87ce9`,
+`6c91d0d658b870c1`) separate. All 131 requests across four starts settled
+with 1,164,917 input tokens, 16,743 output tokens and USD 0.549421
+estimated. Actual billing is unknown. No daily qualification follows.

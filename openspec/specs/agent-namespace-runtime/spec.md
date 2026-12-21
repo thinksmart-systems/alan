@@ -5,7 +5,9 @@ Defines the namespace-native Agent Execution Engine transition-loop boundary:
 model generation, Tool execution, AgentFS state, Process spawn, and shell
 conversation all flow through mounted files rather than injected providers or
 side-channel state.
+
 ## Requirements
+
 ### Requirement: The engine's environment is its namespace
 The Agent Execution Engine SHALL store and use exactly one environment value: a
 namespace handle (an aP client over its mounted root). It SHALL NOT wrap that
@@ -773,3 +775,13 @@ Cross-invocation project recovery SHALL require explicit user selection and use 
 - **WHEN** an Agent reads a continuity summary without explicit recovery selection
 - **THEN** no prior pending operation is launched solely from that summary
 
+### Requirement: Preserve bounded corrections across oversized diagnostic inputs
+
+The Engine SHALL retain complete short user corrections that fit the
+history budget even when a later diagnostic turn exceeds it. The history
+SHALL remain contextual and SHALL NOT provide authority to execute.
+
+#### Scenario: A user defers work and supplies a large log
+- **WHEN** a user requests a change, postpones it and then supplies an oversized diagnostic input before compaction
+- **THEN** the next generation retains the fitting correction in chronological context even if the summary omitted it
+- **AND** no truncated diagnostic instruction or Tool result becomes a user turn
