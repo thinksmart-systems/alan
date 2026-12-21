@@ -145,7 +145,7 @@ fn active(store: Store, id: Id) -> bool {
 
 pub(crate) fn bar(store: Store) -> View {
     let d = store.desktop;
-    let item = move |name| super::menu::bar_item(store, name);
+
     let now = || chrono::Local::now().format("%H:%M").to_string();
     let clock = signal(now());
     drop(spawn(async move {
@@ -160,7 +160,7 @@ pub(crate) fn bar(store: Store) -> View {
         .flex_shrink_0()
         .pl(move || px(title_bar().left.0.max(76.) + 8.))
         .pr(px(16.))
-        .gap(px(10.))
+        .gap(px(8.))
         .bg(|| hex(if is_dark() { 0x08216a } else { 0x002fa7 }))
         .child(
             row()
@@ -181,21 +181,15 @@ pub(crate) fn bar(store: Store) -> View {
                     .w(px(43.))
                     .h(px(22.)),
                 )
-                .child(super::menu::chevron()),
+                .child(icon16(
+                    include_str!("../../assets/iconmcp/chevron-down.path"),
+                    true,
+                )),
         )
-        .child(view().w(px(1.)).h(px(16.)).bg(hexa(0xffffff55)))
-        .child(
-            row()
-                .gap(px(4.))
-                .child(item("New"))
-                .child(item("Namespace"))
-                .child(item("Window")),
-        )
+        .child(super::menu::selection(store))
         .child(view().flex_1().h_full().window_drag(true))
         .child(super::menu::update_pill(store))
         .child(super::menu::activity(store))
-        .child(item("Help"))
-        .child(view().w(px(1.)).h(px(16.)).bg(hexa(0xffffff55)))
         .child(
             text(move || clock.get())
                 .text_size(px(ts::BODY))
@@ -204,6 +198,14 @@ pub(crate) fn bar(store: Store) -> View {
         )
 }
 
+fn tag_button(label: &'static str, click: impl Fn() + 'static) -> View {
+    view()
+        .p(px(6.))
+        .cursor_pointer()
+        .hover(|s| s.bg(ink::select()))
+        .tooltip(hint(label))
+        .on_press(click)
+}
 fn tag(store: Store, id: Id) -> View {
     let d = store.desktop;
     let initial = target(store, id);
@@ -212,7 +214,7 @@ fn tag(store: Store, id: Id) -> View {
     let is_settings = matches!(initial, Target::Settings);
     let diff = matches!(initial, Target::Diff(_));
     let is_agent_like = !blank && !ns && !is_settings && !diff;
-    let address = matches!(initial, Target::Agent(..));
+
     // Measure the two intrinsic groups without the flexible space between them.
     // Their size must not depend on the tile width, or reflow can feed back.
     let group = move |side: usize| {
@@ -227,7 +229,7 @@ fn tag(store: Store, id: Id) -> View {
     let mut bar = group(0)
         .child(
             row()
-                .w(px(24.))
+                .w(px(21.))
                 .h_full()
                 .justify_center()
                 .flex_shrink_0()
@@ -257,37 +259,30 @@ fn tag(store: Store, id: Id) -> View {
             view()
                 .ml(px(5.))
                 .mr(px(7.))
-                .max_w(px(224.))
+                .max_w(px(164.))
                 .cursor_pointer()
                 .tooltip(hint(move || description(store, &target(store, id))))
                 .on_press(move || match target(store, id) {
-                    Target::Agent(k, p) => store.browse(k, p),
-                    Target::Namespace(k) => store.browse(k, "/".into()),
+                    Target::Agent(k, p) => store.browse_from(Some(id), k, p),
+                    Target::Namespace(k) => store.browse_from(Some(id), k, "/".into()),
                     _ => store.activate(id),
                 })
                 .child(
                     body(move || match target(store, id) {
-                        Target::Agent(_, p) => format!("{}  {p}", tag_project(store, id)),
+                        Target::Agent(..) => topic(store, &target(store, id)),
+                        Target::Namespace(_) => path(store, &target(store, id))
+                            .rsplit('/')
+                            .next()
+                            .filter(|n| !n.is_empty() && *n != "catalog")
+                            .unwrap_or("Namespace")
+                            .to_owned(),
                         Target::Blank(_) => "Alan Agent".to_string(),
                         Target::Diff(_) => format!("Diff  ·  {}", tag_project(store, id)),
                         Target::Project(_) => tag_project(store, id),
                         t => topic(store, &t),
                     })
-                    .font_family(if address { MONO } else { "system-ui" })
-                    .text_size(px(if address { ts::PATH } else { ts::BODY }))
-                    .font_weight(if address {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::SEMIBOLD
-                    })
+                    .font_weight(FontWeight::MEDIUM)
                     .letter_spacing(px(-0.13))
-                    .text_color(move || {
-                        if address && active(store, id) {
-                            ink::accent()
-                        } else {
-                            ink::text()
-                        }
-                    })
                     .truncate(),
                 ),
         )
@@ -298,26 +293,25 @@ fn tag(store: Store, id: Id) -> View {
     if blank {
         bar = bar.child(small("Draft").ml(px(5.)).text_color(ink::muted));
     }
-    if ns {
-        for (label, p) in [("Files", "/"), ("History", namespace::HISTORY)] {
-            bar = bar.child(action(label, move || {
-                if let Some(k) = target(store, id).boot() {
-                    store.browse(k.into(), p.into())
-                }
-            }));
+    if ns || is_agent_like {
+        let mut stage_tabs = row().h_full().gap(px(0.));
+        if is_agent_like {
+            stage_tabs = stage_tabs.agent_presence_target(ids::STAGE_TAB);
         }
-    } else if is_agent_like {
-        let mut stage_tabs = row()
-            .h_full()
-            .gap(px(0.))
-            .agent_presence_target(ids::STAGE_TAB);
-        for (label, tab) in [("Chat", StageTab::Conversation), ("Tape", StageTab::Tape)] {
+        let labels = if ns {
+            ["Files", "History"]
+        } else {
+            ["Chat", "Tape"]
+        };
+        for (index, label) in labels.into_iter().enumerate() {
+            let secondary = index == 1;
             let selected = move || {
-                if active(store, id) {
-                    store.stage_tab.get() == tab
+                let second = if ns {
+                    path(store, &target(store, id)) == namespace::HISTORY
                 } else {
-                    tab == StageTab::Conversation
-                }
+                    active(store, id) && store.stage_tab.get() == StageTab::Tape
+                };
+                second == secondary
             };
             stage_tabs = stage_tabs.child(
                 column()
@@ -325,7 +319,28 @@ fn tag(store: Store, id: Id) -> View {
                     .px(px(6.))
                     .justify_center()
                     .cursor_pointer()
-                    .on_press(move || store.activate_tab(id, tab))
+                    .on_press(move || {
+                        if ns {
+                            if selected() {
+                                store.activate(id);
+                            } else if let Target::Namespace(k) = target(store, id) {
+                                store.browse_from(
+                                    Some(id),
+                                    k,
+                                    if secondary { namespace::HISTORY } else { "/" }.into(),
+                                );
+                            }
+                        } else {
+                            store.activate_tab(
+                                id,
+                                if secondary {
+                                    StageTab::Tape
+                                } else {
+                                    StageTab::Conversation
+                                },
+                            )
+                        }
+                    })
                     .child(
                         body(label)
                             .font_weight(FontWeight::MEDIUM)
@@ -356,66 +371,56 @@ fn tag(store: Store, id: Id) -> View {
         bar = bar.child(stage_tabs);
     }
     let leading = bar;
-    let mut bar = group(1).pl(px(12.)).pr(px(9.));
+    let mut bar = group(1).gap(px(1.)).pl(px(7.)).pr(px(4.));
     if is_agent_like {
         bar = bar.child(
-            view()
-                .cursor_pointer()
-                .p(px(4.))
-                .tooltip(hint("Context & Usage   ⌘I"))
-                .on_press(move || {
-                    store.activate(id);
-                    store.toggle_drawer()
-                })
-                .agent_presence_target(ids::INSPECTOR_OPEN)
-                .child(glyph("M2 4h20v16H2zM14 4v16")),
+            tag_button("Context & Usage   ⌘I", move || {
+                store.activate(id);
+                store.toggle_drawer()
+            })
+            .agent_presence_target(ids::INSPECTOR_OPEN)
+            .child(icon16(
+                include_str!("../../assets/iconmcp/info.path"),
+                false,
+            )),
         );
     }
     let trailing = bar
         .child(when(
             move || d.board.with(|b| b.visible().nth(1).is_some()),
             move || {
-                action(
-                    move || {
-                        d.board.with(|b| {
-                            if b.tile(id).is_some_and(|t| t.zoom) {
-                                "Fit"
+                tag_button("Toggle full width   ⇧⌘F", move || {
+                    store.toggle_width(id)
+                })
+                .child(each(
+                    move || vec![d.board.with(|b| b.tile(id).is_some_and(|t| t.zoom))],
+                    |z| *z,
+                    |z, _| {
+                        icon16(
+                            if z.get() {
+                                include_str!("../../assets/iconmcp/split-editor.path")
                             } else {
-                                "Fill"
-                            }
-                        })
+                                include_str!("../../assets/iconmcp/unfold-horizontal.path")
+                            },
+                            false,
+                        )
                     },
-                    move || {
-                        d.board.update(|b| b.zoom(id));
-                        store.activate(id)
-                    },
-                )
-                .tooltip(hint("Toggle full width and tiled width"))
+                ))
             },
         ))
         .child(
-            action("Close", move || {
-                let has_blank_draft = blank
-                    && store
-                        .desktop
-                        .blank_text
-                        .with_untracked(|m| m.get(&id).is_some_and(|s| !s.trim().is_empty()));
-                if has_blank_draft {
-                    store.request_confirm(
-                    "Discard unsent draft?",
-                    "This view has an unsent draft that has not been submitted to any Alan host.",
-                    "Discard & Close",
-                    move || store.dismiss(id, true),
-                );
+            tag_button(
+                if is_agent_like {
+                    "Close view · Agent keeps running   ⇧⌘W"
                 } else {
-                    store.dismiss(id, true);
-                }
-            })
-            .tooltip(hint(if blank {
-                "Discard blank view and draft"
-            } else {
-                "Close view · Agent keeps running"
-            })),
+                    "Close view   ⇧⌘W"
+                },
+                move || store.close_view(id),
+            )
+            .child(icon16(
+                include_str!("../../assets/iconmcp/close.path"),
+                false,
+            )),
         );
     row()
         .h(px(35.))
@@ -510,7 +515,7 @@ fn tile(store: Store, id: Id) -> View {
     } else if let Target::Diff(key) = target(store, id) {
         content = content.child(crate::changes_view::render(store, id, key));
     } else if let Target::Namespace(key) = target(store, id) {
-        content = content.child(namespace::render(store, key));
+        content = content.child(namespace::render(store, id, key));
     } else if target(store, id) == Target::Settings {
         content = content.child(
             view()

@@ -125,6 +125,8 @@ pub enum PageContent {
 pub(super) struct Page {
     pub path: String,
     seq: u64,
+    source: Option<(u64, Target)>,
+    lines: Option<(usize, usize)>,
     content: PageContent,
 }
 
@@ -185,14 +187,27 @@ impl Store {
     }
 
     pub(crate) fn browse(&self, key: String, path: String) {
+        self.browse_from(self.desktop.board.with_untracked(|b| b.active), key, path);
+    }
+
+    pub(super) fn browse_from(&self, from: Option<u64>, key: String, path: String) {
         if !instance(*self, &key).is_some_and(|i| i.link == Link::Live) {
             self.toast
                 .set(Some(("Connect to a running instance first".into(), false)));
             return;
         }
+        let source = self.desktop.board.with_untracked(|b| {
+            let t = b.tile(from?)?;
+            Some((t.id, t.target.clone()))
+        });
         let mut seq = 0;
         self.desktop.pages.update(|pages| {
             let p = pages.entry(key.clone()).or_default();
+            // Navigation inside a visible Namespace keeps its originating chat.
+            if !matches!(&source, Some((_, Target::Namespace(k))) if k == &key) {
+                p.source = source.filter(|(_, t)| matches!(t, Target::Agent(k, _) if k == &key));
+            }
+            p.lines = None;
             p.seq += 1;
             seq = p.seq;
             p.path = path.clone();
@@ -369,7 +384,187 @@ fn inspect_agent(store: Store, key: String, path: String) -> View {
         .child(divider_h())
 }
 
-pub(super) fn render(store: Store, key: String) -> View {
+impl Page {
+    pub(super) fn is_file(&self) -> bool {
+        matches!(self.content, PageContent::File(_))
+    }
+    pub(super) fn selected_lines(&self) -> Option<String> {
+        let (a, b) = self.lines?;
+        Some(if a == b {
+            format!("L{a}")
+        } else {
+            format!("L{}–{}", a.min(b), a.max(b))
+        })
+    }
+    fn reference(&self) -> String {
+        let mut text = format!("@{}", self.path);
+        if let Some((a, b)) = self.lines {
+            text.push_str(&format!(":{}", a.min(b)));
+            if a != b {
+                text.push_str(&format!("-{}", a.max(b)));
+            }
+        }
+        text
+    }
+}
+
+impl Store {
+    pub(super) fn ask_alan(&self) {
+        if self.desktop_shortcuts_blocked() {
+            return;
+        }
+        let Some(Target::Namespace(key)) = self.active_target() else {
+            return;
+        };
+        let Some((source, reference)) = self.desktop.pages.with_untracked(|pages| {
+            let page = pages.get(&key)?;
+            page.is_file()
+                .then(|| (page.source.clone(), page.reference()))
+        }) else {
+            return;
+        };
+        if !instance(*self, &key).is_some_and(|i| i.link == Link::Live) {
+            self.toast
+                .set(Some(("Reconnect before adding a reference".into(), false)));
+            return;
+        }
+        let Some((id, target)) = source.filter(|(id, t)| {
+            self.desktop
+                .board
+                .with_untracked(|b| b.tile(*id).is_some_and(|z| &z.target == t))
+        }) else {
+            self.new_view();
+            if let Some(id) = self.desktop.board.with_untracked(|b| b.active) {
+                self.desktop.blank_text.update(|m| {
+                    m.insert(id, format!("{reference} "));
+                });
+            }
+            return;
+        };
+        let current = self.desktop.owner.get_untracked() == target;
+        let mut draft = if current {
+            self.draft.get_untracked()
+        } else {
+            self.desktop
+                .drafts
+                .with_untracked(|m| m.get(&target).map(|d| d.text.clone()).unwrap_or_default())
+        };
+        if draft.trim_start().starts_with(['!', '/']) {
+            self.toast.set(Some((
+                "Finish the command before adding a file reference".into(),
+                false,
+            )));
+            return;
+        }
+        if !draft.is_empty() && !draft.ends_with(char::is_whitespace) {
+            draft.push(' ');
+        }
+        draft.push_str(&reference);
+        draft.push(' ');
+        if current {
+            self.draft.set(draft)
+        } else {
+            self.desktop
+                .drafts
+                .update(|m| m.entry(target).or_default().text = draft);
+        }
+        self.activate_tab(id, StageTab::Conversation);
+    }
+}
+
+fn file_preview(store: Store, key: String, seq: u64, f: FsPreview) -> View {
+    let k = key.clone();
+    let lines = move || {
+        store
+            .desktop
+            .pages
+            .with(|m| m.get(&key).and_then(|p| p.lines))
+    };
+    let mut body = column().py(px(10.)).gap(px(0.));
+    let select = move |n: usize, extend: bool| {
+        store.desktop.pages.update(|m| {
+            if let Some(p) = m.get_mut(&k)
+                && p.seq == seq
+            {
+                p.lines = match p.lines {
+                    Some((a, _)) if extend => Some((a, n)),
+                    Some((a, b)) if a == n && a == b => None,
+                    _ => Some((n, n)),
+                };
+            }
+        });
+        if store.active_target() != Some(Target::Namespace(k.clone())) {
+            store.open_tile(Target::Namespace(k.clone()), false);
+        }
+    };
+    for (i, line) in f.content.lines().enumerate() {
+        let n = i + 1;
+        let click = select.clone();
+        let read = lines.clone();
+        let selected = move || read().is_some_and(|(a, b)| (a.min(b)..=a.max(b)).contains(&n));
+        let number_selected = selected.clone();
+        body = body.child(
+            row()
+                .items_start()
+                .pr(px(12.))
+                .bg(move || {
+                    if selected() {
+                        ink::accent_wash()
+                    } else {
+                        ink::clear()
+                    }
+                })
+                .child(
+                    view()
+                        .w(px(46.))
+                        .h(px(21.))
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(ink::select()))
+                        .on_press(move |event: &nsh_core::element::PressEvent| {
+                            click(n, event.modifiers.shift)
+                        })
+                        .child(
+                            mono_small(format!("{n:>5}"))
+                                .line_height(px(21.))
+                                .text_color(move || {
+                                    if number_selected() {
+                                        ink::accent()
+                                    } else {
+                                        ink::muted()
+                                    }
+                                }),
+                        ),
+                )
+                .child(
+                    view().flex_1().min_w(px(0.)).child(
+                        mono(line.to_owned())
+                            .text_size(px(ts::CODE))
+                            .line_height(px(21.))
+                            .selectable(true),
+                    ),
+                ),
+        );
+    }
+    column()
+        .flex_1()
+        .min_h(px(0.))
+        .child(scroll().flex_1().child(body))
+        .child(divider_h())
+        .child(
+            row()
+                .h(px(29.))
+                .px(px(12.))
+                .child(caption(move || match lines() {
+                    Some((a, b)) if a == b => format!("Line {a}   ·   Read only"),
+                    Some((a, b)) => format!("{} lines selected   ·   Read only", a.abs_diff(b) + 1),
+                    None if f.truncated => "Preview limited to 16 KiB".into(),
+                    None => "Select line numbers   ·   Shift-click for a range".into(),
+                })),
+        )
+}
+
+pub(super) fn render(store: Store, id: u64, key: String) -> View {
     let k = key.clone();
     let page = move || {
         store
@@ -396,7 +591,7 @@ pub(super) fn render(store: Store, key: String) -> View {
                 .bg(ink::window)
                 .px(px(10.))
                 .child(button("↑", Tone::Quiet, move || {
-                    store.browse(back.clone(), up.clone())
+                    store.browse_from(Some(id), back.clone(), up.clone())
                 }))
                 .child(
                     view().flex_1().child(
@@ -407,28 +602,12 @@ pub(super) fn render(store: Store, key: String) -> View {
                     ),
                 )
                 .child(button("Refresh", Tone::Quiet, move || {
-                    store.browse(refresh.clone(), path.clone())
+                    store.browse_from(Some(id), refresh.clone(), path.clone())
                 }));
             let main = match p.content {
                 PageContent::Loading => column().p(px(18.)).child(small("Reading…")),
                 PageContent::Error(e) => column().p(px(18.)).child(body(e).text_color(ink::danger)),
-                PageContent::File(f) => column().flex_1().child(
-                    scroll().flex_1().child(
-                        column()
-                            .p(px(16.))
-                            .child(
-                                mono(f.content)
-                                    .text_size(px(ts::BODY))
-                                    .line_height(px(21.06))
-                                    .selectable(true),
-                            )
-                            .child(caption(if f.truncated {
-                                "Preview limited to 16 KiB"
-                            } else {
-                                ""
-                            })),
-                    ),
-                ),
+                PageContent::File(f) => file_preview(store, key, p.seq, f),
                 PageContent::Directory(entries) => {
                     let mut list = column().gap(px(0.));
                     if let Some(agent) = store.live_agent(&key, &p.path) {
@@ -438,7 +617,7 @@ pub(super) fn render(store: Store, key: String) -> View {
                             .child(row().px(px(18.)).child(button(
                                 "← Namespace root",
                                 Tone::Quiet,
-                                move || store.browse(k.clone(), "/".into()),
+                                move || store.browse_from(Some(id), k.clone(), "/".into()),
                             )))
                             .child(
                                 view()
@@ -467,7 +646,9 @@ pub(super) fn render(store: Store, key: String) -> View {
                                             ink::text()
                                         }),
                                 )
-                                .on_press(move || store.browse(k.clone(), e.path.clone())),
+                                .on_press(move || {
+                                    store.browse_from(Some(id), k.clone(), e.path.clone())
+                                }),
                         );
                     }
                     column()
@@ -688,6 +869,9 @@ fn history(store: Store, key: String, catalog: Catalog) -> View {
             },
         ))
 }
+
+#[cfg(test)]
+mod reference_tests;
 
 #[cfg(test)]
 mod tests {

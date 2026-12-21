@@ -281,15 +281,8 @@ pub(super) fn project_mention_candidates(
 }
 
 pub(super) fn modal_or_substage_active(store: Store) -> bool {
-    store.confirm_quit.get_untracked()
-        || store.confirm_action.with_untracked(Option::is_some)
-        || store.desktop.delegation.get_untracked()
-        || store.workstream_form_open.get_untracked()
-        || store.mount_picker_open.get_untracked()
-        || store.open_prompt.get_untracked().is_some()
-        || store.palette_open.get_untracked()
+    store.desktop_shortcuts_blocked()
         || store.settings_open.get_untracked()
-        || store.yield_inspect_open.get_untracked()
         || store.stage_tab.get_untracked() != StageTab::Conversation
 }
 
