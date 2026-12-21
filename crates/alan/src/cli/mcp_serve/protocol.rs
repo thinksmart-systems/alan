@@ -198,7 +198,7 @@ pub(crate) fn tool_definitions() -> Value {
                                 "checkpoint": { "type": "string", "pattern": "^sha256:[0-9a-fA-F]{64}$", "description": "Expected current tape checkpoint (sha256:<64 hex>) for rollback_if_current CAS." },
                                 "model": { "type": "string", "description": "Model identifier for select_model." },
                                 "path": { "type": "string", "description": "Absolute namespace path for set_project_cwd." },
-                                "posture": { "type": "string", "enum": ["governed", "confined-smart", "confined-trusted"], "description": "Narrowing-only confined trust posture for set_trust_posture." }
+                                "posture": { "type": "string", "enum": ["governed", "confined-smart", "confined-trusted"], "description": "Narrowing-only trust posture; runtime automation permits narrowing to governed (widening requires owner authority)." }
                             },
                             "additionalProperties": false
                         },
