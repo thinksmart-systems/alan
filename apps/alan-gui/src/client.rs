@@ -721,7 +721,8 @@ impl Session {
         body: &str,
         mode: InputMode,
     ) -> Result<crate::submissions::InputWrite> {
-        let record = UserInputRecord::new(intent, mode, body);
+        let mut record = UserInputRecord::new(intent, mode, body);
+        record.input_source = Some(alan_agent_protocol::InputSource::Desktop);
         let payload = record.encode_payload()?;
         let result = self
             .shell
