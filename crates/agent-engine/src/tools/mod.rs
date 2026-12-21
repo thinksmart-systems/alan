@@ -50,11 +50,11 @@ pub use reified_namespace::{
     ReifiedNamespaceRunError, ReifiedNamespaceRunner, ReifiedScratchTmpMount,
     default_execution_substrate,
 };
-pub(crate) use sandbox::parse_standalone_cd;
 pub use sandbox::{
     ExecResult, NetworkPosture, OutputProgressCallback, PROTECTED_SUBPATHS, Sandbox,
     SandboxHostMount, SandboxSpec,
 };
+pub(crate) use sandbox::{parse_standalone_cd, review_command};
 pub use sandbox_backend::{
     LinuxReificationCapability, LinuxReificationCapabilityReport, LinuxReificationStatus,
     LinuxReifiedNamespaceBackendReadiness, SandboxBackendKind, active_backend_name,

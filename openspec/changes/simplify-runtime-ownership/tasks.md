@@ -1,6 +1,6 @@
 ## P0
-- [ ] Retain fresh requests at budget exhaustion, without replaying completed work.
-- [ ] Separate shell data from operations in built-in policy and review.
+- [x] Retain fresh requests at budget exhaustion, without replaying completed work.
+- [x] Separate shell data from operations in built-in policy and review.
 ## P1
 - [ ] Reconcile history with terminal effects and budget waits.
 - [ ] Replace text-based retry guesses with typed causes.

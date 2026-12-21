@@ -437,3 +437,46 @@ async fn the_owning_ancestor_resumes_the_stop_and_replays_only_the_preserved_cal
         "the preserved call executes exactly once after the ancestor authorizes it"
     );
 }
+
+#[tokio::test]
+async fn budget_pause_keeps_a_fresh_batch_with_a_reused_provider_id() {
+    let mut state = state(AgentMachine::new());
+    begin(&mut state).await.unwrap();
+    let call = NormalizedToolCall {
+        id: "reused".into(),
+        name: "bash".into(),
+        arguments: serde_json::json!({"command":"cat NOTES.md"}),
+    };
+    state
+        .machine
+        .add_tool_message(&call.id, &call.name, serde_json::json!({"stdout":"old"}));
+    state
+        .machine
+        .add_user_message_parts(vec![crate::tape::ContentPart::text("Read the notes")]);
+    state
+        .machine
+        .add_assistant_message_with_tool_calls_and_reasoning(
+            "",
+            vec![crate::tape::ToolRequest {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+            }],
+            None,
+            None,
+            &[],
+        );
+    pause_tool_batch(
+        &mut state,
+        &Exhausted {
+            dimension: Dimension::ToolCalls,
+        },
+        std::slice::from_ref(&call),
+        true,
+        &mut |_| async {},
+    )
+    .await
+    .unwrap();
+    let wait = state.machine.task_budget_wait.unwrap();
+    assert_eq!(wait.continuation.unwrap().tool_calls, vec![call]);
+}

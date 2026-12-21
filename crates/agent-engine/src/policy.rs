@@ -402,8 +402,19 @@ impl PolicyEngine {
     }
 
     pub fn evaluate(&self, ctx: PolicyContext<'_>) -> PolicyDecision {
+        let raw = ctx
+            .arguments
+            .get("command")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let command = if self.source == "builtin_autonomous" && ctx.tool_name == "bash" {
+            crate::tools::review_command(raw)
+        } else {
+            raw.into()
+        };
+        let command = command.to_lowercase();
         for rule in &self.rules {
-            if rule_matches(rule, &ctx) {
+            if rule_matches(rule, &ctx, &command) {
                 return PolicyDecision {
                     action: rule.action,
                     reason: rule.reason.clone(),
@@ -454,7 +465,7 @@ fn load_policy_file(path: &Path) -> anyhow::Result<PolicyFile> {
     Ok(policy)
 }
 
-fn rule_matches(rule: &PolicyRule, ctx: &PolicyContext<'_>) -> bool {
+fn rule_matches(rule: &PolicyRule, ctx: &PolicyContext<'_>, command: &str) -> bool {
     if let Some(tool) = rule.tool.as_deref()
         && tool != "*"
         && tool != ctx.tool_name
@@ -472,12 +483,6 @@ fn rule_matches(rule: &PolicyRule, ctx: &PolicyContext<'_>) -> bool {
         if ctx.tool_name != "bash" {
             return false;
         }
-        let command = ctx
-            .arguments
-            .get("command")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_lowercase();
         if !command.contains(&pattern.to_lowercase()) {
             return false;
         }

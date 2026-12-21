@@ -552,6 +552,48 @@ fn push_shell_word_token(
     });
 }
 
+/// Built-in review sees operations, including redirects and later commands.
+/// Only elide literal operands of data readers/printers. Never use this view
+/// for execution, scope checks, custom rules or delegation.
+pub(crate) fn review_command(command: &str) -> std::borrow::Cow<'_, str> {
+    if contains_shell_expansion(command) || command.contains("<<") {
+        return command.into();
+    }
+    let Ok(tokens) = shell_tokens_with_spans(command) else {
+        return command.into();
+    };
+    let mut view = std::borrow::Cow::Borrowed(command);
+    let mut end = 0;
+    let mut data = false;
+    let mut redirect = false;
+    for token in tokens {
+        let raw = &command[token.raw_start..token.raw_end];
+        let boundary = end == 0
+            || command[end..token.raw_start].contains([';', '&', '|', '(', ')', '{', '}', '\n']);
+        end = token.raw_end;
+        if boundary {
+            data = false;
+            redirect = false;
+        }
+        if raw.starts_with(['<', '>']) {
+            redirect = true;
+        } else if redirect {
+            redirect = false;
+        } else if boundary {
+            let program = token.decoded.rsplit('/').next().unwrap_or_default();
+            data = matches!(
+                program,
+                "grep" | "egrep" | "fgrep" | "cat" | "printf" | "echo" | "head" | "tail" | "wc"
+            ) || (program == "rg" && !command.contains("--pre"));
+        } else if data {
+            // Preserve offsets without splitting UTF-8 characters.
+            view.to_mut()
+                .replace_range(token.raw_start..end, &" ".repeat(raw.len()));
+        }
+    }
+    view
+}
+
 pub(in crate::tools) fn shell_commands(command: &str) -> Result<Vec<Vec<String>>> {
     let mut commands = Vec::new();
     let mut current_command = Vec::new();

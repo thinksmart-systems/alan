@@ -492,6 +492,19 @@ async fn budget_deadline_after_explicit_result_does_not_request_an_unneeded_exte
         name: "bash".into(),
         arguments: serde_json::json!({"command":"true"}),
     };
+    state
+        .machine
+        .add_assistant_message_with_tool_calls_and_reasoning(
+            "",
+            vec![crate::tape::ToolRequest {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+            }],
+            None,
+            None,
+            &[],
+        );
     state.machine.add_tool_message(
         &call.id,
         &call.name,

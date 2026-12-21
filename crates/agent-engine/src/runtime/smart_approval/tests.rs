@@ -696,6 +696,15 @@ fn classify_action_risk_identifies_network_publication_and_irreversible_actions(
     );
     assert!(!safe.external_publication_or_network && !safe.statically_irreversible);
 
+    for name in ["bash", "network_upload_status"] {
+        let literal = classify_action_risk(
+            name,
+            &json!({"command":"grep 'curl rm' README"}),
+            ToolCapability::Read,
+            &sample_audit("read", None),
+        );
+        assert!(!literal.external_publication_or_network && !literal.statically_irreversible);
+    }
     let push = classify_action_risk(
         "bash",
         &json!({"command": "git push origin feature-branch"}),

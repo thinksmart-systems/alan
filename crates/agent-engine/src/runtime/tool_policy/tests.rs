@@ -910,3 +910,48 @@ default_action: escalate
         other => panic!("expected write_file escalation, got {other:?}"),
     }
 }
+
+#[test]
+fn literal_documentation_is_data_but_actual_operations_still_require_review() {
+    use alan_agent_protocol::ToolCapability::Read;
+    let policy = crate::policy::PolicyEngine::autonomous();
+    let check = |command: &str| {
+        evaluate_tool_policy(
+            &policy,
+            &alan_agent_protocol::GovernanceConfig {
+                profile: alan_agent_protocol::GovernanceProfile::Autonomous,
+                policy_path: None,
+            },
+            "bash",
+            &json!({"command":command}),
+            Read,
+            None,
+            SandboxConfinement::os_enforced(),
+        )
+    };
+    for command in [
+        "grep 'mkfs' README.md",
+        "grep '.git/hooks' README.md",
+        "grep 'sudo' README.md",
+        "/usr/bin/grep sudo README.md",
+        "rg mkfs README.md",
+        "printf '%s' 'git push --force'",
+        "echo '删除 rm -rf /' | grep sudo",
+    ] {
+        assert!(
+            matches!(check(command), ToolPolicyDecision::Allow { .. }),
+            "{command}"
+        );
+    }
+    for command in [
+        "grep sudo README.md && sudo ls",
+        "printf data > .git/hooks/pre-commit",
+        "echo ok; mkfs disk",
+        r#"printf '%s' "$(sudo ls)""#,
+    ] {
+        assert!(
+            !matches!(check(command), ToolPolicyDecision::Allow { .. }),
+            "{command}"
+        );
+    }
+}

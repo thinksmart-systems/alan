@@ -318,10 +318,12 @@ pub(super) fn evaluate_tool_policy_with_posture(
     // shell forms (flag ordering/bundling, quoting, path-qualified heads), so
     // these gates re-classify with whitespace/quote-normalized tokens. Each is a
     // documented invariant in the autonomous-review contract.
-    let command_arg = arguments
+    let original = arguments
         .get("command")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
+    let review = crate::tools::review_command(original);
+    let command_arg = review.as_ref();
     let builtin_bash = tool_name == "bash" && policy_source == "builtin_autonomous";
 
     // Catastrophic recursive delete of a filesystem/home root → hard deny in any
@@ -397,7 +399,7 @@ pub(super) fn evaluate_tool_policy_with_posture(
             .as_deref()
             .is_some_and(|id| id.starts_with("human-"))
         && let Some(scope) =
-            crate::policy::match_git_push_delegation(git_push_delegations, command_arg, current_cwd)
+            crate::policy::match_git_push_delegation(git_push_delegations, original, current_cwd)
     {
         action = crate::policy::PolicyAction::Allow;
         policy_source = "delegation_grant".to_string();
@@ -464,14 +466,7 @@ pub(super) fn evaluate_tool_policy_with_posture(
             },
         },
         crate::policy::PolicyAction::Escalate => ToolPolicyDecision::Escalate {
-            route: escalation_route(
-                rule_id.as_deref(),
-                capability,
-                arguments
-                    .get("command")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or(""),
-            ),
+            route: escalation_route(rule_id.as_deref(), capability, command_arg),
             summary: format!("Escalate tool call '{}'? ", tool_name)
                 .trim()
                 .to_string(),
