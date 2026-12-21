@@ -31,6 +31,8 @@ pub(crate) use transition_state::{
     TurnActivityState, is_auto_mid_turn_compaction_emergency,
 };
 
+pub(crate) use runtime_control::is_runtime_confirmation_control_message;
+
 pub use recovery::{
     latest_compaction_attempt_from_rollout_items, latest_memory_flush_attempt_from_rollout_items,
 };

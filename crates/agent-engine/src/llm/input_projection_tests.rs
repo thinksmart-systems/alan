@@ -171,3 +171,51 @@ fn thinking_projection_preserves_or_drops_all_reasoning_metadata() {
     assert_eq!(dropped[0].thinking_signature, None);
     assert_eq!(dropped[0].redacted_thinking, None);
 }
+
+#[test]
+fn missing_tool_results_are_unknown_only_in_the_request_that_needs_them() {
+    let call = |id: &str| ToolRequest {
+        id: id.into(),
+        name: "dispatch".into(),
+        arguments: json!({}),
+    };
+    let messages = [
+        MachineMessage::assistant_with_tools("", vec![call("a"), call("b")]),
+        MachineMessage::tool_text("a", "receipt"),
+        MachineMessage::user("resume"),
+        MachineMessage::assistant_with_tools("", vec![call("b")]),
+        MachineMessage::tool_text("b", "later receipt"),
+    ];
+    let projected = project_messages(&messages, true);
+    assert_eq!(projected.len(), 6);
+    assert_eq!(projected[1].content, "receipt");
+    assert_eq!(projected[2].tool_call_id.as_deref(), Some("b"));
+    assert!(projected[2].content.contains("unknown"));
+    assert_eq!(projected[5].content, "later receipt");
+}
+
+#[test]
+fn approval_between_call_and_result_does_not_invent_an_unknown() {
+    let messages = [
+        MachineMessage::assistant_with_tools(
+            "",
+            vec![ToolRequest {
+                id: "a".into(),
+                name: "dispatch".into(),
+                arguments: json!({}),
+            }],
+        ),
+        MachineMessage::user_parts(vec![ContentPart::structured(json!({
+            "checkpoint_id":"effect_replay_a", "checkpoint_type":"effect_replay_confirmation",
+            "choice":"approve", "__alan_internal_control":{
+                "kind":"effect_replay_confirmation", "version":1,
+                "source":"runtime/submission_handlers"
+            }
+        }))]),
+        MachineMessage::tool_text("a", "receipt"),
+    ];
+    let projected = project_messages(&messages, true);
+    assert_eq!(projected.len(), 3);
+    assert_eq!(projected[1].content, "receipt");
+    assert_eq!(projected[2].role, MessageRole::User);
+}

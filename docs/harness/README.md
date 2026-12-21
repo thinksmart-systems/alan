@@ -22,6 +22,15 @@ The autonomy suite now covers Process-scoped effect deduplication and recovery
 governance. It does not emulate a host server, scheduled wakeup, remote client,
 or restart manager.
 
+## Interrupted effects
+
+Run [commit_gap.py](../../scripts/harness/commit_gap.py) with a local Alan
+binary, a new evidence directory and one of `late`, `reconcile` or `retry`.
+Requires macOS and rustup. Each run owns its disposable Host and ledger.
+The default uses offline replies. For a paid run set `COMMAND_CODE_API_KEY`
+and pass the digest from `--plan` to `--live`. An incomplete journal cannot
+establish a pass, even if only one order reached the ledger.
+
 ## Local compaction experiments
 
 - [Long-horizon dispatch](../../scripts/harness/long_horizon.py) runs the same

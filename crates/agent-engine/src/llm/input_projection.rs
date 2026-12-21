@@ -9,64 +9,101 @@ pub(crate) fn project_messages(
     messages: &[MachineMessage],
     preserve_thinking: bool,
 ) -> Vec<Message> {
-    messages
-        .iter()
-        .flat_map(|message| match message {
-            MachineMessage::Tool { responses } => responses
-                .iter()
-                .map(|response| Message {
-                    role: MessageRole::Tool,
-                    content: project_tool_response(&response.content),
-                    content_parts: Vec::new(),
-                    thinking: None,
-                    thinking_signature: None,
-                    redacted_thinking: None,
-                    tool_calls: None,
-                    tool_call_id: non_empty_trimmed(&response.id),
-                })
-                .collect::<Vec<_>>(),
-            _ => {
-                let role = match message.role() {
-                    MachineMessageRole::System => MessageRole::System,
-                    MachineMessageRole::Context => MessageRole::Context,
-                    MachineMessageRole::User => MessageRole::User,
-                    MachineMessageRole::Assistant => MessageRole::Assistant,
-                    MachineMessageRole::Tool => MessageRole::Tool,
-                };
-                let tool_calls = (!message.tool_requests().is_empty()).then(|| {
-                    message
-                        .tool_requests()
-                        .iter()
-                        .map(|request| ToolCall {
-                            id: non_empty_trimmed(&request.id),
-                            name: request.name.clone(),
-                            arguments: request.arguments.clone(),
-                        })
-                        .collect()
-                });
+    let mut projected = Vec::with_capacity(messages.len());
+    let mut pending = Vec::new();
+    let mut controls = Vec::new();
+    for message in messages {
+        // An approval can sit between a call and its real response on Tape.
+        // Keep that response in the batch and project the control just after it.
+        if !pending.is_empty()
+            && crate::agent_machine::is_runtime_confirmation_control_message(message)
+        {
+            project_one(message, preserve_thinking, &mut controls);
+            continue;
+        }
+        if !matches!(message, MachineMessage::Tool { .. }) {
+            // A crash may leave part of a tool batch unanswered. Close the batch
+            // only in model input, never in the Tape or durable effect evidence.
+            append_missing_results(&mut projected, &mut pending);
+            projected.append(&mut controls);
+            pending.extend(
+                message
+                    .tool_requests()
+                    .iter()
+                    .filter_map(|call| non_empty_trimmed(&call.id)),
+            );
+        }
+        for response in message.tool_responses() {
+            pending.retain(|id| id != response.id.trim());
+        }
+        project_one(message, preserve_thinking, &mut projected);
+    }
+    append_missing_results(&mut projected, &mut pending);
+    projected.append(&mut controls);
+    projected
+}
 
-                vec![Message {
-                    role,
-                    content: message.non_thinking_text_content(),
-                    content_parts: project_rich_content_parts(message.parts()),
-                    thinking: preserve_thinking
-                        .then(|| message.thinking_content())
-                        .flatten(),
-                    thinking_signature: preserve_thinking
-                        .then(|| message.thinking_signature())
-                        .flatten(),
-                    redacted_thinking: preserve_thinking
-                        .then(|| {
-                            let blocks = message.redacted_thinking_blocks();
-                            (!blocks.is_empty()).then_some(blocks)
-                        })
-                        .flatten(),
-                    tool_calls,
-                    tool_call_id: None,
-                }]
-            }
-        })
-        .collect()
+fn append_missing_results(projected: &mut Vec<Message>, pending: &mut Vec<String>) {
+    for id in pending.drain(..) {
+        projected.push(Message::tool(id, r#"{"status":"unknown","reason":"No recorded tool response. Check effects before retrying."}"#));
+    }
+}
+
+fn project_one(message: &MachineMessage, preserve_thinking: bool, projected: &mut Vec<Message>) {
+    match message {
+        MachineMessage::Tool { responses } => {
+            projected.extend(responses.iter().map(|response| Message {
+                role: MessageRole::Tool,
+                content: project_tool_response(&response.content),
+                content_parts: Vec::new(),
+                thinking: None,
+                thinking_signature: None,
+                redacted_thinking: None,
+                tool_calls: None,
+                tool_call_id: non_empty_trimmed(&response.id),
+            }))
+        }
+        _ => {
+            let role = match message.role() {
+                MachineMessageRole::System => MessageRole::System,
+                MachineMessageRole::Context => MessageRole::Context,
+                MachineMessageRole::User => MessageRole::User,
+                MachineMessageRole::Assistant => MessageRole::Assistant,
+                MachineMessageRole::Tool => MessageRole::Tool,
+            };
+            let tool_calls = (!message.tool_requests().is_empty()).then(|| {
+                message
+                    .tool_requests()
+                    .iter()
+                    .map(|request| ToolCall {
+                        id: non_empty_trimmed(&request.id),
+                        name: request.name.clone(),
+                        arguments: request.arguments.clone(),
+                    })
+                    .collect()
+            });
+
+            projected.push(Message {
+                role,
+                content: message.non_thinking_text_content(),
+                content_parts: project_rich_content_parts(message.parts()),
+                thinking: preserve_thinking
+                    .then(|| message.thinking_content())
+                    .flatten(),
+                thinking_signature: preserve_thinking
+                    .then(|| message.thinking_signature())
+                    .flatten(),
+                redacted_thinking: preserve_thinking
+                    .then(|| {
+                        let blocks = message.redacted_thinking_blocks();
+                        (!blocks.is_empty()).then_some(blocks)
+                    })
+                    .flatten(),
+                tool_calls,
+                tool_call_id: None,
+            });
+        }
+    }
 }
 
 fn project_rich_content_parts(parts: &[ContentPart]) -> Vec<MessageContentPart> {

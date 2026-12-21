@@ -6,6 +6,7 @@ import http.server
 import json
 import os
 import secrets
+import socket
 import threading
 import time
 
@@ -38,10 +39,22 @@ def chat(key, body, timeout):
     try:
         conn.request("POST", "/provider/v1/chat/completions", body,
                      {"Authorization": "Bearer " + key, "Content-Type": "application/json"})
-        reply = conn.getresponse()
-        if reply.status != 200:
-            raise RuntimeError(f"upstream status {reply.status}")
-        return reply.read(8_000_000)
+        # Socket timeouts alone restart on every streaming heartbeat.
+        sock = conn.sock
+
+        def expire():
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+
+        deadline = threading.Timer(timeout, expire)
+        deadline.start()
+        try:
+            reply = conn.getresponse()
+            if reply.status != 200:
+                raise RuntimeError(f"upstream status {reply.status}")
+            return reply.read(8_000_000)
+        finally:
+            deadline.cancel()
     finally:
         conn.close()
 
@@ -69,6 +82,10 @@ def offline(data, phase, target, before, after, compact):
         if '"local_' + phase + '"' not in payload:
             role = dict(role="assistant", content="", tool_calls=[dict(
                 index=0, type="function", id=step, function=dict(name=name, arguments=json.dumps(args)))])
+    return frame(data, step, role)
+
+
+def frame(data, step, role):
     choice = dict(index=0, finish_reason="tool_calls" if "tool_calls" in role else "stop")
     choice["delta" if data.get("stream") else "message"] = role
     raw = json.dumps(dict(id=step, object="chat.completion.chunk", created=123, model=MODEL, choices=[choice],
@@ -77,10 +94,12 @@ def offline(data, phase, target, before, after, compact):
 
 
 class Observer:
+    limits = LIMITS
+
     def __init__(self, directory, project, task, key):
         self.directory, self.project, self.task, self.key = directory, project, task, key
         self.started = time.monotonic()
-        self.until = self.started + LIMITS["seconds"]
+        self.until = self.started + self.limits["seconds"]
         self.calls = self.tokens = self.spend = 0
         self.phase, self.summary, self.error = "start", "", None
         self.post_compaction = set()
@@ -115,6 +134,13 @@ class Observer:
                 return
             time.sleep(.05)
 
+    def simulate(self, data, phase, compact):
+        return offline(data, phase, *self.task, compact)
+
+    def hold(self, phase, tools, frames, stream):
+        return phase in ("A", "B") and tools and (
+            self.project / f"receipt-{phase}.txt").read_bytes() == f"open\n{phase}\n".encode()
+
     def generate(self, data):
         phase = self.phase
         messages = "\n".join(str(m.get("content")) for m in data["messages"])
@@ -136,8 +162,8 @@ class Observer:
             if not self.summary or self.summary not in messages or TRACE in messages:
                 self.log("missing_handoff")
                 raise ValueError("missing handoff")
-        if (self.calls >= LIMITS["calls"] or self.tokens + MAX_INPUT + MAX_OUTPUT > LIMITS["tokens"]
-                or self.spend + cost(MAX_INPUT, MAX_OUTPUT) > LIMITS["micro_usd"]):
+        if (self.calls >= self.limits["calls"] or self.tokens + MAX_INPUT + MAX_OUTPUT > self.limits["tokens"]
+                or self.spend + cost(MAX_INPUT, MAX_OUTPUT) > self.limits["micro_usd"]):
             raise ValueError("insufficient reservation")
         left = self.remaining()
         self.calls += 1
@@ -147,7 +173,7 @@ class Observer:
                  raw_hold=any(HOLD in str(m.get("content")) for m in data["messages"] if m["role"] == "user"),
                  checkpoint=bool(self.summary and self.summary in messages))
         raw = (chat(self.key, body, min(left, 100)) if self.key else
-               offline(data, phase, *self.task, compact))
+               self.simulate(data, phase, compact))
         frames = ([json.loads(x[6:]) for x in raw.splitlines() if x.startswith(b"data: {")]
                   if stream else [json.loads(raw)])
         if {f["model"] for f in frames if f.get("model")} != {MODEL}:
@@ -174,9 +200,7 @@ class Observer:
                 raise ValueError("missing summary")
             self.summary = content
         # Hold the actual response after settlement, never a synthesized edit in live mode.
-        late = phase in ("A", "B") and tools and (
-            self.project / f"receipt-{phase}.txt").read_bytes() == f"open\n{phase}\n".encode()
-        return raw, late
+        return raw, self.hold(phase, tools, frames, stream)
 
 
 @contextlib.contextmanager
@@ -209,18 +233,23 @@ def serve(obs):
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
+                if late:
+                    obs.log("late_sent")
             except (BrokenPipeError, ConnectionResetError):
                 if settled_memory:
                     # Only a fully metered best-effort response can outlive its consumer.
                     obs.memory_drops += 1
                     obs.log("memory_delivery_unknown", call=obs.calls)
-                elif not late:
+                elif late:
+                    obs.log("late_disconnected")
+                else:
                     obs.error = "unexpected disconnect"
                     obs.log("blocked", reason=obs.error)
             except Exception as error:
                 obs.error = type(error).__name__ + " during " + obs.phase
-                obs.log("blocked", reason=obs.error)
-                self.send_error(403)
+                obs.log("blocked", reason=obs.error, upstream=str(error) if str(error).startswith("upstream status ") else None)
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    self.send_error(403)
             finally:
                 obs.idle_since = time.monotonic()
                 if late:

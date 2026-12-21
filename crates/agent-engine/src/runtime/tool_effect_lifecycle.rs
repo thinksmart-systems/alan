@@ -76,7 +76,13 @@ impl ToolEffectLifecycle {
         let tool_name = tool_name.into();
         let category = classify_effect_category(&tool_name, capability)?;
         let identity = build_effect_identity(machine, &tool_name, tool_arguments, category);
-        let existing = machine.effect_by_idempotency_key(&identity.idempotency_key);
+        let exact = machine.effect_by_idempotency_key(&identity.idempotency_key);
+        let existing = match exact {
+            Some(ref effect) if effect.status != EffectStatus::Failed => exact,
+            _ => machine
+                .unresolved_effect(&identity.request_fingerprint)
+                .or(exact),
+        };
 
         Some(Self {
             identity,
