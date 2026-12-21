@@ -56,7 +56,7 @@ pub(crate) fn inspect_codex_toml(content: &str, expected_bin: &Path) -> CodexMcp
             current_command: None,
         };
     };
-    let Some((start, end)) = find_codex_alan_section(&lines, &in_multiline) else {
+    let Ok(Some((start, end))) = find_codex_alan_section(&lines, &in_multiline) else {
         return CodexMcpStatus::NotConfigured;
     };
 
@@ -117,7 +117,7 @@ pub(crate) fn upsert_codex_toml(existing: &str, alan_bin: &Path) -> Result<Strin
     let lines: Vec<&str> = existing.lines().collect();
     let in_multiline = scan_multiline_string_lines(&lines)?;
 
-    if let Some((start, end)) = find_codex_alan_section(&lines, &in_multiline) {
+    if let Some((start, end)) = find_codex_alan_section(&lines, &in_multiline)? {
         let mut out: Vec<String> = Vec::with_capacity(lines.len() + 2);
         for line in &lines[..=start] {
             out.push((*line).to_string());
@@ -191,7 +191,7 @@ pub(crate) fn upsert_codex_toml(existing: &str, alan_bin: &Path) -> Result<Strin
         return Ok(rendered);
     }
 
-    if has_inline_or_dotted_alan_table(&lines, &in_multiline) {
+    if has_inline_or_dotted_alan_table(&lines, &in_multiline)? {
         bail!(
             "existing inline or dotted `mcp_servers.alan` definition in config.toml; use Copy TOML to update it manually"
         );
@@ -415,8 +415,8 @@ fn scan_toml_array_span(
 /// Returns `true` if `lines` already define `mcp_servers.alan` (or an inline
 /// `mcp_servers = { ... }` table) via inline tables or dotted keys, which would
 /// conflict with appending a `[mcp_servers.alan]` table header.
-fn has_inline_or_dotted_alan_table(lines: &[&str], in_multiline: &[bool]) -> bool {
-    let mut current_table: Option<String> = None;
+fn has_inline_or_dotted_alan_table(lines: &[&str], in_multiline: &[bool]) -> Result<bool> {
+    let mut current_table: Option<Vec<String>> = None;
     for (idx, line) in lines.iter().enumerate() {
         if in_multiline[idx] {
             continue;
@@ -425,7 +425,7 @@ fn has_inline_or_dotted_alan_table(lines: &[&str], in_multiline: &[bool]) -> boo
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if let Some(header) = parse_toml_table_header(trimmed) {
+        if let Some(header) = parse_toml_table_header(trimmed)? {
             current_table = Some(header);
             continue;
         }
@@ -438,19 +438,22 @@ fn has_inline_or_dotted_alan_table(lines: &[&str], in_multiline: &[bool]) -> boo
         match current_table.as_deref() {
             None => {
                 if segments.len() == 1 && segments[0] == "mcp_servers" {
-                    return true;
+                    return Ok(true);
                 }
                 if segments.len() >= 2 && segments[0] == "mcp_servers" && segments[1] == "alan" {
-                    return true;
+                    return Ok(true);
                 }
             }
-            Some("mcp_servers") if segments.first().map(String::as_str) == Some("alan") => {
-                return true;
+            Some([table])
+                if table == "mcp_servers"
+                    && segments.first().map(String::as_str) == Some("alan") =>
+            {
+                return Ok(true);
             }
             _ => {}
         }
     }
-    false
+    Ok(false)
 }
 
 fn split_toml_key_path(raw: &str) -> Option<Vec<String>> {
@@ -523,7 +526,10 @@ fn parse_toml_key_segment(raw: &str) -> Option<String> {
 
 /// Finds the line range `[start, end)` of `[mcp_servers.alan]` in TOML lines,
 /// ignoring lines that start inside a multiline string literal.
-fn find_codex_alan_section(lines: &[&str], in_multiline: &[bool]) -> Option<(usize, usize)> {
+fn find_codex_alan_section(
+    lines: &[&str],
+    in_multiline: &[bool],
+) -> Result<Option<(usize, usize)>> {
     let mut start = None;
     for (idx, line) in lines.iter().enumerate() {
         if in_multiline[idx] {
@@ -533,39 +539,34 @@ fn find_codex_alan_section(lines: &[&str], in_multiline: &[bool]) -> Option<(usi
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if let Some(header) = parse_toml_table_header(trimmed) {
+        if let Some(header) = parse_toml_table_header(trimmed)? {
             if let Some(section_start) = start {
-                return Some((section_start, idx));
+                return Ok(Some((section_start, idx)));
             }
-            if header == "mcp_servers.alan" {
+            if header.len() == 2 && header[0] == "mcp_servers" && header[1] == "alan" {
                 start = Some(idx);
             }
         }
     }
-    start.map(|s| (s, lines.len()))
+    Ok(start.map(|s| (s, lines.len())))
 }
 
-fn parse_toml_table_header(trimmed: &str) -> Option<String> {
+fn parse_toml_table_header(trimmed: &str) -> Result<Option<Vec<String>>> {
     if !trimmed.starts_with('[') {
-        return None;
+        return Ok(None);
     }
     let without_comment = strip_toml_inline_comment(trimmed).trim();
-    if without_comment.starts_with("[[") && without_comment.ends_with("]]") {
-        let inner = &without_comment[2..without_comment.len() - 2];
-        return Some(normalize_table_key(inner));
-    }
-    if without_comment.starts_with('[') && without_comment.ends_with(']') {
-        let inner = &without_comment[1..without_comment.len() - 1];
-        return Some(normalize_table_key(inner));
-    }
-    None
-}
-
-fn normalize_table_key(raw: &str) -> String {
-    raw.split('.')
-        .map(|part| part.trim().trim_matches('"').trim_matches('\''))
-        .collect::<Vec<_>>()
-        .join(".")
+    let inner = if without_comment.starts_with("[[") && without_comment.ends_with("]]") {
+        &without_comment[2..without_comment.len() - 2]
+    } else if without_comment.starts_with('[') && without_comment.ends_with(']') {
+        &without_comment[1..without_comment.len() - 1]
+    } else {
+        bail!("malformed TOML table header in config.toml: {trimmed}");
+    };
+    let Some(segments) = split_toml_key_path(inner.trim()) else {
+        bail!("unsupported TOML table header in config.toml: {trimmed}");
+    };
+    Ok(Some(segments))
 }
 
 fn parse_toml_kv(line: &str) -> Option<(String, &str)> {
@@ -670,10 +671,14 @@ fn parse_toml_string(raw: &str) -> Option<String> {
                 match chars.next()? {
                     '\\' => out.push('\\'),
                     '"' => out.push('"'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000C}'),
                     'n' => out.push('\n'),
                     'r' => out.push('\r'),
                     't' => out.push('\t'),
-                    other => out.push(other),
+                    'u' => out.push(parse_toml_unicode_escape(&mut chars, 4)?),
+                    'U' => out.push(parse_toml_unicode_escape(&mut chars, 8)?),
+                    _ => return None,
                 }
             } else {
                 out.push(ch);
@@ -682,6 +687,19 @@ fn parse_toml_string(raw: &str) -> Option<String> {
         return Some(out);
     }
     None
+}
+
+fn parse_toml_unicode_escape(chars: &mut std::str::Chars<'_>, digits: usize) -> Option<char> {
+    let mut hex = String::with_capacity(digits);
+    for _ in 0..digits {
+        let c = chars.next()?;
+        if !c.is_ascii_hexdigit() {
+            return None;
+        }
+        hex.push(c);
+    }
+    let code = u32::from_str_radix(&hex, 16).ok()?;
+    char::from_u32(code)
 }
 
 fn parse_toml_string_array(raw: &str) -> Option<Vec<String>> {

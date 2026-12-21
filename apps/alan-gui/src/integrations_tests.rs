@@ -311,6 +311,38 @@ command = \"/fake\"
     assert!(upsert_codex_toml(unclosed, bin).is_err());
 }
 
+#[test]
+fn codex_toml_decodes_unicode_escapes_in_table_headers_and_keys() {
+    let bin = Path::new("/Applications/Alan.app/Contents/Resources/bin/alan");
+
+    let escaped = "\
+[mcp_servers.\"\\u0061lan\"]
+\"\\u0063ommand\" = \"/old/alan\"
+\"\\U00000061rgs\" = [\"old\"]
+startup_timeout_sec = 30
+";
+    assert_eq!(
+        inspect_codex_toml(escaped, bin),
+        CodexMcpStatus::Outdated {
+            current_command: Some("/old/alan".to_string()),
+        }
+    );
+
+    let updated = upsert_codex_toml(escaped, bin).expect("update unicode-escaped table and keys");
+    assert_eq!(
+        inspect_codex_toml(&updated, bin),
+        CodexMcpStatus::Configured
+    );
+    assert_eq!(updated.matches("command =").count(), 1);
+    assert_eq!(updated.matches("args =").count(), 1);
+    assert!(!updated.contains("\\u0063ommand"));
+    assert!(!updated.contains("\\U00000061rgs"));
+    assert!(updated.contains("startup_timeout_sec = 30"));
+
+    // Invalid table header must fail closed rather than silently appending.
+    assert!(upsert_codex_toml("[mcp_servers.\"\\uZZZZ\"]\n", bin).is_err());
+}
+
 #[cfg(unix)]
 #[test]
 fn atomic_write_preserves_restrictive_permissions_and_defaults_to_0600() {
