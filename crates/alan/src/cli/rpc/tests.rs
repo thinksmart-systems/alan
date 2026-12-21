@@ -389,6 +389,8 @@ async fn rpc_handles_parse_error_submit_schema_state_tape_action_and_ceiling() {
         parse_err["type"] == "response"
             && parse_err["command"] == "parse"
             && parse_err["success"] == false
+            && parse_err["error_code"] == "PARSE_ERROR"
+            && parse_err["remediation"].is_string()
     );
 
     let resp = h
@@ -503,7 +505,12 @@ async fn rpc_handles_parse_error_submit_schema_state_tape_action_and_ceiling() {
         .await;
     assert_eq!(rd["success"], true);
 
-    h.finish().await;
+    h.writer.write_all(b"trailing-bad-json").await.unwrap();
+    h.writer.shutdown().await.unwrap();
+    let eof_err = h.read().await;
+    assert_eq!(eof_err["error_code"], "PARSE_ERROR");
+    assert!(eof_err["remediation"].is_string());
+    h.task.await.unwrap().unwrap();
     host.shutdown().await;
 }
 

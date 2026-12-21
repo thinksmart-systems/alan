@@ -675,7 +675,15 @@ where
                         if stdin_buf.last() == Some(&b'\r') { stdin_buf.pop(); }
                         let resp = match parse_rpc_request(&stdin_buf) {
                             Ok(req) => execute_rpc_command(&ctx, req.id, &req.command, req.payload).await,
-                            Err(msg) => RpcResponse::err(None, "parse", msg),
+                            Err(msg) => RpcResponse::err_with_code(
+                                None,
+                                "parse",
+                                "PARSE_ERROR",
+                                msg,
+                                Some(
+                                    "Send a single-line LF-terminated JSON object with a non-empty string `command` field.",
+                                ),
+                            ),
                         };
                         let line = encode_lf_jsonl_line(&resp)?;
                         tokio::select! {

@@ -96,7 +96,20 @@ pub(super) fn allowed_command(command: &str) -> bool {
     } else {
         command
     };
-    matches!(command, "compact" | "interrupt") || command.starts_with("queue-v1 interrupt ")
+    matches!(
+        command,
+        "compact"
+            | "interrupt"
+            | "queue-v1 discard"
+            | "queue-v1 continue"
+            | "reset-session"
+            | "rollback"
+            | "trust-posture governed"
+    ) || command.starts_with("queue-v1 interrupt ")
+        || command.starts_with("rollback ")
+        || command.starts_with("rollback-if-current ")
+        || command.starts_with("select-model ")
+        || command.starts_with("project-cwd-v1 ")
 }
 
 // Stamp the final buffered payload after the live connection check. An adapter
@@ -112,4 +125,61 @@ pub(super) fn external_input(data: &[u8]) -> Result<Vec<u8>, ErrorCode> {
     let mut bytes = MAGIC.to_vec();
     serde_json::to_writer(&mut bytes, &record).map_err(|_| ErrorCode::BadRequest)?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allowed_command;
+
+    #[test]
+    fn allowed_command_permits_bounded_controls_and_blocks_trust_widening() {
+        let allowed = [
+            "compact",
+            "interrupt",
+            "queue-v1 interrupt sub-1",
+            "queue-v1 discard",
+            "queue-v1 continue",
+            "reset-session",
+            "rollback",
+            "rollback 2",
+            "rollback-if-current sha256:0000000000000000000000000000000000000000000000000000000000000000 1",
+            "select-model ctl-1 gpt-5.4",
+            r#"project-cwd-v1 {"id":"ctl-2","path":"/mnt/grants/wt"}"#,
+            "trust-posture governed",
+        ];
+        for cmd in allowed {
+            assert!(allowed_command(cmd), "expected bare `{cmd}` to be allowed");
+            let wrapped = format!(
+                "ctl-v1 {}",
+                serde_json::json!({ "id": "c1", "command": cmd })
+            );
+            assert!(
+                allowed_command(&wrapped),
+                "expected ctl-v1 `{cmd}` to be allowed"
+            );
+        }
+
+        let denied = [
+            "trust-posture trusted",
+            "trust-posture confined-smart",
+            "trust-posture confined-trusted",
+            "trust-posture unsafe-host-account",
+            "grant 1",
+            "takeover 1",
+            "handback 1",
+            "queue-v1 pause",
+            "unknown-verb",
+        ];
+        for cmd in denied {
+            assert!(!allowed_command(cmd), "expected bare `{cmd}` to be denied");
+            let wrapped = format!(
+                "ctl-v1 {}",
+                serde_json::json!({ "id": "c1", "command": cmd })
+            );
+            assert!(
+                !allowed_command(&wrapped),
+                "expected ctl-v1 `{cmd}` to be denied"
+            );
+        }
+    }
 }

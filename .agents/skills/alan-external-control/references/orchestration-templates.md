@@ -19,11 +19,11 @@ Register a lightweight subagent (`Model="flash"`) that boots an Alan instance, d
 You are a thin orchestrator wrapping a confined Alan (`alan9`) runtime for: <TASK>.
 
 1. Confirm grants exist (`alan host grant list`): `<wt-grant>` (rw) and `<ref-grants>` (ro).
-2. Write and run a small Python driver importing `AlanRpcClient` from:
-   `/Users/morris/.gemini/config/plugins/alan/skills/alan-external-control/scripts/alan_rpc_client.py`
-   - Boot with `alan_bin="/Users/morris/.local/bin/alan"`, `cwd="/mnt/grants/<wt-grant>"`, `grants=[...]`, `smart=True`.
+2. Write and run a small Python driver importing `AlanRpcClient` from
+   `scripts/external-control/alan_rpc_client.py` (in the Alan repo):
+   - Boot with `alan_bin="alan"`, `cwd="/mnt/grants/<wt-grant>"`, `grants=[...]`, `smart=True` (or `.attach(runtime_dir)` to attach to a live `Alan.app` session for GUI-visible progress).
    - Submit the clear task spec; wait with `stop_on_yield=True`.
-   - For Yield requests strictly within `<wt-grant>` build/check scope, inspect `request` details and respond `"approve"` (or escalate to parent if outside scope).
+   - For `kind == "structured_input"` task questions, inspect `request` details and answer with `respond_yield(...)`; for approval/confirmation/mount yields (human-only under ADR-0071), pause and escalate to the human in `Alan.app` GUI or via `alan attach`.
    - Call `get_state()` / `get_tape()` for final evidence and close cleanly on completion.
 3. Return the changed files, exact verification command output, and any runtime frictions observed.
 ```

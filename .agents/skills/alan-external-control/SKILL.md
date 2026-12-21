@@ -30,7 +30,7 @@ Pick the lightest surface and narrowest sandbox boundary that fit the task:
 | Surface | Best For | Lifecycle Model |
 | --- | --- | --- |
 | `alan_alan-mcp` (`alan mcp-serve`) | Antigravity direct delegation, `alan://` resource inspection, single-instance HITE supervision | Foreground stdio JSON-RPC 2.0 (`alan_start` .. `alan_stop`) |
-| `AlanRpcClient` ([scripts/alan_rpc_client.py](./scripts/alan_rpc_client.py)) | Python orchestrators, thin Antigravity `/swarm` workers, batch or parallel multi-instance runs | Strict `0x0A` (`\n`) JSONL over stdin/stdout; shuts down on EOF |
+| `AlanRpcClient` ([scripts/external-control/alan_rpc_client.py](../../../scripts/external-control/alan_rpc_client.py)) | Python orchestrators, thin Antigravity `/swarm` workers, batch or parallel multi-instance runs | Strict `0x0A` (`\n`) JSONL over stdin/stdout; shuts down on EOF |
 | `alan -p --json [--schema ...]` | One-shot CI or shell verification gates | Streams NDJSON; exits **`42`** (`YIELD_EXIT_CODE`) on Yield |
 | `alan host serve [--reify-ro <dir>]` + `alan ns` | File-native `aP` inspection (`ls`, `cat`, `tail`, `ctl`) & macOS NFS read-only tree | Headless foreground host until stdin EOF / signal |
 
@@ -55,13 +55,15 @@ Routing roles and `reasoning_effort`:
 3. `alan_wait(instance_id=..., until="settled", timeout_ms=120000)`:
    - Match each answer to its `submission_id`. Queued work can stop at `turn_finished` before settlement. On timeout, wait again on the same target without resubmitting. Treat partial snapshots as provisional.
    - For a command match `actions[].call_id` to the submission. Check status and exit even on completed turns. A refused launch can have no exit code. Inspect `<action_path>/result` or page `<action_path>/output` via `next_offset` when truncated.
-   - On `status == "yield"`, inspect `pending_yields` (and `alan://<id>/agent/root/machine/tape` or `alan://<id>/proc`). Resolve clear in-scope approvals with `alan_respond_yield`, or pause and escalate ambiguous trust/mount yields to the human.
+   - On `status == "yield"`, inspect `pending_yields` (and `alan://<id>/agent/root/machine/tape` or `alan://<id>/proc`). Under ADR-0071, automation may only answer `kind == "structured_input"` task questions with `alan_respond_yield`; approval, confirmation, and mount yields are human-only (`PERMISSION_DENIED` from automation) and must be escalated to the human in `Alan.app` GUI or via `attach_cmd` (`alan attach`).
    - Follow-up turns reuse the same `instance_id` via `alan_submit`.
 4. Read `alan://` resources (`namespace`, `ui/activity`, `ui/plan`, `tape`, `proc`) or call `alan_inspect` for progressive-disclosure reads without blowing context.
-5. Share `attach_cmd` (`ALAN_INSTANCE_RUNTIME_DIR=... alan attach`) whenever the user wants live non-owning TUI inspection or manual steering on the same `/agent/root`.
+5. **Live supervision in `Alan.app` GUI or terminal**:
+   - **GUI-visible workflow (recommended for watching progress in `Alan.app`)**: start or open the project session in `Alan.app`, read its `runtime_dir` (e.g. from `alan.session.focus`), attach with `alan_start(attach_runtime_dir="<runtime_dir>")` or `alan rpc --attach --runtime-dir "<runtime_dir>"`, and have the human grant delegation in `Alan.app` (`machine/delegation`). The human sees live progress, approves human-only yields, and can Takeover/Handback at any time.
+   - **Terminal handoff**: share `attach_cmd` (`ALAN_INSTANCE_RUNTIME_DIR=... alan attach`) whenever the user wants live non-owning TUI inspection or manual steering on the same `/agent/root`.
 
 ### Python RPC Flow (`AlanRpcClient`)
-Always invoke [scripts/alan_rpc_client.py](./scripts/alan_rpc_client.py) so stdout is read in binary mode and split strictly on `0x0A` (`\n`), avoiding `U+2028`/`U+2029` JSONL bugs:
+Always invoke [scripts/external-control/alan_rpc_client.py](../../../scripts/external-control/alan_rpc_client.py) so stdout is read in binary mode and split strictly on `0x0A` (`\n`), avoiding `U+2028`/`U+2029` JSONL bugs:
 
 ```python
 from alan_rpc_client import AlanRpcClient
@@ -72,8 +74,12 @@ with AlanRpcClient(alan_bin="/Users/morris/.local/bin/alan").start(
     client.submit("Design and check module X", reasoning_effort="high")
     ev = client.wait_for_settled(stop_on_yield=True)
     if ev["type"] in ("pending_request", "yield_requested"):
-        client.respond_yield(ev["request_id"], "approve")
-        client.wait_for_settled()
+        if ev.get("kind") == "structured_input":
+            client.respond_yield(ev["request_id"], {"answer": "proceed"})
+            client.wait_for_settled()
+        else:
+            # Approval/mount yields are human-only (ADR-0071): escalate to Alan.app or `alan attach`.
+            raise RuntimeError(f"Human approval required: {ev}")
 ```
 
 Supported `alan rpc` commands: `submit`, `prompt`, `interrupt`, `clear_queue`, `continue_queue`, `respond_yield`, `compact`, `rollback`, `rollback_if_current`, `reset_session`, `select_model`, `set_project_cwd`, `set_trust_posture`, `get_state`, `get_tape` (`entries` by default; pass `include_raw: true` for raw JSONL `content`), `get_action`, `list_processes`, `memory_recall`, `ns_read`, `ns_ls`.
