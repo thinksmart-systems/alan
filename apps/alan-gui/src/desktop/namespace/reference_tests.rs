@@ -18,10 +18,17 @@ fn namespace_reference_returns_to_the_original_draft_without_submitting() {
     });
     h.with_agent(move |_| {
         store.draft.set("Explain".into());
-        store.browse_active("/mnt/work/lib.sh");
+        store.browse_active("/mnt/work");
+        let page = store.desktop.board.with_untracked(|b| b.active);
+        store.open_tile(Target::Agent("a".into(), "/agent/9".into()), false);
+        assert_eq!(
+            store.active_target(),
+            Some(Target::Agent("a".into(), "/agent/9".into()))
+        );
+        store.browse_from(page, "a".into(), "/mnt/work/lib.sh".into());
         store.apply_page(
             "a".into(),
-            1,
+            2,
             PageContent::File(FsPreview {
                 path: "/mnt/work/lib.sh".into(),
                 content: "one\ntwo\nthree".into(),
@@ -37,7 +44,7 @@ fn namespace_reference_returns_to_the_original_draft_without_submitting() {
     h.with_agent(move |_| {
         store.palette_open.set(true);
         store.ask_alan();
-        assert_eq!(store.draft.get(), "Explain");
+        assert!(store.draft.get().is_empty()); // The second Agent has its own draft.
         store.palette_open.set(false);
         store.select_instance("b");
     });

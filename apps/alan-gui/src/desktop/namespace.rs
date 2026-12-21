@@ -187,20 +187,25 @@ impl Store {
     }
 
     pub(crate) fn browse(&self, key: String, path: String) {
+        self.browse_from(self.desktop.board.with_untracked(|b| b.active), key, path);
+    }
+
+    pub(super) fn browse_from(&self, from: Option<u64>, key: String, path: String) {
         if !instance(*self, &key).is_some_and(|i| i.link == Link::Live) {
             self.toast
                 .set(Some(("Connect to a running instance first".into(), false)));
             return;
         }
         let source = self.desktop.board.with_untracked(|b| {
-            let t = b.tile(b.active?)?;
-            matches!(&t.target,Target::Agent(k,_) if k==&key).then(|| (t.id, t.target.clone()))
+            let t = b.tile(from?)?;
+            Some((t.id, t.target.clone()))
         });
         let mut seq = 0;
         self.desktop.pages.update(|pages| {
             let p = pages.entry(key.clone()).or_default();
-            if source.is_some() || !matches!(self.active_target(), Some(Target::Namespace(_))) {
-                p.source = source;
+            // Navigation inside a visible Namespace keeps its originating chat.
+            if !matches!(&source, Some((_, Target::Namespace(k))) if k == &key) {
+                p.source = source.filter(|(_, t)| matches!(t, Target::Agent(k, _) if k == &key));
             }
             p.lines = None;
             p.seq += 1;
@@ -559,7 +564,7 @@ fn file_preview(store: Store, key: String, seq: u64, f: FsPreview) -> View {
         )
 }
 
-pub(super) fn render(store: Store, key: String) -> View {
+pub(super) fn render(store: Store, id: u64, key: String) -> View {
     let k = key.clone();
     let page = move || {
         store
@@ -586,7 +591,7 @@ pub(super) fn render(store: Store, key: String) -> View {
                 .bg(ink::window)
                 .px(px(10.))
                 .child(button("↑", Tone::Quiet, move || {
-                    store.browse(back.clone(), up.clone())
+                    store.browse_from(Some(id), back.clone(), up.clone())
                 }))
                 .child(
                     view().flex_1().child(
@@ -597,7 +602,7 @@ pub(super) fn render(store: Store, key: String) -> View {
                     ),
                 )
                 .child(button("Refresh", Tone::Quiet, move || {
-                    store.browse(refresh.clone(), path.clone())
+                    store.browse_from(Some(id), refresh.clone(), path.clone())
                 }));
             let main = match p.content {
                 PageContent::Loading => column().p(px(18.)).child(small("Reading…")),
@@ -612,7 +617,7 @@ pub(super) fn render(store: Store, key: String) -> View {
                             .child(row().px(px(18.)).child(button(
                                 "← Namespace root",
                                 Tone::Quiet,
-                                move || store.browse(k.clone(), "/".into()),
+                                move || store.browse_from(Some(id), k.clone(), "/".into()),
                             )))
                             .child(
                                 view()
@@ -641,7 +646,9 @@ pub(super) fn render(store: Store, key: String) -> View {
                                             ink::text()
                                         }),
                                 )
-                                .on_press(move || store.browse(k.clone(), e.path.clone())),
+                                .on_press(move || {
+                                    store.browse_from(Some(id), k.clone(), e.path.clone())
+                                }),
                         );
                     }
                     column()

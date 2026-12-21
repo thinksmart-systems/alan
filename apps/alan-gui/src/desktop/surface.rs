@@ -263,8 +263,8 @@ fn tag(store: Store, id: Id) -> View {
                 .cursor_pointer()
                 .tooltip(hint(move || description(store, &target(store, id))))
                 .on_press(move || match target(store, id) {
-                    Target::Agent(k, p) => store.browse(k, p),
-                    Target::Namespace(k) => store.browse(k, "/".into()),
+                    Target::Agent(k, p) => store.browse_from(Some(id), k, p),
+                    Target::Namespace(k) => store.browse_from(Some(id), k, "/".into()),
                     _ => store.activate(id),
                 })
                 .child(
@@ -324,7 +324,8 @@ fn tag(store: Store, id: Id) -> View {
                             if selected() {
                                 store.activate(id);
                             } else if let Target::Namespace(k) = target(store, id) {
-                                store.browse(
+                                store.browse_from(
+                                    Some(id),
                                     k,
                                     if secondary { namespace::HISTORY } else { "/" }.into(),
                                 );
@@ -514,7 +515,7 @@ fn tile(store: Store, id: Id) -> View {
     } else if let Target::Diff(key) = target(store, id) {
         content = content.child(crate::changes_view::render(store, id, key));
     } else if let Target::Namespace(key) = target(store, id) {
-        content = content.child(namespace::render(store, key));
+        content = content.child(namespace::render(store, id, key));
     } else if target(store, id) == Target::Settings {
         content = content.child(
             view()
