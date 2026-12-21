@@ -7,6 +7,22 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+## [0.1.13] - 2026-12-21
+
+### Added
+
+- Add `Alan.app` software update & release channel UI (`Settings -> General`, System Bar pill, app menus, Command Palette) plus idle-safe auto-update policy and deferred update sheet (`#1454`, `#1457`).
+- Add `Settings -> Integrations` one-click `alan-external-control` skill installer and Codex/Antigravity MCP setup (`#1456`), plus the general-purpose real-time Agents Monitor panel in `Alan.app` (`#1458`).
+- Add first-launch Welcome tile with account-specific model discovery (`#1460`), standalone Diff tile (`#1399`), scoped desktop commands (`#1451`), and Morning Brief skill reflection diff/apply/dismiss controls (`#1419`–`#1422`).
+- Add custom endpoints on built-in wire protocols (`openai_chat`, `openai_responses`, `anthropic_messages`, `gemini_generate_content`) with loopback no-auth and custom headers across LLM, CLI, TUI, and `Alan.app` (`#1425`–`#1430`).
+- Unify canonical JSON stream event schema across `stdio`, `rpc`, and `ns` (`#1453`), add `--json` to management list/show CLI commands (`#1448`), and add structured control error codes, token hygiene, and `rollback_if_current` CAS (`#1437`).
+- Add rootless Linux KVM/OCI and Apple microVM offline guest checks with scoped aP FUSE mounts and reviewed handoff promotion (`#1360`–`#1371`), plus governed `mcp2fs` call/events and HITE Yield approval (`#1357`, `#1359`).
+
+### Fixed
+
+- Allow bounded non-privilege-escalating `machine/ctl` verbs through automation delegation while preserving ADR-0071 trust boundaries, unify RPC EOF `PARSE_ERROR` classification, and align external control skill docs (`#1452`).
+- Preserve queued MCP attribution and command evidence (`#1392`), retain delegated input origin across handoff and recovery (`#1400`), guard interrupted effects across turns (`#1447`), and improve long-horizon compaction budgeting, constraint preservation, and Dream memory hygiene (`#1423`, `#1431`–`#1436`, `#1446`).
+
 ## [0.1.12] - 2026-12-15
 
 ### Added
