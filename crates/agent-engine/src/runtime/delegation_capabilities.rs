@@ -8,23 +8,10 @@ use alan_agent_protocol::{
     DelegatedCapabilityDecision, DelegatedCapabilityRecovery, DelegatedCapabilityRequirement,
     DelegatedNamespaceSummary,
 };
-use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 const SHELL_TOOL_BINDINGS: &[&str] = &["bash", "shell", "exec_command"];
-const NETWORK_TOOL_BINDINGS: &[&str] = &[
-    "bash",
-    "gh",
-    "github",
-    "curl",
-    "browser",
-    "agent-browser",
-    "web",
-];
-const GITHUB_TOOL_BINDINGS: &[&str] = &["bash", "gh", "github"];
-const BROWSER_TOOL_BINDINGS: &[&str] = &["browser", "agent-browser", "web"];
-
 #[derive(Debug, Clone)]
 pub(crate) struct DelegatedSpawnRejected {
     pub decision: DelegatedCapabilityDecision,
@@ -157,11 +144,6 @@ fn namespace_satisfies(
     requirement: &DelegatedCapabilityRequirement,
     namespace: &DelegatedNamespaceSummary,
 ) -> bool {
-    let tool_names = namespace
-        .bin_bindings
-        .iter()
-        .map(|binding| binding.strip_prefix("/bin/").unwrap_or(binding))
-        .collect::<BTreeSet<_>>();
     match requirement {
         DelegatedCapabilityRequirement::MountRead { path } => {
             mount_path_is_covered(path.as_deref(), &namespace.mounts)
@@ -169,21 +151,17 @@ fn namespace_satisfies(
         DelegatedCapabilityRequirement::MountWrite { path } => {
             mount_path_is_covered(path.as_deref(), &namespace.writable_mounts)
         }
-        DelegatedCapabilityRequirement::Shell => contains_binding(&tool_names, SHELL_TOOL_BINDINGS),
-        DelegatedCapabilityRequirement::Network => {
-            contains_binding(&tool_names, NETWORK_TOOL_BINDINGS)
-        }
+        DelegatedCapabilityRequirement::Shell => namespace.bin_bindings.iter().any(|binding| {
+            SHELL_TOOL_BINDINGS.contains(&binding.strip_prefix("/bin/").unwrap_or(binding))
+        }),
+        // The namespace exposes service mounts. An executable alone provides
+        // no evidence of a connected service or general network access.
         DelegatedCapabilityRequirement::Github => {
-            contains_binding(&tool_names, GITHUB_TOOL_BINDINGS)
+            namespace.mounts.iter().any(|m| m == "/mnt/github")
         }
-        DelegatedCapabilityRequirement::Browser => {
-            contains_binding(&tool_names, BROWSER_TOOL_BINDINGS)
-        }
+        DelegatedCapabilityRequirement::Network | DelegatedCapabilityRequirement::Browser => false,
         DelegatedCapabilityRequirement::LlmConnection => namespace.llm_connection.is_some(),
-        DelegatedCapabilityRequirement::SideEffects => {
-            !namespace.writable_mounts.is_empty()
-                || contains_binding(&tool_names, NETWORK_TOOL_BINDINGS)
-        }
+        DelegatedCapabilityRequirement::SideEffects => !namespace.writable_mounts.is_empty(),
     }
 }
 
@@ -216,12 +194,6 @@ fn normalize_absolute_requirement_path(path: &Path) -> Option<PathBuf> {
         }
     }
     Some(normalized)
-}
-
-fn contains_binding(bindings: &BTreeSet<&str>, candidates: &[&str]) -> bool {
-    candidates
-        .iter()
-        .any(|candidate| bindings.contains(candidate))
 }
 
 fn can_narrow_to_local_inspection(
@@ -257,6 +229,17 @@ mod tests {
             Some("/mnt/source".into()),
             Some("default".into()),
         )
+    }
+
+    #[test]
+    fn shell_does_not_claim_external_access() {
+        use DelegatedCapabilityRequirement::{Browser, Github, Network, Shell, SideEffects};
+        let mut ns = summary(&["bash", "gh", "curl", "browser"], false);
+        let external = [Network, Github, Browser, SideEffects];
+        assert!(namespace_satisfies(&Shell, &ns));
+        assert_eq!(unsatisfied_requirements(&external, &ns), external);
+        ns.mounts.push("/mnt/github".into());
+        assert!(namespace_satisfies(&Github, &ns));
     }
 
     #[test]

@@ -424,7 +424,8 @@ fn parse_rollout_file(
     let mut turn_count = 0usize;
     let mut first_user_goal: Option<String> = None;
     let mut pending_checkpoints: HashSet<String> = HashSet::new();
-    let mut has_unknown_effects = false;
+    let mut unknown = HashSet::new();
+    let mut budgets = Vec::new();
     let mut saw_turn_completed = false;
     let mut saw_error_or_cancelled = false;
     let mut corrupt_lines = 0usize;
@@ -494,7 +495,15 @@ fn parse_rollout_file(
             }
             RolloutItem::Message(msg) => {
                 updated_at = Some(msg.timestamp.clone());
+                if msg.role == RolloutMessageRole::Assistant {
+                    saw_turn_completed = msg
+                        .message
+                        .as_ref()
+                        .is_none_or(|m| m.tool_requests().is_empty());
+                }
                 if msg.role == RolloutMessageRole::User {
+                    saw_error_or_cancelled = false;
+                    saw_turn_completed = false;
                     turn_count += 1;
                     if first_user_goal.is_none()
                         && let Some(raw_text) = extract_user_message_text(&msg)
@@ -521,7 +530,9 @@ fn parse_rollout_file(
             RolloutItem::Effect(effect) => {
                 updated_at = Some(effect.timestamp);
                 if effect.status == EffectStatus::Unknown {
-                    has_unknown_effects = true;
+                    unknown.insert(effect.idempotency_key);
+                } else {
+                    unknown.remove(&effect.idempotency_key);
                 }
             }
             RolloutItem::Checkpoint(cp) => {
@@ -533,13 +544,12 @@ fn parse_rollout_file(
                 }
             }
             RolloutItem::Event(ev) => {
-                updated_at = Some(ev.timestamp);
-                // A cd action changes execution state, never the project
-                // that owns this history (launch index or metadata).
-                if ev.event_type.contains("completed") || ev.event_type == "turn_completed" {
-                    saw_turn_completed = true;
-                } else if ev.event_type.contains("cancelled") || ev.event_type.contains("failed") {
-                    saw_error_or_cancelled = true;
+                updated_at = Some(ev.timestamp.clone());
+                match ev.event_type.as_str() {
+                    "turn_completed" => saw_turn_completed = true,
+                    "turn_failed" | "turn_cancelled" => saw_error_or_cancelled = true,
+                    _ if ev.is_budget_event() => budgets.push(ev),
+                    _ => {}
                 }
             }
         }
@@ -559,13 +569,15 @@ fn parse_rollout_file(
     if project_label.is_none() {
         project_label = project_cwd.as_deref().and_then(derive_project_label);
     }
-    let has_pending_checkpoint = !pending_checkpoints.is_empty();
+    let has_unknown_effects = !unknown.is_empty();
+    let budget_wait = alan_agent_engine::EventRecord::has_pending_budget_wait(&budgets);
+    let has_pending_checkpoint = !pending_checkpoints.is_empty() || matches!(budget_wait, Ok(true));
     let last_status = if has_pending_checkpoint {
         "paused"
-    } else if has_unknown_effects || saw_error_or_cancelled {
+    } else if has_unknown_effects || saw_error_or_cancelled || budget_wait.is_err() {
         "attention"
     } else if saw_turn_completed || turn_count > 0 {
-        if corrupt_lines > 0 {
+        if corrupt_lines > 0 || !saw_turn_completed {
             "partial"
         } else {
             "completed"

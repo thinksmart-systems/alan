@@ -81,7 +81,7 @@ impl std::fmt::Display for GenerationCause {
 
 impl std::error::Error for GenerationCause {}
 
-/// Check typed namespace causes before legacy LLM/provider error heuristics.
+/// Retry only a classified generation failure or a transient transport failure.
 pub fn is_retryable(error: &anyhow::Error) -> bool {
     if error.is::<crate::runtime::NamespaceOperationUncertainty>()
         || error.is::<crate::runtime::NamespaceDecisionFailure>()
@@ -94,68 +94,20 @@ pub fn is_retryable(error: &anyhow::Error) -> bool {
     if let Some(cause) = error.downcast_ref::<GenerationCause>() {
         return cause.retryable();
     }
-    let error_str = error
-        .chain()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .to_lowercase();
-
-    if error_str.contains("subscription_sharing_usage_limit_exceeded")
-        || error_str.contains("subscription_sharing_workplace_individual_usage_limit_exceeded")
-    {
-        return false;
-    }
-
-    let retryable_patterns = [
-        "timeout",
-        "timed out",
-        "connection",
-        "stream",
-        "disconnected",
-        "reset",
-        "broken pipe",
-        "try again",
-        "temporary",
-        "unavailable",
-        "too many requests",
-        "rate limit",
-        "429",
-        "503",
-        "502",
-        "500",
-        "504",
-    ];
-
-    for pattern in &retryable_patterns {
-        if error_str.contains(pattern) {
-            return true;
-        }
-    }
-
-    let non_retryable_patterns = [
-        "invalid api key",
-        "unauthorized",
-        "permission denied",
-        "forbidden",
-        "bad request",
-        "invalid request",
-        "content filtered",
-        "safety",
-        "blocked",
-        "context length",
-        "token limit",
-        "quota exceeded",
-    ];
-
-    for pattern in &non_retryable_patterns {
-        if error_str.contains(pattern) {
-            return false;
-        }
-    }
-
-    let source_str = error.root_cause().to_string().to_lowercase();
-    source_str.contains("hyper") || source_str.contains("reqwest") || source_str.contains("io")
+    error.chain().any(|source| {
+        source.is::<tokio::time::error::Elapsed>()
+            || source.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                )
+            })
+    })
 }
 
 #[cfg(test)]

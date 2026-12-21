@@ -16,7 +16,7 @@ use super::{
 use crate::{evidence::redact_durable_evidence_text, runtime::ToolPackageManifest};
 
 /// A completed Tool Process ready to be published to AgentFS `actions/` in deterministic order.
-pub(crate) struct PreparedToolAction {
+struct PreparedToolAction {
     pid: String,
     output: String,
     exit_code: i32,
@@ -349,34 +349,6 @@ impl NamespaceToolExecution {
         }))
     }
 
-    /// Spawn and wait for one Tool Process without publishing its `actions/` record yet.
-    /// Callers running read-only batches concurrently use this to overlap execution and then
-    /// commit `actions/` in deterministic batch order via [`Self::publish_prepared_action`].
-    pub(crate) async fn execute_action_process<I, S>(
-        &self,
-        tool_name: &str,
-        evidence: Option<NamespaceToolActionEvidence<'_>>,
-        executable: &str,
-        args: I,
-        cancel: &CancellationToken,
-        timeout_secs: usize,
-    ) -> Result<PreparedToolAction>
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.execute_action_process_with_action_id(
-            tool_name,
-            evidence,
-            executable,
-            args,
-            cancel,
-            timeout_secs,
-            None,
-        )
-        .await
-    }
-
     #[expect(
         clippy::too_many_arguments,
         reason = "internal helper carries optional preallocated streaming action id"
@@ -528,7 +500,7 @@ impl NamespaceToolExecution {
     }
 
     /// Publish a completed Tool Process to AgentFS `actions/`.
-    pub(crate) async fn publish_prepared_action(
+    async fn publish_prepared_action(
         &self,
         prepared: PreparedToolAction,
     ) -> Result<NamespaceToolActionOutput> {

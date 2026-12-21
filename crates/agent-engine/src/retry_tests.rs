@@ -143,16 +143,24 @@ fn gemini_prompt_block_normalization_and_actual_retry_decision() {
 }
 
 #[test]
-fn untyped_legacy_heuristics_are_unchanged() {
+fn transient_transport_errors_need_a_typed_cause() {
+    for kind in [
+        std::io::ErrorKind::TimedOut,
+        std::io::ErrorKind::ConnectionReset,
+    ] {
+        assert!(is_retryable(&anyhow::Error::new(std::io::Error::from(
+            kind
+        ))));
+    }
     for reason in [
         "503 unavailable",
         "stream failure",
         "timeout",
         "connection reset",
-    ] {
-        assert!(is_retryable(&anyhow::anyhow!(reason)));
-    }
-    for reason in [
+        "llmfs generation request was rejected",
+        "llmfs generation request was aborted",
+        "unsupported llmfs event version 2",
+        "permission denied during stream",
         "unauthorized",
         "invalid request",
         "content filtered",
