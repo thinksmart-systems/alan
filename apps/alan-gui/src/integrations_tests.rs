@@ -246,6 +246,32 @@ startup_timeout_sec = 30
     assert!(updated.contains("startup_timeout_sec = 30"));
 }
 
+#[test]
+fn codex_toml_fails_closed_on_inline_or_dotted_alan_table_definitions() {
+    let bin = Path::new("/Applications/Alan.app/Contents/Resources/bin/alan");
+
+    for conflicting in [
+        "[mcp_servers]\nalan = { command = \"/old/alan\", args = [\"mcp-serve\"] }\n",
+        "[mcp_servers]\nalan.command = \"/old/alan\"\n",
+        "mcp_servers.alan.command = \"/old/alan\"\n",
+        "mcp_servers.alan = { command = \"/old/alan\", args = [\"mcp-serve\"] }\n",
+        "mcp_servers = { other = { command = \"npx\" } }\n",
+    ] {
+        let err = upsert_codex_toml(conflicting, bin)
+            .expect_err("must fail closed on conflicting inline/dotted definition");
+        assert!(err.to_string().contains("Copy TOML"));
+    }
+
+    // Unrelated inline server under [mcp_servers] does not conflict.
+    let unrelated = "[mcp_servers]\nother = { command = \"npx\", args = [\"-y\", \"other\"] }\n";
+    let updated = upsert_codex_toml(unrelated, bin).expect("unrelated inline entry is allowed");
+    assert_eq!(
+        inspect_codex_toml(&updated, bin),
+        CodexMcpStatus::Configured
+    );
+    assert!(updated.contains("other = { command = \"npx\", args = [\"-y\", \"other\"] }"));
+}
+
 #[cfg(unix)]
 #[test]
 fn atomic_write_preserves_restrictive_permissions_and_defaults_to_0600() {

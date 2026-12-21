@@ -399,6 +399,12 @@ pub(crate) fn upsert_codex_toml(existing: &str, alan_bin: &Path) -> Result<Strin
         return Ok(rendered);
     }
 
+    if has_inline_or_dotted_alan_table(&lines) {
+        bail!(
+            "existing inline or dotted `mcp_servers.alan` definition in config.toml; use Copy TOML to update it manually"
+        );
+    }
+
     let snippet = format_codex_toml_snippet(alan_bin);
     if existing.is_empty() {
         return Ok(format!("{snippet}\n"));
@@ -617,6 +623,112 @@ fn scan_toml_array_span(
     }
 
     bail!("unclosed multiline TOML array for `args` in [mcp_servers.alan]")
+}
+
+/// Returns `true` if `lines` already define `mcp_servers.alan` (or an inline
+/// `mcp_servers = { ... }` table) via inline tables or dotted keys, which would
+/// conflict with appending a `[mcp_servers.alan]` table header.
+fn has_inline_or_dotted_alan_table(lines: &[&str]) -> bool {
+    let mut current_table: Option<String> = None;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(header) = parse_toml_table_header(trimmed) {
+            current_table = Some(header);
+            continue;
+        }
+        let Some(eq_idx) = find_toml_kv_separator(trimmed) else {
+            continue;
+        };
+        let Some(segments) = split_toml_key_path(trimmed[..eq_idx].trim()) else {
+            continue;
+        };
+        match current_table.as_deref() {
+            None => {
+                if segments.len() == 1 && segments[0] == "mcp_servers" {
+                    return true;
+                }
+                if segments.len() >= 2 && segments[0] == "mcp_servers" && segments[1] == "alan" {
+                    return true;
+                }
+            }
+            Some("mcp_servers") if segments.first().map(String::as_str) == Some("alan") => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn split_toml_key_path(raw: &str) -> Option<Vec<String>> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+
+    for ch in raw.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            current.push(ch);
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            current.push(ch);
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_double = true;
+                current.push(ch);
+            }
+            '\'' => {
+                in_single = true;
+                current.push(ch);
+            }
+            '.' => {
+                let seg = parse_toml_key_segment(current.trim())?;
+                segments.push(seg);
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    if in_double || in_single {
+        return None;
+    }
+    let tail = parse_toml_key_segment(current.trim())?;
+    segments.push(tail);
+    Some(segments)
+}
+
+fn parse_toml_key_segment(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.starts_with('"') || raw.starts_with('\'') {
+        parse_toml_string(raw)
+    } else {
+        Some(raw.to_string())
+    }
 }
 
 /// Finds the line range `[start, end)` of `[mcp_servers.alan]` in TOML lines.
