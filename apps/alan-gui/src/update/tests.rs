@@ -580,3 +580,30 @@ fn arms_debounce_timer_when_work_finishes_mid_install_before_apply_completes() {
         assert!(store.update.with_untracked(|st| st.idle_since.is_none()));
     });
 }
+
+#[test]
+fn clear_mcp_draft_only_when_unchanged_unblocks_idle() {
+    let (mut harness, store) = AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        let submitted = r#"{"mcpServers":{"demo":{}}}"#;
+        store.mcp_json_draft.set(submitted.into());
+        assert!(!is_globally_idle(store));
+
+        // Concurrent edit before install finishes is preserved and keeps blocking idle.
+        store
+            .mcp_json_draft
+            .set(r#"{"mcpServers":{"demo":{},"other":{}}}"#.into());
+        store.clear_mcp_draft_if_unchanged(submitted);
+        assert_eq!(
+            store.mcp_json_draft.get_untracked(),
+            r#"{"mcpServers":{"demo":{},"other":{}}}"#
+        );
+        assert!(!is_globally_idle(store));
+
+        // Matching submitted text is cleared and unblocks idle.
+        let latest = store.mcp_json_draft.get_untracked();
+        store.clear_mcp_draft_if_unchanged(&latest);
+        assert!(store.mcp_json_draft.get_untracked().is_empty());
+        assert!(is_globally_idle(store));
+    });
+}
