@@ -21,6 +21,11 @@ Center Stage SHALL render clean `Chat` narrative with collapsed read-only `Actio
 - **AND** retain file selection per tile when switching Hosts and preserve the conversation's draft
 - **AND** Esc returns to the bound Agent without closing Diff
 
+#### Scenario: Launch a project directly into Diff
+- **WHEN** a user opens a project with `--stage changes` or `ALAN_GUI_STAGE=changes`
+- **THEN** the Diff tile opens for that project once its Host has a boot identity
+- **AND** a failed launch does not redirect the request to a different Host
+
 #### Scenario: Discreet external handoff targets the exact Agent Process
 - **WHEN** the user invokes `Terminal ↗` or `Editor / Finder ↗`
 - **THEN** `Terminal ↗` targets `alan attach` with the selected runtime, boot and concrete `/agent/<pid>` and `Editor / Finder ↗` opens the focused workspace without embedding a PTY or code editor

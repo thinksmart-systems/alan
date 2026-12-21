@@ -177,17 +177,26 @@ pub fn App() -> impl IntoElement {
             ))),
         }
     }
-    if let Some(dir) = LAUNCH_OPEN.get() {
-        store.open_project(dir.clone(), LaunchMode::Fresh, Posture::Governed);
-    }
     let env = std::env::var("ALAN_GUI_STAGE").ok();
-    if let Some(stage) = LAUNCH_STAGE.get().or(env.as_ref()) {
-        match stage.trim().to_ascii_lowercase().as_str() {
-            "changes" | "diff" => store.show_diff(),
-            name => store
-                .stage_tab
-                .set(state::StageTab::from_wire(name).unwrap_or_default()),
-        }
+    let stage = LAUNCH_STAGE
+        .get()
+        .or(env.as_ref())
+        .map(|s| s.trim().to_ascii_lowercase());
+    let open_diff = matches!(stage.as_deref(), Some("changes" | "diff"));
+    if let Some(dir) = LAUNCH_OPEN.get() {
+        store.spawn_project_host(
+            dir.clone(),
+            LaunchMode::Fresh,
+            Posture::Governed,
+            vec![],
+            None,
+            open_diff,
+        );
+    } else if open_diff {
+        store.show_diff();
+    }
+    if let Some(tab) = stage.as_deref().and_then(state::StageTab::from_wire) {
+        store.stage_tab.set(tab);
     }
     if let Ok(drawer_env) = std::env::var("ALAN_GUI_DRAWER") {
         match <state::DrawerTab as AgentChoice>::from_wire(&drawer_env) {
