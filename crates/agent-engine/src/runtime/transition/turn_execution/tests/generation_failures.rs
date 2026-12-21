@@ -408,7 +408,7 @@ async fn stream_error_with_partial_tool_call_leaves_no_dangling_records_for_next
             self.seen_requests.lock().unwrap().push(request);
             let (tx, rx) = tokio::sync::mpsc::channel(8);
             if attempt == 0 {
-                // Emit enough text to pass any guardrail hold plus a partial tool-call delta,
+                // Emit visible text plus a partial tool-call delta,
                 // then fail with Vertex's MALFORMED_FUNCTION_CALL finish reason.
                 tx.send(StreamChunk {
                     text: Some("partial output before malformed tool call ".repeat(3)),

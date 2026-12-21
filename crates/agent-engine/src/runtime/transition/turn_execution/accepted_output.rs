@@ -7,7 +7,7 @@ use super::live_stream::LiveTurnStream;
 use crate::runtime::transition::NamespaceAgentFiles;
 use crate::runtime::turn_support::{emit_streaming_chunks, emit_thinking_chunks};
 
-/// Release held text, then publish whatever the live stream did not already cover.
+/// Finish reasoning and publish whatever the live stream did not already cover.
 ///
 /// Returns whether the assistant text reached `io/output` live, so the caller does not write
 /// the settled message a second time.
@@ -22,7 +22,7 @@ where
     E: FnMut(Event) -> F,
     F: std::future::Future<Output = ()>,
 {
-    live.settle(live.plan_accept(), emit).await?;
+    live.settle(live.plan_finish(), emit).await?;
     let streamed = live.text_visible();
     if let Some(rest) = live.unstreamed_remainder(content) {
         files
@@ -53,11 +53,11 @@ where
     Ok(streamed)
 }
 
-/// A generation failed or was cancelled: close reasoning left open and drop held text.
+/// A generation failed or was cancelled: close reasoning left open.
 pub(super) async fn abandon<E, F>(live: &LiveTurnStream, emit: &mut E)
 where
     E: FnMut(Event) -> F,
     F: std::future::Future<Output = ()>,
 {
-    let _ = live.settle(live.plan_discard(), emit).await;
+    let _ = live.settle(live.plan_finish(), emit).await;
 }

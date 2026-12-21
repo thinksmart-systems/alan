@@ -9,15 +9,6 @@
 //! Planning is synchronous (state behind a `std` mutex, never held across an await) and the
 //! resulting file operations are applied afterwards, so the planner can sit inside the
 //! `FnMut(Event) -> Future` callback the generation reader expects.
-//!
-//! ## Guardrail hold
-//!
-//! Response guardrails judge the *complete* draft and may discard it for regeneration, while
-//! `io/output` is append-only. A bounded prefix of the text is therefore held back whenever a
-//! guardrail could still fire. If the prefix already trips the guardrail the whole draft stays
-//! held until the generation ends, so a rejected draft never reaches `io/output`; otherwise the
-//! prefix is released and the rest streams live. A contradiction that only appears after the
-//! prefix has been released cannot be retracted, and is reported instead of retried.
 
 use std::{
     sync::{
@@ -31,12 +22,7 @@ use alan_agent_protocol::{Event, UiEvent, UiThinkingSnapshot};
 use anyhow::{Context, Result};
 use tracing::warn;
 
-use crate::runtime::{
-    response_guardrails::{
-        AssistantDraft, GuardrailDecision, ResponseGuardrailContext, ResponseGuardrails,
-    },
-    transition::NamespaceAgentFiles,
-};
+use crate::runtime::transition::NamespaceAgentFiles;
 
 /// Minimum spacing between `Streaming` reasoning snapshots.
 const THINKING_FLUSH_INTERVAL: Duration = Duration::from_millis(80);
@@ -44,13 +30,6 @@ const THINKING_FLUSH_INTERVAL: Duration = Duration::from_millis(80);
 const THINKING_WINDOW_BYTES: usize = 2 * 1024;
 /// Upper bound for the `Complete` snapshot, well under the AgentFS document limit.
 const THINKING_COMPLETE_MAX_BYTES: usize = 256 * 1024;
-/// Characters of assistant text held back while a guardrail could still reject the draft.
-const GUARDRAIL_HOLD_CHARS: usize = 80;
-/// Draft that trips every guardrail rule; used to learn whether any rule is armed.
-const ARMED_PROBE: &str = "don't have access to tools.";
-
-/// Decides whether a draft prefix would be rejected by a response guardrail.
-pub(super) type GuardrailProbe = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// One file operation produced by planning a live delta.
 #[derive(Debug)]
@@ -71,18 +50,6 @@ impl Plan {
     pub(super) fn take_forward(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.forward)
     }
-}
-
-#[derive(Debug, PartialEq)]
-enum Hold {
-    /// No guardrail can fire; text passes straight through.
-    Off,
-    /// Buffering the draft prefix until it can be judged.
-    Prefix,
-    /// The prefix trips a guardrail: hold everything until the generation settles.
-    Rejected,
-    /// The prefix was judged acceptable and released.
-    Released,
 }
 
 #[derive(Default)]
@@ -133,10 +100,9 @@ impl Thinking {
     }
 }
 
+#[derive(Default)]
 struct State {
     thinking: Thinking,
-    hold: Hold,
-    buffer: String,
     /// Text appended (or planned to be appended) to `io/output` so far.
     written: String,
 }
@@ -146,28 +112,18 @@ struct State {
 pub(super) struct LiveTurnStream {
     files: NamespaceAgentFiles,
     state: Arc<Mutex<State>>,
-    probe: Option<GuardrailProbe>,
+    stream_text: bool,
     visible: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<anyhow::Error>>>,
 }
 
 impl LiveTurnStream {
-    /// `probe` is the guardrail oracle; `None` (or a probe that can never fire) disables the hold.
-    pub(super) fn new(files: NamespaceAgentFiles, probe: Option<GuardrailProbe>) -> Self {
-        let probe = probe.filter(|probe| probe(ARMED_PROBE));
+    /// Structured output is published from the settled response after validation.
+    pub(super) fn new(files: NamespaceAgentFiles, stream_text: bool) -> Self {
         Self {
             files,
-            state: Arc::new(Mutex::new(State {
-                thinking: Thinking::default(),
-                hold: if probe.is_some() {
-                    Hold::Prefix
-                } else {
-                    Hold::Off
-                },
-                buffer: String::new(),
-                written: String::new(),
-            })),
-            probe,
+            state: Arc::new(Mutex::new(State::default())),
+            stream_text,
             visible: Arc::new(AtomicBool::new(false)),
             failure: Arc::new(Mutex::new(None)),
         }
@@ -210,77 +166,33 @@ impl LiveTurnStream {
                 is_final: false,
             } if !chunk.is_empty() => {
                 state.thinking.complete(&mut plan, now);
-                self.plan_text(&mut state, chunk, &mut plan);
+                if self.stream_text {
+                    self.visible.store(true, Ordering::Release);
+                    state.written.push_str(&chunk);
+                    plan.forward.push(Event::TextDelta {
+                        chunk: chunk.clone(),
+                        is_final: false,
+                    });
+                    plan.ops.push(Op::AppendOutput(chunk));
+                }
             }
             _ => {}
         }
         plan
     }
 
-    fn plan_text(&self, state: &mut State, chunk: String, plan: &mut Plan) {
-        match state.hold {
-            Hold::Off | Hold::Released => self.release(state, chunk, plan),
-            Hold::Rejected => state.buffer.push_str(&chunk),
-            Hold::Prefix => {
-                state.buffer.push_str(&chunk);
-                if state.buffer.chars().count() < GUARDRAIL_HOLD_CHARS {
-                    return;
-                }
-                let rejected = self
-                    .probe
-                    .as_ref()
-                    .is_some_and(|probe| probe(&state.buffer));
-                if rejected {
-                    state.hold = Hold::Rejected;
-                } else {
-                    state.hold = Hold::Released;
-                    let prefix = std::mem::take(&mut state.buffer);
-                    self.release(state, prefix, plan);
-                }
-            }
-        }
-    }
-
-    fn release(&self, state: &mut State, text: String, plan: &mut Plan) {
-        if text.is_empty() {
-            return;
-        }
-        self.visible.store(true, Ordering::Release);
-        state.written.push_str(&text);
-        plan.forward.push(Event::TextDelta {
-            chunk: text.clone(),
-            is_final: false,
-        });
-        plan.ops.push(Op::AppendOutput(text));
-    }
-
-    /// The generation settled and the draft was accepted: finish reasoning, release held text.
-    pub(super) fn plan_accept(&self) -> Plan {
+    /// Close reasoning on completion, cancellation or failure.
+    pub(super) fn plan_finish(&self) -> Plan {
         let mut plan = Plan::default();
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.thinking.complete(&mut plan, Instant::now());
-        let held = std::mem::take(&mut state.buffer);
-        state.hold = Hold::Released;
-        self.release(&mut state, held, &mut plan);
         plan
     }
 
-    /// The generation settled and the draft was rejected before any text was released.
-    pub(super) fn plan_discard(&self) -> Plan {
-        let mut plan = Plan::default();
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.thinking.complete(&mut plan, Instant::now());
-        state.buffer.clear();
-        plan
-    }
-
-    /// A failed attempt is about to be retried: forget partial reasoning and held text.
+    /// Forget partial reasoning before a transport retry.
     pub(super) fn plan_retry(&self) -> Plan {
         let mut plan = Plan::default();
         let mut state = self
@@ -289,10 +201,6 @@ impl LiveTurnStream {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let had_reasoning = state.thinking.published;
         state.thinking = Thinking::default();
-        state.buffer.clear();
-        if self.probe.is_some() {
-            state.hold = Hold::Prefix;
-        }
         if had_reasoning {
             plan.ops
                 .push(Op::PublishThinking(UiThinkingSnapshot::idle()));
@@ -392,22 +300,6 @@ impl LiveTurnStream {
             None => Ok(()),
         }
     }
-}
-
-/// Guardrail oracle over a draft prefix, or `None` when no guardrail can fire any more.
-pub(super) fn guardrail_probe(
-    context: Arc<ResponseGuardrailContext>,
-    budget_left: bool,
-) -> Option<GuardrailProbe> {
-    budget_left.then(|| -> GuardrailProbe {
-        Arc::new(move |prefix: &str| {
-            matches!(
-                ResponseGuardrails::default()
-                    .evaluate(&context, &AssistantDraft::new(prefix, false)),
-                GuardrailDecision::Recover { .. }
-            )
-        })
-    })
 }
 
 /// Trailing `max` bytes of `text`, cut on a character boundary.

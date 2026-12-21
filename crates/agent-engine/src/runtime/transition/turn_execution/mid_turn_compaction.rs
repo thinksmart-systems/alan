@@ -48,13 +48,13 @@ pub(super) fn estimate_runtime_system_instruction_tokens(instruction: &str) -> u
 
 pub(super) fn estimate_request_prompt_overhead_tokens(
     turn_recall_bundle: Option<&str>,
-    pending_guardrail_instruction: Option<&str>,
+    pending_schema_instruction: Option<&str>,
     directory_instruction: Option<&str>,
     service_activation_instruction: Option<&str>,
 ) -> usize {
     turn_recall_bundle
         .into_iter()
-        .chain(pending_guardrail_instruction)
+        .chain(pending_schema_instruction)
         .chain(directory_instruction)
         .chain(service_activation_instruction)
         .map(estimate_runtime_system_instruction_tokens)

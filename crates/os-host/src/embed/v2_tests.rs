@@ -308,13 +308,7 @@ impl alan_llm::LlmProvider for IncrementalStreamProvider {
             let mut think = stream_chunk(None, false);
             think.thinking = Some("pondering...".to_string());
             let _ = tx.send(think).await;
-            // Exceed the 80-char live guardrail hold buffer so tokens flush immediately mid-stream.
-            let _ = tx
-                .send(stream_chunk(
-                    Some("Hello from live incremental streaming token buffer — releasing first chunk cleanly!! "),
-                    false,
-                ))
-                .await;
+            let _ = tx.send(stream_chunk(Some("Hello "), false)).await;
             sent.notify_one();
             release.notified().await;
             let _ = tx.send(stream_chunk(Some("world"), false)).await;
@@ -361,8 +355,7 @@ async fn live_streaming_emits_text_and_thinking_before_turn_completion() {
     .await
     .unwrap();
 
-    let expected_prefix =
-        "Hello from live incremental streaming token buffer — releasing first chunk cleanly!! ";
+    let expected_prefix = "Hello ";
     let mut pre_release_text = String::new();
     let mut saw_thinking = false;
     let mut saw_thinking_final = false;
