@@ -191,6 +191,20 @@ pub fn draft_font(text: &str) -> &'static str {
     }
 }
 
+// IconMCP paths stay on their native 16 pt grid. See assets/iconmcp/LICENSE.
+pub(crate) fn icon16(path: &'static str, inverse: bool) -> View {
+    view().flex_shrink_0().child(
+        canvas(move || {
+            Painter::new()
+                .stroke_color(if inverse { hex(0xffffff) } else { ink::text() })
+                .line_width(1.25)
+                .stroke_svg(path)
+        })
+        .w(px(16.))
+        .h(px(16.)),
+    )
+}
+
 pub fn glyph(path: &'static str) -> impl IntoElement {
     line_glyph(path, ink::text, false)
 }

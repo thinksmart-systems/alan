@@ -263,6 +263,18 @@ fn handoff_receipt_key_invalidates_across_sources_and_updates() {
     assert_ne!(handoff_receipt_key(&ra), handoff_receipt_key(&rb));
 
     let mut changed = mk_instance("boot-a", "/agent/1", "Done A");
+    assert!(!ra.has_changes);
+    changed
+        .snap
+        .branches
+        .push(crate::model::parse_branch_record(
+            "base",
+            br#"{"diff_summary":"1 file changed"}"#,
+        ));
+    let receipt = build_handoff_receipt(&changed, false).unwrap();
+    assert!(receipt.has_changes);
+    assert_ne!(handoff_receipt_key(&ra), handoff_receipt_key(&receipt));
+    changed.snap.branches.clear();
     changed.snap.tape_hash = 42;
     assert_ne!(
         handoff_receipt_key(&ra),

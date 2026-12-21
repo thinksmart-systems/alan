@@ -151,6 +151,26 @@ pub(crate) fn install(store: Store) {
     on_key("mod+n", move |_| store.new_view());
     on_key("mod+shift+n", move |_| store.new_unbound_view());
 
+    on_key("mod+shift+b", move |_| {
+        if !store.desktop_shortcuts_blocked() {
+            store.browse_active("/")
+        }
+    });
+    for (binding, action) in [
+        ("mod+shift+f", Store::toggle_width as fn(&Store, Id)),
+        ("mod+shift+w", Store::close_view),
+    ] {
+        on_key(binding, move |_| {
+            if !store.desktop_shortcuts_blocked()
+                && let Some(id) = store
+                    .desktop
+                    .board
+                    .with_untracked(|b| b.active.filter(|_| !b.overview))
+            {
+                action(&store, id);
+            }
+        });
+    }
     let d = store.desktop;
     effect(move || {
         let next = current(store);
@@ -557,6 +577,51 @@ impl Store {
             _ => self.clear_focus(),
         }
         d.reveal.update(|n| *n += 1);
+    }
+    pub(crate) fn desktop_shortcuts_blocked(&self) -> bool {
+        self.confirm_quit.get_untracked()
+            || self.confirm_action.with_untracked(Option::is_some)
+            || self.open_prompt.with_untracked(Option::is_some)
+            || self.desktop.delegation.get_untracked()
+            || self.workstream_form_open.get_untracked()
+            || self.mount_picker_open.get_untracked()
+            || self.palette_open.get_untracked()
+            || self.yield_inspect_open.get_untracked()
+    }
+    fn active_target(&self) -> Option<Target> {
+        self.desktop.board.with(|b| {
+            b.active
+                .and_then(|id| b.tile(id))
+                .filter(|t| !b.overview && !t.hidden)
+                .map(|t| t.target.clone())
+        })
+    }
+    fn toggle_width(&self, id: Id) {
+        if self
+            .desktop
+            .board
+            .with_untracked(|b| b.visible().nth(1).is_some())
+        {
+            self.desktop.board.update(|b| b.zoom(id));
+            self.activate(id);
+        }
+    }
+    fn close_view(&self, id: Id) {
+        if self
+            .desktop
+            .blank_text
+            .with_untracked(|m| m.get(&id).is_some_and(|s| !s.trim().is_empty()))
+        {
+            let store = *self;
+            self.request_confirm(
+                "Discard unsent draft?",
+                "This view has an unsent draft that has not been submitted to any Alan host.",
+                "Discard & Close",
+                move || store.dismiss(id, true),
+            );
+        } else {
+            self.dismiss(id, true)
+        }
     }
     fn activate(&self, id: Id) {
         self.desktop.board.update(|b| b.select(id));

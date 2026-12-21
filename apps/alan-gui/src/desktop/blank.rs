@@ -52,13 +52,13 @@ impl Store {
         self.open_tile(Target::Blank(Environment::Home), true);
     }
 
-    pub(crate) fn new_view(&self) {
+    pub(super) fn new_environment(&self) -> Environment {
         let source = self
             .desktop
             .board
             .with_untracked(|b| b.active.and_then(|id| b.tile(id)).map(|t| t.target.clone()))
             .unwrap_or_else(|| current(*self));
-        let env = match source {
+        match source {
             Target::Agent(k, _) | Target::Namespace(k) | Target::Diff(k) => {
                 if instance(*self, &k).is_some_and(|i| i.is_scratchpad()) {
                     Environment::Home
@@ -69,8 +69,11 @@ impl Store {
             Target::Project(k) => Environment::Project(k),
             Target::Blank(e) => e,
             Target::Home | Target::Settings | Target::RestoringSlot(_) => Environment::Home,
-        };
-        self.open_tile(Target::Blank(env), true);
+        }
+    }
+
+    pub(crate) fn new_view(&self) {
+        self.open_tile(Target::Blank(self.new_environment()), true);
     }
 
     pub(crate) fn leave_blank(&self) {

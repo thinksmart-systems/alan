@@ -505,6 +505,17 @@ pub struct BranchInfo {
     pub diff_lines: Vec<String>,
 }
 
+impl BranchInfo {
+    pub(crate) fn has_diff(&self) -> bool {
+        !self.changed_files.is_empty()
+            || !self.diff_lines.is_empty()
+            || self
+                .diff_summary
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeNotice {
     pub kind: &'static str,

@@ -271,6 +271,7 @@ pub(super) struct HandoffReceiptData {
     pub(super) activity: Activity,
     pub(super) proofs: Vec<String>,
     pub(super) branch: Option<BranchInfo>,
+    pub(super) has_changes: bool,
     pub(super) cells: Vec<(&'static str, String)>,
     pub(super) commands: Vec<String>,
     pub(super) can_rollback: bool,
@@ -308,6 +309,7 @@ pub(super) fn build_handoff_receipt(i: &Instance, has_live: bool) -> Option<Hand
         activity: i.snap.activity,
         proofs,
         branch: primary_branch,
+        has_changes: i.snap.branches.iter().any(BranchInfo::has_diff),
         cells,
         commands,
         can_rollback,
@@ -335,7 +337,7 @@ pub(super) fn handoff_receipt(store: Store) -> View {
         handoff_receipt_key,
         move |item, _| {
             let HandoffReceiptData {
-                source_key, agent_path, tape_hash, can_rollback, branch, proofs, ..
+                source_key, agent_path, tape_hash, can_rollback, branch, proofs, has_changes, ..
             } = item.get();
             let expanded = signal(branch.is_some() || !proofs.is_empty());
             let details = when(move || expanded.get(), move || {
@@ -451,21 +453,17 @@ pub(super) fn handoff_receipt(store: Store) -> View {
                 receipt
             });
 
-            // Quiet Secondary Actions: Diff | Rewind context | Open ↗
-            let boot = source_key.clone();
             let mut actions_row = row().flex_wrap().gap(px(2.))
                 .child(disclosure("Turn details", move || expanded.get(), move || {
                     expanded.update(|v| *v = !*v);
-                }))
-                .child(view().flex_1())
-                .child(button_sized(
-                "Diff",
-                Tone::Quiet,
-                BtnSize::Xs,
-                move || {
-                    store.open_tile(crate::desktop::Target::Diff(boot.clone()), false);
-                },
-            ));
+                })).child(view().flex_1());
+            if has_changes {
+                let boot = source_key.clone();
+                actions_row = actions_row.child(button_sized(
+                    "View project changes",Tone::Quiet,BtnSize::Xs,
+                    move || store.open_tile(crate::desktop::Target::Diff(boot.clone()), false)
+                ));
+            }
             if can_rollback {
                 let boot = source_key;
                 let agent = agent_path;

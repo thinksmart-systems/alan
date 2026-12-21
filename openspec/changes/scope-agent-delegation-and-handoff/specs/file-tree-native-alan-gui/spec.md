@@ -23,7 +23,7 @@ during streaming. Shell commands SHALL retain monospace styling.
 
 #### Scenario: Guidance between two external submissions
 - **WHEN** an external agent submits work, the desktop user adds guidance and a queued external input runs after hand-back
-- **THEN** both external prompts carry a visible External agent label, the user's guidance is right-aligned and Alan replies have a separate byline
+- **THEN** both external prompts carry a visible External agent label, the user's guidance is right-aligned and Alan replies flow as left-aligned Markdown without a repeated byline
 - **AND** this distinction survives reattachment and restoration without inferring authorship from text or current control
 
 #### Scenario: Earlier records lack origin
@@ -33,7 +33,7 @@ during streaming. Shell commands SHALL retain monospace styling.
 #### Scenario: Read a short reply in a narrow tile
 - **WHEN** a turn has no selected delivery or observed check
 - **THEN** the reply appears once and Turn details reveals execution data on demand
-- **AND** Diff and supported receipt actions remain available without opening details
+- **AND** when the Host reports project changes the receipt offers View project changes without opening details
 - **AND** the control owner, handoff action and queue disclosure share a row when they fit
 
 #### Scenario: Review a confirmation in a narrow tile

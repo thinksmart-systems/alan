@@ -210,10 +210,7 @@ fn branch_card(store: Store, id: u64, branch: BranchInfo) -> View {
     head_row = head_row.child(view().flex_1());
 
     let mut out = card().p(px(14.0)).gap(px(10.0)).child(head_row);
-    if branch.diff_lines.is_empty()
-        && branch.changed_files.is_empty()
-        && branch.diff_summary.is_none()
-    {
+    if !branch.has_diff() {
         out = out.child(small("No changes reported.").text_color(ink::muted));
     }
     if branch.workspace_ref.is_some() || branch.base.is_some() {

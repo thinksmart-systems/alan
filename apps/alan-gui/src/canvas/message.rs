@@ -8,21 +8,17 @@ fn author(label: &'static str, color: fn() -> Hsla) -> Text {
 }
 
 pub(super) fn reply(content: impl Fn() -> String + 'static, streaming: bool) -> View {
-    column()
-        .gap(px(2.))
-        .px(px(13.))
-        .child(author("Alan", ink::accent))
-        .child(
-            text_view()
-                .markdown(move || Some(SharedString::from(content())))
-                .text_size(px(ts::READING))
-                .line_height(px(21.))
-                .options(MarkdownOptions {
-                    streaming,
-                    ..Default::default()
-                })
-                .selectable(true),
-        )
+    column().gap(px(2.)).px(px(13.)).child(
+        text_view()
+            .markdown(move || Some(SharedString::from(content())))
+            .text_size(px(ts::READING))
+            .line_height(px(21.))
+            .options(MarkdownOptions {
+                streaming,
+                ..Default::default()
+            })
+            .selectable(true),
+    )
 }
 
 fn prompt(text: String, command: bool) -> Text {
@@ -34,13 +30,26 @@ fn prompt(text: String, command: bool) -> Text {
 }
 
 pub(super) fn outgoing(text: String, pending: Option<&'static str>) -> View {
+    request(text, pending, false)
+}
+fn request(text: String, pending: Option<&'static str>, external: bool) -> View {
     let command = text.starts_with('!');
     let mut block = column().items_end().pl(px(44.)).gap(px(2.)).child(
-        view()
+        column()
+            .gap(px(2.))
             .min_w(px(0.))
             .px(px(13.))
             .py(px(6.))
             .bg(ink::accent_wash)
+            .child(when(
+                move || external,
+                || {
+                    row()
+                        .gap(px(5.))
+                        .child(icon16(include_str!("../../assets/iconmcp/bot.path"), false))
+                        .child(author("External agent", ink::accent))
+                },
+            ))
             .child(prompt(text, command)),
     );
     if let Some(status) = pending {
@@ -60,16 +69,7 @@ pub(crate) fn message_row(message: Message, owner: Option<Store>) -> View {
         message.text
     };
     let mut turn = match message.source {
-        Some(InputSource::Desktop) => outgoing(text, None),
-        Some(InputSource::ExternalAgent) => column().items_start().pr(px(44.)).child(
-            column()
-                .gap(px(2.))
-                .px(px(13.))
-                .py(px(6.))
-                .bg(ink::run_wash)
-                .child(author("External agent", ink::run))
-                .child(prompt(text, command)),
-        ),
+        Some(source) => request(text, None, source == InputSource::ExternalAgent),
         None => column()
             .gap(px(2.))
             .px(px(13.))
