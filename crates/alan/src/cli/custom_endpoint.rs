@@ -553,6 +553,72 @@ pub(crate) async fn run_login_custom(profile_override: Option<&str>) -> Result<(
     Ok(())
 }
 
+pub(crate) fn print_connection_list_json(
+    connections: &alan_service_manager::ConnectionsFile,
+) -> Result<()> {
+    let profiles: Vec<serde_json::Value> = connections
+        .profiles
+        .iter()
+        .map(|(id, p)| {
+            serde_json::json!({
+                "id": id,
+                "provider": p.provider.as_str(),
+                "label": p.label,
+                "model": p.settings.get("model"),
+                "credential": credential_state(p),
+                "is_default": connections.default_profile.as_deref() == Some(id),
+            })
+        })
+        .collect();
+    let builtins: Vec<&str> = alan_service_manager::first_party_provider_catalog()
+        .iter()
+        .map(|d| d.provider_id.as_str())
+        .collect();
+    println!(
+        "{}",
+        super::encode_cli_json(&serde_json::json!({
+            "default_profile": connections.default_profile,
+            "profiles": profiles,
+            "first_party_providers": builtins,
+        }))?
+    );
+    Ok(())
+}
+
+pub(crate) fn print_connection_show_json(
+    profile_id: &str,
+    profile: &alan_service_manager::ConnectionProfile,
+    is_default: bool,
+) -> Result<()> {
+    let mut keys: Vec<&String> = profile.settings.keys().collect();
+    keys.sort();
+    println!(
+        "{}",
+        super::encode_cli_json(&serde_json::json!({
+            "id": profile_id,
+            "provider": profile.provider.as_str(),
+            "label": profile.label,
+            "credential": credential_state(profile),
+            "is_default": is_default,
+            "settings_keys": keys,
+        }))?
+    );
+    Ok(())
+}
+
+pub(crate) fn print_connection_current_json(
+    connections: &alan_service_manager::ConnectionsFile,
+) -> Result<()> {
+    println!(
+        "{}",
+        super::encode_cli_json(&serde_json::json!({
+            "effective_profile": connections.default_profile,
+            "source": "default_profile",
+        }))?
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "custom_endpoint_tests.rs"]
 mod tests;

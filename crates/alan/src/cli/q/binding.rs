@@ -1,5 +1,49 @@
-//! Quartermaster projection modes reported by list and inspect.
+//! Quartermaster projection modes and JSON rendering for `alan q list` / `inspect`.
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use alan_service_manager::{
+    PackageExportKind, PackageKind, PackageRecord, PackageService, PackageState,
+};
+use anyhow::Result;
+use serde_json::{Value, json};
+
 use super::{FileserverMountAccess, RootBindingMode, RootPackageBinding};
+use crate::cli::encode_cli_json;
+
+pub(super) fn comma_skill_ids(record: &PackageRecord) -> String {
+    record
+        .exports
+        .iter()
+        .map(|export| export.skill_id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub(super) fn emit_inactive_runtime_hint(
+    note: &mut String,
+    package_id: &str,
+    record: &PackageRecord,
+) {
+    use std::fmt::Write;
+    if record.export_kind == PackageExportKind::Skill {
+        return;
+    }
+    let hint = if record
+        .fileserver_export
+        .as_ref()
+        .is_some_and(|fs| fs.allow_network)
+    {
+        format!("alan q enable {package_id} --access read-write --allow-network")
+    } else if record.export_kind == PackageExportKind::Tool
+        && record.tool_exports.iter().any(|tool| tool.allow_network)
+    {
+        format!("alan q enable {package_id} --allow-network")
+    } else {
+        format!("alan q enable {package_id}")
+    };
+    let _ = writeln!(note, "runtime: inactive (enable with `{hint}`)");
+}
 
 pub(super) fn format_root_binding_label(binding: Option<&RootPackageBinding>) -> String {
     match binding {
@@ -22,6 +66,117 @@ pub(super) fn format_root_binding_label(binding: Option<&RootPackageBinding>) ->
             None => "active".to_string(),
         },
     }
+}
+
+fn package_ownership_str(kind: PackageKind) -> &'static str {
+    match kind {
+        PackageKind::Preinstalled => "preinstalled",
+        PackageKind::Installed => "installed",
+    }
+}
+
+fn package_state_str(state: PackageState) -> &'static str {
+    match state {
+        PackageState::Installed => "installed",
+        PackageState::Retiring => "retiring",
+    }
+}
+
+fn package_summary(record: &PackageRecord) -> String {
+    if let Some(desc) = record
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return desc.to_string();
+    }
+    let mut parts = Vec::new();
+    if !record.exports.is_empty() {
+        let key = if record.export_kind == PackageExportKind::Skill {
+            "skills"
+        } else {
+            "companion_skills"
+        };
+        let ids: Vec<&str> = record.exports.iter().map(|e| e.skill_id.as_str()).collect();
+        parts.push(format!("{key}={}", ids.join(",")));
+    }
+    if !record.mcp_exports.is_empty() {
+        let ids: Vec<&str> = record
+            .mcp_exports
+            .iter()
+            .map(|m| m.server_id.as_str())
+            .collect();
+        parts.push(format!("mcps={}", ids.join(",")));
+    }
+    if !record.tool_exports.is_empty() {
+        let ids: Vec<&str> = record
+            .tool_exports
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        parts.push(format!("tools={}", ids.join(",")));
+    }
+    if let Some(fs) = &record.fileserver_export {
+        parts.push(format!("fileserver={}", fs.service_id));
+    }
+    parts.join(" ")
+}
+
+pub(super) fn render_packages_json(service: &Arc<PackageService>) -> Result<String> {
+    let catalog = service.catalog()?;
+    let bindings: BTreeMap<String, RootPackageBinding> = service
+        .list_root_bindings()?
+        .into_iter()
+        .map(|b| (b.package_id.clone(), b))
+        .collect();
+    let entries: Vec<Value> = catalog
+        .packages
+        .values()
+        .map(|record| {
+            let root_binding = match record.kind {
+                PackageKind::Preinstalled => "preinstalled".to_string(),
+                PackageKind::Installed => format_root_binding_label(bindings.get(&record.id)),
+            };
+            let mut skills: Vec<String> =
+                record.exports.iter().map(|e| e.skill_id.clone()).collect();
+            if skills.is_empty() && record.export_kind == PackageExportKind::Skill {
+                skills.push(record.id.clone());
+            }
+            json!({
+                "id": record.id,
+                "revision": record.revision,
+                "ownership": package_ownership_str(record.kind),
+                "state": package_state_str(record.state),
+                "export_kind": record.export_kind.as_str(),
+                "reference_count": record.reference_count,
+                "skills": skills,
+                "mcps": record.mcp_exports.iter().map(|m| m.server_id.as_str()).collect::<Vec<_>>(),
+                "tools": record.tool_exports.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+                "provider": record.provider_export.as_ref().map(|p| p.provider_id.as_str()),
+                "fileserver": record.fileserver_export.as_ref().map(|f| f.service_id.as_str()),
+                "summary": package_summary(record),
+                "root_binding": root_binding,
+            })
+        })
+        .collect();
+    Ok(format!("{}\n", encode_cli_json(&entries)?))
+}
+
+pub(super) fn render_package_inspection_json(
+    record: &PackageRecord,
+    binding: Option<&RootPackageBinding>,
+) -> Result<String> {
+    let root_binding = match record.kind {
+        PackageKind::Preinstalled => "preinstalled".to_string(),
+        PackageKind::Installed => format_root_binding_label(binding),
+    };
+    let payload = json!({
+        "package": record,
+        "root_binding": root_binding,
+        "binding": binding,
+    });
+    Ok(format!("{}\n", encode_cli_json(&payload)?))
 }
 
 #[cfg(test)]
@@ -90,5 +245,35 @@ url = "http://127.0.0.1:1/mcp"
         let binding = packages.root_binding("example").unwrap().unwrap();
         assert_eq!(binding.mode, RootBindingMode::Mcp2fs);
         assert_eq!(format_root_binding_label(Some(&binding)), "mcp2fs");
+
+        let list_json = super::super::run_with_service(
+            &packages,
+            QArgs {
+                action: QAction::List { json: true },
+            },
+        )
+        .await
+        .unwrap();
+        let parsed: Vec<Value> = serde_json::from_str(&list_json).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["id"], "example");
+        assert_eq!(parsed[0]["export_kind"], "mcp");
+        assert_eq!(parsed[0]["root_binding"], "mcp2fs");
+        assert_eq!(parsed[0]["mcps"], json!(["demo"]));
+
+        let inspect_json = super::super::run_with_service(
+            &packages,
+            QArgs {
+                action: QAction::Inspect {
+                    package_id: "example".into(),
+                    json: true,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let inspected: Value = serde_json::from_str(&inspect_json).unwrap();
+        assert_eq!(inspected["package"]["id"], "example");
+        assert_eq!(inspected["root_binding"], "mcp2fs");
     }
 }

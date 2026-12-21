@@ -402,8 +402,11 @@ fn print_profile(profile_id: &str, profile: &ConnectionProfile, is_default: bool
     }
 }
 
-pub async fn run_connection_list() -> Result<()> {
+pub async fn run_connection_list(json: bool) -> Result<()> {
     let (_, connections) = load_connections().await?;
+    if json {
+        return super::custom_endpoint::print_connection_list_json(&connections);
+    }
     if let Some(default_profile) = connections.default_profile.as_deref() {
         println!("default_profile: {}", display_identifier(default_profile));
     }
@@ -430,9 +433,16 @@ pub async fn run_connection_list() -> Result<()> {
     Ok(())
 }
 
-pub async fn run_connection_show(profile_id: &str) -> Result<()> {
+pub async fn run_connection_show(profile_id: &str, json: bool) -> Result<()> {
     let (_, connections) = load_connections().await?;
     let profile = connection_profile(&connections, profile_id)?;
+    if json {
+        return super::custom_endpoint::print_connection_show_json(
+            profile_id,
+            profile,
+            connections.default_profile.as_deref() == Some(profile_id),
+        );
+    }
     print_profile(
         profile_id,
         profile,
@@ -774,8 +784,11 @@ pub async fn run_connection_logout(profile_id: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn run_connection_current() -> Result<()> {
+pub async fn run_connection_current(json: bool) -> Result<()> {
     let (_, connections) = load_connections().await?;
+    if json {
+        return super::custom_endpoint::print_connection_current_json(&connections);
+    }
     println!(
         "effective_profile: {}",
         connections

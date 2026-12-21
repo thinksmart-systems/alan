@@ -383,6 +383,7 @@ async fn reference_packages_validate_and_default_to_skills_only_zero_authority()
             QArgs {
                 action: QAction::Inspect {
                     package_id: "gdrive-fileserver".to_string(),
+                    json: false,
                 },
             },
         )

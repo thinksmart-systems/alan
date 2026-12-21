@@ -31,14 +31,32 @@ fn unix_now() -> i64 {
 // ---------------------------------------------------------------------------
 
 /// Execute `alan account list`.
-pub async fn run_account_list() -> Result<()> {
+pub async fn run_account_list(json: bool) -> Result<()> {
     let (_, connections) = load_connections().await?;
+    let store = RoutingStore::open()?;
+    let quotas = store.read_quotas();
+    if json {
+        let rows: Vec<Value> = connections
+            .profiles
+            .iter()
+            .map(|(id, profile)| {
+                serde_json::json!({
+                    "id": id,
+                    "provider": profile.provider.as_str(),
+                    "model": profile.settings.get("model").cloned().unwrap_or_default(),
+                    "credential": credential_state(profile),
+                    "is_default": connections.default_profile.as_deref() == Some(id),
+                    "quota": quotas.get(id),
+                })
+            })
+            .collect();
+        println!("{}", super::encode_cli_json(&rows)?);
+        return Ok(());
+    }
     if connections.profiles.is_empty() {
         println!("No accounts configured.");
         return Ok(());
     }
-    let store = RoutingStore::open()?;
-    let quotas = store.read_quotas();
     for (id, profile) in &connections.profiles {
         let model = profile.settings.get("model").cloned().unwrap_or_default();
         let snapshot = quotas.get(id);
@@ -60,25 +78,40 @@ pub async fn run_account_list() -> Result<()> {
 }
 
 /// Execute `alan account show <account>`.
-pub async fn run_account_show(account_id: &str) -> Result<()> {
+pub async fn run_account_show(account_id: &str, json: bool) -> Result<()> {
     let (_, connections) = load_connections().await?;
     let profile = connection_profile(&connections, account_id)?;
+    let store = RoutingStore::open()?;
+    let quotas = store.read_quotas();
+    let cooldowns = store.read_cooldowns();
+    let mut keys: Vec<&String> = profile.settings.keys().collect();
+    keys.sort();
+    if json {
+        let payload = serde_json::json!({
+            "account": account_id,
+            "provider": profile.provider.as_str(),
+            "credential": credential_state(profile),
+            "is_default": connections.default_profile.as_deref() == Some(account_id),
+            "settings_keys": keys,
+            "quota": quotas.get(account_id),
+            "cooldown": cooldowns.get(account_id),
+        });
+        println!("{}", super::encode_cli_json(&payload)?);
+        return Ok(());
+    }
     println!("account: {}", display_identifier(account_id));
     println!("provider: {}", profile.provider.as_str());
     println!("credential: {}", credential_state(profile));
     if profile.settings.is_empty() {
         println!("settings: none");
     } else {
-        let mut keys: Vec<&String> = profile.settings.keys().collect();
-        keys.sort();
         println!(
             "settings_keys: {}",
             keys.into_iter().cloned().collect::<Vec<_>>().join(", ")
         );
     }
-    let store = RoutingStore::open()?;
-    print_quota_summary(account_id, store.read_quotas().get(account_id));
-    print_cooldown_summary(account_id, store.read_cooldowns().get(account_id));
+    print_quota_summary(account_id, quotas.get(account_id));
+    print_cooldown_summary(account_id, cooldowns.get(account_id));
     Ok(())
 }
 
@@ -476,8 +509,12 @@ fn selected_ids(requested: Option<String>, known: Vec<String>) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 /// Execute `alan pool list`.
-pub fn run_pool_list() -> Result<()> {
+pub fn run_pool_list(json: bool) -> Result<()> {
     let pools = RoutingStore::open()?.read_pools()?;
+    if json {
+        println!("{}", super::encode_cli_json(&pools)?);
+        return Ok(());
+    }
     if pools.is_empty() {
         println!("No routing pools configured.");
         return Ok(());
@@ -495,9 +532,20 @@ pub fn run_pool_list() -> Result<()> {
 }
 
 /// Execute `alan pool show <pool>` / `alan pool status <pool>`.
-pub fn run_pool_show(pool_id: &str) -> Result<()> {
+pub fn run_pool_show(pool_id: &str, json: bool) -> Result<()> {
     let store = RoutingStore::open()?;
     let pool = store.require_pool(pool_id)?;
+    if json {
+        let affinity = store.read_affinity();
+        let entry = affinity.pools.get(pool_id);
+        let payload = serde_json::json!({
+            "pool": pool,
+            "pin": entry.and_then(|e| e.pin.as_deref()),
+            "sticky": entry.and_then(|e| e.sticky.as_deref()),
+        });
+        println!("{}", super::encode_cli_json(&payload)?);
+        return Ok(());
+    }
     print_pool(&pool);
     print_affinity(&store, pool_id);
     Ok(())
@@ -643,8 +691,23 @@ fn format_role_target(target: &RoleTarget) -> String {
 }
 
 /// Execute `alan role list`.
-pub fn run_role_list() -> Result<()> {
+pub fn run_role_list(json: bool) -> Result<()> {
     let roles = RoutingStore::open()?.read_roles()?;
+    if json {
+        let rows: Vec<Value> = store::ROLES
+            .iter()
+            .map(|&role| {
+                let target = role_target(&roles, role);
+                serde_json::json!({
+                    "role": role,
+                    "target": target.map(|t| t.target.as_str()),
+                    "reasoning_effort": target.and_then(|t| t.reasoning_effort),
+                })
+            })
+            .collect();
+        println!("{}", super::encode_cli_json(&rows)?);
+        return Ok(());
+    }
     for role in store::ROLES {
         match role_target(&roles, role) {
             Some(target) => println!("{role}: {}", format_role_target(target)),
@@ -736,9 +799,19 @@ fn validate_role_target(store: &RoutingStore, target: &str) -> Result<String> {
 }
 
 /// Execute `alan role show <role>` for one binding.
-pub fn run_role_show(role: &str) -> Result<()> {
+pub fn run_role_show(role: &str, json: bool) -> Result<()> {
     let store = RoutingStore::open()?;
     let roles = store.read_roles()?;
+    if json {
+        let target = role_target(&roles, role);
+        let payload = serde_json::json!({
+            "role": role,
+            "target": target.map(|t| t.target.as_str()),
+            "reasoning_effort": target.and_then(|t| t.reasoning_effort),
+        });
+        println!("{}", super::encode_cli_json(&payload)?);
+        return Ok(());
+    }
     match role_target(&roles, role) {
         Some(target) => println!("{role}: {}", format_role_target(target)),
         None => println!("{role}: (unbound)"),

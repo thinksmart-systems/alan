@@ -9,9 +9,18 @@ use super::account;
 #[derive(Subcommand)]
 pub enum AccountAction {
     /// List configured routing accounts
-    List,
+    List {
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Show one routing account, quota, and cooldown
-    Show { account_id: String },
+    Show {
+        account_id: String,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Create a multi-account connection profile
     Add {
         /// Provider id or preset (chatgpt, openai, openrouter, vertex, ...)
@@ -75,11 +84,25 @@ pub enum AccountAction {
 #[derive(Subcommand)]
 pub enum PoolAction {
     /// List configured routing pools
-    List,
+    List {
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Show one routing pool and its candidates
-    Show { pool_id: String },
+    Show {
+        pool_id: String,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Show one pool and its recorded affinity
-    Status { pool_id: String },
+    Status {
+        pool_id: String,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Create a routing pool
     Create {
         pool_id: String,
@@ -139,9 +162,18 @@ fn parse_candidate(raw: &str) -> Result<alan_service_manager::PoolCandidate> {
 #[derive(Subcommand)]
 pub enum RoleAction {
     /// List runtime role bindings
-    List,
+    List {
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Show one runtime role binding
-    Show { role: String },
+    Show {
+        role: String,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Bind a role to `accounts/<account>/call/<model>` or `pools/<pool>`
     Set {
         role: String,
@@ -157,8 +189,10 @@ pub enum RoleAction {
 /// Execute `alan account ...`.
 pub async fn dispatch_account(action: AccountAction) -> Result<()> {
     match action {
-        AccountAction::List => account::run_account_list().await?,
-        AccountAction::Show { account_id } => account::run_account_show(&account_id).await?,
+        AccountAction::List { json } => account::run_account_list(json).await?,
+        AccountAction::Show { account_id, json } => {
+            account::run_account_show(&account_id, json).await?
+        }
         AccountAction::Add {
             provider,
             account,
@@ -211,9 +245,9 @@ pub async fn dispatch_account(action: AccountAction) -> Result<()> {
 /// Execute `alan pool ...`.
 pub fn dispatch_pool(action: PoolAction) -> Result<()> {
     match action {
-        PoolAction::List => account::run_pool_list()?,
-        PoolAction::Show { pool_id } | PoolAction::Status { pool_id } => {
-            account::run_pool_show(&pool_id)?;
+        PoolAction::List { json } => account::run_pool_list(json)?,
+        PoolAction::Show { pool_id, json } | PoolAction::Status { pool_id, json } => {
+            account::run_pool_show(&pool_id, json)?;
         }
         PoolAction::Create {
             pool_id,
@@ -244,8 +278,8 @@ pub fn dispatch_pool(action: PoolAction) -> Result<()> {
 /// Execute `alan role ...`.
 pub fn dispatch_role(action: RoleAction) -> Result<()> {
     match action {
-        RoleAction::List => account::run_role_list()?,
-        RoleAction::Show { role } => account::run_role_show(&role)?,
+        RoleAction::List { json } => account::run_role_list(json)?,
+        RoleAction::Show { role, json } => account::run_role_show(&role, json)?,
         RoleAction::Set {
             role,
             target,
@@ -254,4 +288,63 @@ pub fn dispatch_role(action: RoleAction) -> Result<()> {
         RoleAction::Clear { role } => account::run_role_clear(&role)?,
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::dispatch::{ConnectionAction, HostMountAction};
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        cmd: TestCmd,
+    }
+
+    #[derive(Subcommand)]
+    enum TestCmd {
+        Account {
+            #[command(subcommand)]
+            action: AccountAction,
+        },
+        Pool {
+            #[command(subcommand)]
+            action: PoolAction,
+        },
+        Role {
+            #[command(subcommand)]
+            action: RoleAction,
+        },
+        Connection {
+            #[command(subcommand)]
+            action: ConnectionAction,
+        },
+        Mount {
+            #[command(subcommand)]
+            action: HostMountAction,
+        },
+    }
+
+    #[test]
+    fn management_list_and_show_subcommands_accept_json_flag() {
+        for argv in [
+            vec!["alan", "account", "list", "--json"],
+            vec!["alan", "account", "show", "openai", "--json"],
+            vec!["alan", "pool", "list", "--json"],
+            vec!["alan", "pool", "show", "default", "--json"],
+            vec!["alan", "pool", "status", "default", "--json"],
+            vec!["alan", "role", "list", "--json"],
+            vec!["alan", "role", "show", "default", "--json"],
+            vec!["alan", "connection", "list", "--json"],
+            vec!["alan", "connection", "show", "openai", "--json"],
+            vec!["alan", "connection", "current", "--json"],
+            vec!["alan", "mount", "list", "--json"],
+        ] {
+            assert!(
+                TestCli::try_parse_from(&argv).is_ok(),
+                "expected `--json` to parse for {argv:?}"
+            );
+        }
+    }
 }

@@ -201,7 +201,11 @@ pub enum HostAction {
 #[derive(Subcommand)]
 pub enum HostMountAction {
     /// List logical requests and Alan OS-visible grants
-    List,
+    List {
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Approve a pending request with a native Host directory
     Approve {
         request_id: String,
@@ -284,11 +288,21 @@ pub enum LegacyImportKind {
 #[derive(Subcommand)]
 pub enum ConnectionAction {
     /// List configured connection profiles
-    List,
+    List {
+        #[arg(long)]
+        json: bool,
+    },
     /// Show one connection profile and credential status
-    Show { profile_id: String },
+    Show {
+        profile_id: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Show the effective connection selection state
-    Current,
+    Current {
+        #[arg(long)]
+        json: bool,
+    },
     /// Add a new connection profile
     Add {
         provider: String,
@@ -691,9 +705,9 @@ async fn dispatch_host(action: HostAction) -> Result<Option<LegacyStateAction>> 
                 .connect()
                 .await?;
             match action {
-                HostMountAction::List => {
+                HostMountAction::List { json } => {
                     let shell = alan_shell::Shell::new(attached.root);
-                    print_host_mount_state(&shell).await?;
+                    host::print_host_mount_state(&shell, json).await?;
                 }
                 HostMountAction::Approve {
                     request_id,
@@ -736,11 +750,11 @@ async fn dispatch_host(action: HostAction) -> Result<Option<LegacyStateAction>> 
 
 async fn dispatch_connection(action: ConnectionAction) -> Result<()> {
     match action {
-        ConnectionAction::List => connection::run_connection_list().await?,
-        ConnectionAction::Show { profile_id } => {
-            connection::run_connection_show(&profile_id).await?
+        ConnectionAction::List { json } => connection::run_connection_list(json).await?,
+        ConnectionAction::Show { profile_id, json } => {
+            connection::run_connection_show(&profile_id, json).await?
         }
-        ConnectionAction::Current => connection::run_connection_current().await?,
+        ConnectionAction::Current { json } => connection::run_connection_current(json).await?,
         ConnectionAction::Add {
             provider,
             profile,
@@ -905,40 +919,6 @@ fn print_host_status(status: &alan_os_host::HostStatus, json: bool) -> Result<()
         println!("boot: {}", status.boot_id);
         println!("host pid: {}", status.pid);
         println!("attachment: {}", status.socket.display());
-    }
-    Ok(())
-}
-
-async fn print_host_mount_state(shell: &alan_shell::Shell) -> Result<()> {
-    let request_ids = shell
-        .ls("/mnt/host-mount/requests")
-        .await?
-        .into_iter()
-        .filter(|entry| !matches!(entry.as_str(), "clone" | "events"))
-        .collect::<Vec<_>>();
-    println!("requests:");
-    if request_ids.is_empty() {
-        println!("  (none)");
-    }
-    for request_id in request_ids {
-        let base = format!("/mnt/host-mount/requests/{request_id}");
-        let status = String::from_utf8(shell.cat(&format!("{base}/status")).await?)?;
-        let request = String::from_utf8(shell.cat(&format!("{base}/request")).await?)?;
-        println!("  {request_id} [{}] {request}", status.trim());
-    }
-
-    let grant_ids = shell.ls("/mnt/host-mount/grants").await?;
-    println!("grants:");
-    if grant_ids.is_empty() {
-        println!("  (none)");
-    }
-    for grant_id in grant_ids {
-        let record = String::from_utf8(
-            shell
-                .cat(&format!("/mnt/host-mount/grants/{grant_id}/record"))
-                .await?,
-        )?;
-        println!("  {grant_id} {record}");
     }
     Ok(())
 }
