@@ -514,3 +514,39 @@ fn restarts_immediately_when_idle_persisted_throughout_install() {
         (IdleUpdateAction::TriggerRestart, true)
     );
 }
+
+#[test]
+fn arms_debounce_timer_when_work_finishes_mid_install_before_apply_completes() {
+    let (mut harness, store) = AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        store.update.update(|st| {
+            st.policy = UpdatePolicy::AutoWhenIdle;
+            st.applying = true;
+            st.auto_apply_in_flight = true;
+            st.idle_since = None;
+        });
+
+        // Work finishes while `applying` is still true -> sets `idle_since` without arming a timer.
+        store.evaluate_idle_update(true, false);
+        assert!(store.update.with_untracked(|st| st.idle_since.is_some()));
+        assert!(!store.idle_update_timer.with(|(_, armed)| *armed));
+
+        // Install completes -> sets `pending_auto_restart = true` with `idle_since` already set.
+        let mut rep = sample_report("stable", "0.1.12", "0.2.0", true);
+        rep.updated = true;
+        rep.app_updated = true;
+        store.update.update(|st| {
+            let _ = st.apply_install_outcome(Ok(rep));
+        });
+        assert!(store.update.with_untracked(|st| st.pending_auto_restart));
+
+        // Evaluating idle now MUST arm the debounce timer even though `idle_since` was already Some.
+        store.evaluate_idle_update(true, false);
+        assert!(store.idle_update_timer.with(|(_, armed)| *armed));
+
+        // Activity disarms the timer and clears `idle_since`.
+        store.evaluate_idle_update(false, false);
+        assert!(!store.idle_update_timer.with(|(_, armed)| *armed));
+        assert!(store.update.with_untracked(|st| st.idle_since.is_none()));
+    });
+}

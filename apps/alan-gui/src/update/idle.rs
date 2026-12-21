@@ -314,13 +314,11 @@ impl Store {
         });
     }
 
-    fn evaluate_idle_update(self, globally_idle: bool, from_timer: bool) {
+    pub(super) fn evaluate_idle_update(self, globally_idle: bool, from_timer: bool) {
         let now = Instant::now();
-        let (action, mutated, was_idle_since) = self.update.with_untracked(|st| {
+        let (action, mutated) = self.update.with_untracked(|st| {
             let mut preview = st.clone();
-            let had_since = preview.idle_since.is_some();
-            let (act, changed) = preview.step_idle_update(globally_idle, now, IDLE_DEBOUNCE);
-            (act, changed, had_since)
+            preview.step_idle_update(globally_idle, now, IDLE_DEBOUNCE)
         });
         if mutated {
             self.update.update(|st| {
@@ -329,16 +327,19 @@ impl Store {
         }
         match action {
             IdleUpdateAction::None => {
-                if !globally_idle && was_idle_since {
-                    self.idle_update_timer_seq.with(|seq| {
+                if !globally_idle {
+                    self.idle_update_timer.with(|(seq, armed)| {
                         *seq = seq.wrapping_add(1);
+                        *armed = false;
                     });
                 }
             }
             IdleUpdateAction::Wait(remaining) => {
-                if !was_idle_since || from_timer {
-                    let seq = self.idle_update_timer_seq.with(|s| {
+                let already_armed = self.idle_update_timer.with(|(_, armed)| *armed);
+                if !already_armed || from_timer {
+                    let seq = self.idle_update_timer.with(|(s, armed)| {
                         *s = s.wrapping_add(1);
+                        *armed = true;
                         *s
                     });
                     drop(set_timeout(remaining, move || {
@@ -347,9 +348,17 @@ impl Store {
                 }
             }
             IdleUpdateAction::StartApply => {
+                self.idle_update_timer.with(|(seq, armed)| {
+                    *seq = seq.wrapping_add(1);
+                    *armed = false;
+                });
                 self.start_update_apply_internal(true);
             }
             IdleUpdateAction::TriggerRestart => {
+                self.idle_update_timer.with(|(seq, armed)| {
+                    *seq = seq.wrapping_add(1);
+                    *armed = false;
+                });
                 let still_idle = untracked(|| {
                     !self.quitting.get_untracked()
                         && !self.confirm_quit.get_untracked()
@@ -368,8 +377,14 @@ impl Store {
     }
 
     fn poll_idle_update(self, expected_seq: u64) {
-        let current_seq = self.idle_update_timer_seq.with(|s| *s);
-        if current_seq != expected_seq {
+        let matched = self.idle_update_timer.with(|(seq, armed)| {
+            if *seq != expected_seq {
+                return false;
+            }
+            *armed = false;
+            true
+        });
+        if !matched {
             return;
         }
         let globally_idle = untracked(|| {
@@ -424,8 +439,9 @@ impl Store {
 
     /// Cancel any deferred update or pending auto-restart.
     pub fn cancel_deferred_update(self) {
-        self.idle_update_timer_seq.with(|s| {
+        self.idle_update_timer.with(|(s, armed)| {
             *s = s.wrapping_add(1);
+            *armed = false;
         });
         self.update.update(UpdateState::cancel_deferred_update);
         self.toast
