@@ -30,3 +30,14 @@ pub mod skills_list;
 pub mod trust;
 pub mod update;
 pub mod workflow;
+
+/// Serialize CLI `--json` output compactly on pipes and pretty-printed on interactive TTYs.
+pub(crate) fn encode_cli_json<T: serde::Serialize>(value: &T) -> anyhow::Result<String> {
+    use std::io::IsTerminal;
+    let encoded = if std::io::stdout().is_terminal() {
+        serde_json::to_string_pretty(value)?
+    } else {
+        serde_json::to_string(value)?
+    };
+    Ok(encoded)
+}

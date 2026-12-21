@@ -23,14 +23,16 @@ pub enum BindingState {
     Catalog,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash)]
 pub struct PackageEntry {
     pub id: String,
     pub revision: String,
     pub ownership: String,
     pub state: String,
     pub export_kind: String,
+    #[serde(default)]
     pub skills: Vec<String>,
+    #[serde(default)]
     pub summary: String,
     pub root_binding: String,
 }
@@ -151,63 +153,17 @@ pub fn run_alan_sync_with_stdin(args: &[&str], stdin_payload: &str) -> Result<St
     finish_alan_output(args, out)
 }
 
-pub fn parse_q_list(raw: &str) -> Vec<PackageEntry> {
+pub fn parse_q_list_json(raw: &str) -> Result<Vec<PackageEntry>> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "no packages installed" {
-        return Vec::new();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
     }
-    trimmed
-        .lines()
-        .filter_map(|line| {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() < 4 {
-                return None;
-            }
-            let id = parts[0].to_string();
-            let revision = parts[1].to_string();
-            let ownership = parts[2].to_string();
-            let state = parts[3].to_string();
-            let mut export_kind = "unknown".to_string();
-            let mut root_binding = "catalog-only".to_string();
-            let mut skills = Vec::new();
-            let mut extras = Vec::new();
-            for token in &parts[4..] {
-                if let Some(v) = token.strip_prefix("export=") {
-                    export_kind = v.to_string();
-                } else if let Some(v) = token.strip_prefix("root=") {
-                    root_binding = v.to_string();
-                } else if !token.starts_with("refs=") {
-                    if let Some(v) = token.strip_prefix("skills=") {
-                        skills.extend(
-                            v.split(',')
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string),
-                        );
-                    }
-                    extras.push(*token);
-                }
-            }
-            if skills.is_empty() && export_kind == "skill" {
-                skills.push(id.clone());
-            }
-            Some(PackageEntry {
-                id,
-                revision,
-                ownership,
-                state,
-                export_kind,
-                skills,
-                summary: extras.join(" "),
-                root_binding,
-            })
-        })
-        .collect()
+    serde_json::from_str(trimmed).context("parse `alan q list --json` output")
 }
 
 pub fn list_packages_sync() -> Result<Vec<PackageEntry>> {
-    let raw = run_alan_sync(&["q", "list"])?;
-    Ok(parse_q_list(&raw))
+    let raw = run_alan_sync(&["q", "list", "--json"])?;
+    parse_q_list_json(&raw)
 }
 
 pub fn install_package_sync(dir: &Path, id: Option<&str>, enable: bool) -> Result<String> {
@@ -941,15 +897,22 @@ mod tests {
     }
 
     #[test]
-    fn parses_q_list_and_memory_json() {
-        let raw = "git-skill r1 preinstalled installed export=skill refs=1 skills=git\n\
-                   fs-mcp r2 installed installed export=mcp refs=1 mcps=fs-mcp root=active(ro,net)\n\
-                   guide-pack r3 installed installed export=skill refs=1 skills=guide root=skills\n\
-                   idle-pack r4 installed installed export=mcp refs=0 mcps=idle-pack root=catalog\n";
-        let pkgs = parse_q_list(raw);
+    fn parses_q_list_json_and_memory_json() {
+        assert!(parse_q_list_json("[]").unwrap().is_empty());
+        assert!(parse_q_list_json("   ").unwrap().is_empty());
+        assert!(parse_q_list_json("not json").is_err());
+
+        let raw = r#"[
+            {"id":"git-skill","revision":"r1","ownership":"preinstalled","state":"installed","export_kind":"skill","skills":["git"],"summary":"Git helpers (with spaces & quotes)","root_binding":"preinstalled"},
+            {"id":"fs-mcp","revision":"r2","ownership":"installed","state":"installed","export_kind":"mcp","skills":[],"summary":"mcps=fs-mcp","root_binding":"active(ro,net)"},
+            {"id":"guide-pack","revision":"r3","ownership":"installed","state":"installed","export_kind":"skill","skills":["guide"],"summary":"Guide pack","root_binding":"skills"},
+            {"id":"idle-pack","revision":"r4","ownership":"installed","state":"installed","export_kind":"mcp","skills":[],"summary":"","root_binding":"catalog"}
+        ]"#;
+        let pkgs = parse_q_list_json(raw).unwrap();
         assert_eq!(pkgs.len(), 4);
         assert_eq!(pkgs[0].binding_state(), BindingState::Preinstalled);
         assert_eq!(pkgs[0].skills, vec!["git"]);
+        assert_eq!(pkgs[0].summary, "Git helpers (with spaces & quotes)");
         assert_eq!(pkgs[1].export_kind, "mcp");
         assert_eq!(pkgs[1].root_binding, "active(ro,net)");
         assert_eq!(pkgs[1].binding_state(), BindingState::Active);

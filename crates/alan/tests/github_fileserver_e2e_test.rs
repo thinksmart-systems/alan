@@ -312,6 +312,7 @@ async fn q_install_github_fileserver_start_mount_issue_write_and_routefs_dispatc
         QArgs {
             action: QAction::Inspect {
                 package_id: "github-fileserver".to_string(),
+                json: false,
             },
         },
     )

@@ -168,6 +168,59 @@ fn print_grant_record(record: &SavedProjectGrantRecord, verb: &str, json: bool) 
     Ok(())
 }
 
+pub(crate) async fn print_host_mount_state(shell: &alan_shell::Shell, json: bool) -> Result<()> {
+    let request_ids: Vec<String> = shell
+        .ls("/mnt/host-mount/requests")
+        .await?
+        .into_iter()
+        .filter(|entry| !matches!(entry.as_str(), "clone" | "events"))
+        .collect();
+    let mut requests = Vec::with_capacity(request_ids.len());
+    for request_id in request_ids {
+        let base = format!("/mnt/host-mount/requests/{request_id}");
+        let status = String::from_utf8(shell.cat(&format!("{base}/status")).await?)?;
+        let request = String::from_utf8(shell.cat(&format!("{base}/request")).await?)?;
+        requests.push((request_id, status.trim().to_string(), request));
+    }
+    let grant_ids = shell.ls("/mnt/host-mount/grants").await?;
+    let mut grants = Vec::with_capacity(grant_ids.len());
+    for grant_id in grant_ids {
+        let record = String::from_utf8(
+            shell
+                .cat(&format!("/mnt/host-mount/grants/{grant_id}/record"))
+                .await?,
+        )?;
+        grants.push((grant_id, record));
+    }
+    if json {
+        let parse_or_str = |s: &str| {
+            serde_json::from_str::<serde_json::Value>(s)
+                .unwrap_or_else(|_| serde_json::Value::String(s.to_string()))
+        };
+        let payload = serde_json::json!({
+            "requests": requests.iter().map(|(id, st, req)| serde_json::json!({ "id": id, "status": st, "request": parse_or_str(req) })).collect::<Vec<_>>(),
+            "grants": grants.iter().map(|(id, rec)| serde_json::json!({ "id": id, "record": parse_or_str(rec) })).collect::<Vec<_>>(),
+        });
+        println!("{}", super::encode_cli_json(&payload)?);
+        return Ok(());
+    }
+    println!("requests:");
+    if requests.is_empty() {
+        println!("  (none)");
+    }
+    for (request_id, status, request) in &requests {
+        println!("  {request_id} [{status}] {request}");
+    }
+    println!("grants:");
+    if grants.is_empty() {
+        println!("  (none)");
+    }
+    for (grant_id, record) in &grants {
+        println!("  {grant_id} {record}");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

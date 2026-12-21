@@ -678,7 +678,7 @@ async fn quartermaster_self_iterate_and_release_prep_skills_pass_snapshot_and_q_
     let list_out = run_with_service(
         &q_service,
         QArgs {
-            action: QAction::List,
+            action: QAction::List { json: false },
         },
     )
     .await

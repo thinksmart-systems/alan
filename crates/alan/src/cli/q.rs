@@ -81,11 +81,18 @@ pub enum QAction {
         keep_skills: bool,
     },
     /// List installed and preinstalled Quartermaster packages and their export kinds.
-    List,
+    List {
+        /// Emit structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect one installed Quartermaster package and its export metadata.
     Inspect {
         /// Installed canonical package identifier.
         package_id: String,
+        /// Emit structured JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Upgrade an operator-installed package from an updated local directory.
     Upgrade {
@@ -188,10 +195,16 @@ fn run_set_secret(credential_id: &str) -> Result<()> {
 /// and `/bin/q` -> `/mnt/package/ctl` (never bypassing Service Manager).
 pub async fn run_with_service(service: &Arc<PackageService>, args: QArgs) -> Result<String> {
     match args.action {
-        QAction::Inspect { package_id } => {
+        QAction::List { json: true } => {
+            return binding::render_packages_json(service);
+        }
+        QAction::Inspect { package_id, json } => {
             validate_package_id(&package_id)?;
             let record = service.resolve(&package_id)?;
             let binding = service.root_binding(&package_id)?;
+            if json {
+                return binding::render_package_inspection_json(&record, binding.as_ref());
+            }
             return Ok(render_package_inspection(&record, binding.as_ref()));
         }
         QAction::Enable {
@@ -311,7 +324,7 @@ pub async fn run_with_service(service: &Arc<PackageService>, args: QArgs) -> Res
         _ => {}
     }
 
-    let is_list = matches!(args.action, QAction::List);
+    let is_list = matches!(args.action, QAction::List { .. });
     let mut post_install: Option<(String, bool)> = None;
     let (host_source_dir, q_args) = match args.action {
         QAction::Install {
@@ -330,8 +343,9 @@ pub async fn run_with_service(service: &Arc<PackageService>, args: QArgs) -> Res
             ];
             (Some(canonical), q_args)
         }
-        QAction::List => (None, vec!["list".to_string()]),
-        QAction::Inspect { .. }
+        QAction::List { json: false } => (None, vec!["list".to_string()]),
+        QAction::List { json: true }
+        | QAction::Inspect { .. }
         | QAction::Enable { .. }
         | QAction::Disable { .. }
         | QAction::SetSecret { .. } => {
@@ -391,38 +405,8 @@ pub async fn run_with_service(service: &Arc<PackageService>, args: QArgs) -> Res
     Ok(text)
 }
 
-fn comma_skill_ids(record: &PackageRecord) -> String {
-    record
-        .exports
-        .iter()
-        .map(|export| export.skill_id.as_str())
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 mod binding;
-use binding::format_root_binding_label;
-
-fn emit_inactive_runtime_hint(note: &mut String, package_id: &str, record: &PackageRecord) {
-    use std::fmt::Write;
-    if record.export_kind == PackageExportKind::Skill {
-        return;
-    }
-    let hint = if record
-        .fileserver_export
-        .as_ref()
-        .is_some_and(|fs| fs.allow_network)
-    {
-        format!("alan q enable {package_id} --access read-write --allow-network")
-    } else if record.export_kind == PackageExportKind::Tool
-        && record.tool_exports.iter().any(|tool| tool.allow_network)
-    {
-        format!("alan q enable {package_id} --allow-network")
-    } else {
-        format!("alan q enable {package_id}")
-    };
-    let _ = writeln!(note, "runtime: inactive (enable with `{hint}`)");
-}
+use binding::{comma_skill_ids, emit_inactive_runtime_hint, format_root_binding_label};
 
 fn apply_post_install_binding(
     service: &Arc<PackageService>,
@@ -734,7 +718,9 @@ parameters = { type = "object" }
             "{installed}"
         );
 
-        let listing = run_q(&service, QAction::List).await.unwrap();
+        let listing = run_q(&service, QAction::List { json: false })
+            .await
+            .unwrap();
         assert!(listing.contains("cli-probe-pack"), "{listing}");
         assert!(listing.contains("export=tool"), "{listing}");
 
@@ -802,7 +788,9 @@ args = ["--serve"]
             "{installed}"
         );
 
-        let listing = run_q(&service, QAction::List).await.unwrap();
+        let listing = run_q(&service, QAction::List { json: false })
+            .await
+            .unwrap();
         assert!(listing.contains("demo-fileserver"), "{listing}");
         assert!(listing.contains("export=fileserver"), "{listing}");
         assert!(
@@ -814,6 +802,7 @@ args = ["--serve"]
             &service,
             QAction::Inspect {
                 package_id: "demo-fileserver".to_string(),
+                json: false,
             },
         )
         .await
@@ -881,6 +870,7 @@ type = "stdio"
             &service,
             QAction::Inspect {
                 package_id: "guide-pack".to_string(),
+                json: false,
             },
         )
         .await
@@ -907,7 +897,9 @@ type = "stdio"
         .unwrap();
         assert!(enabled_rw.contains("access=read_write"), "{enabled_rw}");
         assert!(enabled_rw.contains("allow_network=true"), "{enabled_rw}");
-        let list_rw = run_q(&service, QAction::List).await.unwrap();
+        let list_rw = run_q(&service, QAction::List { json: false })
+            .await
+            .unwrap();
         assert!(list_rw.contains("root=active(rw,net)"), "{list_rw}");
         assert!(list_rw.contains("companion_skills=guide"), "{list_rw}");
 
