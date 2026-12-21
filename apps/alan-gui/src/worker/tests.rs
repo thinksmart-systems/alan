@@ -508,3 +508,14 @@ fn prepare_submission_payload_routes_prefixes_and_keeps_commands_clean() {
     // Empty command is rejected cleanly.
     assert!(prepare_submission_payload("! ", false, &mounts).is_err());
 }
+
+#[test]
+fn reference_targets_require_a_real_mount_at_a_component_boundary() {
+    let ns = "/mnt ro\n/mnt/project-1 ro\n/man ro\n/lib ro\n/bin ro\n/mnt/team files rw";
+    assert!(covers_path(ns, "/mnt/project-1/lib.sh"));
+    assert!(covers_path(ns, "/mnt/team files/log"));
+    assert!(covers_path(ns, "/man/1/alan"));
+    assert!(!covers_path(ns, "/mnt/project-12/lib.sh"));
+    assert!(!covers_path(ns, "/mnt/work/catalog"));
+    assert!(!covers_path(ns, "/lib/boot/unit"));
+}

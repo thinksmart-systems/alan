@@ -10,10 +10,19 @@ fn namespace_reference_returns_to_the_original_draft_without_submitting() {
         (crate::workbench_root(s), s)
     });
     h.with_agent(move |_| {
-        store.instances.set(vec![
-            mock_live_instance("a", "/agent/8", "/agent/8"),
-            mock_live_instance("b", "/agent/8", "/agent/8"),
-        ]);
+        let mut a = mock_live_instance("a", "/agent/8", "/agent/8");
+        a.snap.processes = [8, 9]
+            .map(|pid| crate::model::ProcessNode {
+                pid,
+                agent_path: format!("/agent/{pid}"),
+                parent_pid: None,
+                status: "running".into(),
+                title: format!("Agent {pid}"),
+            })
+            .into();
+        store
+            .instances
+            .set(vec![a, mock_live_instance("b", "/agent/8", "/agent/8")]);
         store.select_instance("a");
     });
     h.with_agent(move |_| {
@@ -52,7 +61,25 @@ fn namespace_reference_returns_to_the_original_draft_without_submitting() {
         store.draft.set("Unrelated".into());
         store.open_tile(Target::Namespace("a".into()), false);
     });
+    let mut rx = h.with_agent(move |_| store.record_intents());
+    let mut answer = |paths: &[&str]| {
+        let (key, path, reply) = loop {
+            match rx.try_recv().unwrap() {
+                Intent::FocusAgent { .. } => continue,
+                Intent::ReferenceTargets {
+                    key, path, reply, ..
+                } => break (key, path, reply),
+                other => panic!("unexpected operation: {other:?}"),
+            }
+        };
+        assert_eq!((key.as_str(), path.as_str()), ("a", "/mnt/work/lib.sh"));
+        reply
+            .send(paths.iter().map(|p| p.to_string()).collect())
+            .unwrap();
+    };
     h.with_agent(move |_| store.ask_alan());
+    answer(&["/agent/8"]);
+    h.flush_tasks();
     h.with_agent(move |_| {
         assert_eq!(
             store.active_target(),
@@ -62,9 +89,40 @@ fn namespace_reference_returns_to_the_original_draft_without_submitting() {
         store.draft.set("!echo".into());
         store.open_tile(Target::Namespace("a".into()), false);
         store.ask_alan();
+    });
+    answer(&["/agent/8"]);
+    h.flush_tasks();
+    h.with_agent(move |_| {
         assert_eq!(store.draft.get(), "!echo");
+        store.add_reference("a", Some(Target::Agent("a".into(), "/agent/9".into())));
+    });
+    answer(&["/agent/8"]);
+    h.flush_tasks();
+    h.with_agent(move |_| {
+        assert!(store.stage_obscured());
+        store.add_reference("a", Some(Target::Agent("a".into(), "/agent/9".into())));
+    });
+    answer(&["/agent/9"]);
+    h.flush_tasks();
+    h.with_agent(move |_| {
+        assert_eq!(
+            store.active_target(),
+            Some(Target::Agent("a".into(), "/agent/9".into()))
+        );
+        assert_eq!(store.draft.get(), "@/mnt/work/lib.sh:2-3 ");
+        store.open_tile(Target::Namespace("a".into()), false);
+        store.add_reference("a", None);
+        assert!(matches!(store.active_target(), Some(Target::Blank(_))));
+        let id = store.desktop.board.with_untracked(|b| b.active.unwrap());
+        assert_eq!(
+            store.desktop.blank_text.get()[&id],
+            "@/mnt/work/lib.sh:2-3 "
+        );
         assert!(store.stage_obscured());
         store.select_instance("b");
     });
     h.with_agent(move |_| assert_eq!(store.draft.get(), "Unrelated"));
+    assert!(
+        std::iter::from_fn(|| rx.try_recv().ok()).all(|i| matches!(i, Intent::FocusAgent { .. }))
+    );
 }

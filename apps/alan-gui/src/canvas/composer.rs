@@ -608,7 +608,7 @@ pub(super) fn composer(store: Store) -> View {
             .text_size(px(ts::READING))
             .placeholder(move || {
                 if running.get() {
-                    "↩ to queue for later, ⌘↩ to add to this turn…"
+                    "Follow up ↩   ·   Steer ⌘↩"
                 } else {
                     "Ask Alan, or type / for actions…"
                 }
@@ -639,14 +639,14 @@ pub(super) fn composer(store: Store) -> View {
                     controls = controls
                         .child(bound(
                             &submit_parts,
-                            button_sized_view("Queue next", Tone::Quiet, BtnSize::Xs)
-                                .tooltip(crate::desktop::hint("Queue for the next turn  ↩")),
+                            button_sized_view("Follow up", Tone::Quiet, BtnSize::Xs)
+                                .tooltip(crate::desktop::hint("Follow up after this turn  ↩")),
                             submit_composer_or_slash,
                         ))
                         .child(bound(
                             &steer_parts,
-                            button_sized_view("Add to turn", Tone::Quiet, BtnSize::Xs)
-                                .tooltip(crate::desktop::hint("Guide this turn  ⌘↩")),
+                            button_sized_view("Steer", Tone::Quiet, BtnSize::Xs)
+                                .tooltip(crate::desktop::hint("Steer the current turn  ⌘↩")),
                             |s| s.submit(true),
                         ));
                 }

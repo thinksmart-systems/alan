@@ -6,7 +6,7 @@ The Rust NSH 0.10 desktop displays multiple Alan instances on one horizontally s
 
 | Zone | Behavior |
 | --- | --- |
-| **System bar** | The Alan menu holds New chat, Open project, Quick Open, Namespace (⇧⌘B), history, window commands, appearance and Settings. Activity prioritizes background decisions. In a focused Namespace file, click a line number and Shift-click another to select a range. Ask Alan (⌘↩) adds an editable reference to the originating chat without sending. |
+| **System bar** | The Alan menu holds New chat, Open project, Quick Open, Namespace (⇧⌘B), history, window commands, appearance and Settings. Activity prioritizes background decisions. In a focused Namespace file, click a line number and Shift-click another to select a range. Ask Alan (⌘↩) adds an editable reference to the originating chat without sending. Use the adjacent chevron to choose a live Agent with a matching mount in this instance or start a new draft. A new conversation may need its own access. |
 | **Window tag** | Drag the grip to reorder or the right edge to resize. One window fills the strip, two share it and more extend it horizontally. Use ⇧⌘F to fill or restore the width and ⌥[ or ⌥] to step between windows. Alan → Window can reset widths or hide a window. Close (⇧⌘W) closes only the view. |
 | **Dock** | The magnifier (⌘K) groups pending decisions, Agents and other windows, projects and sessions ahead of commands. Arrow keys skip headings. Enter opens the highlighted result. Type to include the current window. Drag the blue viewport or scroll horizontally. Hover over an unlabelled thumbnail for its title, project, path and boot ID. The monitor glyph hides or restores the desktop. |
 | **New conversations** | New chat (⌘N) keeps the current project and starts a fresh conversation on first send. ⇧⌘N opens the same draft without a project. Unbound conversations use a temporary workspace. Quick Open → Delegate asks the current bound project for a read-only background child via `/mnt/work/new`. Open it from the live receipt or Quick Open. Quick Open → New instance starts an independent governed Root. Alan → Open project chooses a folder. With a project selected, use Quick Open → New workstream for a named scope, persistence and isolation. Unbind via ⌘I → Context → Remove Project without deleting files. |
@@ -14,11 +14,11 @@ The Rust NSH 0.10 desktop displays multiple Alan instances on one horizontally s
 | **Needs You bar** (`⌘J`) | Appears only while a decision is blocking: cycle, `Approve` / `Deny`, `Inspect`, `Jump ↗`. |
 | **Stage** | `Chat` (narrative, collapsed read summaries, subagent rows, Handoff Receipts after user-initiated work), `Tape` (`⌘T`, checkpoints and rollback). |
 | **Diff** | `⌘D`, `/diff`, and Quick Open open one tile per Host for `/mnt/branch`. A completion receipt offers View project changes when the Host reports changes. This shows the current project diff, which can include other turns. Esc returns to the Agent. |
-| **Composer** | `↩` send, `⇧↩` newline; while running `↩` queues, `⌘↩` steers, `Esc` stops. The square arrow sends. During a run it becomes Stop. Type to expose Queue next and Add to turn. The plus selects a project in a draft or mounts a folder in a live chat (`⌘⇧M`, RO by default). The connection opens model settings. A leading `!` switches to Shell and monospace input. Posture and available usage appear below. |
+| **Composer** | `↩` send, `⇧↩` newline; while running `↩` queues, `⌘↩` steers, `Esc` stops. The square arrow sends. During a run it becomes Stop. Type to expose Follow up and Steer. The plus selects a project in a draft or mounts a folder in a live chat (`⌘⇧M`, RO by default). The connection opens model settings. A leading `!` switches to Shell and monospace input. Posture and available usage appear below. |
 | **Inspector** (`⌘I`) | `Context` (host mounts, explicit Finder mount, memory, inbox), `Usage` (tokens, cost, context window, budget limits, model connections). Browse files in Namespace. |
 
 Use Quick Open to attach a Host by boot. A new automation attachment needs
-**Allow control** before it can write. During work, **Add to turn** adds the draft
+**Allow control** before it can write. During work, **Steer** adds the draft
 at the next available turn boundary. **Take over** blocks further delegated
 writes and pauses queued work while the active turn can finish. Use **Stop**
 to interrupt it. **Hand back** restores only the original live connection.

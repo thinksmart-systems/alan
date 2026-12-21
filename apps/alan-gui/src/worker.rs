@@ -55,6 +55,12 @@ pub enum Intent {
         path: String,
         seq: u64,
     },
+    ReferenceTargets {
+        key: Key,
+        path: String,
+        agent: Option<String>,
+        reply: tokio::sync::oneshot::Sender<Vec<String>>,
+    },
     FirstInput {
         key: Key,
         agent: String,
@@ -215,6 +221,7 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
             other => {
                 let key = match &other {
                     Intent::Namespace { key, .. }
+                    | Intent::ReferenceTargets { key, .. }
                     | Intent::FirstInput { key, .. }
                     | Intent::Resume { key, .. }
                     | Intent::Keep { key, .. }
@@ -461,6 +468,16 @@ async fn rollback_hint(session: &Session, agent: &str, cursor: &mut Option<u64>)
         .then_some(end)
 }
 
+// boot_setup::mount_standard_namespace_roots installs empty directory servers
+// here. Seeing /mnt alone does not mean a Process has e.g. /mnt/work.
+fn covers_path(mounts: &str, path: &str) -> bool {
+    mounts.lines().any(|line| {
+        matches!(line.rsplit_once(' '), Some((base, "ro" | "rw"))
+            if !matches!(base, "/mnt" | "/lib" | "/bin") && base.starts_with('/')
+                && std::path::Path::new(path).starts_with(base))
+    })
+}
+
 #[allow(clippy::too_many_arguments, reason = "explicit loop state")]
 async fn refresh_loop(
     key: &str,
@@ -511,11 +528,33 @@ async fn refresh_loop(
                 let Some(command) = command else {
                     return Follow::Lost("detached".into());
                 };
+                while observers.try_join_next().is_some() {}
                 match command {
                     Intent::FocusAgent { agent: target, epoch: next_epoch, .. } => {
                         *epoch = next_epoch;
                         *next_agent = Some(target);
                         return Follow::AgentChanged;
+                    }
+                    Intent::ReferenceTargets { path, agent, reply, .. } => {
+                        let Some(snap) = &last else {continue};
+                        let candidates: Vec<_> = snap.processes.iter()
+                            .filter(|p| p.status == "running" && agent.as_ref().is_none_or(|a| *a == p.agent_path))
+                            .map(|p| (p.pid, p.agent_path.clone())).collect();
+                        let shell = session.shell.clone();
+                        observers.spawn(async move {
+                            let mut agents = Vec::new();
+                            for (pid, agent) in candidates {
+                                if reply.is_closed() { return; }
+                                let file = format!("/proc/{pid}/namespace");
+                                if let Ok(bytes) = shell.read_range_bounded(&file, 0, None, 64 * 1024, Duration::from_secs(1)).await
+                                    && let Ok(mounts) = std::str::from_utf8(&bytes)
+                                    && covers_path(mounts, &path)
+                                {
+                                    agents.push(agent);
+                                }
+                            }
+                            let _ = reply.send(agents);
+                        });
                     }
                     Intent::Namespace{path,seq,..}=>{
                         let page=crate::desktop::read_page(session,&path).await;
@@ -525,7 +564,6 @@ async fn refresh_loop(
                         reject_write(other,updates);
                     }
                     other => {
-                        while observers.try_join_next().is_some() {}
                         let Ok(observer) = crate::submissions::observe_receipt(session,agent,next_agent.is_some(),&other).await else {
                             reject_write(other,updates);
                             continue;

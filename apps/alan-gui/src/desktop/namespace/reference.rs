@@ -1,0 +1,239 @@
+use super::*;
+use crate::desktop::agents_monitor::{AgentEntry, project_agents};
+
+pub(in crate::desktop) fn destinations(store: Store, list: View) -> View {
+    let Some(Target::Namespace(key)) = store.active_target() else {
+        return list;
+    };
+    let Some(path) = store.desktop.pages.with_untracked(|pages| {
+        let p = pages.get(&key)?;
+        Some(p.path.clone())
+    }) else {
+        return list;
+    };
+    let origin = store.reference_origin(&key).map(|(_, t)| t);
+    let original = origin.clone();
+    let allowed = signal(None);
+    let rx = store.reference_targets(&key, path, None);
+    spawn(async move {
+        let _ = allowed.try_set(Some(rx.await.unwrap_or_default()));
+    });
+    let k = key.clone();
+    let choices = move || {
+        let Some(paths) = allowed.get() else {
+            return Vec::new();
+        };
+        store.instances.with(|list| {
+            let Some(i) = list.iter().find(|i| i.key() == k) else {
+                return Vec::new();
+            };
+            let mut entries = project_agents(std::slice::from_ref(i));
+            entries.retain(|e| paths.contains(&e.agent_path));
+            entries.sort_by_key(|e| {
+                origin
+                    .as_ref()
+                    .is_none_or(|t| !matches!(t, Target::Agent(_, a) if a == &e.agent_path))
+            });
+            entries
+        })
+    };
+    let choices = computed(choices);
+    let row_item = || {
+        row()
+            .gap(px(8.))
+            .px(px(10.))
+            .h(px(34.))
+            .cursor_pointer()
+            .hover(|s| s.bg(ink::accent_wash()))
+    };
+    list.w(px(312.))
+        .left(px(164.))
+        .child(row().px(px(10.)).h(px(28.)).child(group_label("Ask in")))
+        .child(when(
+            move || choices.with(Vec::is_empty),
+            move || {
+                row().px(px(10.)).h(px(32.)).child(small(move || {
+                    if allowed.with(Option::is_none) {
+                        "Checking access…"
+                    } else {
+                        "No matching Agents"
+                    }
+                }))
+            },
+        ))
+        .child(
+            scroll()
+                .max_h(px(238.))
+                .child(column().gap(px(0.)).child(each(
+                    move || choices.get(),
+                    |e: &AgentEntry| e.row_key(),
+                    move |e, _| {
+                        let e = e.get();
+                        let target = Target::Agent(e.instance_key.clone(), e.agent_path);
+                        let selected = original.as_ref() == Some(&target);
+                        let name = if e.path_badge == "root" {
+                            crate::desktop::surface::topic(store, &target)
+                        } else {
+                            e.title
+                        };
+                        row_item()
+                            .on_press(move || {
+                                store.add_reference(&e.instance_key, Some(target.clone()))
+                            })
+                            .child(
+                                small(if selected { "✓" } else { "" })
+                                    .w(px(12.))
+                                    .text_color(ink::accent),
+                            )
+                            .child(body(name).truncate().min_w(px(0.)))
+                            .child(mono_small(e.path_badge).text_color(ink::muted))
+                            .child(view().flex_1())
+                            .child(small(e.state.label()).text_color(ink::muted))
+                    },
+                ))),
+        )
+        .child(divider_h())
+        .child(
+            row_item()
+                .on_press(move || store.add_reference(&key, None))
+                .child(body("+").w(px(12.)).text_color(ink::accent))
+                .child(body("New conversation").text_color(ink::accent))
+                .child(view().flex_1())
+                .child(small("Reference only").text_color(ink::muted)),
+        )
+}
+
+impl Store {
+    fn reference_targets(
+        &self,
+        key: &str,
+        path: String,
+        agent: Option<String>,
+    ) -> tokio::sync::oneshot::Receiver<Vec<String>> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.send(Intent::ReferenceTargets {
+            key: key.to_owned(),
+            path,
+            agent,
+            reply,
+        });
+        rx
+    }
+
+    pub(in crate::desktop) fn ask_alan(&self) {
+        let Some(Target::Namespace(key)) = self.active_target() else {
+            return;
+        };
+        let source = self.reference_origin(&key);
+        self.add_reference(&key, source.map(|(_, t)| t));
+    }
+
+    fn reference_origin(&self, key: &str) -> Option<(u64, Target)> {
+        self.desktop
+            .pages
+            .with_untracked(|pages| pages.get(key)?.source.clone())
+            .filter(|(id, t)| {
+                self.desktop
+                    .board
+                    .with_untracked(|b| b.tile(*id).is_some_and(|z| &z.target == t))
+            })
+    }
+
+    pub(super) fn add_reference(&self, key: &str, target: Option<Target>) {
+        self.desktop.menu.set(None);
+        if self.desktop_shortcuts_blocked() {
+            return;
+        }
+        if self.active_target() != Some(Target::Namespace(key.into())) {
+            return;
+        }
+        let Some((path, reference)) = self.desktop.pages.with_untracked(|pages| {
+            let page = pages.get(key)?;
+            page.is_file()
+                .then(|| (page.path.clone(), page.reference()))
+        }) else {
+            return;
+        };
+        if !instance(*self, key).is_some_and(|i| i.link == Link::Live) {
+            self.toast
+                .set(Some(("Reconnect before adding a reference".into(), false)));
+            return;
+        }
+        let Some(target) = target else {
+            self.new_view();
+            if let Some(id) = self.desktop.board.with_untracked(|b| b.active) {
+                self.desktop.blank_text.update(|m| {
+                    m.insert(id, format!("{reference} "));
+                });
+            }
+            return;
+        };
+        let store = *self;
+        let key = key.to_owned();
+        let Target::Agent(boot, agent) = &target else {
+            return;
+        };
+        if boot != &key {
+            return;
+        }
+        let agent = agent.clone();
+        let rx = self.reference_targets(&key, path, Some(agent.clone()));
+        crate::state::spawn_detached(async move {
+            let eligible = rx.await.unwrap_or_default();
+            if store.desktop_shortcuts_blocked()
+                || store.active_target() != Some(Target::Namespace(key.clone()))
+                || !store.desktop.pages.with_untracked(|pages| {
+                    pages
+                        .get(&key)
+                        .is_some_and(|p| p.is_file() && p.reference() == reference)
+                })
+            {
+                return;
+            }
+            if !eligible.contains(&agent) || store.live_agent(&key, &agent).is_none() {
+                store.toast.set(Some((
+                    "Agent unavailable or file outside its mounts".into(),
+                    false,
+                )));
+                return;
+            }
+            store.append_reference(&key, target, reference);
+        });
+    }
+
+    fn append_reference(&self, key: &str, target: Target, reference: String) {
+        let current = self.desktop.owner.get_untracked() == target;
+        let mut draft = if current {
+            self.draft.get_untracked()
+        } else {
+            self.desktop
+                .drafts
+                .with_untracked(|m| m.get(&target).map(|d| d.text.clone()).unwrap_or_default())
+        };
+        if draft.trim_start().starts_with(['!', '/']) {
+            self.toast.set(Some((
+                "Finish the command before adding a file reference".into(),
+                false,
+            )));
+            return;
+        }
+        if !draft.is_empty() && !draft.ends_with(char::is_whitespace) {
+            draft.push(' ');
+        }
+        draft.push_str(&reference);
+        draft.push(' ');
+        if current {
+            self.draft.set(draft)
+        } else {
+            self.desktop
+                .drafts
+                .update(|m| m.entry(target.clone()).or_default().text = draft);
+        }
+        if let Some((id, _)) = self.reference_origin(key).filter(|(_, t)| t == &target) {
+            self.activate_tab(id, StageTab::Conversation);
+        } else {
+            self.set_target_stage(target.clone(), StageTab::Conversation);
+            self.open_tile(target, false);
+        }
+    }
+}

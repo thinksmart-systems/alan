@@ -75,7 +75,7 @@ The desktop SHALL separate turn completion, selected candidate, verified work an
 - **AND** any sync requires explicit authorization for the fixed change and fresh conflict checks, independently of conversational rollback
 
 ### Requirement: Keyboard-first Composer and zero-confirmation Mount Chips govern input and mounts
-The Composer SHALL distinguish Idle and Running keyboard semantics (`Enter`, `!` `CMD` badge, `@`, `/`, `⌘Enter`/`Add to turn`, `Stop (Esc)`) and create `RO`-default, toggleable Mount Chips directly from `⌘⇧M` (`mod+shift+m`), `/mount`, or folder drag-and-drop without secondary confirmation dialogs.
+The Composer SHALL distinguish Idle and Running keyboard semantics (`Enter`, `!` `CMD` badge, `@`, `/`, `⌘Enter`/`Steer`, `Stop (Esc)`) and create `RO`-default, toggleable Mount Chips directly from `⌘⇧M` (`mod+shift+m`), `/mount`, or folder drag-and-drop without secondary confirmation dialogs.
 
 #### Scenario: Idle Composer supports Enter, CMD badge, file mentions, and slash commands
 - **WHEN** the focused Agent Process is idle and the user interacts with the Composer
@@ -83,7 +83,7 @@ The Composer SHALL distinguish Idle and Running keyboard semantics (`Enter`, `!`
 
 #### Scenario: Running Composer separates queuing, mid-flight steering, and Stop
 - **WHEN** the focused Agent Process is actively running
-- **THEN** `Enter` queues the next prompt, `⌘Enter` or `Add to turn` requests mid-flight steering, and a tactile `Stop (Esc)` control cancels the active turn
+- **THEN** `Enter` or `Follow up` queues the next prompt, `⌘Enter` or `Steer` requests mid-flight steering, and a tactile `Stop (Esc)` control cancels the active turn
 
 #### Scenario: A turn ends before guidance is consumed
 - **WHEN** the current turn completes before consuming a steering submission

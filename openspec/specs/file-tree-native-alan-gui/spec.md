@@ -111,8 +111,15 @@ The desktop SHALL keep new chat in the Alan menu and on the keyboard. It SHALL l
 #### Scenario: A user references selected lines
 - **WHEN** a Namespace file opened from a live conversation has selected lines and owns focus
 - **THEN** the bar offers Ask Alan with the selected range
-- **AND** activating it or pressing Command-Return adds the path and line range to the original conversation's editable text draft without submitting it or modifying another conversation
+- **AND** when the originating Agent still has a matching mount, activating it or pressing Command-Return adds the path and line range to the original conversation's editable text draft without submitting it or modifying another conversation
 - **AND** moving focus away from the file removes the selection action from the bar
+
+#### Scenario: Choose a draft for a selection
+- **WHEN** the user opens the Ask Alan destination menu
+- **THEN** offer a new conversation and show the status of live Agents in that boot with a matching readable mount for the file
+- **AND** selecting a recipient adds only the path and line range to its editable draft without granting access, sending input or changing control
+- **AND** the default action uses a new draft if the originating conversation is gone
+- **AND** an unavailable explicit recipient or a command draft must not redirect the reference to another Agent
 
 #### Scenario: A user reviews project changes
 - **WHEN** a turn has a completion receipt and the Host reports a project diff
