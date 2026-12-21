@@ -2444,9 +2444,9 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "openrouter-rs"
-version = "0.27.0"
+version = "0.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1977f5880d31fd3a4f1d3ed4cdda00771cb8dd448f1316d930fed39b5d1d2bfc"
+checksum = "18af624653e8bdc8988769c7fadf32fe04359b530ecea1274a81fe8d8bf7a522"
 dependencies = [
  "bytes",
  "derive_builder",
