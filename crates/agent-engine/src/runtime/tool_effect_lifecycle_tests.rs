@@ -259,3 +259,56 @@ fn non_idempotent_write_keeps_effect_tracking() {
         true
     ));
 }
+
+#[tokio::test]
+async fn retry_in_a_new_turn_requires_confirmation_until_applied() {
+    let mut machine = AgentMachine::new();
+    let dispatch = |machine: &AgentMachine, id, order| {
+        ToolEffectLifecycle::for_call(
+            machine,
+            "/proc/1",
+            id,
+            "bash",
+            &json!({"command": format!("dispatch {order}")}),
+            ToolCapability::Write,
+        )
+        .unwrap()
+    };
+    machine.add_user_message("send");
+    dispatch(&machine, "original", 42)
+        .begin(&mut machine)
+        .await
+        .unwrap();
+    machine.add_user_message("resume");
+    assert!(matches!(
+        dispatch(&machine, "different", 43).plan(&machine, false),
+        ToolEffectPlan::Execute
+    ));
+    let retry = dispatch(&machine, "retry", 42);
+    assert!(matches!(
+        retry.plan(&machine, false),
+        ToolEffectPlan::ConfirmUnknown
+    ));
+    assert!(matches!(
+        retry.plan(&machine, true),
+        ToolEffectPlan::Execute
+    ));
+    let started = retry.begin(&mut machine).await.unwrap();
+    retry.complete(&mut machine, &started, &json!({}), false, None);
+    let again = dispatch(&machine, "retry-again", 42);
+    assert!(matches!(
+        again.plan(&machine, false),
+        ToolEffectPlan::ConfirmUnknown
+    ));
+    let started = again.begin(&mut machine).await.unwrap();
+    again.complete(&mut machine, &started, &json!({}), true, None);
+    assert!(matches!(
+        dispatch(&machine, "duplicate", 42).plan(&machine, false),
+        ToolEffectPlan::ReplayApplied { .. }
+    ));
+    machine.add_user_message("independent order");
+    assert!(matches!(
+        dispatch(&machine, "new", 42).plan(&machine, false),
+        ToolEffectPlan::Execute
+    ));
+}

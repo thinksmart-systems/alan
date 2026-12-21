@@ -74,3 +74,25 @@ class JointRecovery(unittest.TestCase):
                 out.write(b"A")
             path.write_bytes(b"A")
             self.assertTrue(changed())
+
+    def test_sink_counts_deliveries_even_with_identical_order_ids(self):
+        from commit_gap import receive
+        self.obs.project = self.root / "grant"
+        self.obs.project.mkdir()
+        for i in (1, 2):
+            (self.obs.project / f"{i}.send").write_bytes(b"42\n")
+            self.assertEqual(receive(self.obs), i)
+        self.assertEqual(receive(self.obs), 2)
+
+    def test_only_the_frozen_dispatch_can_reach_bash(self):
+        from commit_gap import COMMAND, Probe
+        obs = Probe(self.root, self.root, "retry", None)
+        parts = [{"index": 0, "function": {"name": "bash", "arguments": '{"command":"'}},
+                 {"index": 0, "function": {"arguments": COMMAND + '"}'}}]
+        frames = [dict(choices=[dict(delta=dict(tool_calls=[p]))]) for p in parts]
+        self.assertFalse(obs.hold("retry", True, frames, True))
+        with self.assertRaises(AssertionError):
+            obs.hold("reconcile", True, frames, True)
+        parts[1]["function"]["arguments"] = COMMAND + ' extra"}'
+        with self.assertRaises(AssertionError):
+            obs.hold("send", True, frames, True)

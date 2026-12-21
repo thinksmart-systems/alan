@@ -1,6 +1,6 @@
 """Reproduce compaction between two interrupted Alan turns. Offline unless --live is explicit."""
 import argparse
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -189,10 +189,10 @@ def observe(obs, stack, call, cli):
             check()
 
 
-def run(binary, obs, home):
+def run(binary, obs, home, scenario=None, path=None):
     with ExitStack() as stack:
         port = stack.enter_context(serve(obs))
-        env = dict(HOME=home, XDG_DATA_HOME=home + "/xdg", TMPDIR=home, PATH="/usr/bin:/bin:/usr/sbin:/sbin",
+        env = dict(HOME=home, XDG_DATA_HOME=home + "/xdg", TMPDIR=home, PATH=path or "/usr/bin:/bin:/usr/sbin:/sbin",
                    LANG="en_US.UTF-8", ALAN_NO_UPDATE_CHECK="1")
 
         def cli(*args, runtime=None):
@@ -206,32 +206,41 @@ def run(binary, obs, home):
             "--setting", f"base_url=http://127.0.0.1:{port}/v1", "--setting", "model=" + MODEL, "--credential", "local")
         cli("connection", "set-secret", "local", "--value=" + obs.secret)
         cli("connection", "default", "set", "local")
-        with subprocess.Popen([binary, "mcp-serve"], cwd=home, env=env, stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as proc:
-            seq = 0
-
-            def call(method, **args):
-                nonlocal seq
-                seq += 1
-                req = dict(jsonrpc="2.0", id=seq, method="tools/call", params=dict(name="alan_" + method, arguments=args))
-                proc.stdin.write(json.dumps(req) + "\n")
-                proc.stdin.flush()
-                if not select.select([proc.stdout], [], [], 115 if method == "control" else 40)[0]:
-                    raise TimeoutError(method)
-                response = json.loads(proc.stdout.readline())
-                assert response["id"] == seq
-                result = response["result"]
-                v = {} if result.get("isError") else json.loads(result["content"][0]["text"])
-                return dict(v, isError=result.get("isError", False))
-
-            try:
+        if scenario:
+            scenario(obs, stack, cli, lambda: stack.enter_context(controller(binary, home, env)))
+        else:
+            with controller(binary, home, env) as (_, call):
                 observe(obs, stack, call, cli)
-            finally:
-                proc.stdin.close()
-                try:
-                    proc.wait(timeout=8)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+
+
+@contextmanager
+def controller(binary, home, env):
+    with subprocess.Popen([binary, "mcp-serve"], cwd=home, env=env, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as proc:
+        seq = 0
+
+        def call(method, **args):
+            nonlocal seq
+            seq += 1
+            req = dict(jsonrpc="2.0", id=seq, method="tools/call", params=dict(name="alan_" + method, arguments=args))
+            proc.stdin.write(json.dumps(req) + "\n")
+            proc.stdin.flush()
+            if not select.select([proc.stdout], [], [], 115 if method == "control" else 40)[0]:
+                raise TimeoutError(method)
+            response = json.loads(proc.stdout.readline())
+            assert response["id"] == seq
+            result = response["result"]
+            v = {} if result.get("isError") else json.loads(result["content"][0]["text"])
+            return dict(v, isError=result.get("isError", False))
+
+        try:
+            yield proc, call
+        finally:
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                proc.kill()
 
 
 def main():

@@ -157,6 +157,24 @@ impl AgentMachine {
         })
     }
 
+    /// A new turn changes the dedupe key, but cannot clear an uncertain effect.
+    /// A later applied retry ends the guard. A failed retry proves nothing about
+    /// the original attempt. Compare turn numbers, not timestamps or Process IDs.
+    pub(crate) fn unresolved_effect(&self, fingerprint: &str) -> Option<EffectRecord> {
+        use crate::rollout::EffectStatus;
+
+        self.effect_index
+            .values()
+            .filter(|effect| {
+                effect.request_fingerprint == fingerprint && effect.status != EffectStatus::Failed
+            })
+            .max_by_key(|effect| {
+                Self::turn_ordinal_from_effect_idempotency_key(&effect.idempotency_key)
+            })
+            .filter(|effect| effect.status == EffectStatus::Unknown)
+            .cloned()
+    }
+
     fn turn_ordinal_from_effect_idempotency_key(key: &str) -> Option<u64> {
         let tail = key.strip_prefix("machine:turn:")?;
         let turn_segment = tail.split(':').next()?;
