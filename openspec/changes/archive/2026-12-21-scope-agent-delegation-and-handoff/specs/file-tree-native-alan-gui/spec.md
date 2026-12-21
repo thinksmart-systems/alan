@@ -5,6 +5,11 @@ Alan Dev SHALL discover live Hosts without reading private task data before
 attachment and show children of an attached Host. The user SHALL be able to
 guide, take over and hand back the same Agent using the existing queue.
 
+#### Scenario: Control an attached Agent from Agents Monitor
+- **WHEN** the user selects Take Over or Hand Back in Agents Monitor
+- **THEN** target the displayed boot, Process and delegation revision using the same authority checks as Chat
+- **AND** a stale selection cannot transfer control of another Agent or resume queued input
+
 #### Scenario: Review another window
 - **WHEN** a request from A needs a decision while the user drafts in B
 - **THEN** the user can return to A without losing the draft, decide only that request and reject stale decisions

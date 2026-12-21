@@ -26,7 +26,7 @@ A project selection SHALL make the project Root accessible without a Wake step. 
 - **THEN** the digest increments the quiet unread indicator in Quick Open for that project and surfaces in the Root Inbox summary and the Inspector `Context` tab without triggering the blocking `Needs You` bar
 
 ### Requirement: Stage presents Chat, Tape checkpoints, Changes diff, and Handoff Receipts
-Center Stage SHALL render clean `Chat` narrative with collapsed read-only `Action Summary` disclosures, Inline Live Process Receipt Cards, structured Handoff Receipt Cards, per-Checkpoint `Tape` rollback without a `Graph` view (Checkpoint Fork deferred pending runtime support), full-width `Changes` (`⌘D`), and exact external handoff.
+Center Stage SHALL render clean `Chat` narrative with collapsed read-only `Action Summary` disclosures, Inline Live Process Receipt Cards, structured Handoff Receipt Cards, per-Checkpoint `Tape` rollback without a `Graph` view (Checkpoint Fork deferred pending runtime support), a separate on-demand Diff tile (`⌘D`), and exact external handoff.
 
 #### Scenario: Chat displays clean narrative, collapsed Action Summary, and live Process Receipts
 - **WHEN** Root delegates work to child Agent Processes during a turn
@@ -34,15 +34,22 @@ Center Stage SHALL render clean `Chat` narrative with collapsed read-only `Actio
 
 #### Scenario: Structured Handoff Receipt surfaces verdict, proofs, telemetry, and discreet actions
 - **WHEN** Root or a Workstream completes a task
-- **THEN** Stage renders a Handoff Receipt Card containing a 1-line verdict, honest Proof Chips derived from observed checks, a topology-agnostic Delivery Anchor, a tabular Machine Telemetry strip (elapsed, tokens, cache, cost, turns, tools, isolation backing, and expandable commands), and quiet `Diff`, `Rewind context` and `Open ↗` actions where supported
+- **THEN** the receipt offers `Turn details` with observed checks, selected delivery, available telemetry and expandable commands, and offers `View project changes`, `Rewind context` and `Open ↗` only where supported
 
 #### Scenario: Tape Checkpoints support click-to-rollback without a Graph view
 - **WHEN** the user switches to `Tape` (`⌘T`)
 - **THEN** each eligible checkpoint offers context rewind against the selected boot, Process and Tape revision. A stale selection or unsupported conditional rollback leaves the Tape untouched. Fork requires a supported recovery contract. There is no separate `Graph` mode
 
-#### Scenario: Diff switches Stage to full-width Changes view and Esc returns
-- **WHEN** the user triggers `Diff` or presses `⌘D`
-- **THEN** Stage switches to a full-width `Changes` diff view, and pressing `Esc` returns cleanly to `Chat`
+#### Scenario: Diff opens beside the conversation and Esc returns
+- **WHEN** the user selects Diff on a receipt, runs `/diff`, uses Quick Open or presses `⌘D`
+- **THEN** open or focus one Diff tile for the source Host's `/mnt/branch` and keep Chat and Tape as the only Agent tabs
+- **AND** retain file selection per tile when switching Hosts and preserve the conversation's draft
+- **AND** Esc returns to the bound Agent without closing Diff
+
+#### Scenario: Launch a project directly into Diff
+- **WHEN** a user opens a project with `--stage changes` or `ALAN_GUI_STAGE=changes`
+- **THEN** the Diff tile opens for that project once its Host has a boot identity
+- **AND** a failed launch does not redirect the request to a different Host
 
 #### Scenario: Discreet external handoff targets the exact Agent Process
 - **WHEN** the user invokes `Terminal ↗` or `Editor / Finder ↗`
@@ -68,7 +75,7 @@ The desktop SHALL separate turn completion, selected candidate, verified work an
 - **AND** any sync requires explicit authorization for the fixed change and fresh conflict checks, independently of conversational rollback
 
 ### Requirement: Keyboard-first Composer and zero-confirmation Mount Chips govern input and mounts
-The Composer SHALL distinguish Idle and Running keyboard semantics (`Enter`, `!` `CMD` badge, `@`, `/`, `⌘Enter`/`Steer`, `Stop (Esc)`) and create `RO`-default, toggleable Mount Chips directly from `⌘⇧M` (`mod+shift+m`), `/mount`, or folder drag-and-drop without secondary confirmation dialogs.
+The Composer SHALL distinguish Idle and Running keyboard semantics (`Enter`, `!` `CMD` badge, `@`, `/`, `⌘Enter`/`Add to turn`, `Stop (Esc)`) and create `RO`-default, toggleable Mount Chips directly from `⌘⇧M` (`mod+shift+m`), `/mount`, or folder drag-and-drop without secondary confirmation dialogs.
 
 #### Scenario: Idle Composer supports Enter, CMD badge, file mentions, and slash commands
 - **WHEN** the focused Agent Process is idle and the user interacts with the Composer
@@ -76,7 +83,12 @@ The Composer SHALL distinguish Idle and Running keyboard semantics (`Enter`, `!`
 
 #### Scenario: Running Composer separates queuing, mid-flight steering, and Stop
 - **WHEN** the focused Agent Process is actively running
-- **THEN** `Enter` queues the next prompt, `⌘Enter` or `Steer` injects mid-flight steering, and a tactile `Stop (Esc)` control cancels the active turn
+- **THEN** `Enter` queues the next prompt, `⌘Enter` or `Add to turn` requests mid-flight steering, and a tactile `Stop (Esc)` control cancels the active turn
+
+#### Scenario: A turn ends before guidance is consumed
+- **WHEN** the current turn completes before consuming a steering submission
+- **THEN** report that the guidance failed and requires a new submission
+- **AND** do not silently enqueue it as an ordinary follow-up
 
 #### Scenario: Fuzzy mount picker and drag-and-drop create toggleable Mount Chips without confirmation
 - **WHEN** the user selects a directory via `⌘⇧M` or `/mount` fuzzy picker, or drags a folder onto the Composer

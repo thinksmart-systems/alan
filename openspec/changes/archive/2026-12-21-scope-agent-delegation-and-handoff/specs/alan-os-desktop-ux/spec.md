@@ -1,12 +1,12 @@
 ## MODIFIED Requirements
 
 ### Requirement: Alan OS Spatial Shell SHALL unify chrome, adaptive tiling, pure visual Dock minimap, Settings tile, and 4-group Slash Commands
-`Alan.app` SHALL present a 3-part OS shell (System Bar, horizontal Tile + Scroll workspace with single-row `36px` Acme Tag Bars, and `44px` Spatial Dock with zero-text micro-wireframe thumbnails), open Settings as a desktop tile, restrict the top Yield Bar to non-focused/background projects, and provide a 4-group `AutocompleteParts` slash command palette (Core, Workspace, Memory & Extensions, dynamic Skills) with in-place two-stage pickers.
+`Alan.app` SHALL present a 3-part OS shell (System Bar, horizontal Tile + Scroll workspace with single-row `36px` Acme Tag Bars, and `44px` Spatial Dock with zero-text micro-wireframe thumbnails), open Settings as a desktop tile, summarize attached Agents in the System Bar, and provide a 4-group `AutocompleteParts` slash command palette (Core, Workspace, Memory & Extensions, dynamic Skills) with in-place two-stage pickers.
 
 #### Scenario: Closing a live Agent tile preserves background execution
 - **WHEN** the user clicks `Close` on a live Agent tile's Acme Tag Bar
 - **THEN** the tile projection unmounts immediately without confirmation and without stopping the Agent
-- **AND** the running Agent remains discoverable via Quick Open, Overview, and the System Bar counter
+- **AND** the running Agent remains discoverable via Quick Open and Agents Monitor
 
 #### Scenario: Focus a conversation on a scrolling desktop
 
@@ -14,7 +14,7 @@
 - **THEN** the first fills the workspace, two share it equally when both tags fit, and the third scrolls into view without squeezing the others
 - **AND** Fill and Fit preserve the window order and restore the previous width
 - **AND** background conversations retain their own text and draft previews without a second editable composer
-- **AND** the system bar prioritizes background requests without counting the same foreground Chat decision twice
+- **AND** the System Bar prioritizes Agents needing a decision and counts each Agent once across views
 
 #### Scenario: Controls change during handoff
 - **WHEN** the single-row tag needs more space than the default or dragged width
@@ -29,7 +29,7 @@ Destructive GUI actions SHALL require confirmation through a unified confirmatio
 - **THEN** the unified confirmation modal opens describing the target and consequence
 - **AND** the destructive action executes only after explicit confirmation
 
-#### Scenario: Queued prompt can be cancelled directly in the GUI
+#### Scenario: Review the paused queue after takeover
 - **WHEN** a user takes control while the current turn runs
 - **THEN** show the owner beside the hand-back action and distinguish the running turn from paused work
 - **AND** keep submission identifiers in expandable details and distinguish guidance from waiting prompts when known
@@ -38,7 +38,7 @@ Destructive GUI actions SHALL require confirmation through a unified confirmatio
 
 ### Requirement: A first task starts in an ordinary draft
 
-Without an explicit launch destination or remembered project the desktop SHALL open an editable draft without starting a Host. Choosing a project or opening provider setup SHALL preserve the text and SHALL NOT send it. Explicit commands SHALL use the command typography and existing command override without a model prerequisite.
+On an ordinary launch without a restored target, the desktop SHALL open an editable draft after first-run Welcome is closed or completed. Subsequent ordinary launches SHALL go directly to the draft. Opening the draft SHALL NOT start a Host. Choosing a project or opening provider setup SHALL preserve the text and SHALL NOT send it. Explicit commands SHALL use the command typography and existing command override without a model prerequisite.
 
 #### Scenario: Start daily work without a sample task
 

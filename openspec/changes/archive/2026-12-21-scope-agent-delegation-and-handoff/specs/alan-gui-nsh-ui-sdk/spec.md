@@ -21,7 +21,7 @@
 - **THEN** by default `Alan.app` creates a `0o700` per-user directory, binds `control.sock` with `0o600` permissions without clobbering any live listener, enforces same-UID peer verification, writes `app.json` (`0o600`) carrying `pid`, `uid`, `boot_id`, and socket paths, and unlinks its socket and `app.json` on clean exit
 - **AND** when `ALAN_GUI_CONTROL_IPC=0` is set, `Alan.app` skips binding both Channel A and Channel B IPC listeners
 
-#### Scenario: Guarded Channel A controls enforce fail_closed_confirm_policy two-phase confirmToken
+#### Scenario: An SDK confirmation cannot grant owner authority
 - **WHEN** an external caller tries a privileged action over Channel A with or without a token
 - **THEN** deny it before two-phase confirmation, even if the local SDK recognizes the token
 - **AND** retain semantic inspection and allowed navigation
