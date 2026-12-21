@@ -253,7 +253,9 @@ pub(crate) fn build_openrouter_chat_request(
         builder.temperature(f64::from(temperature));
     }
     if let Some(max_tokens) = max_tokens {
-        builder.max_tokens(non_negative_u32("max_tokens", max_tokens)?);
+        let clamped = openrouter_model_max_output_tokens(model)
+            .map_or(max_tokens, |limit| max_tokens.min(limit));
+        builder.max_tokens(non_negative_u32("max_tokens", clamped)?);
     }
     if let Some(effort) = reasoning.effort {
         extra_params.remove("reasoning_effort");
@@ -279,6 +281,25 @@ pub(crate) fn build_openrouter_chat_request(
     builder
         .build()
         .context("failed to build OpenRouter chat completion request")
+}
+
+fn openrouter_model_max_output_tokens(model: &str) -> Option<i32> {
+    if is_openrouter_anthropic_claude_model(model)
+        && let Some(limit) = crate::anthropic_messages::anthropic_model_max_output_tokens(model)
+    {
+        return Some(limit);
+    }
+    let lower = model.trim().to_ascii_lowercase();
+    let slug = lower.rsplit('/').next().unwrap_or(&lower);
+    if slug.starts_with("gpt-4o") {
+        Some(16_384)
+    } else if slug == "gpt-4" || slug.starts_with("gpt-4-") || slug.starts_with("gpt-3.5") {
+        Some(4_096)
+    } else if slug == "deepseek-chat" {
+        Some(8_192)
+    } else {
+        None
+    }
 }
 
 fn is_openrouter_anthropic_claude_model(model: &str) -> bool {
