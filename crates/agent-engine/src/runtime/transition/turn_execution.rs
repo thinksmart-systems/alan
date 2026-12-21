@@ -588,7 +588,6 @@ where
         let llm_request_timeout_secs = state.runtime_config.llm_request_timeout_secs;
         let guardrail_context = Arc::new(ResponseGuardrailContext::from_machine(
             &state.machine,
-            &tool_execution,
             &tool_packages,
         ));
         let live = LiveTurnStream::new(

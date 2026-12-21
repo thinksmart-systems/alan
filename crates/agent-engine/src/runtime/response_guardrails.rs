@@ -3,20 +3,11 @@
 //! These checks enforce runtime-level invariants before emitting a response.
 //! They are intentionally independent from task/domain skills.
 
-use super::transition::NamespaceToolExecution;
 use crate::agent_machine::AgentMachine;
-use crate::tape::{ContentPart, Message, ToolRequest, ToolResponse};
-use alan_agent_protocol::ToolCapability;
+use crate::tape::{ContentPart, Message, ToolResponse};
 use serde_json::Value;
-use std::collections::HashMap;
 
 const RULE_ID_CAPABILITY_CONTRADICTION: &str = "capability_contradiction";
-
-#[derive(Default)]
-struct RecentToolFailureContext {
-    has_tool_failure: bool,
-    has_network_failure: bool,
-}
 
 /// Model draft before output is emitted.
 pub(super) struct AssistantDraft<'a> {
@@ -36,41 +27,21 @@ impl<'a> AssistantDraft<'a> {
 /// Guardrail evaluation context derived from runtime state.
 pub(super) struct ResponseGuardrailContext {
     has_any_tools: bool,
-    has_network_capability: bool,
     has_recent_tool_failure: bool,
-    has_recent_network_failure: bool,
 }
 
 impl ResponseGuardrailContext {
     pub(super) fn from_machine(
         machine: &AgentMachine,
-        tool_execution: &NamespaceToolExecution,
         tool_packages: &[super::ToolPackageManifest],
     ) -> Self {
-        let recent_failures = current_turn_tool_failures(machine, tool_execution, tool_packages);
-
+        let messages =
+            active_turn_messages(machine.messages(), machine.active_turn_message_start());
         Self {
             has_any_tools: !tool_packages.is_empty(),
-            has_network_capability: tool_packages
-                .iter()
-                .any(|package| package.capability == ToolCapability::Network),
-            has_recent_tool_failure: recent_failures.has_tool_failure,
-            has_recent_network_failure: recent_failures.has_network_failure,
-        }
-    }
-
-    #[cfg(test)]
-    fn for_tests(
-        has_any_tools: bool,
-        has_network_capability: bool,
-        has_recent_tool_failure: bool,
-        has_recent_network_failure: bool,
-    ) -> Self {
-        Self {
-            has_any_tools,
-            has_network_capability,
-            has_recent_tool_failure,
-            has_recent_network_failure,
+            has_recent_tool_failure: messages.iter().any(|message| {
+                matches!(message, Message::Tool { responses } if responses.iter().any(tool_response_has_failure))
+            }),
         }
     }
 }
@@ -127,98 +98,13 @@ impl ResponseGuardrails {
             };
         }
 
-        if context.has_network_capability
-            && !context.has_recent_network_failure
-            && claims_network_unavailable(&normalized)
-        {
-            self.regeneration_count += 1;
-            return GuardrailDecision::Recover {
-                rule_id: RULE_ID_CAPABILITY_CONTRADICTION,
-                reason: "Assistant claimed external/current data access is unavailable despite network-capable tools."
-                    .to_string(),
-                instruction: "Correction: network-capable tools are available in this machine. For requests requiring external or current data, call a relevant tool before stating limitations. If the tool fails, include the actual error.".to_string(),
-            };
-        }
-
         GuardrailDecision::Accept
     }
-}
-
-fn current_turn_tool_failures(
-    machine: &AgentMachine,
-    tool_execution: &NamespaceToolExecution,
-    tool_packages: &[super::ToolPackageManifest],
-) -> RecentToolFailureContext {
-    let messages = machine.messages();
-    let current_turn = active_turn_messages(messages, machine.active_turn_message_start());
-    let tool_capabilities =
-        current_turn_tool_capabilities(tool_execution, tool_packages, current_turn);
-    let mut failures = RecentToolFailureContext::default();
-
-    for message in current_turn.iter().rev() {
-        let Message::Tool { responses } = message else {
-            continue;
-        };
-
-        for response in responses {
-            if !tool_response_has_failure(response) {
-                continue;
-            }
-
-            failures.has_tool_failure = true;
-            if tool_capabilities.get(&response.id).copied() == Some(ToolCapability::Network)
-                || tool_response_failure_is_network_related(response)
-            {
-                failures.has_network_failure = true;
-            }
-        }
-
-        if failures.has_tool_failure && failures.has_network_failure {
-            break;
-        }
-    }
-
-    failures
 }
 
 fn active_turn_messages(messages: &[Message], active_turn_start: Option<usize>) -> &[Message] {
     let turn_start = active_turn_start.unwrap_or(0).min(messages.len());
     &messages[turn_start..]
-}
-
-fn current_turn_tool_capabilities(
-    tool_execution: &NamespaceToolExecution,
-    tool_packages: &[super::ToolPackageManifest],
-    messages: &[Message],
-) -> HashMap<String, ToolCapability> {
-    let mut capabilities = HashMap::new();
-
-    for message in messages {
-        let Message::Assistant { tool_requests, .. } = message else {
-            continue;
-        };
-
-        for request in tool_requests {
-            if let Some(capability) =
-                capability_for_tool_request(tool_execution, tool_packages, request)
-            {
-                capabilities.insert(request.id.clone(), capability);
-            }
-        }
-    }
-
-    capabilities
-}
-
-fn capability_for_tool_request(
-    tool_execution: &NamespaceToolExecution,
-    tool_packages: &[super::ToolPackageManifest],
-    request: &ToolRequest,
-) -> Option<ToolCapability> {
-    tool_packages
-        .iter()
-        .find(|package| package.name == request.name)
-        .map(|package| tool_execution.resolve_capability(package, &request.arguments))
 }
 
 fn tool_response_has_failure(response: &ToolResponse) -> bool {
@@ -259,69 +145,6 @@ fn status_indicates_failure(status: &str) -> bool {
         .any(|pattern| normalized.contains(pattern))
 }
 
-fn tool_response_failure_is_network_related(response: &ToolResponse) -> bool {
-    response
-        .content
-        .iter()
-        .any(content_part_failure_is_network_related)
-}
-
-fn content_part_failure_is_network_related(part: &ContentPart) -> bool {
-    match part {
-        ContentPart::Structured { data } => structured_failure_is_network_related(data),
-        ContentPart::Text { text } => {
-            content_part_has_failure(part) && failure_text_is_network_related(text)
-        }
-        _ => false,
-    }
-}
-
-fn structured_failure_is_network_related(data: &Value) -> bool {
-    let Some(object) = data.as_object() else {
-        return false;
-    };
-
-    ["error", "message", "reason", "status"]
-        .iter()
-        .filter_map(|field| object.get(*field))
-        .any(value_contains_network_indicator)
-}
-
-fn value_contains_network_indicator(value: &Value) -> bool {
-    match value {
-        Value::String(text) => failure_text_is_network_related(text),
-        Value::Array(values) => values.iter().any(value_contains_network_indicator),
-        Value::Object(object) => object.values().any(value_contains_network_indicator),
-        _ => false,
-    }
-}
-
-fn failure_text_is_network_related(text: &str) -> bool {
-    let normalized = text.to_lowercase();
-    [
-        "network",
-        "internet",
-        "403",
-        "429",
-        "dns",
-        "socket",
-        "proxy",
-        "tls",
-        "ssl",
-        "connection refused",
-        "connection reset",
-        "connection aborted",
-        "connection timed out",
-        "browse",
-        "real-time",
-        "real time",
-        "live data",
-        "current data",
-    ]
-    .iter()
-    .any(|pattern| normalized.contains(pattern))
-}
-
 fn claims_tools_unavailable(text: &str) -> bool {
     [
         "don't have access to tools",
@@ -338,53 +161,19 @@ fn claims_tools_unavailable(text: &str) -> bool {
     .any(|pattern| text.contains(pattern))
 }
 
-fn claims_network_unavailable(text: &str) -> bool {
-    [
-        "don't have access to real-time",
-        "do not have access to real-time",
-        "can't access the internet",
-        "cannot access the internet",
-        "no internet access",
-        "can't browse the web",
-        "cannot browse the web",
-        "don't have web access",
-        "do not have web access",
-        "can't check current",
-        "cannot check current",
-        "unable to access live data",
-        "无法访问互联网",
-        "无法联网",
-        "无法获取实时",
-    ]
-    .iter()
-    .any(|pattern| text.contains(pattern))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tape::ToolRequest;
 
     #[test]
     fn tools_unavailable_claim_triggers_recovery_when_tools_exist() {
         let mut guardrails = ResponseGuardrails::default();
-        let context = ResponseGuardrailContext::for_tests(true, false, false, false);
+        let context = ResponseGuardrailContext {
+            has_any_tools: true,
+            has_recent_tool_failure: false,
+        };
         let draft = AssistantDraft::new("I don't have access to tools in this environment.", false);
-
-        let decision = guardrails.evaluate(&context, &draft);
-        assert!(matches!(
-            decision,
-            GuardrailDecision::Recover {
-                rule_id: RULE_ID_CAPABILITY_CONTRADICTION,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn network_unavailable_claim_triggers_recovery_when_network_tool_exists() {
-        let mut guardrails = ResponseGuardrails::default();
-        let context = ResponseGuardrailContext::for_tests(true, true, false, false);
-        let draft = AssistantDraft::new("I can't access the internet right now.", false);
 
         let decision = guardrails.evaluate(&context, &draft);
         assert!(matches!(
@@ -399,7 +188,10 @@ mod tests {
     #[test]
     fn no_regeneration_when_claim_not_present() {
         let mut guardrails = ResponseGuardrails::default();
-        let context = ResponseGuardrailContext::for_tests(true, true, false, false);
+        let context = ResponseGuardrailContext {
+            has_any_tools: true,
+            has_recent_tool_failure: false,
+        };
         let draft = AssistantDraft::new("I'll check this for you.", false);
 
         let decision = guardrails.evaluate(&context, &draft);
@@ -409,8 +201,11 @@ mod tests {
     #[test]
     fn no_regeneration_when_tool_call_exists() {
         let mut guardrails = ResponseGuardrails::default();
-        let context = ResponseGuardrailContext::for_tests(true, true, false, false);
-        let draft = AssistantDraft::new("I can't access the internet right now.", true);
+        let context = ResponseGuardrailContext {
+            has_any_tools: true,
+            has_recent_tool_failure: false,
+        };
+        let draft = AssistantDraft::new("I cannot use tools.", true);
 
         let decision = guardrails.evaluate(&context, &draft);
         assert!(matches!(decision, GuardrailDecision::Accept));
@@ -419,8 +214,11 @@ mod tests {
     #[test]
     fn recovery_decision_includes_instruction() {
         let mut guardrails = ResponseGuardrails::default();
-        let context = ResponseGuardrailContext::for_tests(true, true, false, false);
-        let draft = AssistantDraft::new("I can't access the internet right now.", false);
+        let context = ResponseGuardrailContext {
+            has_any_tools: true,
+            has_recent_tool_failure: false,
+        };
+        let draft = AssistantDraft::new("I cannot use tools.", false);
 
         let decision = guardrails.evaluate(&context, &draft);
         match decision {
@@ -439,8 +237,11 @@ mod tests {
     #[test]
     fn max_regeneration_limit_is_enforced() {
         let mut guardrails = ResponseGuardrails::default();
-        let context = ResponseGuardrailContext::for_tests(true, true, false, false);
-        let draft = AssistantDraft::new("I can't access the internet right now.", false);
+        let context = ResponseGuardrailContext {
+            has_any_tools: true,
+            has_recent_tool_failure: false,
+        };
+        let draft = AssistantDraft::new("I cannot use tools.", false);
 
         let first = guardrails.evaluate(&context, &draft);
         let second = guardrails.evaluate(&context, &draft);
@@ -452,7 +253,10 @@ mod tests {
     #[test]
     fn tools_unavailable_claim_is_accepted_after_real_tool_failure() {
         let mut guardrails = ResponseGuardrails::default();
-        let context = ResponseGuardrailContext::for_tests(true, false, true, false);
+        let context = ResponseGuardrailContext {
+            has_any_tools: true,
+            has_recent_tool_failure: true,
+        };
         let draft = AssistantDraft::new(
             "I can't use tools right now because that action failed.",
             false,
@@ -463,59 +267,6 @@ mod tests {
     }
 
     #[test]
-    fn network_unavailable_claim_is_accepted_after_real_network_failure() {
-        let mut guardrails = ResponseGuardrails::default();
-        let context = ResponseGuardrailContext::for_tests(true, true, true, true);
-        let draft = AssistantDraft::new(
-            "I can't access the internet right now because the request was blocked.",
-            false,
-        );
-
-        let decision = guardrails.evaluate(&context, &draft);
-        assert!(matches!(decision, GuardrailDecision::Accept));
-    }
-
-    #[test]
-    fn unrelated_tool_failure_does_not_excuse_network_unavailability_claim() {
-        let mut guardrails = ResponseGuardrails::default();
-        let context = ResponseGuardrailContext::for_tests(true, true, true, false);
-        let draft = AssistantDraft::new("I can't browse the web from this machine.", false);
-
-        let decision = guardrails.evaluate(&context, &draft);
-        assert!(matches!(
-            decision,
-            GuardrailDecision::Recover {
-                rule_id: RULE_ID_CAPABILITY_CONTRADICTION,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn generic_timeout_failure_is_not_treated_as_network_related() {
-        let response = ToolResponse {
-            id: "call_local".to_string(),
-            content: vec![ContentPart::structured(serde_json::json!({
-                "error": "local command timed out"
-            }))],
-        };
-
-        assert!(!tool_response_failure_is_network_related(&response));
-    }
-
-    #[test]
-    fn dns_failure_is_treated_as_network_related() {
-        let response = ToolResponse {
-            id: "call_network".to_string(),
-            content: vec![ContentPart::structured(serde_json::json!({
-                "error": "dns lookup failed"
-            }))],
-        };
-
-        assert!(tool_response_failure_is_network_related(&response));
-    }
-
-    #[test]
     fn structured_error_object_counts_as_failure() {
         assert!(structured_payload_has_failure(&serde_json::json!({
             "error": {
@@ -523,21 +274,6 @@ mod tests {
                 "message": "structured failure"
             }
         })));
-    }
-
-    #[test]
-    fn nested_error_message_is_treated_as_network_related() {
-        let response = ToolResponse {
-            id: "call_network".to_string(),
-            content: vec![ContentPart::structured(serde_json::json!({
-                "error": {
-                    "code": "dns_failure",
-                    "message": "dns lookup failed"
-                }
-            }))],
-        };
-
-        assert!(tool_response_failure_is_network_related(&response));
     }
 
     #[test]
