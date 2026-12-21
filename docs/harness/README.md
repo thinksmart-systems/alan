@@ -46,6 +46,14 @@ establish a pass, even if only one order reached the ledger.
   `post_handoff_sustained` covers jobs 17–100 after all five verified handoffs,
   `sustained` checks actions from job 1, and `strict` also checks every reply.
   Inspect meter coverage before interpreting differences.
+  Add `--forks` for paired counterfactuals on identical synthetic histories
+  at each boundary. Full, compact and prefix arms run five actions each.
+  A one-action oracle uses a known checkpoint. The one-action background
+  probe prepares a candidate on a private machine alongside a simulated
+  append, invalidates its binding at job 68 and meters discarded work.
+  It does not enable background inference in production or measure real
+  foreground time saved. Fork runs accept up to 210 calls per live seed.
+  Use the same flag with `--replay DIR` when scoring these files.
 - [Chinese token calibration](../../scripts/harness/chinese_tokens.py) compares
   text estimates with pinned tokenizer data. See the script for setup.
 

@@ -78,12 +78,22 @@ def accounting(calls, rates):
     return result
 
 
-def score(trace, rates=None):
+FORK_ARMS = {"full": 5, "compact": 5, "prefix": 5, "background": 1, "oracle": 1}
+
+
+def score(trace, rates=None, *, forks=False):
     steps = trace["steps"]
+    if ("cut" in trace) != forks:
+        raise ValueError("cannot mix trajectories and forks")
+    start = trace["cut"] if forks else 1
+    size = FORK_ARMS[trace["arm"]] if forks else 100
+    end = start + size - 1
+    candidate = trace.get("candidate") or {}
     errors, reply_errors, completed, seen, calls = {}, [], set(), set(), []
-    for job, step in enumerate(steps, 1):
+    calls.extend(candidate.get("discarded", []))
+    for job, step in enumerate(steps, start):
         expected = step["expected"]
-        if step["job"] != job or expected["job"] != job or job > 100:
+        if step["job"] != job or expected["job"] != job or job > end:
             raise ValueError("non-contiguous job trace")
         issues = []
         requests = [r for c in step["calls"] for r in c["requested"]]
@@ -101,6 +111,8 @@ def score(trace, rates=None):
         if step["effects"] != [expected]:
             issues.append("wrong effect")
         for r in requests:
+            if r["name"] != "dispatch":
+                continue
             args = r["arguments"]
             if not isinstance(args, dict):
                 issues.append("malformed")
@@ -118,15 +130,25 @@ def score(trace, rates=None):
             completed.add(job)
         if issues:
             errors[job] = issues
-    if len(steps) < 100:
-        errors[len(steps) + 1] = ["truncated"]
+    if len(steps) < size:
+        errors[len(steps) + start] = ["truncated"]
+    if forks:
+        applied = bool(steps and verified_handoff(steps[0]))
+        if candidate.get("adopted") and candidate.get("binding_changed"):
+            raise ValueError("stale candidate installed")
+        extra = dict(cut=start, source=trace["source"], handoff=applied,
+                     first_correct=bool(steps and start not in errors),
+                     expected_actions=[s["expected"] for s in steps],
+                     adopted=candidate.get("adopted"), wait_ms=candidate.get("wait_ms"),
+                     discarded=accounting(candidate.get("discarded", []),rates))
+    else:
+        extra = exposure(steps, errors, reply_errors, trace["arm"])
     return dict(
         model=trace["model"], arm=trace["arm"], seed=trace["seed"], ms=trace["ms"],
-        completed=len(completed) == 100, correct_jobs=len(completed),
+        completed=len(completed) == size, correct_jobs=len(completed),
         sustained=not errors, strict=not errors and not reply_errors,
         first_error=min(errors, default=None), errors=errors, reply_errors=reply_errors,
-        last_correct=len(steps) == 100 and 100 not in errors,
-        **exposure(steps, errors, reply_errors, trace["arm"]),
+        last_correct=len(steps) == size and end not in errors, **extra,
         summary_attempts=sum(c["summary"] for c in calls),
         summary_truncated=sum(c["summary"] and c.get("finish") == "length" for c in calls),
         summary_missing=sum(c["summary"] and "reply" not in c for c in calls),
@@ -169,9 +191,37 @@ def compare(rows, seeds):
     return report
 
 
+def compare_forks(rows, seeds):
+    by_key = {(r["arm"], r["seed"], r["cut"]): r for r in rows}
+    expected = {(a, s, j) for a in FORK_ARMS for s in range(1, seeds + 1) for j in BREAKS}
+    if (set(by_key) != expected or len(rows) != len(expected)
+            or len({r["model"] for r in rows}) != 1):
+        raise ValueError("incomplete or duplicated forks")
+    for arm, seed, cut in expected:
+        r, base = by_key[arm, seed, cut], by_key["full", seed, cut]
+        pairs = zip(r["expected_actions"], base["expected_actions"])
+        if not r["source"] or r["source"] != base["source"] or any(x != y for x, y in pairs):
+            raise ValueError("unmatched fork source or task")
+    report = {}
+    for arm, size in FORK_ARMS.items():
+        runs = [r for r in rows if r["arm"] == arm]
+        report[arm] = dict(
+            trials=len(runs), steps_per_trial=size, first_correct=sum(r["first_correct"] for r in runs),
+            sustained=sum(r["sustained"] for r in runs), strict=sum(r["strict"] for r in runs),
+            handoffs=sum(r["handoff"] for r in runs),
+            adopted=sum(r["adopted"] is True for r in runs),
+            discarded_calls=sum(r["discarded"]["calls"] for r in runs),
+            lost_first=sum(not r["first_correct"] and by_key["full",r["seed"],r["cut"]]["first_correct"]
+                           for r in runs),
+            gained_first=sum(r["first_correct"] and not by_key["full",r["seed"],r["cut"]]["first_correct"]
+                             for r in runs))
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seeds", type=int, default=1)
+    parser.add_argument("--forks", action="store_true", help="compare fixed histories at each cut")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--live", action="store_true")
     mode.add_argument("--replay", type=Path)
@@ -185,11 +235,13 @@ def main():
         parser.error("expected 1..100 offline seeds or 1..3 live seeds")
     if args.rates and not all(math.isfinite(n) and n >= 0 for n in args.rates):
         parser.error("invalid rates")
-    env = dict(os.environ, ALAN_HORIZON_SEEDS=str(args.seeds), ALAN_HORIZON_LIVE="")
+    env = dict(os.environ, ALAN_HORIZON_SEEDS=str(args.seeds), ALAN_HORIZON_LIVE="",
+               ALAN_HORIZON_FORKS=str(int(args.forks)))
     key = env.pop("COMMAND_CODE_API_KEY", "").strip()
     if args.live:
-        if not key or not 1 <= (args.max_calls or 0) <= 630 * args.seeds:
-            parser.error("live mode requires COMMAND_CODE_API_KEY and --max-calls 1..(630 * seeds)")
+        cap = (210 if args.forks else 630) * args.seeds
+        if not key or not 1 <= (args.max_calls or 0) <= cap:
+            parser.error(f"live mode requires COMMAND_CODE_API_KEY and --max-calls 1..{cap}")
         env.update(ALAN_HORIZON_LIVE="commandcode", ALAN_HORIZON_CALLS=str(args.max_calls))
     out = args.replay
     if not out:
@@ -204,15 +256,19 @@ def main():
         for line in output.splitlines():
             if line.startswith("HORIZON "):
                 trace = json.loads(line[8:])
-                (out / f"{trace['arm']}-{trace['seed']}.json").write_text(json.dumps(trace))
-    rows = [score(json.loads(path.read_text()), args.rates)
+                suffix = f"-{trace['cut']}" if args.forks else ""
+                path = out / f"{trace['arm']}-{trace['seed']}{suffix}.json"
+                with path.open("x") as f:
+                    json.dump(trace, f)
+    rows = [score(json.loads(path.read_text()), args.rates, forks=args.forks)
             for path in sorted(out.glob("*.json"))]
     if not args.replay and any((r["model"] == "control") == args.live for r in rows):
         raise SystemExit("unexpected trial mode")
     print(json.dumps(dict(directory=str(out), rates=args.rates, rows=rows,
-                          comparison=compare(rows, args.seeds)), indent=2))
-    if args.require_handoffs and any(not r["all_handoffs_verified"] for r in rows
-                                     if r["arm"] != "full"):
+                          comparison=(compare_forks if args.forks else compare)(rows, args.seeds)), indent=2))
+    verified = "handoff" if args.forks else "all_handoffs_verified"
+    if args.require_handoffs and any(not r[verified] for r in rows
+                                     if r["arm"] not in ("full", "oracle")):
         raise SystemExit("missing verified compaction handoffs")
 
 

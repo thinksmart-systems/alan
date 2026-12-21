@@ -1,7 +1,7 @@
 """The judge scores the entire sequence, including attempted effects and missing meters."""
 import unittest
 
-from long_horizon import accounting, compare, score
+from long_horizon import BREAKS, FORK_ARMS, accounting, compare, compare_forks, score
 
 
 def trial(arm="compact"):
@@ -31,6 +31,14 @@ class HorizonTest(unittest.TestCase):
         report = compare([score(trial("full")), result, score(trial("prefix"))], 1)
         self.assertEqual(report["compact"]["survived_through"], {20: 1, 40: 1, 60: 0, 80: 0, 100: 0})
         self.assertEqual(report["sustained_policy_delta_pp"], -100)
+
+    def test_missing_receipt_question_is_not_publication(self):
+        run = trial()
+        job = run["steps"][73]
+        job["calls"][0]["requested"] = [dict(name="request_user_input", arguments={})]
+        job["effects"] = []
+        issues = score(run)["errors"][74]
+        self.assertEqual(issues, ["unexpected calls", "wrong effect"])
 
     def test_wrong_receipt_and_truncation(self):
         run = trial()
@@ -117,3 +125,47 @@ class HorizonTest(unittest.TestCase):
         self.assertEqual(savings(), 205)
         b["steps"][16]["committed"] = False
         self.assertIsNone(savings())
+
+    def test_forks_pair_only_equal_histories_and_detect_incomplete_suffix(self):
+        rows = []
+        for cut in BREAKS:
+            for arm, length in FORK_ARMS.items():
+                run = trial(arm) if arm in ("full", "oracle") else self.with_handoffs(arm)
+                run.update(cut=cut, source=f"prefix-{cut}",
+                           steps=run["steps"][cut - 1:cut - 1 + length])
+                if arm == "compact" and cut == 17:
+                    run["steps"].pop()
+                if arm == "prefix" and cut == 51:
+                    run["steps"][0]["effects"] = []
+                rows.append(score(run, forks=True))
+        report = compare_forks(rows, 1)
+        self.assertEqual(report["compact"]["sustained"], 4)
+        self.assertEqual(report["compact"]["first_correct"], 5)
+        self.assertEqual(report["prefix"]["lost_first"], 1)
+        with self.assertRaises(ValueError):
+            compare_forks(rows[:-1], 1)
+        with self.assertRaises(ValueError):
+            compare_forks(rows + [rows[0]], 1)
+        with self.assertRaises(ValueError):
+            compare_forks(rows[:-1] + [dict(rows[-1], source="changed")], 1)
+        rows[-1]["expected_actions"][0]["lane"] = "different"
+        with self.assertRaises(ValueError):
+            compare_forks(rows, 1)
+
+    def test_discarded_candidate_counts_towards_spend_and_cannot_be_adopted(self):
+        run = self.with_handoffs("background")
+        run.update(cut=17, source="snapshot", steps=run["steps"][16:17],
+                   candidate=dict(adopted=False, binding_changed=True,
+                                  discarded=[dict(summary=True, prefix=False, usage=dict(cost_usd=1))]))
+        for call in run["steps"][0]["calls"]:
+            call["usage"] = dict(cost_usd=2)
+        row = score(run, forks=True)
+        self.assertTrue(row["handoff"])
+        self.assertEqual(row["calls"], 4)
+        self.assertEqual(row["cost_usd"], 7)
+        self.assertEqual(row["discarded"]["cost_usd"], 1)
+        run["candidate"]["adopted"] = True
+        with self.assertRaises(ValueError):
+            score(run, forks=True)
+        with self.assertRaises(ValueError):
+            score(run)
