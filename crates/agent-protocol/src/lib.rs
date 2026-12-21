@@ -18,6 +18,7 @@ mod owner_work;
 mod process;
 mod reasoning;
 mod spawn;
+pub mod stream_schema;
 mod ui_surface;
 mod user_input;
 

@@ -1,7 +1,7 @@
 //! LF-only JSONL wire types and framing helpers for `alan rpc`.
 
 use alan_agent_engine::TrustPosture;
-use alan_agent_protocol::{ReasoningEffort, UiInputStatus, UiUsageSnapshot};
+use alan_agent_protocol::{ReasoningEffort, UiInputStatus, UiUsageSnapshot, stream_schema};
 use alan_os_host::EmbedEvent;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -363,6 +363,7 @@ pub(crate) enum RpcEvent {
     },
     ToolStart {
         call_id: String,
+        action_path: String,
         name: String,
         title: String,
     },
@@ -372,10 +373,13 @@ pub(crate) enum RpcEvent {
     },
     ToolEnd {
         call_id: String,
+        action_path: String,
         name: String,
         status: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         preview: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        preview_truncated: Option<bool>,
     },
     YieldRequested {
         request_id: String,
@@ -415,6 +419,8 @@ pub(crate) enum RpcEvent {
         error_code: &'static str,
         message: String,
         recoverable: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        remediation: Option<&'static str>,
     },
     TurnFinished {
         submission_id: String,
@@ -470,12 +476,14 @@ pub(crate) fn embed_event_to_rpc_events(
             is_final,
         },
         EmbedEvent::ToolStarted {
+            action_path,
             call_id,
             name,
             title,
             ..
         } => RpcEvent::ToolStart {
             call_id,
+            action_path,
             name,
             title,
         },
@@ -484,15 +492,19 @@ pub(crate) fn embed_event_to_rpc_events(
         }
         EmbedEvent::ToolFinished {
             call_id,
+            action_path,
             name,
             status,
             preview,
+            preview_truncated,
             ..
         } => RpcEvent::ToolEnd {
             call_id,
+            action_path,
             name,
             status,
             preview,
+            preview_truncated,
         },
         EmbedEvent::PendingRequest {
             request_id,
@@ -542,13 +554,10 @@ pub(crate) fn embed_event_to_rpc_events(
             message,
             recoverable,
         } => RpcEvent::Error {
-            error_code: if recoverable {
-                "RUNTIME_RECOVERABLE_ERROR"
-            } else {
-                "RUNTIME_ERROR"
-            },
+            error_code: stream_schema::runtime_error_code(recoverable),
             message,
             recoverable,
+            remediation: None,
         },
         EmbedEvent::TurnFinished {
             submission_id,
@@ -724,4 +733,110 @@ pub(crate) struct NsReadParams {
 #[serde(deny_unknown_fields)]
 pub(crate) struct NsLsParams {
     pub(crate) path: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::ns::embed_event_to_json;
+
+    #[test]
+    fn rpc_and_ns_emit_identical_canonical_core_event_types_and_fields() {
+        let samples = vec![
+            EmbedEvent::TextDelta {
+                submission_id: Some("sub-1".into()),
+                chunk: "hello".into(),
+                is_final: false,
+            },
+            EmbedEvent::ToolStarted {
+                submission_id: Some("sub-1".into()),
+                action_path: "/agent/root/actions/a1".into(),
+                call_id: "call-1".into(),
+                name: "bash".into(),
+                title: "Run check".into(),
+            },
+            EmbedEvent::ToolFinished {
+                submission_id: Some("sub-1".into()),
+                call_id: "call-1".into(),
+                name: "bash".into(),
+                status: "completed".into(),
+                preview: Some("ok".into()),
+                action_path: "/agent/root/actions/a1".into(),
+                preview_truncated: Some(true),
+                exit_code: Some(0),
+                presentation_truncated: Some(false),
+            },
+            EmbedEvent::PendingRequest {
+                request_id: "req-1".into(),
+                kind: "confirmation".into(),
+                title: Some("Approve".into()),
+                prompt: "Proceed?".into(),
+                options: vec!["approve".into(), "deny".into()],
+                default_option: None,
+                questions: None,
+                capability: None,
+                reason: None,
+                presentation: None,
+            },
+            EmbedEvent::TurnFinished {
+                submission_id: "sub-1".into(),
+                status: UiInputStatus::Completed,
+                error: None,
+            },
+            EmbedEvent::Error {
+                message: "boom".into(),
+                recoverable: true,
+            },
+        ];
+
+        let mut active = None;
+        let mut rpc_types = Vec::new();
+        let mut ns_types = Vec::new();
+        for ev in samples {
+            let ns_val = embed_event_to_json(&ev);
+            let rpc_vals: Vec<Value> = embed_event_to_rpc_events(ev, &mut active)
+                .into_iter()
+                .map(|r| serde_json::to_value(r).unwrap())
+                .filter(|v| v["type"] != "turn_start")
+                .collect();
+            assert_eq!(rpc_vals.len(), 1);
+            let rpc_val = &rpc_vals[0];
+            assert_eq!(rpc_val["type"], ns_val["type"]);
+            rpc_types.push(rpc_val["type"].as_str().unwrap().to_string());
+            ns_types.push(ns_val["type"].as_str().unwrap().to_string());
+
+            match ns_val["type"].as_str().unwrap() {
+                "tool_start" => {
+                    for key in ["call_id", "action_path", "name", "title"] {
+                        assert_eq!(rpc_val[key], ns_val[key], "mismatch on {key}");
+                    }
+                }
+                "tool_end" => {
+                    for key in [
+                        "call_id",
+                        "action_path",
+                        "name",
+                        "status",
+                        "preview",
+                        "preview_truncated",
+                    ] {
+                        assert_eq!(rpc_val[key], ns_val[key], "mismatch on {key}");
+                    }
+                }
+                "yield_requested" => {
+                    for key in ["request_id", "kind", "prompt", "options"] {
+                        assert_eq!(rpc_val[key], ns_val[key], "mismatch on {key}");
+                    }
+                }
+                "error" => {
+                    assert_eq!(rpc_val["error_code"], "RUNTIME_RECOVERABLE_ERROR");
+                    assert_eq!(ns_val["error_code"], "RUNTIME_RECOVERABLE_ERROR");
+                    assert_eq!(rpc_val["message"], ns_val["message"]);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(rpc_types, stream_schema::CANONICAL_CORE_EVENT_TYPES);
+        assert_eq!(ns_types, stream_schema::CANONICAL_CORE_EVENT_TYPES);
+    }
 }

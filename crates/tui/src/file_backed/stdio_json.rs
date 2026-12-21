@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 
-use alan_agent_protocol::{ContentPart, UiEvent, UiInputStatus};
+use alan_agent_protocol::{ContentPart, UiEvent, UiInputStatus, stream_schema};
 use alan_ap::InProcessTransport;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -50,12 +50,13 @@ enum JsonStreamEvent {
         text: String,
     },
     ToolStart {
-        id: String,
+        call_id: String,
+        action_path: String,
         name: String,
         title: String,
     },
     ToolEnd {
-        id: String,
+        call_id: String,
         name: String,
         title: String,
         status: String,
@@ -366,7 +367,7 @@ async fn wait_for_stdio_json_answer_with_emitter(
                         }
                         UiEvent::Error { ref message, .. } => {
                             emitter.emit(&JsonStreamEvent::Error {
-                                error_code: "RUNTIME_ERROR",
+                                error_code: stream_schema::runtime_error_code(false),
                                 message: humanize_protocol_message(message),
                                 remediation: None,
                             })
@@ -631,11 +632,13 @@ async fn process_json_action(
     }
     let title = action_title(&snapshot);
     let was_started = states.contains_key(action_id);
+    let action_path = format!("{agent_path}/actions/{action_id}");
     if matches!(status.as_str(), "running" | "pending") && !was_started {
         states.insert(action_id.to_string(), status);
         emitter
             .emit(&JsonStreamEvent::ToolStart {
-                id: action_id.to_string(),
+                call_id: action_id.to_string(),
+                action_path,
                 name: snapshot.name,
                 title,
             })
@@ -647,7 +650,8 @@ async fn process_json_action(
         if !was_started {
             emitter
                 .emit(&JsonStreamEvent::ToolStart {
-                    id: action_id.to_string(),
+                    call_id: action_id.to_string(),
+                    action_path: action_path.clone(),
                     name: snapshot.name.clone(),
                     title: title.clone(),
                 })
@@ -659,10 +663,9 @@ async fn process_json_action(
             &snapshot.result,
             TOOL_END_PREVIEW_MAX_BYTES,
         );
-        let action_path = format!("{agent_path}/actions/{action_id}");
         emitter
             .emit(&JsonStreamEvent::ToolEnd {
-                id: action_id.to_string(),
+                call_id: action_id.to_string(),
                 name: snapshot.name,
                 title,
                 status,
@@ -741,12 +744,13 @@ mod tests {
                 text: "plan".into(),
             },
             JsonStreamEvent::ToolStart {
-                id: "1".into(),
+                call_id: "1".into(),
+                action_path: "/agent/1/actions/1".into(),
                 name: "bash".into(),
                 title: "Run tests".into(),
             },
             JsonStreamEvent::ToolEnd {
-                id: "1".into(),
+                call_id: "1".into(),
                 name: "bash".into(),
                 title: "Run tests".into(),
                 status: "completed".into(),
@@ -977,6 +981,7 @@ mod tests {
             .find(|e| e["type"] == "tool_end")
             .expect("tool_end event");
         let preview = end["preview"].as_str().unwrap();
+        assert_eq!(end["call_id"], action_id);
         assert!(preview.len() <= TOOL_END_PREVIEW_MAX_BYTES);
         assert_eq!(end["preview_truncated"], true);
         assert_eq!(end["action_path"], action_path);

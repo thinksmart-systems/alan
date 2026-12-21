@@ -73,7 +73,7 @@ with AlanRpcClient(alan_bin="/Users/morris/.local/bin/alan").start(
 ) as client:
     client.submit("Design and check module X", reasoning_effort="high")
     ev = client.wait_for_settled(stop_on_yield=True)
-    if ev["type"] in ("pending_request", "yield_requested"):
+    if ev["type"] == "yield_requested":
         if ev.get("kind") == "structured_input":
             client.respond_yield(ev["request_id"], {"answer": "proceed"})
             client.wait_for_settled()
@@ -87,6 +87,10 @@ Supported `alan rpc` commands: `submit`, `prompt`, `interrupt`, `clear_queue`, `
 Structured error codes (`error_code` + optional `remediation`):
 - RPC / MCP: `PARSE_ERROR`, `UNKNOWN_COMMAND`, `UNKNOWN_INSTANCE`, `POSTURE_FORBIDDEN`, `POSTURE_CEILING_EXCEEDED`, `GRANT_REQUIRED`, `TARGET_MISMATCH`, `WAIT_CONFLICT`, `INVALID_ARGUMENT`, `PERMISSION_DENIED`, `NOT_FOUND`, `INTERNAL_ERROR`, `RUNTIME_RECOVERABLE_ERROR`, `RUNTIME_ERROR`.
 - NDJSON (`alan -p --json`): `ATTACHMENT_FAILED`, `TASK_CANCELLED`, `TASK_FAILED`, `STREAM_CLOSED`, `RUNTIME_ERROR`.
+
+Unified JSON stream event schema (`alan -p --json`, `alan rpc`, `alan ns submit|events --json`):
+- Core event `type` tags: `text_delta`, `tool_start`, `tool_end`, `yield_requested`, `turn_finished`, `error`.
+- Core fields: `tool_start` (`call_id`, `action_path`, `name`, `title`), `tool_end` (`call_id`, `action_path`, `name`, `status`, `preview`, `preview_truncated`), `yield_requested` (`request_id`, `kind`, `prompt`, `options`), `error` (`error_code`, `message`, optional `remediation`).
 
 ## Step 4: Swarm & Subagent Delegation
 
