@@ -22,6 +22,10 @@ pub(crate) fn handle_escape(store: Store) {
         store.desktop.menu.set(None);
         return;
     }
+    if store.update_modal_open.get_untracked() {
+        store.close_update_modal();
+        return;
+    }
 
     if let Some(layers) = use_layer_stack()
         && layers.dismiss_top(LayerDismissReason::EscapeKey).is_some()

@@ -4,7 +4,12 @@
 //! atomic CLI + `Alan.app` installation to `alan update` so the GUI never
 //! duplicates release logic.
 
+mod idle;
+#[cfg(test)]
+mod tests;
+
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use nsh_core::prelude::*;
@@ -12,6 +17,9 @@ use serde::Deserialize;
 
 use crate::cli_bridge::run_alan_sync;
 use crate::state::Store;
+
+pub(crate) use idle::update_strategy_modal;
+pub use idle::{IDLE_DEBOUNCE, format_blocker_summary, idle_blockers, is_globally_idle};
 
 pub const ALAN_WEBSITE_URL: &str = "https://alanworks.app";
 pub const ALAN_GITHUB_URL: &str = "https://github.com/thinksmart-systems/alan";
@@ -46,6 +54,47 @@ impl ReleaseChannel {
             _ => None,
         }
     }
+}
+
+/// User-configured update policy persisted in `GuiPrefs`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UpdatePolicy {
+    #[default]
+    Manual,
+    AutoWhenIdle,
+}
+
+impl UpdatePolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::AutoWhenIdle => "auto_when_idle",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "Manual",
+            Self::AutoWhenIdle => "Auto when idle",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "manual" => Some(Self::Manual),
+            "auto_when_idle" | "auto-when-idle" => Some(Self::AutoWhenIdle),
+            _ => None,
+        }
+    }
+}
+
+/// Next step produced by evaluating the idle-safe auto-update state machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleUpdateAction {
+    None,
+    Wait(Duration),
+    StartApply,
+    TriggerRestart,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -109,6 +158,7 @@ pub struct UpdateNotice {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdateState {
+    pub policy: UpdatePolicy,
     pub channel: ReleaseChannel,
     pub current_version: String,
     pub check_seq: u64,
@@ -122,11 +172,22 @@ pub struct UpdateState {
     pub applied_app_path: Option<PathBuf>,
     pub pending_relaunch_bundle: Option<PathBuf>,
     pub last_error: Option<String>,
+    /// One-time "Update when idle" deferred request (works under `Manual` too).
+    pub deferred_when_idle: bool,
+    /// True while an install triggered by auto/deferred update is in flight.
+    pub auto_apply_in_flight: bool,
+    /// True when an auto/deferred install completed and restart is waiting for idle.
+    pub pending_auto_restart: bool,
+    /// When the current continuous globally-idle quiet window began.
+    pub idle_since: Option<Instant>,
+    /// Version explicitly cancelled by the user under `AutoWhenIdle`.
+    pub auto_paused_version: Option<String>,
 }
 
 impl Default for UpdateState {
     fn default() -> Self {
         Self {
+            policy: UpdatePolicy::Manual,
             channel: ReleaseChannel::Stable,
             current_version: env!("CARGO_PKG_VERSION").to_owned(),
             check_seq: 0,
@@ -140,6 +201,11 @@ impl Default for UpdateState {
             applied_app_path: None,
             pending_relaunch_bundle: None,
             last_error: None,
+            deferred_when_idle: false,
+            auto_apply_in_flight: false,
+            pending_auto_restart: false,
+            idle_since: None,
+            auto_paused_version: None,
         }
     }
 }
@@ -158,6 +224,119 @@ impl UpdateState {
         }
     }
 
+    /// True when an available update should auto-apply once globally idle.
+    pub fn wants_idle_apply(&self) -> bool {
+        let Some(notice) = &self.notice else {
+            return false;
+        };
+        if self.applied_version.is_some() || self.last_error.is_some() {
+            return false;
+        }
+        self.deferred_when_idle
+            || (self.policy == UpdatePolicy::AutoWhenIdle
+                && self.auto_paused_version.as_deref() != Some(notice.latest_version.as_str()))
+    }
+
+    /// True when an update or restart is currently deferred waiting for global idle.
+    pub fn is_deferred_update(&self) -> bool {
+        if self.applying {
+            return false;
+        }
+        self.pending_auto_restart || self.wants_idle_apply()
+    }
+
+    /// True when the reactive idle monitor should observe global activity.
+    pub fn wants_idle_monitoring(&self) -> bool {
+        self.auto_apply_in_flight || self.pending_auto_restart || self.wants_idle_apply()
+    }
+
+    /// Queue a one-time deferred update or restart for when Alan becomes globally idle.
+    pub fn queue_deferred_update(&mut self) {
+        self.last_error = None;
+        self.auto_paused_version = None;
+        if self.applied_version.is_some() {
+            self.pending_auto_restart = true;
+        } else if self.notice.is_some() {
+            self.deferred_when_idle = true;
+        }
+    }
+
+    /// Cancel any pending deferred update or auto-restart.
+    pub fn cancel_deferred_update(&mut self) {
+        self.deferred_when_idle = false;
+        self.auto_apply_in_flight = false;
+        self.pending_auto_restart = false;
+        self.idle_since = None;
+        if self.policy == UpdatePolicy::AutoWhenIdle {
+            self.auto_paused_version = self
+                .applied_version
+                .clone()
+                .or_else(|| self.notice.as_ref().map(|n| n.latest_version.clone()));
+        }
+    }
+
+    /// Advance the idle-safe auto-update state machine.
+    ///
+    /// Returns `(action, state_mutated)`.
+    pub fn step_idle_update(
+        &mut self,
+        globally_idle: bool,
+        now: Instant,
+        debounce: Duration,
+    ) -> (IdleUpdateAction, bool) {
+        if !globally_idle {
+            let mutated = self.idle_since.take().is_some();
+            return (IdleUpdateAction::None, mutated);
+        }
+        if self.applying {
+            if self.idle_since.is_none() {
+                self.idle_since = Some(now);
+                return (IdleUpdateAction::None, true);
+            }
+            return (IdleUpdateAction::None, false);
+        }
+        if self.checking || self.channel_switching {
+            return (IdleUpdateAction::None, false);
+        }
+        if self.applied_version.is_some() && self.pending_auto_restart {
+            return match self.idle_since {
+                Some(since) => {
+                    let elapsed = now.saturating_duration_since(since);
+                    if elapsed >= debounce {
+                        self.pending_auto_restart = false;
+                        self.deferred_when_idle = false;
+                        self.idle_since = None;
+                        (IdleUpdateAction::TriggerRestart, true)
+                    } else {
+                        (IdleUpdateAction::Wait(debounce - elapsed), false)
+                    }
+                }
+                None => {
+                    self.idle_since = Some(now);
+                    (IdleUpdateAction::Wait(debounce), true)
+                }
+            };
+        }
+        if self.wants_idle_apply() {
+            return match self.idle_since {
+                Some(since) => {
+                    let elapsed = now.saturating_duration_since(since);
+                    if elapsed >= debounce {
+                        (IdleUpdateAction::StartApply, false)
+                    } else {
+                        (IdleUpdateAction::Wait(debounce - elapsed), false)
+                    }
+                }
+                None => {
+                    self.idle_since = Some(now);
+                    (IdleUpdateAction::Wait(debounce), true)
+                }
+            };
+        }
+        let mutated = self.idle_since.take().is_some();
+        (IdleUpdateAction::None, mutated)
+    }
+
     /// Queue a serialized channel switch. Returns `Some((seq, channel))` when the
     /// caller should spawn persistence immediately, or `None` if already in flight.
     pub fn request_channel_switch(
@@ -169,6 +348,10 @@ impl UpdateState {
         self.checking = false;
         self.channel = channel;
         self.notice = None;
+        self.deferred_when_idle = false;
+        self.pending_auto_restart = false;
+        self.idle_since = None;
+        self.auto_paused_version = None;
         self.last_error = None;
         if self.channel_switching {
             self.pending_channel = Some(channel);
@@ -235,6 +418,9 @@ impl UpdateState {
                 self.last_error = None;
                 if report.has_available_update() && !report.target_version.trim().is_empty() {
                     let ch = ReleaseChannel::parse(&report.channel).unwrap_or(self.channel);
+                    if self.auto_paused_version.as_deref() != Some(report.target_version.as_str()) {
+                        self.auto_paused_version = None;
+                    }
                     self.notice = Some(UpdateNotice {
                         latest_version: report.target_version.clone(),
                         channel: ch,
@@ -250,6 +436,8 @@ impl UpdateState {
                     ))
                 } else {
                     self.notice = None;
+                    self.deferred_when_idle = false;
+                    self.idle_since = None;
                     notify_when_up_to_date.then(|| {
                         (
                             format!(
@@ -275,6 +463,8 @@ impl UpdateState {
         outcome: Result<UpdateReport, String>,
     ) -> (String, bool) {
         self.applying = false;
+        let was_auto = self.auto_apply_in_flight;
+        self.auto_apply_in_flight = false;
         match outcome {
             Ok(report) => {
                 if let Some(ch) = ReleaseChannel::parse(&report.channel) {
@@ -284,6 +474,7 @@ impl UpdateState {
                     self.current_version = cur.to_owned();
                 }
                 self.notice = None;
+                self.deferred_when_idle = false;
                 self.last_error = None;
                 if report.was_updated() {
                     let target = if report.target_version.trim().is_empty() {
@@ -293,15 +484,29 @@ impl UpdateState {
                     };
                     self.applied_version = Some(target.clone());
                     self.applied_app_path = report.app_path.map(PathBuf::from);
-                    (
-                        format!(
-                            "Installed Alan v{} ({}) — click Restart to apply",
-                            target,
-                            self.channel.as_str()
-                        ),
-                        true,
-                    )
+                    if was_auto {
+                        self.pending_auto_restart = true;
+                        (
+                            format!(
+                                "Installed Alan v{} ({}) — restarting when idle…",
+                                target,
+                                self.channel.as_str()
+                            ),
+                            true,
+                        )
+                    } else {
+                        (
+                            format!(
+                                "Installed Alan v{} ({}) — click Restart to apply",
+                                target,
+                                self.channel.as_str()
+                            ),
+                            true,
+                        )
+                    }
                 } else {
+                    self.pending_auto_restart = false;
+                    self.idle_since = None;
                     (
                         format!(
                             "Already running the latest version (v{})",
@@ -312,6 +517,9 @@ impl UpdateState {
                 }
             }
             Err(err) => {
+                self.deferred_when_idle = false;
+                self.pending_auto_restart = false;
+                self.idle_since = None;
                 self.last_error = Some(err.clone());
                 (format!("Update install failed: {err}"), false)
             }
@@ -320,7 +528,11 @@ impl UpdateState {
 
     pub fn subtitle(&self) -> String {
         if let Some(ver) = &self.applied_version {
-            format!("v{ver} installed — restart Alan.app to apply")
+            if self.pending_auto_restart {
+                format!("v{ver} installed — waiting for idle to restart")
+            } else {
+                format!("v{ver} installed — restart Alan.app to apply")
+            }
         } else if self.applying {
             format!(
                 "Downloading and verifying {} update…",
@@ -329,12 +541,21 @@ impl UpdateState {
         } else if self.checking {
             format!("Checking {} channel for updates…", self.channel.as_str())
         } else if let Some(n) = &self.notice {
-            format!(
-                "v{} · v{} available on {} channel",
-                self.current_version,
-                n.latest_version,
-                n.channel.as_str()
-            )
+            if self.is_deferred_update() {
+                format!(
+                    "v{} · v{} queued for idle ({} channel)",
+                    self.current_version,
+                    n.latest_version,
+                    n.channel.as_str()
+                )
+            } else {
+                format!(
+                    "v{} · v{} available on {} channel",
+                    self.current_version,
+                    n.latest_version,
+                    n.channel.as_str()
+                )
+            }
         } else if let Some(err) = &self.last_error {
             format!("v{} · last check failed: {err}", self.current_version)
         } else {
@@ -554,6 +775,10 @@ impl Store {
     }
 
     pub fn start_update_apply(self) {
+        self.start_update_apply_internal(false);
+    }
+
+    pub(super) fn start_update_apply_internal(self, auto: bool) {
         let (applying, checking, channel) = self
             .update
             .with_untracked(|st| (st.applying, st.checking, st.channel));
@@ -561,13 +786,21 @@ impl Store {
             return;
         }
         if checking {
-            self.toast
-                .set(Some(("Checking for updates, please wait…".into(), true)));
+            if !auto {
+                self.toast
+                    .set(Some(("Checking for updates, please wait…".into(), true)));
+            }
             return;
         }
         self.update.update(|st| {
             st.check_seq = st.check_seq.wrapping_add(1);
             st.applying = true;
+            st.auto_apply_in_flight = auto;
+            if !auto {
+                st.deferred_when_idle = false;
+                st.pending_auto_restart = false;
+                st.idle_since = None;
+            }
             st.last_error = None;
         });
         self.toast.set(Some((
@@ -607,8 +840,12 @@ impl Store {
             )));
             return;
         };
-        self.update
-            .update(|st| st.pending_relaunch_bundle = Some(bundle));
+        self.update.update(|st| {
+            st.pending_auto_restart = false;
+            st.deferred_when_idle = false;
+            st.idle_since = None;
+            st.pending_relaunch_bundle = Some(bundle);
+        });
         self.request_quit();
     }
 
@@ -629,135 +866,5 @@ impl Store {
                 false,
             )));
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_report(channel: &str, current: &str, target: &str, avail: bool) -> UpdateReport {
-        UpdateReport {
-            channel: channel.into(),
-            current_version: current.into(),
-            target_version: target.into(),
-            update_available: avail,
-            updated: false,
-            app_current_version: Some(current.into()),
-            app_update_available: avail,
-            app_updated: false,
-            app_path: Some("/Applications/Alan.app".into()),
-            release_url: Some(
-                "https://github.com/thinksmart-systems/alan/releases/tag/beta".into(),
-            ),
-        }
-    }
-
-    #[test]
-    fn check_outcome_ignores_stale_sequence_and_channel_mismatch() {
-        let mut st = UpdateState {
-            channel: ReleaseChannel::Beta,
-            check_seq: 2,
-            checking: true,
-            ..Default::default()
-        };
-        // Stale sequence 1 is ignored.
-        let stale = sample_report("stable", "0.1.12", "0.1.13", true);
-        assert!(
-            st.apply_check_outcome(1, ReleaseChannel::Stable, true, Ok(stale))
-                .is_none()
-        );
-        assert!(st.checking);
-        assert!(st.notice.is_none());
-
-        // Matching sequence + channel records notice.
-        let fresh = sample_report("beta", "0.1.13-beta.1", "0.1.13-beta.2", true);
-        let toast = st.apply_check_outcome(2, ReleaseChannel::Beta, false, Ok(fresh));
-        assert!(toast.is_some());
-        assert!(!st.checking);
-        assert_eq!(st.current_version, "0.1.13-beta.1");
-        assert_eq!(
-            st.notice.as_ref().map(|n| n.latest_version.as_str()),
-            Some("0.1.13-beta.2")
-        );
-    }
-
-    #[test]
-    fn install_outcome_sets_applied_version_and_clears_notice() {
-        let mut st = UpdateState {
-            channel: ReleaseChannel::Beta,
-            applying: true,
-            notice: Some(UpdateNotice {
-                latest_version: "0.1.13-beta.2".into(),
-                channel: ReleaseChannel::Beta,
-                release_url: None,
-            }),
-            ..Default::default()
-        };
-        let mut rep = sample_report("beta", "0.1.13-beta.1", "0.1.13-beta.2", true);
-        rep.updated = true;
-        rep.app_updated = true;
-        let (msg, ok) = st.apply_install_outcome(Ok(rep));
-        assert!(ok);
-        assert!(msg.contains("0.1.13-beta.2"));
-        assert!(!st.applying);
-        assert!(st.notice.is_none());
-        assert_eq!(st.applied_version.as_deref(), Some("0.1.13-beta.2"));
-        assert_eq!(
-            st.applied_app_path.as_deref(),
-            Some(Path::new("/Applications/Alan.app"))
-        );
-    }
-
-    #[test]
-    fn resolve_target_app_bundle_prefers_reported_then_exe_ancestor() {
-        let root =
-            std::env::temp_dir().join(format!("alan-gui-update-test-{}", std::process::id()));
-        let app = root.join("Alan.app");
-        let exe = app.join("Contents/MacOS/alan-gui");
-        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        std::fs::write(&exe, b"").unwrap();
-        assert_eq!(
-            resolve_target_app_bundle(Some(&app), None, None),
-            Some(app.clone())
-        );
-        assert_eq!(resolve_target_app_bundle(None, Some(&exe), None), Some(app));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn channel_switches_serialize_and_discard_stale_completions() {
-        let mut st = UpdateState::default();
-        assert_eq!(
-            st.request_channel_switch(ReleaseChannel::Beta),
-            Some((1, ReleaseChannel::Beta))
-        );
-        // Rapid second switch while Beta persistence is in flight queues Stable instead of racing.
-        assert_eq!(st.request_channel_switch(ReleaseChannel::Stable), None);
-        assert_eq!(st.channel, ReleaseChannel::Stable);
-        assert_eq!(st.pending_channel, Some(ReleaseChannel::Stable));
-
-        // When Beta persistence finishes, it must NOT overwrite channel to Beta; it returns Stable next.
-        let beta_rep = ChannelReport {
-            channel: "beta".into(),
-            binary_version: Some("0.1.13-beta.1".into()),
-            switch_pending: false,
-        };
-        assert_eq!(
-            st.finish_channel_switch(1, Ok(beta_rep)),
-            Ok(Some((2, ReleaseChannel::Stable)))
-        );
-        assert_eq!(st.channel, ReleaseChannel::Stable);
-        assert!(st.channel_switching);
-
-        // When Stable persistence completes, switching finishes cleanly on Stable.
-        let stable_rep = ChannelReport {
-            channel: "stable".into(),
-            binary_version: Some("0.1.12".into()),
-            switch_pending: false,
-        };
-        assert_eq!(st.finish_channel_switch(2, Ok(stable_rep)), Ok(None));
-        assert_eq!(st.channel, ReleaseChannel::Stable);
-        assert!(!st.channel_switching);
     }
 }

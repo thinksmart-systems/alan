@@ -96,6 +96,18 @@ impl Desktop {
             .with(|b| b.tiles.iter().any(|t| &t.target == target))
     }
 
+    pub(crate) fn has_unsent_drafts(&self) -> bool {
+        let saved = self.drafts.with(|m| {
+            m.values()
+                .any(|d| !d.text.trim().is_empty() || !d.mounts.is_empty())
+        });
+        let parked = self.parked.with(|m| m.values().any(|q| !q.is_empty()));
+        let blank = self
+            .blank_text
+            .with(|m| m.values().any(|s| !s.trim().is_empty()));
+        saved || parked || blank
+    }
+
     fn park(&self, target: Target, draft: Draft) {
         if !draft.text.is_empty() || !draft.mounts.is_empty() {
             self.parked

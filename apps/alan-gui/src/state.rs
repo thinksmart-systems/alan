@@ -387,6 +387,8 @@ pub struct Store {
     pub(crate) memory_briefs_presented: Stored<HashMap<String, String>>,
     pub cli_busy: Signal<bool>,
     pub update: Signal<crate::update::UpdateState>,
+    pub update_modal_open: Signal<bool>,
+    pub(crate) idle_update_timer: Stored<(u64, bool)>,
     pub default_mode: Signal<LaunchMode>,
     pub default_posture: Signal<Posture>,
     pub reopen_on_launch: Signal<bool>,
@@ -396,6 +398,7 @@ pub struct Store {
     pub(crate) quit_snapshot_slots: Stored<crate::session_restore::QuitSnapshotTracker>,
     pub mcp_json_draft: Signal<String>,
     pub mcp_allow_net: Signal<bool>,
+    pub custom_endpoint_form_open: Signal<bool>,
     pub memory_domain: Signal<String>,
     pub memory_query: Signal<String>,
     bridge: Stored<Option<Bridge>>,
@@ -475,6 +478,8 @@ impl Store {
             memory_briefs_presented: stored(HashMap::new()),
             cli_busy: signal(false),
             update: signal(crate::update::UpdateState::default()),
+            update_modal_open: signal(false),
+            idle_update_timer: stored((0, false)),
             default_mode: signal(LaunchMode::default()),
             default_posture: signal(Posture::Governed),
             reopen_on_launch: signal(true),
@@ -484,6 +489,7 @@ impl Store {
             quit_snapshot_slots: stored(crate::session_restore::QuitSnapshotTracker::default()),
             mcp_json_draft: signal(String::new()),
             mcp_allow_net: signal(false),
+            custom_endpoint_form_open: signal(false),
             memory_domain: signal("all".to_string()),
             memory_query: signal(String::new()),
             bridge: stored(None),
@@ -525,15 +531,24 @@ impl Store {
         }
     }
 
+    pub(crate) fn has_queued_start_prompts(&self) -> bool {
+        self.pending_start_prompts.with(|m| !m.is_empty())
+            || self.awaiting_root.with(|m| !m.is_empty())
+    }
+
     pub fn persist_prefs(&self) {
         let selected = self.selected_project.get_untracked();
         self.last_saved_project.set(selected.clone());
+        let update_policy = self
+            .update
+            .with_untracked(|st| st.policy.as_str().to_string());
         crate::prefs::save(&crate::prefs::GuiPrefs {
             last_project_key: selected,
             theme: Some(self.theme.get_untracked().to_wire().to_string()),
             default_mode: Some(self.default_mode.get_untracked().to_wire().to_string()),
             default_posture: Some(self.default_posture.get_untracked().to_wire().to_string()),
             reopen_on_launch: self.reopen_on_launch.get_untracked(),
+            update_policy: Some(update_policy),
         });
     }
 

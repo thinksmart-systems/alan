@@ -218,13 +218,25 @@ pub(super) fn update_pill(store: Store) -> View {
                 .px(px(8.))
                 .justify_center()
                 .hover(|s| s.bg(hexa(0xffffff20)))
-                .tooltip(super::hint(move || store.update.with(|st| st.subtitle())))
+                .tooltip(super::hint(move || store.update_pill_tooltip()))
                 .on_press(move || {
-                    let applied = store
-                        .update
-                        .with_untracked(|st| st.applied_version.is_some());
-                    if applied {
-                        store.restart_after_update();
+                    let (applied, applying, deferred, has_notice) =
+                        store.update.with_untracked(|st| {
+                            (
+                                st.applied_version.is_some(),
+                                st.applying,
+                                st.is_deferred_update(),
+                                st.notice.is_some(),
+                            )
+                        });
+                    if applying {
+                        store.open_settings_tab(crate::state::SettingsTab::General);
+                    } else if deferred {
+                        store.open_update_modal();
+                    } else if applied {
+                        store.request_update_restart();
+                    } else if has_notice && !untracked(|| crate::update::is_globally_idle(store)) {
+                        store.open_update_modal();
                     } else {
                         store.open_settings_tab(crate::state::SettingsTab::General);
                     }
@@ -233,11 +245,19 @@ pub(super) fn update_pill(store: Store) -> View {
                     move || {
                         store.update.with(|st| {
                             if let Some(ver) = &st.applied_version {
-                                format!("↻  Restart v{ver}")
+                                if st.pending_auto_restart {
+                                    format!("⏳ Update v{ver} when idle")
+                                } else {
+                                    format!("↻  Restart v{ver}")
+                                }
                             } else if st.applying {
                                 "↓  Updating…".into()
                             } else if let Some(n) = &st.notice {
-                                format!("↑  Update v{}", n.latest_version)
+                                if st.is_deferred_update() {
+                                    format!("⏳ Update v{} when idle", n.latest_version)
+                                } else {
+                                    format!("↑  Update v{}", n.latest_version)
+                                }
                             } else {
                                 String::new()
                             }
@@ -246,7 +266,9 @@ pub(super) fn update_pill(store: Store) -> View {
                     ts::BODY,
                     19.,
                     move || {
-                        let ready = store.update.with(|st| st.applied_version.is_some());
+                        let ready = store
+                            .update
+                            .with(|st| st.applied_version.is_some() && !st.pending_auto_restart);
                         hex(if ready { 0x9ef0b8 } else { 0xfff1ac })
                     },
                 ))

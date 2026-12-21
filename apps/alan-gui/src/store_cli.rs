@@ -421,8 +421,15 @@ impl Store {
         });
     }
 
+    pub(crate) fn clear_mcp_draft_if_unchanged(&self, submitted: &str) {
+        if self.mcp_json_draft.with_untracked(|cur| cur == submitted) {
+            self.mcp_json_draft.set(String::new());
+        }
+    }
+
     pub fn install_mcp_json(&self, raw: String, allow_stdio_network: bool) {
         let store = *self;
+        let submitted = raw.clone();
         store.cli_busy.set(true);
         Owner::detached().run(move || {
             drop(spawn(async move {
@@ -431,6 +438,7 @@ impl Store {
                 store.cli_busy.set(false);
                 match res {
                     Ok(Ok(ids)) => {
+                        store.clear_mcp_draft_if_unchanged(&submitted);
                         store
                             .toast
                             .set(Some((format!("Installed MCP: {}", ids.join(", ")), true)));
