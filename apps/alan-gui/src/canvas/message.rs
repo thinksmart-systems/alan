@@ -1,101 +1,110 @@
 use super::*;
+use alan_agent_protocol::InputSource;
+
+fn author(label: &'static str, color: fn() -> Hsla) -> Text {
+    small(label)
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color)
+}
+
+pub(super) fn reply(content: impl Fn() -> String + 'static, streaming: bool) -> View {
+    column()
+        .gap(px(2.))
+        .px(px(13.))
+        .child(author("Alan", ink::accent))
+        .child(
+            text_view()
+                .markdown(move || Some(SharedString::from(content())))
+                .text_size(px(ts::READING))
+                .line_height(px(21.))
+                .options(MarkdownOptions {
+                    streaming,
+                    ..Default::default()
+                })
+                .selectable(true),
+        )
+}
+
+fn prompt(text: String, command: bool) -> Text {
+    body(text)
+        .font_family(if command { MONO } else { "system-ui" })
+        .text_size(px(ts::READING))
+        .line_height(px(21.))
+        .selectable(true)
+}
+
+pub(super) fn outgoing(text: String, pending: Option<&'static str>) -> View {
+    let command = text.starts_with('!');
+    let mut block = column().items_end().pl(px(44.)).gap(px(2.)).child(
+        view()
+            .min_w(px(0.))
+            .px(px(13.))
+            .py(px(6.))
+            .bg(ink::accent_wash)
+            .child(prompt(text, command)),
+    );
+    if let Some(status) = pending {
+        block = block.child(caption(status));
+    }
+    block
+}
 
 pub(crate) fn message_row(message: Message, owner: Option<Store>) -> View {
-    let by = |label, filled| {
-        row()
-            .gap(px(8.))
-            .child(
-                view()
-                    .w(px(10.))
-                    .h(px(10.))
-                    .border_2()
-                    .border_color(ink::accent)
-                    .bg(if filled { ink::accent() } else { ink::clear() }),
-            )
-            .child(body(label).font_weight(FontWeight::SEMIBOLD))
+    if message.role == Role::Assistant {
+        return reply(move || message.text.clone(), false);
+    }
+    let command = message.role == Role::Command;
+    let text = if command && message.command_id.is_some() {
+        format!("!{}", message.text)
+    } else {
+        message.text
     };
-    let mut turn = column().gap(px(7.));
-    match message.role {
-        Role::Assistant => turn.child(by("Alan", true)).child(
-            text_view()
-                .markdown(Some(SharedString::from(message.text)))
-                .text_size(px(ts::READING))
-                .line_height(px(23.56))
-                .letter_spacing(px(-0.13))
-                .selectable(true),
+    let mut turn = match message.source {
+        Some(InputSource::Desktop) => outgoing(text, None),
+        Some(InputSource::ExternalAgent) => column().items_start().pr(px(44.)).child(
+            column()
+                .gap(px(2.))
+                .px(px(13.))
+                .py(px(6.))
+                .bg(ink::run_wash)
+                .child(author("External agent", ink::run))
+                .child(prompt(text, command)),
         ),
-        Role::User => turn.child(by("You", false)).child(
-            body(message.text)
-                .text_size(px(ts::DISPLAY))
-                .font_weight(FontWeight(575))
-                .line_height(px(26.6))
-                .letter_spacing(px(-0.42))
-                .selectable(true),
-        ),
-        Role::Command => {
-            let command = if message.command_id.is_some() {
-                format!("!{}", message.text)
-            } else {
-                message.text.clone()
-            };
-            turn = turn.child(by("You", false)).child(
-                mono(command)
-                    .text_size(px(ts::CODE))
-                    .line_height(px(22.4))
-                    .selectable(true),
+        None => column()
+            .gap(px(2.))
+            .px(px(13.))
+            .child(author("Input", ink::muted))
+            .child(prompt(text, command)),
+    };
+    if let Some((_, code, output)) = message.output {
+        turn = column()
+            .gap(px(8.))
+            .child(turn)
+            .child(row().gap(px(9.)).child(author("Shell", ink::muted)).child(
+                small(format!("Exit {code}")).text_color(if code == 0 {
+                    ink::run
+                } else {
+                    ink::danger
+                }),
+            ))
+            .child(
+                column().p(px(12.)).bg(ink::well).child(
+                    mono(output.trim_end_matches('\n').to_owned())
+                        .text_size(px(ts::CODE))
+                        .line_height(px(21.))
+                        .selectable(true),
+                ),
             );
-            if let Some((_, code, output)) = message.output {
-                turn = turn
-                    .child(view().mt(px(13.)).child(by("Shell", false)))
-                    .child(
-                        column()
-                            .gap(px(0.))
-                            .p(px(16.))
-                            .bg(ink::well)
-                            .child(
-                                mono(format!("$ {}", message.text))
-                                    .text_size(px(ts::CODE))
-                                    .line_height(px(22.4))
-                                    .selectable(true),
-                            )
-                            .child(
-                                mono(output.trim_end_matches('\n').to_owned())
-                                    .text_size(px(ts::CODE))
-                                    .line_height(px(22.4))
-                                    .selectable(true),
-                            ),
-                    )
-                    .child(
-                        text(format!(
-                            "{}   Exit {code}",
-                            if code == 0 { "✓" } else { "×" }
-                        ))
-                        .text_size(px(ts::PATH))
-                        .text_color(if code == 0 {
-                            ink::run()
-                        } else {
-                            ink::danger()
-                        }),
-                    );
-                if let Some(store) = owner {
-                    turn = turn.child(
-                        row().child(
-                            view()
-                                .cursor_pointer()
-                                .py(px(6.))
-                                .on_press(move || store.browse_active("/mnt"))
-                                .child(
-                                    text("Browse mounted files  ↗")
-                                        .text_size(px(ts::CODE))
-                                        .text_color(ink::accent),
-                                ),
-                        ),
-                    );
-                }
-            }
-            turn
+        if let Some(store) = owner {
+            turn = turn.child(row().child(button_sized(
+                "Browse mounted files ↗",
+                Tone::Quiet,
+                BtnSize::Sm,
+                move || store.browse_active("/mnt"),
+            )));
         }
     }
+    turn
 }
 
 pub(crate) fn usage_readout(i: &Instance) -> Option<String> {

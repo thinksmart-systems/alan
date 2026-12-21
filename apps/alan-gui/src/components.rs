@@ -17,7 +17,7 @@ pub mod ts {
     pub const CAPTION: f32 = 11.0;
     pub const SMALL: f32 = 12.0;
     pub const PATH: f32 = 12.5;
-    pub const READING: f32 = 15.5;
+    pub const READING: f32 = 14.;
     pub const BODY: f32 = 13.0;
     pub const TITLE: f32 = 15.0;
     pub const CODE: f32 = 14.;
@@ -586,12 +586,16 @@ pub fn composer_frame() -> View {
         .bg(ink::card)
 }
 
+pub fn composer_text() -> View {
+    view().px(px(12.)).pt(px(9.)).pb(px(3.))
+}
+
 pub fn composer_tools() -> View {
     row()
-        .h(px(43.))
-        .pl(px(8.))
-        .pr(px(9.))
-        .pb(px(7.))
+        .h(px(40.))
+        .pl(px(4.))
+        .pr(px(7.))
+        .pb(px(6.))
         .gap(px(8.))
 }
 

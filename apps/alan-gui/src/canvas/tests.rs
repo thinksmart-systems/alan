@@ -73,6 +73,7 @@ fn bash_action(id: &str, status: &str, raw: &str) -> ActionReceipt {
 
 fn mk_msg(role: Role, text: &str) -> Message {
     Message {
+        source: None,
         command_id: None,
         output: None,
         role,
@@ -405,4 +406,26 @@ fn composer_slash_popover_escape_dismisses_without_interrupting_and_optimistic_m
         assert!(called.load(std::sync::atomic::Ordering::SeqCst));
         assert!(store.confirm_action.with_untracked(|o| o.is_none()));
     });
+}
+
+#[test]
+fn identical_inputs_keep_their_own_authors_even_after_control_changes() {
+    use alan_agent_protocol::InputSource::{Desktop, ExternalAgent};
+    let messages = crate::model::parse_tape(br#"{"kind":"message","role":"user","input_source":"external_agent","content":"same"}
+{"kind":"message","role":"user","input_source":"desktop","content":"same"}
+{"kind":"message","role":"user","input_source":"external_agent","input_intent":"command","content":"same"}
+{"kind":"message","role":"user","content":"same"}
+{"kind":"message","role":"user","input_source":"later","content":"same"}"#, 10);
+    assert_eq!(
+        messages.iter().map(|m| m.source).collect::<Vec<_>>(),
+        [
+            Some(ExternalAgent),
+            Some(Desktop),
+            Some(ExternalAgent),
+            None,
+            None
+        ]
+    );
+    assert_eq!(messages[2].role, Role::Command);
+    assert_ne!(content_hash(&messages[0]), content_hash(&messages[1]));
 }

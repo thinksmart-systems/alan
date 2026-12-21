@@ -292,7 +292,7 @@ pub fn reading(child: impl IntoElement) -> View {
         .flex()
         .flex_row()
         .justify_center()
-        .px(px(24.0))
+        .px(px(20.0))
         .child(
             view()
                 .flex_1()
@@ -378,7 +378,7 @@ fn stage_conversation(store: Store) -> View {
             .child(reading(
                 column()
                     .gap(px(16.0))
-                    .py(px(18.0))
+                    .py(px(12.0))
                     .child(when(
                         move || !has_focus() && has_project(),
                         move || project_launchpad(store),
@@ -782,8 +782,7 @@ fn transcript(store: Store) -> View {
             .unwrap_or_default()
     });
     column()
-        .gap(px(18.0))
-        .px(px(17.))
+        .gap(px(12.0))
         .child(when(
             move || {
                 messages.with(Vec::is_empty)
@@ -803,29 +802,12 @@ fn transcript(store: Store) -> View {
             |(id, label, _): &(String, &'static str, String)| (id.clone(), *label),
             |item, _| {
                 let (_, label, text) = item.get();
-                column()
-                    .gap(px(4.))
-                    .child(caption(label))
-                    .child(small(text))
+                message::outgoing(text, Some(label))
             },
         ))
         .child(when(
             move || store.focused_has_live(),
-            move || {
-                text_view()
-                    .markdown(move || {
-                        let live = store.focused_live();
-                        Some(SharedString::from(format!("{live} ▍")))
-                    })
-                    .text_size(px(ts::READING))
-                    .line_height(px(23.56))
-                    .letter_spacing(px(-0.13))
-                    .options(MarkdownOptions {
-                        streaming: true,
-                        ..Default::default()
-                    })
-                    .selectable(true)
-            },
+            move || message::reply(move || format!("{} ▍", store.focused_live()), true),
         ))
         .child(kept_work::receipts(store))
         .child(actions(store))

@@ -326,8 +326,7 @@ pub struct Store {
     pub(crate) receipts: Signal<Vec<crate::submissions::ChildReceipt>>,
     pub toast: Signal<Option<(String, bool)>>,
     pub viewport_notice: Signal<Option<String>>,
-    /// Progressive disclosure: Action receipts and request evidence.
-    pub actions_open: Signal<bool>,
+    /// Request evidence currently open in a decision panel.
     pub details_open: Signal<Option<String>>,
     /// Appearance preference (`System` follows macOS).
     pub theme: Signal<ThemeMode>,
@@ -439,7 +438,6 @@ impl Store {
             receipts: signal(Vec::new()),
             toast: signal(None),
             viewport_notice: signal(None),
-            actions_open: signal(false),
             details_open: signal(None),
             theme: signal(ThemeMode::System),
             window_width: signal(1280.0),

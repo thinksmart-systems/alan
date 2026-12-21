@@ -13,3 +13,29 @@ guide, take over and hand back the same Agent using the existing queue.
 - **WHEN** a user closes a view of a delegated Agent
 - **THEN** control and Host ownership remain unchanged
 - **AND** after owner exit the GUI cannot silently redirect an old command to another boot
+
+### Requirement: Attribute each message independently of current control
+Chat SHALL show the origin of each versioned desktop or delegated input from
+the committed message. The Host SHALL override any origin claimed by a delegated
+writer. Display provenance MUST NOT grant authority or change the model role.
+Alan replies and ordinary prompts SHALL use regular body typography, including
+during streaming. Shell commands SHALL retain monospace styling.
+
+#### Scenario: Guidance between two external submissions
+- **WHEN** an external agent submits work, the desktop user adds guidance and a queued external input runs after hand-back
+- **THEN** both external prompts carry a visible External agent label, the user's guidance is right-aligned and Alan replies have a separate byline
+- **AND** this distinction survives reattachment and restoration without inferring authorship from text or current control
+
+#### Scenario: Earlier records lack origin
+- **WHEN** a user-role message lacks a recognized origin
+- **THEN** Chat uses a neutral Input label without attributing it to the user or naming an external client
+
+#### Scenario: Read a short reply in a narrow tile
+- **WHEN** a turn has no selected delivery or observed check
+- **THEN** the reply appears once and Turn details reveals execution data on demand
+- **AND** Diff and supported receipt actions remain available without opening details
+- **AND** the control owner, handoff action and queue disclosure share a row when they fit
+
+#### Scenario: Review a confirmation in a narrow tile
+- **WHEN** the owner reviews a confirmation in Chat or the cross-project inspector
+- **THEN** the decision buttons wrap within the available width so that the rejection action remains visible and reachable

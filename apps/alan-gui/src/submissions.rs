@@ -335,7 +335,7 @@ fn summary(snap: &Snapshot, writes: &[InputWrite], live: bool) -> String {
         .iter()
         .filter(|id| !active || !mine().any(|w| w.steer && w.id == **id))
         .count();
-    let mut text = if active { "Current turn running" } else { "" }.to_owned();
+    let mut text = if active { "Running" } else { "" }.to_owned();
     if q.paused || q.deferred {
         if active {
             text.push_str(" · ");
@@ -363,7 +363,9 @@ pub(crate) fn status(store: Store) -> impl IntoElement {
     });
     let ready = move || store.with_focused(settled).unwrap_or(false);
     when(
-        move || !label.get().is_empty(),
+        move || {
+            !label.get().is_empty() || crate::desktop::delegation::control_item(store).is_some()
+        },
         move || {
             let expanded = signal(false);
             let entries = move || {
@@ -372,27 +374,32 @@ pub(crate) fn status(store: Store) -> impl IntoElement {
                     .unwrap_or_default()
             };
             column()
-                .gap(px(4.))
+                .gap(px(2.))
+                .child(hairline())
                 .child(
                     row()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(small(move || label.get()).flex_1().truncate())
-                        .child(button_sized(
+                        .gap(px(0.))
+                        .flex_wrap()
+                        .child(crate::desktop::delegation::control_row(store))
+                        .child(view().flex_1())
+                        .child(when(
+                            move || !label.get().is_empty(),
                             move || {
-                                if expanded.get() {
-                                    "Hide details"
-                                } else {
-                                    "Details"
-                                }
+                                row()
+                                    .h(px(28.))
+                                    .gap(px(4.))
+                                    .px(px(8.))
+                                    .hover(|s| s.bg(ink::hover()))
+                                    .cursor_pointer()
+                                    .tooltip(crate::desktop::hint("Queue details"))
+                                    .on_press(move || expanded.update(|v| *v = !*v))
+                                    .child(small(move || label.get()))
+                                    .child(dropdown_chevron(true))
                             },
-                            Tone::Quiet,
-                            BtnSize::Xs,
-                            move || expanded.set(!expanded.get_untracked()),
                         )),
                 )
                 .child(when(
-                    move || expanded.get(),
+                    move || expanded.get() && !label.get().is_empty(),
                     move || {
                         scroll()
                             .h(move || px((entries().len().min(4) * 21 + 6) as f32))
@@ -471,13 +478,10 @@ mod tests {
         snap.queue.active_submission_ids.push("current".into());
         assert_eq!(
             summary(&snap, &writes, true),
-            "Current turn running · Queue paused · 1 waiting"
+            "Running · Queue paused · 1 waiting"
         );
         writes[0].steer = true;
-        assert_eq!(
-            summary(&snap, &writes, true),
-            "Current turn running · Queue paused"
-        );
+        assert_eq!(summary(&snap, &writes, true), "Running · Queue paused");
         assert!(
             rows(&snap, &writes, true)
                 .join(" ")

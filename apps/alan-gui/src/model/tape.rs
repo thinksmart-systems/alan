@@ -18,6 +18,7 @@ pub enum Role {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Message {
+    pub source: Option<alan_agent_protocol::InputSource>,
     pub command_id: Option<String>,
     pub output: Option<(String, i32, String)>,
     pub role: Role,
@@ -202,29 +203,27 @@ pub(crate) fn tape_with_ids(bytes: &[u8], limit: usize) -> (Vec<Message>, Vec<St
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter(|v| v["kind"] == "message")
         .filter_map(|v| {
-            let content = v.get("content")?.as_str()?.to_string();
-            if content.trim().is_empty() {
-                return None;
-            }
+            let content = v["content"].as_str().filter(|s| !s.trim().is_empty())?;
             let role = match v.get("role")?.as_str()? {
                 "user" if v["input_intent"] == "command" => Role::Command,
                 "user" => Role::User,
                 "assistant" => Role::Assistant,
                 _ => return None,
             };
-            let submission = v["submission_id"].as_str();
-            if matches!(role, Role::User | Role::Command)
+            let submission = v["submission_id"].as_str().filter(|s| !s.is_empty());
+            if role != Role::Assistant
                 && let Some(id) = submission
             {
                 ids.push(id.to_owned());
             }
             Some(Message {
+                source: serde_json::from_value(v["input_source"].clone()).ok(),
                 command_id: submission
-                    .filter(|s| role == Role::Command && !s.is_empty())
+                    .filter(|_| role == Role::Command)
                     .map(str::to_owned),
                 output: None,
                 role,
-                text: content,
+                text: content.to_owned(),
             })
         })
         .collect();

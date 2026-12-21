@@ -53,6 +53,22 @@ pub(super) fn group_actions(actions: Vec<ActionReceipt>) -> Vec<ActionGroup> {
     groups
 }
 
+fn disclosure(
+    label: impl IntoReactive<SharedString>,
+    open: impl Fn() -> bool + 'static,
+    toggle: impl Fn() + 'static,
+) -> View {
+    row()
+        .h(px(28.))
+        .px(px(8.))
+        .gap(px(4.))
+        .cursor_pointer()
+        .hover(|s| s.bg(ink::hover()))
+        .on_press(toggle)
+        .child(small(label))
+        .child(caption(move || if open() { "▾" } else { "▸" }))
+}
+
 /// Adjacent read-only tool actions collapse into concise `Action Summary` disclosures.
 pub(super) fn actions(store: Store) -> View {
     let expanded_group = signal::<Option<String>>(None);
@@ -108,40 +124,15 @@ pub(super) fn actions(store: Store) -> View {
                         )
                     };
                     let items_for_list = g.items;
-                    let check_gid = gid.clone();
-                    let check_gid_arrow = gid;
-                    let is_open = move || {
-                        expanded_group.get().as_deref() == Some(check_gid.as_str())
-                            || (!is_ro && store.actions_open.get())
-                    };
-
+                    let is_open = move || expanded_group.get().as_deref() == Some(gid.as_str());
                     column()
                         .gap(px(4.0))
-                        .child(
-                            row()
-                                .gap(px(6.0))
-                                .cursor_pointer()
-                                .on_press(move || {
-                                    expanded_group.update(|cur| {
-                                        *cur = if cur.as_deref() == Some(toggle_gid.as_str()) {
-                                            None
-                                        } else {
-                                            Some(toggle_gid.clone())
-                                        };
-                                    });
-                                })
-                                .child(caption(move || {
-                                    if expanded_group.get().as_deref()
-                                        == Some(check_gid_arrow.as_str())
-                                        || (!is_ro && store.actions_open.get())
-                                    {
-                                        "▾"
-                                    } else {
-                                        "▸"
-                                    }
-                                }))
-                                .child(small(label)),
-                        )
+                        .child(row().child(disclosure(label, is_open.clone(), move || {
+                            expanded_group.update(|cur| {
+                                *cur =
+                                    (cur.as_ref() != Some(&toggle_gid)).then(|| toggle_gid.clone());
+                            });
+                        })))
                         .child(when(is_open, move || {
                             let mut inner = column().gap(px(4.0));
                             for a in &items_for_list {
@@ -277,7 +268,6 @@ pub(super) struct HandoffReceiptData {
     pub(super) source_key: String,
     pub(super) tape_hash: u64,
     pub(super) agent_path: String,
-    pub(super) verdict: String,
     pub(super) activity: Activity,
     pub(super) proofs: Vec<String>,
     pub(super) branch: Option<BranchInfo>,
@@ -303,18 +293,6 @@ pub(super) fn build_handoff_receipt(i: &Instance, has_live: bool) -> Option<Hand
         return None;
     }
     let primary_branch = crate::model::selected_candidate(&i.snap.branches).cloned();
-    let verdict = primary_branch
-        .as_ref()
-        .and_then(|b| b.summary.clone())
-        .or_else(|| {
-            i.snap
-                .messages
-                .iter()
-                .rev()
-                .find(|m| m.role == Role::Assistant)
-                .map(|m| preview(&m.text, 92))
-        })
-        .unwrap_or_else(|| "Turn activity".into());
     let proofs = collect_proof_chips(&i.snap.branches, &i.snap.actions);
     let cells = telemetry_cells(&i.snap.telemetry);
     let commands = i.snap.telemetry.executed_commands.clone();
@@ -327,7 +305,6 @@ pub(super) fn build_handoff_receipt(i: &Instance, has_live: bool) -> Option<Hand
         tape_hash: i.snap.tape_hash,
         source_key: i.key().to_string(),
         agent_path: i.agent_path(),
-        verdict,
         activity: i.snap.activity,
         proofs,
         branch: primary_branch,
@@ -358,48 +335,44 @@ pub(super) fn handoff_receipt(store: Store) -> View {
         handoff_receipt_key,
         move |item, _| {
             let HandoffReceiptData {
-                source_key,
-                agent_path,
-                tape_hash,
-                verdict,
-                activity,
-                proofs,
-                branch,
-                cells,
-                commands,
-                can_rollback,
-                ..
+                source_key, agent_path, tape_hash, can_rollback, branch, proofs, ..
             } = item.get();
-            let commands_open = signal(false);
+            let expanded = signal(branch.is_some() || !proofs.is_empty());
+            let details = when(move || expanded.get(), move || {
+                let HandoffReceiptData {
+                    activity, proofs, branch, cells, commands, ..
+                } = item.get();
+                let commands_open = signal(false);
 
-            let (status_led_color, status_label) = match activity {
-                Activity::Paused => (ink::wait(), "Paused"),
-                _ => (ink::run(), "Turn idle"),
-            };
+                let (status_led_color, status_label) = match activity {
+                    Activity::Paused => (ink::wait(), "Paused"),
+                    _ => (ink::run(), "Turn idle"),
+                };
 
-            let mut receipt = card().mt(px(12.)).p(px(16.)).gap(px(10.)).child(
-                row()
-                    .child(body(verdict).min_w(px(0.)).flex_1().truncate().font_weight(FontWeight::MEDIUM))
-                    .child(status_dot(7., move || status_led_color))
-                    .child(caption(status_label)),
-            );
+                let summary = branch.as_ref().map_or("No confirmed delivery", |b| {
+                    b.summary.as_deref().unwrap_or("Selected changes")
+                });
+                let mut receipt = card().mt(px(4.)).p(px(12.)).gap(px(6.)).child(
+                    row().gap(px(6.))
+                        .child(small(summary.to_owned()).min_w(px(0.)).flex_1().truncate())
+                        .child(status_dot(6., move || status_led_color))
+                        .child(caption(status_label)),
+                );
 
-            if !proofs.is_empty() {
-                let mut proof_row = row().gap(px(6.0));
-                for p in proofs {
-                    let label = if branch.is_some() {
-                        format!("✓ {p}")
-                    } else {
-                        format!("Local command · {p} · completed")
-                    };
-                    proof_row = proof_row.child(tag_toned(label, ink::run, ink::run_wash));
+                if !proofs.is_empty() {
+                    let mut proof_row = row().gap(px(6.0));
+                    for p in proofs {
+                        let label = if branch.is_some() {
+                            format!("✓ {p}")
+                        } else {
+                            format!("Local command · {p} · completed")
+                        };
+                        proof_row = proof_row.child(tag_toned(label, ink::run, ink::run_wash));
+                    }
+                    receipt = receipt.child(proof_row);
                 }
-                receipt = receipt.child(proof_row);
-            }
 
-            // Topology-agnostic Delivery Anchor
-            let anchor = match &branch {
-                Some(b) => {
+                if let Some(b) = &branch {
                     let mut anchor_row = row()
                         .gap(px(8.0))
                         .child(caption(format!("Selected · {}", b.delivery.label())))
@@ -422,64 +395,70 @@ pub(super) fn handoff_receipt(store: Store) -> View {
                             tag(label)
                         });
                     }
-                    anchor_row
+                    receipt = receipt.child(anchor_row);
                 }
-                None => row().gap(px(8.0)).child(caption("No confirmed delivery")),
-            };
-            receipt = receipt.child(anchor);
 
-            // Tabular Machine Telemetry Footer Strip
-            if !cells.is_empty() || !commands.is_empty() {
-                let mut strip = row()
-                    .gap(px(16.0))
-                    .flex_wrap();
-                for (k, v) in cells {
-                    strip = strip.child(
-                        row()
-                            .gap(px(4.0))
-                            .child(caption(k))
-                            .child(mono_small(v).text_color(ink::text)),
-                    );
+                // Tabular Machine Telemetry Footer Strip
+                if !cells.is_empty() || !commands.is_empty() {
+                    let mut strip = row()
+                        .gap(px(16.0))
+                        .flex_wrap();
+                    for (k, v) in cells {
+                        strip = strip.child(
+                            row()
+                                .gap(px(4.0))
+                                .child(caption(k))
+                                .child(mono_small(v).text_color(ink::text)),
+                        );
+                    }
+                    strip = strip.child(view().flex_1());
+                    if !commands.is_empty() {
+                        let cmd_count = commands.len();
+                        strip = strip.child(button_sized(
+                            move || {
+                                if commands_open.get() {
+                                    format!("Commands ({cmd_count}) ▾")
+                                } else {
+                                    format!("Commands ({cmd_count}) ▸")
+                                }
+                            },
+                            Tone::Quiet,
+                            BtnSize::Xs,
+                            move || commands_open.update(|v| *v = !*v),
+                        ));
+                    }
+                    receipt = receipt.child(hairline()).child(strip);
                 }
-                strip = strip.child(view().flex_1());
+
                 if !commands.is_empty() {
-                    let cmd_count = commands.len();
-                    strip = strip.child(button_sized(
+                    let cmd_list = commands;
+                    receipt = receipt.child(when(
+                        move || commands_open.get(),
                         move || {
-                            if commands_open.get() {
-                                format!("Commands ({cmd_count}) ▾")
-                            } else {
-                                format!("Commands ({cmd_count}) ▸")
+                            let mut box_col = column()
+                                .p(px(12.0))
+                                .gap(px(4.0))
+                                .rounded(px(R_SM))
+                                .bg(ink::well);
+                            for cmd in &cmd_list {
+                                box_col = box_col.child(mono_small(format!("$ {cmd}")));
                             }
+                            box_col
                         },
-                        Tone::Quiet,
-                        BtnSize::Xs,
-                        move || commands_open.update(|v| *v = !*v),
                     ));
                 }
-                receipt = receipt.child(hairline()).child(strip);
-            }
 
-            if !commands.is_empty() {
-                let cmd_list = commands;
-                receipt = receipt.child(when(
-                    move || commands_open.get(),
-                    move || {
-                        let mut box_col = column()
-                            .p(px(12.0))
-                            .gap(px(4.0))
-                            .rounded(px(R_SM))
-                            .bg(ink::well);
-                        for cmd in &cmd_list {
-                            box_col = box_col.child(mono_small(format!("$ {cmd}")));
-                        }
-                        box_col
-                    },
-                ));
-            }
+                receipt
+            });
 
+            // Quiet Secondary Actions: Diff | Rewind context | Open ↗
             let boot = source_key.clone();
-            let mut actions_row = row().justify_end().flex_wrap().gap(px(6.)).child(button_sized(
+            let mut actions_row = row().flex_wrap().gap(px(2.))
+                .child(disclosure("Turn details", move || expanded.get(), move || {
+                    expanded.update(|v| *v = !*v);
+                }))
+                .child(view().flex_1())
+                .child(button_sized(
                 "Diff",
                 Tone::Quiet,
                 BtnSize::Xs,
@@ -524,7 +503,7 @@ pub(super) fn handoff_receipt(store: Store) -> View {
             };
             actions_row = actions_row.child(open_editor_btn);
 
-            receipt.child(hairline()).child(actions_row)
+            column().gap(px(2.)).child(details).child(actions_row)
         },
     ))
 }
