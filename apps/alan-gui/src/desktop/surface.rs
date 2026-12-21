@@ -114,6 +114,7 @@ pub(super) fn topic(store: Store, t: &Target) -> String {
         Target::Project(_) => "Project".into(),
         Target::Blank(_) => "Draft".into(),
         Target::RestoringSlot(_) => "Restoring".into(),
+        Target::Welcome => "Welcome".into(),
         Target::Settings => "Settings".into(),
         Target::Home => "Desktop".into(),
     }
@@ -211,9 +212,9 @@ fn tag(store: Store, id: Id) -> View {
     let initial = target(store, id);
     let blank = matches!(initial, Target::Blank(_));
     let ns = matches!(initial, Target::Namespace(_));
-    let is_settings = matches!(initial, Target::Settings);
+    let standalone = matches!(initial, Target::Settings | Target::Welcome);
     let diff = matches!(initial, Target::Diff(_));
-    let is_agent_like = !blank && !ns && !is_settings && !diff;
+    let is_agent_like = !blank && !ns && !standalone && !diff;
 
     // Measure the two intrinsic groups without the flexible space between them.
     // Their size must not depend on the tile width, or reflow can feed back.
@@ -287,7 +288,7 @@ fn tag(store: Store, id: Id) -> View {
                 ),
         )
         .child(when(
-            move || !is_settings && !diff,
+            move || !standalone && !diff,
             || view().w(px(1.)).h(px(14.)).bg(ink::line_strong),
         ));
     if blank {
@@ -516,6 +517,8 @@ fn tile(store: Store, id: Id) -> View {
         content = content.child(crate::changes_view::render(store, id, key));
     } else if let Target::Namespace(key) = target(store, id) {
         content = content.child(namespace::render(store, id, key));
+    } else if target(store, id) == Target::Welcome {
+        content = content.child(super::welcome::render(store, id));
     } else if target(store, id) == Target::Settings {
         content = content.child(
             view()

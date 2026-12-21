@@ -7,6 +7,7 @@ mod layout;
 mod menu;
 mod namespace;
 mod surface;
+mod welcome;
 use crate::model::MountChip;
 use crate::state::{Instance, StageTab, Store};
 pub(crate) use layout::Target;
@@ -233,7 +234,7 @@ pub(crate) fn install(store: Store) {
         d.board.update(|b| {
             if let Some(tile) = b.active.and_then(|id| b.tile(id))
                 && (tile.target == next
-                    || (next == Target::Home && matches!(tile.target, Target::Blank(_)))
+                    || (next == Target::Home && matches!(tile.target, Target::Blank(_) | Target::Welcome))
                     || matches!(&tile.target, Target::Namespace(k) | Target::Diff(k) if Some(k.as_str()) == next.boot()))
             {
                 return;
@@ -292,6 +293,7 @@ impl Store {
                 Target::Project(project) => {
                     json!({"kind":"project","tile_id":id,"project_key":project})
                 }
+                Target::Welcome => json!({"kind":"welcome","tile_id":id}),
                 Target::Settings => json!({"kind":"settings","tile_id":id}),
                 Target::Diff(boot) => json!({"kind":"diff","tile_id":id,"boot_id":boot,
                     "path":"/mnt/branch","file":tile.diff_file}),
@@ -413,6 +415,7 @@ impl Store {
                             | Target::Diff(_)
                             | Target::Blank(_)
                             | Target::Settings
+                            | Target::Welcome
                     )
                 )
         })
@@ -565,7 +568,7 @@ impl Store {
             self.settings_open.set(is_settings);
         }
         match target {
-            Some(Target::Settings) => {}
+            Some(Target::Settings | Target::Welcome) => {}
             Some(Target::Agent(key, path)) => {
                 if path == "/agent/root" {
                     self.select_instance(&key);
@@ -619,6 +622,14 @@ impl Store {
         }
     }
     fn close_view(&self, id: Id) {
+        if self
+            .desktop
+            .board
+            .with_untracked(|b| b.tile(id).is_some_and(|t| t.target == Target::Welcome))
+        {
+            self.finish_welcome();
+            return;
+        }
         if self
             .desktop
             .blank_text

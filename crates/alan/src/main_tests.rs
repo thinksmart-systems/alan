@@ -180,16 +180,19 @@ fn login_subcommand_and_no_auto_mount_flag_parse_cleanly() {
         Some(Commands::Login {
             provider: Some(_),
             no_browser: true,
+            no_default: false,
             profile: None,
             account: None,
         })
     ));
 
-    let chatgpt = Cli::try_parse_from(["alan", "login", "chatgpt", "--no-browser"]).unwrap();
+    let chatgpt =
+        Cli::try_parse_from(["alan", "login", "chatgpt", "--no-browser", "--no-default"]).unwrap();
     assert!(matches!(
         chatgpt.command,
         Some(Commands::Login {
             no_browser: true,
+            no_default: true,
             ..
         })
     ));

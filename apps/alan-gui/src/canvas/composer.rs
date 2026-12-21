@@ -729,7 +729,11 @@ pub(super) fn composer(store: Store) -> View {
                         .child(view().flex_1())
                         .child(when(
                             move || !running.get() || store.draft.with(|s| s.trim().is_empty()),
-                            move || model_tool(store, is_cmd, true),
+                            move || {
+                                model_tool(store, is_cmd, true, move || {
+                                    store.open_settings_tab(crate::state::SettingsTab::Routing)
+                                })
+                            },
                         ))
                         .child(view().flex_shrink_0().child(each(
                             move || {

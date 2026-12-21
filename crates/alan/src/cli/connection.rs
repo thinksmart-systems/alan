@@ -819,7 +819,10 @@ pub async fn run_connection_default_clear() -> Result<()> {
     Ok(())
 }
 
-async fn write_default_command(stores: &ConnectionStores, profile: Option<&str>) -> Result<()> {
+pub(super) async fn write_default_command(
+    stores: &ConnectionStores,
+    profile: Option<&str>,
+) -> Result<()> {
     let command = match profile {
         Some(profile_id) => serde_json::json!({"op": "set_default", "profile_id": profile_id}),
         None => serde_json::json!({"op": "clear_default"}),

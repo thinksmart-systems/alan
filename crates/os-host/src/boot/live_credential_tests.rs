@@ -502,7 +502,7 @@ async fn live_secret_provider_forwards_model_catalog_for_openrouter() {
         let mut reader = BufReader::new(socket);
         let mut request_line = String::new();
         reader.read_line(&mut request_line).await.unwrap();
-        assert!(request_line.starts_with("GET /v1/models "));
+        assert!(request_line.starts_with("GET /v1/models/user?sort=newest "));
         let mut headers = String::new();
         loop {
             let mut line = String::new();
@@ -517,7 +517,10 @@ async fn live_secret_provider_forwards_model_catalog_for_openrouter() {
                 .to_ascii_lowercase()
                 .contains("authorization: bearer or-secret")
         );
-        let body = r#"{"data":[{"id":"moonshotai/kimi-k2.6","context_length":1048576}]}"#;
+        let body = r#"{"data":[
+            {"id":"example/text-only","context_length":8192,"supported_parameters":[]},
+            {"id":"moonshotai/kimi-k2.6","context_length":1048576,"supported_parameters":["tools"]}
+        ]}"#;
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),

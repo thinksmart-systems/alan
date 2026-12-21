@@ -66,7 +66,8 @@ impl OpenRouterClient {
         tokio::time::timeout(CATALOG_TIMEOUT, async {
             let request = self
                 .http_client
-                .get(format!("{}/models", self.base_url))
+                .get(format!("{}/models/user", self.base_url))
+                .query(&[("sort", "newest")])
                 .bearer_auth(&self.api_key);
             let mut response = self
                 .apply_app_headers(request)?
@@ -199,7 +200,7 @@ fn serves_text_chat(model: &CatalogModel) -> bool {
         .as_ref()
         .and_then(|architecture| architecture.output_modalities.as_ref())
         .is_none_or(|modalities| modalities.iter().any(|modality| modality == "text"));
-    chat_endpoint && text_output
+    chat_endpoint && text_output && model.supported_parameters.iter().any(|p| p == "tools")
 }
 
 fn valid_slug(slug: &str) -> bool {

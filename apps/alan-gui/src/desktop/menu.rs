@@ -75,6 +75,9 @@ pub(crate) fn menu(store: Store, name: &'static str) -> View {
                 }))
                 .child(divider_h())
                 .child(item("Cycle appearance", "⇧⌘L", |s| s.cycle_theme()))
+                .child(item("Welcome to Alan", "", |s| {
+                    s.open_tile(Target::Welcome, false)
+                }))
                 .child(item("Check for Updates", "", |s| {
                     s.open_settings_tab(crate::state::SettingsTab::General);
                     s.start_update_check(true);
