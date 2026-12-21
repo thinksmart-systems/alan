@@ -12,6 +12,7 @@ async fn durable_pending_input_recovery_preserves_order_and_pause_without_dispat
     let inputs: Vec<_> = ["completed", "unknown", "pending-first", "pending-second"]
         .into_iter()
         .map(|id| Submission {
+            input_source: None,
             id: id.into(),
             intent: alan_agent_protocol::InputIntent::Command,
             op: Op::Input {
@@ -333,6 +334,7 @@ fn test_load_from_rollout_does_not_count_runtime_confirmation_control_messages_a
                 content: Some("run task".to_string()),
                 tool_name: None,
                 message: Some(Message::User {
+ input_source: None,
  input_intent:None,
                     parts: vec![ContentPart::text("run task")],
                 }),
@@ -345,6 +347,7 @@ fn test_load_from_rollout_does_not_count_runtime_confirmation_control_messages_a
                 ),
                 tool_name: None,
                 message: Some(Message::User {
+ input_source: None,
  input_intent:None,
                     parts: vec![ContentPart::structured(serde_json::json!({
                         "checkpoint_id": "tool_escalation_call-1",
@@ -464,6 +467,7 @@ fn test_load_from_rollout_excludes_current_runtime_control_from_turn_ordinal() {
                 ),
                 tool_name: None,
                 message: Some(Message::User {
+ input_source: None,
  input_intent:None,
                     parts: vec![ContentPart::structured(serde_json::json!({
                         "checkpoint_id": "tool_escalation_call-11",
@@ -527,6 +531,7 @@ fn test_load_from_rollout_counts_user_payloads_without_internal_control_marker()
                 ),
                 tool_name: None,
                 message: Some(Message::User {
+ input_source: None,
  input_intent:None,
                     parts: vec![ContentPart::structured(serde_json::json!({
                         "checkpoint_id": "custom-id",

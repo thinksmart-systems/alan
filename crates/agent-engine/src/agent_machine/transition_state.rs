@@ -86,6 +86,7 @@ pub(crate) enum DeferredRuntimeAction {
 pub(super) struct MachineTransitionState {
     /// Identifier of the submission currently accepted by this Machine.
     current_submission_id: Option<String>,
+    pub(super) input_source: Option<alan_agent_protocol::InputSource>,
     related_submission_ids: Vec<String>,
     /// Cancellation performed by the transition, independent of later control signals.
     submission_cancelled: bool,
@@ -133,6 +134,7 @@ const GUARDIAN_MAX_DENIALS_IN_WINDOW: usize = 10;
 
 impl AgentMachine {
     pub(crate) fn accept_submission(&mut self, submission_id: impl Into<String>) {
+        self.transition_state.input_source = None;
         self.transition_state.current_submission_id = Some(submission_id.into());
         self.transition_state.submission_cancelled = false;
         self.input_queue()
@@ -143,10 +145,16 @@ impl AgentMachine {
         self.sync_active_submission_ids();
     }
 
+    pub(crate) fn accept_input(&mut self, input: &alan_agent_protocol::Submission) {
+        self.accept_submission(input.id.clone());
+        self.transition_state.input_source = input.input_source;
+    }
+
     pub(crate) fn finish_submission(&mut self) {
         if self.has_pending_interaction() {
             return;
         }
+        self.transition_state.input_source = None;
         self.transition_state.current_submission_id = None;
         self.transition_state.submission_cancelled = false;
         self.input_queue()
@@ -179,12 +187,21 @@ impl AgentMachine {
         self.transition_state.submission_cancelled
     }
 
+    pub(crate) fn input_source(&self) -> Option<alan_agent_protocol::InputSource> {
+        self.transition_state.input_source
+    }
+
     pub(crate) fn current_submission_id(&self) -> Option<&str> {
         self.transition_state.current_submission_id.as_deref()
     }
 
     /// Steering joins the active work; the eventual answer belongs to every participant.
-    pub(crate) fn accept_steering_submission(&mut self, submission_id: String) {
+    pub(crate) fn accept_steering_submission(
+        &mut self,
+        submission_id: String,
+        source: Option<alan_agent_protocol::InputSource>,
+    ) {
+        self.transition_state.input_source = source;
         if let Some(previous) = self
             .transition_state
             .current_submission_id
@@ -288,6 +305,7 @@ impl AgentMachine {
     pub(crate) fn reset_session_transition_state(&mut self) {
         self.reset_turn();
         self.clear_plan_snapshot();
+        self.transition_state.input_source = None;
         self.transition_state.current_submission_id = None;
         self.transition_state.related_submission_ids.clear();
         self.transition_state.submission_cancelled = false;

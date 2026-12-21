@@ -71,4 +71,4 @@ pub use ui_surface::{
 
 pub use new_agent::{NewAgentRequest, PromoteAgentRequest, ResumeWorkRequest};
 pub use owner_work::{OwnerCandidate, OwnerSourceRange, OwnerWorkControl, OwnerWorkRequest};
-pub use user_input::{InputIntent, UserInputRecord, parse_input_prefix};
+pub use user_input::{InputIntent, InputSource, UserInputRecord, parse_input_prefix};

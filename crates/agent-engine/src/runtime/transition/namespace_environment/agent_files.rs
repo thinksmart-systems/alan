@@ -118,6 +118,7 @@ impl NamespaceAgentFiles {
                 .then(|| ContentPart::text(record.body));
             let parts = text_part.into_iter().chain(record.parts).collect();
             return Ok(Submission {
+                input_source: record.input_source,
                 id: record.submission_id,
                 intent: record.intent,
                 op: Op::Input {

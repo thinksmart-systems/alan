@@ -381,7 +381,15 @@ impl FileServer for AgentRootView {
         {
             let _commit = agent.commit.lock().await;
             let written = if self.writable(&entry).await {
-                self.root.write(entry.inner_fid, 0, data).await
+                if matches!(&entry.target, ResolvedTarget::AgentSurface { names, .. } | ResolvedTarget::ProcSurface { names, .. } if names == &["io", "input"])
+                {
+                    match delegation::external_input(data) {
+                        Ok(bytes) => self.root.write(entry.inner_fid, 0, &bytes).await,
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    self.root.write(entry.inner_fid, 0, data).await
+                }
             } else {
                 Err(ErrorCode::NoAccess)
             };

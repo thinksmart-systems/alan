@@ -107,6 +107,7 @@ mod tests {
         };
         append(&Message::User {
             parts: vec![ContentPart::text("allow_session")],
+            input_source: None,
             input_intent: None,
         });
         append(&Message::Assistant {

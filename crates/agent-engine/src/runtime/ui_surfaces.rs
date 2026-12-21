@@ -544,7 +544,7 @@ mod tests {
         let (environment, shell) = agent_files();
         let mut machine = crate::agent_machine::AgentMachine::new();
         machine.accept_submission("original");
-        machine.accept_steering_submission("steering".into());
+        machine.accept_steering_submission("steering".into(), None);
         paused(&environment, Some(&machine)).await.unwrap();
         heartbeat(&environment).await.unwrap();
         let activity = environment.read_ui_activity_snapshot().await.unwrap();

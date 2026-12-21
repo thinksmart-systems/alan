@@ -56,7 +56,7 @@ pub(crate) fn advance_accepted_submission<'a>(
     {
         // Publish identity synchronously, before the Process can select a control
         // ahead of the returned future's first poll. Transition ownership stays here.
-        state.machine.accept_submission(submission.id.clone());
+        state.machine.accept_input(&submission);
         match &submission.op {
             Op::Turn { context, .. } => {
                 state.machine.set_active_turn_response_schema(
@@ -424,11 +424,12 @@ where
             Op::Input {
                 mode: InputMode::Steer,
                 ..
-            } => state
-                .machine
-                .accept_steering_submission(next_submission.id.clone()),
+            } => state.machine.accept_steering_submission(
+                next_submission.id.clone(),
+                next_submission.input_source,
+            ),
             Op::Resume { .. } => {}
-            _ => state.machine.accept_submission(next_submission.id.clone()),
+            _ => state.machine.accept_input(&next_submission),
         }
         Box::pin(handle_submission_with_cancel_and_steering(
             state,

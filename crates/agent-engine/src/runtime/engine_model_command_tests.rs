@@ -43,6 +43,7 @@ async fn command_skips_capture_clears_active_and_generation_stays_closed() {
     let mut queues = queues;
     queues.environment = Some(env.clone());
     let command = Submission {
+        input_source: None,
         id: "direct-command".into(),
         intent: alan_agent_protocol::InputIntent::Command,
         op: Op::Input {

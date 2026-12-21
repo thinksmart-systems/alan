@@ -79,6 +79,7 @@ async fn explicit_command_execution_and_approval_do_not_generate_agent_turns() {
         handle_submission_with_cancel(
             &mut state,
             Submission {
+                input_source: None,
                 id: id.clone(),
                 intent: InputIntent::Command,
                 op: Op::Input {
@@ -123,6 +124,7 @@ async fn explicit_command_execution_and_approval_do_not_generate_agent_turns() {
             let error = handle_submission_with_cancel(
                 &mut state,
                 Submission {
+                    input_source: None,
                     id: second_id,
                     intent: InputIntent::Command,
                     op: Op::Input {
@@ -249,6 +251,7 @@ async fn cancelled_explicit_command_has_failed_action_without_execution_or_gener
     handle_submission_with_cancel(
         &mut state,
         Submission {
+            input_source: None,
             id: id.clone(),
             intent: alan_agent_protocol::InputIntent::Command,
             op: Op::Input {
@@ -297,6 +300,7 @@ async fn interrupt_while_command_awaits_approval_publishes_correlated_failure() 
             .await;
     let id = uuid::Uuid::new_v4().to_string();
     let submission = Submission {
+        input_source: None,
         id: id.clone(),
         intent: alan_agent_protocol::InputIntent::Command,
         op: Op::Input {

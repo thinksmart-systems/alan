@@ -683,6 +683,7 @@ async fn cancelling_a_budget_wait_does_not_restore_it_or_block_new_work() {
     crate::runtime::transition::handle_submission_with_cancel(
         &mut source,
         alan_agent_protocol::Submission {
+            input_source: None,
             id: "cancel-budget".into(),
             intent: alan_agent_protocol::InputIntent::ForceAgent,
             op: Op::Interrupt,

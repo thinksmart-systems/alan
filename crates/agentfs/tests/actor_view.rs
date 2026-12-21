@@ -884,6 +884,16 @@ async fn delegation_checks_connection_process_and_grant_at_commit() {
     assert!(owner.cat(&response).await.unwrap().is_empty());
     delegate.write(&response, b"fresh").await.unwrap();
     delegate.write(input, b"fresh").await.unwrap();
+    delegate
+        .write(
+            input,
+            b"alan-input-v1\n{\"input_source\":\"desktop\",\"body\":\"fresh\"}",
+        )
+        .await
+        .unwrap();
+    let frames = String::from_utf8(owner.cat(input).await.unwrap()).unwrap();
+    assert!(frames.contains("\"input_source\":\"external_agent\""));
+    assert!(!frames.contains("desktop"));
     assert_eq!(owner.cat(&response).await.unwrap(), b"fresh");
     drop(connection);
     assert_eq!(owner.cat(grant).await.unwrap(), b"none");
