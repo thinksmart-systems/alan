@@ -23,6 +23,7 @@ pub mod discovery;
 mod frame_telemetry;
 pub mod host_runner;
 mod inspector;
+mod integrations;
 pub mod model;
 mod palette;
 mod prefs;
@@ -76,7 +77,7 @@ pub fn theme_on_launch(theme: &str) {
     let _ = LAUNCH_THEME.set(state::parse_theme_mode(theme));
 }
 
-/// Explicit launch-time Settings Hub tab (`--settings mcp|routing|skills|memory|general`).
+/// Explicit launch-time Settings Hub tab (`--settings mcp|routing|skills|memory|integrations|general`).
 pub fn settings_on_launch(tab: &str) {
     let parsed = state::SettingsTab::from_wire(tab).unwrap_or_default();
     let _ = LAUNCH_SETTINGS.set(parsed);
