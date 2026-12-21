@@ -1,0 +1,324 @@
+use super::*;
+
+fn unique_test_dir(label: &str) -> PathBuf {
+    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "alan-gui-integrations-{label}-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    dir
+}
+
+#[test]
+fn skill_lifecycle_installs_companion_resources_and_detects_drift() {
+    let dir = unique_test_dir("skill");
+    let skill_dir = dir.join(".agents/skills/alan-external-control");
+    let skill_path = skill_dir.join("SKILL.md");
+    let templates_path = skill_dir.join(SKILL_TEMPLATES_SUBPATH);
+    let rpc_client_path = skill_dir.join(SKILL_RPC_CLIENT_SUBPATH);
+
+    assert_eq!(inspect_skill(&skill_path), SkillStatus::NotInstalled);
+
+    install_skill(&skill_path).expect("install skill");
+    assert_eq!(inspect_skill(&skill_path), SkillStatus::Installed);
+
+    let installed_md = fs::read_to_string(&skill_path).expect("read installed skill");
+    assert_eq!(installed_md, installed_skill_md());
+    assert!(installed_md.contains(INSTALLED_RPC_CLIENT_LINK));
+    assert!(!installed_md.contains(REPO_RPC_CLIENT_LINK));
+    assert_eq!(
+        fs::read_to_string(&templates_path).expect("read orchestration templates"),
+        CANONICAL_ORCHESTRATION_TEMPLATES_MD
+    );
+    assert_eq!(
+        fs::read_to_string(&rpc_client_path).expect("read rpc client"),
+        CANONICAL_ALAN_RPC_CLIENT_PY
+    );
+
+    // Missing companion resource marks the skill Outdated until re-synced.
+    fs::remove_file(&rpc_client_path).expect("remove rpc client");
+    assert_eq!(inspect_skill(&skill_path), SkillStatus::Outdated);
+
+    install_skill(&skill_path).expect("restore missing companion resource");
+    assert_eq!(inspect_skill(&skill_path), SkillStatus::Installed);
+
+    // Drifted templates file also marks Outdated.
+    fs::write(&templates_path, "# stale templates\n").expect("write stale templates");
+    assert_eq!(inspect_skill(&skill_path), SkillStatus::Outdated);
+
+    install_skill(&skill_path).expect("update skill");
+    assert_eq!(inspect_skill(&skill_path), SkillStatus::Installed);
+
+    // Drifted SKILL.md marks Outdated and update restores Installed.
+    fs::write(&skill_path, "# stale skill\n").expect("write stale skill");
+    assert_eq!(inspect_skill(&skill_path), SkillStatus::Outdated);
+
+    install_skill(&skill_path).expect("update skill again");
+    assert_eq!(inspect_skill(&skill_path), SkillStatus::Installed);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn atomic_write_creates_parents_and_replaces_existing_file() {
+    let dir = unique_test_dir("atomic");
+    let target = dir.join("nested/deep/config.txt");
+
+    atomic_write_file(&target, b"first version\n").expect("initial atomic write");
+    assert_eq!(
+        fs::read_to_string(&target).expect("read"),
+        "first version\n"
+    );
+
+    atomic_write_file(&target, b"second version\n").expect("overwrite atomic write");
+    assert_eq!(
+        fs::read_to_string(&target).expect("read overwritten"),
+        "second version\n"
+    );
+
+    let entries: Vec<_> = fs::read_dir(target.parent().expect("parent"))
+        .expect("read dir")
+        .collect::<std::io::Result<Vec<_>>>()
+        .expect("entries");
+    assert_eq!(entries.len(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn codex_toml_inserts_into_empty_and_preserves_existing_sections_and_comments() {
+    let bin = Path::new("/Applications/Alan.app/Contents/Resources/bin/alan");
+
+    let from_empty = upsert_codex_toml("", bin).expect("upsert into empty");
+    assert_eq!(
+        inspect_codex_toml(&from_empty, bin),
+        CodexMcpStatus::Configured
+    );
+
+    let existing = "\
+# Top-level comment
+model = \"gpt-5\"
+
+[mcp_servers.other]
+# Keep this comment
+command = \"npx\"
+args = [\"-y\", \"other-mcp\"]
+";
+    let inserted = upsert_codex_toml(existing, bin).expect("upsert into existing");
+    assert!(inserted.contains("# Top-level comment\nmodel = \"gpt-5\""));
+    assert!(inserted.contains("[mcp_servers.other]\n# Keep this comment\ncommand = \"npx\"\nargs = [\"-y\", \"other-mcp\"]"));
+    assert_eq!(
+        inspect_codex_toml(&inserted, bin),
+        CodexMcpStatus::Configured
+    );
+}
+
+#[test]
+fn codex_toml_updates_existing_alan_section_without_clobbering_extra_keys_or_subtables() {
+    let old_bin = Path::new("/usr/local/bin/alan");
+    let new_bin = Path::new("/Applications/Alan.app/Contents/Resources/bin/alan");
+
+    let existing = "\
+model = \"gpt-5\"
+
+[mcp_servers.alan]
+# User note on Alan MCP
+command = \"/usr/local/bin/alan\"
+args = [\"mcp-serve\"]
+startup_timeout_sec = 30
+
+[mcp_servers.alan.env]
+RUST_LOG = \"info\"
+
+[mcp_servers.second]
+command = \"uvx\"
+args = [\"foo\"]
+";
+    assert_eq!(
+        inspect_codex_toml(existing, old_bin),
+        CodexMcpStatus::Configured
+    );
+    assert_eq!(
+        inspect_codex_toml(existing, new_bin),
+        CodexMcpStatus::Outdated {
+            current_command: Some("/usr/local/bin/alan".to_string()),
+        }
+    );
+
+    let updated = upsert_codex_toml(existing, new_bin).expect("upsert existing section");
+    assert_eq!(
+        inspect_codex_toml(&updated, new_bin),
+        CodexMcpStatus::Configured
+    );
+    assert!(updated.contains("# User note on Alan MCP"));
+    assert!(updated.contains("startup_timeout_sec = 30"));
+    assert!(updated.contains("[mcp_servers.alan.env]\nRUST_LOG = \"info\""));
+    assert!(updated.contains("[mcp_servers.second]\ncommand = \"uvx\"\nargs = [\"foo\"]"));
+}
+
+#[test]
+fn codex_toml_replaces_full_multiline_args_span_and_fails_closed_on_unclosed_array() {
+    let bin = Path::new("/Applications/Alan.app/Contents/Resources/bin/alan");
+
+    let multiline_configured = "\
+[mcp_servers.alan]
+command = \"/Applications/Alan.app/Contents/Resources/bin/alan\"
+args = [
+  # Serve over stdio
+  \"mcp-serve\",
+]
+startup_timeout_sec = 30
+";
+    assert_eq!(
+        inspect_codex_toml(multiline_configured, bin),
+        CodexMcpStatus::Configured
+    );
+
+    let multiline_outdated = "\
+[mcp_servers.alan]
+command = \"/old/alan\"
+args = [
+  \"mcp-serve\",
+  \"--stale-flag\", # remove me
+]
+startup_timeout_sec = 30
+
+[mcp_servers.other]
+command = \"npx\"
+args = [\"-y\", \"other\"]
+";
+    assert_eq!(
+        inspect_codex_toml(multiline_outdated, bin),
+        CodexMcpStatus::Outdated {
+            current_command: Some("/old/alan".to_string()),
+        }
+    );
+
+    let updated = upsert_codex_toml(multiline_outdated, bin).expect("replace multiline args");
+    assert_eq!(
+        inspect_codex_toml(&updated, bin),
+        CodexMcpStatus::Configured
+    );
+    assert!(!updated.contains("--stale-flag"));
+    assert!(!updated.contains("# remove me"));
+    assert!(updated.contains("startup_timeout_sec = 30"));
+    assert!(updated.contains("[mcp_servers.other]\ncommand = \"npx\"\nargs = [\"-y\", \"other\"]"));
+    assert_eq!(updated.matches(']').count(), 4); // 2 headers + 2 single-line args arrays
+
+    // Unclosed multiline array must fail closed instead of corrupting config.toml.
+    let unclosed = "\
+[mcp_servers.alan]
+command = \"/old/alan\"
+args = [
+  \"mcp-serve\"
+startup_timeout_sec = 30
+";
+    assert!(upsert_codex_toml(unclosed, bin).is_err());
+}
+
+#[test]
+fn configure_codex_mcp_round_trips_on_disk() {
+    let dir = unique_test_dir("codex");
+    let config_path = dir.join(".codex/config.toml");
+    let bin = Path::new("/Applications/Alan.app/Contents/Resources/bin/alan");
+
+    assert_eq!(
+        inspect_codex_config(&config_path, bin),
+        CodexMcpStatus::NotConfigured
+    );
+
+    configure_codex_mcp(&config_path, bin).expect("configure codex mcp");
+    assert_eq!(
+        inspect_codex_config(&config_path, bin),
+        CodexMcpStatus::Configured
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn antigravity_json_format_and_detection_handles_configured_outdated_and_missing() {
+    let dir = unique_test_dir("antigravity");
+    let cfg = dir.join(".gemini/config/mcp_config.json");
+    let bin = Path::new("/Applications/Alan.app/Contents/Resources/bin/alan");
+
+    assert_eq!(
+        inspect_antigravity_configs(std::slice::from_ref(&cfg), bin),
+        AntigravityMcpStatus::NotConfigured { path: None }
+    );
+
+    let snippet = format_antigravity_mcp_json(bin);
+    let parsed: Value = serde_json::from_str(&snippet).expect("valid json");
+    assert_eq!(
+        parsed["mcpServers"]["alan"]["command"].as_str(),
+        Some(BUNDLED_APP_ALAN_BIN)
+    );
+    assert_eq!(parsed["mcpServers"]["alan"]["args"], json!(["mcp-serve"]));
+
+    atomic_write_file(&cfg, snippet.as_bytes()).expect("write antigravity config");
+    assert_eq!(
+        inspect_antigravity_configs(std::slice::from_ref(&cfg), bin),
+        AntigravityMcpStatus::Configured {
+            path: cfg.clone(),
+            server_name: "alan".to_string(),
+        }
+    );
+
+    let stale = json!({
+        "mcpServers": {
+            "other": { "command": "npx", "args": ["-y", "foo"] },
+            "alan": { "command": "/old/alan", "args": ["mcp-serve"] }
+        }
+    });
+    atomic_write_file(&cfg, stale.to_string().as_bytes()).expect("write stale config");
+    assert_eq!(
+        inspect_antigravity_configs(std::slice::from_ref(&cfg), bin),
+        AntigravityMcpStatus::Outdated {
+            path: cfg.clone(),
+            server_name: "alan".to_string(),
+            current_command: Some("/old/alan".to_string()),
+        }
+    );
+
+    let unrelated = json!({ "mcpServers": { "other": { "command": "npx", "args": [] } } });
+    atomic_write_file(&cfg, unrelated.to_string().as_bytes()).expect("write unrelated config");
+    assert_eq!(
+        inspect_antigravity_configs(std::slice::from_ref(&cfg), bin),
+        AntigravityMcpStatus::NotConfigured {
+            path: Some(cfg.clone()),
+        }
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resolve_mcp_alan_bin_prefers_bundled_app_path() {
+    let dir = unique_test_dir("bin");
+    let bundled = dir.join("Alan.app/Contents/Resources/bin/alan");
+    atomic_write_file(&bundled, b"#!/bin/sh\n").expect("create fake bundled alan");
+
+    let (resolved, found) =
+        resolve_mcp_alan_bin_with(&bundled, Some(PathBuf::from("/usr/local/bin/alan")));
+    assert!(found);
+    assert_eq!(resolved, bundled);
+
+    let running_bundle = PathBuf::from("/Custom/Alan.app/Contents/Resources/bin/alan");
+    let (resolved_current, found_current) =
+        resolve_mcp_alan_bin_with(&bundled, Some(running_bundle.clone()));
+    assert!(found_current);
+    assert_eq!(resolved_current, running_bundle);
+
+    let missing_bundle = dir.join("Missing.app/Contents/Resources/bin/alan");
+    let (fallback, found_fallback) =
+        resolve_mcp_alan_bin_with(&missing_bundle, Some(PathBuf::from("/opt/bin/alan")));
+    assert!(found_fallback);
+    assert_eq!(fallback, PathBuf::from("/opt/bin/alan"));
+
+    let (default_bin, found_none) = resolve_mcp_alan_bin_with(&missing_bundle, None);
+    assert!(!found_none);
+    assert_eq!(default_bin, PathBuf::from("alan"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

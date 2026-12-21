@@ -1,15 +1,53 @@
 //! External client integrations tab (`Settings → Integrations`):
 //! one-click `alan-external-control` skill sync + Codex & Antigravity MCP setup.
 
+use std::path::PathBuf;
+
 use nsh_core::prelude::*;
 
 use crate::components::*;
-use crate::integrations::{
-    self, AntigravityMcpStatus, CodexMcpStatus, IntegrationsSnapshot, SkillStatus,
-};
+use crate::integrations::{self, AntigravityMcpStatus, CodexMcpStatus, SkillStatus};
 use crate::state::Store;
 
 use super::{page_header, page_shell, section_head, setting_row, status_pill};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IntegrationsSnapshot {
+    alan_bin: PathBuf,
+    alan_bin_found: bool,
+    skill_path: Option<PathBuf>,
+    skill_status: SkillStatus,
+    codex_config_path: Option<PathBuf>,
+    codex_status: CodexMcpStatus,
+    antigravity_status: AntigravityMcpStatus,
+}
+
+fn inspect_default() -> IntegrationsSnapshot {
+    let (alan_bin, alan_bin_found) = integrations::resolve_mcp_alan_bin();
+    let skill_path = integrations::default_skill_path();
+    let skill_status = skill_path
+        .as_deref()
+        .map(integrations::inspect_skill)
+        .unwrap_or(SkillStatus::NotInstalled);
+    let codex_config_path = integrations::default_codex_config_path();
+    let codex_status = codex_config_path
+        .as_deref()
+        .map(|p| integrations::inspect_codex_config(p, &alan_bin))
+        .unwrap_or(CodexMcpStatus::NotConfigured);
+    let antigravity_candidates = integrations::default_antigravity_config_candidates();
+    let antigravity_status =
+        integrations::inspect_antigravity_configs(&antigravity_candidates, &alan_bin);
+
+    IntegrationsSnapshot {
+        alan_bin,
+        alan_bin_found,
+        skill_path,
+        skill_status,
+        codex_config_path,
+        codex_status,
+        antigravity_status,
+    }
+}
 
 fn warn_pill(label: impl IntoReactive<SharedString>) -> View {
     tag_toned(label, ink::wait, ink::warn_wash)
@@ -27,10 +65,10 @@ fn code_block(snippet: impl IntoReactive<SharedString>) -> View {
 }
 
 pub fn render(store: Store) -> View {
-    let state: Signal<IntegrationsSnapshot> = signal(integrations::inspect_default());
+    let state: Signal<IntegrationsSnapshot> = signal(inspect_default());
 
     let refresh = move || {
-        state.set(integrations::inspect_default());
+        state.set(inspect_default());
     };
 
     let skill_group = {
@@ -57,7 +95,7 @@ pub fn render(store: Store) -> View {
                 };
                 match integrations::install_skill(&target) {
                     Ok(()) => {
-                        state.set(integrations::inspect_default());
+                        state.set(inspect_default());
                         let verb = if status == SkillStatus::NotInstalled {
                             "Installed"
                         } else {
@@ -130,7 +168,7 @@ pub fn render(store: Store) -> View {
                 };
                 match integrations::configure_codex_mcp(&path, &alan_bin) {
                     Ok(()) => {
-                        state.set(integrations::inspect_default());
+                        state.set(inspect_default());
                         store.toast.set(Some((
                             "Updated [mcp_servers.alan] in ~/.codex/config.toml.".into(),
                             true,

@@ -23,7 +23,7 @@ pub mod discovery;
 mod frame_telemetry;
 pub mod host_runner;
 mod inspector;
-pub mod integrations;
+mod integrations;
 pub mod model;
 mod palette;
 mod prefs;
