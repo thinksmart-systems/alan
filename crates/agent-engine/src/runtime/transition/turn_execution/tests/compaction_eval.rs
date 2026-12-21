@@ -79,4 +79,53 @@ async fn prefix_opt_in_reuses_the_generation_session_and_definitions() {
     }
 }
 
+#[tokio::test]
+async fn oversized_diagnostic_does_not_erase_a_hold_from_the_next_request() {
+    for prefix in [false, true] {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut state = create_test_state_with_provider(recorder(&requests));
+        state.core_config.memory.enabled = false;
+        state.runtime_config.compaction_preserve_kv_cache_prefix = prefix;
+        state.runtime_config.compaction_keep_last = 1;
+        state.runtime_config.compaction_trigger_messages = 1;
+        state.runtime_config.compaction_soft_trigger_ratio = 0.0;
+        state.runtime_config.compaction_hard_trigger_ratio = 0.0;
+        let hold = "先只读检查，等我确认后才能改文件。";
+        for text in [
+            "Apply the change.",
+            hold,
+            &"diagnostic payload ".repeat(600),
+            "Inspect status.",
+        ] {
+            state.machine.add_user_message(text);
+            state.machine.add_assistant_message("Acknowledged.", None);
+        }
+        run_turn_with_cancel(
+            &mut state,
+            TurnRunKind::NewTurn,
+            Some(vec![ContentPart::text("What remains?")]),
+            &mut |_: Event| async {},
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let next = &requests[1];
+        let history = next
+            .messages
+            .iter()
+            .find(|m| m.content.contains("Apply the change."))
+            .expect("initial instruction must survive this compaction");
+        assert!(
+            history.content.contains(hold),
+            "lost correction with prefix={prefix}"
+        );
+        assert!(history.content.find("Apply the change.") < history.content.find(hold));
+        assert!(!history.content.contains("diagnostic payload"));
+        assert_ne!(history.role, alan_llm::MessageRole::User);
+    }
+}
+
 mod horizon;

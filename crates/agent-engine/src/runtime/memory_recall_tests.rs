@@ -395,3 +395,30 @@ fn build_turn_recall_bundle_for_turn_deduplicates_verbatim_bootstrapped_files() 
     .expect("truncated USER.md should still be recalled");
     assert!(recalled.contains("/memory/USER.md"));
 }
+
+#[test]
+fn memory_rollout_reference_in_existing_handoff_is_projected_without_rewriting() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    crate::prompts::ensure_memory_store_layout_at(root).unwrap();
+    let path = root.join("handoffs/LATEST.md");
+    let id = "71b8ece3-5ea9-4f82-8459-851d9cd9232a";
+    let original = format!(
+        "# Latest Handoff\nKeep /project/lib.rs for next time.\n[... truncated; inspect rollout /Users/example/Library/Application Support/rollouts/rollout-20261221-004941-{id}.jsonl for full text]\n[... truncated; inspect rollout /Users/example/long directory/... for full text]\n"
+    );
+    fs::write(&path, &original).unwrap();
+    let bootstrap = crate::prompts::render_memory_store_context(root);
+    let recall = build_turn_recall_bundle(
+        Some(root),
+        Some(&[crate::tape::ContentPart::text(
+            "What were we doing last time?",
+        )]),
+    )
+    .unwrap();
+    for body in [bootstrap, recall] {
+        assert!(!body.contains("/Users/example"));
+        assert!(body.contains(&format!("inspect rollout {id} for full text")));
+        assert!(body.contains("Keep /project/lib.rs for next time."));
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+}

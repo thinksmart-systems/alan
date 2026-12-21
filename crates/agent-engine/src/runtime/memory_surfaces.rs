@@ -528,8 +528,8 @@ async fn append_text_file(path: &Path, content: &str) -> Result<()> {
 
 fn memory_source_ref(machine: &AgentMachine) -> String {
     machine
-        .rollout_path()
-        .map(|path| format!("rollout {}", path.display()))
+        .rollout_id()
+        .map(|id| format!("rollout {id}"))
         .unwrap_or_else(|| "current Agent Machine".to_string())
 }
 

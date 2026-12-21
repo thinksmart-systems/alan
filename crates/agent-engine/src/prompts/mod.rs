@@ -30,7 +30,8 @@ pub use memory::{MEMORY_DAILY_DIRNAME, ensure_memory_store_layout_at};
 )]
 pub(crate) use memory::{
     MEMORY_INBOX_DIRNAME, MEMORY_STORE_FILENAME, MEMORY_STORE_MAX_CHARS, MEMORY_TOPICS_DIRNAME,
-    MEMORY_USER_FILENAME, memory_store_tracked_paths, render_memory_store_context,
+    MEMORY_USER_FILENAME, memory_store_tracked_paths, read_memory_for_prompt,
+    render_memory_store_context,
 };
 pub(crate) use model_family::format_system_prompt_for_model;
 
