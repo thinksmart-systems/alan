@@ -503,19 +503,29 @@ fn build_ctl_command(
         "continue_queue" | "queue_continue" => Ok("queue-v1 continue".to_string()),
         "reset_session" | "reset-session" => Ok("reset-session".to_string()),
         "rollback" => {
-            let turns = args
-                .and_then(|v| v.as_u64().or_else(|| v.get("turns")?.as_u64()))
-                .unwrap_or(1);
-            ensure!(turns >= 1, "`turns` must be >= 1");
+            let turns = match args {
+                None => 1,
+                Some(Value::Object(map)) => match map.get("turns") {
+                    None => 1,
+                    Some(v) => parse_positive_u32_turns(v)?,
+                },
+                Some(v) => parse_positive_u32_turns(v)?,
+            };
             Ok(format!("rollback {turns}"))
         }
         "rollback_if_current" | "rollback-if-current" => {
-            let checkpoint = args
-                .and_then(|v| v.get("checkpoint")?.as_str())
+            let map = args
+                .and_then(Value::as_object)
+                .context("`rollback_if_current` requires object `args` with `checkpoint`")?;
+            let checkpoint = map
+                .get("checkpoint")
+                .and_then(Value::as_str)
                 .context("`rollback_if_current` requires `args.checkpoint` (`sha256:<64 hex>`)")?;
             let checkpoint = validate_checkpoint_sha256(checkpoint)?;
-            let turns = args.and_then(|v| v.get("turns")?.as_u64()).unwrap_or(1);
-            ensure!(turns >= 1, "`turns` must be >= 1");
+            let turns = match map.get("turns") {
+                None => 1,
+                Some(v) => parse_positive_u32_turns(v)?,
+            };
             Ok(format!("rollback-if-current {checkpoint} {turns}"))
         }
         "select_model" | "select-model" => {
@@ -545,6 +555,18 @@ fn build_ctl_command(
         }
         other => bail!("unsupported control verb `{other}`"),
     }
+}
+
+fn parse_positive_u32_turns(val: &Value) -> Result<u32> {
+    val.as_u64()
+        .filter(|&n| n >= 1)
+        .and_then(|n| u32::try_from(n).ok())
+        .with_context(|| {
+            format!(
+                "invalid `turns` `{val}`; expected an integer between 1 and {}",
+                u32::MAX
+            )
+        })
 }
 
 async fn tool_control(registry: &McpRegistry, raw_args: Value) -> Result<Value> {
@@ -687,6 +709,20 @@ mod tests {
             classify_control_error(&format!("{bad:#}")).error_code,
             "INVALID_ARGUMENT"
         );
+
+        for invalid_turns in [json!(-1), json!(0), json!(1.5), json!("2"), json!(u64::MAX)] {
+            let err = build_ctl_command(
+                "rollback_if_current",
+                Some(&json!({ "checkpoint": hash, "turns": invalid_turns })),
+                "ctl-4",
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(
+                classify_control_error(&format!("{err:#}")).error_code,
+                "INVALID_ARGUMENT"
+            );
+        }
     }
 
     #[tokio::test]
