@@ -44,9 +44,9 @@ use super::transition::NamespaceAgentFiles;
 use super::virtual_tool::VirtualToolOutcome;
 
 pub(in crate::runtime) use batch::{
-    ExecutedChildSlot, ExecutedSlotOutcome, PrelaunchFailure, PreparedChildKind,
-    SlotExecutionError, commit_executed_slot, execute_prepared_slot_with_async,
-    finalize_uncommitted_slot, prepare_delegated_skill_slot, prepare_subagent_slot,
+    ExecutedChildSlot, ExecutedSlotOutcome, PrelaunchFailure, PreparedSubagent, SlotExecutionError,
+    commit_executed_slot, execute_prepared_slot_with_async, finalize_uncommitted_slot,
+    prepare_subagent_slot,
 };
 pub(in crate::runtime) use commit::finalize_action_record;
 pub(in crate::runtime) use workstream::{TrackedWorkstream, finalize_tracked_workstream};

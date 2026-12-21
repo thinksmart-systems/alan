@@ -27,7 +27,7 @@ use crate::skills::SkillHostCapabilities;
 use crate::tools::{ToolExecutionAdapter, ToolExecutionBinding, ToolProcessRunner, ToolRegistry};
 
 use super::super::subagent_tool::{
-    PreparedChildKind, SubagentSpawnRequest, handle_spawn_subagent_with_async_launch,
+    PreparedSubagent, SubagentSpawnRequest, handle_spawn_subagent_with_async_launch,
     parse_subagent_spawn_request, spawn_subagent_tool_definition,
 };
 use super::{
@@ -178,7 +178,7 @@ fn synthetic_registration(
     let process_path = format!("/proc/{pid}");
     let run_id_string = run_id.to_string();
     let pid_string = pid.to_string();
-    let kind = PreparedChildKind::AdHocSubagent {
+    let kind = PreparedSubagent {
         request: SubagentSpawnRequest {
             role: "researcher".to_string(),
             task: "Inspect crate".to_string(),
@@ -749,7 +749,7 @@ async fn stream_driven_quiescence_handles_paused_child_and_wakes_on_proc_wait() 
     let completion_ran_gracefully = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let graceful_flag = completion_ran_gracefully.clone();
 
-    let kind = PreparedChildKind::AdHocSubagent {
+    let kind = PreparedSubagent {
         request: SubagentSpawnRequest {
             role: "worker".to_string(),
             task: "Long stream-watched work".to_string(),

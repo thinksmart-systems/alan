@@ -28,7 +28,7 @@ use super::delegated_child_run::{ChildRuntimeResult, ChildRuntimeStatus};
 use super::memory_proposals::{commit_memory_proposals_over_ap, extract_memory_proposals};
 use super::project_workstreams::{WorkstreamPersistence, WorkstreamWriteMode};
 use super::subagent_tool::{
-    ActionProgressTracker, PreparedChildKind, SlotExecutionError, TrackedWorkstream,
+    ActionProgressTracker, PreparedSubagent, SlotExecutionError, TrackedWorkstream,
     finalize_action_record, finalize_tracked_workstream,
 };
 use super::transition::{
@@ -202,7 +202,7 @@ pub(in crate::runtime) struct AsyncWorkstreamRegistration {
     pub(in crate::runtime) scope: Option<String>,
     pub(in crate::runtime) persistence: WorkstreamPersistence,
     pub(in crate::runtime) action_id: Option<String>,
-    pub(in crate::runtime) kind: PreparedChildKind,
+    pub(in crate::runtime) kind: PreparedSubagent,
     pub(in crate::runtime) label: String,
     pub(in crate::runtime) tracked: Option<TrackedWorkstream>,
     pub(in crate::runtime) rollouts_dir: Option<PathBuf>,
@@ -417,7 +417,7 @@ impl AsyncWorkstreamRegistry {
         } = reg;
 
         let (write_mode, worktree_ref, isolated_workspace) = match &kind {
-            PreparedChildKind::AdHocSubagent {
+            PreparedSubagent {
                 write_isolation: Some(iso),
                 ..
             } => (
@@ -867,7 +867,7 @@ pub(in crate::runtime) async fn launch_background_workstream_slot(
     rollouts_dir: Option<PathBuf>,
     parent_agent_files: NamespaceAgentFiles,
     child_run_registry: ChildRunRegistry,
-    kind: PreparedChildKind,
+    kind: PreparedSubagent,
     label: String,
     action_id: Option<String>,
     tracked: Option<TrackedWorkstream>,
@@ -882,26 +882,11 @@ pub(in crate::runtime) async fn launch_background_workstream_slot(
             "Async workstream launch cancelled before startup"
         )));
     }
-    let (role, scope, persistence, stream_name, write_isolation) = match &kind {
-        PreparedChildKind::AdHocSubagent {
-            request,
-            write_isolation,
-            ..
-        } => (
-            request.role.clone(),
-            request.scope.clone(),
-            request.effective_persistence(),
-            request.stream_name.clone(),
-            write_isolation.clone(),
-        ),
-        PreparedChildKind::DelegatedSkill { request } => (
-            request.skill_id.clone(),
-            None,
-            WorkstreamPersistence::OneOff,
-            None,
-            None,
-        ),
-    };
+    let role = kind.request.role.clone();
+    let scope = kind.request.scope.clone();
+    let persistence = kind.request.effective_persistence();
+    let stream_name = kind.request.stream_name.clone();
+    let write_isolation = kind.write_isolation.clone();
     let owner_label = stream_name.as_deref().unwrap_or(role.as_str()).to_string();
     let write_guard = if let Some(iso) = write_isolation.as_ref()
         && !iso.shared_write_grants.is_empty()
