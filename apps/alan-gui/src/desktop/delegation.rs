@@ -82,42 +82,28 @@ pub(crate) fn apply(store: Store, command: &crate::palette::Command) {
     }
 }
 
-fn control_button(store: Store) -> impl IntoElement {
+pub(crate) fn control_row(store: Store) -> impl IntoElement {
     each(
         move || control_item(store).into_iter().collect::<Vec<_>>(),
         |item: &crate::palette::Item| format!("{:?}", item.command),
         move |item, _| {
             let item = item.get();
-            button_sized(item.label, Tone::Quiet, BtnSize::Xs, move || {
-                crate::palette::run(store, &item.command)
-            })
-            .tooltip(super::hint(item.hint))
-        },
-    )
-}
-
-pub(crate) fn control_row(store: Store) -> impl IntoElement {
-    when(
-        move || control_item(store).is_some(),
-        move || {
-            column().child(hairline()).child(
+            let label = match &item.command {
+                crate::palette::Command::Delegation(_, _, "takeover", _) => {
+                    "External agent has control"
+                }
+                crate::palette::Command::Delegation(_, _, "handback", _) => "You have control",
+                _ => "External agent requests control",
+            };
+            row().gap(px(2.)).pl(px(13.)).child(small(label)).child(
                 row()
-                    .pt(px(4.))
-                    .gap(px(8.))
-                    .items_center()
-                    .child(
-                        small(
-                            move || match store.focused().and_then(|i| i.snap.delegation) {
-                                Some(("takeover", _)) => "External agent has control",
-                                Some(("handback", _)) => "You have control",
-                                _ => "An external agent wants control",
-                            },
-                        )
-                        .text_color(ink::muted)
-                        .truncate(),
-                    )
-                    .child(view().flex_1())
-                    .child(control_button(store)),
+                    .h(px(28.))
+                    .px(px(8.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(ink::hover()))
+                    .on_press(move || crate::palette::run(store, &item.command))
+                    .tooltip(super::hint(item.hint))
+                    .child(small(item.label).text_color(ink::accent)),
             )
         },
     )

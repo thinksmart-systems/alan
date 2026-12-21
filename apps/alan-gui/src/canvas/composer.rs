@@ -612,7 +612,7 @@ pub(super) fn composer(store: Store) -> View {
             .submit_behavior(SubmitBehavior::Submit)
             .h(px(40.))
             .font_family(move || draft_font(&store.draft.get()))
-            .text_size(move || px(if is_cmd() { ts::CODE } else { ts::READING }))
+            .text_size(px(ts::READING))
             .placeholder(move || {
                 if running.get() {
                     "↩ to queue for later, ⌘↩ to add to this turn…"
@@ -693,7 +693,6 @@ pub(super) fn composer(store: Store) -> View {
         .gap(px(4.))
         .child(slash_popover)
         .child(mention_popover)
-        .child(crate::desktop::delegation::control_row(store))
         .child(crate::submissions::status(store))
         .child(crate::settings::memory::morning_brief_card(
             store,
@@ -721,7 +720,7 @@ pub(super) fn composer(store: Store) -> View {
                     handle_dropped_files(store, &ev.uris);
                 })
                 .child(chips_row)
-                .child(view().px(px(16.)).pt(px(13.)).pb(px(9.)).child(draft_input))
+                .child(composer_text().child(draft_input))
                 .child(
                     composer_tools()
                         .child(project_tool(

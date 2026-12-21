@@ -136,7 +136,7 @@ pub(crate) fn answers(store: Store, attention: &Attention) -> View {
                 },
             ));
     } else if request.kind == RequestKind::Confirmation {
-        choices = choices.child(view().flex_1());
+        choices = choices.justify_end().flex_wrap().gap(px(6.));
         for option in request.choices() {
             let tone = if is_reject(&option) {
                 Tone::Danger
@@ -148,10 +148,12 @@ pub(crate) fn answers(store: Store, attention: &Attention) -> View {
                 Tone::Plain
             };
             let attention = attention.clone();
-            let wire = option.clone();
-            choices = choices.child(button(option_label(&option), tone, move || {
-                store.respond(&attention, &wire)
-            }));
+            choices = choices.child(button_sized(
+                option_label(&option),
+                tone,
+                BtnSize::Xs,
+                move || store.respond(&attention, &option),
+            ));
         }
     } else {
         for (wire, label) in request.quick_answers() {

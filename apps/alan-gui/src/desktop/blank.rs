@@ -556,7 +556,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
         .child(crate::canvas::reading(
             composer_frame()
                 .child(when(active, move || {
-                    view().px(px(16.)).pt(px(13.)).pb(px(9.)).child(
+                    composer_text().child(
                         input()
                             .multiline(true)
                             .auto_focus(true)
@@ -565,13 +565,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                             .placeholder("Describe a task, or type ! for a command…")
                             .h(px(40.))
                             .font_family(move || draft_font(&draft()))
-                            .text_size(move || {
-                                px(if draft_font(&draft()) == MONO {
-                                    ts::CODE
-                                } else {
-                                    ts::READING
-                                })
-                            })
+                            .text_size(px(ts::READING))
                             .text_color(ink::text)
                             .value(draft)
                             .on_change(move |s: &str| {
