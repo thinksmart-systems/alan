@@ -272,6 +272,45 @@ fn codex_toml_fails_closed_on_inline_or_dotted_alan_table_definitions() {
     assert!(updated.contains("other = { command = \"npx\", args = [\"-y\", \"other\"] }"));
 }
 
+#[test]
+fn codex_toml_ignores_headers_inside_multiline_strings_and_fails_closed_if_unclosed() {
+    let bin = Path::new("/Applications/Alan.app/Contents/Resources/bin/alan");
+
+    let with_multiline = "\
+developer_instructions = \"\"\"
+Example config:
+[mcp_servers.alan]
+command = \"/fake/in/string\"
+args = [\"mcp-serve\"]
+\"\"\"
+
+literal_note = '''
+mcp_servers.alan.command = \"/also/in/string\"
+'''
+";
+    assert_eq!(
+        inspect_codex_toml(with_multiline, bin),
+        CodexMcpStatus::NotConfigured
+    );
+
+    let updated =
+        upsert_codex_toml(with_multiline, bin).expect("append real table outside strings");
+    assert_eq!(
+        inspect_codex_toml(&updated, bin),
+        CodexMcpStatus::Configured
+    );
+    // Multiline string contents must remain verbatim and untouched.
+    assert!(updated.contains("command = \"/fake/in/string\""));
+    assert!(updated.contains("mcp_servers.alan.command = \"/also/in/string\""));
+
+    let unclosed = "\
+developer_instructions = \"\"\"
+[mcp_servers.alan]
+command = \"/fake\"
+";
+    assert!(upsert_codex_toml(unclosed, bin).is_err());
+}
+
 #[cfg(unix)]
 #[test]
 fn atomic_write_preserves_restrictive_permissions_and_defaults_to_0600() {
