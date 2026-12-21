@@ -103,7 +103,11 @@ impl ToolEffectLifecycle {
         &self.identity.request_fingerprint
     }
 
-    pub(super) fn plan(&self, allow_unknown_execution: bool) -> ToolEffectPlan {
+    pub(super) fn plan(
+        &self,
+        machine: &AgentMachine,
+        allow_unknown_execution: bool,
+    ) -> ToolEffectPlan {
         let Some(existing) = &self.existing else {
             return ToolEffectPlan::Execute;
         };
@@ -113,15 +117,37 @@ impl ToolEffectLifecycle {
             EffectStatus::Applied => true,
             EffectStatus::Failed => false,
         };
-        let payload = existing.result_payload.clone().unwrap_or_else(|| {
-            json!({
-                "status": "dedupe_hit",
-                "dedupe_hit": true,
-                "idempotency_key": self.idempotency_key(),
-                "effect_type": self.effect_type(),
-                "effect_status": if success { "applied" } else { "failed" }
+        // The audit receipt is bounded. Prefer the original model view, including
+        // its evidence reference, only when it belongs to this action.
+        let payload = machine
+            .tool_payload_by_call_id(&self.tool_call_id)
+            .filter(|view| {
+                let action = existing
+                    .result_payload
+                    .as_ref()
+                    .and_then(|v| v.get("action_id"));
+                match action {
+                    Some(id) => {
+                        view.get("action_id")
+                            .or_else(|| view.pointer("/metadata/action_id"))
+                            == Some(id)
+                    }
+                    None => {
+                        existing.result_digest.as_ref()
+                            == Some(&build_durable_tool_payload(view).digest)
+                    }
+                }
             })
-        });
+            .or_else(|| existing.result_payload.clone())
+            .unwrap_or_else(|| {
+                json!({
+                    "status": "dedupe_hit",
+                    "dedupe_hit": true,
+                    "idempotency_key": self.idempotency_key(),
+                    "effect_type": self.effect_type(),
+                    "effect_status": if success { "applied" } else { "failed" }
+                })
+            });
         ToolEffectPlan::Replay { payload, success }
     }
 
@@ -133,32 +159,20 @@ impl ToolEffectLifecycle {
         self.record_decision(machine, "execute", Some(reason), false, false);
     }
 
-    pub(super) fn commit_replay(&self, machine: &mut AgentMachine, payload: &Value, reason: &str) {
+    pub(super) fn commit_replay(&self, machine: &mut AgentMachine, reason: &str) {
         let Some(existing) = self.existing.as_ref() else {
             return;
         };
         self.record_decision(machine, "skip", Some(reason), true, true);
 
-        let now = chrono::Utc::now().to_rfc3339();
-        let durable_payload = build_durable_tool_payload(payload);
-        let result_digest = existing
-            .result_digest
-            .clone()
-            .unwrap_or_else(|| durable_payload.digest.clone());
         machine.record_effect(EffectRecord {
             effect_id: new_effect_id(),
             process_path: self.process_path.clone(),
-            tool_call_id: self.tool_call_id.clone(),
             idempotency_key: self.identity.idempotency_key.clone(),
-            effect_type: self.effect_type().to_string(),
-            request_fingerprint: self.identity.request_fingerprint.clone(),
-            result_digest: Some(result_digest),
-            result_payload: Some(durable_payload.payload),
-            status: existing.status.clone(),
-            applied_at: existing.applied_at.clone(),
             reason: Some(reason.to_string()),
             dedupe_hit: true,
-            timestamp: now,
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            ..existing.clone()
         });
     }
 

@@ -124,7 +124,10 @@ async fn lifecycle_commits_unknown_applied_and_replayed_records() {
         ToolCapability::Write,
     )
     .unwrap();
-    assert!(matches!(lifecycle.plan(false), ToolEffectPlan::Execute));
+    assert!(matches!(
+        lifecycle.plan(&machine, false),
+        ToolEffectPlan::Execute
+    ));
 
     let started = lifecycle.begin(&mut machine).await.unwrap();
     assert_eq!(
@@ -135,7 +138,7 @@ async fn lifecycle_commits_unknown_applied_and_replayed_records() {
         EffectStatus::Unknown
     );
 
-    let payload = json!({"success": true, "value": "done"});
+    let payload = json!({"success": true, "value": "x".repeat(800), "action_id":"a1"});
     lifecycle.complete(&mut machine, &started, &payload, true, None);
     let applied = machine
         .effect_by_idempotency_key(lifecycle.idempotency_key())
@@ -153,14 +156,19 @@ async fn lifecycle_commits_unknown_applied_and_replayed_records() {
         ToolCapability::Write,
     )
     .unwrap();
-    let ToolEffectPlan::Replay {
-        payload,
-        success: true,
-    } = replay.plan(false)
-    else {
-        panic!("applied effect should produce replay plan");
-    };
-    replay.commit_replay(&mut machine, &payload, "dedupe");
+    assert_ne!(applied.result_payload.as_ref(), Some(&payload));
+    let projection = json!({"type":"evidence_projection", "metadata":{"action_id":"a1"}, "reference":{"path":"output"}});
+    for view in [payload, projection] {
+        machine.add_tool_message("call-1", "write_file", view.clone());
+        assert!(
+            matches!(replay.plan(&machine, false), ToolEffectPlan::Replay { payload, success: true } if payload == view)
+        );
+    }
+    machine.add_tool_message("call-1", "write_file", json!({"action_id":"a2"}));
+    assert!(
+        matches!(replay.plan(&machine, false), ToolEffectPlan::Replay { payload, .. } if Some(&payload) == applied.result_payload.as_ref())
+    );
+    replay.commit_replay(&mut machine, "dedupe");
 
     let replayed = machine
         .effect_by_idempotency_key(replay.idempotency_key())
@@ -212,14 +220,11 @@ async fn lifecycle_commits_failed_terminal_status() {
         ToolCapability::Write,
     )
     .unwrap();
-    let ToolEffectPlan::Replay {
-        payload,
-        success: false,
-    } = redelivery.plan(false)
-    else {
-        panic!("expected failed receipt");
-    };
-    redelivery.commit_replay(&mut machine, &payload, "dedupe");
+    assert!(matches!(
+        redelivery.plan(&machine, false),
+        ToolEffectPlan::Replay { success: false, .. }
+    ));
+    redelivery.commit_replay(&mut machine, "dedupe");
     let receipt = machine
         .effect_by_idempotency_key(lifecycle.idempotency_key())
         .unwrap();
@@ -253,20 +258,20 @@ async fn only_redelivery_of_the_unknown_call_needs_confirmation() {
         }
         original.begin(&mut machine).await.unwrap();
         assert!(matches!(
-            dispatch(&machine, "original").plan(false),
+            dispatch(&machine, "original").plan(&machine, false),
             ToolEffectPlan::ConfirmUnknown
         ));
         assert!(matches!(
-            dispatch(&machine, "original").plan(true),
+            dispatch(&machine, "original").plan(&machine, true),
             ToolEffectPlan::Execute
         ));
         assert!(matches!(
-            dispatch(&machine, "fresh").plan(false),
+            dispatch(&machine, "fresh").plan(&machine, false),
             ToolEffectPlan::Execute
         ));
         machine.add_user_message("new order");
         assert!(matches!(
-            dispatch(&machine, "original").plan(false),
+            dispatch(&machine, "original").plan(&machine, false),
             ToolEffectPlan::Execute
         ));
         assert_eq!(

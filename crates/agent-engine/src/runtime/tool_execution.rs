@@ -79,7 +79,7 @@ where
     );
     let effect_plan = effect_lifecycle
         .as_ref()
-        .map(|effect| effect.plan(allow_approved_unknown_effect_execution));
+        .map(|effect| effect.plan(runtime.machine, allow_approved_unknown_effect_execution));
 
     if matches!(effect_plan.as_ref(), Some(ToolEffectPlan::ConfirmUnknown))
         && let Some(effect) = effect_lifecycle.as_ref()
@@ -174,7 +174,7 @@ where
             .machine
             .add_tool_message(&tool_call.id, &tool_call.name, replay_payload.clone());
         if let Some(effect) = effect_lifecycle.as_ref() {
-            effect.commit_replay(runtime.machine, &replay_payload, dedupe_reason);
+            effect.commit_replay(runtime.machine, dedupe_reason);
         }
         return Ok(ToolExecutionOutcome::Completed);
     }
