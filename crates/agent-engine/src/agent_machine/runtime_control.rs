@@ -90,7 +90,7 @@ fn is_runtime_confirmation_control_parts(parts: &[ContentPart]) -> bool {
     })
 }
 
-pub(crate) fn is_runtime_confirmation_control_message(message: &Message) -> bool {
+pub(super) fn is_runtime_confirmation_control_message(message: &Message) -> bool {
     match message {
         Message::User { parts, .. } => is_runtime_confirmation_control_parts(parts),
         _ => false,

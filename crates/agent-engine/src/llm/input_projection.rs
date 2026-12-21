@@ -11,21 +11,19 @@ pub(crate) fn project_messages(
 ) -> Vec<Message> {
     let mut projected = Vec::with_capacity(messages.len());
     let mut pending = Vec::new();
-    let mut controls = Vec::new();
+    let mut deferred = Vec::new();
     for message in messages {
-        // An approval can sit between a call and its real response on Tape.
-        // Keep that response in the batch and project the control just after it.
-        if !pending.is_empty()
-            && crate::agent_machine::is_runtime_confirmation_control_message(message)
-        {
-            project_one(message, preserve_thinking, &mut controls);
+        // Steering and approvals can precede recorded results on Tape. Keep those
+        // results in their batch, preserving the order of intervening messages.
+        if !pending.is_empty() && !message.is_assistant() && !message.is_tool() {
+            project_one(message, preserve_thinking, &mut deferred);
             continue;
         }
-        if !matches!(message, MachineMessage::Tool { .. }) {
+        if !message.is_tool() {
             // A crash may leave part of a tool batch unanswered. Close the batch
             // only in model input, never in the Tape or durable effect evidence.
             append_missing_results(&mut projected, &mut pending);
-            projected.append(&mut controls);
+            projected.append(&mut deferred);
             pending.extend(
                 message
                     .tool_requests()
@@ -39,7 +37,7 @@ pub(crate) fn project_messages(
         project_one(message, preserve_thinking, &mut projected);
     }
     append_missing_results(&mut projected, &mut pending);
-    projected.append(&mut controls);
+    projected.append(&mut deferred);
     projected
 }
 

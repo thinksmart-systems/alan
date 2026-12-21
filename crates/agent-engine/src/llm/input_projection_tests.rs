@@ -219,3 +219,24 @@ fn approval_between_call_and_result_does_not_invent_an_unknown() {
     assert_eq!(projected[1].content, "receipt");
     assert_eq!(projected[2].role, MessageRole::User);
 }
+
+#[test]
+fn mid_batch_steering_preserves_the_skipped_result_once() {
+    let call = |id: &str| ToolRequest {
+        id: id.into(),
+        name: "dispatch".into(),
+        arguments: json!({}),
+    };
+    let messages = [
+        MachineMessage::assistant_with_tools("", vec![call("a"), call("b")]),
+        MachineMessage::tool_text("a", "receipt"),
+        MachineMessage::user("stop dispatching"),
+        MachineMessage::tool_text("b", "skipped_due_to_steering"),
+    ];
+    let projected = project_messages(&messages, true);
+    assert_eq!(projected.len(), 4);
+    assert_eq!(projected[1].content, "receipt");
+    assert_eq!(projected[2].tool_call_id.as_deref(), Some("b"));
+    assert_eq!(projected[2].content, "skipped_due_to_steering");
+    assert_eq!(projected[3].content, "stop dispatching");
+}
