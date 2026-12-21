@@ -505,3 +505,26 @@ fn render_memory_surfaces_scrubs_secrets_before_writing() {
         );
     }
 }
+
+#[tokio::test]
+async fn memory_rollout_reference_preserves_identity_without_recorder_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("private evidence");
+    let mut machine = AgentMachine::new_with_recorder_in_dir("/proc/1", "mock", &root)
+        .await
+        .unwrap();
+    machine.add_user_message(&"long current request ".repeat(40));
+    machine.add_assistant_message(&"long assistant report ".repeat(40), None);
+    let id = machine.rollout_id().unwrap();
+    let surfaces =
+        render_memory_surfaces(&machine, "/proc/1", machine.memory_record_id(), Utc::now());
+    for body in [
+        surfaces.working_memory,
+        surfaces.handoff,
+        surfaces.episodic_record,
+        surfaces.daily_entry,
+    ] {
+        assert!(!body.contains("private evidence"));
+        assert!(body.contains(&format!("inspect rollout {id} for full text")));
+    }
+}

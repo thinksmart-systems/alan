@@ -13,6 +13,7 @@ use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
+use crate::prompts::read_memory_for_prompt;
 use crate::redact_secret_tokens;
 use crate::tape::{ContentPart, parts_to_text};
 
@@ -256,7 +257,7 @@ pub(crate) fn build_turn_recall_bundle_for_turn(
         .filter(|path| seen.insert(path.clone()))
         .filter(|path| path_is_safe_recall_file(path, &canonical_memory_root))
         .filter_map(|path| {
-            let content = fs::read_to_string(&path).ok()?;
+            let content = read_memory_for_prompt(&path).ok()?;
             let scrubbed = redact_secret_tokens(&content);
             let trimmed = scrubbed.trim();
             if trimmed.is_empty() {
@@ -450,7 +451,7 @@ fn load_scanned_docs(
         if !safe {
             continue;
         }
-        let Ok(content) = fs::read_to_string(&path) else {
+        let Ok(content) = read_memory_for_prompt(&path) else {
             continue;
         };
         let scrubbed_content = redact_secret_tokens(&content);
@@ -640,7 +641,7 @@ fn is_bootstrapped_verbatim(
     if !section.contains("## Memory Store Bootstrap") {
         return false;
     }
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Ok(raw) = read_memory_for_prompt(path) else {
         return false;
     };
     let trimmed = raw.trim();

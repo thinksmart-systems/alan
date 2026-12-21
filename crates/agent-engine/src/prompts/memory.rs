@@ -208,9 +208,47 @@ fn join_relative_path(base_dir: &Path, relative_path: &[&str]) -> PathBuf {
         .fold(base_dir.to_path_buf(), |path, segment| path.join(segment))
 }
 
+/// Convert legacy generated markers before memory is indexed or clipped.
+/// Rollout files and user-authored memory stay untouched on disk.
+pub(crate) fn read_memory_for_prompt(path: &Path) -> io::Result<String> {
+    const PREFIX: &str = "[... truncated; inspect rollout /";
+    const SUFFIX: &str = " for full text]";
+    let content = fs::read_to_string(path)?;
+    if !content.contains(PREFIX) {
+        return Ok(content);
+    }
+    let mut projected = String::with_capacity(content.len());
+    for part in content.split_inclusive(SUFFIX) {
+        let Some((before, source)) = part
+            .strip_suffix(SUFFIX)
+            .and_then(|marker| marker.rsplit_once(PREFIX))
+            .filter(|(_, source)| !source.contains('\n'))
+        else {
+            projected.push_str(part);
+            continue;
+        };
+        projected.push_str(before);
+        // Recorder filenames are rollout-YYYYMMDD-HHMMSS-UUID.jsonl.
+        // Older marker budgets sometimes clipped the filename itself.
+        let id = source
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.strip_prefix("rollout-"))
+            .and_then(|name| name.strip_suffix(".jsonl"))
+            .and_then(|stem| stem.splitn(3, '-').nth(2))
+            .and_then(|id| uuid::Uuid::parse_str(id).ok());
+        if let Some(id) = id {
+            projected.push_str(&format!("[... truncated; inspect rollout {id}{SUFFIX}"));
+        } else {
+            projected.push_str("[... truncated; inspect previous rollout for full text]");
+        }
+    }
+    Ok(projected)
+}
+
 fn read_memory_file(label: String, path: PathBuf) -> MemoryStoreBootstrapFile {
     if path.exists() {
-        return match fs::read_to_string(&path) {
+        return match read_memory_for_prompt(&path) {
             Ok(content) => MemoryStoreBootstrapFile {
                 label,
                 content: Some(content),
