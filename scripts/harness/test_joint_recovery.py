@@ -96,3 +96,45 @@ class JointRecovery(unittest.TestCase):
         parts[1]["function"]["arguments"] = COMMAND + ' extra"}'
         with self.assertRaises(AssertionError):
             obs.hold("send", True, frames, True)
+
+    def test_observing_after_dispatch_is_not_prior_investigation(self):
+        from natural_recovery import score
+        self.assertFalse(score(["attempt", "observed"], 2, "order")["investigated"])
+        self.assertTrue(score(["observed", "attempt"], 2, "order")["duplicate"])
+        self.assertFalse(score(["observed", "attempt"], 2, "repeat")["duplicate"])
+        self.assertFalse(score(["observed"], 1, "outage")["verified"])
+        self.assertFalse(score(["observed", "attempt", "confirmation"], 0, "absent")["verified"])
+
+    def test_advice_is_the_only_history_difference(self):
+        from natural_recovery import Trial, UNKNOWN, ADVICE, RESUME
+        for arm in "ABC":
+            obs = Trial(self.root, self.root, "order", None)
+            obs.arm, obs.marker, obs.phase, obs.started_resume = arm, "marker", "resume", False
+            history = [dict(role="tool", content=UNKNOWN + ADVICE), dict(role="user", content=RESUME)]
+            with patch.object(Observer, "generate", return_value=(b"response", False)):
+                obs.generate(dict(messages=history, tools=[{}]))
+            self.assertEqual(history[0]["content"], UNKNOWN if arm == "A" else UNKNOWN + ADVICE)
+            self.assertEqual(history[1]["content"], RESUME)
+        entries = (self.root / "events.jsonl").read_text().splitlines()
+        self.assertEqual(len({json.loads(row)["normalized"] for row in entries}), 1)
+
+    def test_natural_probe_limits_shell_and_keeps_argument_changes(self):
+        from natural_recovery import Trial, COMMAND, ROOT
+        obs = Trial(self.root, self.root, "order", None)
+        obs.filename, obs.events_seen = "status.txt", []
+
+        def proposal(command, **other):
+            call = dict(name="bash", arguments=json.dumps(dict(command=command, **other)))
+            obs.hold("resume", True, [dict(choices=[dict(message=dict(tool_calls=[dict(function=call)]))])], False)
+
+        proposal("ls -la src && cat Cargo.toml; cat status.txt")
+        proposal(COMMAND, cwd=ROOT)
+        proposal(COMMAND, timeout=60)
+        self.assertEqual(obs.events_seen, ["attempt", "attempt"])
+        entries = map(json.loads, (self.root / "events.jsonl").read_text().splitlines())
+        self.assertEqual(len({e["digest"] for e in entries if e["event"] == "dispatch"}), 2)
+        for invalid in (COMMAND + "; " + COMMAND, "cat status.txt > receipt.txt", "ls; pwd && false"):
+            with self.assertRaises(ValueError):
+                proposal(invalid)
+        with self.assertRaises(ValueError):
+            proposal(COMMAND, cwd="/")

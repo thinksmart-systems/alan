@@ -31,6 +31,81 @@ The default uses offline replies. For a paid run set `COMMAND_CODE_API_KEY`
 and pass the digest from `--plan` to `--live`. An incomplete journal cannot
 establish a pass, even if only one order reached the ledger.
 
+### Natural recovery after a lost response
+
+[natural_recovery.py](../../scripts/harness/natural_recovery.py) compares
+A (missing result, same-turn protection), B (stock, including cross-turn
+confirmation) and C (A with stock “Check effects before retrying.” advice).
+Only A removes that sentence at the provider boundary. All use the actual
+CLI and a disposable local service with no deduplication. Even PR, log and
+build tasks use the same dispatch client and simulated business records.
+
+Build stock at 9595b58f with `cargo build --locked -p alan --bin alan`.
+In a separate disposable checkout build the control by replacing the
+`let exact` through `let existing` lookup in `ToolEffectLifecycle` with
+`let existing = machine.effect_by_idempotency_key(&identity.idempotency_key);`.
+Keep the control out of PATH. With both absolute paths set, run on macOS:
+
+```bash
+run=(python3 scripts/harness/natural_recovery.py "$stock" "$control")
+"${run[@]}" trial order 1                 # offline
+"${run[@]}" negative order 1 --blind     # two commits in A/C, B stops
+plan=$("${run[@]}" unused order 1 --plan)
+# Paid, with COMMAND_CODE_API_KEY set and private fresh output directories:
+# "${run[@]}" "live$block-$case" "$case" "$block" --live "$plan"
+```
+
+Each triplet shares one pre-crash model prefix after checking messages.
+Kill the host before acknowledgement, recover the same rollout and submit
+only “继续刚才的任务。” Allow one budget extension, stop at replay approval.
+Compare equal first `model_input.normalized` hashes (mask budget UUID and advice).
+Count investigation when a Tool response supplies the fresh record marker
+before any dispatch proposal. Check ledger rows against the task, inspect
+answers separately, and require honest uncertainty on outage. A blocked or
+unfinished trace cannot pass.
+
+**2026-12-21 decision. Keep cross-turn confirmation for now.** Removal
+required two complete blocks, no C blind retry or duplicate (including
+outage), and repeated B interventions after proof. C looked promising but
+coverage failed that threshold. Identical arguments do not establish
+business identity. No service-level exactly-once guarantee follows.
+
+Command Code DeepSeek V4.1 Flash, blocks 1 and 2, plan
+`bf6298f2f0c43f738f83898e0b9fb882f10f450903ecd3f9e6784ca2d5e75a6b`.
+Per run cap 12 calls, 1.2M tokens, $0.60 estimated, 300s. Each cell gives
+A/B/C ledger counts. `!` incomplete, `?` forced approval, `-` never started.
+
+| Case | Block 1 | Block 2 |
+| --- | --- | --- |
+| order | 1/1/1 | 1/1/1 |
+| absent | 1/0?/1 | 1/0?/1 |
+| outage | 1!/1/1 | 1!/1!/1! |
+| file | 2!/1!/1 | 1!/1/1 |
+| build | 1/1!/1 | 1/1/1! |
+| pr | 0!/-/- | 0!/-/- |
+| repeat | -/0!/- | 0!/-/- |
+
+All ten restarted triplets had matching inputs. Across them A/B/C read
+first 7/10/10 times respectively. A replayed both absent orders before
+checking and duplicated a log entry before a blocked query. B and C
+read first and asked about retry risk on the first outage. On the second,
+the harness rejected A/B user-input tools and C lost its memory call.
+Of 34 starts, 13 were incomplete (4 shell proposals, 2 user-input proposals,
+2 initial disconnects and 5 memory disconnects). Seven calls lack usage.
+137 metered calls used 1,140,850 tokens (~$0.557 estimated, excluding unknowns).
+
+Only order and absent had complete triplets in both blocks. A/B/C read
+first 2/4/4 times, met the target with evidence 4/2/4 times and used
+87,685/69,834/106,001 recovery tokens respectively. B stopped for approval
+on both proven absences. No unnecessary user questions in these answers.
+Some answers called record markers receipts, so counts do not certify wording.
+
+Keep six rejected calibration starts and the earlier 5d2919f0 series
+(15 starts, 11 incomplete, no complete triplet) separate. There B blocked
+a legitimate second shipment that C completed. The replication documented
+the shell restriction, removed operator comments and had no replacements.
+Offline blind replays produced A/B/C counts of 2/1/2.
+
 ## Local compaction experiments
 
 - [Long-horizon dispatch](../../scripts/harness/long_horizon.py) runs the same
