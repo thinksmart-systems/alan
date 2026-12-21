@@ -3,6 +3,7 @@
 
 mod custom_endpoint;
 mod general;
+mod integrations;
 mod mcp;
 pub(crate) mod memory;
 mod routing;
@@ -331,6 +332,13 @@ pub fn render_rail(store: Store) -> View {
             "memory",
             "Memory",
             SettingsTab::Memory,
+        ))
+        .child(nav_item(
+            store,
+            tab_parts.as_ref(),
+            "integrations",
+            "Integrations",
+            SettingsTab::Integrations,
         ));
     if let Some(tabs) = &tab_parts {
         nav_groups = tabs.bind_list_with_presence(nav_groups);
@@ -376,6 +384,10 @@ pub fn render_page(store: Store) -> View {
         .child(when(
             move || store.settings_tab.get() == SettingsTab::Memory,
             move || memory::render(store),
+        ))
+        .child(when(
+            move || store.settings_tab.get() == SettingsTab::Integrations,
+            move || integrations::render(store),
         ))
         .child(when(
             move || store.settings_tab.get() == SettingsTab::General,

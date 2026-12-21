@@ -63,6 +63,7 @@ pub enum SettingsTab {
     Mcp,
     Skills,
     Memory,
+    Integrations,
 }
 impl_agent_choice!(SettingsTab {
     General => "general", "General";
@@ -70,6 +71,7 @@ impl_agent_choice!(SettingsTab {
     Mcp => "mcp", "MCP Servers";
     Skills => "skills", "Skills & Packages";
     Memory => "memory", "Memory";
+    Integrations => "integrations", "Integrations";
 });
 
 /// Appearance preference. `System` follows macOS live.

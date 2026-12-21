@@ -374,7 +374,7 @@ impl Store {
             SettingsTab::Mcp | SettingsTab::Skills => self.refresh_packages(),
             SettingsTab::Routing => self.refresh_routing(),
             SettingsTab::Memory => self.refresh_memory("all".into(), String::new()),
-            SettingsTab::General => {}
+            SettingsTab::General | SettingsTab::Integrations => {}
         }
     }
 
