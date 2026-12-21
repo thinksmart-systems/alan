@@ -4,24 +4,21 @@
 Defines namespace-vocabulary classification for delegated task requirements,
 pre-spawn capability satisfaction, visible mismatch recovery, and observable
 capability decisions.
+
 ## Requirements
+
 ### Requirement: Task Requirements Are Classified In Namespace Vocabulary
-The runtime SHALL classify the material capabilities a delegated task requires
-before spawning the child, using a vocabulary whose terms map directly onto
-namespace mounts and `/bin` bindings (Host Mount read/write scope, shell,
-network/GitHub-capable tools, browser, LLM connection, side effects).
+
+The runtime SHALL check the working mount, LLM connection and any structured requirements against the actual child namespace. Task wording SHALL NOT add requirements, narrow scope or confer grants. The runtime SHALL enforce authority when a Tool is used.
 
 #### Scenario: GitHub issue review requires GitHub-capable bindings
-- **WHEN** a user asks alan to inspect and review a GitHub issue in another
-  repository via delegated work
-- **THEN** the classified requirements include read access to the target
-  repository through a Host Mount and
-  a GitHub- or network-capable tool binding, before any child is spawned
+- **WHEN** a delegated launch explicitly requires GitHub access in its structured requirements
+- **THEN** the runtime checks the required binding and working mount before spawning
 
 #### Scenario: Local inspection classifies as Host-Mount-read only
-- **WHEN** a delegated task only inspects local files in another repository tree
-- **THEN** the classified requirements name a read-scoped Host Mount and no
-  network capability
+- **WHEN** a local review of README.md says “Do not access GitHub or run tests”
+- **THEN** a read-only working mount and LLM connection satisfy the basic launch requirements
+- **AND** the child gains no extra authority from the wording
 
 ### Requirement: Delegated Spawn Requires Namespace Satisfaction
 The runtime SHALL spawn a delegated child only when the namespace its exec spec

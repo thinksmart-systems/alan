@@ -10,13 +10,14 @@ async fn test_dispatch_virtual_tool_call_invoke_delegated_skill() {
     let mut state = create_test_transition_state();
     activate_test_delegated_skill(&mut state, "repo-review", "reviewer");
 
+    let task = "Review PR notes in README.md. Do not access GitHub, edit files or run tests.";
     let tool_call = NormalizedToolCall {
         id: "call_1".to_string(),
         name: "invoke_delegated_skill".to_string(),
         arguments: json!({
             "skill_id": "repo-review",
             "target": "reviewer",
-            "task": "Review the current diff and summarize risks.",
+            "task": task,
             "host_mounts": [{"grant": "grant-project", "target": "/mnt/source", "access": "read_only"}]
         }),
     };
@@ -95,6 +96,7 @@ async fn test_dispatch_virtual_tool_call_invoke_delegated_skill() {
         .as_ref()
         .expect("delegated launch should carry classified requirements")
         .requirements;
+    assert_eq!(requirements.len(), 2);
     assert!(requirements.iter().any(|requirement| matches!(
         requirement,
         alan_agent_protocol::DelegatedCapabilityRequirement::MountRead {
@@ -117,7 +119,7 @@ async fn test_dispatch_virtual_tool_call_invoke_delegated_skill() {
             _ => None,
         })
         .expect("expected delegated skill tool result");
-    assert!(tool_result.contains("\"task\":\"Review the current diff and summarize risks.\""));
+    assert!(tool_result.contains(&format!("\"task\":\"{task}\"")));
     assert!(tool_result.contains("\"status\":\"completed\""));
     assert!(tool_result.contains("Delegated review completed."));
     assert!(tool_result.contains("child_run"));

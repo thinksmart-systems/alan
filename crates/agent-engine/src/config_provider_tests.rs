@@ -414,7 +414,6 @@ fn test_default_functions() {
     assert_eq!(default_llm_timeout_secs(), 180);
     assert_eq!(default_tool_timeout_secs(), 30);
     assert_eq!(default_prompt_snapshot_max_chars(), 8000);
-    assert_eq!(default_tool_repeat_limit(), 4);
     assert_eq!(default_streaming_mode(), StreamingMode::Auto);
     assert_eq!(
         default_partial_stream_recovery_mode(),

@@ -92,8 +92,7 @@ fn missing_project_mount_retains_capability_mismatch_before_cwd_rejection() {
     let mut spec = spec();
     spec.launch.cwd = Some("/mnt/source".into());
     spec.delegated = Some(alan_agent_protocol::DelegatedSpawnContext {
-        requirements: crate::runtime::delegation_capabilities::classify_delegated_task_requirements(
-            "Read fixture.txt",
+        requirements: crate::runtime::delegation_capabilities::delegated_launch_requirements(
             spec.launch.cwd.as_deref(),
         ),
     });
@@ -803,8 +802,7 @@ async fn delegated_skill_child_launch_through_proc_clone_with_role_mounts_and_mu
         delegated: None,
     };
     delegated_spec.delegated = Some(alan_agent_protocol::DelegatedSpawnContext {
-        requirements: crate::runtime::delegation_capabilities::classify_delegated_task_requirements(
-            &delegated_spec.launch.task,
+        requirements: crate::runtime::delegation_capabilities::delegated_launch_requirements(
             delegated_spec.launch.cwd.as_deref(),
         ),
     });
