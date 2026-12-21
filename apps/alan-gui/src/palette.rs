@@ -20,8 +20,8 @@ use crate::tactile;
 fn guarded_control_for_command(command: &Command) -> Option<&'static str> {
     use Command::*;
     match command {
-        Stage(_) | Window(_) | Agent(..) | Decision(..) | ToggleDesktop | OpenSettings
-        | OpenDrawer(_) | ToggleDrawer | NextYield => None,
+        Stage(_) | Window(_) | Agent(..) | Decision(..) | ToggleDesktop | AgentsMonitor
+        | OpenSettings | OpenDrawer(_) | ToggleDrawer | NextYield => None,
         ToggleMountFinder => Some(ids::INSPECTOR_FINDER_MOUNT),
         _ => Some("native Alan window"),
     }
@@ -133,6 +133,7 @@ pub enum Command {
     AnotherView,
 
     ToggleDesktop,
+    AgentsMonitor,
     OpenProject,
     UnboundView,
     OpenMountPicker,
@@ -179,6 +180,11 @@ pub fn items(store: Store) -> Vec<Item> {
             label: "Show or restore desktop".into(),
             hint: "⌘0".into(),
             command: Command::ToggleDesktop,
+        },
+        Item {
+            label: "Agents monitor".into(),
+            hint: "Live overview".into(),
+            command: Command::AgentsMonitor,
         },
         Item {
             label: "New chat".into(),
@@ -491,6 +497,7 @@ pub(crate) fn run(store: Store, command: &Command) {
             }
         }
         Command::ToggleDesktop => store.toggle_desktop(),
+        Command::AgentsMonitor => store.open_agents_monitor(),
         Command::OpenProject => {
             store.settings_open.set(false);
             store.pick_project();

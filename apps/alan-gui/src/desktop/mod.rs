@@ -1,5 +1,6 @@
 //! A single scrollable surface. Only the selected tile owns the SDK composer
 //! and keyboard controls. Other tiles are read-only projections of owner files.
+pub(crate) mod agents_monitor;
 mod blank;
 pub(crate) use blank::empty_conversation;
 pub(crate) mod delegation;
@@ -34,6 +35,7 @@ pub(crate) struct Desktop {
     owner: Signal<Target>,
     reveal: Signal<u64>,
     pub delegation: Signal<bool>,
+    pub agents_monitor: Signal<bool>,
     pub resuming: Signal<Option<crate::work::Choice>>,
     pub failed_creations: Signal<Vec<alan_agent_protocol::NewAgentRequest>>,
     pages: Signal<HashMap<String, namespace::Page>>,
@@ -66,6 +68,7 @@ impl Desktop {
             owner: signal(Target::Home),
             reveal: signal(0),
             delegation: signal(false),
+            agents_monitor: signal(false),
             resuming: signal(None),
             failed_creations: signal(vec![]),
             pages: signal(HashMap::new()),
@@ -595,6 +598,7 @@ impl Store {
             || self.confirm_action.with_untracked(Option::is_some)
             || self.open_prompt.with_untracked(Option::is_some)
             || self.desktop.delegation.get_untracked()
+            || self.desktop.agents_monitor.get_untracked()
             || self.workstream_form_open.get_untracked()
             || self.mount_picker_open.get_untracked()
             || self.palette_open.get_untracked()
@@ -722,6 +726,14 @@ impl Store {
         self.desktop.menu.set(None);
         self.desktop.resuming.set(None);
         self.desktop.delegation.set(true);
+    }
+    pub(crate) fn open_agents_monitor(&self) {
+        self.desktop.menu.set(None);
+        self.desktop.agents_monitor.set(true);
+    }
+    pub(crate) fn toggle_agents_monitor(&self) {
+        self.desktop.menu.set(None);
+        self.desktop.agents_monitor.update(|open| *open = !*open);
     }
 }
 

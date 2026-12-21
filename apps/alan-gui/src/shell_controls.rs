@@ -40,6 +40,10 @@ pub(crate) fn handle_escape(store: Store) {
         store.desktop.delegation.set(false);
         return;
     }
+    if store.desktop.agents_monitor.get_untracked() {
+        store.desktop.agents_monitor.set(false);
+        return;
+    }
     if store.stage_obscured() {
         if store.active_diff().is_some() {
             store.reveal_bound_agent();

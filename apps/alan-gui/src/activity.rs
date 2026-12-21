@@ -54,17 +54,6 @@ impl Work {
         }
         text
     }
-
-    pub fn total(instances: &[Instance]) -> Self {
-        let mut total = Self::default();
-        for instance in instances {
-            let work = instance.work();
-            total.running += work.running;
-            total.waiting += work.waiting;
-            total.partial |= work.partial;
-        }
-        total
-    }
 }
 
 pub(crate) fn fresh(t: Option<std::time::Instant>) -> bool {
