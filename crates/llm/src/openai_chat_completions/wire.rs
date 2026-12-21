@@ -259,6 +259,11 @@ pub struct OpenAiChatCompletionsChoice {
 
 #[derive(Debug, Deserialize)]
 pub struct OpenAiChatCompletionsUsage {
+    // Optional gateway extensions. Unrecognized values must not break streaming.
+    #[serde(default)]
+    pub cost_usd: serde_json::Value,
+    #[serde(default)]
+    pub cost: serde_json::Value,
     pub prompt_tokens: i32,
     pub prompt_tokens_details: Option<OpenAiChatCompletionsPromptTokensDetails>,
     /// DeepSeek Chat Completions reports cached input tokens at the top level
@@ -268,6 +273,17 @@ pub struct OpenAiChatCompletionsUsage {
     pub completion_tokens: i32,
     pub total_tokens: i32,
     pub completion_tokens_details: Option<OpenAiChatCompletionsCompletionTokensDetails>,
+}
+
+impl OpenAiChatCompletionsUsage {
+    pub(super) fn reported_cost(&self) -> Option<f64> {
+        let value = match (self.cost_usd.as_f64(), self.cost.as_f64()) {
+            (Some(a), Some(b)) if (a - b).abs() > 1e-12 => return None,
+            (Some(a), _) | (_, Some(a)) => a,
+            _ => return None,
+        };
+        (value.is_finite() && value >= 0.0).then_some(value)
+    }
 }
 
 #[derive(Debug, Deserialize)]
