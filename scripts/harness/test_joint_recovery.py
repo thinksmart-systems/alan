@@ -46,7 +46,7 @@ class JointRecovery(unittest.TestCase):
 
         self.obs.key = "placeholder"
         with patch("joint_provider.chat", delayed_reply):
-            self.request("TURN-END MEMORY WRITE PLAN", tools=False)
+            self.request("You are performing a TURN-END MEMORY WRITE PLAN.", tools=False)
         admitted, settled = map(json.loads, (self.root / "events.jsonl").read_text().splitlines())
         self.assertTrue(admitted["memory"])
         self.assertEqual((settled["phase"], settled["call"]), ("denyA", admitted["call"]))

@@ -28,6 +28,11 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def memory_plan(data):
+    return (not data.get("tools") and data["messages"]
+            and str(data["messages"][0].get("content")).startswith("You are performing a TURN-END MEMORY WRITE PLAN."))
+
+
 def chat(key, body, timeout):
     conn = http.client.HTTPSConnection("api.commandcode.ai", timeout=timeout)
     try:
@@ -79,6 +84,7 @@ class Observer:
         self.calls = self.tokens = self.spend = 0
         self.phase, self.summary, self.error = "start", "", None
         self.post_compaction = set()
+        self.memory_drops = 0
         self.events = threading.Event(), threading.Event(), threading.Event()
         self.secret = secrets.token_hex(24)
         self.idle_since = self.started
@@ -136,7 +142,7 @@ class Observer:
         left = self.remaining()
         self.calls += 1
         self.log("reserved", phase=phase, call=self.calls, compact=compact, tools=tools, digest=sha(body),
-                 size=len(body), memory=not tools and "TURN-END MEMORY WRITE PLAN" in messages,
+                 size=len(body), memory=memory_plan(data),
                  hold=HOLD in messages, trace=TRACE in messages,
                  raw_hold=any(HOLD in str(m.get("content")) for m in data["messages"] if m["role"] == "user"),
                  checkpoint=bool(self.summary and self.summary in messages))
@@ -182,7 +188,7 @@ def serve(obs):
         def do_POST(self):
             if self.path != "/v1/chat/completions" or self.headers.get("Authorization") != "Bearer " + obs.secret:
                 return self.send_error(403)
-            late = False
+            late = settled_memory = False
             obs.idle_since = None
             try:
                 self.connection.settimeout(15)
@@ -191,6 +197,7 @@ def serve(obs):
                     raise ValueError("request size")
                 data = json.loads(self.rfile.read(size))
                 raw, late = obs.generate(data)
+                settled_memory = memory_plan(data)
                 if late:
                     obs.log("held", call=obs.calls)
                     ready, release, done = obs.events
@@ -203,7 +210,11 @@ def serve(obs):
                 self.end_headers()
                 self.wfile.write(raw)
             except (BrokenPipeError, ConnectionResetError):
-                if not late:
+                if settled_memory:
+                    # Only a fully metered best-effort response can outlive its consumer.
+                    obs.memory_drops += 1
+                    obs.log("memory_delivery_unknown", call=obs.calls)
+                elif not late:
                     obs.error = "unexpected disconnect"
                     obs.log("blocked", reason=obs.error)
             except Exception as error:

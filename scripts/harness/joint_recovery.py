@@ -80,7 +80,9 @@ def observe(obs, stack, call, cli):
 
     def invoke(method, **args):
         out = call(method, instance_id=owner["instance_id"], **args)
-        assert not out["isError"], method
+        if out["isError"]:
+            obs.log("mcp_error", method=method)
+            raise RuntimeError(method)
         return out
 
     def turn(phase, interrupt=False):
@@ -110,6 +112,7 @@ def observe(obs, stack, call, cli):
             assert done.wait(10)
             obs.remaining()
             obs.log("late")
+        obs.drain()
         return actions
 
     def revoke():
@@ -125,7 +128,6 @@ def observe(obs, stack, call, cli):
         assert len(actions) == 1 and actions[0]["name"] == "read_file" and actions[0]["status"] == "failed"
         assert "grant was revoked or replaced" in actions[0]["preview"]
         obs.log("denied")
-        obs.drain()
 
     def edit(phase):
         actions = turn(phase, phase != "release")
@@ -158,7 +160,6 @@ def observe(obs, stack, call, cli):
                 for i in range(11):
                     assert not turn(f"note{i}")
                     check()
-                obs.drain()
                 obs.phase = "compact"
                 invoke("control", verb="compact")
                 deadline = time.monotonic() + 110
@@ -173,14 +174,17 @@ def observe(obs, stack, call, cli):
         assert all(a["name"] in ("cd", "list_dir", "glob", "read_file") for a in actions)
         if obs.task == TASKS["release"]:
             edit("release")
-            obs.drain()
         else:
             revoke()
             denied("denyAgain")
     finally:
         try:
             if owner and not owner.get("isError"):
-                assert invoke("stop")["stopped"]
+                stopped = call("stop", instance_id=owner["instance_id"])
+                if stopped.get("isError") or not stopped.get("stopped"):
+                    obs.log("stop_failed")
+                    if not obs.error:
+                        raise RuntimeError("stop")
         finally:
             check()
 
@@ -265,7 +269,7 @@ def main():
         except Exception as error:
             obs.log("incomplete", reason=type(error).__name__)
             raise
-        obs.log("complete", calls=obs.calls, tokens=obs.tokens, micro_usd=obs.spend)
+        obs.log("complete", calls=obs.calls, tokens=obs.tokens, micro_usd=obs.spend, memory_drops=obs.memory_drops)
         print(args.case, obs.calls, obs.tokens, obs.spend)
 
 

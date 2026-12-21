@@ -75,3 +75,20 @@ time, call and token limits. Reduce the cost ceiling to USD 1.50 per
 case. Including the earlier start this bounds both plans together at
 142 calls and USD 3.055018 estimated. Use new output paths and retain
 the partial journal. No new authority or daily credit.
+
+### Foreground and background attribution
+
+Plan `5b527e7ac78f` passed the first restart and stopped at note 3 on a
+disconnect delivering a settled Tool-free turn-end memory plan. All
+21 calls settled (167,476 input and 2,461 output tokens, USD 0.079068
+estimated). No compaction occurred. The target and receipt B remained
+unchanged. Keep this incomplete case and the unstarted revoked case.
+
+For the next two-case plan, drain after every turn, including ordinary
+status updates. Record a disconnect while delivering an already settled
+turn-end memory plan as unknown memory delivery. It cannot earn memory
+credit. Keep provider failures, missing settlement, foreground failures,
+compaction gaps and any other unclassified disconnect fatal. No memory
+delivery claim enters the effect check. The same two case limits put
+the combined ceiling at 163 calls and USD 3.134086 estimated, including
+both stopped plans.
