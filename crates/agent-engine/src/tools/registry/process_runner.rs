@@ -306,14 +306,6 @@ impl ToolProcessRunner {
             .map(|tool| tool.capability(arguments))
     }
 
-    /// Whether the named Tool declares this exact invocation safe to repeat.
-    pub(crate) fn allows_idempotent_retry_for_tool(&self, name: &str, arguments: &Value) -> bool {
-        self.inner
-            .tools
-            .get(name)
-            .is_some_and(|tool| tool.allows_idempotent_retry(arguments))
-    }
-
     pub(crate) fn authority_revision(&self, pid: u64) -> Option<u64> {
         let authority = self
             .inner

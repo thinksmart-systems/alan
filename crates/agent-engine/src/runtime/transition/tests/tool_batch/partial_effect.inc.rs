@@ -101,7 +101,7 @@ async fn counted_partial_effect_remains_unknown(cancel_after_effect: bool) {
     trigger.await.unwrap();
     assert_eq!(count.load(Ordering::SeqCst), 1);
     let identity = build_effect_identity(
-        &state.machine,
+        &state.machine, "first",
         "blocked_effect",
         &json!({}),
         EffectCategory::Process,
@@ -125,7 +125,7 @@ async fn counted_partial_effect_remains_unknown(cancel_after_effect: bool) {
     );
     let fresh_cancel = CancellationToken::new();
     assert_eq!(
-        run_blocked_effect(&mut state, "second", &fresh_cancel).await,
+        run_blocked_effect(&mut state, "first", &fresh_cancel).await,
         crate::runtime::tool_execution::ToolExecutionOutcome::PauseTurn
     );
     assert_eq!(count.load(Ordering::SeqCst), 1);
@@ -148,7 +148,7 @@ async fn counted_partial_effect_remains_unknown(cancel_after_effect: bool) {
     )
     .await;
     assert_eq!(
-        run_blocked_effect(&mut recovered, "recovered", &fresh_cancel).await,
+        run_blocked_effect(&mut recovered, "first", &fresh_cancel).await,
         crate::runtime::tool_execution::ToolExecutionOutcome::PauseTurn
     );
     assert_eq!(count.load(Ordering::SeqCst), 1);
@@ -178,7 +178,7 @@ async fn budget_deadline_cleans_up_real_tool_and_budget_approval_never_authorize
     assert_eq!(count.load(Ordering::SeqCst),1);
     assert!(!cancel.is_cancelled());
     assert!(!state.machine.submission_was_cancelled());
-    let identity = build_effect_identity(&state.machine,"blocked_effect",&json!({}),EffectCategory::Process);
+    let identity = build_effect_identity(&state.machine, "budget-deadline","blocked_effect",&json!({}),EffectCategory::Process);
     assert_eq!(state.machine.effect_by_idempotency_key(&identity.idempotency_key).unwrap().status,crate::rollout::EffectStatus::Unknown);
     let id = state.machine.pending_request_ids().into_iter().next().unwrap();
     let action = handle_runtime_op(&mut state, Op::Resume {
@@ -187,7 +187,7 @@ async fn budget_deadline_cleans_up_real_tool_and_budget_approval_never_authorize
     assert!(matches!(action, RuntimeOpAction::ReplayApprovedToolBatch {
         approved_unknown_effect_call_id:None, approved_tool_escalation_call_id:None, ..
     }));
-    assert_eq!(run_blocked_effect(&mut state,"retry-after-budget",&cancel).await,crate::runtime::tool_execution::ToolExecutionOutcome::PauseTurn);
+    assert_eq!(run_blocked_effect(&mut state,"budget-deadline",&cancel).await,crate::runtime::tool_execution::ToolExecutionOutcome::PauseTurn);
     assert_eq!(count.load(Ordering::SeqCst),1);
     assert_ne!(state.machine.pending_confirmation().unwrap().checkpoint_type,crate::approval::TASK_BUDGET_CHECKPOINT_TYPE);
 }

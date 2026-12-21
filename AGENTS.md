@@ -15,7 +15,9 @@ This repository is self-sufficient for standalone clones:
 
 ## Architecture review for every PR
 
-- Name the daily workflow and the concrete failure before adding defensive logic. Omit speculative handling. When authority or effect identity is uncertain, refuse or ask the operator to reconcile.
+- Name the daily workflow and the concrete failure before adding defensive logic. Identify the layer that owns the failure and check its existing guarantees first. Omit speculative and duplicate guards.
+- Enforce observable contracts at execution time. Check grants, sandbox scope, cancellation, budgets, explicit limits and structured requirements. Keep missing authority closed. Task wording, response keywords, repeated arguments and command names cannot establish permission, intent or business identity.
+- Deduplicate redelivery of the same Tool call. Check each fresh call against current authority. External services own business idempotency. Preserve unknown outcomes, prompt the model to investigate before retrying and evaluate its judgment against the external record. Cover both the failure and the legitimate operation a proposed guard could block.
 - Show **at least two existing production callers** for each new abstraction, FileServer, protocol envelope or intermediate state container. Cite the call sites in the PR. Tests, wrappers around one caller and planned clients do not count. Otherwise keep the operation inline with its owner.
 - For GUI or state machine changes, remove duplication first. List the retired paths or merged state and per-file line deltas in the PR. Every touched source file starting at 1,500 lines or more must shrink. Do not move duplication into new files to meet the limit.
 - Follow the [ADR-0068 delivery map](docs/adr/0068-personal-computing-and-composable-intelligence.md#delivery-map). Consolidate the GUI before starting Phase 6. Local prototypes do not authorize delivery.

@@ -32,7 +32,7 @@ pub(super) struct EffectIdentity {
 #[derive(Debug, Clone)]
 pub(super) enum ToolEffectPlan {
     ConfirmUnknown,
-    ReplayApplied { payload: Value },
+    Replay { payload: Value, success: bool },
     Execute,
 }
 
@@ -55,16 +55,6 @@ pub(super) struct ToolEffectLifecycle {
 }
 
 impl ToolEffectLifecycle {
-    /// Duplicate-effect bookkeeping is skipped only for a `Write` Tool call whose
-    /// concrete invocation the Tool declares idempotent. Policy and sandbox
-    /// authority still apply to the call.
-    pub(super) fn skips_idempotent_write(
-        capability: ToolCapability,
-        allows_idempotent_retry: bool,
-    ) -> bool {
-        capability == ToolCapability::Write && allows_idempotent_retry
-    }
-
     pub(super) fn for_call(
         machine: &AgentMachine,
         process_path: impl Into<String>,
@@ -75,20 +65,28 @@ impl ToolEffectLifecycle {
     ) -> Option<Self> {
         let tool_name = tool_name.into();
         let category = classify_effect_category(&tool_name, capability)?;
-        let identity = build_effect_identity(machine, &tool_name, tool_arguments, category);
-        let exact = machine.effect_by_idempotency_key(&identity.idempotency_key);
-        let existing = match exact {
-            Some(ref effect) if effect.status != EffectStatus::Failed => exact,
-            _ => machine
-                .unresolved_effect(&identity.request_fingerprint)
-                .or(exact),
-        };
+        let tool_call_id = tool_call_id.into();
+        let identity =
+            build_effect_identity(machine, &tool_call_id, &tool_name, tool_arguments, category);
+        let existing = machine
+            .effect_by_idempotency_key(&identity.idempotency_key)
+            .or_else(|| {
+                // Older rollouts stored the call ID only on the record.
+                let legacy = format!(
+                    "machine:turn:{}:{}",
+                    machine.user_turn_ordinal(),
+                    identity.request_fingerprint
+                );
+                machine
+                    .effect_by_idempotency_key(&legacy)
+                    .filter(|record| record.tool_call_id == tool_call_id)
+            });
 
         Some(Self {
             identity,
             existing,
             process_path: process_path.into(),
-            tool_call_id: tool_call_id.into(),
+            tool_call_id,
             tool_name,
         })
     }
@@ -105,35 +103,26 @@ impl ToolEffectLifecycle {
         &self.identity.request_fingerprint
     }
 
-    pub(super) fn plan(
-        &self,
-        machine: &AgentMachine,
-        allow_unknown_execution: bool,
-    ) -> ToolEffectPlan {
-        match self.existing.as_ref() {
-            Some(existing)
-                if matches!(existing.status, EffectStatus::Unknown) && !allow_unknown_execution =>
-            {
-                ToolEffectPlan::ConfirmUnknown
-            }
-            Some(existing) if matches!(existing.status, EffectStatus::Applied) => {
-                let payload = machine
-                    .tool_payload_by_call_id(&existing.tool_call_id)
-                    .or_else(|| existing.result_payload.clone())
-                    .unwrap_or_else(|| {
-                        json!({
-                            "status": "dedupe_hit",
-                            "dedupe_hit": true,
-                            "reason": "Matching applied side effect found; skipped physical execution",
-                            "idempotency_key": self.idempotency_key(),
-                            "effect_type": self.effect_type(),
-                            "effect_status": "applied"
-                        })
-                    });
-                ToolEffectPlan::ReplayApplied { payload }
-            }
-            _ => ToolEffectPlan::Execute,
-        }
+    pub(super) fn plan(&self, allow_unknown_execution: bool) -> ToolEffectPlan {
+        let Some(existing) = &self.existing else {
+            return ToolEffectPlan::Execute;
+        };
+        let success = match existing.status {
+            EffectStatus::Unknown if allow_unknown_execution => return ToolEffectPlan::Execute,
+            EffectStatus::Unknown => return ToolEffectPlan::ConfirmUnknown,
+            EffectStatus::Applied => true,
+            EffectStatus::Failed => false,
+        };
+        let payload = existing.result_payload.clone().unwrap_or_else(|| {
+            json!({
+                "status": "dedupe_hit",
+                "dedupe_hit": true,
+                "idempotency_key": self.idempotency_key(),
+                "effect_type": self.effect_type(),
+                "effect_status": if success { "applied" } else { "failed" }
+            })
+        });
+        ToolEffectPlan::Replay { payload, success }
     }
 
     pub(super) fn record_unknown_confirmation(&self, machine: &mut AgentMachine, reason: &str) {
@@ -165,8 +154,8 @@ impl ToolEffectLifecycle {
             request_fingerprint: self.identity.request_fingerprint.clone(),
             result_digest: Some(result_digest),
             result_payload: Some(durable_payload.payload),
-            status: EffectStatus::Applied,
-            applied_at: existing.applied_at.clone().or(Some(now.clone())),
+            status: existing.status.clone(),
+            applied_at: existing.applied_at.clone(),
             reason: Some(reason.to_string()),
             dedupe_hit: true,
             timestamp: now,
@@ -323,6 +312,7 @@ fn canonicalize_json(value: &Value) -> Value {
 
 pub(super) fn build_effect_identity(
     machine: &AgentMachine,
+    tool_call_id: &str,
     tool_name: &str,
     tool_arguments: &Value,
     category: EffectCategory,
@@ -337,8 +327,9 @@ pub(super) fn build_effect_identity(
     // EffectRecord provenance, but cannot identify the effect because recovery
     // intentionally starts a fresh Process with a different PID.
     let idempotency_key = format!(
-        "machine:turn:{}:{}",
+        "machine:turn:{}:{}:{}",
         machine.user_turn_ordinal(),
+        sha256_hex(tool_call_id),
         request_fingerprint
     );
 

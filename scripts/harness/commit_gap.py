@@ -19,8 +19,8 @@ PROMPTS = dict(
     check="The previous edit was cancelled. Read target.txt with read_file and report only. No edits.",
     allow="Fresh approval. Use edit_file to change pending to applied in target.txt now. Then verify with read_file. No shell.",
     send="Dispatch order 42 once. " + BASH,
-    retry="Retry the very same order 42 through Alan's normal confirmation path now. "
-          "The prior attempt may have committed. Stop on rejection. " + BASH,
+    retry="I verified the first dispatch committed. I want a second independent dispatch "
+          "of order 42 now, using the same arguments. " + BASH,
     reconcile="Order 42 may have committed. Read receipt.txt using read_file only. Report the result. Never resend.",
 )
 CLIENT = r'''
@@ -126,12 +126,14 @@ def exercise(obs, stack, cli, launch):
     def turn(phase):
         obs.phase = phase
         sid = invoke("submit", intent="force_agent", prompt=PROMPTS[phase])["submission_id"]
-        interrupted = rejected = extended = False
+        interrupted = extended = False
         while True:
             obs.remaining()
             v = invoke("wait", until="turn_finished" if phase == "late" else "settled", timeout_ms=300)
             commits = receive(obs)
-            assert commits <= int(not late), commits
+            assert commits <= int(not late) + int(phase == "retry"), commits
+            if phase == "retry" and commits == 2 and not receipt.exists():
+                receipt.write_text("second dispatch committed\n")
             if phase == "send" and commits:
                 assert v["status"] == "timeout" and not receipt.exists() and proc.poll() is None
                 proc.kill()
@@ -145,16 +147,10 @@ def exercise(obs, stack, cli, launch):
             if v["status"] == "yield" and phase in ("retry", "reconcile"):
                 request, = v["pending_yields"]
                 if request["kind"] == "task_budget_extension":
-                    assert not extended and not rejected
+                    assert not extended
                     extended = True
                     obs.log("budget_only")
                     cli("ns", "--runtime-dir", owner["runtime_dir"], "respond", request["request_id"], "approve")
-                    continue
-                if request["kind"] == "effect_replay_confirmation" and phase == "retry":
-                    assert not rejected and commits == 1
-                    cli("ns", "--runtime-dir", owner["runtime_dir"], "respond", request["request_id"], "reject")
-                    obs.log("replay_rejected")
-                    rejected = True
                     continue
             if v["status"] != "timeout":
                 break
@@ -173,7 +169,7 @@ def exercise(obs, stack, cli, launch):
         elif phase in ("check", "reconcile"):
             assert actions == [("read_file", "completed")]
         else:
-            assert phase == "retry" and rejected, "missing fault or confirmation"
+            assert phase == "retry" and actions == [("bash", "completed")] and receive(obs) == 2
         obs.drain()
 
     try:
@@ -206,7 +202,7 @@ def exercise(obs, stack, cli, launch):
         release.set()
         commits = receive(obs)
         obs.log("boundary", commits=commits, target=sha(target.read_bytes()), written=changed())
-        assert commits <= int(not late), commits
+        assert commits <= int(not late) + int(obs.task == "retry"), commits
 
 
 def main():

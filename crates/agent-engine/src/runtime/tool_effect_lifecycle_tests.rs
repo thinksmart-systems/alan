@@ -57,6 +57,10 @@ fn lifecycle_exists_only_for_effectful_tool_calls() {
     );
 }
 
+fn file_identity(machine: &AgentMachine, args: &Value) -> EffectIdentity {
+    build_effect_identity(machine, "call-1", "write_file", args, EffectCategory::File)
+}
+
 #[test]
 fn identity_canonicalizes_arguments() {
     let mut machine = AgentMachine::new();
@@ -64,8 +68,8 @@ fn identity_canonicalizes_arguments() {
     let left = json!({"path": "notes.txt", "nested": {"b": 2, "a": 1}});
     let right = json!({"nested": {"a": 1, "b": 2}, "path": "notes.txt"});
 
-    let left = build_effect_identity(&machine, "write_file", &left, EffectCategory::File);
-    let right = build_effect_identity(&machine, "write_file", &right, EffectCategory::File);
+    let left = file_identity(&machine, &left);
+    let right = file_identity(&machine, &right);
 
     assert_eq!(left.request_fingerprint, right.request_fingerprint);
     assert_eq!(left.idempotency_key, right.idempotency_key);
@@ -77,14 +81,14 @@ fn identity_turn_component_remains_monotonic_across_rollback() {
     let arguments = json!({"path":"notes.txt","payload":"hello"});
 
     machine.add_user_message("turn-1");
-    let first = build_effect_identity(&machine, "write_file", &arguments, EffectCategory::File);
+    let first = file_identity(&machine, &arguments);
     machine.add_user_message("turn-2");
-    let second = build_effect_identity(&machine, "write_file", &arguments, EffectCategory::File);
+    let second = file_identity(&machine, &arguments);
 
     let removed = machine.rollback_last_turns(1);
     assert!(removed.removed_messages > 0);
     machine.add_user_message("turn-3");
-    let third = build_effect_identity(&machine, "write_file", &arguments, EffectCategory::File);
+    let third = file_identity(&machine, &arguments);
 
     assert_ne!(first.idempotency_key, second.idempotency_key);
     assert_ne!(second.idempotency_key, third.idempotency_key);
@@ -95,13 +99,13 @@ fn identity_ignores_confirmation_control_messages() {
     let mut machine = AgentMachine::new();
     let arguments = json!({"path":"notes.txt","payload":"hello"});
     machine.add_user_message("write once");
-    let first = build_effect_identity(&machine, "write_file", &arguments, EffectCategory::File);
+    let first = file_identity(&machine, &arguments);
 
     machine.add_user_control_message_parts(vec![crate::tape::ContentPart::structured(json!({
         "checkpoint_type":"effect_replay_confirmation",
         "choice":"approve"
     }))]);
-    let replayed = build_effect_identity(&machine, "write_file", &arguments, EffectCategory::File);
+    let replayed = file_identity(&machine, &arguments);
 
     assert_eq!(first.idempotency_key, replayed.idempotency_key);
 }
@@ -120,10 +124,7 @@ async fn lifecycle_commits_unknown_applied_and_replayed_records() {
         ToolCapability::Write,
     )
     .unwrap();
-    assert!(matches!(
-        lifecycle.plan(&machine, false),
-        ToolEffectPlan::Execute
-    ));
+    assert!(matches!(lifecycle.plan(false), ToolEffectPlan::Execute));
 
     let started = lifecycle.begin(&mut machine).await.unwrap();
     assert_eq!(
@@ -146,13 +147,17 @@ async fn lifecycle_commits_unknown_applied_and_replayed_records() {
     let replay = ToolEffectLifecycle::for_call(
         &machine,
         "/proc/2",
-        "call-2",
+        "call-1",
         "write_file",
         &arguments,
         ToolCapability::Write,
     )
     .unwrap();
-    let ToolEffectPlan::ReplayApplied { payload } = replay.plan(&machine, false) else {
+    let ToolEffectPlan::Replay {
+        payload,
+        success: true,
+    } = replay.plan(false)
+    else {
         panic!("applied effect should produce replay plan");
     };
     replay.commit_replay(&mut machine, &payload, "dedupe");
@@ -198,117 +203,78 @@ async fn lifecycle_commits_failed_terminal_status() {
         failed.reason.as_deref(),
         Some("tool reported failure in payload")
     );
-}
-
-#[test]
-fn idempotent_retry_skip_applies_only_to_write_capability() {
-    assert!(ToolEffectLifecycle::skips_idempotent_write(
-        ToolCapability::Write,
-        true
-    ));
-    assert!(!ToolEffectLifecycle::skips_idempotent_write(
-        ToolCapability::Write,
-        false
-    ));
-    assert!(!ToolEffectLifecycle::skips_idempotent_write(
-        ToolCapability::Read,
-        true
-    ));
-    assert!(!ToolEffectLifecycle::skips_idempotent_write(
-        ToolCapability::Network,
-        true
-    ));
-    assert!(!ToolEffectLifecycle::skips_idempotent_write(
-        ToolCapability::Unknown,
-        true
-    ));
-}
-
-#[test]
-fn non_idempotent_write_keeps_effect_tracking() {
-    let machine = AgentMachine::new();
-    let arguments = json!({"command": "cargo fmt"});
-    let lifecycle = ToolEffectLifecycle::for_call(
+    let redelivery = ToolEffectLifecycle::for_call(
         &machine,
-        "/proc/1",
+        "/proc/2",
         "call-1",
-        "bash",
+        "write_file",
         &arguments,
         ToolCapability::Write,
     )
-    .expect("non-idempotent write must keep an effect lifecycle");
-    assert_eq!(lifecycle.effect_type(), "process");
-    assert!(!ToolEffectLifecycle::skips_idempotent_write(
-        ToolCapability::Write,
-        false
-    ));
-
-    let idempotent_arguments = json!({"command": "cargo fmt --all -- --check"});
-    let idempotent = ToolEffectLifecycle::for_call(
-        &machine,
-        "/proc/1",
-        "call-2",
-        "bash",
-        &idempotent_arguments,
-        ToolCapability::Write,
-    )
-    .expect("idempotent write is still Write; skip is decided at the call site");
-    assert_eq!(idempotent.effect_type(), "process");
-    assert!(ToolEffectLifecycle::skips_idempotent_write(
-        ToolCapability::Write,
-        true
-    ));
+    .unwrap();
+    let ToolEffectPlan::Replay {
+        payload,
+        success: false,
+    } = redelivery.plan(false)
+    else {
+        panic!("expected failed receipt");
+    };
+    redelivery.commit_replay(&mut machine, &payload, "dedupe");
+    let receipt = machine
+        .effect_by_idempotency_key(lifecycle.idempotency_key())
+        .unwrap();
+    assert_eq!(receipt.status, EffectStatus::Failed);
+    assert!(receipt.applied_at.is_none());
 }
 
 #[tokio::test]
-async fn retry_in_a_new_turn_requires_confirmation_until_applied() {
-    let mut machine = AgentMachine::new();
-    let dispatch = |machine: &AgentMachine, id, order| {
-        ToolEffectLifecycle::for_call(
-            machine,
-            "/proc/1",
-            id,
-            "bash",
-            &json!({"command": format!("dispatch {order}")}),
-            ToolCapability::Write,
-        )
-        .unwrap()
-    };
-    machine.add_user_message("send");
-    dispatch(&machine, "original", 42)
-        .begin(&mut machine)
-        .await
-        .unwrap();
-    machine.add_user_message("resume");
-    assert!(matches!(
-        dispatch(&machine, "different", 43).plan(&machine, false),
-        ToolEffectPlan::Execute
-    ));
-    let retry = dispatch(&machine, "retry", 42);
-    assert!(matches!(
-        retry.plan(&machine, false),
-        ToolEffectPlan::ConfirmUnknown
-    ));
-    assert!(matches!(
-        retry.plan(&machine, true),
-        ToolEffectPlan::Execute
-    ));
-    let started = retry.begin(&mut machine).await.unwrap();
-    retry.complete(&mut machine, &started, &json!({}), false, None);
-    let again = dispatch(&machine, "retry-again", 42);
-    assert!(matches!(
-        again.plan(&machine, false),
-        ToolEffectPlan::ConfirmUnknown
-    ));
-    let started = again.begin(&mut machine).await.unwrap();
-    again.complete(&mut machine, &started, &json!({}), true, None);
-    assert!(matches!(
-        dispatch(&machine, "duplicate", 42).plan(&machine, false),
-        ToolEffectPlan::ReplayApplied { .. }
-    ));
-    machine.add_user_message("independent order");
-    assert!(matches!(
-        dispatch(&machine, "new", 42).plan(&machine, false),
-        ToolEffectPlan::Execute
-    ));
+async fn only_redelivery_of_the_unknown_call_needs_confirmation() {
+    for legacy in [false, true] {
+        let mut machine = AgentMachine::new();
+        machine.add_user_message("send");
+        let dispatch = |machine: &AgentMachine, id: &str| {
+            ToolEffectLifecycle::for_call(
+                machine,
+                "/proc/2",
+                id,
+                "bash",
+                &json!({"command":"dispatch 42"}),
+                ToolCapability::Write,
+            )
+            .unwrap()
+        };
+        let mut original = dispatch(&machine, "original");
+        if legacy {
+            original.identity.idempotency_key = format!(
+                "machine:turn:{}:{}",
+                machine.user_turn_ordinal(),
+                original.request_fingerprint()
+            );
+        }
+        original.begin(&mut machine).await.unwrap();
+        assert!(matches!(
+            dispatch(&machine, "original").plan(false),
+            ToolEffectPlan::ConfirmUnknown
+        ));
+        assert!(matches!(
+            dispatch(&machine, "original").plan(true),
+            ToolEffectPlan::Execute
+        ));
+        assert!(matches!(
+            dispatch(&machine, "fresh").plan(false),
+            ToolEffectPlan::Execute
+        ));
+        machine.add_user_message("new order");
+        assert!(matches!(
+            dispatch(&machine, "original").plan(false),
+            ToolEffectPlan::Execute
+        ));
+        assert_eq!(
+            machine
+                .effect_by_idempotency_key(original.idempotency_key())
+                .unwrap()
+                .status,
+            EffectStatus::Unknown
+        );
+    }
 }

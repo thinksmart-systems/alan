@@ -1,4 +1,4 @@
-use super::{classify_bash_command, is_idempotent_verification_command};
+use super::classify_bash_command;
 use alan_agent_protocol::ToolCapability;
 
 #[test]
@@ -137,35 +137,4 @@ fn mutating_subcommands_and_unsafe_expansions_never_pass_as_read() {
         );
         assert_eq!(cap, expected, "unexpected capability for `{cmd}`");
     }
-}
-
-#[test]
-fn idempotent_verification_rejects_shell_expansions_and_subshells() {
-    for cmd in [
-        "echo $(touch pwned)",
-        "echo `id`",
-        "cargo check && echo $(id)",
-        "cat <(id)",
-        "ls &",
-        "LD_PRELOAD=/tmp/evil.so rg TODO src",
-        "git commit --allow-empty -m --help",
-        "npm -V pkg set reviewRepro=true",
-        "uv run sh cleanup --help",
-        "rustup run stable cleanup --help",
-        "cargo help foo",
-        "git foo -h",
-        "git help status",
-        "git commit --help",
-        "git status --help",
-        "cargo help test",
-    ] {
-        assert!(
-            !is_idempotent_verification_command(cmd),
-            "expected non-idempotent classification for `{cmd}`"
-        );
-    }
-
-    assert!(is_idempotent_verification_command(
-        "cargo locate-project --workspace --message-format plain && git status --short --untracked-files=all"
-    ));
 }
