@@ -91,3 +91,16 @@ Recovery requires a running managed project and an attributed rollout. Legacy en
 - `⌘R` — rescan projects and terminal sessions
 - `⌘,` — Settings
 - `Esc` — close the top overlay, or return to `Chat`
+
+### Welcome
+
+Welcome opens as a separate tile on first ordinary launch when there are no
+GUI preferences or saved session. Reopen it from **Alan → Welcome to Alan**.
+Close Welcome to skip account setup and use local commands. A draft stays in its own tile.
+
+Browser sign-in uses `alan login --no-default`. Welcome reads
+`alan account models <account>` on demand. ChatGPT uses visible provider
+priority or creation time where supplied. OpenRouter uses the account-filtered
+catalog, newest first, with text and tool support. A listed model may still
+require quota or additional access. **Save & continue** writes the default
+role for new chats without submitting a prompt.

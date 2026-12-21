@@ -521,7 +521,12 @@ impl Store {
             && crate::LAUNCH_SETTINGS.get().is_none()
             && self.last_saved_project.get_untracked().is_none()
         {
-            self.new_view();
+            if crate::prefs::prefs_path().is_some_and(|p| !p.exists()) {
+                self.open_tile(crate::desktop::Target::Welcome, false);
+                self.persist_prefs();
+            } else {
+                self.new_view();
+            }
         }
     }
 

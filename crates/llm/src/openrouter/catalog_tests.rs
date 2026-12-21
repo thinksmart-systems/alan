@@ -43,7 +43,7 @@ fn catalog_projects_context_and_reasoning_metadata() {
         model(
             "deepseek/deepseek-r1:free",
             json!({
-                "supported_parameters": ["reasoning_effort"],
+                "supported_parameters": ["reasoning_effort", "tools"],
                 "context_length": null
             }),
         ),
@@ -91,6 +91,7 @@ fn catalog_skips_unusable_entries_and_rejects_empty_results() {
             "image/only",
             json!({"architecture": {"output_modalities": ["image"]}}),
         ),
+        model("no/tools", json!({"supported_parameters":["temperature"]})),
         model("embed/only", json!({"endpoints": ["/api/v1/embeddings"]})),
         model(
             "no/context",
@@ -134,8 +135,9 @@ async fn model_catalog_fetches_authorized_models_endpoint() {
     let url = format!("http://{}/api/v1", listener.local_addr().unwrap());
     let body = json!({ "data": [model("anthropic/claude-sonnet-4.5", json!({}))] });
     let app = Router::new().route(
-        "/api/v1/models",
-        get(move |headers: HeaderMap| {
+        "/api/v1/models/user",
+        get(move |headers: HeaderMap, uri: axum::http::Uri| {
+            assert_eq!(uri.query(), Some("sort=newest"));
             let body = body.clone();
             async move {
                 assert_eq!(headers["authorization"], "Bearer sk-or-test");
@@ -169,7 +171,7 @@ async fn model_catalog_reports_status_without_body() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let app = Router::new().route(
-        "/models",
+        "/models/user",
         get(|| async { (axum::http::StatusCode::UNAUTHORIZED, "secret-token") }),
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });

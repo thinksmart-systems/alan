@@ -631,7 +631,9 @@ pub fn project_tool(
         .child(body(name).min_w(px(0.)).truncate())
 }
 
-fn draft_model(roles: &[String]) -> Option<(String, Option<alan_agent_protocol::ReasoningEffort>)> {
+pub(crate) fn draft_model(
+    roles: &[String],
+) -> Option<(String, Option<alan_agent_protocol::ReasoningEffort>)> {
     let role = roles
         .iter()
         .find_map(|line| line.strip_prefix("default: accounts/"))?;
@@ -644,7 +646,7 @@ fn draft_model(roles: &[String]) -> Option<(String, Option<alan_agent_protocol::
     Some((model.replace("%2F", "/").replace("%25", "%"), effort))
 }
 
-fn model_name(model: &str) -> String {
+pub(crate) fn model_name(model: &str) -> String {
     let slug = model.rsplit('/').next().unwrap_or_default();
     if let Some(version) = slug.strip_prefix("gpt-") {
         let (number, variant) = version.split_once('-').unwrap_or((version, ""));
@@ -663,6 +665,7 @@ pub fn model_tool(
     store: crate::state::Store,
     command: impl Fn() -> bool + Copy + 'static,
     live: bool,
+    open: impl Fn() + Copy + 'static,
 ) -> View {
     let selection = computed(move || {
         if live {
@@ -678,7 +681,9 @@ pub fn model_tool(
     });
     let label = move || match selection.get() {
         Some((model, _)) if !model.is_empty() => model_name(&model),
-        _ if !live && store.default_profile().is_none() => "Connect".into(),
+        _ if !live && store.default_profile().is_none() && !store.default_pool() => {
+            "Connect".into()
+        }
         _ => "Model".into(),
     };
     let effort = move || selection.get().and_then(|(_, effort)| effort);
@@ -705,7 +710,7 @@ pub fn model_tool(
                     .tooltip(crate::desktop::hint(move || {
                         format!("{} · Model settings", label())
                     }))
-                    .on_press(move || store.open_settings_tab(crate::state::SettingsTab::Routing))
+                    .on_press(open)
                     .child(body(label).min_w(px(0.)).truncate())
                     .child(when(
                         move || effort().is_some(),

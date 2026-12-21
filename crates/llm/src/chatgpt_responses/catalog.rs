@@ -18,6 +18,7 @@ struct ModelsResponse {
 #[derive(Deserialize)]
 struct CatalogModel {
     slug: String,
+    priority: Option<i64>,
     #[serde(default)]
     visibility: Option<String>,
     #[serde(default)]
@@ -31,6 +32,7 @@ struct CatalogModel {
 #[derive(Deserialize)]
 struct OpenAiModel {
     id: String,
+    created: Option<i64>,
     #[serde(default)]
     context_window: Option<u32>,
     #[serde(default)]
@@ -125,6 +127,20 @@ fn default_reasoning_for_slug(slug: &str) -> (Vec<ReasoningEffort>, Option<Reaso
 
 fn is_non_chat_openai_model(id: &str) -> bool {
     let lower = id.to_ascii_lowercase();
+    if [
+        "audio",
+        "realtime",
+        "transcribe",
+        "tts",
+        "image",
+        "search",
+        "moderation",
+    ]
+    .iter()
+    .any(|kind| lower.split('-').any(|part| part == *kind))
+    {
+        return true;
+    }
     [
         "dall-e-",
         "whisper-",
@@ -196,7 +212,9 @@ fn decode_models(bytes: &[u8]) -> Result<Vec<ProviderModel>> {
     let mut models = Vec::new();
     let total_models: usize;
 
-    if let Some(catalog_models) = response.models {
+    if let Some(mut catalog_models) = response.models {
+        // Stable sorting keeps the provider order for equal or missing ranks.
+        catalog_models.sort_by_key(|m| m.priority.unwrap_or(i64::MAX));
         total_models = catalog_models.len();
         for model in catalog_models
             .into_iter()
@@ -211,7 +229,8 @@ fn decode_models(bytes: &[u8]) -> Result<Vec<ProviderModel>> {
                 &mut models,
             )?;
         }
-    } else if let Some(data_models) = response.data {
+    } else if let Some(mut data_models) = response.data {
+        data_models.sort_by_key(|m| std::cmp::Reverse(m.created));
         total_models = data_models.len();
         for model in data_models
             .into_iter()
@@ -240,6 +259,29 @@ fn decode_models(bytes: &[u8]) -> Result<Vec<ProviderModel>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_order_uses_visibility_priority_and_created_not_model_names() {
+        let managed = decode_models(
+            br#"{"models":[
+            {"slug":"hidden","visibility":"hide","priority":0},
+            {"slug":"other","priority":90},
+            {"slug":"next","priority":2}
+        ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            managed.iter().map(|m| m.slug.as_str()).collect::<Vec<_>>(),
+            ["next", "other"]
+        );
+        let api = decode_models(br#"{"data":[
+            {"id":"gpt-old","created":1},{"id":"gpt-realtime","created":9},{"id":"gpt-future","created":7}
+        ]}"#).unwrap();
+        assert_eq!(
+            api.iter().map(|m| m.slug.as_str()).collect::<Vec<_>>(),
+            ["gpt-future", "gpt-old"]
+        );
+    }
 
     #[test]
     fn catalog_preserves_account_metadata_and_rejects_invalid_entries() {

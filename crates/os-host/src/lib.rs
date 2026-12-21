@@ -47,7 +47,7 @@ pub use macos_nfs_reification::{
     NfsLoopbackServer, NfsServerConfig, NfsService, ReifiedMountGcReport, ReifiedMountHandle,
     ReifiedMountManager, gc_stale_reified_mounts, mount_nfs_options,
 };
-pub use one_shot::complete_one_shot_prompt;
+pub use one_shot::{account_models, complete_one_shot_prompt};
 pub use paths::{AgentRuntimeStorePaths, HostStorePaths, SystemStorePaths};
 pub use reset::{ResetReport, ResetScope, reset_alan_stores};
 pub use secret_store::{EphemeralAdcFile, SecretStore, apply_profile_to_config};

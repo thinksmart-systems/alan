@@ -14,6 +14,8 @@ pub enum AccountAction {
         #[arg(long)]
         json: bool,
     },
+    /// Fetch a live ChatGPT or OpenRouter account catalog as JSON without generating text
+    Models { account_id: Option<String> },
     /// Show one routing account, quota, and cooldown
     Show {
         account_id: String,
@@ -192,6 +194,14 @@ pub async fn dispatch_account(action: AccountAction) -> Result<()> {
         AccountAction::List { json } => account::run_account_list(json).await?,
         AccountAction::Show { account_id, json } => {
             account::run_account_show(&account_id, json).await?
+        }
+        AccountAction::Models { account_id } => {
+            let (_stores, connections) = super::connection::load_connections().await?;
+            let account = account_id
+                .or_else(|| connections.default_profile.clone())
+                .ok_or_else(|| anyhow::anyhow!("choose an account first"))?;
+            let catalog = alan_os_host::account_models(&connections, &account).await?;
+            println!("{}", serde_json::to_string(&catalog)?);
         }
         AccountAction::Add {
             provider,

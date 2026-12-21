@@ -87,21 +87,42 @@ pub async fn run_login(
     provider: Option<String>,
     no_browser: bool,
     profile_override: Option<String>,
+    no_default: bool,
 ) -> Result<()> {
     let target = match provider {
         Some(raw) => LoginProviderTarget::from_str(&raw)?,
         None => prompt_provider_menu().await?,
     };
 
+    anyhow::ensure!(
+        !no_default
+            || matches!(
+                target,
+                LoginProviderTarget::Chatgpt | LoginProviderTarget::OpenRouter
+            ),
+        "--no-default requires chatgpt or openrouter"
+    );
     let open_browser = !no_browser;
     let profile = |provider| suggested_profile_id(provider, profile_override.clone());
 
     match target {
         LoginProviderTarget::Chatgpt => {
-            login_chatgpt_command(&profile(LlmProvider::Chatgpt)?, open_browser).await
+            login_browser_command(
+                LlmProvider::Chatgpt,
+                &profile(LlmProvider::Chatgpt)?,
+                open_browser,
+                !no_default,
+            )
+            .await
         }
         LoginProviderTarget::OpenRouter => {
-            login_openrouter_command(&profile(LlmProvider::OpenRouter)?, open_browser).await
+            login_browser_command(
+                LlmProvider::OpenRouter,
+                &profile(LlmProvider::OpenRouter)?,
+                open_browser,
+                !no_default,
+            )
+            .await
         }
         LoginProviderTarget::Vertex => {
             login_vertex_command(
@@ -217,48 +238,38 @@ async fn prompt_provider_menu() -> Result<LoginProviderTarget> {
     }
 }
 
-async fn login_chatgpt_command(profile_id: &str, open_browser: bool) -> Result<()> {
+async fn login_browser_command(
+    provider: LlmProvider,
+    profile_id: &str,
+    open_browser: bool,
+    set_default: bool,
+) -> Result<()> {
     let (mut stores, mut connections) = load_connections().await?;
     ensure_profile_exists(
         &mut stores,
         &mut connections,
         profile_id,
-        LlmProvider::Chatgpt,
-        None,
+        provider,
+        (provider == LlmProvider::OpenRouter).then_some(profile_id),
         BTreeMap::new(),
-        true,
+        false,
     )
     .await?;
     drop(stores);
     run_connection_login(profile_id, open_browser).await?;
-    let (_, connections) = load_connections().await?;
+    if !set_default {
+        println!("Connected {}.", display_identifier(profile_id));
+        return Ok(());
+    }
+    let (stores, connections) = load_connections().await?;
+    if connections.default_profile.as_deref() != Some(profile_id) {
+        super::connection::write_default_command(&stores, Some(profile_id)).await?;
+    }
     let model = effective_profile_model(&connections, profile_id);
     println!(
-        "Connected {} (provider=chatgpt, model={}) and set as default profile.",
+        "Connected {} (provider={}, model={}) and set as default profile.",
         display_identifier(profile_id),
-        model
-    );
-    Ok(())
-}
-
-async fn login_openrouter_command(profile_id: &str, open_browser: bool) -> Result<()> {
-    let (mut stores, mut connections) = load_connections().await?;
-    let cred_id = validated_profile_id(profile_id)?;
-    ensure_profile_exists(
-        &mut stores,
-        &mut connections,
-        profile_id,
-        LlmProvider::OpenRouter,
-        Some(&cred_id),
-        BTreeMap::new(),
-        true,
-    )
-    .await?;
-    login_openrouter_into_profile(&mut stores, &mut connections, profile_id, open_browser).await?;
-    let model = effective_profile_model(&connections, profile_id);
-    println!(
-        "Connected {} (provider=openrouter, model={}) and set as default profile.",
-        display_identifier(profile_id),
+        provider.as_str(),
         model
     );
     Ok(())

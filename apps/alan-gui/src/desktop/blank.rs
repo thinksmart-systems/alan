@@ -68,7 +68,9 @@ impl Store {
             }
             Target::Project(k) => Environment::Project(k),
             Target::Blank(e) => e,
-            Target::Home | Target::Settings | Target::RestoringSlot(_) => Environment::Home,
+            Target::Home | Target::Settings | Target::Welcome | Target::RestoringSlot(_) => {
+                Environment::Home
+            }
         }
     }
 
@@ -262,6 +264,9 @@ impl Store {
 // The website plate is white ink on black. Its luminance is the coverage
 // of the same engraving on the desktop's light and dark paper.
 pub(super) fn rabbit() -> View {
+    engraving(ink::accent)
+}
+pub(super) fn engraving(tint: fn() -> Hsla) -> View {
     use nsh_core::element::ImageSrc;
     static PLATE: std::sync::LazyLock<Option<ImageSrc>> = std::sync::LazyLock::new(|| {
         let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(include_bytes!(
@@ -278,7 +283,7 @@ pub(super) fn rabbit() -> View {
         Some(ImageSrc::rgba(w, h, rgba))
     });
     match PLATE.as_ref() {
-        Some(src) => view().child(image(src.clone()).w_full().h_full().tint_color(ink::accent)),
+        Some(src) => view().child(image(src.clone()).w_full().h_full().tint_color(tint)),
         None => view(),
     }
 }
@@ -379,8 +384,22 @@ pub(super) fn render(store: Store, id: Id) -> View {
             .unwrap_or_else(|| "default".to_string()),
         Environment::Home => "default".to_string(),
     };
-    let profile = move || store.default_profile();
-    let connect = move || !draft().trim_start().starts_with('!') && profile().is_none();
+    let model_settings = move || {
+        if store
+            .default_profile()
+            .is_none_or(|k| super::welcome::supports(store, &k))
+            && !store.default_pool()
+        {
+            store.open_tile(Target::Welcome, false)
+        } else {
+            store.open_settings_tab(SettingsTab::Routing)
+        }
+    };
+    let connect = move || {
+        !draft().trim_start().starts_with('!')
+            && store.default_profile().is_none()
+            && !store.default_pool()
+    };
     let submit = move || {
         if !active()
             || store.confirm_quit.get_untracked()
@@ -395,7 +414,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
             return;
         }
         if connect() {
-            store.open_settings_tab(SettingsTab::Routing);
+            model_settings();
         } else {
             let domain = brief_domain();
             if store.has_due_memory_brief(&domain) {
@@ -611,6 +630,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                             store,
                             move || draft().trim_start().starts_with('!'),
                             false,
+                            model_settings,
                         ))
                         .child(
                             send_control(

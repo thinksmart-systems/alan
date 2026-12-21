@@ -96,6 +96,9 @@ pub enum Commands {
         ///
         /// Command Code imports COMMAND_CODE_API_KEY or COMMANDCODE_API_KEY.
         provider: Option<String>,
+        /// Authenticate ChatGPT or OpenRouter without replacing the current default.
+        #[arg(long)]
+        no_default: bool,
         /// Skip Command Code browser sign-in or print the OAuth URL without opening it
         #[arg(long = "no-browser")]
         no_browser: bool,
@@ -662,7 +665,8 @@ pub async fn dispatch_subcommand(command: Commands) -> Result<Option<LegacyState
             no_browser,
             profile,
             account,
-        } => login::run_login(provider, no_browser, profile.or(account)).await?,
+            no_default,
+        } => login::run_login(provider, no_browser, profile.or(account), no_default).await?,
         Commands::Skills { action } => dispatch_skills(action)?,
         Commands::About => about::run()?,
         Commands::Doctor(args) => doctor::run(args)?,

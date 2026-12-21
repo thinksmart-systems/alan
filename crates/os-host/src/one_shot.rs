@@ -9,6 +9,53 @@ use anyhow::{Context, Result, bail};
 use crate::boot::ProductLlmClientFactory;
 use crate::paths::{HostStorePaths, SystemStorePaths};
 
+/// Read account-scoped model metadata without booting a Process or sending a prompt.
+pub async fn account_models(
+    connections: &ConnectionsFile,
+    profile: &str,
+) -> Result<alan_agent_protocol::UiProfileModelCatalog> {
+    let provider = connections.resolve_profile(Some(profile))?.provider;
+    anyhow::ensure!(
+        matches!(
+            provider,
+            alan_agent_engine::LlmProvider::Chatgpt | alan_agent_engine::LlmProvider::OpenRouter
+        ),
+        "live account discovery is available for ChatGPT and OpenRouter"
+    );
+    let client = account_client(&Config::default(), Some(profile), connections)?;
+    let models = client
+        .model_catalog()
+        .await?
+        .context("account supplied no model catalog")?;
+    anyhow::ensure!(!models.is_empty(), "account supplied no selectable models");
+    Ok(alan_agent_protocol::UiProfileModelCatalog {
+        profile: profile.into(),
+        provider: provider.as_str().into(),
+        models: models
+            .into_iter()
+            .map(|m| alan_agent_protocol::UiModelChoice {
+                model: m.slug,
+                supported_reasoning_efforts: m.supported_reasoning_efforts,
+                default_reasoning_effort: m.default_reasoning_effort,
+                driver: None,
+            })
+            .collect(),
+    })
+}
+
+fn account_client(
+    config: &Config,
+    profile: Option<&str>,
+    connections: &ConnectionsFile,
+) -> Result<LlmClient> {
+    let host = HostStorePaths::detect()?;
+    ProductLlmClientFactory::new(host.credentials, Some(host.managed_auth)).resolve(
+        config,
+        profile,
+        connections,
+    )
+}
+
 /// Execute a single stateless host-side LLM prompt using the active Connection Service profile.
 ///
 /// No Tape, Tool Registry, or Agent Process state is touched.
@@ -19,7 +66,6 @@ pub async fn complete_one_shot_prompt(
     timeout: Duration,
 ) -> Result<String> {
     let system_store = SystemStorePaths::detect()?;
-    let host_store = HostStorePaths::detect()?;
     let bindings = system_store.connection_bindings()?;
     let (connections, _) = ConnectionsFile::load_from_path(&bindings.metadata_path)?;
     let base_config = Config::load()?;
@@ -38,9 +84,7 @@ pub async fn complete_one_shot_prompt(
         })
         .or_else(|| connections.default_profile.clone());
 
-    let factory =
-        ProductLlmClientFactory::new(host_store.credentials, Some(host_store.managed_auth));
-    let mut client = factory.resolve(&base_config, effective_profile.as_deref(), &connections)?;
+    let mut client = account_client(&base_config, effective_profile.as_deref(), &connections)?;
     complete_one_shot_with_client(&mut client, system_prompt, user_prompt, timeout).await
 }
 

@@ -17,6 +17,7 @@ pub(crate) enum Target {
     Namespace(String),
     Diff(String),
     Project(String),
+    Welcome,
     Settings,
     Home,
 }
