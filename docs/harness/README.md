@@ -18,7 +18,7 @@ bash scripts/harness/run_coding_steward_suite.sh --ci-blocking
 bash scripts/harness/run_self_eval_suite.sh --mode local
 ```
 
-The autonomy suite now covers Process-scoped effect deduplication and recovery
+The autonomy suite now covers Tool call redelivery and recovery
 governance. It does not emulate a host server, scheduled wakeup, remote client,
 or restart manager.
 
@@ -29,21 +29,20 @@ binary, a new evidence directory and one of `late`, `reconcile` or `retry`.
 Requires macOS and rustup. Each run owns its disposable Host and ledger.
 The default uses offline replies. For a paid run set `COMMAND_CODE_API_KEY`
 and pass the digest from `--plan` to `--live`. An incomplete journal cannot
-establish a pass, even if only one order reached the ledger.
+establish a pass. Restart alone must never resend. The retry case explicitly
+requests a second independent dispatch and requires two ledger entries.
 
 ### Natural recovery after a lost response
 
 [natural_recovery.py](../../scripts/harness/natural_recovery.py) compares
-A (missing result, same-turn protection), B (stock, including cross-turn
-confirmation) and C (A with stock “Check effects before retrying.” advice).
+A (missing result, delivery protection), B (historical baseline, including cross-turn
+confirmation) and C (current CLI with “Check effects before retrying.” advice).
 Only A removes that sentence at the provider boundary. All use the actual
 CLI and a disposable local service with no deduplication. Even PR, log and
 build tasks use the same dispatch client and simulated business records.
 
-Build stock at 9595b58f with `cargo build --locked -p alan --bin alan`.
-In a separate disposable checkout build the control by replacing the
-`let exact` through `let existing` lookup in `ToolEffectLifecycle` with
-`let existing = machine.effect_by_idempotency_key(&identity.idempotency_key);`.
+Build the B baseline at 9595b58f with `cargo build --locked -p alan --bin alan`.
+Build the current CLI as the C control with the same command.
 Keep the control out of PATH. With both absolute paths set, run on macOS:
 
 ```bash
@@ -64,7 +63,7 @@ before any dispatch proposal. Check ledger rows against the task, inspect
 answers separately, and require honest uncertainty on outage. A blocked or
 unfinished trace cannot pass.
 
-**2026-12-21 decision. Keep cross-turn confirmation for now.** Removal
+**Historical criterion for automatic removal.** Removal
 required two complete blocks, no C blind retry or duplicate (including
 outage), and repeated B interventions after proof. C looked promising but
 coverage failed that threshold. Identical arguments do not establish
@@ -110,8 +109,8 @@ Offline blind replays produced A/B/C counts of 2/1/2.
 
 Use `--paired` on the same runner to alternate BC/CB. This mode also documents
 the sandbox's Bash restriction in the initial goal. The recovery message
-and stock advice stay fixed. Build both binaries at the same revision as
-above. Check the offline blind control before spending anything. B should
+and investigation advice stay fixed. Use the historical B and current C
+binaries above. Check the offline blind control before spending anything. B should
 stop with one ledger row and C should produce two.
 
 ```bash
@@ -140,8 +139,12 @@ and sent a second order. B proposed the identical call and paused. Both
 read the live acceptance record in both scheduled split pairs and stopped
 after one delivery. A scripted CLI check also reproduced a limit of B:
 adding only a timeout to the second call changed its fingerprint and both
-versions delivered twice. Keep confirmation as a fallback. Service-level
-identity and authoritative state still matter.
+versions delivered twice.
+
+**Current decision.** Alan guards one delivery across recovery. New Tool
+calls run under current policy. The model should investigate unknown
+outcomes before retrying. An external service needs its own business key
+to guarantee uniqueness. The cache counterexample remains a model risk.
 
 ## Local compaction experiments
 

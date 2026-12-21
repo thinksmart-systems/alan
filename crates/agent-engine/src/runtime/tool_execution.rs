@@ -28,10 +28,6 @@ use super::{
 
 mod runtime_inputs;
 
-#[cfg(test)]
-#[path = "tool_execution/idempotent_retry_tests.rs"]
-mod idempotent_retry_tests;
-
 pub(super) use runtime_inputs::ToolExecutionRuntime;
 
 pub(super) struct ToolExecutionRequest<'a> {
@@ -73,27 +69,14 @@ where
         cancel,
         task_cancel,
     } = request;
-    let skip_effect_lifecycle = ToolEffectLifecycle::skips_idempotent_write(
+    let effect_lifecycle = ToolEffectLifecycle::for_call(
+        runtime.machine,
+        &runtime.process_path,
+        tool_call.id.clone(),
+        tool_call.name.clone(),
+        tool_arguments,
         tool_capability,
-        runtime
-            .tool_execution
-            .allows_idempotent_retry(&tool_call.name, tool_arguments),
     );
-    let effect_lifecycle = if skip_effect_lifecycle {
-        // An idempotent verification command has no externally observable side
-        // effect, so duplicate-effect replay bookkeeping adds friction without
-        // protecting anything. Policy and sandbox enforcement still ran.
-        None
-    } else {
-        ToolEffectLifecycle::for_call(
-            runtime.machine,
-            &runtime.process_path,
-            tool_call.id.clone(),
-            tool_call.name.clone(),
-            tool_arguments,
-            tool_capability,
-        )
-    };
     let effect_plan = effect_lifecycle
         .as_ref()
         .map(|effect| effect.plan(runtime.machine, allow_approved_unknown_effect_execution));
@@ -165,16 +148,17 @@ where
     })
     .await;
 
-    if let Some(ToolEffectPlan::ReplayApplied {
+    if let Some(ToolEffectPlan::Replay {
+        success,
         payload: replay_payload,
     }) = effect_plan
     {
-        let dedupe_reason = "Matching applied side effect found; skipped physical execution";
+        let dedupe_reason = "Matching terminal receipt found; skipped physical execution";
         emit(Event::ToolCallCompleted {
             presentation: None,
             id: tool_call.id.clone(),
             name: Some(tool_call.name.clone()),
-            success: Some(true),
+            success: Some(success),
             result_preview: tool_result_preview(&replay_payload),
             audit: tool_audit.clone(),
         })
@@ -183,14 +167,14 @@ where
             &tool_call.name,
             tool_arguments.clone(),
             replay_payload.clone(),
-            true,
+            success,
             tool_audit,
         );
         runtime
             .machine
             .add_tool_message(&tool_call.id, &tool_call.name, replay_payload.clone());
         if let Some(effect) = effect_lifecycle.as_ref() {
-            effect.commit_replay(runtime.machine, &replay_payload, dedupe_reason);
+            effect.commit_replay(runtime.machine, dedupe_reason);
         }
         return Ok(ToolExecutionOutcome::Completed);
     }

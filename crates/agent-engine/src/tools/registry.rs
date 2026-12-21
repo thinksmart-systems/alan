@@ -50,16 +50,6 @@ pub trait Tool: Send + Sync {
         false
     }
 
-    /// Whether repeating this exact invocation is safe because it has no
-    /// externally observable side effect for these arguments.
-    ///
-    /// Runtime governance still evaluates policy and sandbox authority for the
-    /// call; this only lets an idempotent `Write` call skip duplicate-effect
-    /// replay bookkeeping.
-    fn allows_idempotent_retry(&self, _arguments: &Value) -> bool {
-        false
-    }
-
     /// Get the recommended timeout for this tool in seconds.
     fn timeout_secs(&self) -> usize {
         30
@@ -188,12 +178,6 @@ impl ToolRegistry {
         arguments: &Value,
     ) -> Option<alan_agent_protocol::ToolCapability> {
         self.get(name).map(|tool| tool.capability(arguments))
-    }
-
-    /// Whether the named Tool declares this exact invocation safe to repeat.
-    pub fn allows_idempotent_retry_for_tool(&self, name: &str, arguments: &Value) -> bool {
-        self.get(name)
-            .is_some_and(|tool| tool.allows_idempotent_retry(arguments))
     }
 
     /// Get all registered tool names

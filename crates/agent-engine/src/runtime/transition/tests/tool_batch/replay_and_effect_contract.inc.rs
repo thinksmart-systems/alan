@@ -268,13 +268,15 @@
         let replay_arguments = json!({"path": "notes.txt", "payload": "hello"});
         let replay_identity = build_effect_identity(
             &recovered_state.machine,
+            "call-file-1",
             "write_file",
             &replay_arguments,
             EffectCategory::File,
         );
+        let original = recovered_state.machine.tool_payload_by_call_id("call-file-1").unwrap();
         let _ = execute_single_tool_call(
             &mut recovered_state,
-            "call-file-2",
+            "call-file-1",
             "write_file",
             replay_arguments,
         )
@@ -288,12 +290,9 @@
         assert_eq!(
             recovered_state
                 .machine
-                .tool_payload_by_call_id("call-file-2")
-                .expect("replayed tool payload should exist"),
-            recovered_state
-                .machine
                 .tool_payload_by_call_id("call-file-1")
-                .expect("original tool payload should exist"),
+                .expect("replayed tool payload should exist"),
+            original,
             "dedupe replay should preserve original tool payload"
         );
         let replayed_effect = recovered_state
@@ -327,22 +326,20 @@
             }
         });
         let identity =
-            build_effect_identity(&state.machine, "bash", &arguments, EffectCategory::Network);
+            build_effect_identity(&state.machine, "call-net-1", "bash", &arguments, EffectCategory::Network);
 
         let _ = execute_single_tool_call(&mut state, "call-net-1", "bash", arguments.clone()).await;
-        let _ = execute_single_tool_call(&mut state, "call-net-2", "bash", arguments).await;
+        let original = state.machine.tool_payload_by_call_id("call-net-1").unwrap();
+        let _ = execute_single_tool_call(&mut state, "call-net-1", "bash", arguments).await;
 
         assert_eq!(counter.load(Ordering::SeqCst), 1);
         let replayed_payload = state
             .machine
-            .tool_payload_by_call_id("call-net-2")
+            .tool_payload_by_call_id("call-net-1")
             .expect("replayed tool payload should exist");
         assert_eq!(
             replayed_payload,
-            state
-                .machine
-                .tool_payload_by_call_id("call-net-1")
-                .expect("original tool payload should exist"),
+            original,
             "dedupe replay should preserve original network-tool payload"
         );
         assert_eq!(
@@ -389,7 +386,7 @@
             }
         });
         let identity =
-            build_effect_identity(&state.machine, "bash", &arguments, EffectCategory::Network);
+            build_effect_identity(&state.machine, "call-net-secret", "bash", &arguments, EffectCategory::Network);
 
         let _ = execute_single_tool_call(&mut state, "call-net-secret", "bash", arguments).await;
 
@@ -449,9 +446,10 @@
             json!({"command": "touch hello.txt"}),
         )
         .await;
+        let original = state.machine.tool_payload_by_call_id("call-proc-1").unwrap();
         let _ = execute_single_tool_call(
             &mut state,
-            "call-proc-2",
+            "call-proc-1",
             "bash",
             json!({"command": "touch hello.txt"}),
         )
@@ -461,14 +459,18 @@
         assert_eq!(
             state
                 .machine
-                .tool_payload_by_call_id("call-proc-2")
-                .expect("replayed tool payload should exist"),
-            state
-                .machine
                 .tool_payload_by_call_id("call-proc-1")
-                .expect("original tool payload should exist"),
+                .expect("replayed tool payload should exist"),
+            original,
             "dedupe replay should preserve original process-tool payload"
         );
+
+        for (id, command) in [("undo", "rm hello.txt"), ("fresh", "touch hello.txt")] {
+            let _ = execute_single_tool_call(
+                &mut state, id, "bash", json!({"command": command}),
+            ).await;
+        }
+        assert_eq!(counter.load(Ordering::SeqCst), 3, "a fresh request must run again");
     }
 
     #[tokio::test]
@@ -486,6 +488,7 @@
         let arguments = json!({"path": "notes.txt", "payload": "hello"});
         let identity = build_effect_identity(
             &state.machine,
+            "call-new",
             "write_file",
             &arguments,
             EffectCategory::File,
@@ -493,7 +496,7 @@
         state.machine.record_effect(crate::rollout::EffectRecord {
             effect_id: "ef-unknown".to_string(),
             process_path: state.process_path(),
-            tool_call_id: "call-prev".to_string(),
+            tool_call_id: "call-new".to_string(),
             idempotency_key: identity.idempotency_key.clone(),
             effect_type: "file".to_string(),
             request_fingerprint: identity.request_fingerprint.clone(),
@@ -538,6 +541,7 @@
         let arguments = json!({"path": "notes.txt", "payload": "hello"});
         let identity = build_effect_identity(
             &state.machine,
+            "call-new",
             "write_file",
             &arguments,
             EffectCategory::File,
@@ -545,7 +549,7 @@
         state.machine.record_effect(crate::rollout::EffectRecord {
             effect_id: "ef-unknown".to_string(),
             process_path: state.process_path(),
-            tool_call_id: "call-prev".to_string(),
+            tool_call_id: "call-new".to_string(),
             idempotency_key: identity.idempotency_key.clone(),
             effect_type: "file".to_string(),
             request_fingerprint: identity.request_fingerprint.clone(),
@@ -689,12 +693,14 @@
         let arguments_second = json!({"path": "notes-2.txt", "payload": "world"});
         let identity_first = build_effect_identity(
             &state.machine,
+            "call-dup",
             "write_file",
             &arguments_first,
             EffectCategory::File,
         );
         let identity_second = build_effect_identity(
             &state.machine,
+            "call-dup",
             "write_file",
             &arguments_second,
             EffectCategory::File,
@@ -702,7 +708,7 @@
         state.machine.record_effect(crate::rollout::EffectRecord {
             effect_id: "ef-unknown-1".to_string(),
             process_path: state.process_path(),
-            tool_call_id: "call-prev-1".to_string(),
+            tool_call_id: "call-dup".to_string(),
             idempotency_key: identity_first.idempotency_key.clone(),
             effect_type: "file".to_string(),
             request_fingerprint: identity_first.request_fingerprint.clone(),
@@ -717,7 +723,7 @@
         state.machine.record_effect(crate::rollout::EffectRecord {
             effect_id: "ef-unknown-2".to_string(),
             process_path: state.process_path(),
-            tool_call_id: "call-prev-2".to_string(),
+            tool_call_id: "call-dup".to_string(),
             idempotency_key: identity_second.idempotency_key.clone(),
             effect_type: "file".to_string(),
             request_fingerprint: identity_second.request_fingerprint.clone(),
