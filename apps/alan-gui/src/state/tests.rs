@@ -49,8 +49,7 @@ fn new_view_detaches_both_project_and_process_without_starting_work() {
         (view(), store)
     });
     let mut rx = harness.with_agent(move |_| {
-        let (bridge, rx) = Bridge::recording();
-        store.bridge.replace(Some(bridge));
+        let rx = store.record_intents();
         let mut child = instance("a", Link::Live, 0);
         child.snap.root_agent = "/agent/8".into();
         store.instances.set(vec![child]);
@@ -478,8 +477,7 @@ fn only_the_launch_boot_and_original_root_can_consume_input() {
         (view(), store)
     });
     harness.with_agent(move |_| {
-        let (bridge, mut rx) = Bridge::recording();
-        store.bridge.replace(Some(bridge));
+        let mut rx = store.record_intents();
         let dir = PathBuf::from("/fixture/same");
         let make = |boot| {
             let mut i = instance(boot, Link::Attaching, 0);
@@ -772,4 +770,12 @@ fn open_in_editor_is_suppressed_during_agent_action() {
         assert!(!nsh_ui_sdk::is_agent_action_in_progress());
         assert!(store.toast.get().is_none());
     });
+}
+
+impl Store {
+    pub(crate) fn record_intents(&self) -> tokio::sync::mpsc::UnboundedReceiver<Intent> {
+        let (bridge, rx) = Bridge::recording();
+        self.bridge.replace(Some(bridge));
+        rx
+    }
 }

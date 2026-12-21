@@ -37,6 +37,7 @@ pub(crate) fn menu(store: Store, name: &'static str) -> View {
         .shadow(floating());
     let list = list.left(px(80.));
     let list = match name {
+        "Ask" => namespace::reference::destinations(store, list),
         "Window" => list
             .child(item("Previous window", "⌥[", |s| s.step(-1)))
             .child(item("Next window", "⌥]", |s| s.step(1)))
@@ -120,7 +121,7 @@ pub(super) fn selection(store: Store) -> View {
                 move || file().flatten().is_some(),
                 move || {
                     row()
-                        .gap(px(9.))
+                        .gap(px(1.))
                         .child(view().w(px(1.)).h(px(16.)).bg(hexa(0xffffff55)))
                         .child(
                             row()
@@ -129,7 +130,7 @@ pub(super) fn selection(store: Store) -> View {
                                 .gap(px(8.))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(hexa(0xffffff20)))
-                                .tooltip(hint("Add selected lines to draft   ⌘↩"))
+                                .tooltip(hint("Add reference to the original draft   ⌘↩"))
                                 .on_press(move || store.ask_alan())
                                 .child(
                                     styled("Ask Alan", ts::BODY, 18., hex(0xffffff))
@@ -144,6 +145,23 @@ pub(super) fn selection(store: Store) -> View {
                                     )
                                     .tabular_nums(),
                                 ),
+                        )
+                        .child(
+                            row()
+                                .h(px(30.))
+                                .px(px(5.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(hexa(0xffffff20)))
+                                .on_press(move || {
+                                    store
+                                        .desktop
+                                        .menu
+                                        .update(|m| *m = (*m != Some("Ask")).then_some("Ask"))
+                                })
+                                .child(icon16(
+                                    include_str!("../../assets/iconmcp/chevron-down.path"),
+                                    true,
+                                )),
                         )
                 },
             ))

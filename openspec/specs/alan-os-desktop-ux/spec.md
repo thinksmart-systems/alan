@@ -109,7 +109,7 @@ On an ordinary launch without a restored target, the desktop SHALL open an edita
 - **WHEN** the user types a leading `!` in a draft or a live conversation
 - **THEN** monospace input and a Shell label identify local execution and the square submit control stays in place
 - **WHEN** a turn is running
-- **THEN** Stop remains available and typing a follow-up exposes Queue next (↩) and Add to turn (⌘↩) beside the draft
+- **THEN** Stop remains available and typing a follow-up exposes Follow up (↩) and Steer (⌘↩) beside the draft
 
 #### Scenario: Cancel setup
 

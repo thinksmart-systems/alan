@@ -162,8 +162,18 @@ impl InputWrite {
             "Sending…"
         } else if snap.queue.active_submission_ids.contains(&self.id) {
             "In progress"
-        } else if self.steer && running(snap) {
-            "Guidance for this turn"
+        } else {
+            self.pending_label(snap)
+        }
+    }
+
+    fn pending_label(&self, snap: &Snapshot) -> &'static str {
+        if running(snap) {
+            if self.steer {
+                "Steer"
+            } else {
+                "Follow up · Queued"
+            }
         } else {
             "Queued"
         }
@@ -234,12 +244,11 @@ fn rows(snap: &Snapshot, writes: &[InputWrite], live: bool) -> Vec<String> {
             for id in ids {
                 if seen.insert(id) {
                     let write = writes.iter().find(|w| w.agent == snap.agent && &w.id == id);
-                    let label =
-                        if label == "Queued" && running(snap) && write.is_some_and(|w| w.steer) {
-                            "Guidance"
-                        } else {
-                            label
-                        };
+                    let label = if label == "Queued" {
+                        write.map_or(label, |w| w.pending_label(snap))
+                    } else {
+                        label
+                    };
                     let text = write
                         .map(|w| format!(" · {}", w.preview))
                         .unwrap_or_default();
@@ -480,13 +489,11 @@ mod tests {
             summary(&snap, &writes, true),
             "Running · Queue paused · 1 waiting"
         );
+        assert_eq!(writes[0].label(&snap), "Follow up · Queued");
         writes[0].steer = true;
+        assert_eq!(writes[0].label(&snap), "Steer");
         assert_eq!(summary(&snap, &writes, true), "Running · Queue paused");
-        assert!(
-            rows(&snap, &writes, true)
-                .join(" ")
-                .contains("Guidance · job")
-        );
+        assert!(rows(&snap, &writes, true).join(" ").contains("Steer · job"));
         snap.queue.active_submission_ids.clear();
         assert_eq!(summary(&snap, &writes, true), "Queue paused · 1 waiting");
         assert_eq!(writes[0].label(&snap), "Queued");

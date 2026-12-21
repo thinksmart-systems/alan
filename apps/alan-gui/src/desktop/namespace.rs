@@ -408,69 +408,7 @@ impl Page {
     }
 }
 
-impl Store {
-    pub(super) fn ask_alan(&self) {
-        if self.desktop_shortcuts_blocked() {
-            return;
-        }
-        let Some(Target::Namespace(key)) = self.active_target() else {
-            return;
-        };
-        let Some((source, reference)) = self.desktop.pages.with_untracked(|pages| {
-            let page = pages.get(&key)?;
-            page.is_file()
-                .then(|| (page.source.clone(), page.reference()))
-        }) else {
-            return;
-        };
-        if !instance(*self, &key).is_some_and(|i| i.link == Link::Live) {
-            self.toast
-                .set(Some(("Reconnect before adding a reference".into(), false)));
-            return;
-        }
-        let Some((id, target)) = source.filter(|(id, t)| {
-            self.desktop
-                .board
-                .with_untracked(|b| b.tile(*id).is_some_and(|z| &z.target == t))
-        }) else {
-            self.new_view();
-            if let Some(id) = self.desktop.board.with_untracked(|b| b.active) {
-                self.desktop.blank_text.update(|m| {
-                    m.insert(id, format!("{reference} "));
-                });
-            }
-            return;
-        };
-        let current = self.desktop.owner.get_untracked() == target;
-        let mut draft = if current {
-            self.draft.get_untracked()
-        } else {
-            self.desktop
-                .drafts
-                .with_untracked(|m| m.get(&target).map(|d| d.text.clone()).unwrap_or_default())
-        };
-        if draft.trim_start().starts_with(['!', '/']) {
-            self.toast.set(Some((
-                "Finish the command before adding a file reference".into(),
-                false,
-            )));
-            return;
-        }
-        if !draft.is_empty() && !draft.ends_with(char::is_whitespace) {
-            draft.push(' ');
-        }
-        draft.push_str(&reference);
-        draft.push(' ');
-        if current {
-            self.draft.set(draft)
-        } else {
-            self.desktop
-                .drafts
-                .update(|m| m.entry(target).or_default().text = draft);
-        }
-        self.activate_tab(id, StageTab::Conversation);
-    }
-}
+pub(super) mod reference;
 
 fn file_preview(store: Store, key: String, seq: u64, f: FsPreview) -> View {
     let k = key.clone();
