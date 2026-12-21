@@ -344,7 +344,6 @@ fn transition_leaf_workflows_do_not_receive_the_runtime_loop_aggregate() {
         "memory_surfaces.rs",
         "mount_request_tool.rs",
         "mount_request_tool/runtime_inputs.rs",
-        "response_guardrails.rs",
         "steering_queue.rs",
         "submission_handlers.rs",
         "submission_handlers/runtime_inputs.rs",
@@ -746,7 +745,6 @@ fn tool_workflows_use_only_the_narrow_tool_execution_handle() {
     for path in [
         "tool_batch.rs",
         "transition/turn_execution.rs",
-        "response_guardrails.rs",
         "submission_handlers.rs",
     ] {
         let source = read_runtime_source(path);

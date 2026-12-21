@@ -1,11 +1,13 @@
 use super::*;
 
 #[tokio::test]
-async fn test_run_turn_quotes_network_limitations_verbatim() {
+async fn test_run_turn_quotes_tool_and_network_limitations_verbatim() {
     let generate_calls = Arc::new(AtomicUsize::new(0));
     let provider = SequenceMockProvider::new(
         vec![GenerationResponse {
-            content: "The example says: I don't have access to real-time weather data.".to_string(),
+            content:
+                "Example: without tools / 无法使用工具 / I don't have access to real-time data."
+                    .to_string(),
             thinking: None,
             thinking_signature: None,
             redacted_thinking: Vec::new(),
@@ -58,7 +60,7 @@ async fn test_run_turn_quotes_network_limitations_verbatim() {
 
     assert_eq!(
         emitted_text,
-        "The example says: I don't have access to real-time weather data."
+        "Example: without tools / 无法使用工具 / I don't have access to real-time data."
     );
 }
 

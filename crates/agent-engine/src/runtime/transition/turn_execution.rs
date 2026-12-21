@@ -9,9 +9,6 @@ use tracing::{debug, error, info, warn};
 use crate::llm::build_generation_request;
 use crate::runtime::compaction::CompactionRequest;
 use crate::runtime::loop_guard::ToolLoopGuard;
-use crate::runtime::response_guardrails::{
-    AssistantDraft, GuardrailDecision, ResponseGuardrailContext, ResponseGuardrails,
-};
 use crate::runtime::tool_batch::{ToolBatchOrchestratorOutcome, ToolOrchestratorInputs};
 use crate::runtime::turn_input::TurnInputBroker;
 use crate::runtime::turn_memory::{FinalizeTurnMemoryRequest, finalize_turn_memory_best_effort};
@@ -37,7 +34,7 @@ mod usage_surface;
 pub(super) use alan_agent_protocol::CompactionOutcome;
 pub use response_schema::validate_response_schema;
 
-use live_stream::{LiveTurnStream, guardrail_probe};
+use live_stream::LiveTurnStream;
 use mid_turn_compaction::{
     bounded_output_tokens, estimate_pending_turn_prompt_tokens,
     estimate_request_prompt_overhead_tokens, maybe_compact_context_with_turn_timeout,
@@ -65,10 +62,7 @@ async fn turn_tool_definitions(
     include_subagent_spawn: bool,
     include_service_activation: bool,
     tool_execution: &NamespaceToolExecution,
-) -> anyhow::Result<(
-    Vec<crate::runtime::ToolPackageManifest>,
-    Vec<crate::llm::ToolDefinition>,
-)> {
+) -> anyhow::Result<Vec<crate::llm::ToolDefinition>> {
     let tool_packages = tool_execution.discover_packages().await?;
     let mut tools = tool_packages
         .iter()
@@ -79,7 +73,7 @@ async fn turn_tool_definitions(
         include_subagent_spawn,
         include_service_activation,
     ));
-    Ok((tool_packages, tools))
+    Ok(tools)
 }
 
 fn log_generation_failure(request_start: Instant, error: &anyhow::Error) {
@@ -243,7 +237,7 @@ where
     let include_subagent_tool =
         include_runtime_delegated_tool && state.runtime_config.ad_hoc_subagent_spawn_enabled;
     let include_service_activation = state.environment.service_activation().is_some();
-    let (tool_packages, tools) = turn_tool_definitions(
+    let tools = turn_tool_definitions(
         include_runtime_delegated_tool,
         include_subagent_tool,
         include_service_activation,
@@ -439,12 +433,9 @@ where
     };
     let mut tool_loop_guard =
         ToolLoopGuard::new(max_tool_loops, state.runtime_config.tool_repeat_limit);
-    let mut response_guardrails = ResponseGuardrails::default();
-    // Mirrors the single regeneration `ResponseGuardrails::default()` allows per turn.
-    let mut guardrail_regenerated = false;
     let mut schema_retried = false;
     let mut follow_up = false;
-    let mut pending_guardrail_instruction: Option<String> = None;
+    let mut pending_schema_instruction: Option<String> = None;
     loop {
         if check_turn_cancelled(
             &mut state.machine,
@@ -474,7 +465,7 @@ where
         let request_overhead_tokens = definition_tokens
             + estimate_request_prompt_overhead_tokens(
                 turn_recall_bundle.as_deref(),
-                pending_guardrail_instruction.as_deref(),
+                pending_schema_instruction.as_deref(),
                 directory_instruction.as_deref(),
                 service_instruction.as_deref(),
             );
@@ -524,7 +515,7 @@ where
         if let Some(recall_bundle) = turn_recall_bundle.as_deref() {
             trailing_context_parts.push(recall_bundle);
         }
-        if let Some(instruction) = pending_guardrail_instruction.as_deref() {
+        if let Some(instruction) = pending_schema_instruction.as_deref() {
             trailing_context_parts.push(instruction);
         }
         if !trailing_context_parts.is_empty() {
@@ -586,14 +577,7 @@ where
             debug!("Streaming mode requested; generation uses request/response file semantics");
         }
         let llm_request_timeout_secs = state.runtime_config.llm_request_timeout_secs;
-        let guardrail_context = Arc::new(ResponseGuardrailContext::from_machine(
-            &state.machine,
-            &tool_packages,
-        ));
-        let live = LiveTurnStream::new(
-            agent_files.clone(),
-            guardrail_probe(Arc::clone(&guardrail_context), !guardrail_regenerated),
-        );
+        let live = LiveTurnStream::new(agent_files.clone(), active_response_schema.is_none());
         let request_start = Instant::now();
         let response = match Box::pin(generation.generate(
             &llm_generation,
@@ -692,55 +676,13 @@ where
 
         let tool_calls = normalize_tool_calls(response.tool_calls);
 
-        let guardrail_draft = AssistantDraft::new(&response.content, !tool_calls.is_empty());
-        match response_guardrails.evaluate(&guardrail_context, &guardrail_draft) {
-            GuardrailDecision::Accept => {
-                pending_guardrail_instruction = None;
-            }
-            GuardrailDecision::Recover {
-                rule_id, reason, ..
-            } if live.text_visible() => {
-                // The text already reached `io/output`, which cannot be retracted.
-                guardrail_regenerated = true;
-                pending_guardrail_instruction = None;
-                warn!(rule_id, reason = %reason, "Response guardrail fired after output streamed");
-                let message = format!(
-                    "Guardrail ({rule_id}): {reason}. The reply had already started streaming, so it was not retried."
-                );
-                crate::runtime::ui_surfaces::warning(&state.agent_files(), message.clone())
-                    .await
-                    .context("write guardrail warning UI state")?;
-                emit(Event::Warning { message }).await;
-            }
-            GuardrailDecision::Recover {
-                rule_id,
-                reason,
-                instruction,
-            } => {
-                guardrail_regenerated = true;
-                warn!(
-                    rule_id,
-                    reason = %reason,
-                    "Response guardrail triggered for assistant output"
-                );
-                let message =
-                    format!("Guardrail recovered ({rule_id}): {reason}. Retrying before output.");
-                accepted_output::abandon(&live, emit).await;
-                crate::runtime::ui_surfaces::warning(&state.agent_files(), message.clone())
-                    .await
-                    .context("write guardrail warning UI state")?;
-                emit(Event::Warning { message }).await;
-                pending_guardrail_instruction = Some(instruction);
-                continue;
-            }
-        }
-
+        pending_schema_instruction = None;
         if response_schema::enforce_or_recover(
             active_response_schema.as_ref(),
             !tool_calls.is_empty(),
             &response.content,
             &live,
-            &mut pending_guardrail_instruction,
+            &mut pending_schema_instruction,
             &mut schema_retried,
             emit,
         )

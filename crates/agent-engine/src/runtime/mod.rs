@@ -34,7 +34,6 @@ mod project_startup;
 pub mod project_workstreams;
 mod prompt_cache;
 pub(crate) mod queue_publication;
-mod response_guardrails;
 pub mod service_activation;
 mod service_activation_tool;
 mod shadow_evaluation;

@@ -23,9 +23,9 @@ async fn test_agent_files() -> (NamespaceAgentFiles, Shell) {
 }
 
 #[tokio::test]
-async fn text_deltas_stream_to_io_output_without_guardrail_hold() {
+async fn short_text_deltas_stream_to_io_output_immediately() {
     let (files, shell) = test_agent_files().await;
-    let stream = LiveTurnStream::new(files, None);
+    let stream = LiveTurnStream::new(files, true);
 
     let mut p1 = stream.plan_event(Event::TextDelta {
         chunk: "Hello ".to_string(),
@@ -56,7 +56,7 @@ async fn text_deltas_stream_to_io_output_without_guardrail_hold() {
 #[tokio::test]
 async fn thinking_deltas_publish_streaming_then_complete_on_first_text() {
     let (files, shell) = test_agent_files().await;
-    let stream = LiveTurnStream::new(files, None);
+    let stream = LiveTurnStream::new(files, true);
 
     let mut p1 = stream.plan_event(Event::ThinkingDelta {
         chunk: "Checking files".to_string(),
@@ -111,36 +111,33 @@ async fn thinking_deltas_publish_streaming_then_complete_on_first_text() {
 }
 
 #[tokio::test]
-async fn guardrail_hold_blocks_rejected_prefix_and_releases_clean_prefix() {
+async fn structured_draft_waits_for_validation_even_when_long() {
     let (files, shell) = test_agent_files().await;
-    let probe: GuardrailProbe =
-        Arc::new(|prefix: &str| prefix.contains("don't have access to tools"));
-    let stream = LiveTurnStream::new(files.clone(), Some(Arc::clone(&probe)));
-
-    // A short contradictory draft stays held until discarded.
-    let mut p1 = stream.plan_event(Event::TextDelta {
-        chunk: "Sorry, I don't have access to tools right now.".to_string(),
+    let stream = LiveTurnStream::new(files, false);
+    let mut plan = stream.plan_event(Event::TextDelta {
+        chunk: "invalid".repeat(100),
         is_final: false,
     });
-    assert!(p1.take_forward().is_empty());
-    stream.apply(p1).await;
+    assert!(plan.take_forward().is_empty());
+    stream.apply(plan).await;
+    let schema = serde_json::json!({"type": "object"});
+    let mut instruction = None;
+    let mut retried = false;
+    let mut emit = |_| async {};
+    for (content, expected) in [("invalid", Some(true)), ("[]", None), ("{}", Some(false))] {
+        let retry = super::super::response_schema::enforce_or_recover(
+            Some(&schema),
+            false,
+            content,
+            &stream,
+            &mut instruction,
+            &mut retried,
+            &mut emit,
+        )
+        .await;
+        assert_eq!(retry.ok(), expected);
+    }
+    assert!(instruction.is_some());
     assert!(!stream.text_visible());
     assert!(shell.cat("/agent/1/io/output").await.unwrap().is_empty());
-    stream.apply(stream.plan_discard()).await;
-    assert!(!stream.text_visible());
-
-    // A clean draft exceeding GUARDRAIL_HOLD_CHARS releases live before completion.
-    let stream = LiveTurnStream::new(files, Some(probe));
-    let long_clean = "a".repeat(GUARDRAIL_HOLD_CHARS + 5);
-    let mut p2 = stream.plan_event(Event::TextDelta {
-        chunk: long_clean.clone(),
-        is_final: false,
-    });
-    assert_eq!(p2.take_forward().len(), 1);
-    stream.apply(p2).await;
-    assert!(stream.text_visible());
-    assert_eq!(
-        String::from_utf8(shell.cat("/agent/1/io/output").await.unwrap()).unwrap(),
-        long_clean
-    );
 }

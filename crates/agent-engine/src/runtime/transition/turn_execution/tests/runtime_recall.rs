@@ -499,13 +499,13 @@ async fn test_maybe_compact_mid_turn_accounts_for_runtime_prompt_overhead() {
         );
     }
 
-    let pending_guardrail_instruction = format!(
+    let pending_schema_instruction = format!(
         "Retry with a corrected answer and preserve tool intent.\n{}",
-        "guardrail-overhead ".repeat(80)
+        "schema-overhead ".repeat(80)
     );
     let additional_prompt_tokens = estimate_request_prompt_overhead_tokens(
         None,
-        Some(pending_guardrail_instruction.as_str()),
+        Some(pending_schema_instruction.as_str()),
         None,
         None,
     );

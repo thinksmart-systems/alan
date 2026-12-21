@@ -42,7 +42,7 @@ pub(super) async fn enforce_or_recover<E, F>(
     has_tool_calls: bool,
     content: &str,
     live: &LiveTurnStream,
-    pending_guardrail_instruction: &mut Option<String>,
+    pending_schema_instruction: &mut Option<String>,
     schema_retried: &mut bool,
     emit: &mut E,
 ) -> Result<bool>
@@ -63,7 +63,7 @@ where
         *schema_retried = true;
         warn!(reason = %reason, "Structured output failed response_schema; retrying once");
         accepted_output::abandon(live, emit).await;
-        *pending_guardrail_instruction = Some(format!(
+        *pending_schema_instruction = Some(format!(
             "Your previous response did not satisfy response_schema ({reason}). Reply with ONLY valid JSON matching the required schema."
         ));
         return Ok(true);
