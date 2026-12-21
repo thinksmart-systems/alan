@@ -26,6 +26,9 @@ use super::{drain_lines, run_stdio_task};
 /// Exit code returned by one-shot `alan -p --json` when the agent pauses on a blocking yield.
 pub const YIELD_EXIT_CODE: i32 = 42;
 
+/// Maximum UTF-8 byte length of `ToolEnd.preview` in one-shot NDJSON output.
+const TOOL_END_PREVIEW_MAX_BYTES: usize = 2048;
+
 /// Options controlling one-shot CLI stdio task execution.
 #[derive(Debug, Clone, Default)]
 pub struct StdioTaskOptions {
@@ -56,7 +59,9 @@ enum JsonStreamEvent {
         name: String,
         title: String,
         status: String,
-        output: String,
+        preview: String,
+        preview_truncated: bool,
+        action_path: String,
     },
     YieldRequested {
         request_id: String,
@@ -85,7 +90,10 @@ enum JsonStreamEvent {
         answer: String,
     },
     Error {
+        error_code: &'static str,
         message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        remediation: Option<&'static str>,
     },
 }
 
@@ -110,7 +118,11 @@ pub async fn run_stdio_task_with_options(
             if options.json {
                 let msg = humanize_protocol_message(&format!("{error:#}"));
                 let _ = emit_json_event(&JsonStreamEvent::Error {
+                    error_code: "ATTACHMENT_FAILED",
                     message: msg.clone(),
+                    remediation: Some(
+                        "Ensure the Alan instance is running and `/agent/root` is reachable.",
+                    ),
                 })
                 .await;
                 let _ = emit_json_event(&JsonStreamEvent::TurnFinished {
@@ -354,7 +366,9 @@ async fn wait_for_stdio_json_answer_with_emitter(
                         }
                         UiEvent::Error { ref message, .. } => {
                             emitter.emit(&JsonStreamEvent::Error {
+                                error_code: "RUNTIME_ERROR",
                                 message: humanize_protocol_message(message),
+                                remediation: None,
                             })
                             .await?;
                         }
@@ -395,13 +409,20 @@ async fn wait_for_stdio_json_answer_with_emitter(
                 if snapshot.completion.is_some()
                     && let Some(err) = snapshot.task_error.take()
                 {
-                    let status = if snapshot.completion == Some(UiInputStatus::Cancelled) {
-                        "cancelled"
-                    } else {
-                        "failed"
-                    };
+                    let (status, error_code) =
+                        if snapshot.completion == Some(UiInputStatus::Cancelled) {
+                            ("cancelled", "TASK_CANCELLED")
+                        } else {
+                            ("failed", "TASK_FAILED")
+                        };
                     let msg = humanize_protocol_message(&err);
-                    emitter.emit(&JsonStreamEvent::Error { message: msg.clone() }).await?;
+                    emitter
+                        .emit(&JsonStreamEvent::Error {
+                            error_code,
+                            message: msg.clone(),
+                            remediation: None,
+                        })
+                        .await?;
                     break Ok(JsonTurnOutcome::Completed {
                         status: status.to_string(),
                         answer: msg,
@@ -511,9 +532,12 @@ async fn wait_for_stdio_json_answer_with_emitter(
         }
         Err(error) => {
             let msg = humanize_protocol_message(&format!("{error:#}"));
+            let error_code = classify_ndjson_error(&msg);
             emitter
                 .emit(&JsonStreamEvent::Error {
+                    error_code,
                     message: msg.clone(),
+                    remediation: None,
                 })
                 .await?;
             emitter
@@ -630,22 +654,66 @@ async fn process_json_action(
                 .await?;
         }
         states.insert(action_id.to_string(), status.clone());
-        let output = if !snapshot.output.trim().is_empty() {
-            snapshot.output
-        } else {
-            snapshot.result
-        };
+        let (preview, preview_truncated) = extract_bounded_tool_preview(
+            &snapshot.output,
+            &snapshot.result,
+            TOOL_END_PREVIEW_MAX_BYTES,
+        );
+        let action_path = format!("{agent_path}/actions/{action_id}");
         emitter
             .emit(&JsonStreamEvent::ToolEnd {
                 id: action_id.to_string(),
                 name: snapshot.name,
                 title,
                 status,
-                output,
+                preview,
+                preview_truncated,
+                action_path,
             })
             .await?;
     }
     Ok(())
+}
+
+fn bound_utf8_preview(raw: &str, max_bytes: usize) -> (String, bool) {
+    if raw.len() <= max_bytes {
+        return (raw.to_string(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    (raw[..end].to_string(), true)
+}
+
+fn extract_bounded_tool_preview(output: &str, result: &str, max_bytes: usize) -> (String, bool) {
+    if !output.trim().is_empty() {
+        return bound_utf8_preview(output, max_bytes);
+    }
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(result)
+        && let Some(result_preview) = parsed
+            .get("result_preview")
+            .and_then(serde_json::Value::as_str)
+    {
+        let (preview, local_truncated) = bound_utf8_preview(result_preview, max_bytes);
+        let upstream_truncated = parsed
+            .get("preview_truncated")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        return (preview, local_truncated || upstream_truncated);
+    }
+    bound_utf8_preview(result, max_bytes)
+}
+
+fn classify_ndjson_error(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("cancellation") || lower.contains("cancelled") {
+        "TASK_CANCELLED"
+    } else if lower.contains("closed before") {
+        "STREAM_CLOSED"
+    } else {
+        "RUNTIME_ERROR"
+    }
 }
 
 fn thinking_delta(emitted: &mut String, current: &str) -> Option<String> {
@@ -682,7 +750,9 @@ mod tests {
                 name: "bash".into(),
                 title: "Run tests".into(),
                 status: "completed".into(),
-                output: "ok".into(),
+                preview: "ok".into(),
+                preview_truncated: false,
+                action_path: "/agent/1/actions/1".into(),
             },
             JsonStreamEvent::YieldRequested {
                 request_id: "r0".into(),
@@ -705,7 +775,9 @@ mod tests {
                 answer: "done".into(),
             },
             JsonStreamEvent::Error {
+                error_code: "RUNTIME_ERROR",
                 message: "boom".into(),
+                remediation: None,
             },
         ];
         let types: Vec<String> = events
@@ -846,5 +918,68 @@ mod tests {
         super::super::tail::close_stdio_tails(attachment.tape_tail, attachment.ui_tail)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tool_end_bounds_large_output_with_preview_truncated_and_action_path() {
+        use super::super::stdio_tests;
+        use alan_ap::FileServer;
+
+        let (shell, agent_root, _, pid) = stdio_tests::live_root_agent().await;
+        let path = format!("/agent/{pid}");
+        let fid = alan_ap::Fid::new(910_002);
+        agent_root
+            .walk(
+                alan_ap::Fid::new(0),
+                fid,
+                &[pid.clone(), "actions".into(), "clone".into()],
+            )
+            .await
+            .unwrap();
+        agent_root
+            .open(fid, alan_ap::OpenMode::ReadWrite)
+            .await
+            .unwrap();
+        let action_id = String::from_utf8(agent_root.read(fid, 0, 4096).await.unwrap())
+            .unwrap()
+            .trim()
+            .to_string();
+        agent_root.clunk(fid).await.unwrap();
+
+        let action_path = format!("{path}/actions/{action_id}");
+        let big_output = format!(
+            "{}😀{}",
+            "a".repeat(TOOL_END_PREVIEW_MAX_BYTES - 1),
+            "z".repeat(128)
+        );
+        shell
+            .write(&format!("{action_path}/name"), b"bash")
+            .await
+            .unwrap();
+        shell
+            .write(&format!("{action_path}/output"), big_output.as_bytes())
+            .await
+            .unwrap();
+        shell
+            .write(&format!("{action_path}/status"), b"completed")
+            .await
+            .unwrap();
+
+        let mut states = HashMap::new();
+        let mut events = Vec::new();
+        let mut emitter = JsonEventEmitter::Buffer(&mut events);
+        process_json_action(&shell, &path, &action_id, &mut states, &mut emitter)
+            .await
+            .unwrap();
+
+        let end = events
+            .iter()
+            .find(|e| e["type"] == "tool_end")
+            .expect("tool_end event");
+        let preview = end["preview"].as_str().unwrap();
+        assert!(preview.len() <= TOOL_END_PREVIEW_MAX_BYTES);
+        assert_eq!(end["preview_truncated"], true);
+        assert_eq!(end["action_path"], action_path);
+        assert!(end.get("output").is_none());
     }
 }

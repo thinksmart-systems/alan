@@ -16,7 +16,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::cli::rpc::handler::{
-    enforce_posture_ceiling, parse_confined_posture, read_bounded_ap_file, validate_ns_path,
+    classify_control_error, enforce_posture_ceiling, parse_confined_posture, read_bounded_ap_file,
+    validate_checkpoint_sha256, validate_ns_path,
 };
 use crate::cli::rpc::{OwnedHostHandle, boot_owned_host_instance, generated_runtime_dir};
 use crate::cli::trust::{ResolvedBareTrustOptions, parse_fileserver_cli_spec};
@@ -55,7 +56,18 @@ pub(crate) async fn dispatch_tool_call(
                             != Some("completed")));
             tool_text_result(payload, is_error)
         }
-        Err(err) => tool_text_result(json!({ "error": format!("{err:#}") }), true),
+        Err(err) => {
+            let msg = format!("{err:#}");
+            let classified = classify_control_error(&msg);
+            let mut payload = json!({
+                "error_code": classified.error_code,
+                "error": msg,
+            });
+            if let Some(remediation) = classified.remediation {
+                payload["remediation"] = json!(remediation);
+            }
+            tool_text_result(payload, true)
+        }
     }
 }
 
@@ -491,11 +503,30 @@ fn build_ctl_command(
         "continue_queue" | "queue_continue" => Ok("queue-v1 continue".to_string()),
         "reset_session" | "reset-session" => Ok("reset-session".to_string()),
         "rollback" => {
-            let turns = args
-                .and_then(|v| v.as_u64().or_else(|| v.get("turns")?.as_u64()))
-                .unwrap_or(1);
-            ensure!(turns >= 1, "`turns` must be >= 1");
+            let turns = match args {
+                None => 1,
+                Some(Value::Object(map)) => match map.get("turns") {
+                    None => 1,
+                    Some(v) => parse_positive_u32_turns(v)?,
+                },
+                Some(v) => parse_positive_u32_turns(v)?,
+            };
             Ok(format!("rollback {turns}"))
+        }
+        "rollback_if_current" | "rollback-if-current" => {
+            let map = args
+                .and_then(Value::as_object)
+                .context("`rollback_if_current` requires object `args` with `checkpoint`")?;
+            let checkpoint = map
+                .get("checkpoint")
+                .and_then(Value::as_str)
+                .context("`rollback_if_current` requires `args.checkpoint` (`sha256:<64 hex>`)")?;
+            let checkpoint = validate_checkpoint_sha256(checkpoint)?;
+            let turns = match map.get("turns") {
+                None => 1,
+                Some(v) => parse_positive_u32_turns(v)?,
+            };
+            Ok(format!("rollback-if-current {checkpoint} {turns}"))
         }
         "select_model" | "select-model" => {
             let model = args
@@ -524,6 +555,18 @@ fn build_ctl_command(
         }
         other => bail!("unsupported control verb `{other}`"),
     }
+}
+
+fn parse_positive_u32_turns(val: &Value) -> Result<u32> {
+    val.as_u64()
+        .filter(|&n| n >= 1)
+        .and_then(|n| u32::try_from(n).ok())
+        .with_context(|| {
+            format!(
+                "invalid `turns` `{val}`; expected an integer between 1 and {}",
+                u32::MAX
+            )
+        })
 }
 
 async fn tool_control(registry: &McpRegistry, raw_args: Value) -> Result<Value> {
@@ -628,4 +671,95 @@ async fn tool_stop(registry: &McpRegistry, args: Value) -> Result<Value> {
         .with_context(|| format!("unknown `instance_id`: `{}`", args.instance_id))?;
     stop_instance_arc(inst).await?;
     Ok(json!({ "stopped": true }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_ctl_command_supports_rollback_if_current_and_rejects_bad_checkpoint() {
+        let hash = format!("sha256:{}", "a".repeat(64));
+        let cmd = build_ctl_command(
+            "rollback_if_current",
+            Some(&json!({ "checkpoint": hash, "turns": 2 })),
+            "ctl-1",
+            None,
+        )
+        .unwrap();
+        assert_eq!(cmd, format!("rollback-if-current {hash} 2"));
+
+        let default_turns = build_ctl_command(
+            "rollback_if_current",
+            Some(&json!({ "checkpoint": hash })),
+            "ctl-2",
+            None,
+        )
+        .unwrap();
+        assert_eq!(default_turns, format!("rollback-if-current {hash} 1"));
+
+        let bad = build_ctl_command(
+            "rollback_if_current",
+            Some(&json!({ "checkpoint": "sha256:nothex" })),
+            "ctl-3",
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            classify_control_error(&format!("{bad:#}")).error_code,
+            "INVALID_ARGUMENT"
+        );
+
+        for invalid_turns in [json!(-1), json!(0), json!(1.5), json!("2"), json!(u64::MAX)] {
+            let err = build_ctl_command(
+                "rollback_if_current",
+                Some(&json!({ "checkpoint": hash, "turns": invalid_turns })),
+                "ctl-4",
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(
+                classify_control_error(&format!("{err:#}")).error_code,
+                "INVALID_ARGUMENT"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_tool_call_emits_structured_error_code_and_remediation() {
+        let registry = McpRegistry::new();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+
+        let unknown = dispatch_tool_call(&registry, "nope_tool", json!({}), rx.clone()).await;
+        assert_eq!(unknown["isError"], true);
+        let text = unknown["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains('\n'));
+        let payload: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(payload["error_code"], "UNKNOWN_COMMAND");
+        assert!(payload["remediation"].as_str().is_some());
+
+        let bad_posture = dispatch_tool_call(
+            &registry,
+            "alan_start",
+            json!({ "posture": "unsafe-host-account" }),
+            rx.clone(),
+        )
+        .await;
+        let payload: Value =
+            serde_json::from_str(bad_posture["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["error_code"], "POSTURE_FORBIDDEN");
+        assert!(payload["remediation"].as_str().is_some());
+
+        let missing_inst = dispatch_tool_call(
+            &registry,
+            "alan_stop",
+            json!({ "instance_id": "missing" }),
+            rx,
+        )
+        .await;
+        let payload: Value =
+            serde_json::from_str(missing_inst["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["error_code"], "UNKNOWN_INSTANCE");
+        assert!(payload["remediation"].as_str().is_some());
+    }
 }

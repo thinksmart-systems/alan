@@ -136,6 +136,126 @@ pub(crate) fn parse_rpc_request(raw: &[u8]) -> std::result::Result<ParsedRpcRequ
     })
 }
 
+/// Validate a `sha256:<64 hex>` tape checkpoint identifier for `rollback_if_current`.
+pub(crate) fn validate_checkpoint_sha256(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let Some(hash) = trimmed.strip_prefix("sha256:") else {
+        bail!("invalid `checkpoint` `{raw}`; expected `sha256:<64 hex chars>`");
+    };
+    ensure!(
+        hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid `checkpoint` `{raw}`; expected `sha256:<64 hex chars>`"
+    );
+    Ok(trimmed.to_string())
+}
+
+/// Machine-readable error classification shared by `alan rpc` and `alan mcp-serve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StructuredError {
+    pub(crate) error_code: &'static str,
+    pub(crate) remediation: Option<&'static str>,
+}
+
+/// Classify a control-plane error message into a stable `error_code` and optional remediation.
+pub(crate) fn classify_control_error(message: &str) -> StructuredError {
+    if message.contains("unsafe-host-account") || message.contains("HostAccountTrusted") {
+        return StructuredError {
+            error_code: "POSTURE_FORBIDDEN",
+            remediation: Some(
+                "Use a confined posture: `governed`, `confined-smart`, or `confined-trusted`.",
+            ),
+        };
+    }
+    if message.contains("exceeds boot trust posture ceiling") {
+        return StructuredError {
+            error_code: "POSTURE_CEILING_EXCEEDED",
+            remediation: Some(
+                "Choose a posture equal to or narrower than the instance boot posture.",
+            ),
+        };
+    }
+    if message.contains("not mounted by an explicit grant")
+        || message.contains("outside activated grants")
+    {
+        return StructuredError {
+            error_code: "GRANT_REQUIRED",
+            remediation: Some(
+                "Save a grant with `alan host grant save <id> <dir>` and pass `grants`.",
+            ),
+        };
+    }
+    if message.contains("does not match RPC session target") {
+        return StructuredError {
+            error_code: "TARGET_MISMATCH",
+            remediation: Some(
+                "Omit `target`, match the session target, or open a separate `alan rpc --attach --target <path>` session.",
+            ),
+        };
+    }
+    if message.contains("unknown `instance_id`") {
+        return StructuredError {
+            error_code: "UNKNOWN_INSTANCE",
+            remediation: Some("Call `alan_start` first and pass the returned `instance_id`."),
+        };
+    }
+    if message.contains("another wait is active") {
+        return StructuredError {
+            error_code: "WAIT_CONFLICT",
+            remediation: Some(
+                "Wait for the in-flight `alan_wait` call on this target to finish before retrying.",
+            ),
+        };
+    }
+    if message.contains("unsupported command")
+        || message.contains("unknown MCP tool")
+        || message.contains("unsupported control verb")
+    {
+        return StructuredError {
+            error_code: "UNKNOWN_COMMAND",
+            remediation: Some(
+                "Check supported commands/tools via `tools/list` or the `alan-external-control` skill.",
+            ),
+        };
+    }
+    if message.contains("NoAccess") || message.contains("permission denied") {
+        return StructuredError {
+            error_code: "PERMISSION_DENIED",
+            remediation: Some(
+                "Inspect `/agent/root/machine/ctl` writability; request control grant from the instance owner.",
+            ),
+        };
+    }
+    if message.contains("NotFound") {
+        return StructuredError {
+            error_code: "NOT_FOUND",
+            remediation: Some("Inspect available paths with `ns_ls` or `alan_inspect`."),
+        };
+    }
+    if message.contains("invalid ")
+        || message.contains("unsupported ")
+        || message.contains("missing ")
+        || message.contains("unknown field")
+        || message.contains("must be")
+        || message.contains("must not")
+        || message.contains("requires ")
+        || message.contains("cannot be combined")
+        || message.contains("duplicate ")
+        || message.contains("is a directory")
+        || message.contains("not supported")
+    {
+        return StructuredError {
+            error_code: "INVALID_ARGUMENT",
+            remediation: Some(
+                "Check required fields and value formats against the tool/command schema.",
+            ),
+        };
+    }
+    StructuredError {
+        error_code: "INTERNAL_ERROR",
+        remediation: None,
+    }
+}
+
 /// Outbound correlated command response frame.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub(crate) struct RpcResponse {
@@ -148,7 +268,11 @@ pub(crate) struct RpcResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) data: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) error_code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) remediation: Option<&'static str>,
 }
 
 impl RpcResponse {
@@ -159,7 +283,28 @@ impl RpcResponse {
             command: command.into(),
             success: true,
             data: Some(data),
+            error_code: None,
             error: None,
+            remediation: None,
+        }
+    }
+
+    pub(crate) fn err_with_code(
+        id: Option<Value>,
+        command: impl Into<String>,
+        error_code: &'static str,
+        message: impl Into<String>,
+        remediation: Option<&'static str>,
+    ) -> Self {
+        Self {
+            id,
+            frame_type: "response",
+            command: command.into(),
+            success: false,
+            data: None,
+            error_code: Some(error_code),
+            error: Some(message.into()),
+            remediation,
         }
     }
 
@@ -168,14 +313,15 @@ impl RpcResponse {
         command: impl Into<String>,
         message: impl Into<String>,
     ) -> Self {
-        Self {
+        let message = message.into();
+        let classified = classify_control_error(&message);
+        Self::err_with_code(
             id,
-            frame_type: "response",
-            command: command.into(),
-            success: false,
-            data: None,
-            error: Some(message.into()),
-        }
+            command,
+            classified.error_code,
+            message,
+            classified.remediation,
+        )
     }
 }
 
@@ -266,6 +412,7 @@ pub(crate) enum RpcEvent {
         usage: UiUsageSnapshot,
     },
     Error {
+        error_code: &'static str,
         message: String,
         recoverable: bool,
     },
@@ -395,6 +542,11 @@ pub(crate) fn embed_event_to_rpc_events(
             message,
             recoverable,
         } => RpcEvent::Error {
+            error_code: if recoverable {
+                "RUNTIME_RECOVERABLE_ERROR"
+            } else {
+                "RUNTIME_ERROR"
+            },
             message,
             recoverable,
         },
@@ -499,6 +651,16 @@ pub(crate) struct RollbackParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct RollbackIfCurrentParams {
+    pub(crate) checkpoint: String,
+    #[serde(default)]
+    pub(crate) turns: Option<u32>,
+    #[serde(default)]
+    pub(crate) target: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct SelectModelParams {
     pub(crate) model: String,
     #[serde(default)]
@@ -528,6 +690,8 @@ pub(crate) struct GetTapeParams {
     pub(crate) since_offset: Option<u64>,
     #[serde(default)]
     pub(crate) max_bytes: Option<usize>,
+    #[serde(default)]
+    pub(crate) include_raw: bool,
     #[serde(default)]
     pub(crate) target: Option<String>,
 }

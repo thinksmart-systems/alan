@@ -198,6 +198,7 @@ async fn write_rpc_line<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, value:
 struct RpcHarness {
     writer: tokio::io::DuplexStream,
     reader: BufReader<tokio::io::DuplexStream>,
+    buffered: std::collections::VecDeque<Value>,
     sig_tx: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
@@ -219,12 +220,16 @@ impl RpcHarness {
         Self {
             writer,
             reader: BufReader::new(client_out),
+            buffered: std::collections::VecDeque::new(),
             sig_tx,
             task,
         }
     }
 
     async fn read(&mut self) -> Value {
+        if let Some(frame) = self.buffered.pop_front() {
+            return frame;
+        }
         read_json_frame(&mut self.reader).await
     }
     async fn send(&mut self, value: Value) {
@@ -235,7 +240,17 @@ impl RpcHarness {
         body["id"] = json!(id);
         body["command"] = json!(cmd);
         self.send(body).await;
-        self.read().await
+        let mut skipped = Vec::new();
+        loop {
+            let frame = read_json_frame(&mut self.reader).await;
+            if frame["type"] == "response" && frame["id"] == id {
+                for ev in skipped {
+                    self.buffered.push_back(ev);
+                }
+                return frame;
+            }
+            skipped.push(frame);
+        }
     }
 
     async fn wait_settled(&mut self) -> Vec<Value> {
@@ -431,6 +446,23 @@ async fn rpc_handles_parse_error_submit_schema_state_tape_action_and_ceiling() {
         .await;
     let next_off = tape0["data"]["next_offset"].as_u64().unwrap();
     assert!(tape0["success"] == true && next_off > 0);
+    assert!(
+        tape0["data"].get("content").is_none(),
+        "get_tape must omit raw content by default: {tape0}"
+    );
+    let tape_raw = h
+        .req(
+            "tp-raw",
+            "get_tape",
+            json!({ "since_offset": 0, "include_raw": true }),
+        )
+        .await;
+    assert!(
+        tape_raw["data"]["content"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "get_tape include_raw=true must return raw content: {tape_raw}"
+    );
     let tape1 = h
         .req("tp-1", "get_tape", json!({ "since_offset": next_off }))
         .await;
@@ -831,12 +863,47 @@ async fn rpc_rejects_non_default_execution_targets_while_allowing_reads() {
         )
         .await;
     assert_eq!(bad_submit["success"], false);
+    assert_eq!(bad_submit["error_code"], "TARGET_MISMATCH");
+    assert!(bad_submit["remediation"].as_str().is_some());
     assert!(
         bad_submit["error"]
             .as_str()
             .is_some_and(|e| e.contains("does not match RPC session target")),
         "{bad_submit}"
     );
+
+    let bad_cas = h
+        .req(
+            "cas-bad",
+            "rollback_if_current",
+            json!({ "checkpoint": "sha256:bad" }),
+        )
+        .await;
+    assert_eq!(bad_cas["success"], false);
+    assert_eq!(bad_cas["error_code"], "INVALID_ARGUMENT");
+
+    let valid_cas = h
+        .req(
+            "cas-ok",
+            "rollback_if_current",
+            json!({ "checkpoint": format!("sha256:{}", "0".repeat(64)), "turns": 1 }),
+        )
+        .await;
+    assert_eq!(valid_cas["success"], true, "{valid_cas}");
+    assert_eq!(valid_cas["data"]["turns"], 1);
+    let cas_frames = h.wait_settled().await;
+    assert!(
+        cas_frames.iter().any(|ev| {
+            ev["type"] == "error"
+                && ev["error_code"] == "RUNTIME_RECOVERABLE_ERROR"
+                && ev["recoverable"] == true
+        }),
+        "expected RUNTIME_RECOVERABLE_ERROR on stale CAS rollback: {cas_frames:?}"
+    );
+
+    let bad_cmd = h.req("cmd-bad", "no_such_command", json!({})).await;
+    assert_eq!(bad_cmd["success"], false);
+    assert_eq!(bad_cmd["error_code"], "UNKNOWN_COMMAND");
 
     let bad_ctl = h
         .req(

@@ -97,7 +97,8 @@ pub(crate) async fn read_bounded_ap_file(
 }
 
 pub(crate) use super::protocol::{
-    enforce_posture_ceiling, parse_confined_posture, validate_agent_target, validate_ns_path,
+    classify_control_error, enforce_posture_ceiling, parse_confined_posture, validate_agent_target,
+    validate_checkpoint_sha256, validate_ns_path,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -351,6 +352,21 @@ async fn dispatch_rpc_command(ctx: &RpcContext, command: &str, payload: Value) -
             out["turns"] = json!(turns);
             Ok(out)
         }
+        "rollback_if_current" => {
+            let p: RollbackIfCurrentParams = serde_json::from_value(payload)?;
+            let checkpoint = validate_checkpoint_sha256(&p.checkpoint)?;
+            let turns = p.turns.unwrap_or(1);
+            ensure!(turns >= 1, "`turns` must be >= 1");
+            let mut out = write_ctl_ack(
+                ctx,
+                p.target.as_deref(),
+                &format!("rollback-if-current {checkpoint} {turns}"),
+            )
+            .await?;
+            out["checkpoint"] = json!(checkpoint);
+            out["turns"] = json!(turns);
+            Ok(out)
+        }
         "select_model" => {
             let p: SelectModelParams = serde_json::from_value(payload)?;
             let model = p.model.trim();
@@ -507,15 +523,18 @@ async fn handle_get_tape(ctx: &RpcContext, payload: Value) -> Result<Value> {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str::<Value>(l).unwrap_or_else(|_| Value::String(l.to_string())))
         .collect();
-    Ok(json!({
+    let mut out = json!({
         "target": client.agent_path(),
         "since_offset": since_offset,
         "next_offset": read.next_offset,
         "total_bytes": read.total_bytes,
         "truncated": read.truncated,
-        "content": content,
         "entries": entries,
-    }))
+    });
+    if params.include_raw {
+        out["content"] = Value::String(content);
+    }
+    Ok(out)
 }
 
 async fn handle_get_action(ctx: &RpcContext, payload: Value) -> Result<Value> {

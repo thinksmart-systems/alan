@@ -76,7 +76,11 @@ with AlanRpcClient(alan_bin="/Users/morris/.local/bin/alan").start(
         client.wait_for_settled()
 ```
 
-Supported `alan rpc` commands: `submit`, `prompt`, `interrupt`, `clear_queue`, `continue_queue`, `respond_yield`, `compact`, `rollback`, `reset_session`, `select_model`, `set_project_cwd`, `set_trust_posture`, `get_state`, `get_tape`, `get_action`, `list_processes`, `memory_recall`, `ns_read`, `ns_ls`.
+Supported `alan rpc` commands: `submit`, `prompt`, `interrupt`, `clear_queue`, `continue_queue`, `respond_yield`, `compact`, `rollback`, `rollback_if_current`, `reset_session`, `select_model`, `set_project_cwd`, `set_trust_posture`, `get_state`, `get_tape` (`entries` by default; pass `include_raw: true` for raw JSONL `content`), `get_action`, `list_processes`, `memory_recall`, `ns_read`, `ns_ls`.
+
+Structured error codes (`error_code` + optional `remediation`):
+- RPC / MCP: `PARSE_ERROR`, `UNKNOWN_COMMAND`, `UNKNOWN_INSTANCE`, `POSTURE_FORBIDDEN`, `POSTURE_CEILING_EXCEEDED`, `GRANT_REQUIRED`, `TARGET_MISMATCH`, `WAIT_CONFLICT`, `INVALID_ARGUMENT`, `PERMISSION_DENIED`, `NOT_FOUND`, `INTERNAL_ERROR`, `RUNTIME_RECOVERABLE_ERROR`, `RUNTIME_ERROR`.
+- NDJSON (`alan -p --json`): `ATTACHMENT_FAILED`, `TASK_CANCELLED`, `TASK_FAILED`, `STREAM_CLOSED`, `RUNTIME_ERROR`.
 
 ## Step 4: Swarm & Subagent Delegation
 
