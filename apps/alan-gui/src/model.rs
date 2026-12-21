@@ -507,12 +507,7 @@ pub struct BranchInfo {
 
 impl BranchInfo {
     pub(crate) fn has_diff(&self) -> bool {
-        !self.changed_files.is_empty()
-            || !self.diff_lines.is_empty()
-            || self
-                .diff_summary
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
+        !self.changed_files.is_empty() || !self.diff_lines.is_empty()
     }
 }
 
@@ -630,7 +625,8 @@ pub fn parse_branch_record(fallback_id: &str, bytes: &[u8]) -> BranchInfo {
     let backing_kind = opt_str("backing_kind").and_then(|raw| IsolationBacking::parse(&raw));
     let workspace_ref = opt_str("workspace_ref");
     let summary = opt_str("summary");
-    let diff_summary = opt_str("diff_summary");
+    // The Host also publishes a summary for an unchanged workspace.
+    let diff_summary = opt_str("diff_summary").filter(|s| s != "0 files changed (+0 ~0 -0)");
     let checks_summary = opt_str("checks_summary");
     let patch_text = opt_str("patch");
     let changed_files = diff_summary

@@ -269,6 +269,15 @@ fn handoff_receipt_key_invalidates_across_sources_and_updates() {
         .branches
         .push(crate::model::parse_branch_record(
             "base",
+            br#"{"diff_summary":"0 files changed (+0 ~0 -0)"}"#,
+        ));
+    assert!(!build_handoff_receipt(&changed, false).unwrap().has_changes);
+    changed.snap.branches.clear();
+    changed
+        .snap
+        .branches
+        .push(crate::model::parse_branch_record(
+            "base",
             br#"{"diff_summary":"1 file changed"}"#,
         ));
     let receipt = build_handoff_receipt(&changed, false).unwrap();
