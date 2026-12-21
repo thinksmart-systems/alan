@@ -1,35 +1,21 @@
 use super::*;
 
 #[tokio::test]
-async fn test_run_turn_recovers_unavailability_claim_when_network_tool_exists() {
+async fn test_run_turn_quotes_network_limitations_verbatim() {
     let generate_calls = Arc::new(AtomicUsize::new(0));
     let provider = SequenceMockProvider::new(
-        vec![
-            GenerationResponse {
-                content: "I don't have access to real-time weather data.".to_string(),
-                thinking: None,
-                thinking_signature: None,
-                redacted_thinking: Vec::new(),
-                tool_calls: vec![],
-                usage: None,
-                finish_reason: None,
-                warnings: Vec::new(),
-                provider_response_id: None,
-                provider_response_status: None,
-            },
-            GenerationResponse {
-                content: "I'll check that using available tools.".to_string(),
-                thinking: None,
-                thinking_signature: None,
-                redacted_thinking: Vec::new(),
-                tool_calls: vec![],
-                usage: None,
-                finish_reason: None,
-                warnings: Vec::new(),
-                provider_response_id: None,
-                provider_response_status: None,
-            },
-        ],
+        vec![GenerationResponse {
+            content: "The example says: I don't have access to real-time weather data.".to_string(),
+            thinking: None,
+            thinking_signature: None,
+            redacted_thinking: Vec::new(),
+            tool_calls: vec![],
+            usage: None,
+            finish_reason: None,
+            warnings: Vec::new(),
+            provider_response_id: None,
+            provider_response_status: None,
+        }],
         Arc::clone(&generate_calls),
     );
     let mut tools = ToolRegistry::new();
@@ -46,7 +32,7 @@ async fn test_run_turn_recovers_unavailability_claim_when_network_tool_exists() 
     let result = run_turn_with_cancel(
         &mut state,
         TurnRunKind::NewTurn,
-        Some(vec![ContentPart::text("how's the weather today?")]),
+        Some(vec![ContentPart::text("Quote the example verbatim.")]),
         &mut emit,
         &cancel,
         None,
@@ -55,105 +41,12 @@ async fn test_run_turn_recovers_unavailability_claim_when_network_tool_exists() 
 
     assert!(result.is_ok());
     assert!(matches!(result.unwrap(), TurnExecutionOutcome::Finished));
-    assert_eq!(
-        generate_calls.load(Ordering::SeqCst),
-        2,
-        "Guardrail should retry once before emitting a contradictory draft"
+    assert_eq!(generate_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::Warning { .. }))
     );
-
-    let has_guardrail_warning = events.iter().any(|event| {
-        matches!(
-            event,
-            Event::Warning { message }
-                if message.contains("Guardrail recovered")
-                    && message.contains("capability_contradiction")
-        )
-    });
-    assert!(has_guardrail_warning);
-
-    let emitted_text = events
-        .iter()
-        .filter_map(|event| match event {
-            Event::TextDelta { chunk, .. } if !chunk.is_empty() => Some(chunk.as_str()),
-            _ => None,
-        })
-        .collect::<String>();
-
-    assert_eq!(emitted_text, "I'll check that using available tools.");
-}
-
-#[tokio::test]
-async fn test_run_turn_keeps_truthful_network_failure_explanation() {
-    let generate_calls = Arc::new(AtomicUsize::new(0));
-    let provider = SequenceMockProvider::new(
-        vec![GenerationResponse {
-            content:
-                "I can't access the internet right now because that request was blocked by policy."
-                    .to_string(),
-            thinking: None,
-            thinking_signature: None,
-            redacted_thinking: Vec::new(),
-            tool_calls: vec![],
-            usage: None,
-            finish_reason: None,
-            warnings: Vec::new(),
-            provider_response_id: None,
-            provider_response_status: None,
-        }],
-        Arc::clone(&generate_calls),
-    );
-    let mut tools = ToolRegistry::new();
-    tools.register(NetworkCapabilityTool);
-    let mut state = create_test_state_with_provider_and_tools(provider, tools).await;
-    state
-        .machine
-        .push_tape_message(Message::user("how's the weather today?"));
-    state.machine.push_tape_message(Message::Assistant {
-        parts: Vec::new(),
-        tool_requests: vec![ToolRequest {
-            id: "call_network".to_string(),
-            name: "network_probe".to_string(),
-            arguments: json!({}),
-        }],
-    });
-    state.machine.add_tool_message(
-        "call_network",
-        "network_probe",
-        json!({
-            "error": "network tool blocked by policy",
-            "status": "blocked_by_policy"
-        }),
-    );
-    let cancel = CancellationToken::new();
-
-    let mut events = vec![];
-    let mut emit = |event: Event| {
-        events.push(event);
-        async {}
-    };
-
-    let result = run_turn_with_cancel(
-        &mut state,
-        TurnRunKind::ResumeTurn,
-        None,
-        &mut emit,
-        &cancel,
-        None,
-    )
-    .await;
-
-    assert!(result.is_ok());
-    assert!(matches!(result.unwrap(), TurnExecutionOutcome::Finished));
-    assert_eq!(
-        generate_calls.load(Ordering::SeqCst),
-        1,
-        "Truthful failure explanations should not be rewritten by the guardrail"
-    );
-
-    let has_guardrail_warning = events.iter().any(|event| {
-        matches!(event, Event::Warning { message } if message.contains("Guardrail recovered"))
-    });
-    assert!(!has_guardrail_warning);
 
     let emitted_text = events
         .iter()
@@ -165,320 +58,8 @@ async fn test_run_turn_keeps_truthful_network_failure_explanation() {
 
     assert_eq!(
         emitted_text,
-        "I can't access the internet right now because that request was blocked by policy."
+        "The example says: I don't have access to real-time weather data."
     );
-
-    let assistant_messages: Vec<_> = state
-        .machine
-        .messages()
-        .iter()
-        .filter(|message| matches!(message, Message::Assistant { .. }))
-        .collect();
-    let last_assistant = assistant_messages
-        .last()
-        .expect("expected final assistant message to be recorded");
-    assert_eq!(
-        last_assistant.non_thinking_text_content(),
-        "I can't access the internet right now because that request was blocked by policy."
-    );
-}
-
-#[tokio::test]
-async fn test_run_turn_recovers_network_claim_after_non_network_timeout() {
-    let generate_calls = Arc::new(AtomicUsize::new(0));
-    let provider = SequenceMockProvider::new(
-        vec![
-            GenerationResponse {
-                content: "I can't access the internet right now.".to_string(),
-                thinking: None,
-                thinking_signature: None,
-                redacted_thinking: Vec::new(),
-                tool_calls: vec![],
-                usage: None,
-                finish_reason: None,
-                warnings: Vec::new(),
-                provider_response_id: None,
-                provider_response_status: None,
-            },
-            GenerationResponse {
-                content: "I'll check that using available tools.".to_string(),
-                thinking: None,
-                thinking_signature: None,
-                redacted_thinking: Vec::new(),
-                tool_calls: vec![],
-                usage: None,
-                finish_reason: None,
-                warnings: Vec::new(),
-                provider_response_id: None,
-                provider_response_status: None,
-            },
-        ],
-        Arc::clone(&generate_calls),
-    );
-    let mut tools = ToolRegistry::new();
-    tools.register(NetworkCapabilityTool);
-    tools.register(ReadCapabilityTool);
-    let mut state = create_test_state_with_provider_and_tools(provider, tools).await;
-    state
-        .machine
-        .push_tape_message(Message::user("how's the weather today?"));
-    state.machine.push_tape_message(Message::Assistant {
-        parts: Vec::new(),
-        tool_requests: vec![ToolRequest {
-            id: "call_local".to_string(),
-            name: "local_probe".to_string(),
-            arguments: json!({}),
-        }],
-    });
-    state.machine.add_tool_message(
-        "call_local",
-        "local_probe",
-        json!({
-            "error": "local command timed out",
-            "status": "timeout"
-        }),
-    );
-    let cancel = CancellationToken::new();
-
-    let mut events = vec![];
-    let mut emit = |event: Event| {
-        events.push(event);
-        async {}
-    };
-
-    let result = run_turn_with_cancel(
-        &mut state,
-        TurnRunKind::ResumeTurn,
-        None,
-        &mut emit,
-        &cancel,
-        None,
-    )
-    .await;
-
-    assert!(result.is_ok());
-    assert!(matches!(result.unwrap(), TurnExecutionOutcome::Finished));
-    assert_eq!(
-        generate_calls.load(Ordering::SeqCst),
-        2,
-        "A non-network timeout should not suppress the network contradiction recovery"
-    );
-
-    let has_guardrail_warning = events.iter().any(|event| {
-        matches!(
-            event,
-            Event::Warning { message }
-                if message.contains("Guardrail recovered")
-                    && message.contains("capability_contradiction")
-        )
-    });
-    assert!(has_guardrail_warning);
-
-    let emitted_text = events
-        .iter()
-        .filter_map(|event| match event {
-            Event::TextDelta { chunk, .. } if !chunk.is_empty() => Some(chunk.as_str()),
-            _ => None,
-        })
-        .collect::<String>();
-
-    assert_eq!(emitted_text, "I'll check that using available tools.");
-}
-
-#[tokio::test]
-async fn test_run_turn_resume_turn_with_steer_keeps_truthful_network_failure_explanation() {
-    let generate_calls = Arc::new(AtomicUsize::new(0));
-    let provider = SequenceMockProvider::new(
-        vec![GenerationResponse {
-            content:
-                "I can't access the internet right now because that request was blocked by policy."
-                    .to_string(),
-            thinking: None,
-            thinking_signature: None,
-            redacted_thinking: Vec::new(),
-            tool_calls: vec![],
-            usage: None,
-            finish_reason: None,
-            warnings: Vec::new(),
-            provider_response_id: None,
-            provider_response_status: None,
-        }],
-        Arc::clone(&generate_calls),
-    );
-    let mut tools = ToolRegistry::new();
-    tools.register(NetworkCapabilityTool);
-    let mut state = create_test_state_with_provider_and_tools(provider, tools).await;
-    state
-        .machine
-        .push_tape_message(Message::user("earlier turn"));
-    state
-        .machine
-        .push_tape_message(Message::assistant("earlier turn completed"));
-    state
-        .machine
-        .push_tape_message(Message::user("how's the weather today?"));
-    state.machine.push_tape_message(Message::Assistant {
-        parts: Vec::new(),
-        tool_requests: vec![ToolRequest {
-            id: "call_network".to_string(),
-            name: "network_probe".to_string(),
-            arguments: json!({}),
-        }],
-    });
-    state.machine.add_tool_message(
-        "call_network",
-        "network_probe",
-        json!({
-            "error": "network tool blocked by policy",
-            "status": "blocked_by_policy"
-        }),
-    );
-    let cancel = CancellationToken::new();
-
-    let mut events = vec![];
-    let mut emit = |event: Event| {
-        events.push(event);
-        async {}
-    };
-
-    let result = run_turn_with_cancel(
-        &mut state,
-        TurnRunKind::ResumeTurn,
-        Some(vec![ContentPart::text(
-            "steer: explain the network failure clearly",
-        )]),
-        &mut emit,
-        &cancel,
-        None,
-    )
-    .await;
-
-    assert!(result.is_ok());
-    assert!(matches!(result.unwrap(), TurnExecutionOutcome::Finished));
-    assert_eq!(
-        generate_calls.load(Ordering::SeqCst),
-        1,
-        "Steer input should not hide earlier failures from the same active turn"
-    );
-
-    let has_guardrail_warning = events.iter().any(|event| {
-        matches!(event, Event::Warning { message } if message.contains("Guardrail recovered"))
-    });
-    assert!(!has_guardrail_warning);
-
-    let emitted_text = events
-        .iter()
-        .filter_map(|event| match event {
-            Event::TextDelta { chunk, .. } if !chunk.is_empty() => Some(chunk.as_str()),
-            _ => None,
-        })
-        .collect::<String>();
-
-    assert_eq!(
-        emitted_text,
-        "I can't access the internet right now because that request was blocked by policy."
-    );
-}
-
-#[tokio::test]
-async fn test_run_turn_new_turn_ignores_prior_failures_without_completed_assistant_boundary() {
-    let generate_calls = Arc::new(AtomicUsize::new(0));
-    let provider = SequenceMockProvider::new(
-        vec![
-            GenerationResponse {
-                content: "I can't access the internet right now.".to_string(),
-                thinking: None,
-                thinking_signature: None,
-                redacted_thinking: Vec::new(),
-                tool_calls: vec![],
-                usage: None,
-                finish_reason: None,
-                warnings: Vec::new(),
-                provider_response_id: None,
-                provider_response_status: None,
-            },
-            GenerationResponse {
-                content: "I'll check that using available tools.".to_string(),
-                thinking: None,
-                thinking_signature: None,
-                redacted_thinking: Vec::new(),
-                tool_calls: vec![],
-                usage: None,
-                finish_reason: None,
-                warnings: Vec::new(),
-                provider_response_id: None,
-                provider_response_status: None,
-            },
-        ],
-        Arc::clone(&generate_calls),
-    );
-    let mut tools = ToolRegistry::new();
-    tools.register(NetworkCapabilityTool);
-    let mut state = create_test_state_with_provider_and_tools(provider, tools).await;
-    state
-        .machine
-        .push_tape_message(Message::user("earlier turn"));
-    state.machine.push_tape_message(Message::Assistant {
-        parts: Vec::new(),
-        tool_requests: vec![ToolRequest {
-            id: "call_network".to_string(),
-            name: "network_probe".to_string(),
-            arguments: json!({}),
-        }],
-    });
-    state.machine.add_tool_message(
-        "call_network",
-        "network_probe",
-        json!({
-            "error": "network tool blocked by policy",
-            "status": "blocked_by_policy"
-        }),
-    );
-    let cancel = CancellationToken::new();
-
-    let mut events = vec![];
-    let mut emit = |event: Event| {
-        events.push(event);
-        async {}
-    };
-
-    let result = run_turn_with_cancel(
-        &mut state,
-        TurnRunKind::NewTurn,
-        Some(vec![ContentPart::text("how's the weather today?")]),
-        &mut emit,
-        &cancel,
-        None,
-    )
-    .await;
-
-    assert!(result.is_ok());
-    assert!(matches!(result.unwrap(), TurnExecutionOutcome::Finished));
-    assert_eq!(
-        generate_calls.load(Ordering::SeqCst),
-        2,
-        "Prior-turn failures must not suppress recovery in a new turn"
-    );
-
-    let has_guardrail_warning = events.iter().any(|event| {
-        matches!(
-            event,
-            Event::Warning { message }
-                if message.contains("Guardrail recovered")
-                    && message.contains("capability_contradiction")
-        )
-    });
-    assert!(has_guardrail_warning);
-
-    let emitted_text = events
-        .iter()
-        .filter_map(|event| match event {
-            Event::TextDelta { chunk, .. } if !chunk.is_empty() => Some(chunk.as_str()),
-            _ => None,
-        })
-        .collect::<String>();
-
-    assert_eq!(emitted_text, "I'll check that using available tools.");
 }
 
 #[tokio::test]

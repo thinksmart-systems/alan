@@ -47,7 +47,7 @@ const THINKING_COMPLETE_MAX_BYTES: usize = 256 * 1024;
 /// Characters of assistant text held back while a guardrail could still reject the draft.
 const GUARDRAIL_HOLD_CHARS: usize = 80;
 /// Draft that trips every guardrail rule; used to learn whether any rule is armed.
-const ARMED_PROBE: &str = "don't have access to tools. can't access the internet.";
+const ARMED_PROBE: &str = "don't have access to tools.";
 
 /// Decides whether a draft prefix would be rejected by a response guardrail.
 pub(super) type GuardrailProbe = Arc<dyn Fn(&str) -> bool + Send + Sync>;
