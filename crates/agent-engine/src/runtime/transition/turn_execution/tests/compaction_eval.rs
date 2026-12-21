@@ -128,6 +128,7 @@ async fn oversized_diagnostic_does_not_erase_a_hold_from_the_next_request() {
     }
 }
 
+mod engineering;
 mod horizon;
 
 #[tokio::test]

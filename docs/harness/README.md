@@ -108,6 +108,24 @@ Offline blind replays produced A/B/C counts of 2/1/2.
 
 ## Local compaction experiments
 
+- [Engineering replay](../../scripts/harness/engineering.py) exercises four
+  turns on a pinned pre-fix Alan file. Build with `cargo test --locked -p
+  alan-agent-engine --lib --no-run`. Run `python3 -B scripts/harness/engineering.py
+  BINARY OUT --task rpc` using that executable and a new directory. Also try
+  `checkout` or `release`. Offline runs check the pressure path only.
+  `--long` fills to about 73% of the resolved window with reconstructed
+  reads until the corpus runs out. `--review-files` attaches real supporting
+  sources. `--stress-32k` is a separate reduced-window control.
+  `--feedback` returns a sandboxed public smoke result on macOS.
+  Live runs need approved public material, a key on stdin and
+  `--live --limits CALLS INPUT OUTPUT` per run. Include the catalog GET and
+  missing-usage reservations when splitting budgets. The exact Command Code
+  model must publish a positive window. Keep output private.
+  Run `python3 -B scripts/harness/engineering_grade.py OUT` on macOS with
+  full git history. Check all four turns, read-only phases and hidden tests.
+  Long credit requires two or more installed and re-read checkpoints and no
+  failed attempts. Omit OUT to check historical controls. Retain partial runs.
+
 - [Long-horizon dispatch](../../scripts/harness/long_horizon.py) runs the same
   100-job queue with full history, scheduled compaction and prefix reuse. Run
   `python3 scripts/harness/long_horizon.py --seeds 3` for the offline control.

@@ -327,6 +327,15 @@ mod tests {
     mod dispatch;
     use dispatch::Dispatch;
 
+    // Clone exposes blank fields. Structured input publishes options last.
+    async fn published_request(shell: &Shell, dir: &str) -> Option<String> {
+        let entries = shell.ls(dir).await.ok()?;
+        let id = entries.iter().find(|id| id.starts_with('r'))?;
+        let path = format!("{dir}/{id}");
+        let options = shell.cat(&format!("{path}/options")).await.unwrap();
+        (!options.is_empty()).then_some(path)
+    }
+
     #[tokio::test]
     async fn new_agent_targets_one_project_root_and_retries_keep_the_same_child() {
         check_one_off(Case::New).await;
@@ -448,19 +457,13 @@ mod tests {
                     last = read().await;
                     if let Some(pid) = last["active"][0]["child_pid"].as_u64() {
                         let path = format!("/agent/{pid}/requests");
-                        if let Some(req) = shell
-                            .ls(&path)
-                            .await
-                            .unwrap_or_default()
-                            .iter()
-                            .find(|s| s.starts_with('r'))
-                        {
+                        if let Some(path) = published_request(&shell, &path).await {
                             assert_eq!(last["active"][0]["stream_name"], name);
                             assert_eq!(last["active"].as_array().unwrap().len(), 1);
                             assert_eq!(last["streams"][0]["write_mode"], "read_only");
                             submit().await;
                             shell
-                                .write(&format!("{path}/{req}/response"), br#"{"scope":"README"}"#)
+                                .write(&format!("{path}/response"), br#"{"scope":"README"}"#)
                                 .await
                                 .unwrap();
                             break;
@@ -599,12 +602,7 @@ mod tests {
                         let pid = child["child_pid"].as_u64().unwrap();
                         assert!(shell.cat(&format!("/proc/{pid}/status")).await.is_ok());
                         let requests = format!("/agent/{pid}/requests");
-                        let pending = shell.ls(&requests).await.unwrap_or_default();
-                        if let Some(request) = pending
-                            .iter()
-                            .find(|id| !matches!(id.as_str(), "" | "events" | "clone"))
-                        {
-                            let path = format!("{requests}/{request}");
+                        if let Some(path) = published_request(&shell, &requests).await {
                             assert_eq!(
                                 shell.cat(&format!("{path}/kind")).await.unwrap(),
                                 b"structured_input"
