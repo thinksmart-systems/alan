@@ -331,9 +331,9 @@ async fn ns_commands_work_over_live_host_and_enforce_client_write_bounds() {
     let req_id = yield_text
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .find(|v| v["type"] == "pending_request")
+        .find(|v| v["type"] == "yield_requested")
         .and_then(|v| v["request_id"].as_str().map(str::to_string))
-        .unwrap_or_else(|| panic!("expected pending_request event in: {yield_text}"));
+        .unwrap_or_else(|| panic!("expected yield_requested event in: {yield_text}"));
 
     let mut stream = RootAgentClient::new(shell.clone(), "/agent/root")
         .event_stream()

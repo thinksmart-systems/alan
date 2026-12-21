@@ -243,7 +243,7 @@ pub(crate) fn embed_event_to_json(event: &EmbedEvent) -> serde_json::Value {
             chunk,
             is_final,
         } => serde_json::json!({
-            "type": "text_delta",
+            "type": alan_agent_protocol::stream_schema::EVENT_TEXT_DELTA,
             "submission_id": submission_id,
             "chunk": chunk,
             "is_final": is_final,
@@ -253,7 +253,7 @@ pub(crate) fn embed_event_to_json(event: &EmbedEvent) -> serde_json::Value {
             chunk,
             is_final,
         } => serde_json::json!({
-            "type": "thinking_delta",
+            "type": alan_agent_protocol::stream_schema::EVENT_THINKING_DELTA,
             "submission_id": submission_id,
             "chunk": chunk,
             "is_final": is_final,
@@ -265,7 +265,7 @@ pub(crate) fn embed_event_to_json(event: &EmbedEvent) -> serde_json::Value {
             name,
             title,
         } => serde_json::json!({
-            "type": "tool_started",
+            "type": alan_agent_protocol::stream_schema::EVENT_TOOL_START,
             "action_path": action_path,
             "submission_id": submission_id,
             "call_id": call_id,
@@ -273,7 +273,7 @@ pub(crate) fn embed_event_to_json(event: &EmbedEvent) -> serde_json::Value {
             "title": title,
         }),
         EmbedEvent::ToolProgress { call_id, preview } => serde_json::json!({
-            "type": "tool_progress",
+            "type": alan_agent_protocol::stream_schema::EVENT_TOOL_PROGRESS,
             "call_id": call_id,
             "preview": preview,
         }),
@@ -288,7 +288,7 @@ pub(crate) fn embed_event_to_json(event: &EmbedEvent) -> serde_json::Value {
             exit_code,
             presentation_truncated,
         } => serde_json::json!({
-            "type": "tool_finished",
+            "type": alan_agent_protocol::stream_schema::EVENT_TOOL_END,
             "submission_id": submission_id,
             "action_path": action_path,
             "preview_truncated": preview_truncated,
@@ -311,7 +311,7 @@ pub(crate) fn embed_event_to_json(event: &EmbedEvent) -> serde_json::Value {
             reason,
             presentation,
         } => serde_json::json!({
-            "type": "pending_request",
+            "type": alan_agent_protocol::stream_schema::EVENT_YIELD_REQUESTED,
             "request_id": request_id,
             "kind": kind,
             "title": title,
@@ -324,7 +324,7 @@ pub(crate) fn embed_event_to_json(event: &EmbedEvent) -> serde_json::Value {
             "presentation": presentation,
         }),
         EmbedEvent::YieldResolved { request_id, status } => serde_json::json!({
-            "type": "yield_resolved",
+            "type": alan_agent_protocol::stream_schema::EVENT_YIELD_RESOLVED,
             "request_id": request_id,
             "status": status,
         }),
@@ -332,7 +332,7 @@ pub(crate) fn embed_event_to_json(event: &EmbedEvent) -> serde_json::Value {
             submission_id,
             usage,
         } => serde_json::json!({
-            "type": "usage",
+            "type": alan_agent_protocol::stream_schema::EVENT_USAGE,
             "submission_id": submission_id,
             "usage": usage,
         }),
@@ -340,7 +340,8 @@ pub(crate) fn embed_event_to_json(event: &EmbedEvent) -> serde_json::Value {
             message,
             recoverable,
         } => serde_json::json!({
-            "type": "error",
+            "type": alan_agent_protocol::stream_schema::EVENT_ERROR,
+            "error_code": alan_agent_protocol::stream_schema::runtime_error_code(*recoverable),
             "message": message,
             "recoverable": recoverable,
         }),
@@ -349,7 +350,7 @@ pub(crate) fn embed_event_to_json(event: &EmbedEvent) -> serde_json::Value {
             status,
             error,
         } => serde_json::json!({
-            "type": "turn_finished",
+            "type": alan_agent_protocol::stream_schema::EVENT_TURN_FINISHED,
             "submission_id": submission_id,
             "status": status,
             "error": error,
