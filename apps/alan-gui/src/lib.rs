@@ -423,6 +423,11 @@ fn workbench_root(store: Store) -> View {
                 ))
                 .child(overlay(
                     store,
+                    move || store.desktop.agents_monitor.get(),
+                    desktop::agents_monitor::render,
+                ))
+                .child(overlay(
+                    store,
                     move || store.workstream_form_open.get(),
                     workstream_form::render,
                 ))

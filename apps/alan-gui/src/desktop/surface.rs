@@ -190,7 +190,7 @@ pub(crate) fn bar(store: Store) -> View {
         .child(super::menu::selection(store))
         .child(view().flex_1().h_full().window_drag(true))
         .child(super::menu::update_pill(store))
-        .child(super::menu::activity(store))
+        .child(super::menu::agents_monitor_capsule(store))
         .child(
             text(move || clock.get())
                 .text_size(px(ts::BODY))

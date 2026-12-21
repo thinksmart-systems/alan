@@ -405,6 +405,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
             || store.confirm_quit.get_untracked()
             || store.confirm_action.with_untracked(Option::is_some)
             || d.delegation.get_untracked()
+            || d.agents_monitor.get_untracked()
             || store.mount_picker_open.get_untracked()
             || store.open_prompt.with_untracked(Option::is_some)
             || store.palette_open.get_untracked()

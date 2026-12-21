@@ -132,13 +132,22 @@ pub fn install_agent_bridge(store: Store) -> AgentRegistry {
 
     // Register module-owned `use_*_parts` controls and `AgentLayerStack` overlays in deterministic
     // lowest-to-highest LIFO priority order:
-    // yield_inspect -> settings -> palette -> open_prompt -> mount_picker -> confirm_quit.
+    // yield_inspect -> settings -> agents_monitor -> palette -> open_prompt -> mount_picker -> confirm_quit.
     crate::workstream_form::register_controls(store);
     crate::canvas::register_canvas_controls(store);
     crate::tape_view::register_tape_controls(store);
     crate::inspector::register_inspector_controls(store);
     crate::register_yield_and_topbar_controls(store);
     crate::settings::register_settings_controls(store);
+    if let Some(layers) = nsh_ui_sdk::use_layer_stack() {
+        layers.register_layer(
+            "alan.desktop.agents_monitor",
+            store.desktop.agents_monitor,
+            move |_reason| {
+                store.desktop.agents_monitor.set(false);
+            },
+        );
+    }
     crate::palette::register_palette_controls(store);
     crate::register_open_prompt_control(store);
     crate::palette::register_mount_picker_controls(store);

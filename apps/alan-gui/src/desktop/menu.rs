@@ -50,7 +50,8 @@ pub(crate) fn menu(store: Store, name: &'static str) -> View {
             }))
             .child(item("Show or restore desktop", "⌘0", |s| {
                 s.toggle_desktop()
-            })),
+            }))
+            .child(item("Agents Monitor", "", |s| s.open_agents_monitor())),
         _ => {
             let mut list = list.child(item(&new_title, "⌘N", |s| s.new_view()));
             if bound {
@@ -66,6 +67,7 @@ pub(crate) fn menu(store: Store, name: &'static str) -> View {
             list.child(item("Open project…", "⌘O", |s| s.pick_project()))
                 .child(divider_h())
                 .child(item("Quick Open", "⌘K", |s| s.quick("")))
+                .child(item("Agents Monitor", "", |s| s.open_agents_monitor()))
                 .child(item("Namespace", "⇧⌘B", |s| s.browse_active("/")))
                 .child(item("Session history", "", |s| {
                     s.browse_active(namespace::HISTORY)
@@ -149,62 +151,58 @@ pub(super) fn selection(store: Store) -> View {
     ))
 }
 
-pub(super) fn activity(store: Store) -> View {
-    let work = move || {
+pub(super) fn agents_monitor_capsule(store: Store) -> View {
+    let summary = move || {
         store
             .instances
-            .with(|list| crate::activity::Work::total(list))
+            .with(|list| super::agents_monitor::summarize(list))
     };
-    view().child(when(
-        move || {
-            let w = work();
-            !store.background_attention().is_empty()
-                || w.running > 0
-                || w.partial
-                || (w.waiting > 0 && store.attention().is_empty())
-        },
-        move || {
-            let pending = move || store.background_attention().len();
-            view()
-                .cursor_pointer()
-                .h(px(30.))
-                .px(px(8.))
-                .justify_center()
-                .hover(|s| s.bg(hexa(0xffffff20)))
-                .tooltip(super::hint(move || {
-                    format!("Pending requests: {} · {}", pending(), work().summary())
-                }))
-                .on_press(move || {
-                    let requests = store.background_attention();
-                    match requests.as_slice() {
-                        [one] => store.jump_to_yield(one),
-                        [] => store.quick(if work().running > 0 { "running" } else { "" }),
-                        _ => store.quick("needs you"),
+    view()
+        .cursor_pointer()
+        .h(px(30.))
+        .px(px(8.))
+        .justify_center()
+        .bg(move || {
+            if store.desktop.agents_monitor.get() {
+                hexa(0xffffff30)
+            } else {
+                ink::clear()
+            }
+        })
+        .hover(|s| s.bg(hexa(0xffffff20)))
+        .tooltip(super::hint(move || summary().tooltip_text()))
+        .on_press(move || store.toggle_agents_monitor())
+        .child(
+            styled(
+                move || {
+                    let s = summary();
+                    if s.needs_you > 0 {
+                        format!("◆  {}", s.needs_you)
+                    } else if s.external > 0 {
+                        format!("⚡  {}", s.external)
+                    } else if s.running > 0 {
+                        format!("●  {}", s.running)
+                    } else if s.total > 0 {
+                        format!("◎  {}", s.total)
+                    } else {
+                        "Agents".into()
                     }
-                })
-                .child(
-                    styled(
-                        move || {
-                            let n = pending();
-                            let w = work();
-                            if n > 0 {
-                                format!("◆  {n}")
-                            } else if w.running > 0 {
-                                format!("●  {}", w.running)
-                            } else if w.partial {
-                                "…".into()
-                            } else {
-                                format!("Ⅱ  {}", w.waiting)
-                            }
-                        },
-                        ts::BODY,
-                        19.,
-                        move || hex(if pending() > 0 { 0xfff1ac } else { 0xffffff }),
-                    )
-                    .tabular_nums(),
-                )
-        },
-    ))
+                },
+                ts::BODY,
+                19.,
+                move || {
+                    let s = summary();
+                    if s.needs_you > 0 {
+                        hex(0xfff1ac)
+                    } else if s.external > 0 {
+                        hex(0x9ef0b8)
+                    } else {
+                        hex(0xffffff)
+                    }
+                },
+            )
+            .tabular_nums(),
+        )
 }
 
 pub(super) fn update_pill(store: Store) -> View {
