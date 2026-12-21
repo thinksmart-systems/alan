@@ -632,6 +632,7 @@ where
         );
         let compacted = CompactedItem {
             retained_messages: None,
+            compaction_count: None,
             message: summary,
             attempt_id: Some(attempt_id),
             trigger: Some(request.trigger()),
@@ -954,6 +955,7 @@ where
     );
     let compacted = CompactedItem {
         retained_messages: None,
+        compaction_count: None,
         message: summary,
         attempt_id: Some(attempt_id),
         trigger: Some(request.trigger()),

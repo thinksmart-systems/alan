@@ -602,6 +602,12 @@ impl Tape {
         self.summary = Some(summary);
     }
 
+    /// Older rollouts have no ordinal. Count observed boundaries, never failed attempts.
+    pub(crate) fn restore_compaction(&mut self, summary: String, count: Option<usize>) {
+        self.set_summary(summary);
+        self.compaction_count = count.unwrap_or_else(|| self.compaction_count.saturating_add(1));
+    }
+
     pub fn clear_summary(&mut self) {
         self.summary = None;
         self.summary_token_estimate = 0;
@@ -645,7 +651,7 @@ impl Tape {
             .map(estimate_message_tokens)
             .sum::<usize>();
         self.set_summary(summary);
-        self.compaction_count += 1;
+        self.compaction_count = self.compaction_count.saturating_add(1);
     }
 }
 

@@ -107,6 +107,9 @@ pub struct CompactedItem {
     /// Exact retained rich Tape at this boundary. None denotes the older format.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_messages: Option<Vec<crate::tape::Message>>,
+    /// Replay can collapse many checkpoints to the latest retained tail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_count: Option<usize>,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt_id: Option<String>,
@@ -140,6 +143,7 @@ impl CompactedItem {
         Self {
             message: message.into(),
             retained_messages: None,
+            compaction_count: None,
             attempt_id: None,
             trigger: None,
             reason: None,

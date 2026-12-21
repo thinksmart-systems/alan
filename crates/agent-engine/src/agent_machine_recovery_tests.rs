@@ -680,6 +680,7 @@ fn test_load_from_rollout_preserves_turn_ordinal_floor_from_effect_keys_after_co
             }),
             RolloutItem::Compacted(CompactedItem {
                 retained_messages: None,
+                compaction_count: None,
                 message: "Older turns compacted".to_string(),
                 attempt_id: None,
                 trigger: None,
