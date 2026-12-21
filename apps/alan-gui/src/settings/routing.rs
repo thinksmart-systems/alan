@@ -10,7 +10,7 @@ use super::custom_endpoint::{self, CustomEndpointForm};
 use super::{page_header, page_shell, pill_tag, section_head, status_pill};
 
 pub fn render(store: Store) -> View {
-    let custom_form = CustomEndpointForm::new();
+    let custom_form = CustomEndpointForm::new(store.custom_endpoint_form_open);
     let connections = move || {
         store
             .routing

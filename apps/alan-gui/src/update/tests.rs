@@ -338,6 +338,36 @@ fn idle_blockers_fail_closed_across_all_owner_backed_conditions() {
                 .iter()
                 .any(|b| b.contains("status incomplete"))
         );
+
+        // 10. Unsaved settings/modal form drafts and open forms block idle.
+        store.instances.set(vec![]);
+        assert!(is_globally_idle(store));
+        store
+            .mcp_json_draft
+            .set(r#"{"mcpServers":{"demo":{}}}"#.into());
+        assert!(
+            idle_blockers(store)
+                .iter()
+                .any(|b| b.contains("unsent draft"))
+        );
+        store.mcp_json_draft.set(String::new());
+        store.workstream_form_open.set(true);
+        assert!(idle_blockers(store).iter().any(|b| b.contains("open form")));
+        store.workstream_form_open.set(false);
+        store.open_prompt.set(Some((
+            PathBuf::from("/tmp/proj"),
+            crate::host_runner::LaunchMode::Fresh,
+            crate::host_runner::Posture::Governed,
+        )));
+        assert!(idle_blockers(store).iter().any(|b| b.contains("open form")));
+        store.open_prompt.set(None);
+        store.settings_open.set(true);
+        store.settings_tab.set(crate::state::SettingsTab::Routing);
+        store.custom_endpoint_form_open.set(true);
+        assert!(idle_blockers(store).iter().any(|b| b.contains("open form")));
+        store.custom_endpoint_form_open.set(false);
+        store.settings_open.set(false);
+        assert!(is_globally_idle(store));
     });
 }
 

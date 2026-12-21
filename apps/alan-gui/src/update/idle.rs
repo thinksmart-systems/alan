@@ -7,7 +7,7 @@ use nsh_core::prelude::*;
 
 use super::{IdleUpdateAction, UpdatePolicy, UpdateState};
 use crate::components::*;
-use crate::state::{Instance, Link, Store};
+use crate::state::{Instance, Link, SettingsTab, Store};
 
 /// Sustained global idle quiet window required before auto-installing or auto-restarting.
 pub const IDLE_DEBOUNCE: Duration = Duration::from_secs(20);
@@ -134,9 +134,28 @@ pub fn idle_blockers(store: Store) -> Vec<String> {
     let has_unsent_drafts = !store.draft.with(|s| s.trim().is_empty())
         || !store.mount_chips.with(Vec::is_empty)
         || !store.answer_draft.with(|s| s.trim().is_empty())
-        || store.desktop.has_unsent_drafts();
+        || store.desktop.has_unsent_drafts()
+        || !store.mcp_json_draft.with(|s| s.trim().is_empty())
+        || !store.workstream_name.with(|s| s.trim().is_empty())
+        || !store.workstream_scope.with(|s| s.trim().is_empty());
     if has_unsent_drafts {
         blockers.push("unsent draft(s)".into());
+    }
+
+    let has_open_form = store.workstream_form_open.get()
+        || store.open_prompt.with(Option::is_some)
+        || store.confirm_action.with(Option::is_some)
+        || store.desktop.delegation.get()
+        || store.desktop.resuming.with(Option::is_some)
+        || (store.settings_open.get()
+            && store.settings_tab.get() == SettingsTab::Routing
+            && store.custom_endpoint_form_open.get());
+    if has_open_form {
+        blockers.push("open form or dialog".into());
+    }
+
+    if store.cli_busy.get() {
+        blockers.push("CLI operation in progress".into());
     }
 
     if ephemeral_sessions > 0 {

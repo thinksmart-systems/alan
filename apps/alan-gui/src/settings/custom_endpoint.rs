@@ -302,9 +302,10 @@ pub(crate) struct CustomEndpointForm {
 }
 
 impl CustomEndpointForm {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(open: Signal<bool>) -> Self {
+        open.set(false);
         Self {
-            open: signal(false),
+            open,
             protocol: signal(CustomProtocol::OpenAiChat),
             base_url: signal(String::new()),
             model: signal(String::new()),
