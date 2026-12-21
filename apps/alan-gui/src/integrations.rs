@@ -147,16 +147,28 @@ pub(crate) fn atomic_write_file(target: &Path, content: &[u8]) -> Result<()> {
     let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
 
+    let existing_perms = fs::metadata(target).ok().map(|m| m.permissions());
+
     let write_result = (|| -> Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
             .open(&tmp)
             .with_context(|| format!("create temporary file {}", tmp.display()))?;
         file.write_all(content)
             .with_context(|| format!("write temporary file {}", tmp.display()))?;
         file.sync_all()
             .with_context(|| format!("sync temporary file {}", tmp.display()))?;
+        drop(file);
+        if let Some(perms) = existing_perms {
+            fs::set_permissions(&tmp, perms)
+                .with_context(|| format!("preserve permissions on {}", tmp.display()))?;
+        }
         Ok(())
     })();
 
@@ -650,17 +662,57 @@ fn normalize_table_key(raw: &str) -> String {
         .join(".")
 }
 
-fn parse_toml_kv(line: &str) -> Option<(&str, &str)> {
+fn parse_toml_kv(line: &str) -> Option<(String, &str)> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
         return None;
     }
-    let (key, rest) = trimmed.split_once('=')?;
-    let key = key.trim();
-    if key.is_empty() {
+    let eq_idx = find_toml_kv_separator(trimmed)?;
+    let raw_key = trimmed[..eq_idx].trim();
+    if raw_key.is_empty() {
         return None;
     }
+    let key = if raw_key.starts_with('"') || raw_key.starts_with('\'') {
+        parse_toml_string(raw_key)?
+    } else {
+        raw_key.to_string()
+    };
+    let rest = &trimmed[eq_idx + 1..];
     Some((key, strip_toml_inline_comment(rest).trim()))
+}
+
+fn find_toml_kv_separator(trimmed: &str) -> Option<usize> {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in trimmed.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_double = false,
+                _ => {}
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '=' => return Some(idx),
+            '#' => return None,
+            _ => {}
+        }
+    }
+    None
 }
 
 fn strip_toml_inline_comment(raw: &str) -> &str {

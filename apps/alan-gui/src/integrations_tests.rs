@@ -218,6 +218,71 @@ startup_timeout_sec = 30
 }
 
 #[test]
+fn codex_toml_matches_and_replaces_quoted_command_and_args_keys_without_duplicates() {
+    let bin = Path::new("/Applications/Alan.app/Contents/Resources/bin/alan");
+
+    let quoted = "\
+[mcp_servers.alan]
+\"command\" = \"/old/alan\"
+'args' = [\"old-arg\"]
+startup_timeout_sec = 30
+";
+    assert_eq!(
+        inspect_codex_toml(quoted, bin),
+        CodexMcpStatus::Outdated {
+            current_command: Some("/old/alan".to_string()),
+        }
+    );
+
+    let updated = upsert_codex_toml(quoted, bin).expect("replace quoted keys");
+    assert_eq!(
+        inspect_codex_toml(&updated, bin),
+        CodexMcpStatus::Configured
+    );
+    assert_eq!(updated.matches("command =").count(), 1);
+    assert_eq!(updated.matches("args =").count(), 1);
+    assert!(!updated.contains("\"command\""));
+    assert!(!updated.contains("'args'"));
+    assert!(updated.contains("startup_timeout_sec = 30"));
+}
+
+#[cfg(unix)]
+#[test]
+fn atomic_write_preserves_restrictive_permissions_and_defaults_to_0600() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = unique_test_dir("perms");
+    let config_path = dir.join(".codex/config.toml");
+    let bin = Path::new("/Applications/Alan.app/Contents/Resources/bin/alan");
+
+    // Newly created Codex config defaults to restrictive 0o600.
+    configure_codex_mcp(&config_path, bin).expect("create codex config");
+    let created_mode = fs::metadata(&config_path)
+        .expect("metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(created_mode, 0o600);
+
+    // Updating an existing 0o600 config preserves 0o600 (never loosens to 0o644).
+    fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+    let updated_bin = Path::new("/opt/alan/bin/alan");
+    configure_codex_mcp(&config_path, updated_bin).expect("update codex config");
+    let preserved_mode = fs::metadata(&config_path)
+        .expect("metadata after update")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(preserved_mode, 0o600);
+    assert_eq!(
+        inspect_codex_config(&config_path, updated_bin),
+        CodexMcpStatus::Configured
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn configure_codex_mcp_round_trips_on_disk() {
     let dir = unique_test_dir("codex");
     let config_path = dir.join(".codex/config.toml");
