@@ -793,3 +793,16 @@ fn test_build_chat_completions_omits_temperature_for_active_openai_reasoning_mod
     .unwrap();
     assert_eq!(compat.temperature, Some(0.3));
 }
+
+#[test]
+fn empty_tool_results_keep_required_content_on_the_wire() {
+    let messages = convert_messages_for_openai_chat_completions(vec![
+        crate::Message::tool("read_eof", ""),
+        crate::Message::tool("read_text", "data"),
+    ]);
+    assert_eq!(
+        messages[0],
+        serde_json::json!({"role":"tool","tool_call_id":"read_eof","content":""})
+    );
+    assert_eq!(messages[1]["content"], "data");
+}

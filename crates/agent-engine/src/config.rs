@@ -175,6 +175,16 @@ impl LoadedConfig {
     }
 }
 
+/// Ephemeral metadata belongs only to the captured provider and exact model.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct DiscoveredWindow {
+    provider: LlmProvider,
+    preset: Option<alan_llm::routing::ProviderPreset>,
+    model: String,
+    tokens: u32,
+}
+
 /// Application configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -449,6 +459,11 @@ pub struct Config {
     #[doc(hidden)]
     #[serde(skip)]
     pub model_catalog: Option<Arc<crate::ModelCatalog>>,
+
+    /// Positive window published for this binding, never a durable user override.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub discovered_window: Option<DiscoveredWindow>,
 }
 
 fn default_llm_provider() -> LlmProvider {
@@ -607,6 +622,7 @@ impl Default for Config {
             durability: DurabilityConfig::default(),
             skill_overrides: Vec::new(),
             model_catalog: None,
+            discovered_window: None,
         }
     }
 }

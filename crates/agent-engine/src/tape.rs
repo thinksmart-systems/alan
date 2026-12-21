@@ -605,14 +605,14 @@ impl Tape {
     }
 
     /// Limit the raw tail before applying the normal semantic retention rules.
-    /// If the boundary lands on a tool result, summarize the whole tool block.
+    /// Try the same aligned cut as compact(), including a calling assistant
+    /// outside the nominal count. Drop the entire group if it cannot fit.
     pub(crate) fn bounded_tail_len(&self, keep_last: usize, budget: usize) -> usize {
         let mut remaining = budget.saturating_sub(self.reference_context.rendered_token_estimate);
-        let count = self
-            .messages
+        let start = self.compaction_retention_start(keep_last);
+        let count = self.messages[start..]
             .iter()
             .rev()
-            .take(keep_last)
             .take_while(|msg| {
                 if let Some(rest) = remaining.checked_sub(estimate_message_tokens(msg)) {
                     remaining = rest;

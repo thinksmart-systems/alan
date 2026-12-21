@@ -421,3 +421,20 @@ fn test_default_functions() {
         PartialStreamRecoveryMode::ContinueOnce
     );
 }
+
+#[test]
+fn commandcode_window_is_scoped_to_exact_binding_and_respects_overrides() {
+    for (model, expected) in [
+        ("deepseek/deepseek-v4.1-flash", 1_000_000),
+        ("deepseek/deepseek-v4.1-flash-fast", 1_000_000),
+        ("deepseek/deepseek-v4.1-flash-ultrafast", 1_048_576),
+        ("deepseek/deepseek-v4.1-flash-other", 32_768),
+    ] {
+        let mut config = Config::for_openai_chat_completions_compatible("test", None, Some(model));
+        assert_eq!(config.effective_context_window_tokens(), 32_768);
+        config.llm_provider_preset = Some(alan_llm::routing::ProviderPreset::CommandCode);
+        assert_eq!(config.effective_context_window_tokens(), expected);
+        config.context_window_tokens = Some(65_536);
+        assert_eq!(config.effective_context_window_tokens(), 65_536);
+    }
+}

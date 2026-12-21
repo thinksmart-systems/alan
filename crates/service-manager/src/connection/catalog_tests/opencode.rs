@@ -622,3 +622,28 @@ async fn omitted_model_setting_preserves_provider_default_during_publish_and_cap
         "omitted settings.model must preserve descriptor default model"
     );
 }
+
+#[test]
+fn commandcode_published_window_refresh_is_not_a_user_override() {
+    let slug = "deepseek/deepseek-v4.1-flash";
+    let mut config = Config::for_openai_chat_completions_compatible("test", None, Some(slug));
+    config.llm_provider_preset = Some(ProviderPreset::CommandCode);
+    let mut published = catalog::PublishedCatalog {
+        models: vec![model(slug), model("unrelated")],
+        engine_catalog: None,
+    };
+    for (window, expected) in [(100_000, 100_000), (900_000, 900_000), (0, 1_000_000)] {
+        published.models[0].context_window_tokens = window;
+        catalog::apply_published_catalog_to_config(&mut config, Some(&published)).unwrap();
+        assert_eq!(config.effective_context_window_tokens(), expected);
+        assert_eq!(config.context_window_tokens, None);
+    }
+    published.models[0].context_window_tokens = 500_000;
+    catalog::apply_published_catalog_to_config(&mut config, Some(&published)).unwrap();
+    config.set_effective_model("unrelated");
+    assert_eq!(config.effective_context_window_tokens(), 32_768);
+    config.set_effective_model(slug);
+    config.context_window_tokens = Some(60_000);
+    catalog::apply_published_catalog_to_config(&mut config, Some(&published)).unwrap();
+    assert_eq!(config.effective_context_window_tokens(), 60_000);
+}

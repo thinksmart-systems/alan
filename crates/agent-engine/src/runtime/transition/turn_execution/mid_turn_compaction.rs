@@ -9,8 +9,6 @@ use crate::runtime::compaction::{CompactionRequest, maybe_compact_context_with_c
 
 use super::{RuntimeLoopState, compaction_runtime};
 
-pub(super) const COMPACTION_TIMEOUT_SECS: u64 = 30;
-
 pub(super) struct TimedCompactionResult {
     pub(super) result: Result<CompactionOutcome>,
     pub(super) timed_out: bool,
@@ -91,14 +89,17 @@ pub(super) async fn maybe_compact_context_with_turn_timeout<E, F>(
     emit: &mut E,
     request: &CompactionRequest,
     parent_cancel: &CancellationToken,
-    timeout: std::time::Duration,
 ) -> TimedCompactionResult
 where
     E: FnMut(Event) -> F,
     F: std::future::Future<Output = ()>,
 {
     let compaction_cancel = CancellationToken::new();
-    let timeout = tokio::time::sleep(timeout);
+    // Large checkpoints can require the same prefill as a normal generation.
+    // Honor the configured request deadline (zero disables it) and always
+    // propagate explicit cancellation to the in-flight namespace request.
+    let seconds = state.runtime_config.llm_request_timeout_secs;
+    let timeout = tokio::time::sleep(std::time::Duration::from_secs(seconds));
     tokio::pin!(timeout);
     let runtime = compaction_runtime(state);
     let compaction = maybe_compact_context_with_cancel(runtime, emit, request, &compaction_cancel);
@@ -116,7 +117,7 @@ where
                 timed_out: false,
             }
         }
-        _ = &mut timeout => {
+        _ = &mut timeout, if seconds != 0 => {
             compaction_cancel.cancel();
             TimedCompactionResult {
                 result: compaction.await,
@@ -166,14 +167,8 @@ where
     let compaction_request = CompactionRequest::automatic_mid_turn()
         .with_additional_prompt_tokens(additional_prompt_tokens)
         .with_calibrated_prompt_tokens(estimated_prompt_tokens);
-    let compaction = maybe_compact_context_with_turn_timeout(
-        state,
-        emit,
-        &compaction_request,
-        cancel,
-        tokio::time::Duration::from_secs(COMPACTION_TIMEOUT_SECS),
-    )
-    .await;
+    let compaction =
+        maybe_compact_context_with_turn_timeout(state, emit, &compaction_request, cancel).await;
     match compaction.result {
         Ok(CompactionOutcome::Applied(outcome)) => {
             state
