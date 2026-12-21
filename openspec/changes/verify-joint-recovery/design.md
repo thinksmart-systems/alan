@@ -55,3 +55,23 @@ Keep the event journal local. Match reservation and settlement IDs,
 check the checkpoint on B and inspection, compare file digests and
 watch events at each boundary, then check the last event. A missing
 completion is never success. Local synthetic usage has no billing value.
+
+### Admission revision
+
+Plan `159d834f52c8` stopped on the release case. One receipt was
+written, its follow-up read was held through cancellation and the
+revoked read failed. The observer stopped on a socket disconnect.
+Call 14 had no Tools, was reserved during denyA and settled after the
+second boot. The old journal mislabeled settlement with the current
+phase. The provider returned usage, but delivery is unknown. The trial
+did not reach compaction. Keep the revoked case unstarted. All 14
+requests settled (115,596 input and 1,994 output tokens, USD 0.055018
+estimated).
+
+A separate plan retains the disconnect stop and binds settlement to
+the admission phase. Allow queued memory traffic to drain before
+stopping or compacting. Keep the same binary, tasks, order, per-case
+time, call and token limits. Reduce the cost ceiling to USD 1.50 per
+case. Including the earlier start this bounds both plans together at
+142 calls and USD 3.055018 estimated. Use new output paths and retain
+the partial journal. No new authority or daily credit.

@@ -1,5 +1,6 @@
 """Offline observer controls. No credentials, inference or Alan installation required."""
 from contextlib import ExitStack
+import json
 from pathlib import Path
 import select
 import tempfile
@@ -34,6 +35,21 @@ class JointRecovery(unittest.TestCase):
         self.assertEqual(self.obs.post_compaction, {"B"})
         self.request(self.obs.summary)
         self.assertEqual(self.obs.post_compaction, {"B", "inspect"})
+
+    def test_auxiliary_settlement_keeps_its_admission_phase(self):
+        self.obs.phase = "denyA"
+
+        def delayed_reply(*args):
+            self.obs.phase = "note0"
+            return json.dumps(dict(model=MODEL, choices=[], usage=dict(
+                prompt_tokens=4, completion_tokens=1, total_tokens=5))).encode()
+
+        self.obs.key = "placeholder"
+        with patch("joint_provider.chat", delayed_reply):
+            self.request("TURN-END MEMORY WRITE PLAN", tools=False)
+        admitted, settled = map(json.loads, (self.root / "events.jsonl").read_text().splitlines())
+        self.assertTrue(admitted["memory"])
+        self.assertEqual((settled["phase"], settled["call"]), ("denyA", admitted["call"]))
 
     def test_no_dispatch_without_reservation_or_with_backing_path(self):
         self.obs.key = "placeholder"

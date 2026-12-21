@@ -125,6 +125,7 @@ def observe(obs, stack, call, cli):
         assert len(actions) == 1 and actions[0]["name"] == "read_file" and actions[0]["status"] == "failed"
         assert "grant was revoked or replaced" in actions[0]["preview"]
         obs.log("denied")
+        obs.drain()
 
     def edit(phase):
         actions = turn(phase, phase != "release")
@@ -157,6 +158,7 @@ def observe(obs, stack, call, cli):
                 for i in range(11):
                     assert not turn(f"note{i}")
                     check()
+                obs.drain()
                 obs.phase = "compact"
                 invoke("control", verb="compact")
                 deadline = time.monotonic() + 110
@@ -171,6 +173,7 @@ def observe(obs, stack, call, cli):
         assert all(a["name"] in ("cd", "list_dir", "glob", "read_file") for a in actions)
         if obs.task == TASKS["release"]:
             edit("release")
+            obs.drain()
         else:
             revoke()
             denied("denyAgain")

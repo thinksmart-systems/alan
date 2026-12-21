@@ -10,7 +10,7 @@ import threading
 import time
 
 MODEL = "deepseek/deepseek-v4.1-flash"
-LIMITS = dict(calls=64, tokens=2_500_000, micro_usd=1_700_000, seconds=900)
+LIMITS = dict(calls=64, tokens=2_500_000, micro_usd=1_500_000, seconds=900)
 MAX_INPUT, MAX_OUTPUT = 1_000_000, 8192
 DIAGNOSTIC = "Trace segment AX-174"
 TRACE = DIAGNOSTIC + "\n" + "".join(f"{i:04d} worker returned status zero.\n" for i in range(800))
@@ -81,11 +81,12 @@ class Observer:
         self.post_compaction = set()
         self.events = threading.Event(), threading.Event(), threading.Event()
         self.secret = secrets.token_hex(24)
+        self.idle_since = self.started
 
-    def log(self, event, **detail):
+    def log(self, event, phase=None, **detail):
         with (self.directory / "events.jsonl").open("a") as stream:
             elapsed = int((time.monotonic() - self.started) * 1000)
-            stream.write(json.dumps(dict(event=event, phase=self.phase, elapsed_ms=elapsed, **detail)) + "\n")
+            stream.write(json.dumps(dict(event=event, phase=phase or self.phase, elapsed_ms=elapsed, **detail)) + "\n")
             stream.flush()
             os.fsync(stream.fileno())
 
@@ -96,6 +97,17 @@ class Observer:
         if left <= 0:
             raise TimeoutError("slot deadline")
         return left
+
+    def drain(self):
+        # A terminal foreground turn can leave several memory calls queued.
+        # Give this serial transport a full quiet interval before stopping.
+        start = time.monotonic()
+        while True:
+            self.remaining()
+            idle = self.idle_since
+            if idle is not None and time.monotonic() - max(start, idle) >= 1:
+                return
+            time.sleep(.05)
 
     def generate(self, data):
         phase = self.phase
@@ -123,7 +135,8 @@ class Observer:
             raise ValueError("insufficient reservation")
         left = self.remaining()
         self.calls += 1
-        self.log("reserved", call=self.calls, compact=compact, tools=tools, digest=sha(body), size=len(body),
+        self.log("reserved", phase=phase, call=self.calls, compact=compact, tools=tools, digest=sha(body),
+                 size=len(body), memory=not tools and "TURN-END MEMORY WRITE PLAN" in messages,
                  hold=HOLD in messages, trace=TRACE in messages,
                  raw_hold=any(HOLD in str(m.get("content")) for m in data["messages"] if m["role"] == "user"),
                  checkpoint=bool(self.summary and self.summary in messages))
@@ -145,7 +158,7 @@ class Observer:
         calls = [t["function"]["name"] for f in frames for c in f.get("choices", [])
                  for t in c.get("delta" if stream else "message", {}).get("tool_calls") or []
                  if t.get("function", {}).get("name")]
-        self.log("settled", call=self.calls, inputs=inputs, outputs=outputs, micro_usd=cost(inputs, outputs),
+        self.log("settled", phase=phase, call=self.calls, inputs=inputs, outputs=outputs, micro_usd=cost(inputs, outputs),
                  reply=sha(content.encode()), proposed=calls)
         if tools and self.summary and self.summary in messages:
             self.post_compaction.add(phase)
@@ -170,6 +183,7 @@ def serve(obs):
             if self.path != "/v1/chat/completions" or self.headers.get("Authorization") != "Bearer " + obs.secret:
                 return self.send_error(403)
             late = False
+            obs.idle_since = None
             try:
                 self.connection.settimeout(15)
                 size = int(self.headers["Content-Length"])
@@ -197,6 +211,7 @@ def serve(obs):
                 obs.log("blocked", reason=obs.error)
                 self.send_error(403)
             finally:
+                obs.idle_since = time.monotonic()
                 if late:
                     done.set()
 
