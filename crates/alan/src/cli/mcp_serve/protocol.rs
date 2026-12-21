@@ -71,9 +71,9 @@ impl JsonRpcResponse {
     }
 }
 
-/// Format an MCP `tools/call` text result payload.
+/// Format an MCP `tools/call` text result payload as compact JSON.
 pub(crate) fn tool_text_result(payload: Value, is_error: bool) -> Value {
-    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+    let text = serde_json::to_string(&payload).unwrap_or_else(|_| payload.to_string());
     json!({
         "content": [{ "type": "text", "text": text }],
         "isError": is_error,
@@ -168,13 +168,40 @@ pub(crate) fn tool_definitions() -> Value {
             },
             {
                 "name": "alan_control",
-                "description": "Interrupt or compact the delegated Process. Only the user can resume or discard queued work or change permissions.",
+                "description": "Send a machine/ctl control verb to the target Agent Process (interrupt, compact, rollback, rollback_if_current CAS, queue controls, or model/cwd/posture updates within boot ceiling).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "instance_id": { "type": "string" },
-                        "verb": { "type": "string" },
-                        "args": {},
+                        "verb": {
+                            "type": "string",
+                            "enum": [
+                                "compact",
+                                "interrupt",
+                                "clear_queue",
+                                "continue_queue",
+                                "reset_session",
+                                "rollback",
+                                "rollback_if_current",
+                                "select_model",
+                                "set_project_cwd",
+                                "set_trust_posture"
+                            ],
+                            "description": "Control verb to dispatch to machine/ctl."
+                        },
+                        "args": {
+                            "type": "object",
+                            "description": "Verb-specific arguments: interrupt { submission_id? }, rollback { turns? }, rollback_if_current { checkpoint, turns? }, select_model { model }, set_project_cwd { path }, set_trust_posture { posture }.",
+                            "properties": {
+                                "submission_id": { "type": "string", "description": "Optional submission ID for interrupt." },
+                                "turns": { "type": "integer", "minimum": 1, "description": "Turns to roll back (default 1) for rollback / rollback_if_current." },
+                                "checkpoint": { "type": "string", "pattern": "^sha256:[0-9a-fA-F]{64}$", "description": "Expected current tape checkpoint (sha256:<64 hex>) for rollback_if_current CAS." },
+                                "model": { "type": "string", "description": "Model identifier for select_model." },
+                                "path": { "type": "string", "description": "Absolute namespace path for set_project_cwd." },
+                                "posture": { "type": "string", "enum": ["governed", "confined-smart", "confined-trusted"], "description": "Narrowing-only confined trust posture for set_trust_posture." }
+                            },
+                            "additionalProperties": false
+                        },
                         "target": { "type": "string" }
                     },
                     "required": ["instance_id", "verb"],
@@ -667,5 +694,55 @@ mod tests {
                 .iter()
                 .any(|v| v == "high")
         );
+    }
+
+    #[test]
+    fn tool_text_result_emits_compact_single_line_json() {
+        let res = tool_text_result(
+            json!({ "ok": true, "nested": { "a": 1, "b": [2, 3] } }),
+            false,
+        );
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains('\n'), "expected compact JSON, got: {text}");
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["nested"]["b"], json!([2, 3]));
+    }
+
+    #[test]
+    fn alan_control_schema_declares_verb_enum_and_cas_args() {
+        let tools = tool_definitions();
+        let ctl = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "alan_control")
+            .expect("alan_control tool");
+        let verbs: Vec<&str> = ctl["inputSchema"]["properties"]["verb"]["enum"]
+            .as_array()
+            .expect("verb enum")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for expected in [
+            "compact",
+            "interrupt",
+            "clear_queue",
+            "continue_queue",
+            "reset_session",
+            "rollback",
+            "rollback_if_current",
+            "select_model",
+            "set_project_cwd",
+            "set_trust_posture",
+        ] {
+            assert!(
+                verbs.contains(&expected),
+                "missing verb `{expected}` in {verbs:?}"
+            );
+        }
+        let checkpoint = &ctl["inputSchema"]["properties"]["args"]["properties"]["checkpoint"];
+        assert_eq!(checkpoint["type"], "string");
+        assert!(checkpoint["pattern"].as_str().unwrap().contains("sha256:"));
     }
 }
