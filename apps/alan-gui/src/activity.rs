@@ -236,6 +236,7 @@ impl Store {
     pub(crate) fn cancel_shutdown(&self) {
         self.confirm_quit.set(false);
         if self.stop_target.get_untracked().is_none() {
+            self.clear_pending_relaunch();
             nsh_core::element::desktop::cancel_quit_request();
         }
         self.stop_target.set(None);

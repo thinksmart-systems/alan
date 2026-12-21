@@ -112,11 +112,15 @@ pub struct UpdateState {
     pub channel: ReleaseChannel,
     pub current_version: String,
     pub check_seq: u64,
+    pub channel_seq: u64,
+    pub channel_switching: bool,
+    pub pending_channel: Option<ReleaseChannel>,
     pub checking: bool,
     pub applying: bool,
     pub notice: Option<UpdateNotice>,
     pub applied_version: Option<String>,
     pub applied_app_path: Option<PathBuf>,
+    pub pending_relaunch_bundle: Option<PathBuf>,
     pub last_error: Option<String>,
 }
 
@@ -126,11 +130,15 @@ impl Default for UpdateState {
             channel: ReleaseChannel::Stable,
             current_version: env!("CARGO_PKG_VERSION").to_owned(),
             check_seq: 0,
+            channel_seq: 0,
+            channel_switching: false,
+            pending_channel: None,
             checking: false,
             applying: false,
             notice: None,
             applied_version: None,
             applied_app_path: None,
+            pending_relaunch_bundle: None,
             last_error: None,
         }
     }
@@ -147,6 +155,56 @@ impl UpdateState {
             .filter(|v| !v.trim().is_empty())
         {
             self.current_version = ver.to_owned();
+        }
+    }
+
+    /// Queue a serialized channel switch. Returns `Some((seq, channel))` when the
+    /// caller should spawn persistence immediately, or `None` if already in flight.
+    pub fn request_channel_switch(
+        &mut self,
+        channel: ReleaseChannel,
+    ) -> Option<(u64, ReleaseChannel)> {
+        self.check_seq = self.check_seq.wrapping_add(1);
+        self.channel_seq = self.channel_seq.wrapping_add(1);
+        self.checking = false;
+        self.channel = channel;
+        self.notice = None;
+        self.last_error = None;
+        if self.channel_switching {
+            self.pending_channel = Some(channel);
+            None
+        } else {
+            self.channel_switching = true;
+            self.pending_channel = None;
+            Some((self.channel_seq, channel))
+        }
+    }
+
+    /// Complete one serialized channel persistence call.
+    /// Returns `Ok(Some((seq, next_channel)))` when a queued switch must run next,
+    /// `Ok(None)` when this completion is the latest and ready to check for updates,
+    /// or `Err(msg)` when persistence failed and no newer switch superseded it.
+    pub fn finish_channel_switch(
+        &mut self,
+        req_seq: u64,
+        outcome: Result<ChannelReport, String>,
+    ) -> Result<Option<(u64, ReleaseChannel)>, String> {
+        if let Some(next) = self.pending_channel.take() {
+            return Ok(Some((self.channel_seq, next)));
+        }
+        self.channel_switching = false;
+        if self.channel_seq != req_seq {
+            return Ok(None);
+        }
+        match outcome {
+            Ok(report) => {
+                self.apply_channel_report(&report);
+                Ok(None)
+            }
+            Err(err) => {
+                self.last_error = Some(err.clone());
+                Err(err)
+            }
         }
     }
 
@@ -374,17 +432,23 @@ fn relaunch_app_bundle(bundle: &Path) -> Result<()> {
 }
 
 impl Store {
-    /// Load persisted release channel + version on startup and run a silent check.
+    /// Load persisted release channel + version on startup, and run a passive
+    /// network check unless disabled by `ALAN_NO_UPDATE_CHECK`.
     pub fn start_update_bootstrap(self) {
-        if update_check_disabled_by_env() {
-            return;
-        }
+        let passive_disabled = update_check_disabled_by_env();
         Owner::detached().run(move || {
             drop(spawn(async move {
                 if let Ok(Ok(report)) = blocking(fetch_channel_sync).await {
-                    self.update.update(|st| st.apply_channel_report(&report));
+                    self.update.update(|st| {
+                        // Never overwrite a manual channel switch made while bootstrap was loading.
+                        if st.channel_seq == 0 && !st.channel_switching {
+                            st.apply_channel_report(&report);
+                        }
+                    });
                 }
-                self.start_update_check(false);
+                if !passive_disabled {
+                    self.start_update_check(false);
+                }
             }));
         });
     }
@@ -451,29 +515,36 @@ impl Store {
         if current == channel {
             return;
         }
+        let mut to_run = None;
         self.update.update(|st| {
-            st.check_seq = st.check_seq.wrapping_add(1);
-            st.checking = false;
-            st.channel = channel;
-            st.notice = None;
-            st.last_error = None;
+            to_run = st.request_channel_switch(channel);
         });
+        if let Some((req_seq, target)) = to_run {
+            self.spawn_channel_persist(req_seq, target);
+        }
+    }
+
+    fn spawn_channel_persist(self, req_seq: u64, channel: ReleaseChannel) {
         Owner::detached().run(move || {
             drop(spawn(async move {
-                match blocking(move || set_channel_sync(channel)).await {
-                    Ok(Ok(report)) => {
-                        self.update.update(|st| st.apply_channel_report(&report));
+                let res = blocking(move || set_channel_sync(channel)).await;
+                let flat = match res {
+                    Ok(Ok(report)) => Ok(report),
+                    Ok(Err(err)) => Err(format!("{err:#}")),
+                    Err(err) => Err(format!("{err}")),
+                };
+                let mut next_step = Ok(None);
+                self.update.update(|st| {
+                    next_step = st.finish_channel_switch(req_seq, flat);
+                });
+                match next_step {
+                    Ok(Some((next_seq, next_ch))) => {
+                        self.spawn_channel_persist(next_seq, next_ch);
+                    }
+                    Ok(None) => {
                         self.start_update_check(true);
                     }
-                    Ok(Err(err)) => {
-                        let msg = format!("{err:#}");
-                        self.update.update(|st| st.last_error = Some(msg.clone()));
-                        self.toast
-                            .set(Some((format!("Failed to switch channel: {msg}"), false)));
-                    }
-                    Err(err) => {
-                        let msg = format!("{err}");
-                        self.update.update(|st| st.last_error = Some(msg.clone()));
+                    Err(msg) => {
                         self.toast
                             .set(Some((format!("Failed to switch channel: {msg}"), false)));
                     }
@@ -536,14 +607,28 @@ impl Store {
             )));
             return;
         };
-        if let Err(err) = relaunch_app_bundle(&bundle) {
+        self.update
+            .update(|st| st.pending_relaunch_bundle = Some(bundle));
+        self.request_quit();
+    }
+
+    pub(crate) fn clear_pending_relaunch(self) {
+        self.update.update(|st| st.pending_relaunch_bundle = None);
+    }
+
+    pub(crate) fn relaunch_if_requested(self) {
+        let mut bundle = None;
+        self.update.update(|st| {
+            bundle = st.pending_relaunch_bundle.take();
+        });
+        if let Some(path) = bundle
+            && let Err(err) = relaunch_app_bundle(&path)
+        {
             self.toast.set(Some((
                 format!("Failed to relaunch Alan.app: {err:#}"),
                 false,
             )));
-            return;
         }
-        nsh_core::element::desktop::quit();
     }
 }
 
@@ -638,5 +723,41 @@ mod tests {
         );
         assert_eq!(resolve_target_app_bundle(None, Some(&exe), None), Some(app));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn channel_switches_serialize_and_discard_stale_completions() {
+        let mut st = UpdateState::default();
+        assert_eq!(
+            st.request_channel_switch(ReleaseChannel::Beta),
+            Some((1, ReleaseChannel::Beta))
+        );
+        // Rapid second switch while Beta persistence is in flight queues Stable instead of racing.
+        assert_eq!(st.request_channel_switch(ReleaseChannel::Stable), None);
+        assert_eq!(st.channel, ReleaseChannel::Stable);
+        assert_eq!(st.pending_channel, Some(ReleaseChannel::Stable));
+
+        // When Beta persistence finishes, it must NOT overwrite channel to Beta; it returns Stable next.
+        let beta_rep = ChannelReport {
+            channel: "beta".into(),
+            binary_version: Some("0.1.13-beta.1".into()),
+            switch_pending: false,
+        };
+        assert_eq!(
+            st.finish_channel_switch(1, Ok(beta_rep)),
+            Ok(Some((2, ReleaseChannel::Stable)))
+        );
+        assert_eq!(st.channel, ReleaseChannel::Stable);
+        assert!(st.channel_switching);
+
+        // When Stable persistence completes, switching finishes cleanly on Stable.
+        let stable_rep = ChannelReport {
+            channel: "stable".into(),
+            binary_version: Some("0.1.12".into()),
+            switch_pending: false,
+        };
+        assert_eq!(st.finish_channel_switch(2, Ok(stable_rep)), Ok(None));
+        assert_eq!(st.channel, ReleaseChannel::Stable);
+        assert!(!st.channel_switching);
     }
 }

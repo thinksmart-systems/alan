@@ -329,7 +329,10 @@ impl Store {
         if self.quitting.get_untracked() && !self.shutdown_pending() {
             self.try_finalize_quit_snapshot();
             if self.stop_failures.with_untracked(Vec::is_empty) {
+                self.relaunch_if_requested();
                 nsh_core::element::desktop::quit();
+            } else {
+                self.clear_pending_relaunch();
             }
         }
     }
