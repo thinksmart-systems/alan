@@ -18,9 +18,7 @@ use super::delegated_child_run::ChildRuntimeResult;
 use super::delegated_skill_evidence::{
     build_bounded_delegated_invocation_persistence, persist_delegated_child_evidence,
 };
-use super::delegation_capabilities::{
-    DelegatedSpawnRejected, classify_delegated_task_requirements,
-};
+use super::delegation_capabilities::{DelegatedSpawnRejected, delegated_launch_requirements};
 use super::turn_support::{check_turn_cancelled, tool_result_preview};
 use super::virtual_tool::VirtualToolOutcome;
 use crate::agent_machine::NormalizedToolCall;
@@ -660,7 +658,7 @@ fn build_delegated_spawn_spec(
         Some(parent_namespace_cwd),
         "cwd",
     )?);
-    let requirements = classify_delegated_task_requirements(&request.task, cwd.as_deref());
+    let requirements = delegated_launch_requirements(cwd.as_deref());
     Ok(SpawnSpec {
         target,
         launch: SpawnLaunchInputs {

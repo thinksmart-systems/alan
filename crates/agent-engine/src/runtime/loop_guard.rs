@@ -80,6 +80,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn polling_is_allowed_by_default_and_can_be_limited() {
+        let read = serde_json::json!({"path": "status"});
+        let mut default = ToolLoopGuard::new(
+            None,
+            crate::runtime::RuntimeConfig::default().tool_repeat_limit,
+        );
+        for _ in 0..5 {
+            assert!(default.before_tool_call("read_file", &read).is_none());
+        }
+        let mut limited = ToolLoopGuard::new(None, 2);
+        assert!(limited.before_tool_call("read_file", &read).is_none());
+        assert!(limited.before_tool_call("read_file", &read).is_none());
+        assert!(limited.before_tool_call("read_file", &read).is_some());
+    }
+
+    #[test]
     fn repeated_call_guard_triggers() {
         let mut guard = ToolLoopGuard::new(None, 2);
         let args = serde_json::json!({"q":"x"});

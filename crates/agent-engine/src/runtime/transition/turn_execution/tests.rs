@@ -597,7 +597,7 @@ impl LlmProvider for FailOnMemoryPromotionProvider {
     }
 }
 
-// Mock provider that returns tool calls
+// Issue one batch, then let follow-up generation finish without a loop guard.
 struct ToolCallMockProvider {
     tool_calls: Vec<ToolCall>,
     content: String,
@@ -623,7 +623,7 @@ impl LlmProvider for ToolCallMockProvider {
             thinking: None,
             thinking_signature: None,
             redacted_thinking: Vec::new(),
-            tool_calls: self.tool_calls.clone(),
+            tool_calls: std::mem::take(&mut self.tool_calls),
             usage: None,
             finish_reason: None,
             warnings: Vec::new(),
@@ -640,21 +640,7 @@ impl LlmProvider for ToolCallMockProvider {
         &mut self,
         request: GenerationRequest,
     ) -> anyhow::Result<tokio::sync::mpsc::Receiver<StreamChunk>> {
-        if let Some(response) = maybe_memory_promotion_response(&request) {
-            return Ok(response_stream(response));
-        }
-        Ok(response_stream(GenerationResponse {
-            content: self.content.clone(),
-            thinking: None,
-            thinking_signature: None,
-            redacted_thinking: Vec::new(),
-            tool_calls: self.tool_calls.clone(),
-            usage: None,
-            finish_reason: None,
-            warnings: Vec::new(),
-            provider_response_id: None,
-            provider_response_status: None,
-        }))
+        Ok(response_stream(self.generate(request).await?))
     }
 
     fn provider_name(&self) -> &'static str {

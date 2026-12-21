@@ -39,7 +39,7 @@ fn test_config_default() {
     assert_eq!(config.anthropic_messages_model, "claude-sonnet-4-5");
     assert_eq!(config.llm_request_timeout_secs, 180);
     assert_eq!(config.tool_timeout_secs, 30);
-    assert_eq!(config.tool_repeat_limit, 4);
+    assert_eq!(config.tool_repeat_limit, 0);
     assert_eq!(config.context_window_tokens, None);
     assert_eq!(config.compaction_hard_trigger_ratio, None);
     assert_eq!(config.compaction_soft_trigger_ratio, None);

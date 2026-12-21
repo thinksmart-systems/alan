@@ -387,8 +387,8 @@ pub struct Config {
     pub task_budget: crate::TaskBudgetLimits,
 
     /// Consecutive identical tool-call guard.
-    /// Set to 0 to disable this guard.
-    #[serde(default = "default_tool_repeat_limit")]
+    /// Disabled by default. Set a positive limit to stop consecutive repeats.
+    #[serde(default)]
     pub tool_repeat_limit: usize,
 
     /// Optional prompt context window budget used for compaction heuristics.
@@ -542,10 +542,6 @@ fn default_prompt_snapshot_max_chars() -> usize {
     8000
 }
 
-fn default_tool_repeat_limit() -> usize {
-    4
-}
-
 fn default_compaction_hard_trigger_ratio() -> f32 {
     0.8
 }
@@ -607,7 +603,7 @@ impl Default for Config {
             tool_timeout_secs: default_tool_timeout_secs(),
             max_tool_loops: None,
             task_budget: crate::TaskBudgetLimits::default(),
-            tool_repeat_limit: default_tool_repeat_limit(),
+            tool_repeat_limit: 0,
             context_window_tokens: None,
             compaction_soft_trigger_ratio: None,
             compaction_hard_trigger_ratio: None,

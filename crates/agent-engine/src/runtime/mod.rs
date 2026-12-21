@@ -266,7 +266,7 @@ impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
             max_tool_loops: 0, // Unlimited by default
-            tool_repeat_limit: 4,
+            tool_repeat_limit: 0,
             llm_request_timeout_secs: 180,
             temperature: 0.3,
             max_tokens: 16_384,
@@ -349,7 +349,7 @@ mod tests {
     fn test_runtime_config_default() {
         let config = RuntimeConfig::default();
         assert_eq!(config.max_tool_loops, 0); // Unlimited
-        assert_eq!(config.tool_repeat_limit, 4);
+        assert_eq!(config.tool_repeat_limit, 0);
         assert_eq!(config.llm_request_timeout_secs, 180);
         assert_eq!(config.temperature, 0.3);
         assert_eq!(config.max_tokens, 16_384);

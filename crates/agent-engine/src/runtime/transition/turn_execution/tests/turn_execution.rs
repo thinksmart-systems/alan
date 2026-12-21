@@ -453,6 +453,13 @@ async fn test_run_turn_with_update_plan_tool() {
 
     assert!(result.is_ok());
 
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::PlanUpdated { .. }))
+            .count(),
+        1
+    );
     // Should report update_plan completion via tool lifecycle event.
     let has_update_plan_completion = events.iter().any(|e| {
         matches!(

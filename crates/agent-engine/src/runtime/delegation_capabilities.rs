@@ -49,79 +49,16 @@ impl fmt::Display for DelegatedSpawnRejected {
 
 impl std::error::Error for DelegatedSpawnRejected {}
 
-/// Mechanically classify the first bounded requirement vocabulary.
-pub(crate) fn classify_delegated_task_requirements(
-    task: &str,
+/// Free-form tasks require only the working mount and model at launch.
+pub(crate) fn delegated_launch_requirements(
     cwd: Option<&Path>,
 ) -> Vec<DelegatedCapabilityRequirement> {
-    let normalized = task.to_ascii_lowercase();
-    let words = normalized
-        .split(|character: char| !character.is_ascii_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .collect::<BTreeSet<_>>();
-    let mount_path = cwd.map(Path::to_path_buf);
-    let mut requirements = BTreeSet::from([
+    vec![
         DelegatedCapabilityRequirement::MountRead {
-            path: mount_path.clone(),
+            path: cwd.map(Path::to_path_buf),
         },
         DelegatedCapabilityRequirement::LlmConnection,
-    ]);
-
-    let github = contains_any_phrase(
-        &normalized,
-        &["github", "pull request", "merge request", "github issue"],
-    ) || words.contains("pr")
-        || words.contains("gh");
-    let browser = contains_any_phrase(
-        &normalized,
-        &["browser", "web page", "webpage", "website", "open url"],
-    ) || normalized.contains("http://")
-        || normalized.contains("https://");
-    let network = github
-        || browser
-        || contains_any_word(&words, &["network", "online", "remote", "curl", "download"]);
-    let mount_write = contains_any_word(
-        &words,
-        &[
-            "edit",
-            "modify",
-            "implement",
-            "fix",
-            "write",
-            "create",
-            "delete",
-            "rename",
-            "format",
-            "commit",
-            "apply",
-        ],
-    );
-    let shell = mount_write
-        || contains_any_word(
-            &words,
-            &[
-                "shell", "command", "build", "test", "lint", "cargo", "just", "bash",
-            ],
-        );
-
-    if mount_write {
-        requirements.insert(DelegatedCapabilityRequirement::MountWrite { path: mount_path });
-        requirements.insert(DelegatedCapabilityRequirement::SideEffects);
-    }
-    if shell {
-        requirements.insert(DelegatedCapabilityRequirement::Shell);
-    }
-    if network {
-        requirements.insert(DelegatedCapabilityRequirement::Network);
-    }
-    if github {
-        requirements.insert(DelegatedCapabilityRequirement::Github);
-    }
-    if browser {
-        requirements.insert(DelegatedCapabilityRequirement::Browser);
-    }
-
-    requirements.into_iter().collect()
+    ]
 }
 
 pub(crate) fn evaluate_delegated_namespace(
@@ -308,14 +245,6 @@ fn can_narrow_to_local_inspection(
         })
 }
 
-fn contains_any_phrase(text: &str, phrases: &[&str]) -> bool {
-    phrases.iter().any(|phrase| text.contains(phrase))
-}
-
-fn contains_any_word(words: &BTreeSet<&str>, candidates: &[&str]) -> bool {
-    candidates.iter().any(|candidate| words.contains(candidate))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,21 +260,14 @@ mod tests {
     }
 
     #[test]
-    fn classifies_mount_authority_in_namespace_vocabulary() {
-        let requirements = classify_delegated_task_requirements(
-            "Inspect the repository, implement the fix, and run tests",
-            Some(Path::new("/mnt/source")),
-        );
-        assert!(
-            requirements.contains(&DelegatedCapabilityRequirement::MountRead {
-                path: Some("/mnt/source".into()),
-            })
-        );
-        assert!(
-            requirements.contains(&DelegatedCapabilityRequirement::MountWrite {
-                path: Some("/mnt/source".into()),
-            })
-        );
+    fn local_review_needs_no_external_bindings() {
+        let requirements = delegated_launch_requirements(Some(Path::new("/mnt/source")));
+        let namespace = summary(&["read_file"], false);
+        let task = "Review PR notes in README.md. Do not access GitHub, edit files or run tests.";
+        let decision =
+            evaluate_delegated_namespace(task, &requirements, namespace.clone(), &namespace);
+        assert_eq!(decision.recovery, DelegatedCapabilityRecovery::Satisfied);
+        assert!(decision.narrowed_task.is_none());
     }
 
     #[test]
@@ -364,10 +286,14 @@ mod tests {
 
     #[test]
     fn writable_mount_and_tool_satisfy_task() {
-        let requirements = classify_delegated_task_requirements(
-            "implement the fix",
-            Some(Path::new("/mnt/source")),
-        );
+        let mut requirements = delegated_launch_requirements(Some(Path::new("/mnt/source")));
+        requirements.extend([
+            DelegatedCapabilityRequirement::MountWrite {
+                path: Some("/mnt/source".into()),
+            },
+            DelegatedCapabilityRequirement::Shell,
+            DelegatedCapabilityRequirement::SideEffects,
+        ]);
         let namespace = summary(&["read_file", "write_file", "bash"], true);
         let decision = evaluate_delegated_namespace(
             "implement the fix",
@@ -380,10 +306,7 @@ mod tests {
 
     #[test]
     fn service_mounts_do_not_satisfy_the_inherited_project_requirement() {
-        let requirements = classify_delegated_task_requirements(
-            "Read fixture.txt via read_file.",
-            Some(Path::new("/mnt/source")),
-        );
+        let requirements = delegated_launch_requirements(Some(Path::new("/mnt/source")));
         let mut child = summary(&["read_file"], false);
         child.mounts = vec!["/agent".into(), "/mnt/host-mount".into(), "/mnt/llm".into()];
         child.writable_mounts = child.mounts.clone();
