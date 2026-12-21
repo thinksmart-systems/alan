@@ -192,6 +192,7 @@ pub(crate) fn bar(store: Store) -> View {
                 .child(item("Window")),
         )
         .child(view().flex_1().h_full().window_drag(true))
+        .child(super::menu::update_pill(store))
         .child(super::menu::activity(store))
         .child(item("Help"))
         .child(view().w(px(1.)).h(px(16.)).bg(hexa(0xffffff55)))
