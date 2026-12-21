@@ -154,6 +154,13 @@ pub fn App() -> impl IntoElement {
     {
         store.default_posture.set(posture);
     }
+    if let Some(policy) = saved_prefs
+        .update_policy
+        .as_deref()
+        .and_then(update::UpdatePolicy::parse)
+    {
+        store.update.update(|st| st.policy = policy);
+    }
     let initial_dark = initial_theme.resolve(dark());
     components::bind_dark_signal(signal(initial_dark));
     components::set_dark(initial_dark);
@@ -170,6 +177,7 @@ pub fn App() -> impl IntoElement {
     desktop::install(store);
     store.start();
     store.start_update_bootstrap();
+    store.install_idle_update_monitor();
     if let Some(dir) = LAUNCH_ATTACH.get() {
         match discovery::inspect_live(dir) {
             Ok(candidate) => store.attach(candidate),
@@ -431,6 +439,11 @@ fn workbench_root(store: Store) -> View {
                     store,
                     move || store.open_prompt.get().is_some(),
                     open_prompt_modal,
+                ))
+                .child(overlay(
+                    store,
+                    move || store.update_modal_open.get(),
+                    update::update_strategy_modal,
                 ))
                 .child(overlay(
                     store,

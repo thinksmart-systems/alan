@@ -17,6 +17,7 @@ pub struct GuiPrefs {
     pub default_mode: Option<String>,
     pub default_posture: Option<String>,
     pub reopen_on_launch: bool,
+    pub update_policy: Option<String>,
 }
 
 impl Default for GuiPrefs {
@@ -27,6 +28,7 @@ impl Default for GuiPrefs {
             default_mode: None,
             default_posture: None,
             reopen_on_launch: true,
+            update_policy: None,
         }
     }
 }
@@ -105,12 +107,13 @@ mod tests {
             default_mode: Some("ephemeral".into()),
             default_posture: Some("smart".into()),
             reopen_on_launch: false,
+            update_policy: Some("auto_when_idle".into()),
         };
         save_to_path(&path, &expected);
         assert_eq!(load_from_path(&path), expected);
 
         // Keys written by earlier builds (`rack_layout`, `style`) are ignored,
-        // and missing `reopen_on_launch` defaults to true.
+        // and missing `reopen_on_launch` defaults to true, `update_policy` to None.
         fs::write(
             &path,
             r#"{"last_project_key":"p","rack_layout":"top","style":"field","theme":"light"}"#,
@@ -120,6 +123,7 @@ mod tests {
         assert_eq!(legacy.last_project_key.as_deref(), Some("p"));
         assert_eq!(legacy.theme.as_deref(), Some("light"));
         assert!(legacy.reopen_on_launch);
+        assert_eq!(legacy.update_policy, None);
 
         let _ = fs::remove_dir_all(&dir);
     }

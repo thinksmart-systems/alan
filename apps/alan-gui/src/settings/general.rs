@@ -10,7 +10,8 @@ use crate::components::*;
 use crate::host_runner::{LaunchMode, Posture, resolve_alan_bin};
 use crate::state::{Store, ThemeMode};
 use crate::update::{
-    ALAN_GITHUB_URL, ALAN_RELEASES_URL, ALAN_WEBSITE_URL, ReleaseChannel, open_external_url,
+    ALAN_GITHUB_URL, ALAN_RELEASES_URL, ALAN_WEBSITE_URL, ReleaseChannel, UpdatePolicy,
+    open_external_url,
 };
 
 use super::{page_header, page_shell, section_head, setting_row, status_pill};
@@ -210,6 +211,31 @@ pub fn render(store: Store) -> View {
                 move || store.switch_update_channel(ReleaseChannel::Beta),
             ));
 
+        let policy_bar = segmented_bar()
+            .child(segment(
+                UpdatePolicy::Manual.label(),
+                move || store.update.with(|st| st.policy == UpdatePolicy::Manual),
+                move || store.set_update_policy(UpdatePolicy::Manual),
+            ))
+            .child(segment(
+                UpdatePolicy::AutoWhenIdle.label(),
+                move || {
+                    store
+                        .update
+                        .with(|st| st.policy == UpdatePolicy::AutoWhenIdle)
+                },
+                move || store.set_update_policy(UpdatePolicy::AutoWhenIdle),
+            ));
+
+        let policy_controls = row().gap(px(8.0)).child(policy_bar).child(when(
+            move || store.update.with(|st| st.is_deferred_update()),
+            move || {
+                button("Cancel", Tone::Quiet, move || {
+                    store.cancel_deferred_update();
+                })
+            },
+        ));
+
         let action_control = dynamic(move || {
             let st = store.update.get();
             if let Some(ver) = st.applied_version {
@@ -217,7 +243,7 @@ pub fn render(store: Store) -> View {
                     format!("Restart to Apply v{ver}"),
                     Tone::Primary,
                     move || {
-                        store.restart_after_update();
+                        store.request_update_restart();
                     },
                 )
             } else if st.applying {
@@ -228,7 +254,7 @@ pub fn render(store: Store) -> View {
                 button(
                     format!("Install v{}", notice.latest_version),
                     Tone::Primary,
-                    move || store.start_update_apply(),
+                    move || store.request_update_install(),
                 )
             } else {
                 button("Check for Updates", Tone::Plain, move || {
@@ -244,6 +270,12 @@ pub fn render(store: Store) -> View {
                 "Installed version",
                 move || store.update.with(|st| st.subtitle()),
                 row().gap(px(8.0)).child(channel_bar).child(action_control),
+            ))
+            .child(hairline())
+            .child(setting_row(
+                "Update policy",
+                move || store.update_policy_subtitle(),
+                policy_controls,
             ))
             .child(hairline())
             .child(
