@@ -386,6 +386,7 @@ pub struct Store {
     /// Domains whose Morning Brief card was presented/acknowledged on a given local date (`YYYY-MM-DD`).
     pub(crate) memory_briefs_presented: Stored<HashMap<String, String>>,
     pub cli_busy: Signal<bool>,
+    pub update: Signal<crate::update::UpdateState>,
     pub default_mode: Signal<LaunchMode>,
     pub default_posture: Signal<Posture>,
     pub reopen_on_launch: Signal<bool>,
@@ -473,6 +474,7 @@ impl Store {
             memory_briefs: signal(HashMap::new()),
             memory_briefs_presented: stored(HashMap::new()),
             cli_busy: signal(false),
+            update: signal(crate::update::UpdateState::default()),
             default_mode: signal(LaunchMode::default()),
             default_posture: signal(Posture::Governed),
             reopen_on_launch: signal(true),

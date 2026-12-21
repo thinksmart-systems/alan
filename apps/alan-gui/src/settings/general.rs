@@ -9,6 +9,9 @@ use crate::agent_bridge::ids;
 use crate::components::*;
 use crate::host_runner::{LaunchMode, Posture, resolve_alan_bin};
 use crate::state::{Store, ThemeMode};
+use crate::update::{
+    ALAN_GITHUB_URL, ALAN_RELEASES_URL, ALAN_WEBSITE_URL, ReleaseChannel, open_external_url,
+};
 
 use super::{page_header, page_shell, section_head, setting_row, status_pill};
 
@@ -194,15 +197,81 @@ pub fn render(store: Store) -> View {
                 )),
         );
 
+    let updates_group = {
+        let channel_bar = segmented_bar()
+            .child(segment(
+                ReleaseChannel::Stable.label(),
+                move || store.update.with(|st| st.channel == ReleaseChannel::Stable),
+                move || store.switch_update_channel(ReleaseChannel::Stable),
+            ))
+            .child(segment(
+                ReleaseChannel::Beta.label(),
+                move || store.update.with(|st| st.channel == ReleaseChannel::Beta),
+                move || store.switch_update_channel(ReleaseChannel::Beta),
+            ));
+
+        let action_control = dynamic(move || {
+            let st = store.update.get();
+            if let Some(ver) = st.applied_version {
+                button(
+                    format!("Restart to Apply v{ver}"),
+                    Tone::Primary,
+                    move || {
+                        store.restart_after_update();
+                    },
+                )
+            } else if st.applying {
+                button("Installing…", Tone::Plain, || {})
+            } else if st.checking {
+                button("Checking…", Tone::Plain, || {})
+            } else if let Some(notice) = st.notice {
+                button(
+                    format!("Install v{}", notice.latest_version),
+                    Tone::Primary,
+                    move || store.start_update_apply(),
+                )
+            } else {
+                button("Check for Updates", Tone::Plain, move || {
+                    store.start_update_check(true);
+                })
+            }
+        });
+
+        column()
+            .gap(px(0.0))
+            .child(section_head("Updates & Release Channel", None))
+            .child(setting_row(
+                "Installed version",
+                move || store.update.with(|st| st.subtitle()),
+                row().gap(px(8.0)).child(channel_bar).child(action_control),
+            ))
+            .child(hairline())
+            .child(
+                row()
+                    .py(px(10.0))
+                    .gap(px(8.0))
+                    .child(button("Website ↗", Tone::Quiet, || {
+                        open_external_url(ALAN_WEBSITE_URL);
+                    }))
+                    .child(button("GitHub ↗", Tone::Quiet, || {
+                        open_external_url(ALAN_GITHUB_URL);
+                    }))
+                    .child(button("Releases ↗", Tone::Quiet, || {
+                        open_external_url(ALAN_RELEASES_URL);
+                    })),
+            )
+    };
+
     page_shell(
         column()
             .child(page_header(
                 "General",
-                "Appearance, defaults for new projects, and the command line.",
+                "Appearance, defaults for new projects, updates, and the command line.",
                 view(),
             ))
             .child(appearance_group)
             .child(defaults_group)
+            .child(updates_group)
             .child(cli_group),
     )
 }

@@ -65,7 +65,15 @@ pub(crate) fn menu(store: Store, name: &'static str) -> View {
             ))
             .child(item("Appearance", "Cycle theme   ⌘⇧L", |s| {
                 s.cycle_theme()
-            })),
+            }))
+            .child(item(
+                "Check for Updates",
+                "Release channel & app updates",
+                |s| {
+                    s.open_settings_tab(crate::state::SettingsTab::General);
+                    s.start_update_check(true);
+                },
+            )),
         _ => list
             .left(px(160.))
             .child(item("New chat", "Current project   ⌘N", |s| s.new_view()))
@@ -194,6 +202,56 @@ pub(super) fn activity(store: Store) -> View {
                     )
                     .tabular_nums(),
                 )
+        },
+    ))
+}
+
+pub(super) fn update_pill(store: Store) -> View {
+    view().child(when(
+        move || {
+            store
+                .update
+                .with(|st| st.applied_version.is_some() || st.applying || st.notice.is_some())
+        },
+        move || {
+            view()
+                .cursor_pointer()
+                .h(px(30.))
+                .px(px(8.))
+                .justify_center()
+                .hover(|s| s.bg(hexa(0xffffff20)))
+                .tooltip(super::hint(move || store.update.with(|st| st.subtitle())))
+                .on_press(move || {
+                    let applied = store
+                        .update
+                        .with_untracked(|st| st.applied_version.is_some());
+                    if applied {
+                        store.restart_after_update();
+                    } else {
+                        store.open_settings_tab(crate::state::SettingsTab::General);
+                    }
+                })
+                .child(styled(
+                    move || {
+                        store.update.with(|st| {
+                            if let Some(ver) = &st.applied_version {
+                                format!("↻  Restart v{ver}")
+                            } else if st.applying {
+                                "↓  Updating…".into()
+                            } else if let Some(n) = &st.notice {
+                                format!("↑  Update v{}", n.latest_version)
+                            } else {
+                                String::new()
+                            }
+                        })
+                    },
+                    ts::BODY,
+                    19.,
+                    move || {
+                        let ready = store.update.with(|st| st.applied_version.is_some());
+                        hex(if ready { 0x9ef0b8 } else { 0xfff1ac })
+                    },
+                ))
         },
     ))
 }

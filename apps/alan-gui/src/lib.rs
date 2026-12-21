@@ -35,6 +35,7 @@ mod store_cli;
 pub mod submissions;
 pub mod tactile;
 mod tape_view;
+pub mod update;
 pub mod work;
 pub mod worker;
 mod workstream_form;
@@ -168,6 +169,7 @@ pub fn App() -> impl IntoElement {
     });
     desktop::install(store);
     store.start();
+    store.start_update_bootstrap();
     if let Some(dir) = LAUNCH_ATTACH.get() {
         match discovery::inspect_live(dir) {
             Ok(candidate) => store.attach(candidate),
@@ -596,6 +598,10 @@ fn setup_menu(store: Store) {
             "Alan",
             [
                 MenuItem::role(MenuRole::About),
+                MenuItem::new("Check for Updates…").on_select(move || {
+                    store.open_settings_tab(state::SettingsTab::General);
+                    store.start_update_check(true);
+                }),
                 MenuItem::separator(),
                 MenuItem::role(MenuRole::Hide),
                 MenuItem::role(MenuRole::HideOthers),

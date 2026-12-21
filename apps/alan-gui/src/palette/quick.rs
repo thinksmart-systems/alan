@@ -39,7 +39,7 @@ impl Command {
             AnotherView | Stage(_) | Diff(_) | ToggleDesktop | OpenDrawer(_) | ToggleDrawer => {
                 (6, "View")
             }
-            OpenSettings | SetTheme(_) | Stop => (7, "System"),
+            OpenSettings | CheckUpdates | SetTheme(_) | Stop => (7, "System"),
         }
     }
 }

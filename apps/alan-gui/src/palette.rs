@@ -137,6 +137,7 @@ pub enum Command {
     UnboundView,
     OpenMountPicker,
     OpenSettings,
+    CheckUpdates,
     SelectProject(String),
     Focus(String),
     Attach(String),
@@ -417,6 +418,13 @@ pub fn items(store: Store) -> Vec<Item> {
             command: Command::NewWorkstream,
         });
     }
+    out.push(Item {
+        label: "Check for updates".into(),
+        hint: store
+            .update
+            .with_untracked(|st| format!("{} · v{}", st.channel.as_str(), st.current_version)),
+        command: Command::CheckUpdates,
+    });
     let current = store.theme.get_untracked();
     for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
         if mode != current {
@@ -496,6 +504,10 @@ pub(crate) fn run(store: Store, command: &Command) {
             store.open_mount_picker();
         }
         Command::OpenSettings => store.open_settings(),
+        Command::CheckUpdates => {
+            store.open_settings_tab(crate::state::SettingsTab::General);
+            store.start_update_check(true);
+        }
         Command::SelectProject(project_key) => {
             store.select_project(project_key);
             if store.choosing_boot.get_untracked().is_some() {
