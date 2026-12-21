@@ -98,6 +98,41 @@ class HorizonTest(unittest.TestCase):
                 self.assertIsNone(result["post_handoff_sustained"])
                 self.assertFalse(result["all_handoffs_verified"])
 
+    def handoff_run(self, path, model):
+        run = self.with_handoffs()
+        run["model"] = model
+        if path == "fork":
+            run.update(cut=17, source="prefix-17", steps=run["steps"][16:21])
+        return run
+
+    def test_summary_finish_rules_for_control_and_live_models(self):
+        missing = object()
+        cases = (("stop", "stop", True, True),
+                 ("length", "length", False, False),
+                 ("missing", missing, True, False),
+                 ("null", None, True, False))
+        for path in ("exposure", "fork"):
+            for model in ("control", "commandcode"):
+                for label, finish, control_ok, live_ok in cases:
+                    with self.subTest(path=path, model=model, finish=label):
+                        run = self.handoff_run(path, model)
+                        call = run["steps"][0 if path == "fork" else 50]["calls"][0]
+                        if finish is missing:
+                            del call["finish"]
+                        else:
+                            call["finish"] = finish
+                        expected = control_ok if model == "control" else live_ok
+                        if path == "fork":
+                            self.assertEqual(score(run, forks=True)["handoff"], expected)
+                        else:
+                            result = score(run)
+                            self.assertTrue(result["sustained"])
+                            self.assertEqual(result["verified_handoffs"],
+                                             [17, 34, 51, 68, 85] if expected else [17, 34, 68, 85])
+                            self.assertEqual(result["all_handoffs_verified"], expected)
+                            self.assertEqual(result["post_handoff_sustained"],
+                                             True if expected else None)
+
     def test_pre_turn_boundaries_and_recovery(self):
         run = self.with_handoffs()
         run["steps"][9]["effects"] = []

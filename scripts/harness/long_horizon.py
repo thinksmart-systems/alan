@@ -17,24 +17,28 @@ ARMS = ("full", "compact", "prefix")
 BREAKS = (17, 34, 51, 68, 85)
 
 
-def verified_handoff(step):
+def verified_handoff(step, control=False):
     # A counter alone could mean a different summary was applied. Require
     # both the committed text and its presence in the next model request.
     if not (step.get("scheduled") and step.get("committed") and step["compactions"] == 1):
         return False
     calls = step["calls"]
     last = max((i for i, c in enumerate(calls) if c["summary"]), default=-1)
+    # Offline control traces omit the finish reason entirely, so a missing or
+    # null finish is only tolerated there. A live model must report an explicit
+    # stop, and a truncated summary never proves a handoff in either mode.
     return (0 <= last < len(calls) - 1
             and all(c["summary"] for c in calls[:last])
-            and calls[last].get("finish") in (None, "stop")
+            and (calls[last].get("finish") == "stop"
+                 or (control and calls[last].get("finish") is None))
             and bool(calls[last].get("reply", "").strip()) and not calls[last]["requested"]
             and calls[last + 1].get("handoff_seen") is True)
 
 
-def exposure(steps, errors, reply_errors, arm):
+def exposure(steps, errors, reply_errors, arm, control=False):
     scheduled = [s["job"] for s in steps if s.get("scheduled")]
     applied = [s["job"] for s in steps if s["compactions"]]
-    verified = [s["job"] for s in steps if verified_handoff(s)]
+    verified = [s["job"] for s in steps if verified_handoff(s, control)]
     qualified = (arm != "full" and list(BREAKS) == scheduled == applied == verified)
     # Pre-turn compaction affects the boundary job itself. Never drop a failed
     # boundary or attribute the remainder of a partial run to five handoffs.
@@ -133,7 +137,7 @@ def score(trace, rates=None, *, forks=False):
     if len(steps) < size:
         errors[len(steps) + start] = ["truncated"]
     if forks:
-        applied = bool(steps and verified_handoff(steps[0]))
+        applied = bool(steps and verified_handoff(steps[0], trace["model"] == "control"))
         if candidate.get("adopted") and candidate.get("binding_changed"):
             raise ValueError("stale candidate installed")
         extra = dict(cut=start, source=trace["source"], handoff=applied,
@@ -142,7 +146,7 @@ def score(trace, rates=None, *, forks=False):
                      adopted=candidate.get("adopted"), wait_ms=candidate.get("wait_ms"),
                      discarded=accounting(candidate.get("discarded", []),rates))
     else:
-        extra = exposure(steps, errors, reply_errors, trace["arm"])
+        extra = exposure(steps, errors, reply_errors, trace["arm"], trace["model"] == "control")
     return dict(
         model=trace["model"], arm=trace["arm"], seed=trace["seed"], ms=trace["ms"],
         completed=len(completed) == size, correct_jobs=len(completed),
