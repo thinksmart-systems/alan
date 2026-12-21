@@ -135,14 +135,21 @@ pub(crate) struct AgentEntry {
 
 impl AgentEntry {
     pub(crate) fn row_key(&self) -> String {
+        let content_sig = crate::model::content_hash(&(
+            &self.preview,
+            &self.first_request_id,
+            &self.title,
+            self.queue_paused,
+        ));
         format!(
-            "{}:{}:{:?}:{}:{}:{:?}",
+            "{}:{}:{:?}:{}:{}:{:?}:{:016x}",
             self.instance_key,
             self.agent_path,
             self.state,
             self.pending_requests,
             self.paused_queue_count,
-            self.delegation
+            self.delegation,
+            content_sig,
         )
     }
 }
@@ -839,6 +846,45 @@ mod tests {
         assert_eq!(ext.source, AgentSource::External);
         assert_eq!(ext.state, AgentState::Held);
         assert_eq!(ext.delegation, Some(("handback", 99)));
+    }
+
+    #[test]
+    fn row_key_invalidates_when_preview_or_request_changes() {
+        let mut inst = make_instance("b-live", "alan", true);
+        inst.snap.activity = Activity::Running;
+        inst.snap.messages.push(Message {
+            role: crate::model::Role::Assistant,
+            text: "Step 1: reading files".into(),
+            source: None,
+            command_id: None,
+            output: None,
+        });
+        let first = project_agents(std::slice::from_ref(&inst));
+        let key_1 = first[0].row_key();
+
+        inst.snap.messages.push(Message {
+            role: crate::model::Role::Assistant,
+            text: "Step 2: running tests".into(),
+            source: None,
+            command_id: None,
+            output: None,
+        });
+        let second = project_agents(std::slice::from_ref(&inst));
+        let key_2 = second[0].row_key();
+        assert_ne!(key_1, key_2, "preview change must invalidate row_key");
+
+        inst.snap.requests.push(PendingRequest::from_files(
+            "r10",
+            "confirmation",
+            "Approve?",
+            "",
+        ));
+        let third = project_agents(std::slice::from_ref(&inst));
+        let key_3 = third[0].row_key();
+        inst.snap.requests[0].id = "r11".into();
+        let fourth = project_agents(std::slice::from_ref(&inst));
+        let key_4 = fourth[0].row_key();
+        assert_ne!(key_3, key_4, "request id change must invalidate row_key");
     }
 
     #[test]
