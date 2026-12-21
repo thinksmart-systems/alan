@@ -244,6 +244,12 @@ pub struct DreamState {
     /// Accumulated brief payload waiting for the next local morning window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_brief: Option<PendingMorningBrief>,
+    /// Secret-scrubbed summary of the most recent failed dreaming attempt (cleared on commit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_dream_error: Option<String>,
+    /// RFC 3339 UTC timestamp of `last_dream_error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_dream_error_at: Option<String>,
 }
 
 impl Default for DreamState {
@@ -256,6 +262,8 @@ impl Default for DreamState {
             last_commit_revisions: Vec::new(),
             last_brief_local_date: None,
             pending_brief: None,
+            last_dream_error: None,
+            last_dream_error_at: None,
         }
     }
 }
@@ -298,6 +306,8 @@ impl DreamState {
     ) {
         let now_rfc3339 = now.to_rfc3339();
         self.last_dream_at = Some(now_rfc3339.clone());
+        self.last_dream_error = None;
+        self.last_dream_error_at = None;
         for id in rollout_ids {
             if !id.is_empty() {
                 if !self.processed_rollout_ids.contains(id) {
@@ -347,6 +357,16 @@ impl DreamState {
                 self.pending_brief = Some(brief);
             }
         }
+    }
+
+    /// Record a failed dream diagnostic without advancing watermarks or rollouts.
+    pub fn record_dream_error(&mut self, now: DateTime<Utc>, error: &str) {
+        let scrubbed: String = redact_secret_tokens(error.trim())
+            .chars()
+            .take(500)
+            .collect();
+        self.last_dream_error = Some(scrubbed);
+        self.last_dream_error_at = Some(now.to_rfc3339());
     }
 
     /// Merge up to [`MAX_BRIEF_REFLECTIONS`] top reflection proposals into `pending_brief`.
@@ -807,6 +827,15 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     let mut out: String = text.chars().take(max_chars).collect();
     out.push_str("...[truncated]");
     out
+}
+
+pub(super) fn record_dream_failure_best_effort(memory_dir: &Path, error: &str) {
+    if let Ok(_lock) = acquire_dream_store_lock(memory_dir, false)
+        && let Ok(mut state) = load_dream_state(memory_dir)
+    {
+        state.record_dream_error(Utc::now(), error);
+        let _ = save_dream_state_atomic(memory_dir, &state);
+    }
 }
 
 #[cfg(test)]

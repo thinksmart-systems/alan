@@ -404,7 +404,7 @@ fn convert_tools_for_anthropic_messages(
 
 const THINKING_OUTPUT_HEADROOM_TOKENS: i32 = 4096;
 
-fn anthropic_model_max_output_tokens(model: &str) -> Option<i32> {
+pub(crate) fn anthropic_model_max_output_tokens(model: &str) -> Option<i32> {
     let lower = model.trim().to_ascii_lowercase();
     let slug = lower.strip_prefix("anthropic/").unwrap_or(&lower);
     if slug.is_empty() {

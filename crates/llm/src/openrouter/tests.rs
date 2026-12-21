@@ -536,3 +536,27 @@ fn honors_session_key_via_stable_derived_session_id() {
     assert_ne!(sid, "boot-1/agent/root");
     assert_eq!(sid, payload_b["session_id"].as_str().unwrap());
 }
+
+#[test]
+fn clamps_max_tokens_to_known_model_output_limits() {
+    let req = |limit: i32| {
+        GenerationRequest::new()
+            .with_user_message("hi")
+            .with_max_tokens(limit)
+    };
+
+    let opus4 =
+        build_openrouter_chat_request_payload("anthropic/claude-opus-4", req(32_768)).unwrap();
+    assert_eq!(opus4["max_tokens"], json!(32_000));
+
+    let claude35 =
+        build_openrouter_chat_request_payload("anthropic/claude-3.5-sonnet", req(16_384)).unwrap();
+    assert_eq!(claude35["max_tokens"], json!(8_192));
+
+    let gpt4o = build_openrouter_chat_request_payload("openai/gpt-4o", req(32_768)).unwrap();
+    assert_eq!(gpt4o["max_tokens"], json!(16_384));
+
+    let deepseek_v4 =
+        build_openrouter_chat_request_payload("deepseek/deepseek-v4-flash", req(32_768)).unwrap();
+    assert_eq!(deepseek_v4["max_tokens"], json!(32_768));
+}
