@@ -37,6 +37,9 @@ pub(crate) fn handle_escape(store: Store) {
         return;
     }
     if store.stage_obscured() {
+        if store.active_diff().is_some() {
+            store.reveal_bound_agent();
+        }
         return;
     }
     if store.stage_tab.get_untracked() != state::StageTab::Conversation {
@@ -441,20 +444,16 @@ pub(crate) fn shortcuts(store: Store) {
     });
     on_key("mod+\\", move |_| store.toggle_drawer());
     on_key("mod+i", move |_| store.toggle_drawer());
-    for (key, target) in [
-        ("mod+t", state::StageTab::Tape),
-        ("mod+d", state::StageTab::Changes),
-    ] {
-        on_key(key, move |_| {
-            store.stage_tab.update(|tab| {
-                *tab = if *tab == target {
-                    state::StageTab::Conversation
-                } else {
-                    target
-                };
-            });
+    on_key("mod+d", move |_| store.show_diff());
+    on_key("mod+t", move |_| {
+        store.reveal_bound_agent();
+        store.stage_tab.update(|tab| {
+            *tab = match tab {
+                state::StageTab::Tape => state::StageTab::Conversation,
+                state::StageTab::Conversation => state::StageTab::Tape,
+            }
         });
-    }
+    });
     on_key("mod+.", move |_| {
         if !store.stage_obscured() {
             store.interrupt();

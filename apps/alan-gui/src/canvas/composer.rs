@@ -82,7 +82,7 @@ pub(super) const SLASH_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("/project", "Switch bound project", "Workspace", "⌘O"),
     ("/new", "Start a new chat", "Workspace", "⌘N"),
     ("/tape", "Show the tape and checkpoints", "Workspace", "⌘T"),
-    ("/diff", "Show changes", "Workspace", "⌘D"),
+    ("/diff", "Open Diff", "Workspace", "⌘D"),
     (
         "/attach",
         "Copy terminal attach command",
@@ -194,7 +194,7 @@ pub(super) fn run_local_slash_command(store: Store, raw_cmd: &str) -> bool {
         "/settings" => store.open_settings(),
         "/new" => store.new_view(),
         "/tape" => store.stage_tab.set(StageTab::Tape),
-        "/diff" => store.stage_tab.set(StageTab::Changes),
+        "/diff" => store.show_diff(),
         "/attach" => store.copy_attach(),
         "/discard" => store.discard_queue(),
         "/stop" => store.interrupt(),

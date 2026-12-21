@@ -91,6 +91,11 @@ fn current(store: Store) -> Target {
 }
 
 impl Desktop {
+    pub(crate) fn contains(&self, target: &Target) -> bool {
+        self.board
+            .with(|b| b.tiles.iter().any(|t| &t.target == target))
+    }
+
     fn park(&self, target: Target, draft: Draft) {
         if !draft.text.is_empty() || !draft.mounts.is_empty() {
             self.parked
@@ -128,10 +133,7 @@ impl Desktop {
                 }
             }
         });
-        if self
-            .board
-            .with_untracked(|b| b.tiles.iter().any(|t| t.target == alias))
-        {
+        if untracked(|| self.contains(&alias)) {
             self.board.update(|b| {
                 for tile in &mut b.tiles {
                     if tile.target == alias {
@@ -193,7 +195,6 @@ pub(crate) fn install(store: Store) {
                 store.stage_tab.set(draft.stage);
             }
             store.answer_draft.set(String::new());
-            store.viewport_diff_file.set(None);
             store.viewport_tape_frame.set(None);
         }
         d.owner.set(next.clone());
@@ -201,7 +202,7 @@ pub(crate) fn install(store: Store) {
             if let Some(tile) = b.active.and_then(|id| b.tile(id))
                 && (tile.target == next
                     || (next == Target::Home && matches!(tile.target, Target::Blank(_)))
-                    || matches!(&tile.target, Target::Namespace(k) if Some(k.as_str()) == next.boot()))
+                    || matches!(&tile.target, Target::Namespace(k) | Target::Diff(k) if Some(k.as_str()) == next.boot()))
             {
                 return;
             }
@@ -260,6 +261,8 @@ impl Store {
                     json!({"kind":"project","tile_id":id,"project_key":project})
                 }
                 Target::Settings => json!({"kind":"settings","tile_id":id}),
+                Target::Diff(boot) => json!({"kind":"diff","tile_id":id,"boot_id":boot,
+                    "path":"/mnt/branch","file":tile.diff_file}),
                 Target::Namespace(boot) => self.desktop.pages.with(|pages| {
                     json!({"kind":"namespace","tile_id":id,"boot_id":boot,
                     "path":pages.get(boot).map(|p|p.path.as_str())})
@@ -373,7 +376,12 @@ impl Store {
             b.overview
                 || matches!(
                     b.active.and_then(|id| b.tile(id)).map(|t| &t.target),
-                    Some(Target::Namespace(_) | Target::Blank(_) | Target::Settings)
+                    Some(
+                        Target::Namespace(_)
+                            | Target::Diff(_)
+                            | Target::Blank(_)
+                            | Target::Settings
+                    )
                 )
         })
     }
@@ -480,6 +488,34 @@ impl Store {
             }
         });
     }
+    pub(crate) fn show_diff(&self) {
+        if let Some(boot) = self.focus.get_untracked() {
+            self.open_tile(Target::Diff(boot), false);
+        }
+    }
+    pub(crate) fn active_diff(&self) -> Option<Id> {
+        self.desktop.board.with(|b| {
+            let tile = b.tile(b.active?)?;
+            (!b.overview
+                && !tile.hidden
+                && matches!(&tile.target, Target::Diff(k) if self.focus.get().as_ref() == Some(k)))
+            .then_some(tile.id)
+        })
+    }
+    pub(crate) fn diff_file(&self, id: Id) -> Option<String> {
+        self.desktop.board.with(|b| b.tile(id)?.diff_file.clone())
+    }
+    pub(crate) fn select_diff_file(&self, id: Id, file: Option<String>) {
+        self.desktop.board.update(|b| {
+            if let Some(t) = b
+                .tiles
+                .iter_mut()
+                .find(|t| t.id == id && matches!(t.target, Target::Diff(_)))
+            {
+                t.diff_file = file;
+            }
+        });
+    }
     pub(crate) fn open_tile(&self, target: Target, another: bool) {
         self.desktop.board.update(|b| {
             b.open(target, another);
@@ -505,7 +541,7 @@ impl Store {
                     self.focus_agent(&key, path);
                 }
             }
-            Some(Target::Namespace(key)) => {
+            Some(Target::Namespace(key) | Target::Diff(key)) => {
                 if self.focus.get_untracked().as_deref() != Some(&key) {
                     self.bind_instance(&key);
                 }

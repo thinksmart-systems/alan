@@ -478,13 +478,13 @@ pub(super) fn handoff_receipt(store: Store) -> View {
                 ));
             }
 
-            // Quiet Secondary Actions: Diff | Rewind context | Open ↗
+            let boot = source_key.clone();
             let mut actions_row = row().justify_end().flex_wrap().gap(px(6.)).child(button_sized(
                 "Diff",
                 Tone::Quiet,
                 BtnSize::Xs,
                 move || {
-                    store.stage_tab.set(StageTab::Changes);
+                    store.open_tile(crate::desktop::Target::Diff(boot.clone()), false);
                 },
             ));
             if can_rollback {

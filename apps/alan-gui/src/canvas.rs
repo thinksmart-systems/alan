@@ -283,10 +283,6 @@ pub fn render(store: Store) -> View {
             move || has_target() && store.stage_tab.get() == StageTab::Tape,
             move || tape_view::render(store),
         ))
-        .child(when(
-            move || has_target() && store.stage_tab.get() == StageTab::Changes,
-            move || crate::changes_view::render(store),
-        ))
         .child(when(show_dock, move || dock(store)))
 }
 

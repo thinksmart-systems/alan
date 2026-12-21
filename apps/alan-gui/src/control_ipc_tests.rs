@@ -388,16 +388,38 @@ fn channel_b_filters_snapshot_query_observe_and_denies_privileged_mutations() {
         store.open_agent("boot".into(), "/agent/7".into(), false);
         let invalid = apply_ap_viewport_hint(registry, ids::VIEWPORT_DIFF_FILE, json!("other.rs"));
         assert_eq!(invalid.result.unwrap()["ok"], false);
-        assert_eq!(store.viewport_diff_file.get_untracked(), None);
+        assert_eq!(store.active_diff(), None);
         let hint_ok =
             apply_ap_viewport_hint(registry, ids::VIEWPORT_DIFF_FILE, json!("src/main.rs"));
         assert!(hint_ok.ok);
         assert_eq!(hint_ok.result.unwrap()["ok"], json!(true));
         assert_eq!(
-            store.viewport_diff_file.get_untracked().as_deref(),
+            store.diff_file(store.active_diff().unwrap()).as_deref(),
             Some("src/main.rs")
         );
-        assert_eq!(store.stage_tab.get_untracked(), StageTab::Changes);
+        assert_eq!(store.focus_view()["kind"], "diff");
+        assert_eq!(store.focus_view()["path"], "/mnt/branch");
+        let first = store.active_diff().unwrap();
+        store.show_diff();
+        assert_eq!(store.active_diff(), Some(first));
+        crate::handle_escape(store);
+        assert_eq!(store.focus_view()["kind"], "agent");
+        store.draft.set("keep me".into());
+        store.instances.update(|list| {
+            list.push(crate::agent_bridge::tests::mock_live_instance(
+                "other", "/agent/7", "/agent/7",
+            ))
+        });
+        store.open_agent("other".into(), "/agent/7".into(), false);
+        store.show_diff();
+        assert_ne!(store.active_diff(), Some(first));
+        assert_eq!(store.focus_view()["file"], json!(null));
+        store.open_agent("boot".into(), "/agent/7".into(), false);
+        assert_eq!(store.draft.get(), "keep me");
+        store.show_diff();
+        assert_eq!(store.active_diff(), Some(first));
+        assert_eq!(store.focus_view()["file"], "src/main.rs");
+        crate::handle_escape(store);
 
         let hint_denied = apply_ap_viewport_hint(registry, ids::YIELD_APPROVE, json!(true));
         assert_eq!(hint_denied.result.unwrap()["ok"], json!(false));

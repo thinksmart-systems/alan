@@ -36,7 +36,9 @@ impl Command {
             }
             Namespace(_) | OpenMountPicker | ToggleMountFinder => (4, "Files & namespace"),
             Attach(_) | CopyAttach | Scan => (5, "Hosts & terminals"),
-            AnotherView | Stage(_) | ToggleDesktop | OpenDrawer(_) | ToggleDrawer => (6, "View"),
+            AnotherView | Stage(_) | Diff(_) | ToggleDesktop | OpenDrawer(_) | ToggleDrawer => {
+                (6, "View")
+            }
             OpenSettings | SetTheme(_) | Stop => (7, "System"),
         }
     }

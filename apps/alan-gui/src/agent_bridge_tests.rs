@@ -266,11 +266,11 @@ fn phase2_parts_parity_across_tabs_select_switch_input_and_status() {
             "value",
             || {
                 use_part::<TabsParts>(ids::STAGE_TAB)
-                    .expect("STAGE_TAB mounted")
-                    .select("changes")
+                    .unwrap()
+                    .select("tape")
                     .unwrap();
             },
-            json!("changes"),
+            json!("tape"),
             AgentStep::new(ids::STAGE_TAB, "setValue").with_arg(json!("conversation")),
             json!("conversation"),
         );
@@ -530,32 +530,25 @@ fn phase2_agent_layer_stack_dismisses_in_exact_lifo_escape_order() {
         store.palette_open.set(true);
         store.settings_open.set(true);
         store.yield_inspect_open.set(true);
-        store.stage_tab.set(StageTab::Changes);
-
+        store.stage_tab.set(StageTab::Tape);
         crate::handle_escape(store);
         assert!(!store.confirm_quit.get_untracked());
         assert!(store.mount_picker_open.get_untracked());
-
         crate::handle_escape(store);
         assert!(!store.mount_picker_open.get_untracked());
         assert!(store.open_prompt.get_untracked().is_some());
-
         crate::handle_escape(store);
         assert!(store.open_prompt.get_untracked().is_none());
         assert!(store.palette_open.get_untracked());
-
         crate::handle_escape(store);
         assert!(!store.palette_open.get_untracked());
         assert!(store.settings_open.get_untracked());
-
         crate::handle_escape(store);
         assert!(!store.settings_open.get_untracked());
         assert!(store.yield_inspect_open.get_untracked());
-
         crate::handle_escape(store);
         assert!(!store.yield_inspect_open.get_untracked());
-        assert_eq!(store.stage_tab.get_untracked(), StageTab::Changes);
-
+        assert_eq!(store.stage_tab.get_untracked(), StageTab::Tape);
         crate::handle_escape(store);
         assert_eq!(store.stage_tab.get_untracked(), StageTab::Conversation);
     });
