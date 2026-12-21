@@ -12,7 +12,7 @@ anyhow.workspace = true
 tokio.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-fuser = "0.19"
+fuser = "0.20"
 nix = { version = "0.31", features = ["socket"] }
 rustix = { version = "1.1", features = ["thread"] }
 
