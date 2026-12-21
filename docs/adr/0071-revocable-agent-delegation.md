@@ -1,15 +1,17 @@
 # Revocable Agent delegation and human control
 
 Accepted direction. Refines [actor views](0063-actor-fileserver-multi-writer-and-event-supervision.md)
-and [external control](0066-file-native-external-control-plane.md). Implementation
-and qualification remain pending under [ADR-0068](0068-personal-computing-and-composable-intelligence.md#delivery-map).
+and [external control](0066-file-native-external-control-plane.md). Implemented
+for local Process attachments. See [Step 3 verification](../../openspec/changes/archive/2026-12-21-scope-agent-delegation-and-handoff/verification.md)
+for the native checks and [ADR-0068](0068-personal-computing-and-composable-intelligence.md#product-readiness-order)
+for separate client and daily-use qualification.
 
 ## Problem
 
 A person reviewing a failing test wants to finish the running check, prevent
-queued edits and guide the same Agent. Today local clients share a writable
-Client view. Interrupt cancels the current turn. Neither observation nor an
-interrupt transfers authority.
+queued edits and guide the same Agent. A shared writable Client view cannot
+revoke one delegate independently. Interrupt cancels the current turn.
+Neither observation nor an interrupt transfers authority.
 
 ## Decision
 

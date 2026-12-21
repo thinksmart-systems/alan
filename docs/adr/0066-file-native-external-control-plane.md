@@ -35,14 +35,16 @@ What is missing is a coherent, layered external control plane built **strictly o
 
 ## Decisions
 
-### Product readiness direction (pending)
+### Product readiness direction
 
 Keep the seven tools below. Make common tasks usable without a Skill. Use
 tool descriptions for entry, the authorized Namespace for live discovery,
 and shared guidance for advanced workflows. Client registration belongs to
 the Host. It confers neither model credentials nor project grants.
 Pin the explicitly selected boot and Agent. Require authorization before
-reuse. See [ADR-0071](0071-revocable-agent-delegation.md).
+reuse. [ADR-0071](0071-revocable-agent-delegation.md) binds delegated writes
+to the authorized attachment. Client registration and actual client operation
+remain separate qualification gates under [ADR-0068](0068-personal-computing-and-composable-intelligence.md#product-readiness-order).
 
 Use command intent for deterministic execution and Agent intent for reasoning.
 Quiescence is distinct from a turn outcome and independent verification.

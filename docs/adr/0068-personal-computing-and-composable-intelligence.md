@@ -89,8 +89,10 @@ separately. Keep a single desktop and no permanent mode choice.
 2. [Direct commands and turn evidence](../../openspec/changes/archive/2026-12-17-verify-mcp-turn-evidence/verification.md)
    — delivered on 2026-12-17. Verified scoped project grants, command exits,
    paged output and queued results after timeout on the existing MCP tools.
-3. `scope-agent-delegation-and-handoff` — prove revocation and queue behavior
-   before exposing guidance, takeover and hand-back in the native desktop.
+3. [Scoped delegation and handoff](../../openspec/changes/archive/2026-12-21-scope-agent-delegation-and-handoff/verification.md)
+   — delivered on 2026-12-21. Verified guidance, takeover, explicit queue
+   decisions and hand-back against live Host evidence in Alan Dev. Client
+   installation and browser authorization have separate acceptance gates.
 4. `connect-external-agents` — verify Codex and Antigravity separately from
    registration to a task with independent evidence and safe disconnection.
 5. Apply the [daily-use gates](../../openspec/changes/qualify-personal-daily-development/acceptance-matrix.md).

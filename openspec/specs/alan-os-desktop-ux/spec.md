@@ -31,17 +31,19 @@ Command Palette and Host Mount Picker SHALL track the highlighted candidate acro
 - **THEN** the draft is submitted to the bound environment without requiring a mouse click
 
 ### Requirement: Destructive actions, queued prompts, and preferences SHALL enforce explicit safety nets and persistence
-Destructive GUI actions SHALL require confirmation through a unified confirmation modal (`DialogParts`), with destructive buttons separated by at least `12px` from safe buttons and primary/icon hit targets sized at `28–32px`. Queued prompts SHALL expose a direct GUI cancel button (`✕`) alongside `/discard`, and `default_mode` SHALL persist in `GuiPrefs`.
+Destructive GUI actions SHALL require confirmation through a unified confirmation modal (`DialogParts`), with destructive buttons separated by at least `12px` from safe buttons and primary/icon hit targets sized at `28–32px`. Discarding queued work SHALL require confirmation for the entire paused queue alongside `/discard`, and `default_mode` SHALL persist in `GuiPrefs`.
 
 #### Scenario: Destructive action requires confirmation modal
 - **WHEN** the user clicks Uninstall on an MCP package, Unbind on a project, Close on a Blank tile with unsent draft text, or Rollback on a checkpoint
 - **THEN** the unified confirmation modal opens describing the target and consequence
 - **AND** the destructive action executes only after explicit confirmation
 
-#### Scenario: Queued prompt can be cancelled directly in the GUI
-- **WHEN** a prompt is queued while an agent is running
-- **THEN** the composer queue bar displays a `✕` cancel button next to the queued prompt
-- **AND** clicking `✕` removes the queued prompt without requiring a terminal `/discard` command
+#### Scenario: Review the paused queue after takeover
+- **WHEN** a user takes control while the current turn runs
+- **THEN** show the owner beside the hand-back action and distinguish the running turn from paused work
+- **AND** keep submission identifiers in expandable details and distinguish guidance from waiting prompts when known
+- **AND** only offer queue resumption or whole-queue discard once the active turn settles on a live, paused queue
+- **AND** reject confirmation after the selected Agent or queue revision changes
 
 ### Requirement: Optimistic user message display SHALL eliminate blank gaps on submit
 Submitting a prompt from the Composer SHALL immediately render the user's message optimistically in the conversation stage until the live snapshot echoes it, without displaying raw internal admission-unconfirmed identifiers in primary message chrome.
@@ -52,20 +54,25 @@ Submitting a prompt from the Composer SHALL immediately render the user's messag
 - **AND** once the snapshot contains the echoed message, the optimistic copy reconciles cleanly without duplication
 
 ### Requirement: Alan OS Spatial Shell SHALL unify chrome, adaptive tiling, pure visual Dock minimap, Settings tile, and 4-group Slash Commands
-`Alan.app` SHALL present a 3-part OS shell (System Bar, horizontal Tile + Scroll workspace with single-row `36px` Acme Tag Bars, and `44px` Spatial Dock with zero-text micro-wireframe thumbnails), open Settings as a desktop tile, restrict the top Yield Bar to non-focused/background projects, and provide a 4-group `AutocompleteParts` slash command palette (Core, Workspace, Memory & Extensions, dynamic Skills) with in-place two-stage pickers.
+`Alan.app` SHALL present a 3-part OS shell (System Bar, horizontal Tile + Scroll workspace with single-row `36px` Acme Tag Bars, and `44px` Spatial Dock with zero-text micro-wireframe thumbnails), open Settings as a desktop tile, summarize attached Agents in the System Bar, and provide a 4-group `AutocompleteParts` slash command palette (Core, Workspace, Memory & Extensions, dynamic Skills) with in-place two-stage pickers.
 
 #### Scenario: Closing a live Agent tile preserves background execution
 - **WHEN** the user clicks `Close` on a live Agent tile's Acme Tag Bar
 - **THEN** the tile projection unmounts immediately without confirmation and without stopping the Agent
-- **AND** the running Agent remains discoverable via Quick Open, Overview, and the System Bar counter
+- **AND** the running Agent remains discoverable via Quick Open and Agents Monitor
 
 #### Scenario: Focus a conversation on a scrolling desktop
 
 - **WHEN** the first, second and third windows open at default widths
-- **THEN** the first fills the workspace, two share it equally, and the third scrolls into view without squeezing the others
+- **THEN** the first fills the workspace, two share it equally when both tags fit, and the third scrolls into view without squeezing the others
 - **AND** Fill and Fit preserve the window order and restore the previous width
 - **AND** background conversations retain their own text and draft previews without a second editable composer
-- **AND** the system bar prioritizes background requests without counting the same foreground Chat decision twice
+- **AND** the System Bar prioritizes Agents needing a decision and counts each Agent once across views
+
+#### Scenario: Controls change during handoff
+- **WHEN** the single-row tag needs more space than the default or dragged width
+- **THEN** the tile grows to fit the controls and the desktop scrolls to reveal the active tile
+- **AND** the Dock tracks the actual widths and the tile returns to its preferred width when space permits
 
 ### Requirement: Swiss Plan 9 visual tokens SHALL enforce sharp 0–2px geometry, progressive disclosure, and reactive theming
 All `apps/alan-gui` surfaces SHALL use unified `0–2px` corner radii (`R_SM = 0`, `R_MD = 2`), keep internal runtime jargon out of primary chrome, prefill and focus Composer when clicking Starter Prompts, and update theme colors reactively without remounting the view tree.
@@ -76,7 +83,7 @@ All `apps/alan-gui` surfaces SHALL use unified `0–2px` corner radii (`R_SM = 0
 
 ### Requirement: A first task starts in an ordinary draft
 
-Without an explicit launch destination or remembered project the desktop SHALL open an editable draft without starting a Host. Choosing a project or opening provider setup SHALL preserve the text and SHALL NOT send it. Explicit commands SHALL use the command typography and existing command override without a model prerequisite.
+On an ordinary launch without a restored target, the desktop SHALL open an editable draft after first-run Welcome is closed or completed. Subsequent ordinary launches SHALL go directly to the draft. Opening the draft SHALL NOT start a Host. Choosing a project or opening provider setup SHALL preserve the text and SHALL NOT send it. Explicit commands SHALL use the command typography and existing command override without a model prerequisite.
 
 #### Scenario: Start daily work without a sample task
 
@@ -102,7 +109,7 @@ Without an explicit launch destination or remembered project the desktop SHALL o
 - **WHEN** the user types a leading `!` in a draft or a live conversation
 - **THEN** monospace input and a Shell label identify local execution and the square submit control stays in place
 - **WHEN** a turn is running
-- **THEN** Stop remains available and typing a follow-up exposes Queue and Steer with their keyboard shortcuts
+- **THEN** Stop remains available and typing a follow-up exposes Queue next (↩) and Add to turn (⌘↩) beside the draft
 
 #### Scenario: Cancel setup
 

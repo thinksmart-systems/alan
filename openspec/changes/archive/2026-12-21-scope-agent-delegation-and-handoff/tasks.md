@@ -8,4 +8,4 @@
 
 - [x] 2.1 Surface guidance, takeover and hand-back on the same Agent with explicit queue decisions.
 - [x] 2.2 Verify discovery, cross-window decisions, disconnect and owner exit in Alan Dev (B3 and C1–C3).
-- [ ] 2.3 Record results, validate and sync specifications.
+- [x] 2.3 Record [results](verification.md), validate and sync specifications.
