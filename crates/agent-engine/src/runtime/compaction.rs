@@ -705,7 +705,8 @@ fn apply_tape_compaction(
     retention_start: usize,
 ) -> String {
     let removed = &machine.messages()[..retention_start];
-    let summary = context::preserve_user_history(summary, machine.tape_summary(), removed);
+    let split = context::split_turn(machine.messages().get(retention_start));
+    let summary = context::preserve_user_history(summary, machine.tape_summary(), removed, split);
     machine.compact_tape(summary.clone(), keep_last);
     machine.note_tape_compaction(retention_start);
     summary
@@ -768,18 +769,19 @@ where
         ));
     }
 
-    // After a model downgrade even the configured tail can exceed the new
-    // window. Only adjust completed turns, before admitting the new input.
+    // Leave room for the checkpoint and subsequent work even before overflow.
+    // Never evict an in-flight tool group merely to meet a pre-turn target.
     let mut keep_last = runtime.settings.keep_last;
     let window = runtime.settings.context_window_tokens;
     if request.mode() == CompactionMode::AutoPreTurn
-        && estimated_prompt_tokens >= window as usize
         && let Some(budget) =
             compaction_input_token_budget(window, runtime.settings.max_output_tokens)
     {
         keep_last = runtime.machine.bounded_tail_len(
             keep_last,
-            budget.saturating_sub(request.additional_prompt_tokens()),
+            budget
+                .saturating_sub(request.additional_prompt_tokens())
+                .min(window as usize * 2 / 3),
         );
     }
     let retention_start = runtime.machine.compaction_retention_start(keep_last);
@@ -841,26 +843,18 @@ where
     let started_at = std::time::Instant::now();
     let allow_degraded_fallback =
         pressure.requires_degraded_fallback(runtime.settings.context_window_tokens);
-    let mut preamble = Vec::new();
-
-    if let Some(existing_summary) = runtime.machine.tape_summary() {
-        preamble.push(crate::llm::Message::context(format!(
-            "[Previous compaction summary (compaction #{})]\n{}",
-            compaction_count, existing_summary
-        )));
-    }
-
-    if let Some(focus) = request.focus() {
-        preamble.push(crate::llm::Message::context(format!(
-            "[Compaction focus]\nPreserve and emphasize: {focus}"
-        )));
-    }
+    let (preamble, focus) = context::handoff_preamble(
+        runtime.machine.tape_summary(),
+        compaction_count,
+        request.focus(),
+        runtime.machine.messages().get(retention_start),
+    );
 
     let (summary, retry_count, compaction_usage, prefix_request_used) =
         match generate_compaction_summary_transactional(
             &mut runtime.generation,
             preamble,
-            request.focus(),
+            focus.as_deref(),
             &sanitized_to_summarize,
             runtime.settings,
             request.prefix_reuse(),

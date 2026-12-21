@@ -587,16 +587,8 @@ pub(super) fn apply_published_catalog_to_config(
             .with_google_gemini_model(inferred)?;
         config.set_model_catalog(Arc::new(updated_catalog));
     }
-    if config.context_window_tokens.is_none()
-        && config.effective_model_info().is_none()
-        && let Some(published) = published
-        && let Some(model) = published
-            .models
-            .iter()
-            .find(|entry| entry.slug == config.effective_model())
-        && model.context_window_tokens > 0
-    {
-        config.context_window_tokens = Some(model.context_window_tokens);
+    if let Some(published) = published {
+        config.apply_discovered_window(&published.models);
     }
     Ok(())
 }

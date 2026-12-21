@@ -129,3 +129,58 @@ async fn oversized_diagnostic_does_not_erase_a_hold_from_the_next_request() {
 }
 
 mod horizon;
+
+#[tokio::test]
+async fn split_turn_handoff_preserves_instruction_and_latest_correction() {
+    for prefix in [false, true] {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut state = create_test_state_with_provider(recorder(&requests));
+        state.core_config.memory.enabled = false;
+        state.runtime_config.compaction_preserve_kv_cache_prefix = prefix;
+        state.runtime_config.compaction_keep_last = 2;
+        state.runtime_config.compaction_soft_trigger_ratio = 0.0;
+        state.machine.add_user_message("Do not publish.");
+        state.machine.add_user_message("Only check branch B.");
+        for i in 0..6 {
+            state
+                .machine
+                .push_tape_message(Message::assistant_with_tools(
+                    "",
+                    vec![ToolRequest {
+                        id: format!("call{i}"),
+                        name: "read".into(),
+                        arguments: json!({}),
+                    }],
+                ));
+            state
+                .machine
+                .push_tape_message(Message::tool_text(format!("call{i}"), "data ".repeat(200)));
+        }
+        run_turn_with_cancel(
+            &mut state,
+            TurnRunKind::NewTurn,
+            Some(vec![ContentPart::text("Continue")]),
+            &mut |_: Event| async {},
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let calls = requests.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls[0]
+                .messages
+                .iter()
+                .any(|m| m.content.contains("Split turn"))
+        );
+        assert!(
+            calls[1]
+                .messages
+                .iter()
+                .any(|m| m.role == alan_llm::MessageRole::Context
+                    && m.content.contains("Do not publish.")
+                    && m.content.contains("Only check branch B."))
+        );
+    }
+}

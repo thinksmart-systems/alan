@@ -870,7 +870,12 @@ async fn test_namespace_turn_does_not_use_provider_managed_compaction() {
 }
 
 #[tokio::test]
-async fn compaction_timeout_aborts_namespace_generation_before_continuing() {
+async fn compaction_aborts_namespace_generation_on_deadline_or_explicit_cancellation() {
+    check_compaction_abort(1).await;
+    check_compaction_abort(0).await;
+}
+
+async fn check_compaction_abort(seconds: u64) {
     let started = Arc::new(tokio::sync::Notify::new());
     let (mut state, shell) = create_test_state_with_provider_and_tools_and_shell(
         BlockingStreamProvider {
@@ -891,16 +896,21 @@ async fn compaction_timeout_aborts_namespace_generation_before_continuing() {
     let cancel = CancellationToken::new();
     let mut emit = |_event: Event| async {};
     let request = CompactionRequest::automatic_pre_turn();
-    let result = maybe_compact_context_with_turn_timeout(
-        &mut state,
-        &mut emit,
-        &request,
-        &cancel,
-        std::time::Duration::from_millis(250),
+    state.runtime_config.llm_request_timeout_secs = seconds;
+    if seconds == 0 {
+        let parent = cancel.clone();
+        tokio::spawn(async move {
+            started.notified().await;
+            parent.cancel();
+        });
+    }
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        maybe_compact_context_with_turn_timeout(&mut state, &mut emit, &request, &cancel),
     )
-    .await;
-
-    assert!(result.timed_out);
+    .await
+    .expect("stuck compaction");
+    assert_eq!(result.timed_out, seconds != 0);
     assert!(matches!(result.result, Ok(CompactionOutcome::Skipped(_))));
     let status = String::from_utf8(
         shell

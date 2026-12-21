@@ -39,7 +39,7 @@ pub use response_schema::validate_response_schema;
 
 use live_stream::{LiveTurnStream, guardrail_probe};
 use mid_turn_compaction::{
-    COMPACTION_TIMEOUT_SECS, bounded_output_tokens, estimate_pending_turn_prompt_tokens,
+    bounded_output_tokens, estimate_pending_turn_prompt_tokens,
     estimate_request_prompt_overhead_tokens, maybe_compact_context_with_turn_timeout,
     maybe_compact_mid_turn_if_needed, should_skip_auto_compaction_for_responses_continuation,
 };
@@ -342,7 +342,6 @@ where
             emit,
             &compaction_request,
             cancel,
-            tokio::time::Duration::from_secs(COMPACTION_TIMEOUT_SECS),
         ))
         .await;
         match compaction.result {

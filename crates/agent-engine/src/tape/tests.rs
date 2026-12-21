@@ -521,3 +521,14 @@ fn test_estimate_messages_tokens_from_returns_incremental_delta() {
     assert_eq!(tape.estimate_messages_tokens_from(tape.len()), 0);
     assert_eq!(tape.estimate_messages_tokens_from(tape.len() + 5), 0);
 }
+
+#[test]
+fn handoff_keeps_whole_tool_group_only_when_it_fits_token_budget() {
+    let mut tape = Tape::new();
+    tape.push(Message::user("Look up the result"));
+    tape.push(assistant_with_tool_request("call", "lookup"));
+    tape.push(Message::tool_text("call", "x".repeat(4000)));
+    tape.push(Message::assistant("done"));
+    assert_eq!(tape.bounded_tail_len(2, 2000), 3);
+    assert_eq!(tape.bounded_tail_len(2, 100), 1);
+}

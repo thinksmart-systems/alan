@@ -283,12 +283,51 @@ impl Config {
         }
     }
 
+    /// Use the same exact match for initial capture, later catalog refresh and replay.
+    pub fn apply_discovered_window(&mut self, models: &[alan_llm::ProviderModel]) {
+        self.discovered_window = models
+            .iter()
+            .find(|m| m.slug == self.effective_model() && m.context_window_tokens > 0)
+            .map(|m| super::DiscoveredWindow {
+                provider: self.llm_provider,
+                preset: self.llm_provider_preset,
+                model: m.slug.clone(),
+                tokens: m.context_window_tokens,
+            });
+    }
+
     pub fn effective_context_window_tokens(&self) -> u32 {
-        self.context_window_tokens
-            .or_else(|| {
-                self.effective_model_info()
-                    .map(|model_info| model_info.context_window_tokens)
+        if let Some(tokens) = self.context_window_tokens {
+            return tokens;
+        }
+        let command_code = self.llm_provider == LlmProvider::OpenAiChatCompletionsCompatible
+            && self.llm_provider_preset == Some(alan_llm::routing::ProviderPreset::CommandCode);
+        let discovered = self
+            .discovered_window
+            .as_ref()
+            .filter(|info| {
+                info.provider == self.llm_provider
+                    && info.preset == self.llm_provider_preset
+                    && info.model == self.effective_model()
             })
+            .map(|info| info.tokens);
+        let curated = self
+            .effective_model_info()
+            .map(|info| info.context_window_tokens);
+        if command_code {
+            // Cold startup before /models settles. Do not infer windows from family prefixes.
+            return discovered
+                .or(curated)
+                .unwrap_or_else(|| match self.effective_model() {
+                    "deepseek/deepseek-v4.1-flash" | "deepseek/deepseek-v4.1-flash-fast" => {
+                        1_000_000
+                    }
+                    "deepseek/deepseek-v4.1-flash-ultrafast" => 1_048_576,
+                    _ => inferred_context_window_tokens(self.llm_provider),
+                });
+        }
+        curated
+            .or(discovered)
             .unwrap_or_else(|| inferred_context_window_tokens(self.llm_provider))
     }
 

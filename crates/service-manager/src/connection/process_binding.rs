@@ -220,15 +220,7 @@ impl ConnectionAuthority for ProcessConnection {
                 callable.config.set_model_catalog(engine_catalog.clone());
             }
         }
-        if callable.config.context_window_tokens.is_none()
-            && callable.config.effective_model_info().is_none()
-            && let Some(model_meta) = published
-                .models
-                .iter()
-                .find(|entry| entry.slug == callable.config.effective_model())
-        {
-            callable.config.context_window_tokens = Some(model_meta.context_window_tokens);
-        }
+        callable.config.apply_discovered_window(&published.models);
     }
 
     async fn restore(&self, identity: &CallableIdentity) -> Result<CapturedCallable> {

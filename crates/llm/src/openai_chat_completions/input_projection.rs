@@ -299,9 +299,17 @@ pub(super) fn openai_chat_completions_message_value(
     tool_call_id: Option<String>,
 ) -> serde_json::Value {
     let mut message = serde_json::Map::new();
-    message.insert("role".to_string(), serde_json::Value::String(role.into()));
+    let role = role.into();
+    let is_tool = role == "tool";
+    message.insert("role".to_string(), serde_json::Value::String(role));
     if let Some(content) = content {
         message.insert("content".to_string(), content);
+    } else if is_tool {
+        // EOF and successful silent tools still have a required string result.
+        message.insert(
+            "content".to_string(),
+            serde_json::Value::String(String::new()),
+        );
     }
     if let Some(reasoning_content) = reasoning_content {
         message.insert(
