@@ -76,6 +76,7 @@ pub(crate) enum AgentState {
     Held,
     Paused,
     Idle,
+    Unknown,
 }
 
 type ColorFn = fn() -> Hsla;
@@ -90,6 +91,7 @@ impl AgentState {
             Self::Held => 4,
             Self::Paused => 5,
             Self::Idle => 6,
+            Self::Unknown => 7,
         }
     }
 
@@ -102,6 +104,7 @@ impl AgentState {
             Self::Held => "Held",
             Self::Paused => "Paused",
             Self::Idle => "Idle",
+            Self::Unknown => "Unknown",
         }
     }
 
@@ -111,6 +114,7 @@ impl AgentState {
             Self::Running | Self::ExternalActive => (ink::run, ink::run_wash),
             Self::Held | Self::Paused => (ink::accent, ink::accent_wash),
             Self::Idle => (ink::muted, ink::well),
+            Self::Unknown => (ink::faint, ink::well),
         }
     }
 }
@@ -226,11 +230,13 @@ pub(crate) fn project_agents(instances: &[Instance]) -> Vec<AgentEntry> {
     let mut entries = Vec::new();
     for inst in instances.iter().filter(|i| i.link == Link::Live) {
         let mut seen_focused = false;
-        for proc in inst.snap.processes.iter().filter(|p| p.status != "exited") {
+        for proc in &inst.snap.processes {
             if inst.snap_current() && inst.snap.agent == proc.agent_path {
                 seen_focused = true;
             }
-            entries.push(build_entry(inst, &proc.agent_path, &proc.title));
+            if proc.status != "exited" {
+                entries.push(build_entry(inst, &proc.agent_path, &proc.title));
+            }
         }
         if !seen_focused
             && inst.snap_current()
@@ -293,27 +299,47 @@ fn build_entry(inst: &Instance, agent_path: &str, proc_title: &str) -> AgentEntr
         AgentSource::Managed
     };
 
-    let (activity, queue, requests, messages, actions): (
-        Activity,
-        Option<&UiQueueSnapshot>,
-        &[PendingRequest],
-        &[Message],
-        &[ActionReceipt],
-    ) = if is_focused_snap {
-        (
-            inst.snap.activity,
-            Some(&inst.snap.queue),
-            &inst.snap.requests,
-            &inst.snap.messages,
-            &inst.snap.actions,
-        )
-    } else if let Some(p) = peer {
-        (p.activity, Some(&p.queue), &p.requests, &p.messages, &[])
-    } else {
-        (Activity::Unknown, None, &[], &[], &[])
-    };
+    let (activity, queue, requests, requests_complete, fresh, messages, actions) =
+        if is_focused_snap {
+            (
+                inst.snap.activity,
+                Some(&inst.snap.queue),
+                inst.snap.requests.as_slice(),
+                inst.snap.requests_complete,
+                crate::activity::fresh(inst.snap.observed) && inst.snap.child_issue.is_none(),
+                inst.snap.messages.as_slice(),
+                inst.snap.actions.as_slice(),
+            )
+        } else if let Some(p) = peer {
+            (
+                p.activity,
+                Some(&p.queue),
+                p.requests.as_slice(),
+                p.requests_complete,
+                crate::activity::fresh(inst.snap.peers_observed),
+                p.messages.as_slice(),
+                &[][..],
+            )
+        } else {
+            (
+                Activity::Unknown,
+                None,
+                &[][..],
+                false,
+                false,
+                &[][..],
+                &[][..],
+            )
+        };
 
-    let state = classify_state(activity, queue, requests, delegation);
+    let state = classify_state(
+        activity,
+        queue,
+        requests,
+        requests_complete,
+        delegation,
+        fresh,
+    );
     let queue_paused = queue.is_some_and(|q| q.paused || q.deferred);
     let paused_queue_count = queue
         .map(|q| {
@@ -348,8 +374,13 @@ fn classify_state(
     activity: Activity,
     queue: Option<&UiQueueSnapshot>,
     requests: &[PendingRequest],
+    requests_complete: bool,
     delegation: Option<(&'static str, u64)>,
+    fresh: bool,
 ) -> AgentState {
+    if !fresh {
+        return AgentState::Unknown;
+    }
     if !requests.is_empty() {
         return AgentState::NeedsYou;
     }
@@ -372,7 +403,10 @@ fn classify_state(
     {
         return AgentState::Paused;
     }
-    AgentState::Idle
+    if activity == Activity::Idle && requests_complete {
+        return AgentState::Idle;
+    }
+    AgentState::Unknown
 }
 
 fn build_preview(
@@ -698,6 +732,9 @@ mod tests {
         let mut i = mock_live_instance(boot, "/agent/1", "/agent/1");
         i.managed = managed;
         i.project_name = Some(label.into());
+        i.snap.observed = Some(std::time::Instant::now());
+        i.snap.peers_observed = Some(std::time::Instant::now());
+        i.snap.requests_complete = true;
         i.snap.processes = vec![ProcessNode {
             pid: 1,
             agent_path: "/agent/1".into(),
@@ -837,6 +874,7 @@ mod tests {
         let child = find("b-m", "/agent/42");
         assert_eq!(child.path_badge, "#42");
         assert_eq!(child.source, AgentSource::Managed);
+        assert_eq!(child.state, AgentState::Unknown);
 
         let tty = find("b-t", "/agent/1");
         assert_eq!(tty.source, AgentSource::Terminal);
@@ -885,6 +923,57 @@ mod tests {
         let fourth = project_agents(std::slice::from_ref(&inst));
         let key_4 = fourth[0].row_key();
         assert_ne!(key_3, key_4, "request id change must invalidate row_key");
+    }
+
+    #[test]
+    fn unknown_state_when_evidence_is_missing_stale_or_incomplete() {
+        let stale_ts = Some(std::time::Instant::now() - crate::worker::HEARTBEAT * 4);
+
+        let mut stale = make_instance("b-stale", "stale", true);
+        stale.snap.activity = Activity::Running;
+        stale.snap.observed = stale_ts;
+
+        let mut incomplete = make_instance("b-inc", "inc", true);
+        incomplete.snap.activity = Activity::Idle;
+        incomplete.snap.requests_complete = false;
+
+        let mut stale_peer = make_instance("b-peer", "peer", true);
+        stale_peer.snap.activity = Activity::Idle;
+        stale_peer.snap.peers_observed = stale_ts;
+        stale_peer.snap.processes.push(ProcessNode {
+            pid: 9,
+            agent_path: "/agent/9".into(),
+            parent_pid: Some(1),
+            title: "Child".into(),
+            status: "running".into(),
+        });
+        stale_peer.snap.peers.push(Peer {
+            path: "/agent/9".into(),
+            activity: Activity::Running,
+            requests_complete: true,
+            ..Default::default()
+        });
+
+        let entries = project_agents(&[stale, incomplete, stale_peer]);
+        let state_of = |boot: &str, path: &str| {
+            entries
+                .iter()
+                .find(|e| e.instance_key == boot && e.agent_path == path)
+                .expect("entry")
+                .state
+        };
+        assert_eq!(state_of("b-stale", "/agent/1"), AgentState::Unknown);
+        assert_eq!(state_of("b-inc", "/agent/1"), AgentState::Unknown);
+        assert_eq!(state_of("b-peer", "/agent/9"), AgentState::Unknown);
+        assert_eq!(state_of("b-peer", "/agent/1"), AgentState::Idle);
+    }
+
+    #[test]
+    fn exited_focused_process_is_not_readded_by_fallback() {
+        let mut inst = make_instance("b-exit", "exited-proj", true);
+        inst.snap.processes[0].status = "exited".into();
+        let entries = project_agents(&[inst]);
+        assert!(entries.is_empty());
     }
 
     #[test]
