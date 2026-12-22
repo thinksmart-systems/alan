@@ -119,7 +119,7 @@ pub fn default_device_label() -> String {
 pub use backend::{
     RemoteAccessBackend, RemoteBootstrapRequest, RemoteHandoffReceipt, RemoteLeaseMetadata,
     RemoteLeaseStatus, RemoteNamespaceAttachment, RemotePeerProvenance, RemoteRevocationReport,
-    RemoteRevocationSignal, RemoteTransportRevocationHook, StandaloneRemoteAccessBackend,
+    RemoteRevocationSignal, RemoteTransportRevocationHook, ServiceRemoteAccessBackend,
 };
 pub use pairing::{PairRequest, PairResponse, PairingToken, PendingPairingRegistry};
 pub use sleep_guard::{SleepAssertionGuard, SleepAssertionStatus};

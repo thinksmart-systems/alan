@@ -143,9 +143,11 @@ impl IrohRemoteServer {
         .await?;
 
         let active = ActiveConnections::default();
-        backend.set_revocation_hook(Arc::new(IrohRevocationHook {
-            active: active.clone(),
-        }));
+        backend
+            .set_revocation_hook(Arc::new(IrohRevocationHook {
+                active: active.clone(),
+            }))
+            .await;
 
         let sleep_guard = SleepAssertionGuard::acquire_for_remote_reachability(
             config.prevent_idle_sleep_on_ac,
@@ -450,7 +452,7 @@ async fn handle_ap_stream(
     }
     if let Some(lease_id) = header.strip_prefix("attach ") {
         let lease_id = lease_id.trim();
-        let mut attachment = match backend.attach_lease(&provenance, lease_id) {
+        let mut attachment = match backend.attach_lease(&provenance, lease_id).await {
             Ok(attachment) => attachment,
             Err(code) => {
                 let _ = send.write_all(format!("err {code:?}\n").as_bytes()).await;
@@ -468,7 +470,7 @@ async fn handle_ap_stream(
             () = attachment.revoked.cancelled() => Err(alan_ap::WireError::Closed),
         };
         if !attachment.revoked.is_cancelled() {
-            backend.mark_lease_detached(&lease_id_owned);
+            backend.mark_lease_detached(&lease_id_owned).await;
         }
         result?;
         return Ok(());

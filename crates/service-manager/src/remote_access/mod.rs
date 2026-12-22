@@ -118,6 +118,11 @@ pub struct RemoteRevocationSignal {
 }
 
 impl RemoteRevocationSignal {
+    /// Create a revocation signal backed by a `watch::Receiver<bool>`.
+    pub fn new(rx: watch::Receiver<bool>) -> Self {
+        Self { rx }
+    }
+
     /// Resolves as soon as the lease is revoked or expired.
     pub async fn cancelled(&mut self) {
         if *self.rx.borrow() {
@@ -308,6 +313,11 @@ impl RemoteAccessService {
     /// Bind the Service-Manager-spawned Process ID for `/bin/remote-access-service`.
     pub async fn set_service_pid(&self, pid: Pid) {
         self.state.lock().await.service_pid = Some(pid);
+    }
+
+    /// Underlying kernel [`ProcFs`] owning Remote Entry Process lineages.
+    pub fn procfs(&self) -> ProcFs {
+        self.procfs.clone()
     }
 
     /// Register a transport-layer hook notified whenever a peer is revoked.

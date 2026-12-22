@@ -1,22 +1,17 @@
 //! Host Command Plane and `AlanOsHost` Remote Reachability wiring (`--remote`).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use alan_ap::FileServer;
-use alan_kernel::Pid;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::remote_iroh::{
     IrohRemoteServer, IrohTransportConfig, PairingToken, RemoteAccessBackend, RemoteHostStore,
-    RemoteRevocationReport, SleepAssertionStatus, StandaloneRemoteAccessBackend,
+    RemoteRevocationReport, ServiceRemoteAccessBackend, SleepAssertionStatus,
 };
 
 use super::{AlanOsHost, HostCommandPlane, LocalRequest, LocalResponse};
-
-const DEFAULT_REMOTE_LEASE_TTL_SECS: u64 = 1_800;
 
 /// Observable summary of active Remote Reachability on an `AlanOsHost`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,29 +23,16 @@ pub struct RemoteReachabilityInfo {
 }
 
 impl AlanOsHost {
-    /// Explicitly enable opt-in Remote Reachability (`alan/ap/1` + `alan/pair/1`) on this Host.
+    /// Explicitly enable opt-in Remote Reachability (`alan/ap/1` + `alan/pair/1`) on this Host,
+    /// backed directly by Service Manager's `/srv/remote-access` `RemoteAccessService`.
     pub async fn enable_remote_reachability(
         &mut self,
         store: RemoteHostStore,
         config: IrohTransportConfig,
     ) -> Result<RemoteReachabilityInfo> {
-        let local_entry = self.service_manager.local_entry();
-        let next_pid = Arc::new(AtomicU64::new(10_000));
-        let backend: Arc<dyn RemoteAccessBackend> = Arc::new(StandaloneRemoteAccessBackend::new(
-            Arc::new(move |_peer| {
-                let pid = Pid::new(next_pid.fetch_add(1, Ordering::SeqCst));
-                let ns: Arc<dyn FileServer> = local_entry.namespace_for_local_client();
-                (pid, ns)
-            }),
-            Arc::new(|pid| {
-                tracing::info!(
-                    entry_pid = pid.as_u64(),
-                    "terminated remote entry lineage on revocation"
-                );
-            }),
-            Duration::from_secs(DEFAULT_REMOTE_LEASE_TTL_SECS),
-        ));
-
+        let service = self.enable_remote_access().await?;
+        let backend: Arc<dyn RemoteAccessBackend> =
+            Arc::new(ServiceRemoteAccessBackend::new(service));
         let server = IrohRemoteServer::start(store, backend, config).await?;
         let info = RemoteReachabilityInfo {
             node_id: server.node_id().to_string(),
@@ -121,6 +103,7 @@ pub(super) fn handle_issue_pair_token(
             grant: None,
             host_path: None,
             session: None,
+            root_trust_posture: None,
             pair_token: None,
             revocation: None,
             error: Some(
@@ -167,6 +150,7 @@ pub(super) async fn handle_revoke_remote_peer(
             grant: None,
             host_path: None,
             session: None,
+            root_trust_posture: None,
             pair_token: None,
             revocation: None,
             error: None,

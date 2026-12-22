@@ -21,22 +21,22 @@ use super::{
     long_version = env!("ALAN_LONG_VERSION")
 )]
 pub struct Cli {
-    /// Restore the latest selected Root Agent rollout (or explicit rollout id) for this invocation.
+    /// Restore latest (or specified) Root rollout
     #[arg(long, value_name = "ROLLOUT_ID", num_args = 0..=1, default_missing_value = "")]
     pub resume: Option<String>,
-    /// Do not read or overwrite the durable root rollout pointer for this invocation.
+    /// Keep this run's rollout ephemeral
     #[arg(long)]
     pub ephemeral: bool,
-    /// Leave the global resume pointer (`metadata/root-rollout`) untouched (also `ALAN_NO_RESUME=1`).
+    /// Leave global resume pointer untouched (`ALAN_NO_RESUME=1`)
     #[arg(long)]
     pub no_resume_update: bool,
-    /// Initial project directory candidate offered to bare `alan`.
+    /// Initial project directory candidate for bare `alan`
     #[arg(long, value_name = "PATH")]
     pub cwd: Option<PathBuf>,
-    /// Skip auto-mounting the launch project into `/mnt`.
+    /// Skip auto-mounting cwd into `/mnt`
     #[arg(long)]
     pub no_auto_mount: bool,
-    /// Boot an isolated instance instead of the canonical host.
+    /// Boot an isolated foreground instance
     #[arg(long)]
     pub isolated: bool,
     /// Record typed input advice using this evaluator profile; never auto-run advice.
@@ -140,7 +140,7 @@ pub enum Commands {
     Reset(reset::ResetArgs),
     /// Attach a non-owning client TUI to a live Alan instance
     Attach(attach::AttachArgs),
-    /// Manage zero-account remote pairing, paired peers, and peer revocation
+    /// Manage remote pairing, peers, and revocation
     Remote(remote::RemoteArgs),
     /// Execute file-native `aP` namespace operations on a live Alan instance
     Ns(ns::NsArgs),
