@@ -24,7 +24,7 @@ struct CatalogModel {
     #[serde(default)]
     context_window: Option<u32>,
     #[serde(default)]
-    default_reasoning_level: Option<ReasoningEffort>,
+    default_reasoning_level: Option<String>,
     #[serde(default)]
     supported_reasoning_levels: Vec<ReasoningLevel>,
 }
@@ -36,14 +36,14 @@ struct OpenAiModel {
     #[serde(default)]
     context_window: Option<u32>,
     #[serde(default)]
-    default_reasoning_level: Option<ReasoningEffort>,
+    default_reasoning_level: Option<String>,
     #[serde(default)]
     supported_reasoning_levels: Option<Vec<ReasoningLevel>>,
 }
 
 #[derive(Deserialize)]
 struct ReasoningLevel {
-    effort: ReasoningEffort,
+    effort: String,
 }
 
 impl ChatgptResponsesClient {
@@ -160,7 +160,7 @@ fn is_non_chat_openai_model(id: &str) -> bool {
 fn validate_and_push_model(
     slug: String,
     context_window: Option<u32>,
-    default_reasoning_level: Option<ReasoningEffort>,
+    default_reasoning_level: Option<String>,
     supported_reasoning_levels: Option<Vec<ReasoningLevel>>,
     seen: &mut HashSet<String>,
     models: &mut Vec<ProviderModel>,
@@ -179,15 +179,34 @@ fn validate_and_push_model(
             && seen.insert(slug.to_ascii_lowercase()),
         "Invalid ChatGPT model identity or context window"
     );
-    let (efforts, resolved_default) = match supported_reasoning_levels {
-        Some(levels) => (
-            levels.into_iter().map(|level| level.effort).collect(),
-            default_reasoning_level,
-        ),
-        None => {
-            let (efforts, fallback_default) = default_reasoning_for_slug(&slug);
-            (efforts, default_reasoning_level.or(fallback_default))
+    // New provider levels should not hide models or imply a different default.
+    let known = |name: &str| -> Result<Option<ReasoningEffort>> {
+        ensure!(
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
+            "Invalid ChatGPT model reasoning metadata"
+        );
+        Ok(ReasoningEffort::VALUES
+            .into_iter()
+            .find(|e| e.as_str() == name))
+    };
+    let (efforts, fallback) = match supported_reasoning_levels {
+        Some(levels) => {
+            let mut efforts = Vec::new();
+            for level in levels {
+                if let Some(effort) = known(&level.effort)? {
+                    efforts.push(effort);
+                }
+            }
+            (efforts, None)
         }
+        None => default_reasoning_for_slug(&slug),
+    };
+    let resolved_default = match default_reasoning_level {
+        Some(level) => known(&level)?,
+        None => fallback,
     };
     let unique: HashSet<_> = efforts.iter().collect();
     ensure!(
@@ -319,6 +338,42 @@ mod tests {
                 .to_string()
                 .find("secret")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn decode_models_tolerates_unknown_reasoning_efforts() {
+        let models = decode_models(br#"{"models":[{"slug":"gpt-6.3-astra",
+            "default_reasoning_level":"persistent",
+            "supported_reasoning_levels":[{"effort":"low"},{"effort":"persistent"},{"effort":"high"}]
+        }]}"#).unwrap();
+        assert_eq!(
+            models[0].supported_reasoning_efforts,
+            [ReasoningEffort::Low, ReasoningEffort::High]
+        );
+        assert_eq!(models[0].default_reasoning_effort, None);
+
+        let models = decode_models(
+            br#"{"data":[{"id":"gpt-5","default_reasoning_level":"high",
+            "supported_reasoning_levels":[{"effort":"persistent"},{"effort":"high"}]
+        },{"id":"gpt-5-new","supported_reasoning_levels":[{"effort":"future"}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            models[0].supported_reasoning_efforts,
+            [ReasoningEffort::High]
+        );
+        assert_eq!(
+            models[0].default_reasoning_effort,
+            Some(ReasoningEffort::High)
+        );
+        assert!(models[1].supported_reasoning_efforts.is_empty());
+        assert_eq!(models[1].default_reasoning_effort, None);
+        assert!(
+            decode_models(
+                br#"{"models":[{"slug":"gpt-5","supported_reasoning_levels":[{"effort":""}]}]}"#
+            )
+            .is_err()
         );
     }
 

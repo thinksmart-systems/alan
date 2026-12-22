@@ -389,3 +389,53 @@ async fn refresh_keeps_subject_and_account_id_distinct() {
     assert_eq!(manager.inner.storage.load().unwrap(), stored_after_ok);
     task.abort();
 }
+
+#[tokio::test]
+async fn refresh_rejections_explain_recovery_without_leaking_or_replacing_credentials() {
+    use crate::test_http::{listener, read_request, send_json};
+    for (status, error, hint) in [
+        (
+            "400 Bad Request",
+            json!("invalid_grant"),
+            "alan connection login",
+        ),
+        (
+            "401 Unauthorized",
+            json!({"code":"refresh_token_reused","message":"secret"}),
+            "alan connection login",
+        ),
+        (
+            "400 Bad Request",
+            json!("invalid_request"),
+            "(invalid_request)",
+        ),
+        ("400 Bad Request", json!("secret"), "HTTP 400 Bad Request"),
+        (
+            "500 Internal Server Error",
+            json!("invalid_grant"),
+            "HTTP 500 Internal Server Error",
+        ),
+    ] {
+        let (issuer, socket) = listener().await;
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = socket.accept().await.unwrap();
+            read_request(&mut stream).await;
+            send_json(
+                &mut stream,
+                status,
+                json!({"error":error, "error_description":"secret"}),
+            )
+            .await;
+        });
+        let temp = TempDir::new().unwrap();
+        let manager = manager_for(&temp, &issuer);
+        seed(&manager, access_token(1, "expired"));
+        let before = manager.stored_chatgpt().unwrap();
+        let error = manager.request_auth().await.unwrap_err().to_string();
+        server.await.unwrap();
+        assert!(error.contains(hint), "{error}");
+        assert_eq!(error.contains("login"), hint.contains("login"));
+        assert!(!error.contains("secret"));
+        assert!(manager.stored_chatgpt().unwrap() == before);
+    }
+}
