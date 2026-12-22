@@ -381,11 +381,11 @@ pub(crate) fn classify_action_risk(
     tool_capability: ToolCapability,
     audit: &ToolDecisionAudit,
 ) -> ActionRiskProfile {
-    let lower_tool = tool_name.to_ascii_lowercase();
     let command = tool_arguments
         .get("command")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let command = crate::tools::review_command(if tool_name == "bash" { command } else { "" });
     let tokens: Vec<String> = command
         .split_whitespace()
         .map(|token| {
@@ -397,14 +397,7 @@ pub(crate) fn classify_action_risk(
         .collect();
 
     let external_tool = matches!(tool_capability, ToolCapability::Network)
-        || audit.capability.eq_ignore_ascii_case("network")
-        || matches!(
-            lower_tool.as_str(),
-            "web_fetch" | "http_request" | "fetch" | "curl"
-        )
-        || lower_tool.contains("publish")
-        || lower_tool.contains("upload")
-        || lower_tool.contains("network");
+        || audit.capability.eq_ignore_ascii_case("network");
 
     let has_git_push = has_subcommand(&tokens, "git", "push");
     let has_gh_write = ["pr", "issue", "release", "api"]

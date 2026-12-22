@@ -37,9 +37,9 @@ use anyhow::{Result, anyhow};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub(crate) use shell_syntax::parse_standalone_cd;
 #[cfg(any(target_os = "linux", test))]
 pub(in crate::tools) use shell_syntax::shell_commands;
+pub(crate) use shell_syntax::{parse_standalone_cd, review_command};
 
 const SANDBOX_BACKEND_PATH_GUARD: &str = "host_mount_path_guard";
 

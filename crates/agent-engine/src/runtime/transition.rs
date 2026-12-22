@@ -815,11 +815,8 @@ where
             Err(error) => {
                 use crate::agent_machine::task_budget::{Exhausted, InheritedExhaustion};
                 if let Some(inherited) = error.downcast_ref::<InheritedExhaustion>() {
-                    let remaining = tool_calls[idx..]
-                        .iter()
-                        .filter(|call| state.machine.tool_payload_by_call_id(&call.id).is_none())
-                        .cloned()
-                        .collect();
+                    let remaining =
+                        super::task_budget::unfinished_calls(&state.machine, &tool_calls[idx..]);
                     let paused = super::task_budget::pause_inherited(
                         state,
                         inherited,

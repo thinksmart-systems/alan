@@ -910,3 +910,64 @@ default_action: escalate
         other => panic!("expected write_file escalation, got {other:?}"),
     }
 }
+
+#[test]
+fn literal_documentation_is_data_but_actual_operations_still_require_review() {
+    use alan_agent_protocol::ToolCapability::Read;
+    let policy = crate::policy::PolicyEngine::autonomous();
+    let check = |command: &str| {
+        evaluate_tool_policy(
+            &policy,
+            &alan_agent_protocol::GovernanceConfig {
+                profile: alan_agent_protocol::GovernanceProfile::Autonomous,
+                policy_path: None,
+            },
+            "bash",
+            &json!({"command":command}),
+            Read,
+            None,
+            SandboxConfinement::os_enforced(),
+        )
+    };
+    for command in [
+        "grep 'mkfs' README.md",
+        "grep '.git/hooks' README.md",
+        "grep 'sudo' README.md",
+        "/usr/bin/grep sudo README.md",
+        "rg mkfs README.md",
+        "grep 'sudo <(mkfs)' README.md",
+        "echo 'mkfs' && grep sudo README.md",
+        "rg 'mkfs --pre' README.md",
+        "printf '%s' 'git push --force'",
+        "echo '删除 rm -rf /' | grep sudo",
+        "grep 'mkfs' README.md | head -n 1",
+        "grep 'mkfs' README.md || true",
+    ] {
+        assert!(
+            matches!(check(command), ToolPolicyDecision::Allow { .. }),
+            "{command}"
+        );
+    }
+    for command in [
+        "grep sudo README.md && sudo ls",
+        "printf data > .git/hooks/pre-commit",
+        "printf '%s' 'sudo true' | sh",
+        "echo 'sudo true' | cat | sh",
+        "echo ok; mkfs disk",
+        "sh <(printf '%s' 'git push --force origin main')",
+        "printf '%s' 'sudo true' > >(sh)",
+        "printf '%s' 'sudo true' > task.sh; sh task.sh",
+        "(printf '%s' 'sudo true') | sh",
+        "./grep 'sudo true'",
+        r"rg --pr\e mkfs disk.img",
+        "rg --'pre'=mkfs text disk.img",
+        "rg --pr\\\ne mkfs disk.img",
+        "rg '--hostname-bin'=mkfs text disk.img",
+        r#"printf '%s' "$(sudo ls)""#,
+    ] {
+        assert!(
+            !matches!(check(command), ToolPolicyDecision::Allow { .. }),
+            "{command}"
+        );
+    }
+}

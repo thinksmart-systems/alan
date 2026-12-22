@@ -292,6 +292,29 @@ impl BudgetObserver {
     }
 }
 
+// Admission passes the unprocessed suffix. Deadline cleanup can settle the
+// current call, and a recovered extension can settle a longer prefix. Pair
+// responses positionally inside this batch only, never with an older turn.
+pub(super) fn unfinished_calls(
+    machine: &crate::agent_machine::AgentMachine,
+    calls: &[crate::agent_machine::NormalizedToolCall],
+) -> Vec<crate::agent_machine::NormalizedToolCall> {
+    let tape = machine.messages();
+    let Some(index) = tape.iter().rposition(|m| !m.tool_requests().is_empty()) else {
+        return calls.to_vec();
+    };
+    let requests = tape[index].tool_requests();
+    let offset = requests.len().saturating_sub(calls.len());
+    let settled = tape[index + 1..]
+        .iter()
+        .flat_map(|m| m.tool_responses())
+        .skip(offset)
+        .zip(calls)
+        .take_while(|(response, call)| response.id == call.id)
+        .count();
+    calls[settled..].to_vec()
+}
+
 pub(crate) async fn handle_tool_batch_exhaustion<E, F>(
     state: &mut RuntimeLoopState,
     exhausted: &Exhausted,
@@ -309,11 +332,7 @@ where
             crate::runtime::tool_batch::ToolBatchOrchestratorOutcome::PauseTurn,
         ));
     }
-    let tool_calls = calls
-        .iter()
-        .filter(|call| state.machine.tool_payload_by_call_id(&call.id).is_none())
-        .cloned()
-        .collect::<Vec<_>>();
+    let tool_calls = unfinished_calls(&state.machine, calls);
     if tool_calls.is_empty() && !resume_with_generation {
         return Ok(Some(
             crate::runtime::tool_batch::ToolBatchOrchestratorOutcome::EndTurn {
@@ -356,11 +375,7 @@ where
     if state.machine.task_budget_wait.is_some() {
         return Ok(true);
     }
-    let tool_calls = calls
-        .iter()
-        .filter(|call| state.machine.tool_payload_by_call_id(&call.id).is_none())
-        .cloned()
-        .collect::<Vec<_>>();
+    let tool_calls = unfinished_calls(&state.machine, calls);
     // Cancellation cleanup may already have recorded the explicit command's
     // terminal result. There is no remaining work to authorize in that case.
     if tool_calls.is_empty() && !resume_with_generation {
@@ -570,9 +585,7 @@ pub(crate) async fn publish_wait(state: &mut RuntimeLoopState) -> Result<Option<
         wait.checkpoint.summary =
             confirmation_summary("Resume retained task", &actual, &additional);
         if let Some(batch) = &mut wait.continuation {
-            batch
-                .tool_calls
-                .retain(|call| state.machine.tool_payload_by_call_id(&call.id).is_none());
+            batch.tool_calls = unfinished_calls(&state.machine, &batch.tool_calls);
         }
         if let Some(recorder) = state.machine.recorder() {
             recorder

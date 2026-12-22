@@ -552,6 +552,70 @@ fn push_shell_word_token(
     });
 }
 
+/// Elide literal operands only for a complete list of simple data commands.
+/// A redirect, compound expression or other consumer can turn data into code.
+/// This view is never used for execution, scope checks, custom rules or delegation.
+pub(crate) fn review_command(command: &str) -> std::borrow::Cow<'_, str> {
+    if contains_shell_expansion(command)
+        || contains_shell_globbing(command)
+        || command.contains("\\\n")
+    {
+        return command.into();
+    }
+    let Ok(tokens) = shell_tokens_with_spans(command) else {
+        return command.into();
+    };
+    let mut view = std::borrow::Cow::Borrowed(command);
+    let mut end = 0;
+    let mut ripgrep = false;
+    for token in tokens {
+        let raw = &command[token.raw_start..token.raw_end];
+        let gap = &command[end..token.raw_start];
+        if raw.starts_with(['<', '>']) || gap.contains(['(', ')', '{', '}']) {
+            return command.into();
+        }
+        let boundary = end == 0 || gap.contains([';', '&', '|', '\n']);
+        end = token.raw_end;
+        if boundary {
+            let word = token.decoded.as_str();
+            let program = word
+                .strip_prefix("/usr/bin/")
+                .or_else(|| word.strip_prefix("/bin/"))
+                .unwrap_or(word);
+            ripgrep = program == "rg";
+            if !matches!(
+                program,
+                "rg" | "grep"
+                    | "egrep"
+                    | "fgrep"
+                    | "cat"
+                    | "printf"
+                    | "echo"
+                    | "head"
+                    | "tail"
+                    | "wc"
+                    | "true"
+                    | "false"
+            ) {
+                return command.into();
+            }
+        } else {
+            // The shell decodes these option words before ripgrep launches a program.
+            if ripgrep
+                && matches!(
+                    token.decoded.split('=').next(),
+                    Some("--pre" | "--hostname-bin")
+                )
+            {
+                return command.into();
+            }
+            view.to_mut()
+                .replace_range(token.raw_start..end, &" ".repeat(raw.len()));
+        }
+    }
+    view
+}
+
 pub(in crate::tools) fn shell_commands(command: &str) -> Result<Vec<Vec<String>>> {
     let mut commands = Vec::new();
     let mut current_command = Vec::new();
