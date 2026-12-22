@@ -163,6 +163,26 @@ impl Store {
                 },
             )
             .await;
+            if store.quitting.get_untracked() {
+                if let Some((id, _)) = draft {
+                    store.finish_blank(id, None, None);
+                }
+                if let Ok(Ok((owned_host, candidate, opened, _))) = booted {
+                    if owned_host.is_some() {
+                        store.drain_resources(vec![], owned_host);
+                    } else {
+                        let pid = opened.pid;
+                        let _ =
+                            blocking(move || crate::client::close_session_sync(&candidate, pid))
+                                .await;
+                    }
+                }
+                store.waking_projects.update(|set| {
+                    clear_waking(set, &project_dir);
+                });
+                store.finish_shutdown();
+                return;
+            }
             store.waking_projects.update(|set| {
                 clear_waking(set, &project_dir);
             });
