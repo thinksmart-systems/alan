@@ -92,6 +92,23 @@ pub fn validate_http_endpoint_url(raw: &str, label: &str) -> Result<reqwest::Url
     Ok(url)
 }
 
+// Tokenizer settings and token counts are common public model parameters.
+// Keep compound credential names (AccessToken, AUTH_TOKENS, etc.) protected.
+fn names_token_credential(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let mut previous = "";
+    for word in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if word.contains("token")
+            && !matches!(word, "tokenizer" | "tokenizers")
+            && !(word == "tokens" && matches!(previous, "max" | "input" | "output" | "context"))
+        {
+            return true;
+        }
+        previous = word;
+    }
+    false
+}
+
 /// Rejects credential-bearing HTTP headers inside package manifests.
 pub fn validate_safe_http_headers(headers: &BTreeMap<String, String>, label: &str) -> Result<()> {
     for (name, value) in headers {
@@ -114,7 +131,7 @@ pub fn validate_safe_http_headers(headers: &BTreeMap<String, String>, label: &st
                 | "x-api-key"
                 | "api-key"
                 | "x-auth-token"
-        ) || lower.contains("token")
+        ) || names_token_credential(&lower)
             || lower.contains("secret")
             || lower.contains("password")
             || lower.ends_with("-key")
@@ -145,7 +162,7 @@ pub fn validate_safe_stdio_env(env: &BTreeMap<String, String>) -> Result<()> {
             || upper.starts_with("GOOGLE_")
             || upper.starts_with("OPENROUTER_")
             || upper.contains("SECRET")
-            || upper.contains("TOKEN")
+            || names_token_credential(key)
             || upper.contains("PASSWORD")
             || upper.contains("CREDENTIAL")
             || upper.ends_with("_KEY")

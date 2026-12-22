@@ -406,3 +406,34 @@ fn endpoint_and_header_validators_reject_embedded_credentials() {
     bad_env.insert("ANTHROPIC_API_KEY".to_string(), "sk-123".to_string());
     assert!(validate_safe_stdio_env(&bad_env).is_err());
 }
+
+#[test]
+fn token_counts_and_tokenizer_options_are_static_configuration() {
+    let setting = |name: &str| BTreeMap::from([(name.to_string(), "256".to_string())]);
+    for key in ["MAX_TOKENS", "MAX_OUTPUT_TOKENS", "TOKENIZERS_PARALLELISM"] {
+        validate_safe_stdio_env(&setting(key)).unwrap();
+    }
+    validate_safe_http_headers(&setting("X-Max-Tokens"), "MCP").unwrap();
+    for key in [
+        "TOKEN",
+        "ACCESS_TOKEN",
+        "AccessToken",
+        "AUTH_TOKENS",
+        "TOKENIZER_ACCESS_TOKEN",
+        "ALAN_MAX_TOKENS",
+        "TOKENIZER_SECRET",
+    ] {
+        assert!(validate_safe_stdio_env(&setting(key)).is_err(), "{key}");
+    }
+    for key in [
+        "X-Auth-Token",
+        "X-ApiToken",
+        "X-Tokenizer-Key",
+        "X-Access-Tokens",
+    ] {
+        assert!(
+            validate_safe_http_headers(&setting(key), "MCP").is_err(),
+            "{key}"
+        );
+    }
+}
