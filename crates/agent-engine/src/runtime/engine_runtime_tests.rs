@@ -1,6 +1,34 @@
 use super::*;
 
 #[test]
+fn test_is_runtime_quiescent_ignores_deferred_actions_but_blocks_on_submissions() {
+    let core_config = crate::Config::default();
+    let runtime_config = RuntimeConfig::from(&core_config);
+    let state = RuntimeLoopState {
+        machine: AgentMachine::new(),
+        environment: namespace_environment_for_test(),
+        core_config,
+        runtime_config,
+        prompt_cache: crate::runtime::prompt_cache::PromptAssemblyCache::new(Vec::new()),
+    };
+
+    let mut queues = RuntimeSubmissionQueues::new(state.machine.input_queue());
+    assert!(control_plane::is_runtime_quiescent(&state, &queues, true));
+
+    queues.push_outer_deferred(make_deferred_action_for_test());
+    assert!(
+        control_plane::is_runtime_quiescent(&state, &queues, true),
+        "deferred housekeeping actions must not block runtime quiescence"
+    );
+
+    queues.push_outer_submission(Submission::new(Op::CompactWithOptions { focus: None }));
+    assert!(
+        !control_plane::is_runtime_quiescent(&state, &queues, true),
+        "pending user/control submissions must block runtime quiescence"
+    );
+}
+
+#[test]
 fn test_push_outer_submission_inserts_before_existing_deferred_actions() {
     let mut queues = RuntimeSubmissionQueues::default();
 
