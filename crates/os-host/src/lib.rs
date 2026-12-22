@@ -39,8 +39,9 @@ pub use legacy_connections::{
     ConnectionMigrationReport, LegacyConnectionPaths, migrate_legacy_connections,
 };
 pub use local::{
-    AlanOsHost, AttachedNamespace, HostCommandPlane, HostEndpointPaths, HostProcessReference,
-    HostProjectMount, HostReadiness, HostStatus, LocalAttachment, ProjectMountRejected,
+    AlanOsHost, AttachedNamespace, HostAlreadyRunning, HostCommandPlane, HostEndpointPaths,
+    HostOwnerKind, HostProcessReference, HostProjectMount, HostReadiness, HostStatus,
+    LocalAttachment, OpenSessionRequest, OpenedSession, ProjectMountRejected, SessionMountSpec,
     UnsupportedProcesslessAttachment, request_host_stop, run_host_process,
 };
 pub use macos_nfs_reification::{

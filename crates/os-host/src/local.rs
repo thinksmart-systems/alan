@@ -1,18 +1,17 @@
 #![allow(
     unsafe_code,
-    reason = "POSIX flock, geteuid, getpeereid, and kill syscalls for local host IPC"
+    reason = "POSIX getpeereid, getsockopt SO_PEERCRED, and kill syscalls for local host IPC"
 )]
-use std::fs::{File, OpenOptions};
-use std::io::Write;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use alan_agent_engine::AgentProcessConfig;
 use alan_ap::{ImportedFileServer, InProcessTransport, export_file_server};
 use alan_kernel::MountFs;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -26,17 +25,25 @@ use crate::HostBootConfig;
 
 mod automation;
 mod connections;
+mod endpoint;
 mod project_mount;
-pub use project_mount::{HostProjectMount, ProjectMountRejected};
+mod sessions;
 
-const STATUS_VERSION: u16 = 2;
-const LOCAL_ATTACHMENT_PROTOCOL_VERSION: u16 = 4;
-const LOCAL_PROCESSLESS_ATTACHMENT_PROTOCOL_VERSION: u16 = 2;
-const LOCAL_PROJECT_MOUNT_PROTOCOL_VERSION: u16 = 4;
-const LEGACY_LOCAL_ATTACHMENT_PROTOCOL_VERSION: u16 = 1;
-const SOCKET_FILE: &str = "namespace.ap.sock";
-const STATUS_FILE: &str = "host.json";
-const LOCK_FILE: &str = "host.lock";
+pub use endpoint::{
+    HostAlreadyRunning, HostEndpointPaths, HostOwnerKind, HostReadiness, HostStatus,
+    UnsupportedProcesslessAttachment,
+};
+pub use project_mount::{HostProjectMount, ProjectMountRejected};
+pub use sessions::{OpenSessionRequest, OpenedSession, SessionMountSpec};
+
+use connections::{
+    read_local_request, read_local_response, write_local_request, write_local_response,
+};
+use endpoint::{
+    LOCAL_ATTACHMENT_PROTOCOL_VERSION, STATUS_VERSION, SingletonLock, current_uid,
+    remove_owned_file, remove_stale_owned_file, verify_owned_private_file, write_status,
+};
+
 const ATTACHMENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_LOCAL_REQUEST_BYTES: usize = 64 * 1024;
 
@@ -54,6 +61,10 @@ enum LocalRequest {
         host_path: PathBuf,
     },
     MountProject(project_mount::ProjectMountRequest),
+    OpenSession(sessions::OpenSessionRequest),
+    CloseSession {
+        pid: u64,
+    },
     PromoteWorkspace {
         workspace: String,
         reviewed_patch: String,
@@ -75,184 +86,9 @@ struct LocalResponse {
     grant: Option<HostMountGrantRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session: Option<sessions::OpenedSession>,
     error: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HostEndpointPaths {
-    pub root: PathBuf,
-    pub socket: PathBuf,
-    pub status: PathBuf,
-    pub lock: PathBuf,
-}
-
-impl HostEndpointPaths {
-    pub fn detect() -> Result<Self> {
-        let base = dirs::runtime_dir()
-            .unwrap_or_else(|| std::env::temp_dir().join(format!("alan-os-{}", current_uid())));
-        Self::from_runtime_dir(&base)
-    }
-
-    pub fn from_runtime_dir(runtime_dir: &Path) -> Result<Self> {
-        validate_absolute_path("platform runtime directory", runtime_dir)?;
-        let root = runtime_dir.join("Alan OS");
-        let paths = Self {
-            socket: root.join(SOCKET_FILE),
-            status: root.join(STATUS_FILE),
-            lock: root.join(LOCK_FILE),
-            root,
-        };
-        #[cfg(target_os = "macos")]
-        ensure!(
-            paths.socket.as_os_str().len() < 104,
-            "Alan OS Host socket path exceeds the macOS limit: {}",
-            paths.socket.display()
-        );
-        #[cfg(target_os = "linux")]
-        ensure!(
-            paths.socket.as_os_str().len() < 108,
-            "Alan OS Host socket path exceeds the Linux limit: {}",
-            paths.socket.display()
-        );
-        Ok(paths)
-    }
-
-    fn prepare_private_root(&self) -> Result<()> {
-        let runtime_root = self
-            .root
-            .parent()
-            .context("Host runtime root has no parent")?;
-        ensure_private_directory(runtime_root)?;
-        ensure_private_directory(&self.root)?;
-        Ok(())
-    }
-
-    pub fn read_status(&self) -> Result<HostStatus> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&self.status)
-            .with_context(|| format!("open Host status {}", self.status.display()))?;
-        let metadata = file.metadata()?;
-        ensure!(
-            metadata.file_type().is_file(),
-            "Host status path is not a file"
-        );
-        ensure!(
-            metadata.uid() == current_uid(),
-            "Host status has a foreign owner"
-        );
-        ensure!(metadata.mode() & 0o077 == 0, "Host status is not private");
-        let status: HostStatus = serde_json::from_reader(file)?;
-        status.validate_for(self)?;
-        Ok(status)
-    }
-
-    /// Whether another Host currently holds the singleton lock, without creating it.
-    pub fn has_active_host_lock(&self) -> Result<bool> {
-        let file = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&self.lock)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("open Host singleton lock {}", self.lock.display()));
-            }
-        };
-        verify_owned_private_file(&self.lock, false)?;
-        // SAFETY: file owns a valid descriptor for the lifetime of the lock probe.
-        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if result == 0 {
-            Ok(false)
-        } else {
-            let error = std::io::Error::last_os_error();
-            if matches!(error.raw_os_error(), Some(libc::EWOULDBLOCK)) {
-                Ok(true)
-            } else {
-                Err(error).context("probe Host singleton lock")
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum HostReadiness {
-    Ready,
-    Stopping,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct HostStatus {
-    pub version: u16,
-    #[serde(default = "legacy_local_attachment_protocol_version")]
-    pub local_attachment_protocol_version: u16,
-    pub boot_id: Uuid,
-    pub pid: u32,
-    pub readiness: HostReadiness,
-    pub socket: PathBuf,
-}
-
-impl HostStatus {
-    /// Whether this Host supports processless local client attachments.
-    pub fn supports_processless_attachment(&self) -> bool {
-        self.local_attachment_protocol_version >= LOCAL_PROCESSLESS_ATTACHMENT_PROTOCOL_VERSION
-    }
-
-    /// Whether the Host can mount a user-selected project in the Root Agent.
-    pub fn supports_project_mount(&self) -> bool {
-        self.local_attachment_protocol_version >= LOCAL_PROJECT_MOUNT_PROTOCOL_VERSION
-    }
-
-    /// Returns an actionable error when the Host needs an explicit restart.
-    pub fn ensure_processless_attachment_supported(
-        &self,
-    ) -> std::result::Result<(), UnsupportedProcesslessAttachment> {
-        if self.supports_processless_attachment() {
-            Ok(())
-        } else {
-            Err(UnsupportedProcesslessAttachment {
-                version: self.local_attachment_protocol_version,
-            })
-        }
-    }
-
-    fn validate_for(&self, paths: &HostEndpointPaths) -> Result<()> {
-        ensure!(
-            self.version == STATUS_VERSION,
-            "unsupported Host status version"
-        );
-        ensure!(self.pid > 0, "Host status pid must be positive");
-        ensure!(self.socket == paths.socket, "Host status socket mismatch");
-        Ok(())
-    }
-}
-
-/// Error returned when a running Host cannot accept a processless attachment.
-#[derive(Debug)]
-pub struct UnsupportedProcesslessAttachment {
-    version: u16,
-}
-
-impl std::fmt::Display for UnsupportedProcesslessAttachment {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "Alan OS Host does not support processless attachment (local protocol {}); run `alan host stop` and retry",
-            self.version
-        )
-    }
-}
-
-impl std::error::Error for UnsupportedProcesslessAttachment {}
-
-fn legacy_local_attachment_protocol_version() -> u16 {
-    LEGACY_LOCAL_ATTACHMENT_PROTOCOL_VERSION
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -277,6 +113,7 @@ pub struct AlanOsHost {
     listener: UnixListener,
     singleton: SingletonLock,
     service_manager: ServiceManager,
+    base_process_config: AgentProcessConfig,
     cow_runtime: Option<crate::CowHostRuntime>,
     reified_mounts: Option<crate::ReifiedMountManager>,
 }
@@ -288,6 +125,8 @@ impl AlanOsHost {
         remove_stale_owned_file(&paths.socket)?;
         remove_stale_owned_file(&paths.status)?;
 
+        let owner_kind = config.owner_kind();
+        let base_process_config = config.base_process_config();
         let (service_manager, cow_runtime, reified_mounts) =
             config.boot_service_manager_with_cow().await?;
         let listener = UnixListener::bind(&paths.socket)
@@ -300,6 +139,7 @@ impl AlanOsHost {
             local_attachment_protocol_version: LOCAL_ATTACHMENT_PROTOCOL_VERSION,
             boot_id: service_manager.boot_id(),
             pid: std::process::id(),
+            owner_kind,
             readiness: HostReadiness::Ready,
             socket: paths.socket.clone(),
         };
@@ -311,6 +151,7 @@ impl AlanOsHost {
             listener,
             singleton,
             service_manager,
+            base_process_config,
             cow_runtime,
             reified_mounts,
         })
@@ -351,6 +192,8 @@ impl AlanOsHost {
     {
         tokio::pin!(shutdown);
         let mut connections = JoinSet::new();
+        let service_manager = Arc::new(self.service_manager);
+        let base_process_config = Arc::new(self.base_process_config);
         let project_operations = Arc::new(std::sync::Mutex::new(
             project_mount::ProjectOperations::default(),
         ));
@@ -363,17 +206,23 @@ impl AlanOsHost {
                         tracing::warn!("rejected Alan OS attachment from foreign uid");
                         continue;
                     }
-                    let local_entry = self.service_manager.local_entry();
-                    let host_mount = self.service_manager.host_mount();
-                    let connection = self.service_manager.connection();
-                    let root_pid = self.service_manager.root_pid();
+                    let service_manager = service_manager.clone();
+                    let base_process_config = base_process_config.clone();
+                    let local_entry = service_manager.local_entry();
+                    let host_mount = service_manager.host_mount();
+                    let connection = service_manager.connection();
+                    let root_pid = service_manager.root_pid();
                     let boot_id = self.status.boot_id;
                     let project_operations = project_operations.clone();
                     let cow_runtime = self.cow_runtime.clone();
                     connections.spawn(async move {
                         let (mut read, mut write) = stream.into_split();
                         let completion = |result: Result<()>| LocalResponse {
-                            operation_id: None, boot_id, grant: None, host_path: None,
+                            operation_id: None,
+                            boot_id,
+                            grant: None,
+                            host_path: None,
+                            session: None,
                             error: result.err().map(|error| error.to_string()),
                         };
                         match read_local_request(&mut read).await? {
@@ -395,8 +244,16 @@ impl AlanOsHost {
                             }
                             LocalRequest::AttachAutomation { process } => {
                                 let (namespace, connection) = local_entry
-                                    .namespace_for_automation(&process, false).await?;
-                                serve_namespace_attachment(namespace, None, Some(connection), read, write).await
+                                    .namespace_for_automation(&process, false)
+                                    .await?;
+                                serve_namespace_attachment(
+                                    namespace,
+                                    None,
+                                    Some(connection),
+                                    read,
+                                    write,
+                                )
+                                .await
                             }
                             LocalRequest::AttachClient => {
                                 let namespace = local_entry.namespace_for_local_client();
@@ -417,18 +274,20 @@ impl AlanOsHost {
                                         boot_id,
                                         grant: result.as_ref().ok().cloned(),
                                         host_path: None,
+                                        session: None,
                                         error: result.err().map(|error| error.to_string()),
                                     },
                                 )
                                 .await
                             }
                             LocalRequest::MountProject(request) => {
-                                let response = project_operations
+                                let (target_pid, response) = project_operations
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .mount(&host_mount, root_pid, boot_id, request);
-                                if let (Some(runtime), Some(grant)) =
-                                    (cow_runtime.as_ref(), response.grant.as_ref())
+                                if target_pid == root_pid
+                                    && let (Some(runtime), Some(grant)) =
+                                        (cow_runtime.as_ref(), response.grant.as_ref())
                                 {
                                     runtime
                                         .branch_adapter()
@@ -436,24 +295,56 @@ impl AlanOsHost {
                                 }
                                 write_local_response(&mut write, response).await
                             }
+                            LocalRequest::OpenSession(request) => {
+                                let response = sessions::handle_open_session(
+                                    &service_manager,
+                                    &base_process_config,
+                                    boot_id,
+                                    request,
+                                )
+                                .await;
+                                write_local_response(&mut write, response).await
+                            }
+                            LocalRequest::CloseSession { pid } => {
+                                let result = sessions::handle_close_session(
+                                    &service_manager,
+                                    pid,
+                                )
+                                .await;
+                                write_local_response(&mut write, completion(result)).await
+                            }
                             LocalRequest::PromoteWorkspace { workspace, reviewed_patch } => {
                                 let result = match cow_runtime {
-                                    Some(runtime) => runtime.isolation_adapter()
+                                    Some(runtime) => runtime
+                                        .isolation_adapter()
                                         .promote_workspace(&workspace, &reviewed_patch)
-                                        .await.map_err(anyhow::Error::from),
+                                        .await
+                                        .map_err(anyhow::Error::from),
                                     None => Err(anyhow::anyhow!("CoW workspace unavailable")),
                                 };
                                 write_local_response(&mut write, completion(result)).await
                             }
                             LocalRequest::CancelHostMount { request_id } => {
-                                let result = host_mount.cancel_request(&request_id, "cancelled by native user", "local-user");
+                                let result = host_mount.cancel_request(
+                                    &request_id,
+                                    "cancelled by native user",
+                                    "local-user",
+                                );
                                 write_local_response(&mut write, completion(result)).await
                             }
                             LocalRequest::RevokeHostMount { grant_id } => {
-                                write_local_response(&mut write, completion(host_mount.revoke(&grant_id, "local-user"))).await
+                                write_local_response(
+                                    &mut write,
+                                    completion(host_mount.revoke(&grant_id, "local-user")),
+                                )
+                                .await
                             }
                             LocalRequest::ReloadConnections => {
-                                write_local_response(&mut write, completion(connection.reload_connections().await)).await
+                                write_local_response(
+                                    &mut write,
+                                    completion(connection.reload_connections().await),
+                                )
+                                .await
                             }
                         }
                     });
@@ -476,8 +367,14 @@ impl AlanOsHost {
         let _ = write_status(&self.paths.status, &self.status);
         connections.abort_all();
         while connections.join_next().await.is_some() {}
-        let host_mount = self.service_manager.host_mount();
-        let shutdown = self.service_manager.shutdown().await;
+        let host_mount = service_manager.host_mount();
+        let shutdown = match Arc::try_unwrap(service_manager) {
+            Ok(manager) => manager.shutdown().await,
+            Err(_) => {
+                tracing::warn!("ServiceManager had lingering references during Host shutdown");
+                Ok(())
+            }
+        };
         let delivery = if let Some(cow_runtime) = self.cow_runtime.take() {
             cow_runtime
                 .flush_on_exit(Some(&host_mount))
@@ -633,10 +530,6 @@ impl HostCommandPlane {
     }
 }
 
-use connections::{
-    read_local_request, read_local_response, write_local_request, write_local_response,
-};
-
 pub struct AttachedNamespace {
     pub boot_id: Uuid,
     pub root: InProcessTransport,
@@ -650,162 +543,6 @@ impl AttachedNamespace {
             pid,
         }
     }
-}
-
-struct SingletonLock {
-    file: File,
-}
-
-impl SingletonLock {
-    fn acquire(path: &Path) -> Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-            .with_context(|| format!("open Host singleton lock {}", path.display()))?;
-        verify_owned_private_file(path, false)?;
-        // SAFETY: file owns a valid descriptor for the lifetime of the lock.
-        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if result != 0 {
-            let error = std::io::Error::last_os_error();
-            if matches!(error.raw_os_error(), Some(libc::EWOULDBLOCK)) {
-                bail!("Alan OS Host is already running")
-            }
-            return Err(error).context("acquire Host singleton lock");
-        }
-        Ok(Self { file })
-    }
-}
-
-impl Drop for SingletonLock {
-    fn drop(&mut self) {
-        // SAFETY: the descriptor remains valid until file is dropped after this method.
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-}
-
-fn write_status(path: &Path, status: &HostStatus) -> Result<()> {
-    let temporary = path.with_extension(format!("tmp.{}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&temporary)?;
-    serde_json::to_writer_pretty(&mut file, status)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    std::fs::rename(&temporary, path)?;
-    verify_owned_private_file(path, false)
-}
-
-fn remove_stale_owned_file(path: &Path) -> Result<()> {
-    let Some(metadata) = std::fs::symlink_metadata(path).ok() else {
-        return Ok(());
-    };
-    ensure!(
-        !metadata.file_type().is_symlink(),
-        "refusing to remove symlink {}",
-        path.display()
-    );
-    ensure!(
-        metadata.uid() == current_uid(),
-        "refusing to remove foreign file {}",
-        path.display()
-    );
-    std::fs::remove_file(path).with_context(|| format!("remove stale {}", path.display()))
-}
-
-fn ensure_private_directory(path: &Path) -> Result<()> {
-    match std::fs::create_dir(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => {
-            return Err(error).with_context(|| format!("create directory {}", path.display()));
-        }
-    }
-    let directory = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(path)
-        .with_context(|| format!("open private directory {}", path.display()))?;
-    let metadata = directory.metadata()?;
-    ensure!(
-        metadata.uid() == current_uid(),
-        "directory has a foreign owner: {}",
-        path.display()
-    );
-    directory.set_permissions(std::fs::Permissions::from_mode(0o700))?;
-    Ok(())
-}
-
-fn remove_owned_file(path: &Path) {
-    if let Ok(metadata) = std::fs::symlink_metadata(path)
-        && !metadata.file_type().is_symlink()
-        && metadata.uid() == current_uid()
-    {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
-fn verify_owned_private_file(path: &Path, socket: bool) -> Result<()> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    ensure!(
-        !metadata.file_type().is_symlink(),
-        "path is a symlink: {}",
-        path.display()
-    );
-    if socket {
-        ensure!(
-            metadata.file_type().is_socket(),
-            "path is not a socket: {}",
-            path.display()
-        );
-    } else {
-        ensure!(
-            metadata.file_type().is_file(),
-            "path is not a file: {}",
-            path.display()
-        );
-    }
-    ensure!(
-        metadata.uid() == current_uid(),
-        "path has a foreign owner: {}",
-        path.display()
-    );
-    ensure!(
-        metadata.mode() & 0o077 == 0,
-        "path is not private: {}",
-        path.display()
-    );
-    Ok(())
-}
-
-fn validate_absolute_path(label: &str, path: &Path) -> Result<()> {
-    ensure!(
-        path.is_absolute(),
-        "{label} must be absolute: {}",
-        path.display()
-    );
-    ensure!(
-        !path
-            .components()
-            .any(|component| matches!(component, Component::CurDir | Component::ParentDir)),
-        "{label} must not contain relative components: {}",
-        path.display()
-    );
-    Ok(())
-}
-
-fn current_uid() -> u32 {
-    // SAFETY: geteuid has no preconditions.
-    unsafe { libc::geteuid() }
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
@@ -849,7 +586,7 @@ fn peer_uid(stream: &UnixStream) -> Result<u32> {
 pub async fn run_host_process() -> Result<()> {
     crate::installation::validate_current_invocation()?;
     let _installation_access = crate::installation::InstallationPaths::detect()?.access()?;
-    let paths = HostEndpointPaths::detect()?;
+    let paths = HostEndpointPaths::canonical()?;
     let config = HostBootConfig::product()?;
     let host = AlanOsHost::boot(config, paths).await?;
     host.serve_until(shutdown_signal()).await
@@ -893,6 +630,7 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use endpoint::LEGACY_LOCAL_ATTACHMENT_PROTOCOL_VERSION;
 
     #[test]
     fn local_attach_wire_ops_keep_legacy_and_processless_semantics_distinct() {
@@ -935,6 +673,7 @@ mod tests {
             local_attachment_protocol_version: LOCAL_ATTACHMENT_PROTOCOL_VERSION,
             boot_id: Uuid::new_v4(),
             pid: 0,
+            owner_kind: HostOwnerKind::Cli,
             readiness: HostReadiness::Ready,
             socket: paths.socket.clone(),
         };
@@ -961,6 +700,7 @@ mod tests {
             status.local_attachment_protocol_version,
             LEGACY_LOCAL_ATTACHMENT_PROTOCOL_VERSION
         );
+        assert_eq!(status.owner_kind, HostOwnerKind::Cli);
         assert!(!status.supports_processless_attachment());
         assert_eq!(
             status
@@ -986,12 +726,50 @@ mod tests {
         assert!(!paths.has_active_host_lock().unwrap());
     }
 
+    #[test]
+    fn canonical_endpoint_uses_direct_run_directory_and_resolve_handles_both_layouts() {
+        let canonical = HostEndpointPaths::canonical().unwrap();
+        assert_eq!(canonical.root.file_name().unwrap(), "run");
+        assert_eq!(canonical.socket, canonical.root.join("namespace.ap.sock"));
+        assert_eq!(canonical.status, canonical.root.join("host.json"));
+        assert_eq!(canonical.lock, canonical.root.join("host.lock"));
+        #[cfg(target_os = "macos")]
+        assert!(
+            canonical
+                .root
+                .ends_with("Library/Application Support/Alan/run"),
+            "unexpected macOS canonical root: {}",
+            canonical.root.display()
+        );
+        assert_eq!(HostEndpointPaths::resolve(None).unwrap(), canonical);
+        assert_eq!(
+            HostEndpointPaths::resolve(Some(&canonical.root)).unwrap(),
+            canonical
+        );
+
+        let isolated = tempfile::tempdir().unwrap();
+        let resolved_isolated = HostEndpointPaths::resolve(Some(isolated.path())).unwrap();
+        assert_eq!(
+            resolved_isolated,
+            HostEndpointPaths::from_runtime_dir(isolated.path()).unwrap()
+        );
+
+        let direct = tempfile::tempdir().unwrap();
+        std::fs::write(direct.path().join("host.lock"), b"").unwrap();
+        let resolved_direct = HostEndpointPaths::resolve(Some(direct.path())).unwrap();
+        assert_eq!(
+            resolved_direct,
+            HostEndpointPaths::from_endpoint_dir(direct.path()).unwrap()
+        );
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn host_endpoint_rejects_socket_paths_that_exceed_the_platform_limit() {
         let runtime = PathBuf::from(format!("/{}", "x".repeat(160)));
 
         assert!(HostEndpointPaths::from_runtime_dir(&runtime).is_err());
+        assert!(HostEndpointPaths::from_endpoint_dir(&runtime).is_err());
     }
 }
 
