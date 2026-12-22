@@ -108,9 +108,21 @@ pub(crate) async fn resolve_turn_recall_bundle(
         .to_string();
 
     // Stage 0: Deterministic short-circuit (0 ms, 0 LLM cost).
+    // In `shadow` mode, still preserve deterministic recall unchanged so enabling shadow
+    // diagnostics never alters generation context compared to `off`.
     if should_short_circuit_query(&query) {
+        let bundle = if req.memory_config.routing_mode == MemoryRoutingMode::Shadow {
+            build_turn_recall_bundle_for_turn(
+                Some(memory_dir),
+                req.user_input,
+                req.project_cwd,
+                req.memory_bootstrap_section,
+            )
+        } else {
+            None
+        };
         return RoutedMemoryRecallOutcome {
-            bundle: None,
+            bundle,
             rollout_event: None,
         };
     }

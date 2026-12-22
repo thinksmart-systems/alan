@@ -260,6 +260,18 @@ pub(crate) fn collect_hybrid_recall_candidates(
         }
     };
 
+    // Admit explicitly pinned baseline files (e.g. non-bootstrapped `handoffs/LATEST.md`,
+    // `USER.md`, `MEMORY.md`) that had no BM25 score so System 1 can evaluate them rather than
+    // silently losing continuity/identity context.
+    let pinned_non_lexical: Vec<PathBuf> = baseline_paths
+        .iter()
+        .filter(|path| !bm25_rank_by_path.contains_key(*path))
+        .cloned()
+        .collect();
+    if !pinned_non_lexical.is_empty() {
+        admit_from(&pinned_non_lexical, pinned_non_lexical.len());
+    }
+
     // Pass 1: Proportional 35% / 45% / 20% channel allocation.
     admit_from(&lexical_ordered, lexical_quota);
     admit_from(&topic_ordered, topic_quota);
