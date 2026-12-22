@@ -8,12 +8,42 @@ use crate::{
 use alan_ap::ErrorCode;
 use nsh_core::prelude::*;
 
-use alan_agent_protocol::{UiEvent, UiInputStatus};
+use alan_agent_protocol::{InputIntent, InputMode, UiEvent, UiInputStatus, UserInputRecord};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Selection {
     pub target: String,
     pub effort: Option<alan_agent_protocol::ReasoningEffort>,
+}
+
+impl crate::client::Session {
+    /// Submit one prompt or explicit command exactly as the terminal composer does.
+    pub async fn submit(
+        &self,
+        agent: &str,
+        intent: InputIntent,
+        body: &str,
+        mode: InputMode,
+        model: Option<crate::submissions::Selection>,
+    ) -> anyhow::Result<InputWrite> {
+        let mut record = UserInputRecord::new(intent, mode, body);
+        record.input_source = Some(alan_agent_protocol::InputSource::Desktop);
+        if intent != InputIntent::Command
+            && mode != InputMode::Steer
+            && let Some(selection) = model
+        {
+            record.model_selection = Some(selection.target);
+            record.reasoning_effort = selection.effort;
+        }
+        let payload = record.encode_payload()?;
+        let result = self
+            .shell
+            .write(&format!("{agent}/io/input"), &payload)
+            .await;
+        let mut write = InputWrite::from_result(agent, record.submission_id, result)?;
+        write.steer = mode == InputMode::Steer;
+        Ok(write)
+    }
 }
 
 #[derive(Clone, PartialEq)]

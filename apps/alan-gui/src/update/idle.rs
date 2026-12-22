@@ -202,7 +202,10 @@ pub fn idle_blockers(store: Store) -> Vec<String> {
         || store.desktop.delegation.get()
         || store.desktop.resuming.with(Option::is_some)
         || (store.settings_open.get()
-            && store.settings_tab.get() == SettingsTab::Routing
+            && matches!(
+                store.settings_tab.get(),
+                SettingsTab::Routing | SettingsTab::Accounts
+            )
             && store.custom_endpoint_form_open.get());
     if has_open_form {
         blockers.push("open form or dialog".into());

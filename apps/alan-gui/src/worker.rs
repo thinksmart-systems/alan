@@ -63,6 +63,7 @@ pub enum Intent {
         reply: tokio::sync::oneshot::Sender<Vec<String>>,
     },
     FirstInput {
+        model: Option<crate::submissions::Selection>,
         key: Key,
         agent: String,
         body: String,
@@ -87,6 +88,7 @@ pub enum Intent {
         request: alan_agent_protocol::NewAgentRequest,
     },
     Submit {
+        model: Option<crate::submissions::Selection>,
         agent: String,
         key: Key,
         body: String,
@@ -260,7 +262,9 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
 fn reject_write(intent: Intent, updates: &mpsc::UnboundedSender<Update>) {
     let message = "Agent unavailable. Operation withheld.".to_string();
     let update = match intent {
-        Intent::FirstInput { key, agent, body } => Update::SubmitFailed {
+        Intent::FirstInput {
+            key, agent, body, ..
+        } => Update::SubmitFailed {
             key,
             agent,
             body,
@@ -675,6 +679,7 @@ fn submit_failed(
 async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
     let command = match command {
         Intent::FirstInput {
+            model,
             key,
             agent: target,
             body,
@@ -683,6 +688,7 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
                 return submit_failed(key, target, body, vec![], "Root changed before delivery");
             }
             Intent::Submit {
+                model,
                 key,
                 agent: target,
                 body,
@@ -754,6 +760,7 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
             }
         }
         Intent::Submit {
+            model,
             agent: target,
             key,
             body,
@@ -842,7 +849,10 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
                     Ok(payload) => payload,
                     Err(msg) => return submit_failed(key, target, body, mounts, msg),
                 };
-            match session.submit(agent, intent, &effective_body, mode).await {
+            match session
+                .submit(agent, intent, &effective_body, mode, model)
+                .await
+            {
                 Ok(mut write) => {
                     write.preview = crate::state::preview(&body, 80);
                     Update::InputWritten { key, write }

@@ -656,66 +656,83 @@ pub(crate) fn model_name(model: &str) -> String {
 pub fn model_tool(
     store: crate::state::Store,
     command: impl Fn() -> bool + Copy + 'static,
-    live: bool,
-    open: impl Fn() + Copy + 'static,
+    draft: Option<u64>,
 ) -> View {
-    let selection = computed(move || {
-        if live {
-            let i = store.focused()?;
-            if i.link != crate::state::Link::Live || !i.snap_current() {
-                return None;
+    use crate::settings::routing::{Selection, chooser};
+    let selection = move || {
+        store.desktop.tile_model(draft).or_else(|| {
+            if draft.is_some() {
+                return store
+                    .routing
+                    .with(|r| Selection::from_role(r.as_ref()?, "default"));
             }
-            let m = i.snap.next_model?;
-            Some((m.model, m.reasoning.effort))
-        } else {
-            store.routing.with(|r| {
-                let choice =
-                    crate::settings::routing::Selection::from_role(r.as_ref()?, "default")?;
-                Some((choice.labels().0, choice.effort))
-            })
-        }
-    });
-    let label = move || match selection.get() {
-        Some((model, _)) if !model.is_empty() => model_name(&model),
-        _ if !live && store.default_profile().is_none() && !store.default_pool() => {
-            "Connect".into()
-        }
-        _ => "Model".into(),
+            store
+                .with_focused(|i| {
+                    let m = i.snap.next_model.as_ref()?;
+                    (i.link == crate::state::Link::Live && i.snap_current()).then(|| Selection {
+                        target: if m.provider == "pool" {
+                            format!("pools/{}", m.profile)
+                        } else {
+                            format!("{}::{}", m.profile, m.model)
+                        },
+                        effort: m.reasoning.effort,
+                    })
+                })
+                .flatten()
+        })
     };
-    let effort = move || selection.get().and_then(|(_, effort)| effort);
+    let label = move || {
+        selection().map(|s| s.labels().0).unwrap_or_else(|| {
+            if draft.is_some() && store.default_profile().is_none() {
+                "Connect".into()
+            } else {
+                "Model".into()
+            }
+        })
+    };
     row()
         .gap(px(0.))
         .child(when(command, || {
             row()
                 .gap(px(5.))
-                .tooltip(crate::desktop::hint("Local command · no model call"))
                 .child(accent_glyph("M4 5l7 7-7 7M13 19h8"))
                 .child(body("Shell"))
         }))
         .child(when(
             move || !command(),
             move || {
-                row()
+                let trigger = row()
                     .min_w(px(0.))
-                    .max_w(px(178.))
-                    .gap(px(4.))
+                    .max_w(px(204.))
+                    .gap(px(6.))
                     .h(px(30.))
-                    .px(px(5.))
+                    .px(px(7.))
                     .hover(|s| s.bg(ink::hover()))
                     .cursor_pointer()
                     .tooltip(crate::desktop::hint(move || {
-                        format!("{} · Model settings", label())
+                        format!("{} · This chat only", label())
                     }))
-                    .on_press(open)
+                    .child(dynamic(move || {
+                        let pool = selection().is_some_and(|s| s.target.starts_with("pools/"));
+                        crate::settings::routing::symbol(&if pool {
+                            "Pool".into()
+                        } else {
+                            label()
+                        })
+                    }))
                     .child(body(label).min_w(px(0.)).truncate())
-                    .child(when(
-                        move || effort().is_some(),
-                        move || {
-                            small(move || effort().map(|e| e.to_string()).unwrap_or_default())
-                                .text_color(ink::muted)
-                        },
-                    ))
-                    .child(dropdown_chevron(false))
+                    .child(small(move || {
+                        selection()
+                            .and_then(|s| s.effort)
+                            .map(|e| e.to_string())
+                            .unwrap_or_default()
+                    }))
+                    .child(dropdown_chevron(false));
+                chooser(store, "chat", selection, trigger, move |pick| {
+                    if let Some(id) = draft.or_else(|| store.desktop.active_id()) {
+                        store.desktop.set_tile_model(id, Some(pick));
+                    }
+                })
             },
         ))
 }

@@ -54,6 +54,7 @@ impl Store {
             }
             let key = instance.key().to_string();
             self.send(Intent::Submit {
+                model: self.desktop.chat_model(&key, &instance.agent_path()),
                 agent: instance.agent_path(),
                 key,
                 body,
@@ -140,6 +141,7 @@ impl Store {
                     return Err(msg);
                 }
                 self.send(Intent::Submit {
+                    model: self.desktop.chat_model(&instance_key, &agent),
                     agent,
                     key: instance_key,
                     body,

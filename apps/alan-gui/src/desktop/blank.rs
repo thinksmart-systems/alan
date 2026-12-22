@@ -648,8 +648,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                         .child(model_tool(
                             store,
                             move || draft().trim_start().starts_with('!'),
-                            false,
-                            model_settings,
+                            Some(id),
                         ))
                         .child(
                             send_control(
