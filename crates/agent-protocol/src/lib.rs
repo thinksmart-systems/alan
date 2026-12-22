@@ -64,6 +64,14 @@ pub use ui_models::{
     UiAdmittedModel, UiGenerationProvenance, UiModelBinding, UiModelCatalog, UiModelChoice,
     UiModelControlSource, UiModelSnapshot, UiPoolChoice, UiProfileModelCatalog,
 };
+/// Existing single-input failure reason for an undelivered Steer.
+pub const STEER_AFTER_TURN: &str =
+    "Steering input arrived after the turn completed; submit a new turn";
+
+/// Existing single-input failure reason for an undelivered Steer.
+pub const STEER_WITHOUT_TURN: &str =
+    "Steer requires active generation-capable work; input excluded without execution.";
+
 pub use ui_surface::{
     HistoryCoverage, UI_SURFACE_VERSION, UiActivitySnapshot, UiActivityState, UiBudgetSnapshot,
     UiEvent, UiInputStatus, UiNoticeKind, UiNoticeSnapshot, UiPlanSnapshot, UiQueueSnapshot,

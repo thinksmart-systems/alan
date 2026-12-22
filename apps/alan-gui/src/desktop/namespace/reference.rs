@@ -46,9 +46,30 @@ pub(in crate::desktop) fn destinations(store: Store, list: View) -> View {
             .cursor_pointer()
             .hover(|s| s.bg(ink::accent_wash()))
     };
-    list.w(px(312.))
+    let context_key = key.clone();
+    list.w(px(336.))
         .left(px(164.))
-        .child(row().px(px(10.)).h(px(28.)).child(group_label("Ask in")))
+        .child(
+            column()
+                .px(px(10.))
+                .py(px(7.))
+                .gap(px(4.))
+                .child(group_label("Add reference to draft"))
+                .child(
+                    mono_small(move || {
+                        store.desktop.pages.with(|m| {
+                            m.get(&context_key)
+                                .map(|p| {
+                                    let reference = p.reference();
+                                    reference.rsplit('/').next().unwrap_or_default().to_owned()
+                                })
+                                .unwrap_or_default()
+                        })
+                    })
+                    .truncate(),
+                ),
+        )
+        .child(divider_h())
         .child(when(
             move || choices.with(Vec::is_empty),
             move || {
@@ -56,7 +77,7 @@ pub(in crate::desktop) fn destinations(store: Store, list: View) -> View {
                     if allowed.with(Option::is_none) {
                         "Checking access…"
                     } else {
-                        "No matching Agents"
+                        "No open chat has access to this file"
                     }
                 }))
             },
@@ -149,7 +170,7 @@ impl Store {
         }
         let Some((path, reference)) = self.desktop.pages.with_untracked(|pages| {
             let page = pages.get(key)?;
-            page.is_file()
+            page.can_reference()
                 .then(|| (page.path.clone(), page.reference()))
         }) else {
             return;
@@ -185,14 +206,14 @@ impl Store {
                 || !store.desktop.pages.with_untracked(|pages| {
                     pages
                         .get(&key)
-                        .is_some_and(|p| p.is_file() && p.reference() == reference)
+                        .is_some_and(|p| p.can_reference() && p.reference() == reference)
                 })
             {
                 return;
             }
             if !eligible.contains(&agent) || store.live_agent(&key, &agent).is_none() {
                 store.toast.set(Some((
-                    "Agent unavailable or file outside its mounts".into(),
+                    "Can’t add reference · chat closed or file no longer mounted".into(),
                     false,
                 )));
                 return;

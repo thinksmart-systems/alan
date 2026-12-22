@@ -143,6 +143,7 @@ pub enum Update {
         agent: String,
         id: String,
         status: alan_agent_protocol::UiInputStatus,
+        missed_steer: Option<String>,
     },
     InputWritten {
         key: Key,
@@ -568,6 +569,10 @@ async fn refresh_loop(
                             reject_write(other,updates);
                             continue;
                         };
+                        let steer = match &other {
+                            Intent::Submit { body, steer: true, .. } => Some(body.clone()),
+                            _ => None,
+                        };
                         let update = execute(session, agent, other).await;
                         let watch = match (&update, observer) {
                             (Update::InputWritten{write, ..}, Some((target,tail,partial))) if write.agent==target =>
@@ -579,8 +584,8 @@ async fn refresh_loop(
                             let tx = updates.clone();
                             let key = key.to_owned();
                             observers.spawn(async move {
-                                if let Some(status) = crate::submissions::wait_for_receipt(tail, &id,partial).await {
-                                    let _ = tx.send(Update::InputEnded {key, agent, id, status});
+                                if let Some((status, missed)) = crate::submissions::wait_for_receipt(tail, &id,partial).await {
+                                    let _ = tx.send(Update::InputEnded {key, agent, id, status, missed_steer: steer.filter(|_| missed)});
                                 }
                             });
                         }

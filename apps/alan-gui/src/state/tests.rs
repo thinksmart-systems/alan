@@ -98,6 +98,7 @@ fn late_child_completion_cannot_settle_or_notify_another_boot() {
                 agent: "/agent/7".into(),
                 id: "mine".into(),
                 status: UiInputStatus::Cancelled,
+                missed_steer: None,
             })
         };
         settle("old");
@@ -119,6 +120,7 @@ fn late_child_completion_cannot_settle_or_notify_another_boot() {
             agent: "/agent/7".into(),
             id: "late".into(),
             status: UiInputStatus::Failed,
+            missed_steer: None,
         });
         assert!(store.toast.get().is_none());
         store.edit("old", |i| {

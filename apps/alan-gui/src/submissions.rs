@@ -42,15 +42,31 @@ impl Store {
 }
 
 pub fn completion(events: &[u8], id: &str) -> Option<UiInputStatus> {
+    receipt(events, id).map(|(status, _)| status)
+}
+
+pub(crate) fn missed_steer(error: &str) -> bool {
+    matches!(
+        error,
+        alan_agent_protocol::STEER_AFTER_TURN | alan_agent_protocol::STEER_WITHOUT_TURN
+    )
+}
+
+fn receipt(events: &[u8], id: &str) -> Option<(UiInputStatus, bool)> {
     events.rsplit(|b| *b == b'\n').find_map(|line| {
         if let UiEvent::InputCompleted {
             submission_ids,
             status,
-            ..
+            error,
         } = serde_json::from_slice(line).ok()?
             && submission_ids.iter().any(|s| s == id)
         {
-            return Some(status);
+            // A failed *turn* may already have used the steer. Only the Host's
+            // explicit single-input exclusions establish non-delivery.
+            let missed = status == UiInputStatus::Failed
+                && submission_ids.len() == 1
+                && error.as_deref().is_some_and(missed_steer);
+            return Some((status, missed));
         }
         None
     })
@@ -77,7 +93,9 @@ pub(crate) async fn observe_receipt(
 ) -> anyhow::Result<Option<(String, alan_shell::Tail, bool)>> {
     use crate::worker::Intent;
     let (key, boot, pid) = match intent {
-        Intent::Submit { key, agent, .. } if child => {
+        Intent::Submit {
+            key, agent, steer, ..
+        } if child || *steer => {
             anyhow::ensure!(key == &session.boot_id && agent == focused, "Agent changed");
             return Ok(Some((agent.clone(), observe(session, agent).await?, false)));
         }
@@ -107,14 +125,16 @@ pub(crate) async fn observe_receipt(
 }
 
 pub async fn wait_for_input(events: alan_shell::Tail, id: &str) -> Option<UiInputStatus> {
-    wait_for_receipt(events, id, false).await
+    wait_for_receipt(events, id, false)
+        .await
+        .map(|(status, _)| status)
 }
 
 pub(crate) async fn wait_for_receipt(
     mut events: alan_shell::Tail,
     id: &str,
     partial: bool,
-) -> Option<UiInputStatus> {
+) -> Option<(UiInputStatus, bool)> {
     let mut buffer = Vec::new();
     // Never parse a matching-looking suffix from a truncated record.
     let mut oversized = partial;
@@ -131,7 +151,7 @@ pub(crate) async fn wait_for_receipt(
                 buffer.extend_from_slice(chunk);
             }
             if chunk.ends_with(b"\n") {
-                if !oversized && let Some(status) = completion(&buffer, id) {
+                if !oversized && let Some(status) = receipt(&buffer, id) {
                     break 'stream Some(status);
                 }
                 oversized = false;
@@ -459,6 +479,26 @@ pub(crate) fn status(store: Store) -> impl IntoElement {
         },
     )
 }
+#[test]
+fn only_unconsumed_steering_is_recoverable() {
+    let result = |ids: Vec<String>, reason: &str| {
+        let event = UiEvent::InputCompleted {
+            submission_ids: ids,
+            status: UiInputStatus::Failed,
+            error: Some(reason.into()),
+        };
+        receipt(&serde_json::to_vec(&event).unwrap(), "mine").map(|(_, missed)| missed)
+    };
+    let late = alan_agent_protocol::STEER_AFTER_TURN;
+    assert_eq!(result(vec!["mine".into()], late), Some(true));
+    assert_eq!(result(vec!["other".into()], late), None);
+    assert_eq!(
+        result(vec!["mine".into(), "turn".into()], late),
+        Some(false)
+    );
+    assert_eq!(result(vec!["mine".into()], "turn failed"), Some(false));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

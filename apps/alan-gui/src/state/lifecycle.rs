@@ -23,7 +23,7 @@ impl Store {
 
     /// Launch an isolated `alan host serve` child process for `project_dir`.
     pub fn open_project(&self, project_dir: PathBuf, mode: LaunchMode, posture: Posture) {
-        self.spawn_project_host(project_dir, mode, posture, Vec::new(), None, false);
+        self.spawn_project_host(project_dir, mode, posture, Vec::new(), None, None);
     }
 
     pub(crate) fn spawn_project_host(
@@ -33,7 +33,7 @@ impl Store {
         posture: Posture,
         mounts: Vec<MountChip>,
         draft: Option<(u64, bool)>,
-        open_diff: bool,
+        after_attach: Option<fn(Store, String)>,
     ) {
         let scratchpad = draft.is_some_and(|(_, temporary)| temporary);
         if self.quitting.get_untracked() {
@@ -136,15 +136,15 @@ impl Store {
                             );
                         });
                     }
-                    let diff_boot = open_diff.then(|| host.candidate.status.boot_id.clone());
+                    let boot = host.candidate.status.boot_id.clone();
                     store.attach_managed_with_options(
                         host,
                         mode == LaunchMode::Ephemeral,
                         scratchpad,
                         focus,
                     );
-                    if let Some(boot) = diff_boot {
-                        store.open_tile(crate::desktop::Target::Diff(boot), false);
+                    if let Some(open) = after_attach {
+                        open(store, boot);
                     }
                     if mode != LaunchMode::Ephemeral {
                         store.refresh_projects();

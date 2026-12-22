@@ -27,7 +27,7 @@ impl Store {
             self.default_posture.get_untracked(),
             mounts,
             None,
-            false,
+            None,
         );
         Ok(())
     }

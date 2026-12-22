@@ -716,7 +716,7 @@ fn spawn_with_prepared_runtime_environment(
                         }
                     ) && !state.machine.is_turn_active()
                     {
-                        let reason = "Steer requires active generation-capable work; input excluded without execution.";
+                        let reason = alan_agent_protocol::STEER_WITHOUT_TURN;
                         queues
                             .fail_accepted_input(
                                 &submission,

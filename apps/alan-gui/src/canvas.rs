@@ -723,7 +723,15 @@ fn lost_banner(store: Store) -> View {
 }
 
 fn notice_banner(store: Store) -> View {
-    let notice = computed(move || store.with_focused(|i| i.snap.notice.clone()).flatten());
+    let notice = computed(move || {
+        store
+            .with_focused(|i| i.snap.notice.clone())
+            .flatten()
+            .filter(|n| {
+                !crate::submissions::missed_steer(&n.message)
+                    || store.missed_steer_preview().is_none()
+            })
+    });
     let is_error = move || notice.with(|n| n.as_ref().is_some_and(|n| n.is_error));
     let accent = move || {
         if is_error() {

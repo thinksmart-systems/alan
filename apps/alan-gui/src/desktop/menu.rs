@@ -26,7 +26,7 @@ pub(crate) fn menu(store: Store, name: &'static str) -> View {
         Environment::Home => None,
     };
     let new_title = project.map_or_else(|| "New chat".into(), |name| format!("New chat in {name}"));
-    let file = matches!(store.active_target(),Some(Target::Namespace(k)) if d.pages.with(|m|m.get(&k).is_some_and(namespace::Page::is_file)));
+    let file = matches!(store.active_target(),Some(Target::Namespace(k)) if d.pages.with(|m|m.get(&k).is_some_and(namespace::Page::can_reference)));
     let list = column()
         .gap(px(0.))
         .w(px(252.))
@@ -108,7 +108,7 @@ pub(super) fn selection(store: Store) -> View {
     let file = move || match store.active_target() {
         Some(Target::Namespace(key)) => store.desktop.pages.with(|m| {
             m.get(&key)
-                .filter(|p| p.is_file())
+                .filter(|p| p.can_reference())
                 .map(namespace::Page::selected_lines)
         }),
         _ => None,

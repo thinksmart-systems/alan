@@ -191,7 +191,10 @@ impl Store {
     }
 
     pub(super) fn browse_from(&self, from: Option<u64>, key: String, path: String) {
-        if !instance(*self, &key).is_some_and(|i| i.link == Link::Live) {
+        // A newly opened project's catalog read queues behind its Attach intent.
+        if !instance(*self, &key)
+            .is_some_and(|i| i.link == Link::Live || (path == HISTORY && i.link == Link::Attaching))
+        {
             self.toast
                 .set(Some(("Connect to a running instance first".into(), false)));
             return;
@@ -216,6 +219,19 @@ impl Store {
         self.open_tile(Target::Namespace(key.clone()), false);
         self.send(Intent::Namespace { key, path, seq });
     }
+    pub(crate) fn browse_location(&self, key: &str, path: &str, line: usize) {
+        if self.focus.get_untracked().as_deref() != Some(key)
+            || !instance(*self, key).is_some_and(|i| i.link == Link::Live)
+        {
+            return;
+        }
+        self.browse(key.to_owned(), path.to_owned());
+        self.desktop.pages.update(|pages| {
+            if let Some(page) = pages.get_mut(key) {
+                page.lines = Some((line, line));
+            }
+        });
+    }
     pub(crate) fn browse_active(&self, path: &str) {
         self.desktop.menu.set(None);
         if let Some(key) = self.focus.get_untracked() {
@@ -232,6 +248,12 @@ impl Store {
             if let Some(p) = pages.get_mut(&key)
                 && seq == p.seq
             {
+                if let Some((n, _)) = p.lines
+                    && !matches!(&page, PageContent::Error(_))
+                    && !matches!(&page, PageContent::File(f) if n <= f.content.lines().count())
+                {
+                    p.lines = None;
+                }
                 p.content = page;
             }
         });
@@ -385,8 +407,9 @@ fn inspect_agent(store: Store, key: String, path: String) -> View {
 }
 
 impl Page {
-    pub(super) fn is_file(&self) -> bool {
+    pub(super) fn can_reference(&self) -> bool {
         matches!(self.content, PageContent::File(_))
+            || (self.lines.is_some() && matches!(self.content, PageContent::Error(_)))
     }
     pub(super) fn selected_lines(&self) -> Option<String> {
         let (a, b) = self.lines?;
@@ -419,6 +442,10 @@ fn file_preview(store: Store, key: String, seq: u64, f: FsPreview) -> View {
             .with(|m| m.get(&key).and_then(|p| p.lines))
     };
     let mut body = column().py(px(10.)).gap(px(0.));
+    let initial = store
+        .desktop
+        .pages
+        .with_untracked(|m| m.get(&k).and_then(|p| p.lines.map(|(a, _)| a)));
     let select = move |n: usize, extend: bool| {
         store.desktop.pages.update(|m| {
             if let Some(p) = m.get_mut(&k)
@@ -441,8 +468,14 @@ fn file_preview(store: Store, key: String, seq: u64, f: FsPreview) -> View {
         let read = lines.clone();
         let selected = move || read().is_some_and(|(a, b)| (a.min(b)..=a.max(b)).contains(&n));
         let number_selected = selected.clone();
+        let mut line_row = row();
+        if initial == Some(n) {
+            let anchor = element_ref();
+            line_row = line_row.element_ref(&anchor);
+            effect(move || anchor.reveal(nsh_core::RevealOptions::default()));
+        }
         body = body.child(
-            row()
+            line_row
                 .items_start()
                 .pr(px(12.))
                 .bg(move || {
@@ -548,6 +581,9 @@ pub(super) fn render(store: Store, id: u64, key: String) -> View {
                 }));
             let main = match p.content {
                 PageContent::Loading => column().p(px(18.)).child(small("Reading…")),
+                PageContent::Error(_) if p.lines.is_some() => column().p(px(18.)).gap(px(6.))
+                    .child(body("Preview unavailable in this window"))
+                    .child(small("Ask Alan adds only the reported path and line to a draft. Access is checked again for the selected chat.")),
                 PageContent::Error(e) => column().p(px(18.)).child(body(e).text_color(ink::danger)),
                 PageContent::File(f) => file_preview(store, key, p.seq, f),
                 PageContent::Directory(entries) => {

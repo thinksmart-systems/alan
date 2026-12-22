@@ -676,6 +676,7 @@ impl Store {
                 agent,
                 id,
                 status,
+                missed_steer,
             } => {
                 let mut attached = false;
                 self.edit(&key, |i| {
@@ -683,6 +684,10 @@ impl Store {
                     i.writes.retain(|w| w.id != id || w.agent != agent);
                 });
                 if !attached {
+                    return;
+                }
+                if let Some(body) = missed_steer {
+                    self.park_missed_steer(key, agent, body);
                     return;
                 }
                 let ok = status == alan_agent_protocol::UiInputStatus::Completed;

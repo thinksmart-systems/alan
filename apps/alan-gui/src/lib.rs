@@ -201,7 +201,8 @@ pub fn App() -> impl IntoElement {
             Posture::Governed,
             vec![],
             None,
-            open_diff,
+            open_diff
+                .then_some(|s: Store, boot| s.open_tile(crate::desktop::Target::Diff(boot), false)),
         );
     } else if open_diff {
         store.show_diff();

@@ -232,7 +232,7 @@ impl Store {
             self.default_posture.get_untracked(),
             vec![],
             Some((id, temporary)),
-            false,
+            None,
         );
         Ok(())
     }
@@ -288,16 +288,6 @@ pub(super) fn engraving(tint: fn() -> Hsla) -> View {
     }
 }
 
-pub(super) fn resting(name: impl Fn() -> String + 'static) -> View {
-    column()
-        .items_center()
-        .pt(px(146.))
-        .gap(px(10.))
-        .child(accent_glyph("M2 19V5h7l2 2h11v12z"))
-        .child(title(name).truncate())
-        .child(small("Open conversation  ↗"))
-}
-
 pub(super) fn draft_preview(draft: impl Fn() -> String + Copy + 'static) -> View {
     view().child(when(
         move || !draft().is_empty(),
@@ -318,28 +308,6 @@ pub(super) fn draft_preview(draft: impl Fn() -> String + Copy + 'static) -> View
                 )
         },
     ))
-}
-
-pub(super) fn background(store: Store, id: Id) -> View {
-    let d = store.desktop;
-    column()
-        .flex_1()
-        .cursor_pointer()
-        .on_press(move || store.activate(id))
-        .child(resting(move || {
-            match d.board.with(|b| b.tile(id).map(|t| t.target.clone())) {
-                Some(Target::Blank(e)) if e != Environment::Home => label(store, &e),
-                _ => "New conversation".into(),
-            }
-        }))
-        .child(view().flex_1())
-        .child(draft_preview(move || {
-            d.blank_text.with(|m| {
-                m.get(&id)
-                    .map(|s| crate::state::preview(s, 80))
-                    .unwrap_or_default()
-            })
-        }))
 }
 
 pub(crate) fn empty_conversation() -> View {
@@ -426,15 +394,6 @@ pub(super) fn render(store: Store, id: Id) -> View {
             }
         }
     };
-    on_key_with(
-        "mod+enter",
-        KeyOptions {
-            when: When::Always,
-            over_focused: OverFocused::Always,
-            ..Default::default()
-        },
-        move |_| submit(),
-    );
     let width = move || d.board.with(|b| b.tile(id).map_or(0., |t| b.width(t) - 2.));
     let height = signal(640f32);
     // Window height less the system bar, tag, gutters and Dock.
@@ -442,6 +401,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
         move || height.get() + crate::BAR + 36. + 2. + 2. * d.board.with(|b| b.gap()) + 44.;
     let plate_width = move || (window_height() * 0.17).min(174.);
     let title_size = move || (width() * 0.035).clamp(23., ts::HERO);
+    const PROMPT: &str = "Describe a task, or type ! for a command…";
     let editor = element_ref();
     let history_boot = move || match env() {
         Environment::Boot(key)
@@ -522,6 +482,11 @@ pub(super) fn render(store: Store, id: Id) -> View {
         .flex_1()
         .min_h(px(0.))
         .gap(px(0.))
+        .on_press(move || {
+            if !d.board.with_untracked(|b| b.active == Some(id)) {
+                store.activate(id);
+            }
+        })
         .on_layout(move |bounds: &Bounds<Points>| {
             let h = bounds.size.height.0;
             if h > 0. && (height.get_untracked() - h).abs() > 0.5 {
@@ -578,31 +543,71 @@ pub(super) fn render(store: Store, id: Id) -> View {
         ))
         .child(crate::canvas::reading(
             composer_frame()
-                .child(when(active, move || {
-                    composer_text().child(
-                        input()
-                            .multiline(true)
-                            .auto_focus(true)
-                            .element_ref(&editor)
-                            .submit_behavior(SubmitBehavior::Submit)
-                            .placeholder("Describe a task, or type ! for a command…")
-                            .h(px(40.))
-                            .font_family(move || draft_font(&draft()))
-                            .text_size(px(ts::READING))
-                            .text_color(ink::text)
-                            .value(draft)
-                            .on_change(move |s: &str| {
-                                d.blank_text.update(|m| {
-                                    m.insert(id, s.to_owned());
+                .child(
+                    when(active, move || {
+                        on_key_with(
+                            "mod+enter",
+                            KeyOptions {
+                                when: When::Always,
+                                over_focused: OverFocused::Always,
+                                ..Default::default()
+                            },
+                            move |_| submit(),
+                        );
+                        composer_text().child(
+                            input()
+                                .multiline(true)
+                                .placeholder(PROMPT)
+                                .h(px(40.))
+                                .font_family(move || draft_font(&draft()))
+                                .text_size(px(ts::READING))
+                                .text_color(ink::text)
+                                .value(draft)
+                                .auto_focus(true)
+                                .element_ref(&editor)
+                                .submit_behavior(SubmitBehavior::Submit)
+                                .on_change(move |s: &str| {
+                                    d.blank_text.update(|m| {
+                                        m.insert(id, s.to_owned());
+                                    })
                                 })
-                            })
-                            .on_submit(move |_: &str| submit()),
-                    )
-                }))
-                .child(when(
-                    move || starting,
-                    || view().h(px(62.)).p(px(14.)).child(small("Starting Alan…")),
-                ))
+                                .on_submit(move |_: &str| submit()),
+                        )
+                    })
+                    .otherwise(move || {
+                        if starting {
+                            view().h(px(62.)).p(px(14.)).child(small("Starting Alan…"))
+                        } else {
+                            composer_text().child(
+                                view()
+                                    .h(px(40.))
+                                    .overflow_hidden()
+                                    .on_press(move || store.activate(id))
+                                    .child(
+                                        text(move || {
+                                            let value = draft();
+                                            if value.is_empty() {
+                                                PROMPT.to_string()
+                                            } else {
+                                                value
+                                            }
+                                        })
+                                        .font_family(move || draft_font(&draft()))
+                                        .text_size(px(ts::READING))
+                                        .text_color(
+                                            move || {
+                                                if draft().is_empty() {
+                                                    ink::muted()
+                                                } else {
+                                                    ink::text()
+                                                }
+                                            },
+                                        ),
+                                    ),
+                            )
+                        }
+                    }),
+                )
                 .child(
                     composer_tools()
                         .child(project_tool(
@@ -681,6 +686,14 @@ mod tests {
             });
             store.open_tile(Target::Settings, false);
             let settings = d.board.get().active.expect("connection settings");
+            assert_eq!(
+                store.ask_from_view(id),
+                Err("Select this view before sending".into())
+            );
+            assert_eq!(d.board.get().active, Some(settings));
+            store.activate(id);
+            assert_eq!(d.blank_text.get()[&id], "!pwd");
+            store.activate(settings);
             store.dismiss(settings, true);
             assert_eq!(d.board.get().active, Some(id));
             store.set_draft_project(id, "project".into());
