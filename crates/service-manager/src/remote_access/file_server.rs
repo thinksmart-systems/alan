@@ -48,6 +48,7 @@ struct FidState {
 pub(crate) struct RemoteBootstrapFileServer {
     service: Arc<RemoteAccessService>,
     peer: Option<RemotePeerProvenance>,
+    admission_gen: u64,
     fids: Mutex<HashMap<Fid, FidState>>,
 }
 
@@ -55,12 +56,23 @@ impl RemoteBootstrapFileServer {
     pub(crate) fn new(
         service: Arc<RemoteAccessService>,
         peer: Option<RemotePeerProvenance>,
+        admission_gen: u64,
     ) -> Self {
         Self {
             service,
             peer,
+            admission_gen,
             fids: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn ensure_admitted(&self) -> Result<(), ErrorCode> {
+        if let Some(peer) = &self.peer
+            && self.service.peer_revocation_gen(&peer.peer_id) != self.admission_gen
+        {
+            return Err(ErrorCode::NoAccess);
+        }
+        Ok(())
     }
 
     fn caller_peer_id(&self) -> Option<&str> {
@@ -313,6 +325,7 @@ fn qid_for(node: &Node) -> Qid {
 #[async_trait]
 impl FileServer for RemoteBootstrapFileServer {
     async fn walk(&self, fid: Fid, newfid: Fid, names: &[String]) -> Result<Qid, ErrorCode> {
+        self.ensure_admitted()?;
         let mut node = {
             let fids = self.fids.lock().await;
             if newfid == Fid::ROOT || fids.contains_key(&newfid) {
@@ -348,6 +361,7 @@ impl FileServer for RemoteBootstrapFileServer {
     }
 
     async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
+        self.ensure_admitted()?;
         let node = self.node_of(fid).await?;
         let allowed = match &node {
             Node::BootstrapRequest(_) => mode == OpenMode::Write,
@@ -363,7 +377,7 @@ impl FileServer for RemoteBootstrapFileServer {
         let clone_name = if node == Node::NewClone {
             Some(
                 self.service
-                    .allocate_bootstrap(self.effective_peer())
+                    .allocate_bootstrap(self.effective_peer(), self.admission_gen)
                     .await?,
             )
         } else {
@@ -383,6 +397,7 @@ impl FileServer for RemoteBootstrapFileServer {
     }
 
     async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
+        self.ensure_admitted()?;
         let (node, clone_name, cached_handoff) = if fid == Fid::ROOT {
             (Node::Root, None, None)
         } else {
@@ -426,6 +441,7 @@ impl FileServer for RemoteBootstrapFileServer {
     }
 
     async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
+        self.ensure_admitted()?;
         let mut fids = self.fids.lock().await;
         let state = fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
         if !is_writable(&state.node) || state.mode != Some(OpenMode::Write) {
@@ -478,8 +494,62 @@ impl FileServer for RemoteBootstrapFileServer {
             .remove(&fid)
             .ok_or(ErrorCode::NotFound)?;
         if state.mode == Some(OpenMode::Write) {
+            self.ensure_admitted()?;
             self.commit_write(&state.node, &state.write_buf).await?;
         }
         Ok(())
+    }
+}
+
+#[async_trait]
+impl FileServer for RemoteAccessService {
+    async fn walk(&self, fid: Fid, newfid: Fid, names: &[String]) -> Result<Qid, ErrorCode> {
+        self.local_inspection_server()
+            .await?
+            .walk(fid, newfid, names)
+            .await
+    }
+
+    async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
+        self.local_inspection_server().await?.open(fid, mode).await
+    }
+
+    async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
+        self.local_inspection_server()
+            .await?
+            .read(fid, offset, count)
+            .await
+    }
+
+    async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
+        self.local_inspection_server()
+            .await?
+            .write(fid, offset, data)
+            .await
+    }
+
+    async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
+        self.local_inspection_server().await?.stat(fid).await
+    }
+
+    async fn create(
+        &self,
+        fid: Fid,
+        newfid: Fid,
+        name: &str,
+        kind: FileKind,
+    ) -> Result<Qid, ErrorCode> {
+        self.local_inspection_server()
+            .await?
+            .create(fid, newfid, name, kind)
+            .await
+    }
+
+    async fn remove(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.local_inspection_server().await?.remove(fid).await
+    }
+
+    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.local_inspection_server().await?.clunk(fid).await
     }
 }

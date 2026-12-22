@@ -24,12 +24,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use alan_agentfs::{AgentActorView, AgentRootFs};
-use alan_ap::{
-    ErrorCode, Fid, FileKind, FileServer, InProcessTransport, Offset, OpenMode, Qid, Stat,
-    WireError, export_file_server,
-};
+use alan_ap::{ErrorCode, FileServer, InProcessTransport, WireError, export_file_server};
 use alan_kernel::{Access, Credentials, LiveNamespace, MountFs, Pid, ProcFs, ProcessRunner};
-use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use tokio::io::{AsyncBufRead, AsyncWrite};
 use tokio::sync::{Mutex, watch};
@@ -74,6 +70,7 @@ impl BootstrapPhase {
 
 pub(crate) struct BootstrapEntry {
     pub(crate) peer: RemotePeerProvenance,
+    pub(crate) admission_gen: u64,
     pub(crate) phase: BootstrapPhase,
     pub(crate) phase_tx: watch::Sender<BootstrapPhase>,
     pub(crate) lease_id: Option<String>,
@@ -132,6 +129,7 @@ pub struct RemoteAccessService {
     login_namespace: LiveNamespace,
     command_runner: Arc<dyn ProcessRunner>,
     config: RemoteAccessConfig,
+    peer_revocation_gen: StdMutex<BTreeMap<String, u64>>,
     pub(crate) state: Mutex<RemoteAccessState>,
     local_view: Mutex<Option<Arc<RemoteBootstrapFileServer>>>,
 }
@@ -179,6 +177,7 @@ impl RemoteAccessService {
             login_namespace,
             command_runner,
             config,
+            peer_revocation_gen: StdMutex::new(BTreeMap::new()),
             state: Mutex::new(RemoteAccessState {
                 service_pid: None,
                 next_bootstrap_id: 1,
@@ -206,13 +205,37 @@ impl RemoteAccessService {
         self.state.lock().await.revocation_hook = Some(hook);
     }
 
+    pub(crate) fn peer_revocation_gen(&self, peer_id: &str) -> u64 {
+        self.peer_revocation_gen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(peer_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn bump_peer_revocation_gen(&self, peer_id: &str) -> u64 {
+        let mut map = self
+            .peer_revocation_gen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = map.entry(peer_id.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
     /// Return a peer-scoped `aP` [`FileServer`] view of `/srv/remote-access`
     /// for an authenticated byte transport to export via [`export_file_server`].
     pub fn bootstrap_server_for_peer(
         self: &Arc<Self>,
         peer: RemotePeerProvenance,
     ) -> Arc<dyn FileServer> {
-        Arc::new(RemoteBootstrapFileServer::new(Arc::clone(self), Some(peer)))
+        let admission_gen = self.peer_revocation_gen(&peer.peer_id);
+        Arc::new(RemoteBootstrapFileServer::new(
+            Arc::clone(self),
+            Some(peer),
+            admission_gen,
+        ))
     }
 
     /// Bind an authenticated peer to an active lease's Remote Entry Process
@@ -374,6 +397,7 @@ impl RemoteAccessService {
     pub async fn revoke_peer_checked(&self, peer_id: &str) -> Result<RevocationReport, ErrorCode> {
         let (cancelled_bootstraps, revoked_leases, pids_to_kill, lease_guards, hook) = {
             let mut state = self.state.lock().await;
+            self.bump_peer_revocation_gen(peer_id);
             let mut cancelled_bootstraps = Vec::new();
             let mut revoked_leases = Vec::new();
             let mut pids_to_kill = Vec::new();
@@ -588,8 +612,12 @@ impl RemoteAccessService {
     pub(crate) async fn allocate_bootstrap(
         &self,
         peer: RemotePeerProvenance,
+        admission_gen: u64,
     ) -> Result<String, ErrorCode> {
         let mut state = self.state.lock().await;
+        if self.peer_revocation_gen(&peer.peer_id) != admission_gen {
+            return Err(ErrorCode::NoAccess);
+        }
         if state.service_pid.is_none() {
             return Err(ErrorCode::Io);
         }
@@ -600,6 +628,7 @@ impl RemoteAccessService {
             id.clone(),
             BootstrapEntry {
                 peer,
+                admission_gen,
                 phase: BootstrapPhase::Pending,
                 phase_tx,
                 lease_id: None,
@@ -615,7 +644,7 @@ impl RemoteAccessService {
         caller_peer_id: Option<&str>,
         request: RemoteBootstrapRequest,
     ) -> Result<(), ErrorCode> {
-        let (service_pid, peer, ttl, user) = {
+        let (service_pid, peer, admission_gen, ttl, user) = {
             let mut state = self.state.lock().await;
             let service_pid = state.service_pid.ok_or(ErrorCode::Io)?;
             let entry = state
@@ -625,6 +654,11 @@ impl RemoteAccessService {
             if let Some(expected) = caller_peer_id
                 && entry.peer.peer_id != expected
             {
+                return Err(ErrorCode::NoAccess);
+            }
+            if self.peer_revocation_gen(&entry.peer.peer_id) != entry.admission_gen {
+                entry.phase = BootstrapPhase::Cancelled;
+                let _ = entry.phase_tx.send_replace(BootstrapPhase::Cancelled);
                 return Err(ErrorCode::NoAccess);
             }
             if entry.phase != BootstrapPhase::Pending {
@@ -641,7 +675,13 @@ impl RemoteAccessService {
                 .user
                 .filter(|name| !name.trim().is_empty())
                 .unwrap_or_else(|| self.config.default_user.clone());
-            (service_pid, entry.peer.clone(), ttl, user)
+            (
+                service_pid,
+                entry.peer.clone(),
+                entry.admission_gen,
+                ttl,
+                user,
+            )
         };
 
         let lease_id = {
@@ -743,7 +783,13 @@ impl RemoteAccessService {
 
         let cancelled_during_prepare = {
             let mut state = self.state.lock().await;
-            if let Some(entry) = state.bootstraps.get_mut(bootstrap_id) {
+            if self.peer_revocation_gen(&peer.peer_id) != admission_gen {
+                if let Some(entry) = state.bootstraps.get_mut(bootstrap_id) {
+                    entry.phase = BootstrapPhase::Cancelled;
+                    let _ = entry.phase_tx.send_replace(BootstrapPhase::Cancelled);
+                }
+                true
+            } else if let Some(entry) = state.bootstraps.get_mut(bootstrap_id) {
                 if entry.phase != BootstrapPhase::Preparing {
                     true
                 } else {
@@ -882,7 +928,9 @@ impl RemoteAccessService {
         Ok(())
     }
 
-    async fn local_inspection_server(&self) -> Result<Arc<RemoteBootstrapFileServer>, ErrorCode> {
+    pub(crate) async fn local_inspection_server(
+        &self,
+    ) -> Result<Arc<RemoteBootstrapFileServer>, ErrorCode> {
         let guard = self.local_view.lock().await;
         guard.clone().ok_or(ErrorCode::Io)
     }
@@ -894,60 +942,8 @@ impl RemoteAccessService {
             *guard = Some(Arc::new(RemoteBootstrapFileServer::new(
                 Arc::clone(self),
                 None,
+                0,
             )));
         }
-    }
-}
-
-#[async_trait]
-impl FileServer for RemoteAccessService {
-    async fn walk(&self, fid: Fid, newfid: Fid, names: &[String]) -> Result<Qid, ErrorCode> {
-        self.local_inspection_server()
-            .await?
-            .walk(fid, newfid, names)
-            .await
-    }
-
-    async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
-        self.local_inspection_server().await?.open(fid, mode).await
-    }
-
-    async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
-        self.local_inspection_server()
-            .await?
-            .read(fid, offset, count)
-            .await
-    }
-
-    async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
-        self.local_inspection_server()
-            .await?
-            .write(fid, offset, data)
-            .await
-    }
-
-    async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
-        self.local_inspection_server().await?.stat(fid).await
-    }
-
-    async fn create(
-        &self,
-        fid: Fid,
-        newfid: Fid,
-        name: &str,
-        kind: FileKind,
-    ) -> Result<Qid, ErrorCode> {
-        self.local_inspection_server()
-            .await?
-            .create(fid, newfid, name, kind)
-            .await
-    }
-
-    async fn remove(&self, fid: Fid) -> Result<(), ErrorCode> {
-        self.local_inspection_server().await?.remove(fid).await
-    }
-
-    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
-        self.local_inspection_server().await?.clunk(fid).await
     }
 }
