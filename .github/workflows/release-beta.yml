@@ -26,9 +26,11 @@ on:
 permissions:
   contents: write
 
+# Share one release pipeline concurrency group with Stable Release so concurrent
+# pushes and tags queue cleanly instead of starving macOS runner quota.
 concurrency:
-  group: release-beta-main
-  cancel-in-progress: true
+  group: release-pipeline
+  cancel-in-progress: false
 
 jobs:
   prepare:
