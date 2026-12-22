@@ -65,7 +65,6 @@ mod turn_support;
 mod ui_surfaces;
 mod virtual_tool;
 mod virtual_tools;
-pub mod workstream_handoff;
 pub mod write_isolation;
 
 pub use async_workstreams::{
@@ -160,13 +159,6 @@ pub use transition::{
     NamespaceEvaluationFailure, NamespaceEvaluationUncertainty, NamespaceRuntimeEnvironment,
     NamespaceToolActionOutput, NamespaceTurnOutput, NamespaceTurnRuntime,
     NamespaceTurnRuntimeConfig,
-};
-pub use workstream_handoff::{
-    MAX_HANDOFF_HOPS, ROUTE_DEAD_LETTER_PORT, ROUTE_HANDOFF_VERSION, ROUTE_LOOP_GUARD_RULE,
-    ROUTE_MOUNT_PATH, ROUTE_ROOT_PORT, RouteHandoffKind, RouteHandoffMessage, RouteStreamCursor,
-    RoutedRouteRecord, WorkstreamRouteRuleSpec, default_workstream_route_rules,
-    ensure_workstream_route_rules, ensure_workstream_route_rules_at, read_route_audit_log,
-    read_route_audit_log_at, send_handoff_message, send_handoff_message_at,
 };
 pub use write_isolation::{
     IsolatedWorkspaceAllocation, IsolatedWorkspaceBacking, IsolatedWorkspaceRequest,
