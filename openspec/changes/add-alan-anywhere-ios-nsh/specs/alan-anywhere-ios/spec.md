@@ -1,0 +1,49 @@
+## ADDED Requirements
+
+### Requirement: Native nsh iOS companion operates strictly over remote aP with isolated platform hooks
+`apps/alan-ios` SHALL run on `nsh` (`nsh-ui-sdk`) with an embedded pure-Rust
+Iroh + `alan-ap` client and no private database or non-`aP` semantic API. All
+iOS integrations (APNs, Keychain/biometrics, QR camera, voice, lifecycle) SHALL
+stay isolated in `platform_ios`, suspending transport on background and
+reattaching `leases/` on foreground without replay.
+
+#### Scenario: Foreground return recovers live Workstream state without replay
+- **WHEN** `alan-ios` is backgrounded by iOS and reopened later within the lease window
+- **THEN** `platform_ios` triggers Iroh reconnection and `leases/` reattachment over `/srv/remote-access`
+- **AND** active Workstream streams resume from caller-held offsets without replaying prior turns or commands
+
+### Requirement: Biometric-confirmed paired mobile device holds Owner Human Yield authority
+A paired `alan-ios` device backed by a hardware-protected Keychain Ed25519 key
+and explicit `owner_mobile` authorization in the host allowlist SHALL be
+permitted to resolve ADR-0071 human-only Yields (approvals and Host Mount
+grants) after local FaceID/TouchID confirmation. Automated external delegates
+SHALL remain barred from human-only Yields.
+
+#### Scenario: Approving a human-only Yield from iPhone requires biometric confirmation
+- **WHEN** the user taps Approve on a blocking Host Mount or approval Yield card in `alan-ios`
+- **THEN** `alan-ios` prompts for FaceID/TouchID confirmation before committing `requests/<id>/response` over `aP`
+- **AND** cancelling biometric confirmation leaves the Yield pending with no write sent to the host
+
+### Requirement: Zero-account stateless APNs wake bridge delivers content-free Yield alerts
+When a host with a paired `alan-ios` device encounters a blocking Yield or
+ADR-0070 Proposal, it SHALL send a minimal, content-free wake signal through a
+stateless APNs wake bridge using only the per-pair APNs device token and wake
+secret exchanged during QR pairing. The wake bridge SHALL store no user
+accounts or conversation state and SHALL receive no plaintext prompts, diffs,
+or repository paths.
+
+#### Scenario: Backgrounded iPhone wakes on Yield and fetches evidence end-to-end over aP
+- **WHEN** a Workstream on the host Mac enters a blocking Yield while the paired iPhone is locked
+- **THEN** the host dispatches a content-free wake signal via the stateless APNs bridge to wake the iPhone
+- **AND** tapping the notification opens `alan-ios` to that Yield and loads full diff/evidence directly from the Mac over encrypted Iroh `aP`
+
+### Requirement: Mobile HITE workflows support Yield triage, Workstream steering, and voice/text Quick Capture
+`alan-ios` SHALL present three primary mobile workflows backed by `aP`: Yield
+triage cards with evidence previews, active Workstream status with Guidance and
+Interrupt/Takeover actions, and Quick Capture allowing voice or text task
+dispatch into Personal or a chosen authorized project Workstream.
+
+#### Scenario: User dispatches a voice task from iPhone into a project Workstream
+- **WHEN** the user dictates a task in Quick Capture, selects an authorized project Workstream, and submits
+- **THEN** `alan-ios` writes the structured input to the target Agent's `io/input` over `aP`
+- **AND** the task executes inside that Workstream's existing sandbox and Host Mount Grants without broadening authority

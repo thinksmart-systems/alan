@@ -118,6 +118,14 @@ the current map. Offline replay of a known repair can inform design during
 Phases 7–8. Production delivery follows the gates above and requires its own
 OpenSpec approval. No deferred phase is reactivated by this decision.
 
+### Single-instance host and Alan Anywhere
+
+[ADR-0072](0072-single-instance-host-and-alan-anywhere.md) sets the direction
+for consolidating local execution onto one canonical `alan9` instance per
+user/channel (with attach-first external control) and delivering zero-account
+remote `aP` access over Iroh and an `nsh` iOS companion (M1–M3). Each milestone
+requires its own OpenSpec change and verification evidence.
+
 ### Deferred work
 
 These proposals describe possible future scope. None is a prerequisite for
