@@ -182,6 +182,47 @@ pub fn open_session_sync(
     })
 }
 
+/// Close and release a scoped Agent Process opened via [`open_session_sync`].
+pub fn close_session_sync(candidate: &Candidate, pid: u64) -> Result<()> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream as StdUnixStream;
+
+    let req = serde_json::json!({
+        "op": "close_session",
+        "pid": pid,
+    });
+    let req_bytes = serde_json::to_vec(&req)?;
+    let sock_path = candidate.socket_path();
+    let mut stream = StdUnixStream::connect(&sock_path)
+        .with_context(|| format!("connect to canonical host socket {}", sock_path.display()))?;
+    stream.set_read_timeout(Some(CONNECT_TIMEOUT))?;
+    stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+    stream.write_all(&(req_bytes.len() as u32).to_be_bytes())?;
+    stream.write_all(&req_bytes)?;
+    stream.flush()?;
+
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf)?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    ensure!(
+        len <= MAX_LOCAL_RESPONSE_BYTES,
+        "close_session response too large"
+    );
+    let mut buf = vec![0u8; len];
+    stream.read_exact(&mut buf)?;
+    let resp: OpenSessionWireResponse =
+        serde_json::from_slice(&buf).context("decode close_session response")?;
+    if let Some(err) = resp.error {
+        bail!("{err}");
+    }
+    let resp_boot_id = resp.boot_id.context("close_session missing boot_id")?;
+    ensure!(
+        resp_boot_id == candidate.status.boot_id,
+        "close_session response belongs to another boot"
+    );
+    Ok(())
+}
+
 impl Session {
     pub(super) async fn actions(
         &self,

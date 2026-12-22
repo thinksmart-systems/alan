@@ -88,7 +88,12 @@ impl Store {
         spawn_detached(async move {
             let dir = project_dir.clone();
             let booted = blocking(
-                move || -> anyhow::Result<(Option<ManagedHost>, Candidate, String, Vec<MountChip>)> {
+                move || -> anyhow::Result<(
+                    Option<ManagedHost>,
+                    Candidate,
+                    crate::client::OpenedSession,
+                    Vec<MountChip>,
+                )> {
                     if mode != LaunchMode::Ephemeral {
                         let _ = crate::cli_bridge::bind_project_sync(&dir, None);
                     }
@@ -150,7 +155,7 @@ impl Store {
                             }
                         })
                         .collect();
-                    Ok((owned_host, candidate, opened.agent_path, actual_chips))
+                    Ok((owned_host, candidate, opened, actual_chips))
                 },
             )
             .await;
@@ -163,7 +168,9 @@ impl Store {
                 store.finish_blank(id, None, None);
             }
             match booted {
-                Ok(Ok((owned_host, candidate, agent_path, resolved_chips))) => {
+                Ok(Ok((owned_host, candidate, opened, resolved_chips))) => {
+                    let agent_path = opened.agent_path;
+                    let opened_pid = opened.pid;
                     if !resolved_chips.is_empty() {
                         store.pending_start_prompts.with(|map| {
                             update_queued_mount_grants(map, &project_dir, &resolved_chips);
@@ -178,6 +185,13 @@ impl Store {
                             if owned_host.is_some() {
                                 store.drain_resources(vec![], owned_host);
                                 store.finish_shutdown();
+                            } else {
+                                spawn_detached(async move {
+                                    let _ = blocking(move || {
+                                        crate::client::close_session_sync(&candidate, opened_pid)
+                                    })
+                                    .await;
+                                });
                             }
                             return;
                         };

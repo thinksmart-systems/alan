@@ -30,7 +30,7 @@ use crate::model::{
 
 mod actions;
 pub(crate) use actions::fresh_uuid_v4;
-pub use actions::{OpenedSession, open_session_sync};
+pub use actions::{OpenedSession, close_session_sync, open_session_sync};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const ROOT_PID_PATH: &str = "/mnt/service-manager/units/root-agent/pid";
@@ -144,7 +144,18 @@ impl Session {
             .unwrap_or(0);
         let notice = parse_notice(&sh.cat(&ui("notice")).await.unwrap_or_default());
         let (mut processes, census_complete) = self.processes(&root_agent).await;
-        let (project_root, mut completed, work) = if root_known {
+        let root_pid = root_agent
+            .strip_prefix("/agent/")
+            .and_then(|s| s.parse::<u64>().ok());
+        // Independent scoped sessions (`parent_pid == None`, `agent != root_agent`)
+        // do not share the canonical Root's `/mnt/work` project catalog.
+        let belongs_to_root_tree = agent == root_agent
+            || root_pid.is_some_and(|rp| {
+                processes
+                    .iter()
+                    .any(|p| p.agent_path == agent && p.parent_pid == Some(rp))
+            });
+        let (project_root, mut completed, work) = if root_known && belongs_to_root_tree {
             self.project_work(&root_agent, &mut processes).await
         } else {
             Default::default()

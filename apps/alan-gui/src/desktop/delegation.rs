@@ -115,7 +115,15 @@ fn current(store: Store) -> Option<(crate::work::ProjectRoot, String)> {
         return None;
     }
     let target = i.snap.project_root.as_ref()?;
-    if target.boot_id != i.key() || format!("/agent/{}", target.root_pid) != i.snap.root_agent {
+    let belongs_to_root_tree = i.agent_path() == i.snap.root_agent
+        || i.snap
+            .processes
+            .iter()
+            .any(|p| p.agent_path == i.agent_path() && p.parent_pid == Some(target.root_pid));
+    if target.boot_id != i.key()
+        || format!("/agent/{}", target.root_pid) != i.snap.root_agent
+        || !belongs_to_root_tree
+    {
         return None;
     }
     Some((
@@ -413,6 +421,43 @@ mod tests {
         });
         harness
             .with_agent(move |_| assert_eq!(selection.get_untracked().unwrap().0.project_key, "a"));
+    }
+    #[test]
+    fn scoped_peer_never_inherits_canonical_roots_project_binding() {
+        use crate::agent_bridge::tests::mock_live_instance;
+        use nsh_ui_sdk::AgentCoreHarness;
+        let (mut harness, store) = AgentCoreHarness::mount_with(|| {
+            let store = super::Store::new();
+            store.focus.set(Some("canonical".into()));
+            let mut inst = mock_live_instance("canonical", "/agent/8", "/agent/21");
+            inst.snap.project_root = Some(ProjectRoot {
+                boot_id: "canonical".into(),
+                project_key: "root-proj".into(),
+                root_pid: 8,
+                root_rollout_id: None,
+            });
+            inst.snap.processes = vec![
+                crate::model::ProcessNode {
+                    pid: 8,
+                    agent_path: "/agent/8".into(),
+                    parent_pid: None,
+                    title: "Root".into(),
+                    status: "running".into(),
+                },
+                crate::model::ProcessNode {
+                    pid: 21,
+                    agent_path: "/agent/21".into(),
+                    parent_pid: None,
+                    title: "Scoped".into(),
+                    status: "running".into(),
+                },
+            ];
+            store.instances.set(vec![inst]);
+            (super::view(), store)
+        });
+        harness.with_agent(move |_| {
+            assert!(super::current(store).is_none());
+        });
     }
     #[test]
     fn lost_creation_ack_reopens_the_original_request_until_admission() {
