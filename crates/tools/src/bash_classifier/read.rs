@@ -623,7 +623,7 @@ fn is_sed_address_print_script(token: &str) -> bool {
 }
 
 fn is_sed_substitute_script(token: &str) -> bool {
-    let script = token.trim_matches(|ch| ch == '\'' || ch == '"');
+    let script = strip_matching_outer_quotes(token);
     let mut chars = script.chars();
     if chars.next() != Some('s') {
         return false;
@@ -639,6 +639,9 @@ fn is_sed_substitute_script(token: &str) -> bool {
     let mut tail_start = None;
 
     for (idx, ch) in body.char_indices() {
+        if matches!(ch, '\n' | '\r') {
+            return false;
+        }
         if escaped {
             escaped = false;
             continue;
@@ -659,6 +662,7 @@ fn is_sed_substitute_script(token: &str) -> bool {
     let Some(tail_index) = tail_start else {
         return false;
     };
-    let tail = body[tail_index..].trim();
-    !tail.contains('w') && !tail.contains('e')
+    let tail = &body[tail_index..];
+    tail.chars()
+        .all(|ch| matches!(ch, 'g' | 'i' | 'I' | 'p' | 'm' | 'M') || ch.is_ascii_digit())
 }

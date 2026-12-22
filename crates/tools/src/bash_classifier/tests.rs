@@ -492,8 +492,35 @@ fn test_classify_bash_command_sed_print_is_read() {
 
 #[test]
 fn test_classify_bash_command_sed_substitute_is_read() {
-    let cap = classify_bash_command("sed 's#^./##' test_requests.py");
-    assert_eq!(cap, alan_agent_protocol::ToolCapability::Read);
+    use alan_agent_protocol::ToolCapability;
+    for cmd in [
+        "sed 's#^./##' test_requests.py",
+        "sed 's/a/b/g' input.txt",
+        "sed 's/a/b/gi' input.txt",
+        "sed 's/a/b/2p' input.txt",
+    ] {
+        assert_eq!(
+            classify_bash_command(cmd),
+            ToolCapability::Read,
+            "expected Read for `{cmd}`"
+        );
+    }
+}
+
+#[test]
+fn test_classify_bash_command_sed_substitute_unsafe_tails_are_not_read() {
+    use alan_agent_protocol::ToolCapability;
+    for cmd in [
+        "sed 's/a/b/;Wout.txt' input.txt",
+        "sed 's/a/b/W out.txt' input.txt",
+        "sed 's/a/b/;e id' input.txt",
+    ] {
+        assert_ne!(
+            classify_bash_command(cmd),
+            ToolCapability::Read,
+            "expected non-Read for `{cmd}`"
+        );
+    }
 }
 
 #[test]
