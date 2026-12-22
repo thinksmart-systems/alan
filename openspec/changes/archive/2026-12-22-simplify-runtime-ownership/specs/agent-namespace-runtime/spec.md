@@ -18,3 +18,13 @@ Alan SHALL preserve unfinished Tool requests across budget waits, distinguish da
 #### Scenario: Adapter failure or missing grant
 - **WHEN** a permanent failure mentions transport terms or a shell is present without the required service
 - **THEN** those words do not authorize retries or satisfy the service requirement
+
+#### Scenario: Non-secret MCP configuration
+- **WHEN** a manifest declares a tokenizer setting or a max token count
+- **THEN** the name alone does not trigger token credential rejection
+- **AND** credential headers, credential variables and Host control variables remain restricted
+
+#### Scenario: Bind a directory before continuing a budget pause
+- **WHEN** a user explicitly selects an authorized directory while the only pending decision is the current task budget wait
+- **THEN** the selection takes effect without approving the extension or dispatching any work
+- **AND** running work and unrelated pending approvals still block directory changes
