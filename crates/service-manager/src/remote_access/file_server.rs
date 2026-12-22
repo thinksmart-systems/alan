@@ -5,10 +5,17 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use alan_agentfs::{AgentActorView, AgentRootFs, AgentRootView};
 use alan_ap::{ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, Qid, Stat};
+use alan_kernel::Pid;
 use async_trait::async_trait;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
+use super::agent_guard::{
+    MAX_BUFFERED_INPUT_BYTES, SubmittedWorkSet, TrackedSurface, check_proc_write_allowed,
+    ensure_tracked_input_payload, extract_machine_ctl_submission_id, is_write_intent,
+    normalize_walk_path, target_agent_prefix, tracked_surface,
+};
 use super::{RemoteAccessService, RemoteBootstrapRequest, RemotePeerProvenance};
 
 const MAX_WRITE_BYTES: usize = 16 * 1024;
@@ -43,6 +50,8 @@ struct FidState {
     clone_name: Option<String>,
     handoff_bytes: Option<Vec<u8>>,
     write_buf: Vec<u8>,
+    forwarded_path: Vec<String>,
+    tracked_surface: Option<TrackedSurface>,
 }
 
 enum RootMode {
@@ -53,11 +62,24 @@ enum RootMode {
     LeaseContext {
         lease_id: String,
     },
+    LeaseAgent {
+        inner: Arc<AgentRootView>,
+        submitted_work: SubmittedWorkSet,
+        commit_gate: Arc<Mutex<()>>,
+        revoked: watch::Receiver<bool>,
+    },
+    LeaseProc {
+        inner: Arc<dyn FileServer>,
+        entry_pid: Pid,
+        revoked: watch::Receiver<bool>,
+    },
 }
 
-/// Peer-scoped (or local-inspection when `peer` is `None`) `FileServer` view of
-/// `/srv/remote-access`, or a read-only `/mnt/remote` provenance projection for
-/// one lease.
+/// Unified `FileServer` owned by [`RemoteAccessService`] serving:
+/// - `/srv/remote-access` (peer-scoped bootstrap or local inspection),
+/// - `/mnt/remote` (read-only lineage-local provenance),
+/// - lease-scoped `/agent` (submission-ID tracking & revocation fail-closed),
+/// - lease-scoped `/proc` (lineage write confinement & revocation fail-closed).
 pub(crate) struct RemoteBootstrapFileServer {
     service: Arc<RemoteAccessService>,
     mode: RootMode,
@@ -91,36 +113,89 @@ impl RemoteBootstrapFileServer {
         })
     }
 
+    pub(crate) fn for_lease_agent(
+        service: Arc<RemoteAccessService>,
+        agent_root: &Arc<AgentRootFs>,
+        submitted_work: SubmittedWorkSet,
+        commit_gate: Arc<Mutex<()>>,
+        revoked: watch::Receiver<bool>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            service,
+            mode: RootMode::LeaseAgent {
+                inner: agent_root.actor_view(AgentActorView::Client),
+                submitted_work,
+                commit_gate,
+                revoked,
+            },
+            fids: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub(crate) fn for_lease_proc(
+        service: Arc<RemoteAccessService>,
+        inner: Arc<dyn FileServer>,
+        entry_pid: Pid,
+        revoked: watch::Receiver<bool>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            service,
+            mode: RootMode::LeaseProc {
+                inner,
+                entry_pid,
+                revoked,
+            },
+            fids: Mutex::new(HashMap::new()),
+        })
+    }
+
     fn root_node(&self) -> Node {
         match &self.mode {
-            RootMode::Bootstrap { .. } => Node::Root,
             RootMode::LeaseContext { .. } => Node::LeaseContextRoot,
+            _ => Node::Root,
         }
     }
 
-    fn ensure_admitted(&self) -> Result<(), ErrorCode> {
-        if let RootMode::Bootstrap {
-            peer: Some(peer),
-            admission_gen,
-        } = &self.mode
-            && self.service.peer_revocation_gen(&peer.peer_id) != *admission_gen
-        {
-            return Err(ErrorCode::NoAccess);
+    async fn forwarded_path_of(&self, fid: Fid) -> Vec<String> {
+        if fid == Fid::ROOT {
+            return Vec::new();
         }
-        Ok(())
+        self.fids
+            .lock()
+            .await
+            .get(&fid)
+            .map(|state| state.forwarded_path.clone())
+            .unwrap_or_default()
+    }
+
+    fn ensure_admitted(&self) -> Result<(), ErrorCode> {
+        match &self.mode {
+            RootMode::Bootstrap {
+                peer: Some(peer),
+                admission_gen,
+            } if self.service.peer_revocation_gen(&peer.peer_id) != *admission_gen => {
+                Err(ErrorCode::NoAccess)
+            }
+            RootMode::LeaseAgent { revoked, .. } | RootMode::LeaseProc { revoked, .. }
+                if *revoked.borrow() =>
+            {
+                Err(ErrorCode::NoAccess)
+            }
+            _ => Ok(()),
+        }
     }
 
     fn caller_peer_id(&self) -> Option<&str> {
         match &self.mode {
             RootMode::Bootstrap { peer, .. } => peer.as_ref().map(|p| p.peer_id.as_str()),
-            RootMode::LeaseContext { .. } => None,
+            _ => None,
         }
     }
 
     fn admission_gen(&self) -> u64 {
         match &self.mode {
             RootMode::Bootstrap { admission_gen, .. } => *admission_gen,
-            RootMode::LeaseContext { .. } => 0,
+            _ => 0,
         }
     }
 
@@ -398,6 +473,43 @@ fn qid_for(node: &Node) -> Qid {
 impl FileServer for RemoteBootstrapFileServer {
     async fn walk(&self, fid: Fid, newfid: Fid, names: &[String]) -> Result<Qid, ErrorCode> {
         self.ensure_admitted()?;
+        match &self.mode {
+            RootMode::LeaseAgent { inner, .. } => {
+                let qid = inner.walk(fid, newfid, names).await?;
+                let path = normalize_walk_path(self.forwarded_path_of(fid).await, names);
+                self.fids.lock().await.insert(
+                    newfid,
+                    FidState {
+                        node: Node::Root,
+                        mode: None,
+                        clone_name: None,
+                        handoff_bytes: None,
+                        write_buf: Vec::new(),
+                        forwarded_path: path,
+                        tracked_surface: None,
+                    },
+                );
+                return Ok(qid);
+            }
+            RootMode::LeaseProc { inner, .. } => {
+                let qid = inner.walk(fid, newfid, names).await?;
+                let path = normalize_walk_path(self.forwarded_path_of(fid).await, names);
+                self.fids.lock().await.insert(
+                    newfid,
+                    FidState {
+                        node: Node::Root,
+                        mode: None,
+                        clone_name: None,
+                        handoff_bytes: None,
+                        write_buf: Vec::new(),
+                        forwarded_path: path,
+                        tracked_surface: None,
+                    },
+                );
+                return Ok(qid);
+            }
+            RootMode::Bootstrap { .. } | RootMode::LeaseContext { .. } => {}
+        }
         let mut node = {
             let fids = self.fids.lock().await;
             if newfid == Fid::ROOT || fids.contains_key(&newfid) {
@@ -427,6 +539,8 @@ impl FileServer for RemoteBootstrapFileServer {
                 clone_name: None,
                 handoff_bytes: None,
                 write_buf: Vec::new(),
+                forwarded_path: Vec::new(),
+                tracked_surface: None,
             },
         );
         Ok(qid)
@@ -434,6 +548,30 @@ impl FileServer for RemoteBootstrapFileServer {
 
     async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
         self.ensure_admitted()?;
+        match &self.mode {
+            RootMode::LeaseAgent { inner, .. } => {
+                let qid = inner.open(fid, mode).await?;
+                if is_write_intent(mode) {
+                    let mut fids = self.fids.lock().await;
+                    if let Some(state) = fids.get_mut(&fid)
+                        && let Some(surface) = tracked_surface(&state.forwarded_path)
+                    {
+                        state.tracked_surface = Some(surface);
+                    }
+                }
+                return Ok(qid);
+            }
+            RootMode::LeaseProc {
+                inner, entry_pid, ..
+            } => {
+                if is_write_intent(mode) {
+                    let path = self.forwarded_path_of(fid).await;
+                    check_proc_write_allowed(inner.as_ref(), *entry_pid, &path).await?;
+                }
+                return inner.open(fid, mode).await;
+            }
+            RootMode::Bootstrap { .. } | RootMode::LeaseContext { .. } => {}
+        }
         let node = self.node_of(fid).await?;
         let allowed = match &node {
             Node::BootstrapRequest(_) => mode == OpenMode::Write,
@@ -470,6 +608,11 @@ impl FileServer for RemoteBootstrapFileServer {
 
     async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
         self.ensure_admitted()?;
+        match &self.mode {
+            RootMode::LeaseAgent { inner, .. } => return inner.read(fid, offset, count).await,
+            RootMode::LeaseProc { inner, .. } => return inner.read(fid, offset, count).await,
+            RootMode::Bootstrap { .. } | RootMode::LeaseContext { .. } => {}
+        }
         let (node, clone_name, cached_handoff) = if fid == Fid::ROOT {
             (self.root_node(), None, None)
         } else {
@@ -514,6 +657,41 @@ impl FileServer for RemoteBootstrapFileServer {
 
     async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
         self.ensure_admitted()?;
+        match &self.mode {
+            RootMode::LeaseAgent { inner, .. } => {
+                let is_buffered = {
+                    let mut fids = self.fids.lock().await;
+                    if let Some(state) = fids.get_mut(&fid)
+                        && state.tracked_surface.is_some()
+                    {
+                        let start = usize::try_from(offset).map_err(|_| ErrorCode::BadRequest)?;
+                        let end = start.checked_add(data.len()).ok_or(ErrorCode::BadRequest)?;
+                        if end > MAX_BUFFERED_INPUT_BYTES {
+                            return Err(ErrorCode::BadRequest);
+                        }
+                        if end > state.write_buf.len() {
+                            state.write_buf.resize(end, 0);
+                        }
+                        state.write_buf[start..end].copy_from_slice(data);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if is_buffered {
+                    return Ok(data.len() as u32);
+                }
+                return inner.write(fid, offset, data).await;
+            }
+            RootMode::LeaseProc {
+                inner, entry_pid, ..
+            } => {
+                let path = self.forwarded_path_of(fid).await;
+                check_proc_write_allowed(inner.as_ref(), *entry_pid, &path).await?;
+                return inner.write(fid, offset, data).await;
+            }
+            RootMode::Bootstrap { .. } | RootMode::LeaseContext { .. } => {}
+        }
         let mut fids = self.fids.lock().await;
         let state = fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
         if !is_writable(&state.node) || state.mode != Some(OpenMode::Write) {
@@ -530,6 +708,12 @@ impl FileServer for RemoteBootstrapFileServer {
     }
 
     async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
+        self.ensure_admitted()?;
+        match &self.mode {
+            RootMode::LeaseAgent { inner, .. } => return inner.stat(fid).await,
+            RootMode::LeaseProc { inner, .. } => return inner.stat(fid).await,
+            RootMode::Bootstrap { .. } | RootMode::LeaseContext { .. } => {}
+        }
         let node = self.node_of(fid).await?;
         let length = self.bytes_for(&node, None).await?.len() as u64;
         Ok(Stat {
@@ -543,19 +727,118 @@ impl FileServer for RemoteBootstrapFileServer {
 
     async fn create(
         &self,
-        _fid: Fid,
-        _newfid: Fid,
-        _name: &str,
-        _kind: FileKind,
+        fid: Fid,
+        newfid: Fid,
+        name: &str,
+        kind: FileKind,
     ) -> Result<Qid, ErrorCode> {
-        Err(ErrorCode::Unsupported)
+        self.ensure_admitted()?;
+        match &self.mode {
+            RootMode::LeaseAgent { inner, .. } => {
+                let qid = inner.create(fid, newfid, name, kind).await?;
+                let mut path = self.forwarded_path_of(fid).await;
+                path.push(name.to_string());
+                self.fids.lock().await.insert(
+                    newfid,
+                    FidState {
+                        node: Node::Root,
+                        mode: None,
+                        clone_name: None,
+                        handoff_bytes: None,
+                        write_buf: Vec::new(),
+                        forwarded_path: path,
+                        tracked_surface: None,
+                    },
+                );
+                Ok(qid)
+            }
+            RootMode::LeaseProc {
+                inner, entry_pid, ..
+            } => {
+                let mut path = self.forwarded_path_of(fid).await;
+                path.push(name.to_string());
+                check_proc_write_allowed(inner.as_ref(), *entry_pid, &path).await?;
+                let qid = inner.create(fid, newfid, name, kind).await?;
+                self.fids.lock().await.insert(
+                    newfid,
+                    FidState {
+                        node: Node::Root,
+                        mode: None,
+                        clone_name: None,
+                        handoff_bytes: None,
+                        write_buf: Vec::new(),
+                        forwarded_path: path,
+                        tracked_surface: None,
+                    },
+                );
+                Ok(qid)
+            }
+            RootMode::Bootstrap { .. } | RootMode::LeaseContext { .. } => {
+                Err(ErrorCode::Unsupported)
+            }
+        }
     }
 
-    async fn remove(&self, _fid: Fid) -> Result<(), ErrorCode> {
-        Err(ErrorCode::Unsupported)
+    async fn remove(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.ensure_admitted()?;
+        match &self.mode {
+            RootMode::LeaseAgent { inner, .. } => inner.remove(fid).await,
+            RootMode::LeaseProc {
+                inner, entry_pid, ..
+            } => {
+                let path = self.forwarded_path_of(fid).await;
+                check_proc_write_allowed(inner.as_ref(), *entry_pid, &path).await?;
+                inner.remove(fid).await
+            }
+            RootMode::Bootstrap { .. } | RootMode::LeaseContext { .. } => {
+                Err(ErrorCode::Unsupported)
+            }
+        }
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        match &self.mode {
+            RootMode::LeaseAgent {
+                inner,
+                submitted_work,
+                commit_gate,
+                ..
+            } => {
+                let state = self.fids.lock().await.remove(&fid);
+                if let Some(state) = state
+                    && let Some(surface) = state.tracked_surface
+                    && !state.write_buf.is_empty()
+                {
+                    let _commit_guard = commit_gate.lock().await;
+                    if self.ensure_admitted().is_err() {
+                        let _ = inner.clunk(fid).await;
+                        return Err(ErrorCode::NoAccess);
+                    }
+                    let (payload, submission_id) = match surface {
+                        TrackedSurface::IoInput => ensure_tracked_input_payload(&state.write_buf)?,
+                        TrackedSurface::MachineCtl => {
+                            let id = extract_machine_ctl_submission_id(&state.write_buf)?;
+                            (state.write_buf.clone(), id)
+                        }
+                    };
+                    if let (Some(target_prefix), Some(id)) =
+                        (target_agent_prefix(&state.forwarded_path), submission_id)
+                    {
+                        submitted_work
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert((target_prefix, id));
+                    }
+                    inner.write(fid, 0, &payload).await?;
+                }
+                return inner.clunk(fid).await;
+            }
+            RootMode::LeaseProc { inner, .. } => {
+                self.fids.lock().await.remove(&fid);
+                return inner.clunk(fid).await;
+            }
+            RootMode::Bootstrap { .. } | RootMode::LeaseContext { .. } => {}
+        }
         if fid == Fid::ROOT {
             return Ok(());
         }

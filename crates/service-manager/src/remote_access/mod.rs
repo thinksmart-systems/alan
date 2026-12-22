@@ -33,9 +33,7 @@ use tokio::time::Instant;
 
 use crate::{process_runner::SystemProcessRunner, process_spawn::spawn_process};
 
-use agent_guard::{
-    LeaseScopedProcFs, LeaseTrackedAgentView, SubmittedWorkSet, cancel_submitted_work,
-};
+use agent_guard::{SubmittedWorkSet, cancel_submitted_work};
 use file_server::RemoteBootstrapFileServer;
 
 /// Executable path for the Service-Manager-started Remote Access Service.
@@ -688,7 +686,8 @@ impl RemoteAccessService {
         let commit_gate = Arc::new(Mutex::new(()));
         let namespace = LiveNamespace::new(self.login_namespace.snapshot().child());
         if let Some(agent_root) = &self.agent_root {
-            let tracked = LeaseTrackedAgentView::new(
+            let tracked = RemoteBootstrapFileServer::for_lease_agent(
+                Arc::clone(self),
                 agent_root,
                 Arc::clone(&submitted_work),
                 Arc::clone(&commit_gate),
@@ -739,7 +738,8 @@ impl RemoteAccessService {
             .procfs
             .clone()
             .with_runner(Arc::clone(&self.command_runner));
-        let scoped_procfs = LeaseScopedProcFs::new(
+        let scoped_procfs = RemoteBootstrapFileServer::for_lease_proc(
+            Arc::clone(self),
             Arc::new(command_procfs.for_live_spawner(
                 Some(entry_pid),
                 namespace.clone(),

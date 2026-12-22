@@ -1,68 +1,58 @@
-//! Lease-scoped `/agent` and `/proc` guards that:
+//! Lease-scoped `/agent` and `/proc` guard helpers used inline by
+//! [`super::file_server::RemoteBootstrapFileServer`]:
 //! 1. Track exact `submission_id`s submitted through a Remote Attachment Lease
 //!    (via `/agent/<target>/io/input`, nested `children/<pid>/io/input`, and
 //!    `owner-work-v1` commands on `machine/ctl`, including `ctl-v1` envelopes)
 //!    and cancel ONLY those lease-owned submissions via
 //!    `queue-v1 interrupt <submission_id>` on revocation or expiry.
-//! 2. Prevent bypassing `/agent` submission tracking via direct writes to
-//!    `/proc/<pid>/io/input` or `/proc/<pid>/ctl` outside the leased lineage.
+//! 2. Reject direct writes to `/proc/<pid>/...` (including `io/input`,
+//!    `io/output`, and `ctl`) outside the leased lineage fail-closed.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use alan_agent_engine::{InputIntent, InputMode, UserInputRecord};
-use alan_agentfs::{AgentActorView, AgentRootFs, AgentRootView};
-use alan_ap::{ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, Qid, Stat};
+use alan_agentfs::{AgentActorView, AgentRootFs};
+use alan_ap::{ErrorCode, Fid, FileServer, OpenMode};
 use alan_kernel::Pid;
-use async_trait::async_trait;
-use tokio::sync::watch;
 
 pub(crate) type SubmittedWorkKey = (Vec<String>, String);
 pub(crate) type SubmittedWorkSet = Arc<StdMutex<BTreeSet<SubmittedWorkKey>>>;
 
+pub(crate) const MAX_BUFFERED_INPUT_BYTES: usize = 4 * 1024 * 1024;
 const INPUT_V1_MAGIC: &[u8] = b"alan-input-v1\n";
-const MAX_BUFFERED_INPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LINEAGE_DEPTH: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TrackedSurface {
+pub(crate) enum TrackedSurface {
     IoInput,
     MachineCtl,
 }
 
-#[derive(Clone, Debug)]
-struct FidMeta {
-    path: Vec<String>,
-    tracked_buf: Option<(TrackedSurface, Vec<u8>)>,
-}
-
-impl FidMeta {
-    fn tracked_surface(&self) -> Option<TrackedSurface> {
-        let len = self.path.len();
-        if len < 3 {
-            return None;
-        }
-        match (self.path[len - 2].as_str(), self.path[len - 1].as_str()) {
-            ("io", "input") => Some(TrackedSurface::IoInput),
-            ("machine", "ctl") => Some(TrackedSurface::MachineCtl),
-            _ => None,
-        }
+pub(crate) fn tracked_surface(path: &[String]) -> Option<TrackedSurface> {
+    let len = path.len();
+    if len < 3 {
+        return None;
     }
-
-    fn target_agent_prefix(&self) -> Option<Vec<String>> {
-        self.tracked_surface()
-            .map(|_| self.path[..self.path.len() - 2].to_vec())
+    match (path[len - 2].as_str(), path[len - 1].as_str()) {
+        ("io", "input") => Some(TrackedSurface::IoInput),
+        ("machine", "ctl") => Some(TrackedSurface::MachineCtl),
+        _ => None,
     }
 }
 
-fn is_write_intent(mode: OpenMode) -> bool {
+pub(crate) fn target_agent_prefix(path: &[String]) -> Option<Vec<String>> {
+    tracked_surface(path).map(|_| path[..path.len() - 2].to_vec())
+}
+
+pub(crate) fn is_write_intent(mode: OpenMode) -> bool {
     matches!(
         mode,
         OpenMode::Write | OpenMode::ReadWrite | OpenMode::WriteExclusive
     )
 }
 
-fn normalize_walk_path(mut path: Vec<String>, names: &[String]) -> Vec<String> {
+pub(crate) fn normalize_walk_path(mut path: Vec<String>, names: &[String]) -> Vec<String> {
     for segment in names {
         match segment.as_str() {
             "" | "." => {}
@@ -75,7 +65,9 @@ fn normalize_walk_path(mut path: Vec<String>, names: &[String]) -> Vec<String> {
     path
 }
 
-fn ensure_tracked_input_payload(raw: &[u8]) -> Result<(Vec<u8>, Option<String>), ErrorCode> {
+pub(crate) fn ensure_tracked_input_payload(
+    raw: &[u8],
+) -> Result<(Vec<u8>, Option<String>), ErrorCode> {
     if raw.is_empty() {
         return Ok((Vec::new(), None));
     }
@@ -96,7 +88,7 @@ fn ensure_tracked_input_payload(raw: &[u8]) -> Result<(Vec<u8>, Option<String>),
     Ok((encoded, Some(submission_id)))
 }
 
-fn extract_machine_ctl_submission_id(raw: &[u8]) -> Result<Option<String>, ErrorCode> {
+pub(crate) fn extract_machine_ctl_submission_id(raw: &[u8]) -> Result<Option<String>, ErrorCode> {
     let text = std::str::from_utf8(raw)
         .map_err(|_| ErrorCode::BadRequest)?
         .trim();
@@ -130,366 +122,56 @@ fn extract_machine_ctl_submission_id(raw: &[u8]) -> Result<Option<String>, Error
     Ok(None)
 }
 
-/// Wraps an [`AgentRootView`] for one Remote Attachment Lease so writes to any
-/// `/agent/<target>/io/input` or work-producing `machine/ctl` command record
-/// their exact UUID `submission_id`, and all operations fail closed once the
-/// lease is revoked or expired.
-pub(crate) struct LeaseTrackedAgentView {
-    inner: Arc<AgentRootView>,
-    submitted_work: SubmittedWorkSet,
-    commit_gate: Arc<tokio::sync::Mutex<()>>,
-    revoked: watch::Receiver<bool>,
-    fids: StdMutex<HashMap<Fid, FidMeta>>,
-}
-
-impl LeaseTrackedAgentView {
-    pub(crate) fn new(
-        agent_root: &Arc<AgentRootFs>,
-        submitted_work: SubmittedWorkSet,
-        commit_gate: Arc<tokio::sync::Mutex<()>>,
-        revoked: watch::Receiver<bool>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            inner: agent_root.actor_view(AgentActorView::Client),
-            submitted_work,
-            commit_gate,
-            revoked,
-            fids: StdMutex::new(HashMap::new()),
-        })
-    }
-
-    fn is_revoked(&self) -> bool {
-        *self.revoked.borrow()
-    }
-
-    fn path_of(&self, fid: Fid) -> Vec<String> {
-        if fid == Fid::ROOT {
-            return Vec::new();
+async fn is_in_leased_lineage(inner: &dyn FileServer, entry_pid: Pid, target_pid: u64) -> bool {
+    let entry = entry_pid.as_u64();
+    let mut cursor = target_pid;
+    for _ in 0..MAX_LINEAGE_DEPTH {
+        if cursor == entry {
+            return true;
         }
-        self.fids
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&fid)
-            .map(|meta| meta.path.clone())
-            .unwrap_or_default()
-    }
-}
-
-#[async_trait]
-impl FileServer for LeaseTrackedAgentView {
-    async fn walk(&self, fid: Fid, newfid: Fid, names: &[String]) -> Result<Qid, ErrorCode> {
-        if self.is_revoked() {
-            return Err(ErrorCode::NoAccess);
+        let fid = Fid::fresh();
+        let path = vec![cursor.to_string(), "parent".to_string()];
+        if inner.walk(Fid::ROOT, fid, &path).await.is_err() {
+            return false;
         }
-        let qid = self.inner.walk(fid, newfid, names).await?;
-        let path = normalize_walk_path(self.path_of(fid), names);
-        self.fids.lock().unwrap_or_else(|p| p.into_inner()).insert(
-            newfid,
-            FidMeta {
-                path,
-                tracked_buf: None,
-            },
-        );
-        Ok(qid)
-    }
-
-    async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
-        if self.is_revoked() {
-            return Err(ErrorCode::NoAccess);
-        }
-        let qid = self.inner.open(fid, mode).await?;
-        if is_write_intent(mode) {
-            let mut fids = self.fids.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(meta) = fids.get_mut(&fid)
-                && let Some(surface) = meta.tracked_surface()
-            {
-                meta.tracked_buf = Some((surface, Vec::new()));
-            }
-        }
-        Ok(qid)
-    }
-
-    async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
-        if self.is_revoked() {
-            return Err(ErrorCode::NoAccess);
-        }
-        self.inner.read(fid, offset, count).await
-    }
-
-    async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
-        if self.is_revoked() {
-            return Err(ErrorCode::NoAccess);
-        }
-        let is_buffered = {
-            let mut fids = self.fids.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(meta) = fids.get_mut(&fid)
-                && let Some((_, buf)) = meta.tracked_buf.as_mut()
-            {
-                let start = usize::try_from(offset).map_err(|_| ErrorCode::BadRequest)?;
-                let end = start.checked_add(data.len()).ok_or(ErrorCode::BadRequest)?;
-                if end > MAX_BUFFERED_INPUT_BYTES {
-                    return Err(ErrorCode::BadRequest);
-                }
-                if end > buf.len() {
-                    buf.resize(end, 0);
-                }
-                buf[start..end].copy_from_slice(data);
-                true
-            } else {
-                false
-            }
+        let parent = if inner.open(fid, OpenMode::Read).await.is_ok() {
+            inner
+                .read(fid, 0, 64)
+                .await
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+        } else {
+            None
         };
-        if is_buffered {
-            return Ok(data.len() as u32);
+        let _ = inner.clunk(fid).await;
+        let Some(next) = parent else {
+            return false;
+        };
+        if next == cursor {
+            return false;
         }
-        self.inner.write(fid, offset, data).await
+        cursor = next;
     }
-
-    async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
-        if self.is_revoked() {
-            return Err(ErrorCode::NoAccess);
-        }
-        self.inner.stat(fid).await
-    }
-
-    async fn create(
-        &self,
-        fid: Fid,
-        newfid: Fid,
-        name: &str,
-        kind: FileKind,
-    ) -> Result<Qid, ErrorCode> {
-        if self.is_revoked() {
-            return Err(ErrorCode::NoAccess);
-        }
-        let qid = self.inner.create(fid, newfid, name, kind).await?;
-        let mut path = self.path_of(fid);
-        path.push(name.to_string());
-        self.fids.lock().unwrap_or_else(|p| p.into_inner()).insert(
-            newfid,
-            FidMeta {
-                path,
-                tracked_buf: None,
-            },
-        );
-        Ok(qid)
-    }
-
-    async fn remove(&self, fid: Fid) -> Result<(), ErrorCode> {
-        if self.is_revoked() {
-            return Err(ErrorCode::NoAccess);
-        }
-        self.inner.remove(fid).await
-    }
-
-    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
-        let meta = self
-            .fids
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&fid);
-        if let Some(meta) = meta
-            && let Some((surface, ref buf)) = meta.tracked_buf
-            && !buf.is_empty()
-        {
-            let _commit_guard = self.commit_gate.lock().await;
-            if self.is_revoked() {
-                let _ = self.inner.clunk(fid).await;
-                return Err(ErrorCode::NoAccess);
-            }
-            let (payload, submission_id) = match surface {
-                TrackedSurface::IoInput => ensure_tracked_input_payload(buf)?,
-                TrackedSurface::MachineCtl => {
-                    let id = extract_machine_ctl_submission_id(buf)?;
-                    (buf.clone(), id)
-                }
-            };
-            if let (Some(target_prefix), Some(id)) = (meta.target_agent_prefix(), submission_id) {
-                self.submitted_work
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert((target_prefix, id));
-            }
-            self.inner.write(fid, 0, &payload).await?;
-            return self.inner.clunk(fid).await;
-        }
-        self.inner.clunk(fid).await
-    }
+    false
 }
 
-/// Wraps a Remote Entry Process's `/proc` mount so direct writes to
-/// `/proc/<pid>/io/input` or `/proc/<pid>/ctl` outside the leased lineage are
-/// rejected fail-closed (preventing bypass of [`LeaseTrackedAgentView`]).
-pub(crate) struct LeaseScopedProcFs {
-    inner: Arc<dyn FileServer>,
+/// Fail-closed check ensuring any write/mutation under `/proc/<pid>/...`
+/// (including `io/input`, `io/output`, and `ctl`) targets a process inside
+/// `entry_pid`'s leased lineage.
+pub(crate) async fn check_proc_write_allowed(
+    inner: &dyn FileServer,
     entry_pid: Pid,
-    revoked: watch::Receiver<bool>,
-    fids: StdMutex<HashMap<Fid, Vec<String>>>,
-}
-
-impl LeaseScopedProcFs {
-    pub(crate) fn new(
-        inner: Arc<dyn FileServer>,
-        entry_pid: Pid,
-        revoked: watch::Receiver<bool>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            inner,
-            entry_pid,
-            revoked,
-            fids: StdMutex::new(HashMap::new()),
-        })
+    path: &[String],
+) -> Result<(), ErrorCode> {
+    if let Some(first) = path.first()
+        && first != "self"
+        && let Ok(pid) = first.parse::<u64>()
+        && !is_in_leased_lineage(inner, entry_pid, pid).await
+    {
+        return Err(ErrorCode::NoAccess);
     }
-
-    fn is_revoked(&self) -> bool {
-        *self.revoked.borrow()
-    }
-
-    fn path_of(&self, fid: Fid) -> Vec<String> {
-        if fid == Fid::ROOT {
-            return Vec::new();
-        }
-        self.fids
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&fid)
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    async fn is_in_leased_lineage(&self, target_pid: u64) -> bool {
-        let entry = self.entry_pid.as_u64();
-        let mut cursor = target_pid;
-        for _ in 0..MAX_LINEAGE_DEPTH {
-            if cursor == entry {
-                return true;
-            }
-            let fid = Fid::fresh();
-            let path = vec![cursor.to_string(), "parent".to_string()];
-            if self.inner.walk(Fid::ROOT, fid, &path).await.is_err() {
-                return false;
-            }
-            let parent = if self.inner.open(fid, OpenMode::Read).await.is_ok() {
-                self.inner
-                    .read(fid, 0, 64)
-                    .await
-                    .ok()
-                    .and_then(|bytes| String::from_utf8(bytes).ok())
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-            } else {
-                None
-            };
-            let _ = self.inner.clunk(fid).await;
-            let Some(next) = parent else {
-                return false;
-            };
-            if next == cursor {
-                return false;
-            }
-            cursor = next;
-        }
-        false
-    }
-
-    async fn check_write_allowed(&self, fid: Fid) -> Result<(), ErrorCode> {
-        let path = self.path_of(fid);
-        let refs: Vec<&str> = path.iter().map(String::as_str).collect();
-        let target_pid = match refs.as_slice() {
-            [pid_str, "io", "input"] | [pid_str, "ctl"] if *pid_str != "self" => {
-                pid_str.parse::<u64>().ok()
-            }
-            _ => None,
-        };
-        if let Some(pid) = target_pid
-            && !self.is_in_leased_lineage(pid).await
-        {
-            return Err(ErrorCode::NoAccess);
-        }
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl FileServer for LeaseScopedProcFs {
-    async fn walk(&self, fid: Fid, newfid: Fid, names: &[String]) -> Result<Qid, ErrorCode> {
-        if self.is_revoked() {
-            return Err(ErrorCode::NoAccess);
-        }
-        let qid = self.inner.walk(fid, newfid, names).await?;
-        let path = normalize_walk_path(self.path_of(fid), names);
-        self.fids
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(newfid, path);
-        Ok(qid)
-    }
-
-    async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
-        if self.is_revoked() {
-            return Err(ErrorCode::NoAccess);
-        }
-        if is_write_intent(mode) {
-            self.check_write_allowed(fid).await?;
-        }
-        self.inner.open(fid, mode).await
-    }
-
-    async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
-        if self.is_revoked() {
-            return Err(ErrorCode::NoAccess);
-        }
-        self.inner.read(fid, offset, count).await
-    }
-
-    async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
-        if self.is_revoked() {
-            return Err(ErrorCode::NoAccess);
-        }
-        self.check_write_allowed(fid).await?;
-        self.inner.write(fid, offset, data).await
-    }
-
-    async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
-        if self.is_revoked() {
-            return Err(ErrorCode::NoAccess);
-        }
-        self.inner.stat(fid).await
-    }
-
-    async fn create(
-        &self,
-        fid: Fid,
-        newfid: Fid,
-        name: &str,
-        kind: FileKind,
-    ) -> Result<Qid, ErrorCode> {
-        if self.is_revoked() {
-            return Err(ErrorCode::NoAccess);
-        }
-        let qid = self.inner.create(fid, newfid, name, kind).await?;
-        let mut path = self.path_of(fid);
-        path.push(name.to_string());
-        self.fids
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(newfid, path);
-        Ok(qid)
-    }
-
-    async fn remove(&self, fid: Fid) -> Result<(), ErrorCode> {
-        if self.is_revoked() {
-            return Err(ErrorCode::NoAccess);
-        }
-        self.inner.remove(fid).await
-    }
-
-    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
-        self.fids
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&fid);
-        self.inner.clunk(fid).await
-    }
+    Ok(())
 }
 
 /// Cancel ONLY the exact `submission_id`s submitted through a revoked or expired
