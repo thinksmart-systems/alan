@@ -61,12 +61,15 @@ impl HostMountService {
             "Host Mount namespace path overlaps an active Process projection"
         );
 
+        let provenance = provenance.into();
         let record = if let Some(existing) = state.grants.get_mut(&id) {
             ensure!(
                 existing.public.active
                     && existing.public.namespace_path == namespace_path
-                    && existing.public.access == access,
-                "duplicate Host Mount id `{id}`"
+                    && existing.public.access == access
+                    && existing.public.provenance == provenance
+                    && existing.git_push_scopes == git_push_scopes,
+                "Host Mount id `{id}` already exists with incompatible revision, path, access, or push scopes; revoke the existing grant first"
             );
             namespace.replace_mount(
                 &namespace_path,
@@ -86,7 +89,7 @@ impl HostMountService {
                 label,
                 namespace_path: namespace_path.clone(),
                 access,
-                provenance: provenance.into(),
+                provenance,
                 active: true,
             };
             namespace.replace_mount(&namespace_path, export.file_tree(), access.kernel());
