@@ -340,6 +340,16 @@ where
         Ok(spec) => {
             let persisted_request = request
                 .with_effective_launch_inputs(spec.launch.cwd.clone(), spec.launch.timeout_secs);
+            let tool = format!("delegate:{}", request.skill_id);
+            let action_id = super::subagent_tool::allocate_running_subagent_action(
+                &runtime.agent_files,
+                &tool,
+                &request.skill_id,
+                None,
+                None,
+                false,
+            )
+            .await?;
             let child_result = if cancel.is_cancelled() {
                 Ok(ChildRuntimeResult::cancelled_before_launch())
             } else {
@@ -348,6 +358,14 @@ where
             };
             match child_result {
                 Ok(mut child_result) => {
+                    // Settle before returning a budget pause or cancellation.
+                    let output_reference = persist_delegated_child_evidence(
+                        &runtime.agent_files,
+                        &request,
+                        &child_result,
+                        action_id.as_deref(),
+                    )
+                    .await;
                     // Remember which child request to reconnect once its
                     // ancestor extends; the child cannot observe that itself.
                     if let Some(pause) = child_result.pause.as_ref()
@@ -430,12 +448,6 @@ where
                         return Ok(VirtualToolOutcome::EndTurn);
                     }
 
-                    let output_reference = persist_delegated_child_evidence(
-                        &runtime.agent_files,
-                        &request,
-                        &child_result,
-                    )
-                    .await;
                     if let (Some(child_run_id), Some(reference)) = (
                         child_result.child_run_id.as_deref(),
                         output_reference.as_ref(),
@@ -452,6 +464,11 @@ where
                     )
                 }
                 Err(err) => {
+                    if let Some(id) = action_id {
+                        let failed = super::transition::NamespaceActionRecord::new(tool, "failed")
+                            .with_approval("not_required");
+                        let _ = runtime.agent_files.finish_action(&id, failed).await;
+                    }
                     if task_cancel.is_cancelled()
                         && check_turn_cancelled(
                             &mut *runtime.machine,

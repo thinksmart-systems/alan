@@ -7,7 +7,9 @@ mod prelaunch_ui;
 
 #[tokio::test]
 async fn test_dispatch_virtual_tool_call_invoke_delegated_skill() {
-    let mut state = create_test_transition_state();
+    let (mut state, shell) = create_namespace_transition_state_and_shell();
+    let shell = Arc::new(shell);
+    let running = Arc::clone(&shell);
     activate_test_delegated_skill(&mut state, "repo-review", "reviewer");
 
     let task = "Review PR notes in README.md. Do not access GitHub, edit files or run tests.";
@@ -40,6 +42,10 @@ async fn test_dispatch_virtual_tool_call_invoke_delegated_skill() {
         |_state, spec, _cancel, _resume| {
             let captured_spec = Arc::clone(&captured_spec_for_spawn);
             Box::pin(async move {
+                assert_eq!(
+                    read_shell_utf8(&running, "/agent/1/actions/a0/status").await,
+                    "running"
+                );
                 *captured_spec.lock().unwrap() = Some(spec);
                 Ok(ChildRuntimeResult {
                     status: ChildRuntimeStatus::Completed,
@@ -59,6 +65,14 @@ async fn test_dispatch_virtual_tool_call_invoke_delegated_skill() {
     )
     .await;
     assert!(result.is_ok());
+    assert_eq!(
+        read_shell_utf8(&shell, "/agent/1/actions/a0/status").await,
+        "completed"
+    );
+    assert_eq!(
+        read_shell_utf8(&shell, "/agent/1/actions/a0/name").await,
+        "delegate:repo-review"
+    );
     assert!(matches!(
         result.unwrap(),
         VirtualToolOutcome::Continue {

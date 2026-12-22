@@ -83,26 +83,12 @@ pub(super) async fn persist_delegated_child_evidence(
     agent_files: &NamespaceAgentFiles,
     request: &DelegatedSkillInvocationRequest,
     result: &ChildRuntimeResult,
+    running: Option<&str>,
 ) -> Option<DelegatedSkillOutputRef> {
-    persist_child_output_evidence(
-        agent_files,
-        &format!("delegate:{}", request.skill_id),
-        result,
-    )
-    .await
-}
-
-pub(super) async fn persist_child_output_evidence(
-    agent_files: &NamespaceAgentFiles,
-    action_tool: &str,
-    result: &ChildRuntimeResult,
-) -> Option<DelegatedSkillOutputRef> {
-    if result.output_text.trim().is_empty() {
-        return None;
-    }
-
     let redacted = redact_durable_evidence_text(&result.output_text);
-    if !result.requires_output_reference(redacted.text.chars().count()) {
+    let retain = !result.output_text.trim().is_empty()
+        && result.requires_output_reference(redacted.text.chars().count());
+    if running.is_none() && !retain {
         return None;
     }
     let mut result_doc = json!({
@@ -118,15 +104,24 @@ pub(super) async fn persist_child_output_evidence(
     {
         result_doc["child_agent_path"] = json!(agent_path);
     }
-    let action_id = agent_files
-        .write_action(
-            NamespaceActionRecord::new(action_tool, result.terminal_status_label())
-                .with_output(redacted.text)
-                .with_result(result_doc.to_string())
-                .with_approval("not_required"),
-        )
-        .await
-        .ok()?;
+    let mut record = NamespaceActionRecord::new(
+        format!("delegate:{}", request.skill_id),
+        result.terminal_status_label(),
+    )
+    .with_result(result_doc.to_string())
+    .with_approval("not_required");
+    if retain {
+        record = record.with_output(redacted.text);
+    }
+    let action_id = if let Some(id) = running {
+        agent_files.finish_action(id, record).await.ok()?;
+        if !retain {
+            return None;
+        }
+        id.to_owned()
+    } else {
+        agent_files.write_action(record).await.ok()?
+    };
     resolve_action_output_reference(agent_files, &action_id, result).await
 }
 

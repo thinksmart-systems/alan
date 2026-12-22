@@ -28,7 +28,7 @@ use super::super::write_isolation::WorkspaceMergeHandoff;
 use super::SubagentSpawnRequest;
 use super::batch::PreparedSubagent;
 
-pub(super) async fn allocate_running_subagent_action(
+pub(in crate::runtime) async fn allocate_running_subagent_action(
     agent_files: &NamespaceAgentFiles,
     action_tool: &str,
     label: &str,
