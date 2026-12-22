@@ -459,7 +459,7 @@ fn passive(store: Store, id: Id) -> View {
                     .gap(px(18.))
                     .child(when(
                         move || messages().is_empty() && status() == "idle",
-                        move || super::blank::resting(move || project(store, &target(store, id))),
+                        super::blank::empty_conversation,
                     ))
                     .child(when(
                         move || messages().is_empty() && status() != "idle",
@@ -500,15 +500,7 @@ fn tile(store: Store, id: Id) -> View {
         .min_h(px(0.))
         .overflow_hidden();
     if let Target::Blank(_) = target(store, id) {
-        content = content
-            .child(when(
-                move || active(store, id),
-                move || super::blank::render(store, id),
-            ))
-            .child(when(
-                move || !active(store, id),
-                move || super::blank::background(store, id),
-            ));
+        content = content.child(super::blank::render(store, id));
     } else if let Target::RestoringSlot(slot_id) = target(store, id) {
         content = content.child(crate::session_restore::render_restoring_tile(
             store, slot_id,
