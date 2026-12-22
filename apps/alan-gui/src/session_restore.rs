@@ -231,7 +231,12 @@ impl Store {
                 .unwrap_or(Posture::Governed)
                 .to_wire()
                 .to_string();
-            let rollout_id = if inst.agent_path() == agent_path {
+            // `inst.snap.history.current_rollout_id` comes from the canonical
+            // Root's `/agent/history/catalog` (`current_root_rollout`), not
+            // from an independent scoped Agent Process. Leave it `None` unless
+            // this slot actually is the Root Agent so we never pair a scoped
+            // project's draft/directory with Root's rollout evidence.
+            let rollout_id = if agent_path == inst.snap.root_agent {
                 inst.snap
                     .history
                     .as_ref()
