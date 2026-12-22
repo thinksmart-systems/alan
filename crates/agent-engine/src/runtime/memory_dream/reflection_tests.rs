@@ -4,8 +4,16 @@ use std::fs;
 use serde_json::json;
 
 use super::*;
-use crate::rollout::{MessageRecord, RolloutMessageRole};
+use crate::llm::LlmClient;
+use crate::rollout::{MessageRecord, RolloutMessageRole, RolloutRecorder};
+use crate::runtime::executable_arena::ArenaContrastRecord;
+use crate::runtime::memory_dream::{
+    DreamAnalysisPatch, DreamBudget, DreamOrganizePlan, export_finished_rollout,
+    run_memory_dream_with_client,
+};
 use crate::tape::{ContentPart, Message, ToolRequest, ToolResponse};
+use alan_llm::{GenerationResponse, MockLlmProvider};
+use tokio_util::sync::CancellationToken;
 
 fn sample_failure_rollout_items() -> Vec<RolloutItem> {
     vec![
@@ -535,61 +543,57 @@ fn deserializes_legacy_proposals_and_aggregates_dimension_experience_and_scripts
     assert!(legacy.experience.is_none());
     assert!(legacy.companion_scripts.is_empty());
 
+    let mk_s = |p: &str, c: &str| ProposedSkillScript {
+        relative_path: p.into(),
+        content: c.into(),
+    };
     let candidates = vec![
         DreamAnalyzedReflection {
             target_kind: ReflectionTargetKind::SkillPatch,
-            target_path: "skills/tm/SKILL.md".to_string(),
-            pattern_key: "check-xbrl-parse".to_string(),
-            summary: "Bundle deterministic parser helper".to_string(),
-            evidence_rollout: "rollout-1".to_string(),
-            unified_diff: Some("+- Run `scripts/parse.sh`".to_string()),
+            target_path: "skills/tm/SKILL.md".into(),
+            pattern_key: "check-xbrl-parse".into(),
+            summary: "Bundle deterministic parser helper".into(),
+            evidence_rollout: "rollout-1".into(),
+            unified_diff: Some("+- Run `scripts/parse.sh`".into()),
             dimension: Some(ReflectionDimension::Dom),
             experience: Some(TransferableExperience {
-                cue: "When parsing XBRL with key sk-1234567890abcdefghijklmnop".to_string(),
-                lesson: "Use deterministic script instead of manual extraction".to_string(),
-                evidence: "TOOL RESULT failed twice on manual parsing".to_string(),
+                cue: "When parsing XBRL with key sk-1234567890abcdefghijklmnop".into(),
+                lesson: "Use deterministic script instead of manual extraction".into(),
+                evidence: "TOOL RESULT failed twice on manual parsing".into(),
             }),
             companion_scripts: vec![
-                ProposedSkillScript {
-                    relative_path: "skills/tm/scripts/parse.sh".to_string(),
-                    content: "#!/bin/sh\necho ok sk-1234567890abcdefghijklmnop\n".to_string(),
-                },
-                // Path traversal and wrong-skill scripts must be dropped during aggregation.
-                ProposedSkillScript {
-                    relative_path: "skills/tm/scripts/../../evil.sh".to_string(),
-                    content: "rm -rf /".to_string(),
-                },
-                ProposedSkillScript {
-                    relative_path: "skills/other/scripts/wrong.sh".to_string(),
-                    content: "echo wrong".to_string(),
-                },
+                mk_s("skills/tm/scripts/parse.sh", "#!/bin/sh\necho ok\n"),
+                // Secret-bearing, traversal, and wrong-skill scripts must be dropped.
+                mk_s(
+                    "skills/tm/scripts/secret.sh",
+                    "#!/bin/sh\necho sk-1234567890abcdefghijklmnop\n",
+                ),
+                mk_s("skills/tm/scripts/../../evil.sh", "rm -rf /"),
+                mk_s("skills/other/scripts/wrong.sh", "echo wrong"),
             ],
         },
         DreamAnalyzedReflection {
             target_kind: ReflectionTargetKind::SkillPatch,
-            target_path: "skills/tm/SKILL.md".to_string(),
-            pattern_key: "check-xbrl-parse".to_string(),
-            summary: "Second occurrence".to_string(),
-            evidence_rollout: "rollout-2".to_string(),
+            target_path: "skills/tm/SKILL.md".into(),
+            pattern_key: "check-xbrl-parse".into(),
+            summary: "Second occurrence".into(),
+            evidence_rollout: "rollout-2".into(),
             unified_diff: None,
             dimension: Some(ReflectionDimension::Dom),
             experience: None,
             companion_scripts: Vec::new(),
         },
     ];
-
     let proposals = aggregate_recurring_reflections(&candidates, DEFAULT_REFLECTION_MIN_ROLLOUTS);
     assert_eq!(proposals.len(), 1);
     let p = &proposals[0];
     assert_eq!(p.dimension, Some(ReflectionDimension::Dom));
-    let exp = p.experience.as_ref().expect("experience preserved");
-    assert!(!exp.cue.contains("sk-1234567890"));
+    assert!(!p.experience.as_ref().unwrap().cue.contains("sk-1234567890"));
     assert_eq!(p.companion_scripts.len(), 1);
     assert_eq!(
         p.companion_scripts[0].relative_path,
         "skills/tm/scripts/parse.sh"
     );
-    assert!(!p.companion_scripts[0].content.contains("sk-1234567890"));
 }
 
 #[test]
@@ -879,17 +883,7 @@ fn apply_and_revert_skill_patch_with_bundled_companion_scripts() {
 
 #[tokio::test]
 async fn extracts_read_only_arena_contrast_signals_and_ignores_host_path_leaks() {
-    use crate::llm::LlmClient;
-    use crate::rollout::RolloutRecorder;
-    use crate::runtime::executable_arena::ArenaContrastRecord;
-    use crate::runtime::memory_dream::{
-        DreamAnalysisPatch, DreamBudget, DreamOrganizePlan, export_finished_rollout,
-        run_memory_dream_with_client,
-    };
-    use alan_llm::{GenerationResponse, MockLlmProvider};
-    use tokio_util::sync::CancellationToken;
-
-    let record: ArenaContrastRecord = serde_json::from_value(serde_json::json!({
+    let record: ArenaContrastRecord = serde_json::from_value(json!({
         "version": 1, "mode": "executable", "base_branch_id": "branch-base",
         "baseline_summary": "cargo test failed on borrow checker",
         "verdict": "select_candidate", "kept_base": false,
@@ -925,6 +919,13 @@ async fn extracts_read_only_arena_contrast_signals_and_ignores_host_path_leaks()
         (proposals.len(), proposals[0].dimension),
         (1, Some(ReflectionDimension::Inv))
     );
+
+    let mut other = record.clone();
+    other.baseline_summary = "XML parser dropped attributes".into();
+    other.verifier_rationale = Some("INV contender added XML schema check".into());
+    let s_other =
+        extract_arena_contrast_signals_from_text("r3", &other.to_rollout_evidence_text().unwrap());
+    assert_ne!(s_other[0].pattern_key, proposals[0].pattern_key);
 
     // Malformed / raw Host path contrast block must be silently ignored.
     let bad_block = "<!-- ALAN_ARENA_CONTRAST_RECORD_V1 -->\n{\"version\":1,\"mode\":\"executable\",\"base_branch_id\":\"b\",\"baseline_summary\":\"/Users/morris/secret/path\",\"verdict\":\"keep_base\",\"kept_base\":true,\"contenders\":[]}\n<!-- END_ALAN_ARENA_CONTRAST_RECORD_V1 -->";

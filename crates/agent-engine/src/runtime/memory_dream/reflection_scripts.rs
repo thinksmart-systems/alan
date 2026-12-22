@@ -118,13 +118,16 @@ pub(super) fn sanitize_companion_scripts_for_aggregation(
         if !seen.insert(normalized_path.clone()) {
             continue;
         }
-        let content = redact_secret_tokens(script.content.trim());
-        if content.is_empty() || content.chars().count() > MAX_COMPANION_SCRIPT_CHARS {
+        let content = script.content.trim();
+        if content.is_empty()
+            || content.chars().count() > MAX_COMPANION_SCRIPT_CHARS
+            || redact_secret_tokens(content) != content
+        {
             continue;
         }
         out.push(ProposedSkillScript {
             relative_path: normalized_path,
-            content,
+            content: content.to_string(),
         });
     }
     out
@@ -527,15 +530,20 @@ pub(super) fn preflight_companion_scripts(
             seen_rel.insert(skill_root_rel.clone()),
             "duplicate companion script path `{canonical_proposal_path}`"
         );
-        let scrubbed_content = redact_secret_tokens(script.content.trim());
+        let raw_content = script.content.trim();
         ensure!(
-            !scrubbed_content.is_empty(),
+            !raw_content.is_empty(),
             "companion script `{canonical_proposal_path}` content must not be empty"
         );
         ensure!(
-            scrubbed_content.chars().count() <= MAX_COMPANION_SCRIPT_CHARS,
+            raw_content.chars().count() <= MAX_COMPANION_SCRIPT_CHARS,
             "companion script `{canonical_proposal_path}` exceeds max length ({MAX_COMPANION_SCRIPT_CHARS} chars)"
         );
+        ensure!(
+            redact_secret_tokens(raw_content) == raw_content,
+            "companion script `{canonical_proposal_path}` contains redacted secret-like literals"
+        );
+        let scrubbed_content = raw_content.to_string();
 
         let (target_path, existed) = preflight_confined_target(skills_root, &skill_root_rel)?;
         let prior_bytes = if existed {
@@ -937,15 +945,6 @@ pub fn extract_arena_contrast_signals_from_text(
         let dim_tag = dimension
             .map(|d| d.to_string())
             .unwrap_or_else(|| "probe".to_string());
-        let role_tag = selected
-            .map(|c| normalize_pattern_key(&c.role))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| verdict_tag.to_string());
-        let pattern_key = normalize_pattern_key(&format!("arena-contrast-{dim_tag}-{role_tag}"));
-        if pattern_key.is_empty() {
-            continue;
-        }
-
         let cue = sanitize_bounded_text(&record.baseline_summary, MAX_EXPERIENCE_FIELD_CHARS);
         let lesson_raw = record
             .verifier_rationale
@@ -954,6 +953,15 @@ pub fn extract_arena_contrast_signals_from_text(
             .or_else(|| selected.and_then(|c| c.diff_summary.as_deref()))
             .unwrap_or("Retain baseline when no scoped contender improves checks.");
         let lesson = sanitize_bounded_text(lesson_raw, MAX_EXPERIENCE_FIELD_CHARS);
+        let behavior_tag: String = normalize_pattern_key(&format!("{lesson}-{cue}"))
+            .chars()
+            .take(48)
+            .collect();
+        let pattern_key =
+            normalize_pattern_key(&format!("arena-{dim_tag}-{verdict_tag}-{behavior_tag}"));
+        if pattern_key.is_empty() {
+            continue;
+        }
         let evidence_raw = selected
             .and_then(|c| c.checks_summary.as_deref())
             .map(|checks| format!("verdict={verdict_tag}; checks={checks}"))
