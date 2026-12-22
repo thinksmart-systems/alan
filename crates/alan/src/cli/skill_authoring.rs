@@ -1,3 +1,4 @@
+mod hygiene;
 mod report;
 
 use crate::cli::skill_eval::{
@@ -323,15 +324,12 @@ pub fn validate_skill_package(package_root: &Path) -> SkillPackageValidationRepo
         );
     }
 
-    if skill.metadata.effective_short_description().is_none() {
-        push_diagnostic(
-            &mut diagnostics,
-            SkillDiagnosticSeverity::Warning,
-            "missing_short_description",
-            "Skill package does not define a short description in SKILL.md metadata or compatibility metadata".to_string(),
-            Some(skill_path.clone()),
-        );
-    }
+    hygiene::validate_skill_hygiene(
+        &skill,
+        &skill_path,
+        &resolved_package_root,
+        &mut diagnostics,
+    );
 
     let exports = inspect_package_exports(&resolved_package_id, &resolved_package_root);
     child_agent_exports = exports
@@ -789,80 +787,4 @@ fn eval_command_for_hook(path: &Path) -> Result<Command> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    fn write_skill(root: &Path, frontmatter: &str) {
-        fs::create_dir_all(root).unwrap();
-        fs::write(root.join("SKILL.md"), frontmatter).unwrap();
-    }
-
-    #[test]
-    fn validate_package_reports_ambiguous_delegate_shape() {
-        let temp = TempDir::new().unwrap();
-        let package_root = temp.path().join("skill-creator");
-        write_skill(
-            &package_root,
-            r#"---
-name: Skill Creator
-description: Create skills
----
-
-Body
-"#,
-        );
-        fs::create_dir_all(package_root.join("agents/creator/persona")).unwrap();
-        fs::create_dir_all(package_root.join("agents/grader/persona")).unwrap();
-
-        let report = validate_skill_package(&package_root);
-
-        assert_eq!(report.status(), SkillValidationStatus::Invalid);
-        assert_eq!(
-            report.execution.as_deref(),
-            Some("unresolved(ambiguous_package_shape)")
-        );
-    }
-
-    #[test]
-    fn init_delegate_template_validates_cleanly() {
-        let temp = TempDir::new().unwrap();
-        let package_root = temp.path().join("repo-review");
-        let result = init_skill_package(
-            &package_root,
-            SkillTemplateKind::Delegate,
-            Some("Repo Review"),
-            Some("Review repositories when asked."),
-            Some("Review repositories"),
-            false,
-        )
-        .unwrap();
-
-        assert_eq!(result.validation.status(), SkillValidationStatus::Valid);
-        assert_eq!(
-            result.validation.execution.as_deref(),
-            Some("delegate(target=repo-review, source=same_name_skill_and_child_agent)")
-        );
-    }
-
-    #[test]
-    fn eval_without_hook_returns_no_hook_status() {
-        let temp = TempDir::new().unwrap();
-        let package_root = temp.path().join("lint");
-        write_skill(
-            &package_root,
-            r#"---
-name: Lint
-description: Run lint tasks
----
-
-Body
-"#,
-        );
-
-        let result = eval_skill_package(&package_root, None, None, false).unwrap();
-
-        assert_eq!(result.status, SkillEvalStatus::NoHook);
-        assert!(result.validation.is_valid());
-    }
-}
+mod tests;
