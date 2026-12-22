@@ -30,6 +30,7 @@ permissions:
 concurrency:
   group: release-pipeline
   cancel-in-progress: false
+  queue: max
 
 jobs:
   prepare:
