@@ -74,7 +74,6 @@ dependencies = [
  "alan-llm",
  "alan-llmfs",
  "alan-memfs",
- "alan-routefs",
  "alan-shell",
  "anyhow",
  "async-trait",
