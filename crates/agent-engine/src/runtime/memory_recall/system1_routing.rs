@@ -15,6 +15,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{DEFAULT_MEMORY_ROUTING_TIMEOUT_MS, MemoryConfig, MemoryRoutingMode};
+use crate::prompts::read_memory_for_prompt;
 use crate::redact_secret_tokens;
 use crate::runtime::system1::{
     DecisionAttempt, DecisionSuccess, remaining_duration, try_decision_with_tier2,
@@ -25,13 +26,73 @@ use crate::runtime::transition::{
 use crate::tape::{ContentPart, Message, parts_to_text};
 
 use super::candidates::{
-    RecallCandidate, collect_hybrid_recall_candidates, relative_memory_path_bare,
+    MAX_CANDIDATE_PREVIEW_CHARS, collect_hybrid_recall_candidates, relative_memory_path_bare,
 };
-use super::tokenizer::{aggregate_query_terms, truncate_chars};
+use super::tokenizer::{aggregate_query_terms, excerpt_around_match, truncate_chars};
 use super::{
-    MAX_RECALL_FILES, build_turn_recall_bundle_for_turn, is_continuity_query, is_domain_query,
-    is_identity_query, is_recent_query, render_recall_bundle_for_paths,
+    MAX_RECALL_FILES, build_turn_recall_bundle_for_turn, compute_file_recency, is_continuity_query,
+    is_domain_query, is_identity_query, is_recent_query, path_is_safe_recall_file,
+    render_recall_bundle_for_paths,
 };
+
+#[derive(Debug, Clone)]
+pub(super) struct RecallCandidate {
+    pub(super) id: String,
+    pub(super) full_path: PathBuf,
+    pub(super) relative_path: String,
+    pub(super) kind: &'static str,
+    pub(super) bm25_rank: Option<usize>,
+    pub(super) recency: u64,
+    pub(super) preview: String,
+}
+
+pub(super) fn materialize_candidates(
+    memory_dir: &Path,
+    canonical_memory_root: &Path,
+    query: &str,
+    ordered_paths: &[(PathBuf, Option<usize>)],
+) -> Vec<RecallCandidate> {
+    let mut out = Vec::with_capacity(ordered_paths.len());
+    for (path, bm25_rank) in ordered_paths {
+        if !path_is_safe_recall_file(path, canonical_memory_root) {
+            continue;
+        }
+        let Ok(content) = read_memory_for_prompt(path) else {
+            continue;
+        };
+        let scrubbed = redact_secret_tokens(&content);
+        let trimmed = scrubbed.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let relative_path = relative_memory_path_bare(memory_dir, path);
+        let recency = compute_file_recency(path, &relative_path);
+        let preview = excerpt_around_match(trimmed, query, MAX_CANDIDATE_PREVIEW_CHARS);
+        let kind = if relative_path.starts_with("topics/project-summary-") {
+            "project_summary"
+        } else if relative_path.starts_with("topics/") {
+            "topic"
+        } else if relative_path.starts_with("episodic/") {
+            "episodic"
+        } else if relative_path.starts_with("daily/") {
+            "daily"
+        } else if relative_path.starts_with("handoffs/") {
+            "handoff"
+        } else {
+            "root"
+        };
+        out.push(RecallCandidate {
+            id: format!("c{}", out.len()),
+            full_path: path.clone(),
+            relative_path,
+            kind,
+            bm25_rank: *bm25_rank,
+            recency,
+            preview,
+        });
+    }
+    out
+}
 
 /// Rollout event type recorded for every System 1 memory routing evaluation (`shadow` or `active`).
 pub(crate) const MEMORY_RECALL_DECISION_ROLLOUT_EVENT: &str = "memory_recall_decision";
@@ -111,7 +172,7 @@ pub(crate) async fn resolve_turn_recall_bundle(
         return (bundle, None);
     }
 
-    let Some((canonical_memory_root, query, baseline_paths, candidates)) =
+    let Some((canonical_memory_root, query, baseline_paths, ordered_candidate_paths)) =
         collect_hybrid_recall_candidates(
             Some(memory_dir),
             user_input,
@@ -130,6 +191,12 @@ pub(crate) async fn resolve_turn_recall_bundle(
         &query,
     );
 
+    let candidates = materialize_candidates(
+        memory_dir,
+        &canonical_memory_root,
+        &query,
+        &ordered_candidate_paths,
+    );
     if candidates.is_empty() {
         return (baseline_bundle, None);
     }
@@ -147,19 +214,51 @@ pub(crate) async fn resolve_turn_recall_bundle(
             None,
         );
     };
-    if !connection.is_bound().await {
-        return fail_open_outcome(
-            memory_config.routing_mode,
-            memory_dir,
-            &baseline_paths,
-            &candidates,
-            baseline_bundle,
-            0,
-            "system1_unbound",
-            None,
-            None,
-        );
-    }
+
+    let started = Instant::now();
+    let probe_timeout_ms = memory_config.effective_routing_timeout_ms();
+    let probe_deadline = started + Duration::from_millis(probe_timeout_ms);
+    let probe = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err("cancelled"),
+        _ = tokio::time::sleep_until(probe_deadline) => Err("timeout"),
+        res = async {
+            if !connection.is_bound().await {
+                Ok(None)
+            } else {
+                Ok(Some(connection.advertises_generation_only().await))
+            }
+        } => res,
+    };
+    let generation_only = match probe {
+        Ok(Some(generation_only)) => generation_only,
+        Ok(None) => {
+            return fail_open_outcome(
+                memory_config.routing_mode,
+                memory_dir,
+                &baseline_paths,
+                &candidates,
+                baseline_bundle,
+                started.elapsed().as_millis() as u64,
+                "system1_unbound",
+                None,
+                None,
+            );
+        }
+        Err(reason) => {
+            return fail_open_outcome(
+                memory_config.routing_mode,
+                memory_dir,
+                &baseline_paths,
+                &candidates,
+                baseline_bundle,
+                started.elapsed().as_millis() as u64,
+                reason,
+                None,
+                None,
+            );
+        }
+    };
 
     let decision_request = build_memory_routing_request(&query, &candidates, recent_messages);
     if decision_request.validate().is_err() {
@@ -169,15 +268,13 @@ pub(crate) async fn resolve_turn_recall_bundle(
             &baseline_paths,
             &candidates,
             baseline_bundle,
-            0,
+            started.elapsed().as_millis() as u64,
             "invalid_request",
             None,
             None,
         );
     }
 
-    let started = Instant::now();
-    let generation_only = connection.advertises_generation_only().await;
     let timeout_ms = effective_routing_timeout_ms_for_mode(memory_config, generation_only);
     let deadline = started + Duration::from_millis(timeout_ms);
 
@@ -296,7 +393,7 @@ fn is_trivial_acknowledgement(query: &str) -> bool {
 
 /// Construct the single-shot batch `DecisionRequest` over scrubbed user text, recent turns,
 /// and bounded Stage 1 candidate cards.
-pub(crate) fn build_memory_routing_request(
+pub(super) fn build_memory_routing_request(
     query: &str,
     candidates: &[RecallCandidate],
     recent_messages: &[Message],

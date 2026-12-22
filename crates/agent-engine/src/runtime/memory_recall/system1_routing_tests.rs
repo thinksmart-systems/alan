@@ -817,7 +817,7 @@ fn hybrid_candidate_pool_enforces_cap_preview_limit_and_symlink_boundary() {
     }
 
     let user_input = [ContentPart::text("rust routing keyword")];
-    let (_, query, _, candidates) = collect_hybrid_recall_candidates(
+    let (canonical_root, query, _, ordered_paths) = collect_hybrid_recall_candidates(
         Some(&memory_dir),
         Some(&user_input),
         None,
@@ -825,6 +825,7 @@ fn hybrid_candidate_pool_enforces_cap_preview_limit_and_symlink_boundary() {
         DEFAULT_MEMORY_ROUTING_MAX_CANDIDATES,
     )
     .expect("expected hybrid candidates");
+    let candidates = materialize_candidates(&memory_dir, &canonical_root, &query, &ordered_paths);
 
     assert_eq!(candidates.len(), DEFAULT_MEMORY_ROUTING_MAX_CANDIDATES);
     for candidate in &candidates {
@@ -859,9 +860,11 @@ fn hybrid_candidate_pool_enforces_cap_preview_limit_and_symlink_boundary() {
     assert_eq!(compute_channel_quotas(64), (22, 29, 13));
 
     // Clamping at 64 (`alan_llm::MAX_DECISION_QUESTIONS`) when configured above 64
-    let (_, clamped_query, _, clamped_candidates) =
+    let (clamped_root, clamped_query, _, clamped_paths) =
         collect_hybrid_recall_candidates(Some(&memory_dir), Some(&user_input), None, None, 100)
             .expect("expected clamped hybrid candidates");
+    let clamped_candidates =
+        materialize_candidates(&memory_dir, &clamped_root, &clamped_query, &clamped_paths);
     assert_eq!(clamped_candidates.len(), MAX_MEMORY_ROUTING_MAX_CANDIDATES);
     assert!(
         build_memory_routing_request(&clamped_query, &clamped_candidates, &[])
@@ -894,9 +897,10 @@ fn hybrid_candidate_pool_spills_over_across_channels_when_other_channels_are_spa
     }
 
     let user_input = [ContentPart::text("Follow the rule we agreed on last time")];
-    let (_, _, _, candidates) =
+    let (root, query, _, ordered_paths) =
         collect_hybrid_recall_candidates(Some(&memory_dir), Some(&user_input), None, None, 20)
             .expect("expected spillover candidates");
+    let candidates = materialize_candidates(&memory_dir, &root, &query, &ordered_paths);
     assert_eq!(candidates.len(), 20);
     let topic_count = candidates.iter().filter(|c| c.kind == "topic").count();
     let episodic_count = candidates.iter().filter(|c| c.kind == "episodic").count();

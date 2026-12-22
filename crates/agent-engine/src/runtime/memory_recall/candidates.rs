@@ -14,9 +14,9 @@ use crate::prompts::read_memory_for_prompt;
 use crate::redact_secret_tokens;
 use crate::tape::{ContentPart, parts_to_text};
 
-use super::tokenizer::{aggregate_query_terms, excerpt_around_match};
+use super::tokenizer::aggregate_query_terms;
 use super::{
-    MAX_CANDIDATE_SCAN_FILES, MAX_RECALL_FILES, ScannedDoc, collect_markdown_files,
+    MAX_CANDIDATE_SCAN_FILES, MAX_RECALL_FILES, collect_markdown_files,
     collect_markdown_files_recursive, compute_file_recency, interleave_recent_fallback_paths,
     is_bootstrapped_verbatim, is_continuity_query, is_domain_query, is_identity_query,
     is_non_stub_markdown, is_recent_query, is_temporal_only_token, load_scanned_docs,
@@ -39,18 +39,6 @@ pub(crate) fn compute_channel_quotas(max_candidates: usize) -> (usize, usize, us
     let topic = ((cap * 45 + 50) / 100).min(cap.saturating_sub(lexical));
     let recent = cap.saturating_sub(lexical + topic);
     (lexical, topic, recent)
-}
-
-/// One validated, secret-scrubbed candidate in the Stage 1 hybrid pool.
-#[derive(Debug, Clone)]
-pub(crate) struct RecallCandidate {
-    pub(crate) id: String,
-    pub(crate) full_path: PathBuf,
-    pub(crate) relative_path: String,
-    pub(crate) kind: &'static str,
-    pub(crate) bm25_rank: Option<usize>,
-    pub(crate) recency: u64,
-    pub(crate) preview: String,
 }
 
 struct StoreScanContext {
@@ -102,20 +90,22 @@ pub(crate) fn collect_baseline_recall_paths(
     Some((ctx.canonical_memory_root, ctx.query, baseline_paths))
 }
 
-/// Collect deterministic Stage 1 hybrid candidates alongside the baseline BM25 selection,
-/// returning `(canonical_memory_root, query, baseline_paths, candidates)`.
+pub(super) type CandidatePathList = Vec<(PathBuf, Option<usize>)>;
+
+/// Collect deterministic Stage 1 hybrid candidate paths alongside the baseline BM25 selection,
+/// returning `(canonical_memory_root, query, baseline_paths, candidate_paths_with_bm25_rank)`.
 ///
 /// Allocates `max_candidates` (clamped to `1..=64`) proportionally across the three channels
 /// (35% BM25, 45% active `topics/` & project summary, 20% recent `episodic/` & `daily/`) with
 /// spillover into remaining slots when any channel has fewer files than its quota, deduplicated
 /// by canonical path.
-pub(crate) fn collect_hybrid_recall_candidates(
+pub(super) fn collect_hybrid_recall_candidates(
     memory_dir: Option<&Path>,
     user_input: Option<&[ContentPart]>,
     project_cwd: Option<&str>,
     memory_bootstrap_section: Option<&str>,
     max_candidates: usize,
-) -> Option<(PathBuf, String, Vec<PathBuf>, Vec<RecallCandidate>)> {
+) -> Option<(PathBuf, String, Vec<PathBuf>, CandidatePathList)> {
     let memory_dir = memory_dir?;
     let ctx = prepare_store_scan(
         memory_dir,
@@ -133,11 +123,13 @@ pub(crate) fn collect_hybrid_recall_candidates(
     let (lexical_quota, topic_quota, recent_quota) = compute_channel_quotas(cap);
 
     let mut bm25_rank_by_path: HashMap<PathBuf, usize> = HashMap::with_capacity(ranked.len());
-    let mut scanned_by_path: HashMap<PathBuf, ScannedDoc> = HashMap::with_capacity(ranked.len());
+    let mut non_empty_scanned: BTreeSet<PathBuf> = BTreeSet::new();
     for (idx, scored) in ranked.into_iter().enumerate() {
         let rank = idx + 1;
         bm25_rank_by_path.insert(scored.doc.path.clone(), rank);
-        scanned_by_path.insert(scored.doc.path.clone(), scored.doc);
+        if !scored.doc.scrubbed_content.trim().is_empty() {
+            non_empty_scanned.insert(scored.doc.path);
+        }
     }
 
     // Channel 1: Lexical BM25 ordered by rank ASC.
@@ -191,7 +183,7 @@ pub(crate) fn collect_hybrid_recall_candidates(
     let recent_ordered: Vec<PathBuf> = recent_pool.into_iter().map(|(_, p)| p).collect();
 
     let mut seen_canonical: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut candidates: Vec<RecallCandidate> = Vec::with_capacity(cap);
+    let mut candidates: Vec<(PathBuf, Option<usize>)> = Vec::with_capacity(cap);
 
     let mut admit_from = |paths: &[PathBuf], quota: usize| {
         let mut added = 0usize;
@@ -208,17 +200,12 @@ pub(crate) fn collect_hybrid_recall_candidates(
             if !seen_canonical.insert(canonical_path) {
                 continue;
             }
-            let bm25_rank = bm25_rank_by_path.get(path).copied();
-            if let Some(candidate) = build_candidate(
-                candidates.len(),
-                memory_dir,
-                &ctx.canonical_memory_root,
-                path,
-                bm25_rank,
-                &ctx.query,
-                scanned_by_path.get(path),
-            ) {
-                candidates.push(candidate);
+            let has_content = non_empty_scanned.contains(path)
+                || read_memory_for_prompt(path)
+                    .ok()
+                    .is_some_and(|raw| !redact_secret_tokens(&raw).trim().is_empty());
+            if has_content {
+                candidates.push((path.clone(), bm25_rank_by_path.get(path).copied()));
                 added += 1;
             }
         }
@@ -451,70 +438,8 @@ fn compute_baseline_and_bm25(
     (baseline_paths, ranked)
 }
 
-fn build_candidate(
-    index: usize,
-    memory_dir: &Path,
-    canonical_memory_root: &Path,
-    path: &Path,
-    bm25_rank: Option<usize>,
-    query: &str,
-    cached_doc: Option<&ScannedDoc>,
-) -> Option<RecallCandidate> {
-    if !path_is_safe_recall_file(path, canonical_memory_root) {
-        return None;
-    }
-    let (relative_path, scrubbed_content, recency) = match cached_doc {
-        Some(doc) => (
-            doc.relative_path.clone(),
-            doc.scrubbed_content.clone(),
-            doc.recency,
-        ),
-        None => {
-            let content = read_memory_for_prompt(path).ok()?;
-            let scrubbed = redact_secret_tokens(&content);
-            if scrubbed.trim().is_empty() {
-                return None;
-            }
-            let relative = relative_memory_path_bare(memory_dir, path);
-            let recency = compute_file_recency(path, &relative);
-            (relative, scrubbed, recency)
-        }
-    };
-    let trimmed = scrubbed_content.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let preview = excerpt_around_match(trimmed, query, MAX_CANDIDATE_PREVIEW_CHARS);
-    let kind = classify_candidate_kind(&relative_path);
-    Some(RecallCandidate {
-        id: format!("c{index}"),
-        full_path: path.to_path_buf(),
-        relative_path,
-        kind,
-        bm25_rank,
-        recency,
-        preview,
-    })
-}
-
 pub(crate) fn relative_memory_path_bare(memory_dir: &Path, path: &Path) -> String {
     path.strip_prefix(memory_dir)
         .map(|relative| relative.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"))
-}
-
-fn classify_candidate_kind(relative_path: &str) -> &'static str {
-    if relative_path.starts_with("topics/project-summary-") {
-        "project_summary"
-    } else if relative_path.starts_with("topics/") {
-        "topic"
-    } else if relative_path.starts_with("episodic/") {
-        "episodic"
-    } else if relative_path.starts_with("daily/") {
-        "daily"
-    } else if relative_path.starts_with("handoffs/") {
-        "handoff"
-    } else {
-        "root"
-    }
 }

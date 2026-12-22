@@ -16,7 +16,9 @@ use crate::tape::{ContentPart, Message};
 
 use super::build_turn_recall_bundle_for_turn;
 use super::candidates::{collect_hybrid_recall_candidates, relative_memory_path_bare};
-use super::system1_routing::{build_memory_routing_request, should_short_circuit_query};
+use super::system1_routing::{
+    build_memory_routing_request, materialize_candidates, should_short_circuit_query,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -580,13 +582,17 @@ fn eval_stage1_and_bm25_baseline() {
         let mut runs_by_cap = Vec::new();
 
         for (idx, &cap) in caps.iter().enumerate() {
-            if let Some((_, query, _, candidates)) = collect_hybrid_recall_candidates(
-                Some(temp.path()),
-                Some(&input),
-                None,
-                Some(bootstrap),
-                cap,
-            ) {
+            if let Some((canonical_root, query, _, ordered_paths)) =
+                collect_hybrid_recall_candidates(
+                    Some(temp.path()),
+                    Some(&input),
+                    None,
+                    Some(bootstrap),
+                    cap,
+                )
+            {
+                let candidates =
+                    materialize_candidates(temp.path(), &canonical_root, &query, &ordered_paths);
                 let cand_paths: Vec<String> = candidates
                     .iter()
                     .map(|c| relative_memory_path_bare(temp.path(), &c.full_path))
@@ -730,9 +736,10 @@ fn sparse_generation_fast_path_decodes_valid_fenced_and_abstained_and_rejects_ma
     .unwrap();
 
     let user_input = [ContentPart::text("Follow the rule we agreed on last time")];
-    let (_, query, _, candidates) =
+    let (canonical_root, query, _, ordered_paths) =
         collect_hybrid_recall_candidates(Some(&memory_dir), Some(&user_input), None, None, 48)
             .expect("expected hybrid candidates");
+    let candidates = materialize_candidates(&memory_dir, &canonical_root, &query, &ordered_paths);
     let decision_req = build_memory_routing_request(&query, &candidates, &[]);
     let gen_req = build_sparse_generation_routing_request(&decision_req).expect("sparse gen req");
     assert_eq!(gen_req.max_tokens, Some(256));
