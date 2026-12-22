@@ -704,6 +704,30 @@ fn apply_fails_closed_on_missing_triggers_dangling_scripts_and_invalid_script_pa
         valid_skill
     );
 
+    // 4b. Oversized companion script (>16,000 chars) must fail closed rather than truncate.
+    let oversized_script = DreamReflectionProposal {
+        id: "refl-over00000004".to_string(),
+        target_kind: ReflectionTargetKind::SkillPatch,
+        target_path: "tm/SKILL.md".to_string(),
+        pattern_key: "oversized-script".to_string(),
+        summary: "Oversized script content".to_string(),
+        evidence_rollouts: vec!["r1".to_string(), "r2".to_string()],
+        unified_diff: Some("+- Run `scripts/huge.sh`".to_string()),
+        dimension: Some(ReflectionDimension::Inv),
+        experience: None,
+        companion_scripts: vec![ProposedSkillScript {
+            relative_path: "skills/tm/scripts/huge.sh".to_string(),
+            content: format!("#!/bin/sh\n# {}\n", "x".repeat(16_500)),
+        }],
+        eval_delta_summary: None,
+        created_at: "2026-12-19T00:00:00Z".to_string(),
+    };
+    persist_reflection_proposals(&memory_dir, std::slice::from_ref(&oversized_script)).unwrap();
+    let err = apply_reflection_proposal(&memory_dir, Some(&skills_root), &oversized_script.id)
+        .unwrap_err();
+    assert!(err.to_string().contains("exceeds max length"));
+    assert!(!skills_root.join("tm/scripts/huge.sh").exists());
+
     // 5. Workspace commands like `./scripts/check-rust-source-size.sh` are allowed when the
     // package neither declares `level3.scripts`, links via Markdown, nor ships a `scripts/` dir.
     let workspace_cmd = DreamReflectionProposal {

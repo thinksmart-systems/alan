@@ -118,8 +118,8 @@ pub(super) fn sanitize_companion_scripts_for_aggregation(
         if !seen.insert(normalized_path.clone()) {
             continue;
         }
-        let content = sanitize_bounded_text(&script.content, MAX_COMPANION_SCRIPT_CHARS);
-        if content.is_empty() {
+        let content = redact_secret_tokens(script.content.trim());
+        if content.is_empty() || content.chars().count() > MAX_COMPANION_SCRIPT_CHARS {
             continue;
         }
         out.push(ProposedSkillScript {
@@ -527,10 +527,14 @@ pub(super) fn preflight_companion_scripts(
             seen_rel.insert(skill_root_rel.clone()),
             "duplicate companion script path `{canonical_proposal_path}`"
         );
-        let scrubbed_content = sanitize_bounded_text(&script.content, MAX_COMPANION_SCRIPT_CHARS);
+        let scrubbed_content = redact_secret_tokens(script.content.trim());
         ensure!(
             !scrubbed_content.is_empty(),
             "companion script `{canonical_proposal_path}` content must not be empty"
+        );
+        ensure!(
+            scrubbed_content.chars().count() <= MAX_COMPANION_SCRIPT_CHARS,
+            "companion script `{canonical_proposal_path}` exceeds max length ({MAX_COMPANION_SCRIPT_CHARS} chars)"
         );
 
         let (target_path, existed) = preflight_confined_target(skills_root, &skill_root_rel)?;
