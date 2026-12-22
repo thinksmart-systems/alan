@@ -739,13 +739,16 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
                     );
                     continue;
                 }
-                let target_pid = agent
-                    .strip_prefix("/agent/")
-                    .and_then(|s| s.parse::<u64>().ok());
-                match session
-                    .mount_host_path(&chip.path, chip.read_write, target_pid)
-                    .await
-                {
+                if agent != "/agent/root" {
+                    return Update::SubmitFailed {
+                        agent: target,
+                        key,
+                        body,
+                        mounts,
+                        message: "Adding new host mounts to an already-open scoped Workstream is not yet supported; attach mounts when opening the Workstream".to_string(),
+                    };
+                }
+                match session.mount_host_path(&chip.path, chip.read_write).await {
                     Ok(grant_ref) => resolved_mounts.push(
                         MountChip::new(chip.path.clone(), chip.read_write)
                             .with_grant(grant_ref.grant_id, grant_ref.namespace_path),

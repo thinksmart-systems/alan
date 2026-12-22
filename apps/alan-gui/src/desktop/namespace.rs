@@ -293,7 +293,7 @@ impl Store {
             Posture::Governed,
             vec![],
             None,
-            false,
+            None,
         );
     }
     fn can_resume(&self, key: &str, dir: &Path, id: &str) -> bool {

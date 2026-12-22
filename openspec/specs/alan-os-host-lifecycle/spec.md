@@ -5,41 +5,38 @@ Defines foreground invocation ownership of an alan9 instance, file-proven
 readiness, per-invocation boot identity, and production composition.
 ## Requirements
 ### Requirement: Each foreground invocation owns its alan9 instance
-Each bare or redirected Agent-execution invocation of `alan` SHALL own an
-independent alan9 instance when `ALAN_INSTANCE_RUNTIME_DIR` is unset or unique
-to that invocation. It also owns its Kernel and native application lifetime.
-An explicit shared runtime directory selects one exact endpoint and permits
-only one owner.
-In this contract, an invocation means that execution path; metadata,
-configuration and explicitly targeted management subcommands SHALL NOT boot an
-unrelated Root Agent.
-Explicit Host bindings SHALL select the product or isolated test store pair,
-not a singleton live runtime. Service Manager
-SHALL retain ownership of services and the instance-local Root Agent Process.
-The renderer SHALL remain a file client of that instance. Bare `alan` MUST NOT
-launch or attach to a separate background Host, including through launchd or
-systemd. No terminal host SHALL be required for ordinary terminal operation.
+Each host user/channel SHALL run at most one canonical `alan9` instance bound
+to a well-known local `aP` runtime directory (`namespace.ap.sock` + single-owner
+`host.lock`) unless `--isolated` or a custom `ALAN_INSTANCE_RUNTIME_DIR` is
+specified. Projects and Workstreams SHALL remain isolated via per-Process
+namespaces, explicit Host Mount Grants, and OS sandbox confinement with no
+God Root or implicit cross-project mounts. Closing a non-owning client SHALL
+only detach.
 
 #### Scenario: Two terminal sessions start Alan
-- **WHEN** two terminal sessions start `alan` for the same user without `ALAN_INSTANCE_RUNTIME_DIR`, or with distinct runtime
-  directories
-- **THEN** each owns an independent Root Agent, Process table, input queue, cwd,
-  and runtime endpoint
-- **AND** exiting one invocation does not stop or submit work to the other
-- **AND** concurrent use of package, connection, and credential stores preserves
-  their existing commit and authorization contracts
+- **WHEN** two terminal sessions start `alan` for the same user without `--isolated` or a custom `ALAN_INSTANCE_RUNTIME_DIR`
+- **THEN** the first session owns the canonical `alan9` instance and the second attaches to the canonical `namespace.ap.sock` under `AgentActorView::Client`
+- **AND** exiting the non-owning attached session detaches without stopping the canonical instance
 
 #### Scenario: Two invocations select the same runtime directory
-- **WHEN** two terminal sessions select the same explicit
-  `ALAN_INSTANCE_RUNTIME_DIR`
-- **THEN** only one invocation owns that runtime directory
-- **AND** the other fails to acquire it instead of attaching to or borrowing its Root Agent
+- **WHEN** two invocations explicitly request host ownership of the same runtime directory
+- **THEN** only one invocation acquires `host.lock` as owner
+- **AND** the other either attaches as a non-owning client (for default attach-first flows) or fails to acquire ownership (for explicit host-boot flows)
 
 #### Scenario: Terminal host retains a process
 - **WHEN** a terminal host such as tmux detaches a view while retaining the Alan process
-- **THEN** that instance may keep executing while its process is alive
-- **AND** Alan does not spawn a background replacement to provide that lifetime
+- **THEN** that process stays alive under its existing lifetime
 - **AND** terminal-host identifiers grant neither Alan identity nor authority
+
+#### Scenario: Two projects inside the canonical instance remain isolated
+- **WHEN** two Workstreams for different projects run concurrently inside the canonical `alan9` instance
+- **THEN** each Workstream receives only its explicitly granted Host Mounts and OS sandbox posture
+- **AND** neither Workstream nor `/agent/root` gains implicit access to the other project's files or credentials
+
+#### Scenario: Explicit isolated invocation boots an independent foreground host
+- **WHEN** a caller starts `alan --isolated` or passes a unique `ALAN_INSTANCE_RUNTIME_DIR`
+- **THEN** it boots an independent foreground `alan9` instance that does not contend for or attach to the canonical socket
+- **AND** exiting that invocation shuts down only the isolated instance
 
 ### Requirement: Host readiness is file-proven
 An invocation SHALL expose its renderer or explicitly addressed local attachments
@@ -53,26 +50,24 @@ report an error rather than connect to an unrelated running instance.
 - **AND** it does not present a partial system or borrow another terminal's Root Agent
 
 ### Requirement: Host restart creates a new boot identity
-Every invocation SHALL create a fresh boot identity, Process table and Root Agent
-Process. It MUST NOT deserialize live Process state or implicitly select a
-previous product-wide rollout. Recovery SHALL require an explicitly selected
-durable record. Recovery failure SHALL be reported without silently starting a
-fresh task. Current authority SHALL be revalidated; recorded paths or grants are
-not live capabilities. Reliable pending work SHALL remain paused, and unknown
-effects MUST NOT be replayed automatically.
+Every host-owning boot (canonical or `--isolated`) SHALL create a fresh boot
+identity, Process table, and Root Agent Process without deserializing live
+Process state or replaying unknown effects. Non-owning attach-first clients
+SHALL attach to the live canonical boot without creating a second boot
+identity. Durable recovery SHALL require an explicitly selected record with
+revalidated current authority and paused pending work.
 
 #### Scenario: A Process reference belongs to another boot
 - **WHEN** a client presents a reference with a different instance boot identity
 - **THEN** Alan rejects it even if the PID has been reused
 
 #### Scenario: A new invocation starts
-- **WHEN** the user starts a new invocation without explicitly selecting recovery
-- **THEN** it creates fresh execution in its own instance
-- **AND** it does not implicitly attach to or resume another invocation's Root
+- **WHEN** the user starts a new host-owning invocation without explicitly selecting recovery (or starts an attach-first client when the canonical instance is already live)
+- **THEN** a fresh host boot creates a new boot identity without resuming a prior rollout, while an attach-first client binds to the existing live canonical instance under `AgentActorView::Client` without creating a second host
 
 #### Scenario: User selects durable recovery
 - **WHEN** the user explicitly selects valid durable execution evidence
-- **THEN** it is interpreted by the existing recovery owners in a fresh instance
+- **THEN** it is interpreted by the existing recovery owners in a fresh instance or scoped Workstream
 - **AND** reliable pending work is exposed paused with current access revalidated
 
 #### Scenario: User selects missing or invalid recovery evidence
@@ -136,16 +131,24 @@ When bare `alan` starts in an explicitly bound project directory, it SHALL load 
 - **THEN** Alan does not implicitly bind or load the first project's Ledger or summaries without explicit user binding
 
 ### Requirement: Foreground exit checkpoints active workstreams without spawning a background daemon
-Actual exit of a foreground `alan` process SHALL quiesce active in-instance workstreams, flush durable checkpoints, and shut down without launching a background replacement daemon. A terminal-host view detach that retains the native `alan` process MAY keep in-instance workstreams running while the foreground process remains alive.
+Actual exit of a host-owning `alan` process (canonical or `--isolated`) SHALL
+quiesce active in-instance workstreams, flush durable checkpoints, and shut
+down its owned children without launching an ambient replacement daemon. Exit
+of a non-owning attached client (`alan`, `alan mcp-serve`, `alan rpc`, or
+non-owning `Alan.app`) SHALL only detach and leave the canonical host running.
 
 #### Scenario: Normal foreground exit flushes checkpoints and stops children
-- **WHEN** the user exits a foreground `alan` instance while workstreams are active or idle
-- **THEN** Alan persists durable checkpoints for active `persistent` workstreams and stops all child Agent Processes
-- **AND** no background Alan daemon continues running after process exit
+- **WHEN** the user exits a host-owning `alan` instance while workstreams are active or idle
+- **THEN** Alan persists durable checkpoints for active `persistent` workstreams and stops all owned child Agent Processes
+- **AND** no unrequested background Alan daemon continues running after host exit
 
 #### Scenario: Terminal-host detach retains live foreground instance
-- **WHEN** a terminal multiplexer such as tmux detaches a view while keeping the native `alan` process alive
-- **THEN** active in-instance workstreams continue running under that foreground instance without spawning a separate daemon
+- **WHEN** a terminal multiplexer such as tmux detaches a view while keeping the native host-owning `alan` process alive
+- **THEN** active in-instance workstreams continue running under that host process without spawning a separate daemon
+
+#### Scenario: Non-owning client exit detaches without stopping canonical workstreams
+- **WHEN** a non-owning attached client (`alan`, `alan mcp-serve`, `alan rpc`, or non-owning `Alan.app`) exits while workstreams are running in the canonical instance
+- **THEN** the client disconnects cleanly without stopping the canonical host or its active workstreams
 
 ### Requirement: Scheduled workflows support project inbox digests and guarded Stateful Cron Streams
 Root SHALL draft scheduled `WorkflowManifest` definitions conversationally and install `launchd` or `crontab` triggers only after explicit confirmation. Stateless runs SHALL write redacted digests to project `inbox/`, while Stateful Cron Streams SHALL resume under a per-stream lease lock with compaction, budget caps, grant revalidation, and failure auto-pause.
