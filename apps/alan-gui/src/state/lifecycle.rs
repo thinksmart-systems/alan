@@ -26,14 +26,17 @@ impl Store {
         self.canonical_host.with(|h| h.is_some())
     }
 
-    /// Return the currently attached canonical `alan9` instance, whether owned or external.
+    /// Return the currently attached live canonical `alan9` instance, whether owned or external.
     pub fn canonical_instance(&self) -> Option<Instance> {
         let owned_boot = self
             .canonical_host
             .with(|h| h.as_ref().map(|host| host.candidate.status.boot_id.clone()));
         self.instances.with_untracked(|list| {
             list.iter()
-                .find(|i| owned_boot.as_deref() == Some(i.key()) || i.candidate.is_canonical())
+                .find(|i| {
+                    !matches!(i.link, Link::Lost(_))
+                        && (owned_boot.as_deref() == Some(i.key()) || i.candidate.is_canonical())
+                })
                 .cloned()
         })
     }
@@ -78,7 +81,6 @@ impl Store {
                 .find(|p| p.canonical_root_path == project_dir)
                 .map(|p| p.project_key.clone())
         });
-        let existing_canonical = self.canonical_instance().map(|i| i.candidate);
         let store = *self;
         self.settings_open.set(false);
         if draft.is_none() {
@@ -107,22 +109,24 @@ impl Store {
                         }
                         resolved_chips.push(chip);
                     }
-                    let (owned_host, candidate) = if let Some(cand) = existing_canonical {
-                        (None, cand)
-                    } else if let Ok(cand) = crate::discovery::inspect_canonical() {
-                        (None, cand)
-                    } else {
-                        match ManagedHost::spawn_canonical(posture) {
-                            Ok(host) => {
-                                let cand = host.candidate.clone();
-                                (Some(host), cand)
+                    // Always reinspect the live canonical endpoint so an exited or
+                    // restarted host never reuses a stale cached Candidate/boot_id.
+                    let (owned_host, candidate) =
+                        if let Ok(cand) = crate::discovery::inspect_canonical() {
+                            (None, cand)
+                        } else {
+                            match ManagedHost::spawn_canonical(posture) {
+                                Ok(host) => {
+                                    let cand = host.candidate.clone();
+                                    (Some(host), cand)
+                                }
+                                Err(err) => {
+                                    let cand =
+                                        crate::discovery::inspect_canonical().map_err(|_| err)?;
+                                    (None, cand)
+                                }
                             }
-                            Err(err) => {
-                                let cand = crate::discovery::inspect_canonical().map_err(|_| err)?;
-                                (None, cand)
-                            }
-                        }
-                    };
+                        };
                     let opened = match crate::client::open_session_sync(
                         &candidate,
                         &dir,
@@ -588,6 +592,20 @@ impl Store {
         self.focus.set(None);
         self.refresh_project_inbox(project.canonical_root_path);
         self.persist_prefs();
+    }
+
+    pub(crate) fn project_key_for_scoped_agent(&self, boot: &str, agent: &str) -> Option<String> {
+        let ws_dir = self.scoped_workstreams.with(|list| {
+            list.iter()
+                .find(|(b, a, _, _)| b == boot && a == agent)
+                .map(|(_, _, dir, _)| dir.clone())
+        })?;
+        self.projects.with_untracked(|projects| {
+            projects
+                .iter()
+                .find(|p| same_dir(&p.canonical_root_path, &ws_dir))
+                .map(|p| p.project_key.clone())
+        })
     }
 
     pub(crate) fn matched_project_for_instance(

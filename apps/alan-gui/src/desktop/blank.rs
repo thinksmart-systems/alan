@@ -59,9 +59,22 @@ impl Store {
             .with_untracked(|b| b.active.and_then(|id| b.tile(id)).map(|t| t.target.clone()))
             .unwrap_or_else(|| current(*self));
         match source {
-            Target::Agent(k, _) | Target::Namespace(k) | Target::Diff(k) => {
+            Target::Agent(k, agent) => {
                 if instance(*self, &k).is_some_and(|i| i.is_scratchpad()) {
                     Environment::Home
+                } else if let Some(project_key) = self.project_key_for_scoped_agent(&k, &agent) {
+                    Environment::Project(project_key)
+                } else {
+                    Environment::Boot(k)
+                }
+            }
+            Target::Namespace(k) | Target::Diff(k) => {
+                let scoped_key = instance(*self, &k)
+                    .and_then(|i| self.project_key_for_scoped_agent(&k, &i.agent_path()));
+                if instance(*self, &k).is_some_and(|i| i.is_scratchpad()) {
+                    Environment::Home
+                } else if let Some(project_key) = scoped_key {
+                    Environment::Project(project_key)
                 } else {
                     Environment::Boot(k)
                 }
@@ -836,6 +849,65 @@ mod tests {
             assert!(store.projects.get().is_empty());
             assert!(store.waking_projects.get().is_empty());
             assert!(store.toast.get().is_none());
+        });
+    }
+
+    #[test]
+    fn new_view_from_scoped_project_stays_pinned_after_switching_agents() {
+        use crate::agent_bridge::tests::mock_live_instance;
+        let (mut harness, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        harness.with_agent(move |_| {
+            let proj_a = crate::cli_bridge::ProjectRecordDto {
+                project_key: "proj-a".into(),
+                canonical_root_path: std::path::PathBuf::from("/tmp/alpha"),
+                grant_ref: None,
+                counts: Default::default(),
+                active_non_archived: 0,
+                unread_inbox_count: 0,
+                streams: Vec::new(),
+            };
+            let proj_b = crate::cli_bridge::ProjectRecordDto {
+                project_key: "proj-b".into(),
+                canonical_root_path: std::path::PathBuf::from("/tmp/beta"),
+                grant_ref: None,
+                counts: Default::default(),
+                active_non_archived: 0,
+                unread_inbox_count: 0,
+                streams: Vec::new(),
+            };
+            store.projects.set(vec![proj_a, proj_b]);
+            let inst = mock_live_instance("canonical", "/agent/1", "/agent/2");
+            store.instances.set(vec![inst]);
+            store.scoped_workstreams.with(|list| {
+                list.push((
+                    "canonical".into(),
+                    "/agent/2".into(),
+                    std::path::PathBuf::from("/tmp/alpha"),
+                    "governed".into(),
+                ));
+                list.push((
+                    "canonical".into(),
+                    "/agent/3".into(),
+                    std::path::PathBuf::from("/tmp/beta"),
+                    "governed".into(),
+                ));
+            });
+            store.open_tile(Target::Agent("canonical".into(), "/agent/2".into()), true);
+            store.new_view();
+            let blank_id = store.desktop.board.get().active.expect("blank tile");
+            assert_eq!(
+                store.focus_view()["environment"],
+                json!({"project_key": "proj-a"})
+            );
+            // Switch the canonical instance to Project B and confirm the blank
+            // view created from Project A stays pinned to Project A.
+            store.focus_agent("canonical", "/agent/3".into());
+            store.activate(blank_id);
+            assert_eq!(
+                store.focus_view()["environment"],
+                json!({"project_key": "proj-a"})
+            );
         });
     }
 }
