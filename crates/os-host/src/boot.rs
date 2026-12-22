@@ -363,6 +363,7 @@ impl HostBootConfig {
                 tool_secret_resolver: Some(Arc::new(secret_store)),
                 workspace_isolation_port: Some(cow_runtime.isolation_adapter().clone()),
                 boot_manifest: None,
+                remote_access_enabled: false,
             },
             ephemeral_rollout: false,
             no_resume_update: false,
@@ -463,6 +464,12 @@ impl HostBootConfig {
     /// Record which surface owns this Host instance in `host.json`.
     pub fn with_owner_kind(mut self, owner_kind: crate::HostOwnerKind) -> Self {
         self.owner_kind = owner_kind;
+        self
+    }
+
+    /// Enable or disable the Remote Access Service (`/srv/remote-access`) during Host boot.
+    pub fn with_remote_access(mut self, enabled: bool) -> Self {
+        self.service_manager.remote_access_enabled = enabled;
         self
     }
 

@@ -1,0 +1,485 @@
+//! `aP` [`FileServer`] implementation for the `/srv/remote-access` Remote
+//! Bootstrap Tree (`new/clone`, `request`, `status`, `handoff`, `ctl`, `leases/`).
+
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use alan_ap::{ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, Qid, Stat};
+use async_trait::async_trait;
+use tokio::sync::Mutex;
+
+use super::{RemoteAccessService, RemoteBootstrapRequest, RemotePeerProvenance};
+
+const MAX_WRITE_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Node {
+    Root,
+    RootCtl,
+    NewDir,
+    NewClone,
+    BootstrapDir(String),
+    BootstrapRequest(String),
+    BootstrapStatus(String),
+    BootstrapHandoff(String),
+    BootstrapCtl(String),
+    LeasesDir,
+    LeaseDir(String),
+    LeaseStatus(String),
+    LeasePid(String),
+    LeasePeerId(String),
+    LeaseDeviceLabel(String),
+    LeaseTransportPath(String),
+    LeaseExpiresAt(String),
+    LeaseCtl(String),
+}
+
+struct FidState {
+    node: Node,
+    mode: Option<OpenMode>,
+    clone_name: Option<String>,
+    handoff_bytes: Option<Vec<u8>>,
+    write_buf: Vec<u8>,
+}
+
+/// Peer-scoped (or local-inspection when `peer` is `None`) `FileServer` view of
+/// `/srv/remote-access`.
+pub(crate) struct RemoteBootstrapFileServer {
+    service: Arc<RemoteAccessService>,
+    peer: Option<RemotePeerProvenance>,
+    fids: Mutex<HashMap<Fid, FidState>>,
+}
+
+impl RemoteBootstrapFileServer {
+    pub(crate) fn new(
+        service: Arc<RemoteAccessService>,
+        peer: Option<RemotePeerProvenance>,
+    ) -> Self {
+        Self {
+            service,
+            peer,
+            fids: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn caller_peer_id(&self) -> Option<&str> {
+        self.peer.as_ref().map(|peer| peer.peer_id.as_str())
+    }
+
+    fn effective_peer(&self) -> RemotePeerProvenance {
+        self.peer.clone().unwrap_or_else(|| RemotePeerProvenance {
+            peer_id: "local-inspection".to_string(),
+            device_label: "local".to_string(),
+            transport_path: "in-process".to_string(),
+        })
+    }
+
+    async fn node_of(&self, fid: Fid) -> Result<Node, ErrorCode> {
+        if fid == Fid::ROOT {
+            return Ok(Node::Root);
+        }
+        self.fids
+            .lock()
+            .await
+            .get(&fid)
+            .map(|state| state.node.clone())
+            .ok_or(ErrorCode::NotFound)
+    }
+
+    async fn child(&self, node: &Node, name: &str) -> Result<Node, ErrorCode> {
+        match node {
+            Node::Root => match name {
+                "new" => Ok(Node::NewDir),
+                "leases" => Ok(Node::LeasesDir),
+                "ctl" => Ok(Node::RootCtl),
+                _ => Err(ErrorCode::NotFound),
+            },
+            Node::NewDir if name == "clone" => Ok(Node::NewClone),
+            Node::NewDir => {
+                let state = self.service.state.lock().await;
+                let entry = state.bootstraps.get(name).ok_or(ErrorCode::NotFound)?;
+                if let Some(peer_id) = self.caller_peer_id()
+                    && entry.peer.peer_id != peer_id
+                {
+                    return Err(ErrorCode::NotFound);
+                }
+                Ok(Node::BootstrapDir(name.to_string()))
+            }
+            Node::BootstrapDir(id) => match name {
+                "request" => Ok(Node::BootstrapRequest(id.clone())),
+                "status" => Ok(Node::BootstrapStatus(id.clone())),
+                "handoff" => Ok(Node::BootstrapHandoff(id.clone())),
+                "ctl" => Ok(Node::BootstrapCtl(id.clone())),
+                _ => Err(ErrorCode::NotFound),
+            },
+            Node::LeasesDir => {
+                self.service.expire_due_leases().await;
+                let state = self.service.state.lock().await;
+                let lease = state.leases.get(name).ok_or(ErrorCode::NotFound)?;
+                if let Some(peer_id) = self.caller_peer_id()
+                    && lease.peer_id != peer_id
+                {
+                    return Err(ErrorCode::NotFound);
+                }
+                Ok(Node::LeaseDir(name.to_string()))
+            }
+            Node::LeaseDir(id) => match name {
+                "status" => Ok(Node::LeaseStatus(id.clone())),
+                "pid" => Ok(Node::LeasePid(id.clone())),
+                "peer_id" => Ok(Node::LeasePeerId(id.clone())),
+                "device_label" => Ok(Node::LeaseDeviceLabel(id.clone())),
+                "transport_path" => Ok(Node::LeaseTransportPath(id.clone())),
+                "expires_at" => Ok(Node::LeaseExpiresAt(id.clone())),
+                "ctl" => Ok(Node::LeaseCtl(id.clone())),
+                _ => Err(ErrorCode::NotFound),
+            },
+            _ => Err(ErrorCode::NotDirectory),
+        }
+    }
+
+    async fn bytes_for(&self, node: &Node, clone_name: Option<&str>) -> Result<Vec<u8>, ErrorCode> {
+        if let Node::NewClone = node
+            && let Some(name) = clone_name
+        {
+            return Ok(format!("{name}\n").into_bytes());
+        }
+
+        if matches!(
+            node,
+            Node::LeasesDir
+                | Node::LeaseDir(_)
+                | Node::LeaseStatus(_)
+                | Node::LeasePid(_)
+                | Node::LeasePeerId(_)
+                | Node::LeaseDeviceLabel(_)
+                | Node::LeaseTransportPath(_)
+                | Node::LeaseExpiresAt(_)
+        ) {
+            self.service.expire_due_leases().await;
+        }
+
+        let state = self.service.state.lock().await;
+        let caller_peer = self.caller_peer_id();
+        let bytes = match node {
+            Node::Root => b"new\nleases\nctl".to_vec(),
+            Node::RootCtl => b"revoke <peer_id>\n".to_vec(),
+            Node::NewDir => std::iter::once("clone".to_string())
+                .chain(
+                    state
+                        .bootstraps
+                        .iter()
+                        .filter(|(_, entry)| {
+                            caller_peer.is_none_or(|peer_id| entry.peer.peer_id == peer_id)
+                        })
+                        .map(|(id, _)| id.clone()),
+                )
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into_bytes(),
+            Node::NewClone => b"open to allocate a remote bootstrap instance\n".to_vec(),
+            Node::BootstrapDir(_) => b"request\nstatus\nhandoff\nctl".to_vec(),
+            Node::BootstrapRequest(_) => Vec::new(),
+            Node::BootstrapStatus(id) => {
+                let entry = state.bootstraps.get(id).ok_or(ErrorCode::NotFound)?;
+                format!("{}\n", entry.phase.status_label()).into_bytes()
+            }
+            Node::BootstrapHandoff(_) => Vec::new(),
+            Node::BootstrapCtl(_) => b"cancel\n".to_vec(),
+            Node::LeasesDir => state
+                .leases
+                .iter()
+                .filter(|(_, lease)| caller_peer.is_none_or(|peer_id| lease.peer_id == peer_id))
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into_bytes(),
+            Node::LeaseDir(_) => {
+                b"status\npid\npeer_id\ndevice_label\ntransport_path\nexpires_at\nctl".to_vec()
+            }
+            Node::LeaseStatus(id) => {
+                let lease = state.leases.get(id).ok_or(ErrorCode::NotFound)?;
+                format!("{}\n", lease.status.as_str()).into_bytes()
+            }
+            Node::LeasePid(id) => {
+                let lease = state.leases.get(id).ok_or(ErrorCode::NotFound)?;
+                format!("{}\n", lease.entry_pid.as_u64()).into_bytes()
+            }
+            Node::LeasePeerId(id) => {
+                let lease = state.leases.get(id).ok_or(ErrorCode::NotFound)?;
+                format!("{}\n", lease.peer_id).into_bytes()
+            }
+            Node::LeaseDeviceLabel(id) => {
+                let lease = state.leases.get(id).ok_or(ErrorCode::NotFound)?;
+                format!("{}\n", lease.device_label).into_bytes()
+            }
+            Node::LeaseTransportPath(id) => {
+                let lease = state.leases.get(id).ok_or(ErrorCode::NotFound)?;
+                format!("{}\n", lease.transport_path).into_bytes()
+            }
+            Node::LeaseExpiresAt(id) => {
+                let lease = state.leases.get(id).ok_or(ErrorCode::NotFound)?;
+                format!("{}\n", lease.expires_at_utc.to_rfc3339()).into_bytes()
+            }
+            Node::LeaseCtl(_) => b"reattach\nrevoke\n".to_vec(),
+        };
+        Ok(bytes)
+    }
+
+    async fn commit_write(&self, node: &Node, data: &[u8]) -> Result<(), ErrorCode> {
+        let text = std::str::from_utf8(data)
+            .map_err(|_| ErrorCode::BadRequest)?
+            .trim();
+        match node {
+            Node::BootstrapRequest(id) => {
+                let request = if text.is_empty() {
+                    RemoteBootstrapRequest::default()
+                } else {
+                    serde_json::from_str::<RemoteBootstrapRequest>(text)
+                        .map_err(|_| ErrorCode::BadRequest)?
+                };
+                self.service
+                    .submit_bootstrap_request(id, self.caller_peer_id(), request)
+                    .await
+            }
+            Node::BootstrapCtl(id) => match text {
+                "cancel" => {
+                    self.service
+                        .cancel_bootstrap(id, self.caller_peer_id())
+                        .await
+                }
+                _ => Err(ErrorCode::BadRequest),
+            },
+            Node::LeaseCtl(lease_id) => match text {
+                "reattach" => {
+                    let peer = self.effective_peer();
+                    let _ = self.service.attach_lease(&peer, lease_id).await?;
+                    Ok(())
+                }
+                "revoke" | "terminate" => {
+                    let _ = self
+                        .service
+                        .revoke_lease(lease_id, self.caller_peer_id())
+                        .await?;
+                    Ok(())
+                }
+                _ => Err(ErrorCode::BadRequest),
+            },
+            Node::RootCtl => {
+                // Only local operator inspection (unscoped view) may revoke arbitrary peers via `/ctl`.
+                if self.peer.is_some() {
+                    return Err(ErrorCode::NoAccess);
+                }
+                let Some(peer_id) = text.strip_prefix("revoke ") else {
+                    return Err(ErrorCode::BadRequest);
+                };
+                let peer_id = peer_id.trim();
+                if peer_id.is_empty() {
+                    return Err(ErrorCode::BadRequest);
+                }
+                let _ = self.service.revoke_peer(peer_id).await;
+                Ok(())
+            }
+            _ => Err(ErrorCode::NoAccess),
+        }
+    }
+}
+
+fn is_writable(node: &Node) -> bool {
+    matches!(
+        node,
+        Node::RootCtl | Node::BootstrapRequest(_) | Node::BootstrapCtl(_) | Node::LeaseCtl(_)
+    )
+}
+
+fn qid_for(node: &Node) -> Qid {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    node.hash(&mut hasher);
+    Qid {
+        kind: match node {
+            Node::Root
+            | Node::NewDir
+            | Node::BootstrapDir(_)
+            | Node::LeasesDir
+            | Node::LeaseDir(_) => FileKind::Dir,
+            Node::NewClone => FileKind::Clone,
+            _ => FileKind::File,
+        },
+        version: 0,
+        path: hasher.finish(),
+    }
+}
+
+#[async_trait]
+impl FileServer for RemoteBootstrapFileServer {
+    async fn walk(&self, fid: Fid, newfid: Fid, names: &[String]) -> Result<Qid, ErrorCode> {
+        let mut node = {
+            let fids = self.fids.lock().await;
+            if newfid == Fid::ROOT || fids.contains_key(&newfid) {
+                return Err(ErrorCode::BadRequest);
+            }
+            if fid == Fid::ROOT {
+                Node::Root
+            } else {
+                fids.get(&fid)
+                    .map(|state| state.node.clone())
+                    .ok_or(ErrorCode::NotFound)?
+            }
+        };
+        for name in names {
+            node = self.child(&node, name).await?;
+        }
+        let qid = qid_for(&node);
+        let mut fids = self.fids.lock().await;
+        if fids.contains_key(&newfid) {
+            return Err(ErrorCode::BadRequest);
+        }
+        fids.insert(
+            newfid,
+            FidState {
+                node,
+                mode: None,
+                clone_name: None,
+                handoff_bytes: None,
+                write_buf: Vec::new(),
+            },
+        );
+        Ok(qid)
+    }
+
+    async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
+        let node = self.node_of(fid).await?;
+        let allowed = match &node {
+            Node::BootstrapRequest(_) => mode == OpenMode::Write,
+            Node::RootCtl | Node::BootstrapCtl(_) | Node::LeaseCtl(_) => {
+                matches!(mode, OpenMode::Read | OpenMode::Write)
+            }
+            _ => mode == OpenMode::Read,
+        };
+        if !allowed {
+            return Err(ErrorCode::NoAccess);
+        }
+
+        let clone_name = if node == Node::NewClone {
+            Some(
+                self.service
+                    .allocate_bootstrap(self.effective_peer())
+                    .await?,
+            )
+        } else {
+            None
+        };
+
+        if fid != Fid::ROOT {
+            let mut fids = self.fids.lock().await;
+            let state = fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
+            if state.mode.is_some() {
+                return Err(ErrorCode::BadRequest);
+            }
+            state.mode = Some(mode);
+            state.clone_name = clone_name;
+        }
+        Ok(qid_for(&node))
+    }
+
+    async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
+        let (node, clone_name, cached_handoff) = if fid == Fid::ROOT {
+            (Node::Root, None, None)
+        } else {
+            let fids = self.fids.lock().await;
+            let state = fids.get(&fid).ok_or(ErrorCode::NotFound)?;
+            if state.mode != Some(OpenMode::Read) {
+                return Err(ErrorCode::NoAccess);
+            }
+            (
+                state.node.clone(),
+                state.clone_name.clone(),
+                state.handoff_bytes.clone(),
+            )
+        };
+
+        let bytes = if let Node::BootstrapHandoff(bootstrap_id) = &node {
+            if let Some(cached) = cached_handoff {
+                cached
+            } else {
+                let receipt = self
+                    .service
+                    .consume_handoff(bootstrap_id, self.caller_peer_id())
+                    .await?;
+                let mut encoded = serde_json::to_vec(&receipt).map_err(|_| ErrorCode::Io)?;
+                encoded.push(b'\n');
+                let mut fids = self.fids.lock().await;
+                if let Some(state) = fids.get_mut(&fid) {
+                    state.handoff_bytes = Some(encoded.clone());
+                }
+                encoded
+            }
+        } else {
+            self.bytes_for(&node, clone_name.as_deref()).await?
+        };
+
+        let start = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(bytes.len());
+        let end = start.saturating_add(count as usize).min(bytes.len());
+        Ok(bytes[start..end].to_vec())
+    }
+
+    async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
+        let mut fids = self.fids.lock().await;
+        let state = fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
+        if !is_writable(&state.node) || state.mode != Some(OpenMode::Write) {
+            return Err(ErrorCode::NoAccess);
+        }
+        let start = usize::try_from(offset).map_err(|_| ErrorCode::BadRequest)?;
+        let end = start.checked_add(data.len()).ok_or(ErrorCode::BadRequest)?;
+        if end > MAX_WRITE_BYTES {
+            return Err(ErrorCode::BadRequest);
+        }
+        state.write_buf.resize(state.write_buf.len().max(end), 0);
+        state.write_buf[start..end].copy_from_slice(data);
+        Ok(data.len() as u32)
+    }
+
+    async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
+        let node = self.node_of(fid).await?;
+        let length = self.bytes_for(&node, None).await?.len() as u64;
+        Ok(Stat {
+            name: String::new(),
+            qid: qid_for(&node),
+            length,
+            executable: false,
+            writable: is_writable(&node),
+        })
+    }
+
+    async fn create(
+        &self,
+        _fid: Fid,
+        _newfid: Fid,
+        _name: &str,
+        _kind: FileKind,
+    ) -> Result<Qid, ErrorCode> {
+        Err(ErrorCode::Unsupported)
+    }
+
+    async fn remove(&self, _fid: Fid) -> Result<(), ErrorCode> {
+        Err(ErrorCode::Unsupported)
+    }
+
+    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        if fid == Fid::ROOT {
+            return Ok(());
+        }
+        let state = self
+            .fids
+            .lock()
+            .await
+            .remove(&fid)
+            .ok_or(ErrorCode::NotFound)?;
+        if state.mode == Some(OpenMode::Write) {
+            self.commit_write(&state.node, &state.write_buf).await?;
+        }
+        Ok(())
+    }
+}

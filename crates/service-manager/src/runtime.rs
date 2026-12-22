@@ -68,10 +68,14 @@ pub struct ServiceManager {
     root_model: Option<String>,
     state: Arc<tokio::sync::Mutex<ManagerState>>,
     procfs: alan_kernel::ProcFs,
+    srvfs: Arc<alan_kernel::SrvFs>,
+    system_namespace: LiveNamespace,
     manager_pid: Pid,
     root_pid: Arc<AtomicU64>,
     agent_runtime: Arc<AgentRuntimeService>,
     local_entry: Arc<LocalEntryService>,
+    remote_access: std::sync::Mutex<Option<Arc<crate::RemoteAccessService>>>,
+    remote_access_reaper: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     host_mount: Arc<HostMountService>,
     connection: Arc<ConnectionService>,
     package: Arc<PackageService>,
@@ -92,6 +96,7 @@ impl ServiceManager {
             config.launch_context.set_tool_secret_resolver(resolver);
         }
         let tool_secret_resolver = config.tool_secret_resolver.clone();
+        let remote_access_enabled = config.remote_access_enabled;
         ensure!(
             config.launch_context.package_references.is_empty(),
             "initial package references must be resolved by Package Service"
@@ -253,6 +258,8 @@ impl ServiceManager {
         let agent_runtime = assembled.agent_runtime.clone();
         let state = assembled.state.clone();
         let procfs = assembled.procfs.clone();
+        let srvfs = assembled.srvfs.clone();
+        let system_namespace = assembled.system_namespace.clone();
         let manager_pid = assembled.manager_pid;
         let local_entry = assembled.local_entry.clone();
         let host_mount = assembled.host_mount.clone();
@@ -276,15 +283,19 @@ impl ServiceManager {
         }
         let (supervisor_shutdown, supervisor_cmd, supervisor_task) = runtime.start();
 
-        Ok(Self {
+        let manager = Self {
             boot_id,
             root_model,
             state,
             procfs,
+            srvfs,
+            system_namespace,
             manager_pid,
             root_pid,
             agent_runtime,
             local_entry,
+            remote_access: std::sync::Mutex::new(None),
+            remote_access_reaper: std::sync::Mutex::new(None),
             host_mount,
             connection,
             package,
@@ -296,7 +307,11 @@ impl ServiceManager {
             supervisor_cmd,
             supervisor_shutdown: Some(supervisor_shutdown),
             supervisor_task: Some(supervisor_task),
-        })
+        };
+        if remote_access_enabled {
+            manager.enable_remote_access().await?;
+        }
+        Ok(manager)
     }
 
     pub fn boot_id(&self) -> Uuid {
@@ -311,6 +326,83 @@ impl ServiceManager {
     /// The authorized local-entry service used to create one Shell Process per renderer.
     pub fn local_entry(&self) -> Arc<LocalEntryService> {
         self.local_entry.clone()
+    }
+
+    /// Start the Service-Manager-owned Remote Access Service (`/srv/remote-access`)
+    /// if it is not already running, posting its handle in `/srv` and mounting a
+    /// local inspection view at `/mnt/remote-access`.
+    pub async fn enable_remote_access(&self) -> Result<Arc<crate::RemoteAccessService>> {
+        if let Some(existing) = self.remote_access() {
+            return Ok(existing);
+        }
+        let pid = spawn_process(
+            &self.procfs,
+            Some(self.manager_pid),
+            self.system_namespace.clone(),
+            Credentials::system(),
+            crate::REMOTE_ACCESS_EXECUTABLE,
+        )
+        .await
+        .context("spawn Remote Access Service Process")?;
+        let service = crate::RemoteAccessService::new(
+            self.procfs.clone(),
+            self.local_entry.login_namespace(),
+            self.local_entry.agent_root(),
+            crate::RemoteAccessConfig::default(),
+        );
+        service.set_service_pid(pid).await;
+        service.init_local_view().await;
+
+        let winning = {
+            let mut slot = self
+                .remote_access
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(existing) = slot.as_ref() {
+                (false, Arc::clone(existing))
+            } else {
+                *slot = Some(Arc::clone(&service));
+                (true, Arc::clone(&service))
+            }
+        };
+        if !winning.0 {
+            self.procfs.record_exit(pid, 0).await;
+            return Ok(winning.1);
+        }
+
+        let transport = InProcessTransport::new(service.clone());
+        self.srvfs
+            .post(
+                crate::RemoteAccessService::SRV_HANDLE,
+                transport.clone(),
+                Access::ReadWrite,
+            )
+            .await;
+        self.system_namespace.replace_mount(
+            "/mnt/remote-access",
+            transport.clone(),
+            Access::ReadWrite,
+        );
+        self.local_entry
+            .mount_service("/mnt/remote-access", transport, Access::ReadWrite);
+
+        let reaper = service.spawn_lease_reaper(Duration::from_secs(5));
+        let mut reaper_slot = self
+            .remote_access_reaper
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(previous) = reaper_slot.replace(reaper) {
+            previous.abort();
+        }
+        Ok(service)
+    }
+
+    /// Return the active Remote Access Service (`/srv/remote-access`), if enabled.
+    pub fn remote_access(&self) -> Option<Arc<crate::RemoteAccessService>> {
+        self.remote_access
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Native adapter entry to the Host Mount authority.
@@ -386,6 +478,14 @@ impl ServiceManager {
 
     /// Best-effort synchronous signal requesting background supervisor shutdown without blocking.
     pub fn signal_shutdown(&mut self) {
+        if let Some(reaper) = self
+            .remote_access_reaper
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            reaper.abort();
+        }
         if let Some(shutdown) = self.supervisor_shutdown.take() {
             let _ = shutdown.send(());
         }

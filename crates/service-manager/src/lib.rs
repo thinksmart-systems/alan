@@ -25,6 +25,7 @@ mod process_launch;
 mod process_runner;
 mod process_spawn;
 mod quartermaster;
+pub mod remote_access;
 mod runtime;
 mod supervised_handle;
 mod temporary_store;
@@ -73,6 +74,11 @@ pub use package::{
 pub use process_launch::ProcessLaunchContext;
 pub use quartermaster::{
     CLI_IMPORT_MOUNT_PATH, QuartermasterCommandResult, run_q_command_with_package_service,
+};
+pub use remote_access::{
+    REMOTE_ACCESS_EXECUTABLE, RemoteAccessConfig, RemoteAccessService, RemoteBootstrapRequest,
+    RemoteHandoffReceipt, RemoteLeaseMetadata, RemoteLeaseStatus, RemoteNamespaceAttachment,
+    RemotePeerProvenance, RemoteRevocationSignal, RemoteTransportRevocationHook, RevocationReport,
 };
 pub use runtime::{
     BOOT_ID_PATH, BOOT_STATE_PATH, InputShadowSelection, LlmClientFactory, ServiceManager,

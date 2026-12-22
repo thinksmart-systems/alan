@@ -200,6 +200,19 @@ impl AlanOsHost {
         self.service_manager.host_mount()
     }
 
+    /// Start (or return) the Service-Manager-owned [`alan_service_manager::RemoteAccessService`]
+    /// posted at `/srv/remote-access`.
+    pub async fn enable_remote_access(
+        &self,
+    ) -> Result<Arc<alan_service_manager::RemoteAccessService>> {
+        self.service_manager.enable_remote_access().await
+    }
+
+    /// Active [`alan_service_manager::RemoteAccessService`] posted at `/srv/remote-access`, if enabled.
+    pub fn remote_access_service(&self) -> Option<Arc<alan_service_manager::RemoteAccessService>> {
+        self.service_manager.remote_access()
+    }
+
     /// Current Root Agent Process ID.
     pub fn root_pid(&self) -> alan_kernel::Pid {
         self.service_manager.root_pid()

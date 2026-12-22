@@ -51,6 +51,8 @@ pub struct ServiceManagerConfig {
     pub workspace_isolation_port: Option<Arc<dyn alan_agent_engine::WorkspaceIsolationPort>>,
     /// Optional explicit Boot Manifest override (defaults to [`BootManifest::system`]).
     pub boot_manifest: Option<BootManifest>,
+    /// Start the Service-Manager-owned Remote Access Service (`/srv/remote-access`) during boot.
+    pub remote_access_enabled: bool,
 }
 
 pub trait LlmClientFactory: std::fmt::Debug + Send + Sync {
@@ -136,6 +138,7 @@ impl ServiceManagerConfig {
             tool_secret_resolver: None,
             workspace_isolation_port: None,
             boot_manifest: None,
+            remote_access_enabled: false,
         }
     }
 
@@ -199,6 +202,12 @@ impl ServiceManagerConfig {
     /// Override the Boot Manifest used by Service Manager.
     pub fn with_boot_manifest(mut self, manifest: BootManifest) -> Self {
         self.boot_manifest = Some(manifest);
+        self
+    }
+
+    /// Enable or disable the Remote Access Service (`/srv/remote-access`) during boot.
+    pub fn with_remote_access(mut self, enabled: bool) -> Self {
+        self.remote_access_enabled = enabled;
         self
     }
 }
