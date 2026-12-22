@@ -163,7 +163,11 @@ impl RemoteAccessService {
         config: RemoteAccessConfig,
         command_runner: Arc<dyn ProcessRunner>,
     ) -> Arc<Self> {
-        let login_namespace = LiveNamespace::new(login_namespace.snapshot().child());
+        let mut child_ns = login_namespace.snapshot().child();
+        // Withhold host-Root `/mnt/work` from remote namespaces so remote peers
+        // submit work solely through the lease-tracked `/agent` surface.
+        child_ns.unmount("/mnt/work");
+        let login_namespace = LiveNamespace::new(child_ns);
         if let Some(agent_root) = &agent_root {
             login_namespace.replace_mount(
                 "/agent",
