@@ -24,7 +24,7 @@ pub(crate) fn select_project_directory(
             "invalid absolute namespace directory"
         );
         anyhow::ensure!(
-            !state.machine.is_turn_active() && !state.machine.has_pending_interaction(),
+            state.machine.can_select_project_directory(),
             "directory selection requires settled work"
         );
         state

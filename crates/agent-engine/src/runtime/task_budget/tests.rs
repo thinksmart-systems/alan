@@ -534,6 +534,12 @@ async fn recovery_republishes_budget_wait_once_with_the_same_ordered_continuatio
     assert_eq!(recovered.machine.task_budget_wait.as_ref(), Some(&original));
     let id = publish_wait(&mut recovered).await.unwrap().unwrap();
     assert!(publish_wait(&mut recovered).await.unwrap().is_none());
+    assert!(recovered.machine.can_select_project_directory());
+    recovered
+        .machine
+        .set_confirmation_for_request("other", original.checkpoint.clone());
+    assert!(!recovered.machine.can_select_project_directory());
+    recovered.machine.take_pending("other");
     assert!(recovered.machine.pending_yield(&id).is_some());
     assert_eq!(
         recovered

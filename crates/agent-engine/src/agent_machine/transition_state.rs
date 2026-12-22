@@ -252,6 +252,24 @@ impl AgentMachine {
         !self.transition_state.pending.is_empty()
     }
 
+    /// A budget pause admits no work and grants no Tool approval. The user
+    /// can bind a current directory before extending the budget. Never retarget
+    /// a pending Tool approval or a running turn.
+    pub(crate) fn can_select_project_directory(&self) -> bool {
+        let pending = &self.transition_state.pending;
+        match self.turn_activity() {
+            TurnActivityState::Idle => pending.is_empty(),
+            TurnActivityState::Running => false,
+            TurnActivityState::Paused => {
+                pending.len() == 1
+                    && matches!(
+                        (pending.values().next(), &self.task_budget_wait),
+                        (Some(PendingYield::Confirmation(request)), Some(wait)) if request == &wait.checkpoint
+                    )
+            }
+        }
+    }
+
     pub(crate) fn pending_request_ids(&self) -> Vec<String> {
         self.transition_state.pending_order.clone()
     }
