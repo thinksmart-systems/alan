@@ -45,6 +45,7 @@ fn test_load_from_rollout_restores_latest_compaction_attempt_item_when_summary_i
             RolloutItem::CompactionAttempt(attempt.clone()),
             RolloutItem::Compacted(CompactedItem {
                 retained_messages: None,
+                compaction_count: None,
                 message: "Summary after retry".to_string(),
                 attempt_id: Some(attempt.attempt_id.clone()),
                 trigger: Some(CompactionTrigger::Auto),
@@ -81,6 +82,22 @@ fn test_load_from_rollout_restores_latest_compaction_attempt_item_when_summary_i
         .unwrap();
 
         assert_eq!(machine.latest_compaction_attempt(), Some(&attempt));
+        assert_eq!(machine.compaction_count(), 1);
+        let mut machine = machine;
+        for n in 2..=6 {
+            machine.compact_tape(format!("Round {n}"), 0);
+            machine.record_summary(&format!("Round {n}"));
+        }
+        for pid in ["/proc/2", "/proc/3"] {
+            machine.flush_recorder().await.unwrap();
+            let path = machine.rollout_path().unwrap().clone();
+            drop(machine);
+            machine = AgentMachine::load_from_rollout_in_dir(&path, pid, "mock", temp_dir.path())
+                .await
+                .unwrap();
+            assert_eq!(machine.compaction_count(), 6);
+            assert_eq!(machine.tape_summary(), Some("Round 6"));
+        }
     });
 }
 
@@ -141,6 +158,7 @@ fn test_latest_compaction_attempt_from_rollout_matches_summary_by_attempt_id() {
         RolloutItem::CompactionAttempt(incomplete_retry),
         RolloutItem::Compacted(CompactedItem {
             retained_messages: None,
+            compaction_count: None,
             message: "Summary after retry".to_string(),
             attempt_id: Some(completed_attempt.attempt_id.clone()),
             trigger: Some(CompactionTrigger::Manual),
@@ -285,6 +303,7 @@ fn test_latest_compaction_attempt_from_rollout_does_not_let_linked_summary_overr
         RolloutItem::CompactionAttempt(failure.clone()),
         RolloutItem::Compacted(CompactedItem {
             retained_messages: None,
+            compaction_count: None,
             message: "Summary after retry".to_string(),
             attempt_id: Some("attempt-complete".to_string()),
             trigger: Some(CompactionTrigger::Manual),
@@ -377,6 +396,7 @@ fn test_load_from_rollout_does_not_let_repersisted_linked_summary_override_newer
             RolloutItem::CompactionAttempt(completed_attempt.clone()),
             RolloutItem::Compacted(CompactedItem {
                 retained_messages: None,
+                compaction_count: None,
                 message: "Summary after retry".to_string(),
                 attempt_id: Some(completed_attempt.attempt_id.clone()),
                 trigger: Some(CompactionTrigger::Manual),

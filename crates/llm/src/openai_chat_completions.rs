@@ -780,6 +780,7 @@ fn extract_reasoning_fields(
 
 fn convert_usage(usage: OpenAiChatCompletionsUsage) -> TokenUsage {
     TokenUsage {
+        cost_usd: usage.reported_cost(),
         prompt_tokens: usage.prompt_tokens,
         cached_prompt_tokens: usage
             .prompt_tokens_details

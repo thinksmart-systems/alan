@@ -586,6 +586,8 @@ fn test_build_max_completion_tokens_prefers_extra_params() {
 #[test]
 fn test_convert_usage_extracts_reasoning_tokens() {
     let usage = OpenAiChatCompletionsUsage {
+        cost: Default::default(),
+        cost_usd: Default::default(),
         prompt_tokens: 10,
         prompt_tokens_details: None,
         prompt_cache_hit_tokens: None,
@@ -609,6 +611,8 @@ fn test_convert_usage_extracts_reasoning_tokens() {
 #[test]
 fn test_convert_usage_extracts_cached_prompt_tokens() {
     let usage = OpenAiChatCompletionsUsage {
+        cost: Default::default(),
+        cost_usd: Default::default(),
         prompt_tokens: 10,
         prompt_tokens_details: Some(OpenAiChatCompletionsPromptTokensDetails {
             cached_tokens: Some(6),
@@ -805,4 +809,19 @@ fn empty_tool_results_keep_required_content_on_the_wire() {
         serde_json::json!({"role":"tool","tool_call_id":"read_eof","content":""})
     );
     assert_eq!(messages[1]["content"], "data");
+}
+
+#[test]
+fn chat_cost_keeps_zero_and_distinguishes_missing_or_ambiguous_billing() {
+    use serde_json::json;
+    for (amount, usd, expected) in [
+        (json!(0), json!(null), Some(0.0)),
+        (json!(null), json!(0.125), Some(0.125)),
+        (json!(0.125), json!(0.5), None),
+        (json!(-1), json!(null), None),
+        (json!({"amount":1}), json!(null), None),
+    ] {
+        let usage = serde_json::from_value(json!({"prompt_tokens":1,"completion_tokens":1,"total_tokens":2,"cost":amount,"cost_usd":usd})).unwrap();
+        assert_eq!(convert_usage(usage).cost_usd, expected);
+    }
 }

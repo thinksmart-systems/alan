@@ -252,6 +252,7 @@ async fn test_persist_compaction_observation_batches_attempt_and_summary() {
     };
     let compacted = CompactedItem {
         retained_messages: None,
+        compaction_count: None,
         message: "Summary after retry".to_string(),
         attempt_id: Some(attempt.attempt_id.clone()),
         trigger: Some(CompactionTrigger::Manual),

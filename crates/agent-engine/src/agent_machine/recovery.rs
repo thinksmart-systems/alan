@@ -27,6 +27,7 @@ impl AgentMachine {
         let latest_attempt = attempt.clone();
         let mut items = vec![RolloutItem::CompactionAttempt(attempt)];
         if let Some(mut compacted) = compacted {
+            compacted.compaction_count = Some(self.tape.compaction_count());
             compacted.retained_messages = Some(
                 self.tape
                     .messages()
@@ -370,7 +371,7 @@ impl AgentMachine {
                         })
                         .collect();
                 }
-                RolloutItem::Compacted(compacted) => {
+                RolloutItem::Compacted(mut compacted) => {
                     if let Some(retained) = &compacted.retained_messages {
                         machine.tape.replace(retained.clone());
                     } else if let Some(count) = compacted.output_messages {
@@ -381,7 +382,10 @@ impl AgentMachine {
                             .replace(messages[messages.len().saturating_sub(count)..].to_vec());
                     }
                     // Summary-only legacy records have no defensible retention boundary.
-                    machine.tape.set_summary(compacted.message.clone());
+                    machine
+                        .tape
+                        .restore_compaction(compacted.message.clone(), compacted.compaction_count);
+                    compacted.compaction_count = Some(machine.tape.compaction_count());
                     recovered_compaction = Some(compacted);
                 }
                 RolloutItem::CompactionAttempt(attempt) => {
