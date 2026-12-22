@@ -15,7 +15,7 @@ use tempfile::TempDir;
 use crate::tape::{ContentPart, Message};
 
 use super::build_turn_recall_bundle_for_turn;
-use super::candidates::{collect_hybrid_recall_plan, relative_memory_path_bare};
+use super::candidates::{collect_hybrid_recall_candidates, relative_memory_path_bare};
 use super::system1_routing::{build_memory_routing_request, should_short_circuit_query};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -580,21 +580,18 @@ fn eval_stage1_and_bm25_baseline() {
         let mut runs_by_cap = Vec::new();
 
         for (idx, &cap) in caps.iter().enumerate() {
-            let plan = collect_hybrid_recall_plan(
+            if let Some((_, query, _, candidates)) = collect_hybrid_recall_candidates(
                 Some(temp.path()),
                 Some(&input),
                 None,
                 Some(bootstrap),
                 cap,
-            );
-            if let Some(plan) = plan {
-                let cand_paths: Vec<String> = plan
-                    .candidates
+            ) {
+                let cand_paths: Vec<String> = candidates
                     .iter()
                     .map(|c| relative_memory_path_bare(temp.path(), &c.full_path))
                     .collect();
-                let id_map: Vec<(String, String)> = plan
-                    .candidates
+                let id_map: Vec<(String, String)> = candidates
                     .iter()
                     .map(|c| {
                         (
@@ -610,7 +607,7 @@ fn eval_stage1_and_bm25_baseline() {
                         }
                     }
                 }
-                let req = build_memory_routing_request(&plan, &recent_msgs);
+                let req = build_memory_routing_request(&query, &candidates, &recent_msgs);
                 let req_bytes = serde_json::to_vec(&req).map_or(0, |v| v.len());
                 stage1_bytes_by_cap[idx] += req_bytes;
                 runs_by_cap.push(ExportedCapRun {

@@ -78,15 +78,6 @@ impl RecallCandidate {
     }
 }
 
-/// Deterministic Stage 1 output combining the baseline BM25 selection and hybrid candidate pool.
-#[derive(Debug, Clone)]
-pub(crate) struct HybridRecallPlan {
-    pub(crate) canonical_memory_root: PathBuf,
-    pub(crate) query: String,
-    pub(crate) baseline_paths: Vec<PathBuf>,
-    pub(crate) candidates: Vec<RecallCandidate>,
-}
-
 /// Deterministic baseline selection used directly when System 1 routing is `off`.
 pub(crate) struct BaselineRecallSelection {
     pub(crate) canonical_memory_root: PathBuf,
@@ -152,13 +143,15 @@ pub(crate) fn collect_baseline_recall_paths(
 /// (35% BM25, 45% active `topics/` & project summary, 20% recent `episodic/` & `daily/`) with
 /// spillover into remaining slots when any channel has fewer files than its quota, deduplicated
 /// by canonical path.
-pub(crate) fn collect_hybrid_recall_plan(
+/// Collect deterministic Stage 1 hybrid candidates alongside the baseline BM25 selection,
+/// returning `(canonical_memory_root, query, baseline_paths, candidates)`.
+pub(crate) fn collect_hybrid_recall_candidates(
     memory_dir: Option<&Path>,
     user_input: Option<&[ContentPart]>,
     project_cwd: Option<&str>,
     memory_bootstrap_section: Option<&str>,
     max_candidates: usize,
-) -> Option<HybridRecallPlan> {
+) -> Option<(PathBuf, String, Vec<PathBuf>, Vec<RecallCandidate>)> {
     let memory_dir = memory_dir?;
     let ctx = prepare_store_scan(
         memory_dir,
@@ -277,12 +270,12 @@ pub(crate) fn collect_hybrid_recall_plan(
     admit_from(&topic_ordered, cap);
     admit_from(&recent_ordered, cap);
 
-    Some(HybridRecallPlan {
-        canonical_memory_root: ctx.canonical_memory_root,
-        query: ctx.query,
+    Some((
+        ctx.canonical_memory_root,
+        ctx.query,
         baseline_paths,
         candidates,
-    })
+    ))
 }
 
 fn prepare_store_scan(

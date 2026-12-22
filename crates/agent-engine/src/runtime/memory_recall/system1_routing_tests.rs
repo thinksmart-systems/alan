@@ -18,7 +18,7 @@ use crate::config::{
     MemoryRoutingMode,
 };
 use crate::runtime::memory_recall::candidates::{
-    MAX_CANDIDATE_PREVIEW_CHARS, collect_hybrid_recall_plan, compute_channel_quotas,
+    MAX_CANDIDATE_PREVIEW_CHARS, collect_hybrid_recall_candidates, compute_channel_quotas,
 };
 use crate::runtime::transition::{NamespaceDecisionConnection, NamespaceOperationCleanup};
 use crate::tape::{ContentPart, Message};
@@ -785,17 +785,17 @@ fn hybrid_candidate_pool_enforces_cap_preview_limit_and_symlink_boundary() {
     }
 
     let user_input = [ContentPart::text("rust routing keyword")];
-    let plan = collect_hybrid_recall_plan(
+    let (_, query, _, candidates) = collect_hybrid_recall_candidates(
         Some(&memory_dir),
         Some(&user_input),
         None,
         None,
         DEFAULT_MEMORY_ROUTING_MAX_CANDIDATES,
     )
-    .expect("expected hybrid plan");
+    .expect("expected hybrid candidates");
 
-    assert_eq!(plan.candidates.len(), DEFAULT_MEMORY_ROUTING_MAX_CANDIDATES);
-    for candidate in &plan.candidates {
+    assert_eq!(candidates.len(), DEFAULT_MEMORY_ROUTING_MAX_CANDIDATES);
+    for candidate in &candidates {
         assert_ne!(
             candidate.relative_path, "topics/escape.md",
             "symlink outside memory root must never enter candidate pool"
@@ -807,7 +807,7 @@ fn hybrid_candidate_pool_enforces_cap_preview_limit_and_symlink_boundary() {
         );
     }
 
-    let request = build_memory_routing_request(&plan, &[]);
+    let request = build_memory_routing_request(&query, &candidates, &[]);
     assert!(request.validate().is_ok());
     assert!(
         request
@@ -818,24 +818,21 @@ fn hybrid_candidate_pool_enforces_cap_preview_limit_and_symlink_boundary() {
     );
 
     // Small custom cap (e.g. 6 -> 2 lexical, 3 topic, 1 recent)
-    let small_plan =
-        collect_hybrid_recall_plan(Some(&memory_dir), Some(&user_input), None, None, 6)
-            .expect("expected small hybrid plan");
-    assert_eq!(small_plan.candidates.len(), 6);
+    let (_, _, _, small_candidates) =
+        collect_hybrid_recall_candidates(Some(&memory_dir), Some(&user_input), None, None, 6)
+            .expect("expected small hybrid candidates");
+    assert_eq!(small_candidates.len(), 6);
     assert_eq!(compute_channel_quotas(6), (2, 3, 1));
     assert_eq!(compute_channel_quotas(48), (17, 22, 9));
     assert_eq!(compute_channel_quotas(64), (22, 29, 13));
 
     // Clamping at 64 (`alan_llm::MAX_DECISION_QUESTIONS`) when configured above 64
-    let clamped_plan =
-        collect_hybrid_recall_plan(Some(&memory_dir), Some(&user_input), None, None, 100)
-            .expect("expected clamped hybrid plan");
-    assert_eq!(
-        clamped_plan.candidates.len(),
-        MAX_MEMORY_ROUTING_MAX_CANDIDATES
-    );
+    let (_, clamped_query, _, clamped_candidates) =
+        collect_hybrid_recall_candidates(Some(&memory_dir), Some(&user_input), None, None, 100)
+            .expect("expected clamped hybrid candidates");
+    assert_eq!(clamped_candidates.len(), MAX_MEMORY_ROUTING_MAX_CANDIDATES);
     assert!(
-        build_memory_routing_request(&clamped_plan, &[])
+        build_memory_routing_request(&clamped_query, &clamped_candidates, &[])
             .validate()
             .is_ok()
     );
@@ -865,15 +862,12 @@ fn hybrid_candidate_pool_spills_over_across_channels_when_other_channels_are_spa
     }
 
     let user_input = [ContentPart::text("Follow the rule we agreed on last time")];
-    let plan = collect_hybrid_recall_plan(Some(&memory_dir), Some(&user_input), None, None, 20)
-        .expect("expected spillover plan");
-    assert_eq!(plan.candidates.len(), 20);
-    let topic_count = plan.candidates.iter().filter(|c| c.kind == "topic").count();
-    let episodic_count = plan
-        .candidates
-        .iter()
-        .filter(|c| c.kind == "episodic")
-        .count();
+    let (_, _, _, candidates) =
+        collect_hybrid_recall_candidates(Some(&memory_dir), Some(&user_input), None, None, 20)
+            .expect("expected spillover candidates");
+    assert_eq!(candidates.len(), 20);
+    let topic_count = candidates.iter().filter(|c| c.kind == "topic").count();
+    let episodic_count = candidates.iter().filter(|c| c.kind == "episodic").count();
     assert_eq!(episodic_count, 2);
     assert_eq!(topic_count, 18);
 }
@@ -910,38 +904,40 @@ fn sparse_generation_fast_path_decodes_valid_fenced_and_abstained_and_rejects_ma
     .unwrap();
 
     let user_input = [ContentPart::text("Follow the rule we agreed on last time")];
-    let plan = collect_hybrid_recall_plan(Some(&memory_dir), Some(&user_input), None, None, 48)
-        .expect("expected hybrid plan");
-    let decision_req = build_memory_routing_request(&plan, &[]);
+    let (_, query, _, candidates) =
+        collect_hybrid_recall_candidates(Some(&memory_dir), Some(&user_input), None, None, 48)
+            .expect("expected hybrid candidates");
+    let decision_req = build_memory_routing_request(&query, &candidates, &[]);
     let gen_req = build_sparse_generation_routing_request(&decision_req).expect("sparse gen req");
     assert_eq!(gen_req.max_tokens, Some(256));
     assert!(gen_req.response_schema.is_some());
 
-    // Valid fenced JSON selects c0 at 0.96, omits c1 (-> 0.0)
-    let first_id = plan.candidates[0].id.clone();
-    let second_id = plan.candidates[1].id.clone();
-    let gen_resp = sparse_gen_resp(format!(
-        "```json\n{{\"selected\":[{{\"id\":\"{first_id}\",\"score\":0.96}}]}}\n```"
-    ));
-    let decoded = decode_sparse_generation_routing_response(
-        "openai_chat_completions_compatible",
-        "deepseek-v4.1-flash",
-        &decision_req,
-        gen_resp,
-    )
-    .expect("valid sparse response");
-    assert_eq!(decoded.calibration, CalibrationKind::Uncalibrated);
-    match decoded.answers.get(&first_id) {
-        Some(DecisionAnswer::Score { expected_score, .. }) => {
-            assert!((*expected_score - 0.96).abs() < 1e-6);
-        }
-        other => panic!("unexpected answer for {first_id}: {other:?}"),
-    }
-    match decoded.answers.get(&second_id) {
-        Some(DecisionAnswer::Score { expected_score, .. }) => {
-            assert_eq!(*expected_score, 0.0);
-        }
-        other => panic!("unexpected answer for {second_id}: {other:?}"),
+    // Valid fenced JSON preserves expected_score and passes validate_response across all [0, 1] scores
+    let first_id = candidates[0].id.clone();
+    let second_id = candidates[1].id.clone();
+    for score in [0.0_f64, 0.25, 0.49, 0.50, 0.65, 0.70, 0.75, 0.96, 1.0] {
+        let gen_resp = sparse_gen_resp(format!(
+            "```json\n{{\"selected\":[{{\"id\":\"{first_id}\",\"score\":{score}}}]}}\n```"
+        ));
+        let decoded = decode_sparse_generation_routing_response(
+            "openai_chat_completions_compatible",
+            "deepseek-v4.1-flash",
+            &decision_req,
+            gen_resp,
+        )
+        .expect("valid sparse response");
+        assert_eq!(decoded.calibration, CalibrationKind::Uncalibrated);
+        decision_req
+            .validate_response(&decoded)
+            .expect("valid expected_score");
+        assert!(matches!(
+            decoded.answers.get(&first_id),
+            Some(DecisionAnswer::Score { expected_score, .. }) if (*expected_score - score).abs() < 1e-6
+        ));
+        assert!(matches!(
+            decoded.answers.get(&second_id),
+            Some(DecisionAnswer::Score { expected_score, .. }) if *expected_score == 0.0
+        ));
     }
 
     // Unknown candidate id and out-of-range score must fail decoding so routing fails open cleanly

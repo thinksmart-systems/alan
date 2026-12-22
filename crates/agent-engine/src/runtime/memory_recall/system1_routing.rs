@@ -2,7 +2,7 @@
 //! abstention, calibration-aware gating, fail-open fallback to BM25, and redacted rollout telemetry.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use alan_llm::{
@@ -25,7 +25,7 @@ use crate::runtime::transition::{
 use crate::tape::{ContentPart, Message, parts_to_text};
 
 use super::candidates::{
-    HybridRecallPlan, RecallCandidate, collect_hybrid_recall_plan, relative_memory_path_bare,
+    RecallCandidate, collect_hybrid_recall_candidates, relative_memory_path_bare,
 };
 use super::tokenizer::{aggregate_query_terms, truncate_chars};
 use super::{
@@ -115,13 +115,15 @@ pub(crate) async fn resolve_turn_recall_bundle(
         };
     }
 
-    let Some(plan) = collect_hybrid_recall_plan(
-        Some(memory_dir),
-        req.user_input,
-        req.project_cwd,
-        req.memory_bootstrap_section,
-        req.memory_config.effective_max_routing_candidates(),
-    ) else {
+    let Some((canonical_memory_root, query, baseline_paths, candidates)) =
+        collect_hybrid_recall_candidates(
+            Some(memory_dir),
+            req.user_input,
+            req.project_cwd,
+            req.memory_bootstrap_section,
+            req.memory_config.effective_max_routing_candidates(),
+        )
+    else {
         return RoutedMemoryRecallOutcome {
             bundle: None,
             rollout_event: None,
@@ -130,12 +132,12 @@ pub(crate) async fn resolve_turn_recall_bundle(
 
     let baseline_bundle = render_recall_bundle_for_paths(
         memory_dir,
-        &plan.canonical_memory_root,
-        plan.baseline_paths.clone(),
-        &plan.query,
+        &canonical_memory_root,
+        baseline_paths.clone(),
+        &query,
     );
 
-    if plan.candidates.is_empty() {
+    if candidates.is_empty() {
         return RoutedMemoryRecallOutcome {
             bundle: baseline_bundle,
             rollout_event: None,
@@ -146,7 +148,8 @@ pub(crate) async fn resolve_turn_recall_bundle(
         return fail_open_outcome(
             req.memory_config.routing_mode,
             memory_dir,
-            &plan,
+            &baseline_paths,
+            &candidates,
             baseline_bundle,
             0,
             "system1_unbound",
@@ -158,7 +161,8 @@ pub(crate) async fn resolve_turn_recall_bundle(
         return fail_open_outcome(
             req.memory_config.routing_mode,
             memory_dir,
-            &plan,
+            &baseline_paths,
+            &candidates,
             baseline_bundle,
             0,
             "system1_unbound",
@@ -167,12 +171,13 @@ pub(crate) async fn resolve_turn_recall_bundle(
         );
     }
 
-    let decision_request = build_memory_routing_request(&plan, req.recent_messages);
+    let decision_request = build_memory_routing_request(&query, &candidates, req.recent_messages);
     if decision_request.validate().is_err() {
         return fail_open_outcome(
             req.memory_config.routing_mode,
             memory_dir,
-            &plan,
+            &baseline_paths,
+            &candidates,
             baseline_bundle,
             0,
             "invalid_request",
@@ -206,7 +211,8 @@ pub(crate) async fn resolve_turn_recall_bundle(
             fail_open_outcome(
                 req.memory_config.routing_mode,
                 memory_dir,
-                &plan,
+                &baseline_paths,
+                &candidates,
                 baseline_bundle,
                 latency_ms,
                 fallback_reason,
@@ -217,7 +223,10 @@ pub(crate) async fn resolve_turn_recall_bundle(
         DecisionAttempt::Success(success) => finalize_routed_response(
             req.memory_config,
             memory_dir,
-            &plan,
+            &canonical_memory_root,
+            &query,
+            &baseline_paths,
+            &candidates,
             baseline_bundle,
             &decision_request,
             success.response,
@@ -298,19 +307,14 @@ fn is_trivial_acknowledgement(query: &str) -> bool {
 /// Construct the single-shot batch `DecisionRequest` over scrubbed user text, recent turns,
 /// and bounded Stage 1 candidate cards.
 pub(crate) fn build_memory_routing_request(
-    plan: &HybridRecallPlan,
+    query: &str,
+    candidates: &[RecallCandidate],
     recent_messages: &[Message],
 ) -> DecisionRequest {
-    let scrubbed_request = truncate_chars(
-        redact_secret_tokens(&plan.query).trim(),
-        MAX_USER_REQUEST_CHARS,
-    );
+    let scrubbed_request =
+        truncate_chars(redact_secret_tokens(query).trim(), MAX_USER_REQUEST_CHARS);
     let recent_turns = build_recent_turns_json(recent_messages);
-    let cards: Vec<_> = plan
-        .candidates
-        .iter()
-        .map(RecallCandidate::to_card)
-        .collect();
+    let cards: Vec<_> = candidates.iter().map(RecallCandidate::to_card).collect();
 
     let state = json!({
         "user_request": scrubbed_request,
@@ -319,7 +323,7 @@ pub(crate) fn build_memory_routing_request(
     });
 
     let mut questions = BTreeMap::new();
-    for candidate in &plan.candidates {
+    for candidate in candidates {
         questions.insert(
             candidate.id.clone(),
             DecisionQuestion::Score {
@@ -389,7 +393,10 @@ fn build_recent_turns_json(messages: &[Message]) -> Vec<Value> {
 fn finalize_routed_response(
     memory_config: &MemoryConfig,
     memory_dir: &Path,
-    plan: &HybridRecallPlan,
+    canonical_memory_root: &Path,
+    query: &str,
+    baseline_paths: &[PathBuf],
+    candidates: &[RecallCandidate],
     baseline_bundle: Option<String>,
     request: &DecisionRequest,
     response: DecisionResponse,
@@ -400,7 +407,8 @@ fn finalize_routed_response(
         return fail_open_outcome(
             memory_config.routing_mode,
             memory_dir,
-            plan,
+            baseline_paths,
+            candidates,
             baseline_bundle,
             latency_ms,
             "malformed_response",
@@ -410,17 +418,17 @@ fn finalize_routed_response(
     }
 
     let mut scores_by_path: BTreeMap<String, f64> = BTreeMap::new();
-    let mut scored_candidates: Vec<(&RecallCandidate, f64)> =
-        Vec::with_capacity(plan.candidates.len());
+    let mut scored_candidates: Vec<(&RecallCandidate, f64)> = Vec::with_capacity(candidates.len());
 
-    for candidate in &plan.candidates {
+    for candidate in candidates {
         let Some(DecisionAnswer::Score { expected_score, .. }) =
             response.answers.get(&candidate.id)
         else {
             return fail_open_outcome(
                 memory_config.routing_mode,
                 memory_dir,
-                plan,
+                baseline_paths,
+                candidates,
                 baseline_bundle,
                 latency_ms,
                 "malformed_response",
@@ -432,7 +440,8 @@ fn finalize_routed_response(
             return fail_open_outcome(
                 memory_config.routing_mode,
                 memory_dir,
-                plan,
+                baseline_paths,
+                candidates,
                 baseline_bundle,
                 latency_ms,
                 "malformed_response",
@@ -483,9 +492,9 @@ fn finalize_routed_response(
                     .collect();
                 let routed_bundle = render_recall_bundle_for_paths(
                     memory_dir,
-                    &plan.canonical_memory_root,
+                    canonical_memory_root,
                     selected_full_paths,
-                    &plan.query,
+                    query,
                 );
                 (routed_bundle, true, None)
             }
@@ -496,7 +505,8 @@ fn finalize_routed_response(
         memory_config.routing_mode,
         applied,
         memory_dir,
-        plan,
+        baseline_paths,
+        candidates,
         selected_paths,
         scores_by_path,
         abstained,
@@ -521,7 +531,8 @@ fn finalize_routed_response(
 fn fail_open_outcome(
     mode: MemoryRoutingMode,
     memory_dir: &Path,
-    plan: &HybridRecallPlan,
+    baseline_paths: &[PathBuf],
+    candidates: &[RecallCandidate],
     baseline_bundle: Option<String>,
     latency_ms: u64,
     fallback_reason: &str,
@@ -532,7 +543,8 @@ fn fail_open_outcome(
         mode,
         false,
         memory_dir,
-        plan,
+        baseline_paths,
+        candidates,
         Vec::new(),
         BTreeMap::new(),
         false,
@@ -557,7 +569,8 @@ fn build_rollout_event_payload(
     mode: MemoryRoutingMode,
     applied: bool,
     memory_dir: &Path,
-    plan: &HybridRecallPlan,
+    baseline_paths: &[PathBuf],
+    candidates: &[RecallCandidate],
     selected_paths: Vec<String>,
     scores: BTreeMap<String, f64>,
     abstained: bool,
@@ -568,13 +581,11 @@ fn build_rollout_event_payload(
     latency_ms: u64,
     fallback_reason: Option<&str>,
 ) -> Value {
-    let candidate_paths: Vec<String> = plan
-        .candidates
+    let candidate_paths: Vec<String> = candidates
         .iter()
         .map(|candidate| candidate.relative_path.clone())
         .collect();
-    let baseline_paths: Vec<String> = plan
-        .baseline_paths
+    let baseline_paths: Vec<String> = baseline_paths
         .iter()
         .map(|path| relative_memory_path_bare(memory_dir, path))
         .collect();
@@ -582,7 +593,7 @@ fn build_rollout_event_payload(
     json!({
         "mode": mode,
         "applied": applied,
-        "candidate_count": plan.candidates.len(),
+        "candidate_count": candidates.len(),
         "candidate_paths": candidate_paths,
         "baseline_paths": baseline_paths,
         "selected_paths": selected_paths,
@@ -701,17 +712,20 @@ pub(crate) fn decode_sparse_generation_routing_response(
     let mut answers = BTreeMap::new();
     for question_id in request.questions.keys() {
         let score = selected_scores.get(question_id).copied().unwrap_or(0.0);
-        let (p_irr, p_help, p_ess) = if score >= 0.75 {
-            (0.0, (1.0 - score) * 2.0, 1.0 - (1.0 - score) * 2.0)
-        } else if score >= 0.25 {
-            (1.0 - score * 2.0, score * 2.0, 0.0)
+        // Linearly interpolate between adjacent discrete levels (0.0, 0.5, 1.0) so the
+        // synthesized probability distribution preserves `expected_score == score` for all
+        // `score in [0.0, 1.0]` and always passes `DecisionRequest::validate_response`.
+        let (p_irr, p_help, p_ess) = if score >= 0.5 {
+            let p_ess = ((score - 0.5) * 2.0).clamp(0.0, 1.0);
+            (0.0, 1.0 - p_ess, p_ess)
         } else {
-            (1.0, 0.0, 0.0)
+            let p_help = (score * 2.0).clamp(0.0, 1.0);
+            (1.0 - p_help, p_help, 0.0)
         };
         let mut probs = BTreeMap::new();
-        probs.insert("irrelevant".to_string(), p_irr.clamp(0.0, 1.0));
-        probs.insert("helpful".to_string(), p_help.clamp(0.0, 1.0));
-        probs.insert("essential".to_string(), p_ess.clamp(0.0, 1.0));
+        probs.insert("irrelevant".to_string(), p_irr);
+        probs.insert("helpful".to_string(), p_help);
+        probs.insert("essential".to_string(), p_ess);
         answers.insert(
             question_id.clone(),
             DecisionAnswer::Score {
