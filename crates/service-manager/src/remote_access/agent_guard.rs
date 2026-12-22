@@ -82,9 +82,9 @@ fn ensure_tracked_input_payload(raw: &[u8]) -> Result<(Vec<u8>, Option<String>),
     if let Some(json_bytes) = raw.strip_prefix(INPUT_V1_MAGIC)
         && let Ok(val) = serde_json::from_slice::<serde_json::Value>(json_bytes)
         && let Some(id) = val.get("submission_id").and_then(|v| v.as_str())
-        && let Ok(parsed) = uuid::Uuid::parse_str(id)
+        && uuid::Uuid::parse_str(id).is_ok()
     {
-        return Ok((raw.to_vec(), Some(parsed.to_string())));
+        return Ok((raw.to_vec(), Some(id.to_string())));
     }
     let text = std::str::from_utf8(raw).map_err(|_| ErrorCode::BadRequest)?;
     if text.trim().is_empty() {
