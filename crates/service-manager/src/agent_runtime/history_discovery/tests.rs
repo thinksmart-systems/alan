@@ -698,3 +698,61 @@ fn budget_wait_tracks_recovery_even_without_an_ordinary_checkpoint() {
     lines.push(line("agent_task_budget_v1", ledger));
     assert!(!read(&lines).has_pending_checkpoint);
 }
+
+#[test]
+fn explicit_commands_settle_only_on_their_own_structured_result() {
+    use RolloutMessageRole::{Assistant, Tool, User};
+    use alan_agent_engine::InputIntent;
+    use alan_agent_engine::tape::{Message, ToolRequest};
+
+    let temp = TempDir::new().unwrap();
+    let stores = test_stores(temp.path());
+    let file = stores.rollouts.join("command.jsonl");
+    let timestamp = "2026-12-22T00:00:00Z";
+    let line = |role, message| {
+        serde_json::to_string(&RolloutItem::Message(MessageRecord {
+            role,
+            content: None,
+            tool_name: None,
+            message: Some(message),
+            timestamp: timestamp.into(),
+        }))
+        .unwrap()
+    };
+    let status = |name: &str, intent, result: Option<(&str, bool)>| {
+        let user = Message::User {
+            parts: vec![],
+            input_intent: intent,
+            input_source: None,
+        };
+        let request = ToolRequest {
+            id: "one".into(),
+            name: name.into(),
+            arguments: serde_json::json!({}),
+        };
+        let mut lines = vec![
+            meta_line("command", "/mnt/test", timestamp),
+            line(User, user),
+            line(Assistant, Message::assistant_with_tools("", vec![request])),
+        ];
+        if let Some((id, success)) = result {
+            lines.push(line(
+                Tool,
+                Message::tool_structured(id, serde_json::json!({"success":success})),
+            ));
+        }
+        fs::write(&file, lines.join("\n") + "\n").unwrap();
+        parse_rollout_file("command.jsonl", &file, SystemTime::UNIX_EPOCH, None)
+            .entry
+            .unwrap()
+            .last_status
+    };
+    for name in ["bash", "cd"] {
+        let command = Some(InputIntent::Command);
+        assert_eq!(status(name, command, Some(("one", true))), "completed");
+        assert_eq!(status(name, command, Some(("one", false))), "attention");
+        assert_eq!(status(name, command, None), "partial");
+        assert_eq!(status(name, command, Some(("other", true))), "partial");
+        assert_eq!(status(name, None, Some(("one", true))), "partial");
+    }
+}
