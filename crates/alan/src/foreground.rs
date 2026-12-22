@@ -253,6 +253,19 @@ pub(super) async fn run_bare_in_foreground_instance(
                     .is_some() =>
         {
             let verified_posture = match async {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    if paths.probe_live_host()?.is_some() {
+                        break;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        anyhow::bail!(
+                            "timed out waiting for canonical Alan host at {} to become ready",
+                            paths.socket.display()
+                        );
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
                 let live_posture = alan_os_host::HostCommandPlane::new(paths.clone())
                     .root_trust_posture()
                     .await?;

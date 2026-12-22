@@ -309,7 +309,7 @@ pub(crate) async fn run_host_grant_action_with_store(
             let record = store.revoke_grant(&id)?;
             if let Some(runtime_dir) = live_runtime_dir {
                 let paths =
-                    alan_os_host::HostEndpointPaths::from_runtime_dir(&PathBuf::from(runtime_dir))?;
+                    alan_os_host::HostEndpointPaths::resolve(Some(&PathBuf::from(runtime_dir)))?;
                 if let Err(error) = alan_os_host::HostCommandPlane::new(paths)
                     .revoke_host_mount(&id)
                     .await

@@ -131,10 +131,11 @@ async fn open_session_inner(
     request: OpenSessionRequest,
 ) -> Result<OpenedSession> {
     let mut options = SessionLaunchOptions::default();
+    let mut process_override = None;
     if let Some(trust_posture) = request.trust_posture {
         let mut process = base_process_config.clone();
         process.trust_posture = trust_posture;
-        options = options.with_process(process);
+        process_override = Some(process);
     }
     if let Some(cwd) = request.cwd {
         options = options.with_cwd(cwd);
@@ -144,6 +145,13 @@ async fn open_session_inner(
     }
     if let Some(ephemeral_rollout) = request.ephemeral_rollout {
         options = options.with_ephemeral_rollout(ephemeral_rollout);
+        if ephemeral_rollout {
+            let process = process_override.get_or_insert_with(|| base_process_config.clone());
+            process.set_ephemeral_context(true);
+        }
+    }
+    if let Some(process) = process_override {
+        options = options.with_process(process);
     }
 
     // Validate all requested host mount directories before spawning the Process.
