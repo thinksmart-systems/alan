@@ -239,8 +239,16 @@ async fn test_namespace_live_turn_generation_retries_transient_stream_failure() 
 
 #[tokio::test]
 async fn cancellation_during_output_prevents_successful_settlement() {
-    for content in ["answer before cancellation", ""] {
-        let mut state = create_test_state_with_provider(ContentMockProvider::new(content));
+    use super::turn_execution::scripted_reply;
+    for retry in [false, true] {
+        let mut replies = vec![scripted_reply("answer before cancellation")];
+        if retry {
+            replies.insert(0, scripted_reply(""));
+        }
+        let mut state = create_test_state_with_provider(SequenceMockProvider::new(
+            replies,
+            Arc::new(AtomicUsize::new(0)),
+        ));
         state.core_config.memory.enabled = false;
         state.machine.accept_submission("cancel-during-output");
         state.machine.set_turn_activity(TurnActivityState::Running);

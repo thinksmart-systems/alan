@@ -814,62 +814,6 @@ where
             continue;
         }
 
-        if response.content.is_empty() {
-            let fallback_text = "I apologize, but I couldn't generate a response.";
-            // Persist fallback output (and any reasoning metadata) to tape so
-            // subsequent turns can reference what the assistant actually emitted.
-            state.machine.add_assistant_message_with_reasoning(
-                fallback_text,
-                response.thinking.as_deref(),
-                response.thinking_signature.as_deref(),
-                &response.redacted_thinking,
-            );
-            agent_files
-                .write_assistant_output(fallback_text)
-                .await
-                .context("write namespace fallback assistant output")?;
-            writer
-                .append_record(
-                    "assistant",
-                    fallback_text,
-                    state.machine.current_submission_id(),
-                    state.machine.related_submission_ids(),
-                )
-                .await
-                .context("write namespace fallback turn tape state")?;
-            let memory_runtime = turn_memory_runtime(state);
-            finalize_turn_memory_best_effort(
-                memory_runtime,
-                FinalizeTurnMemoryRequest {
-                    surfaces_refreshed: false,
-                    surfaces_context: "fallback-turn-completed",
-                    promotion_context: "after fallback turn",
-                },
-            )
-            .await;
-            emit(Event::TextDelta {
-                chunk: fallback_text.to_string(),
-                is_final: true,
-            })
-            .await;
-            if check_turn_cancelled(
-                &mut state.machine,
-                &agent_files,
-                &host_mount_requests,
-                emit,
-                cancel,
-            )
-            .await?
-            {
-                return Ok(TurnExecutionOutcome::Finished);
-            }
-            emit(Event::TurnCompleted {
-                summary: Some("Turn completed with empty response fallback".to_string()),
-            })
-            .await;
-            return Ok(TurnExecutionOutcome::Finished);
-        }
-
         let memory_runtime = turn_memory_runtime(state);
         finalize_turn_memory_best_effort(
             memory_runtime,
