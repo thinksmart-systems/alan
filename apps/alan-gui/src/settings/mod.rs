@@ -308,7 +308,7 @@ pub fn render_rail(store: Store) -> View {
             store,
             tab_parts.as_ref(),
             "routing",
-            "Connections & Routing",
+            "Models & Accounts",
             SettingsTab::Routing,
         ))
         .child(group("Extensions"))
@@ -345,7 +345,7 @@ pub fn render_rail(store: Store) -> View {
     }
 
     column()
-        .w(px(248.0))
+        .w(px(184.0))
         .h_full()
         .flex_shrink_0()
         .gap(px(0.0))

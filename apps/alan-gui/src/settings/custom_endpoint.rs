@@ -366,7 +366,11 @@ impl CustomEndpointForm {
     }
 }
 
-fn text_field(placeholder: impl IntoReactive<String>, value: Signal<String>, masked: bool) -> View {
+pub(super) fn text_field(
+    placeholder: impl IntoReactive<String>,
+    value: Signal<String>,
+    masked: bool,
+) -> View {
     let inp = input()
         .w_full()
         .text_size(px(ts::SMALL))

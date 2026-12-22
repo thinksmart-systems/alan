@@ -67,7 +67,7 @@ pub enum SettingsTab {
 }
 impl_agent_choice!(SettingsTab {
     General => "general", "General";
-    Routing => "routing", "Connections & Routing";
+    Routing => "routing", "Models & Accounts";
     Mcp => "mcp", "MCP Servers";
     Skills => "skills", "Skills & Packages";
     Memory => "memory", "Memory";

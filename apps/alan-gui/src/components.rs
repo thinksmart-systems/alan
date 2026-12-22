@@ -634,20 +634,19 @@ pub fn project_tool(
 pub(crate) fn draft_model(
     roles: &[String],
 ) -> Option<(String, Option<alan_agent_protocol::ReasoningEffort>)> {
-    let role = roles
-        .iter()
-        .find_map(|line| line.strip_prefix("default: accounts/"))?;
-    let (_, call) = role.split_once("/call/")?;
-    let (model, effort) = call
-        .split_once(" (effort=")
-        .map_or((call, None), |(name, raw)| {
-            (name, raw.strip_suffix(')').and_then(|e| e.parse().ok()))
-        });
-    Some((model.replace("%2F", "/").replace("%25", "%"), effort))
+    let (target, effort) = crate::cli_bridge::binding(roles, "default")?;
+    let (_, model) = target.strip_prefix("accounts/")?.split_once("/call/")?;
+    Some((
+        model.replace("%2F", "/").replace("%25", "%"),
+        effort.and_then(|e| e.parse().ok()),
+    ))
 }
 
 pub(crate) fn model_name(model: &str) -> String {
     let slug = model.rsplit('/').next().unwrap_or_default();
+    if slug == "deepseek-v4.1-flash" {
+        return "DeepSeek V4.1 Flash".into();
+    }
     if let Some(version) = slug.strip_prefix("gpt-") {
         let (number, variant) = version.split_once('-').unwrap_or((version, ""));
         let mut label = format!("GPT-{number}");

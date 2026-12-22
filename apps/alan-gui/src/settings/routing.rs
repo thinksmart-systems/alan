@@ -1,334 +1,487 @@
-//! Connections, Routing Accounts, Pools, and Runtime Role Bindings tab
-//! backed by `alan connection|account|pool|role list` (zero secrets shown).
-
+//! The CLI owns credentials and saved role bindings. Edits here are local until Save.
+use super::{
+    custom_endpoint::{self, CustomEndpointForm, text_field},
+    page_header, page_shell, section_head, setting_row,
+};
+use crate::{
+    cli_bridge::{RoutingOverview, binding, run_alan_sync, run_alan_sync_with_stdin},
+    components::*,
+    state::Store,
+};
 use nsh_core::prelude::*;
 
-use crate::components::*;
-use crate::state::Store;
+const ROLES: [(&str, &str, &str); 3] = [
+    ("default", "New chats", "Writes replies and uses tools."),
+    (
+        "system1",
+        "Decision model",
+        "System 1 · Evaluates proposed actions.",
+    ),
+    (
+        "system2",
+        "Deliberation",
+        "System 2 · Handles deeper reasoning when requested.",
+    ),
+];
 
-use super::custom_endpoint::{self, CustomEndpointForm};
-use super::{page_header, page_shell, pill_tag, section_head, status_pill};
+fn field<'a>(line: &'a str, name: &str) -> &'a str {
+    line.split(" | ")
+        .find_map(|cell| cell.strip_prefix(name))
+        .unwrap_or_default()
+}
+
+fn account_name(id: &str) -> String {
+    match id {
+        "chatgpt-main" => "ChatGPT".into(),
+        "commandcode-main" => "CommandCode".into(),
+        "openrouter-main" => "OpenRouter".into(),
+        "typesafe-main" => "TypeSafe Jev".into(),
+        _ => id.into(),
+    }
+}
+
+fn current(r: &RoutingOverview, role: &str) -> String {
+    let Some((target, effort)) = binding(&r.roles, role) else {
+        return "Not set".into();
+    };
+    if let Some(pool) = target.strip_prefix("pools/") {
+        return format!("Pool · {pool}");
+    }
+    let Some((account, slug)) = target
+        .strip_prefix("accounts/")
+        .and_then(|s| s.split_once("/call/"))
+    else {
+        return target.into();
+    };
+    let model = model_name(&slug.replace("%2F", "/").replace("%25", "%"));
+    let name = account_name(account);
+    match effort {
+        Some(e) => format!("{model}  ·  {name}  ·  {e}"),
+        None => format!("{model}  ·  {name}"),
+    }
+}
 
 pub fn render(store: Store) -> View {
-    let custom_form = CustomEndpointForm::new(store.custom_endpoint_form_open);
-    let connections = move || {
-        store
-            .routing
-            .get()
-            .map(|r| r.connections)
-            .unwrap_or_default()
+    let editing = signal("");
+    let custom = CustomEndpointForm::new(store.custom_endpoint_form_open);
+    let show = move |role| {
+        custom.close_and_reset();
+        editing.set(role);
     };
-    let profiles = move || {
-        connections()
-            .into_iter()
-            .filter(|l| l.contains('|'))
-            .collect::<Vec<_>>()
+    let models = move || {
+        let mut models = column().gap(px(0.)).child(hairline());
+        for (role, title, detail) in ROLES {
+            models = models
+                .child(dynamic(move || {
+                    if editing.get() == role {
+                        return column()
+                            .gap(px(10.))
+                            .py(px(12.))
+                            .child(
+                                row()
+                                    .child(body(title).font_weight(FontWeight::MEDIUM))
+                                    .child(view().flex_1())
+                                    .child(button("Cancel", Tone::Quiet, move || editing.set(""))),
+                            )
+                            .child(small(detail))
+                            .child(editor(store, role, editing));
+                    }
+                    let value = store
+                        .routing
+                        .with(|r| r.as_ref().map(|r| current(r, role)))
+                        .unwrap_or_else(|| "Loading…".into());
+                    setting_row(
+                        title,
+                        value,
+                        button("Change", Tone::Quiet, move || show(role)),
+                    )
+                }))
+                .child(hairline());
+        }
+        models
     };
-    let meta = move || {
-        connections()
-            .into_iter()
-            .filter(|l| !l.contains('|'))
-            .collect::<Vec<_>>()
-    };
-
-    let login = move |name: &'static str, provider: &'static str| {
-        button(name, Tone::Plain, move || {
+    let mut connect =
+        row()
+            .gap(px(6.))
+            .flex_wrap()
+            .child(button("Connect Jev", Tone::Plain, move || show("jev")));
+    for (label, id) in [
+        ("ChatGPT", "chatgpt"),
+        ("OpenRouter", "openrouter"),
+        ("Vertex AI", "vertex"),
+    ] {
+        connect = connect.child(button(label, Tone::Quiet, move || {
+            let (args, info) = if id == "vertex" {
+                (
+                    vec!["login", id],
+                    "Opens your browser and makes Vertex AI the default.",
+                )
+            } else {
+                (
+                    vec!["login", id, "--no-default"],
+                    "Opens your browser. Your model choices stay unchanged.",
+                )
+            };
             store.request_confirm(
-                format!("Connect {name}?"),
-                "Alan will open your browser and set this provider as the default. Your draft will not be sent.",
+                format!("Connect {label}?"),
+                info,
                 "Open browser",
                 move || {
-                    if store.cli_busy.get_untracked() {
-                        store.toast.set(Some(("Alan is busy. Try again shortly.".into(), false)));
-                        return;
-                    }
-                    store.cli_busy.set(true);
-                    crate::state::spawn_detached(async move {
-                        let login = blocking(move || crate::cli_bridge::run_alan_sync(&["login", provider])).await;
-                        store.cli_busy.set(false);
-                        if matches!(login, Ok(Ok(_))) {
-                            store.refresh_routing();
-                            store.toast.set(Some(("Connected. Return to your draft to send.".into(), true)));
-                        } else {
-                            store.toast.set(Some(("Sign-in unfinished. Retry here. Draft preserved.".into(), false)));
-                        }
-                    });
+                    let args = args.clone();
+                    connect_account(store, editing, move || run_alan_sync(&args), false);
                 },
             );
-        })
-    };
-    let connections_group = column()
-        .gap(px(0.0))
-        .child(section_head("Connections", Some("alan connection list")))
+        }));
+    }
+    connect = connect.child(button("Custom endpoint", Tone::Quiet, move || {
+        editing.set("");
+        custom.toggle()
+    }));
+    let details = signal(false);
+    let accounts = column()
+        .gap(px(8.))
+        .child(section_head("Accounts", None))
+        .child(connect)
         .child(when(
-            move || profiles().is_empty() && meta().is_empty(),
-            || {
-                view()
-                    .py(px(14.0))
-                    .child(small("No connection profiles configured."))
-            },
-        ))
-        .child(each(
-            profiles,
-            |line: &String| line.clone(),
-            |line, idx| {
-                let line_val = line.get();
-                column()
-                    .gap(px(0.0))
-                    .child(when(move || idx.get() > 0, hairline))
-                    .child(parsed_profile_row(&line_val))
-            },
+            move || editing.get() == "jev",
+            move || jev(store, editing),
         ))
         .child(when(
-            move || !meta().is_empty(),
+            move || custom.open.get(),
+            move || custom_endpoint::render_card(store, custom),
+        ))
+        .child(dynamic(move || {
+            let Some(r) = store.routing.get() else {
+                return view();
+            };
+            let mut list = column().gap(px(0.));
+            for line in r.accounts.iter().filter(|s| s.contains(" | ")) {
+                let id = line.split(" | ").next().unwrap_or_default();
+                let state = match field(line, "credential=") {
+                    "configured" => "Credential saved",
+                    "none" => "No key required",
+                    _ => "Sign-in needed",
+                };
+                let balance = field(line, "balance=");
+                let detail = if matches!(balance, "" | "unknown") {
+                    state.into()
+                } else {
+                    format!("{state} · {balance}")
+                };
+                list = list.child(hairline()).child(
+                    row()
+                        .gap(px(8.))
+                        .py(px(9.))
+                        .child(body(account_name(id)))
+                        .child(view().flex_1())
+                        .child(small(detail)),
+                );
+            }
+            list
+        }))
+        .child(row().child(button(
             move || {
-                column().gap(px(4.0)).pt(px(10.0)).child(hairline()).child(
-                    column().gap(px(4.0)).pt(px(8.0)).child(each(
-                        meta,
-                        |line: &String| line.clone(),
-                        |line, _| {
-                            let raw = line.get();
-                            if let Some((k, v)) = raw.split_once(':') {
-                                row()
-                                    .items_start()
-                                    .gap(px(8.0))
-                                    .child(caption(format!("{}:", k.trim())))
-                                    .child(
-                                        view()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .child(path(v.trim().to_string())),
-                                    )
-                            } else {
-                                view().child(path(raw))
-                            }
-                        },
-                    )),
-                )
+                if details.get() {
+                    "Hide details"
+                } else {
+                    "Account details & pools"
+                }
             },
-        ));
-
-    let accounts_group = editorial_list(
-        "Accounts & Quotas",
-        "alan account list",
-        "No routing accounts configured.",
-        move || store.routing.get().map(|r| r.accounts).unwrap_or_default(),
-    );
-    let pools_group = editorial_list(
-        "Routing Pools",
-        "alan pool list",
-        "No routing pools configured.",
-        move || store.routing.get().map(|r| r.pools).unwrap_or_default(),
-    );
-    let roles_group = editorial_list(
-        "Runtime Role Bindings",
-        "alan role list",
-        "No explicit role bindings.",
-        move || store.routing.get().map(|r| r.roles).unwrap_or_default(),
-    );
-
+            Tone::Quiet,
+            move || details.update(|v| *v = !*v),
+        )))
+        .child(dynamic(move || {
+            let mut list = column().gap(px(8.));
+            if details.get()
+                && let Some(r) = store.routing.get()
+            {
+                let endpoints = r
+                    .connections
+                    .into_iter()
+                    .filter(|l| l.contains("endpoint="));
+                for line in r.accounts.into_iter().chain(r.pools).chain(endpoints) {
+                    list = list.child(mono_small(line));
+                }
+            }
+            list
+        }));
     page_shell(
         column()
             .child(page_header(
-                "Connections & Routing",
-                "Sign in through the Alan CLI. Your task stays in its draft.",
-                button_sized("Refresh", Tone::Plain, BtnSize::Xs, move || {
-                    store.refresh_routing()
+                "Models & Accounts",
+                "Applies to new Alan instances.",
+                button("Refresh", Tone::Quiet, move || {
+                    if !store.cli_busy.get_untracked() {
+                        store.refresh_routing()
+                    }
                 }),
             ))
-            .child(
-                row()
-                    .child(login("ChatGPT", "chatgpt"))
-                    .child(login("OpenRouter", "openrouter"))
-                    .child(login("Vertex AI", "vertex"))
-                    .child(button("+ Custom Endpoint", Tone::Plain, move || {
-                        custom_form.toggle()
-                    })),
-            )
             .child(when(
-                move || custom_form.open.get(),
-                move || custom_endpoint::render_card(store, custom_form),
+                move || editing.get() != "jev" && !custom.open.get(),
+                models,
             ))
-            .child(when(
-                move || store.cli_busy.get(),
-                || small("Waiting for Alan…"),
-            ))
-            .child(connections_group)
-            .child(accounts_group)
-            .child(pools_group)
-            .child(roles_group),
+            .child(accounts)
+            .child(when(move || store.cli_busy.get(), || small("Working…"))),
     )
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ParsedProfileRow {
-    name: String,
-    subtitle: String,
-    driver: Option<String>,
-    is_default: bool,
-    cred_state: Option<(&'static str, bool)>,
-}
-
-fn parse_profile_row(line: &str) -> ParsedProfileRow {
-    let parts: Vec<&str> = line
-        .split('|')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    let name = parts.first().copied().unwrap_or(line).to_string();
-    let mut is_default = false;
-    let mut cred_state: Option<(&'static str, bool)> = None;
-    let mut driver: Option<String> = None;
-    let mut endpoint: Option<&str> = None;
-    let mut details = Vec::new();
-    for part in parts.iter().skip(1) {
-        if *part == "default" {
-            is_default = true;
-        } else if *part == "credential=configured" {
-            cred_state = Some(("configured", true));
-        } else if *part == "credential=unset" {
-            cred_state = Some(("unset", false));
-        } else if *part == "credential=none" {
-            cred_state = Some(("no auth", true));
-        } else if let Some(v) = part.strip_prefix("driver=") {
-            if !v.is_empty() {
-                driver = Some(v.to_string());
-            }
-        } else if let Some(v) = part.strip_prefix("endpoint=") {
-            if !v.is_empty() {
-                endpoint = Some(v);
-            }
-        } else {
-            details.push(part.strip_prefix("provider=").unwrap_or(part));
+fn jev(store: Store, editing: Signal<&'static str>) -> View {
+    let key = signal(String::new());
+    let save_key = move || {
+        if store.cli_busy.get_untracked() {
+            return;
         }
-    }
-    if let Some(ep) = endpoint {
-        details.push(ep);
-    }
-    ParsedProfileRow {
-        name,
-        subtitle: details.join(" · "),
-        driver,
-        is_default,
-        cred_state,
-    }
-}
-
-fn parsed_profile_row(line: &str) -> View {
-    let parsed = parse_profile_row(line);
-    let has_subtitle = !parsed.subtitle.is_empty();
-    let driver = parsed.driver;
-    let has_driver = driver.is_some();
-    let is_default = parsed.is_default;
-    let cred_state = parsed.cred_state;
-
-    row()
-        .py(px(12.0))
-        .gap(px(12.0))
-        .child(
-            column()
-                .flex_1()
-                .min_w(px(0.0))
-                .gap(px(2.0))
-                .child(body(parsed.name).font_weight(FontWeight::MEDIUM))
-                .child(when(
-                    move || has_subtitle,
-                    move || path(parsed.subtitle.clone()),
-                )),
-        )
-        .child(when(
-            move || has_driver,
-            move || pill_tag(driver.clone().unwrap_or_default(), false),
-        ))
-        .child(when(move || is_default, || pill_tag("default", true)))
-        .child(when(
-            move || cred_state.is_some(),
+        let secret = key.get_untracked();
+        if secret.trim().is_empty() || secret.trim().contains(['\r', '\n']) {
+            store
+                .toast
+                .set(Some(("Enter one Jev API key.".into(), false)));
+            return;
+        }
+        key.set(String::new());
+        connect_account(
+            store,
+            editing,
             move || {
-                let (label, ok) = cred_state.unwrap_or(("", false));
-                status_pill(label, ok)
+                run_alan_sync_with_stdin(
+                    &["account", "add", "jev", "--api-key-stdin"],
+                    secret.trim(),
+                )
             },
-        ))
-}
-
-fn editorial_list(
-    title: &'static str,
-    cli_hint: &'static str,
-    empty: &'static str,
-    rows: impl Fn() -> Vec<String> + 'static,
-) -> View {
-    let rows_rc = std::rc::Rc::new(rows);
-    let r_empty = rows_rc.clone();
-    let r_each = rows_rc;
-    column()
-        .gap(px(0.0))
-        .child(section_head(title, Some(cli_hint)))
-        .child(when(
-            move || r_empty().is_empty(),
-            move || view().py(px(14.0)).child(small(empty)),
-        ))
-        .child(each(
-            move || r_each(),
-            |line: &String| line.clone(),
-            |line, idx| {
-                let raw = line.get();
-                column()
-                    .gap(px(0.0))
-                    .child(when(move || idx.get() > 0, hairline))
-                    .child(plain_or_piped_row(&raw))
-            },
-        ))
-}
-
-fn plain_or_piped_row(line: &str) -> View {
-    let parts: Vec<&str> = line
-        .split('|')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if parts.len() >= 2 {
-        let primary = parts[0].to_string();
-        let detail = parts[1..].join(" · ");
-        row().py(px(11.0)).child(
-            column()
-                .flex_1()
-                .min_w(px(0.0))
-                .gap(px(2.0))
-                .child(body(primary).font_weight(FontWeight::MEDIUM))
-                .child(path(detail)),
-        )
-    } else {
-        row().py(px(11.0)).child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .child(mono(line.to_string()).text_size(px(12.0))),
-        )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_profile_row_with_driver_and_endpoint_metadata() {
-        let row = parse_profile_row(
-            "ollama | provider=custom | driver=openai_chat | endpoint=http://localhost:11434/v1 | default | credential=none",
+            true,
         );
-        assert_eq!(row.name, "ollama");
-        assert_eq!(row.driver.as_deref(), Some("openai_chat"));
-        assert_eq!(row.subtitle, "custom · http://localhost:11434/v1");
-        assert!(row.is_default);
-        assert_eq!(row.cred_state, Some(("no auth", true)));
-    }
+    };
+    let actions = row()
+        .child(button("Get API key ↗", Tone::Quiet, || {
+            crate::update::open_external_url("https://console.typesafe.ai/keys")
+        }))
+        .child(view().flex_1())
+        .child(button("Cancel", Tone::Quiet, move || {
+            key.set(String::new());
+            editing.set("")
+        }))
+        .child(button("Save key", Tone::Primary, save_key));
+    column()
+        .gap(px(8.))
+        .py(px(8.))
+        .child(body("TypeSafe Jev · Decisions only").font_weight(FontWeight::MEDIUM))
+        .child(small(
+            "Save your key, then choose Jev under Decision model. Saving does not test the key.",
+        ))
+        .child(text_field("TypeSafe API key", key, true))
+        .child(actions)
+}
 
-    #[test]
-    fn parses_standard_profile_row_without_driver_or_endpoint() {
-        let row = parse_profile_row("work-openai | provider=openai | credential=configured");
-        assert_eq!(row.name, "work-openai");
-        assert_eq!(row.driver, None);
-        assert_eq!(row.subtitle, "openai");
-        assert!(!row.is_default);
-        assert_eq!(row.cred_state, Some(("configured", true)));
+fn connect_account(
+    store: Store,
+    editing: Signal<&'static str>,
+    login: impl FnOnce() -> anyhow::Result<String> + Send + 'static,
+    jev: bool,
+) {
+    if store.cli_busy.get_untracked() {
+        return;
     }
+    store.cli_busy.set(true);
+    crate::state::spawn_detached(async move {
+        let ok = matches!(blocking(login).await, Ok(Ok(_)));
+        store.cli_busy.set(false);
+        if ok {
+            store.refresh_routing();
+            if jev && editing.try_get() == Some("jev") {
+                editing.set("system1");
+            }
+        }
+        let msg = match (ok, jev) {
+            (true, true) => "Jev key saved. Choose a decision model to use it.",
+            (true, false) => "Account connected.",
+            (false, true) => "Couldn’t save Jev. Check the key and CLI version.",
+            _ => "Sign-in unfinished. Try again.",
+        };
+        store.toast.set(Some((msg.into(), ok)));
+    });
+}
+
+fn editor(store: Store, role: &'static str, editing: Signal<&'static str>) -> View {
+    let selected = signal(String::new());
+    column().child(dynamic(move || {
+        let Some(r) = store.routing.get() else {
+            return column().child(small("Loading accounts…"));
+        };
+        let mut list = column().gap(px(4.));
+        let mut count = 0;
+        for line in &r.accounts {
+            let Some((id, _)) = line.split_once(" | ") else {
+                continue;
+            };
+            let provider = field(line, "provider=");
+            if field(line, "credential=") == "unset"
+                || (provider == "typesafe" && role != "system1")
+            {
+                continue;
+            }
+            let target = format!("accounts/{id}/call/");
+            if selected.get() == target {
+                let slug = binding(&r.roles, role)
+                    .and_then(|(t, _)| t.strip_prefix(&target))
+                    .map(|m| m.replace("%2F", "/").replace("%25", "%"))
+                    .unwrap_or_else(|| field(line, "model=").into());
+                return model_editor(
+                    store,
+                    role,
+                    editing,
+                    selected,
+                    id.to_owned(),
+                    provider,
+                    slug,
+                );
+            }
+            count += 1;
+            list = list.child(
+                row()
+                    .py(px(3.))
+                    .child(
+                        column()
+                            .min_w(px(0.))
+                            .flex_1()
+                            .gap(px(2.))
+                            .child(body(account_name(id)).truncate())
+                            .child(small(model_name(field(line, "model="))).truncate()),
+                    )
+                    .child(button("Choose", Tone::Quiet, move || {
+                        selected.set(target.clone())
+                    })),
+            );
+        }
+        for line in &r.pools {
+            let Some((id, _)) = line.split_once(" | ") else {
+                continue;
+            };
+            let target = format!("pools/{id}");
+            count += 1;
+            list = list.child(
+                row()
+                    .child(body(format!("Pool · {id}")))
+                    .child(view().flex_1())
+                    .child(button("Use pool", Tone::Quiet, move || {
+                        save(store, editing, role, target.clone())
+                    })),
+            );
+        }
+        if count == 0 {
+            list = list.child(small("Connect an account below first."))
+        }
+        list
+    }))
+}
+
+fn model_editor(
+    store: Store,
+    role: &'static str,
+    editing: Signal<&'static str>,
+    selected: Signal<String>,
+    id: String,
+    provider: &str,
+    slug: String,
+) -> View {
+    let form = column().gap(px(8.)).child(
+        row()
+            .child(body(account_name(&id)))
+            .child(view().flex_1())
+            .child(button("Change account", Tone::Quiet, move || {
+                selected.set(String::new())
+            })),
+    );
+    let model = signal(slug);
+    if matches!(provider, "chatgpt" | "openrouter") {
+        let catalog = signal(None);
+        drop(spawn(async move {
+            let result = blocking(move || crate::desktop::fetch_catalog(&id))
+                .await
+                .ok()
+                .flatten();
+            let _ = catalog.try_set(Some(result));
+        }));
+        return column().child(dynamic(move || match catalog.get() {
+            Some(Some(data)) => crate::desktop::model_picker(
+                store,
+                data,
+                role,
+                move || selected.set(String::new()),
+                move || editing.set(""),
+            ),
+            Some(None) => column()
+                .child(small(
+                    "Couldn’t load models. Reconnect the account and try again.",
+                ))
+                .child(button("Back to accounts", Tone::Quiet, move || {
+                    selected.set(String::new())
+                })),
+            None => column().child(small("Checking available models…")),
+        }));
+    }
+    let form = form.child(if provider == "typesafe" {
+        column().child(body(move || model.get()))
+    } else {
+        column()
+            .gap(px(5.))
+            .child(small("Model ID from this account"))
+            .child(text_field("Model ID", model, false))
+    });
+    form.child(
+        row()
+            .child(view().flex_1())
+            .child(button("Save model", Tone::Primary, move || {
+                let model = model.get_untracked();
+                let slug = model.trim();
+                if slug.is_empty() || slug.contains(char::is_whitespace) {
+                    store.toast.set(Some(("Enter a model ID.".into(), false)));
+                    return;
+                }
+                let target = format!(
+                    "{}{}",
+                    selected.get_untracked(),
+                    slug.replace('%', "%25").replace('/', "%2F")
+                );
+                save(store, editing, role, target);
+            })),
+    )
+}
+
+fn save(store: Store, editing: Signal<&'static str>, role: &'static str, target: String) {
+    if store.cli_busy.get_untracked() {
+        return;
+    }
+    store.cli_busy.set(true);
+    crate::state::spawn_detached(async move {
+        let result = blocking(move || crate::cli_bridge::save_role_sync(role, &target, None)).await;
+        store.cli_busy.set(false);
+        if let Ok(Ok(r)) = result {
+            store.routing.set(Some(r));
+            if editing.try_get() == Some(role) {
+                editing.set("");
+            }
+            store
+                .toast
+                .set(Some(("Model saved for new instances.".into(), true)));
+        } else {
+            store.toast.set(Some((
+                "Couldn’t confirm this change. Refresh to check the saved model.".into(),
+                false,
+            )));
+        }
+    });
+}
+
+#[test]
+fn reads_roles_and_effort() {
+    let target = "accounts/commandcode-main/call/deepseek%2Fdeepseek-v4.1-flash";
+    let rows = [
+        format!("default: {target} (effort=high)"),
+        "system1: pools/gate".into(),
+        "system2: (unbound)".into(),
+    ];
+    assert_eq!(binding(&rows, "system1"), Some(("pools/gate", None)));
+    assert_eq!(binding(&rows, "system2"), None);
+    assert_eq!(binding(&rows, "default"), Some((target, Some("high"))));
+    assert_eq!(binding(&rows, "system"), None);
 }

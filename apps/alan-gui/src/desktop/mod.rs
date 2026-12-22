@@ -18,6 +18,7 @@ use nsh_core::prelude::*;
 use nsh_ui_sdk::AgentChoice;
 use std::collections::{HashMap, VecDeque};
 pub(crate) use surface::{bar, render};
+pub(crate) use welcome::{fetch as fetch_catalog, picker as model_picker};
 
 #[derive(Default, Clone, PartialEq)]
 struct Draft {

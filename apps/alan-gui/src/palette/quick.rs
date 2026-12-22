@@ -44,7 +44,7 @@ impl Command {
             Attach(_) | CopyAttach | Scan => (6, "Hosts & terminals"),
             AnotherView | Stage(_) | Diff(_) | ToggleDesktop | AgentsMonitor | OpenDrawer(_)
             | ToggleDrawer => (7, "View"),
-            OpenSettings | CheckUpdates | SetTheme(_) | Stop => (8, "System"),
+            Models | OpenSettings | CheckUpdates | SetTheme(_) | Stop => (8, "System"),
         }
     }
 }

@@ -1,10 +1,7 @@
 //! First-run Welcome tile. The CLI owns credentials, discovery and the default role.
 use super::{Id, Store, Target};
 use crate::{
-    cli_bridge::{load_routing_sync, run_alan_sync},
-    components::*,
-    host_runner::resolve_alan_bin,
-    state::SettingsTab,
+    cli_bridge::run_alan_sync, components::*, host_runner::resolve_alan_bin, state::SettingsTab,
 };
 use alan_agent_protocol::{UiModelChoice, UiProfileModelCatalog};
 use nsh_core::{
@@ -53,7 +50,7 @@ fn suggestion(catalog: &UiProfileModelCatalog, configured: bool) -> Option<UiMod
         .cloned()
 }
 
-fn fetch(profile: &str) -> Option<UiProfileModelCatalog> {
+pub(crate) fn fetch(profile: &str) -> Option<UiProfileModelCatalog> {
     let raw = run_alan_sync(&["account", "models", profile]).ok()?;
     let catalog: UiProfileModelCatalog = serde_json::from_str(&raw).ok()?;
     (catalog.profile == profile && !catalog.models.is_empty()).then_some(catalog)
@@ -346,7 +343,16 @@ fn discover(
         .gap(px(9.))
         .child(dynamic(move || {
             if let Some(data) = catalog.get() {
-                return picker(store, choice, data);
+                return picker(
+                    store,
+                    data,
+                    "default",
+                    move || {
+                        choice.set(None);
+                        store.refresh_routing()
+                    },
+                    move || store.finish_welcome(),
+                );
             }
             let mut controls = row().child(button(
                 if failed.get() { "Back" } else { "Cancel" },
@@ -371,15 +377,17 @@ fn discover(
         }))
 }
 
-fn picker(
+pub(crate) fn picker(
     store: Store,
-    choice: Signal<Option<(String, bool)>>,
     catalog: UiProfileModelCatalog,
+    role: &'static str,
+    back: impl Fn() + Copy + 'static,
+    finish: impl Fn() + Copy + 'static,
 ) -> View {
     let query = signal(String::new());
     let selected = signal(suggestion(
         &catalog,
-        store.default_profile().is_some() || store.default_pool(),
+        role != "default" || store.default_profile().is_some() || store.default_pool(),
     ));
     let id = catalog.profile;
     let efforts = signal(None::<alan_agent_protocol::ReasoningEffort>);
@@ -397,7 +405,7 @@ fn picker(
         if let Some(m) = selected.get() {
             let mut form = column()
                 .gap(px(10.))
-                .child(small(format!("{name} · Default for new chats")))
+                .child(small(format!("{name} · For new instances")))
                 .child(divider_h())
                 .child(
                     row()
@@ -445,49 +453,38 @@ fn picker(
             let profile = id.clone();
             return form.child(
                 row()
-                    .child(button("Back to accounts", Tone::Quiet, move || {
-                        choice.set(None);
-                        store.refresh_routing()
-                    }))
+                    .child(button("Back to accounts", Tone::Quiet, back))
                     .child(view().flex_1())
-                    .child(button("Save & continue", Tone::Primary, move || {
+                    .child(button("Save model", Tone::Primary, move || {
                         let model = model.clone();
                         let profile = profile.clone();
                         let effort = efforts.get_untracked();
                         saving.set(true);
                         crate::state::spawn_detached(async move {
                             let result = blocking(move || {
-                                let target = format!("accounts/{profile}/call/{model}");
-                                let mut args = vec!["role", "set", "default", &target];
-                                if let Some(e) = effort {
-                                    args.extend(["--effort", e.as_str()])
-                                }
-                                run_alan_sync(&args)?;
-                                let routing = load_routing_sync()?;
-                                anyhow::ensure!(
-                                    routing
-                                        .connections
-                                        .iter()
-                                        .any(|l| l.strip_prefix("default_profile: ")
-                                            == Some(&profile))
-                                        && draft_model(&routing.roles) == Some((model, effort)),
-                                    "default not confirmed"
+                                let target = format!(
+                                    "accounts/{profile}/call/{}",
+                                    model.replace('%', "%25").replace('/', "%2F")
                                 );
-                                Ok::<_, anyhow::Error>(routing)
+                                crate::cli_bridge::save_role_sync(
+                                    role,
+                                    &target,
+                                    effort.map(|e| e.as_str()),
+                                )
                             })
                             .await;
                             if let Ok(Ok(r)) = result {
                                 store.routing.set(Some(r));
-                                if choice.try_get().is_some() {
-                                    store.finish_welcome()
+                                if saving.try_get().is_some() {
+                                    finish()
                                 }
                                 store
                                     .toast
-                                    .set(Some(("Default saved for new chats.".into(), true)));
+                                    .set(Some(("Model saved for new instances.".into(), true)));
                             } else {
                                 store
                                     .toast
-                                    .set(Some(("Couldn’t save the default model.".into(), false)));
+                                    .set(Some(("Couldn’t confirm the saved model.".into(), false)));
                             }
                             if saving.try_get().is_some() {
                                 saving.set(false)
@@ -547,12 +544,7 @@ fn picker(
                 }
                 rows
             })))
-            .child(
-                row().child(button("Back to accounts", Tone::Quiet, move || {
-                    choice.set(None);
-                    store.refresh_routing()
-                })),
-            )
+            .child(row().child(button("Back to accounts", Tone::Quiet, back)))
     }))
 }
 

@@ -49,7 +49,7 @@ pub enum AccountAction {
         /// `custom`: extra HTTP header `Key:Value` (repeatable; auth headers are rejected)
         #[arg(long = "header")]
         headers: Vec<String>,
-        /// `custom`: read the API key from the first line of stdin
+        /// `custom` or `jev`: read the API key from the first line of stdin
         #[arg(long = "api-key-stdin")]
         api_key_stdin: bool,
         /// `custom`: no API key (local OpenAI-compatible servers)
@@ -216,7 +216,32 @@ pub async fn dispatch_account(action: AccountAction) -> Result<()> {
             api_key_stdin,
             no_auth,
         } => {
-            if provider.eq_ignore_ascii_case("custom") {
+            if api_key_stdin
+                && (provider.eq_ignore_ascii_case("jev")
+                    || provider.eq_ignore_ascii_case("typesafe"))
+            {
+                anyhow::ensure!(
+                    !default
+                        && label.is_none()
+                        && settings.is_empty()
+                        && protocol.is_none()
+                        && base_url.is_none()
+                        && model.is_none()
+                        && headers.is_empty()
+                        && !no_auth,
+                    "Jev accepts only --account and --api-key-stdin. Choose the decision model separately."
+                );
+                let key = super::custom_endpoint::read_stdin_secret()?;
+                anyhow::ensure!(!key.is_empty(), "Enter a TypeSafe Jev API key.");
+                let (id, _) = super::login_providers::save_typesafe_login(
+                    account.as_deref(),
+                    false,
+                    &key,
+                    Some(false),
+                )
+                .await?;
+                println!("Saved Jev account {id}. Role bindings are unchanged.");
+            } else if provider.eq_ignore_ascii_case("custom") {
                 super::custom_endpoint::run_account_add_custom(
                     super::custom_endpoint::AccountAddCustom {
                         protocol,
