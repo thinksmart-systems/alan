@@ -38,7 +38,7 @@ use tokio::time::Instant;
 
 use crate::{process_runner::SystemProcessRunner, process_spawn::spawn_process};
 
-use agent_guard::{LeaseTrackedAgentView, cancel_submitted_work};
+use agent_guard::{LeaseTrackedAgentView, SubmittedWorkSet, cancel_submitted_work};
 use context_fs::{RemoteContextFs, RemoteContextSnapshot};
 use file_server::RemoteBootstrapFileServer;
 
@@ -90,7 +90,7 @@ pub(crate) struct LeaseEntry {
     pub(crate) expires_at_utc: DateTime<Utc>,
     pub(crate) namespace: LiveNamespace,
     pub(crate) context_fs: Arc<RemoteContextFs>,
-    pub(crate) submitted_work: Arc<StdMutex<BTreeSet<(String, String)>>>,
+    pub(crate) submitted_work: SubmittedWorkSet,
     pub(crate) attachment_gen: u64,
     pub(crate) revoked_tx: watch::Sender<bool>,
 }
@@ -448,7 +448,7 @@ impl RemoteAccessService {
             }
             lease.status = RemoteLeaseStatus::Revoked;
             let _ = lease.revoked_tx.send_replace(true);
-            let submissions: Vec<(String, String)> = lease
+            let submissions: Vec<(Vec<String>, String)> = lease
                 .submitted_work
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -486,7 +486,7 @@ impl RemoteAccessService {
                 if lease.is_expired_at(now) {
                     lease.status = RemoteLeaseStatus::Expired;
                     let _ = lease.revoked_tx.send_replace(true);
-                    let submissions: Vec<(String, String)> = lease
+                    let submissions: Vec<(Vec<String>, String)> = lease
                         .submitted_work
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())

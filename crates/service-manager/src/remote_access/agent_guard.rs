@@ -11,6 +11,9 @@ use alan_ap::{ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, Qid, Stat}
 use async_trait::async_trait;
 use tokio::sync::watch;
 
+pub(crate) type SubmittedWorkKey = (Vec<String>, String);
+pub(crate) type SubmittedWorkSet = Arc<StdMutex<BTreeSet<SubmittedWorkKey>>>;
+
 const INPUT_V1_MAGIC: &[u8] = b"alan-input-v1\n";
 const MAX_BUFFERED_INPUT_BYTES: usize = 4 * 1024 * 1024;
 
@@ -22,20 +25,26 @@ struct FidMeta {
 
 impl FidMeta {
     fn is_agent_io_input(&self) -> bool {
-        self.path.len() == 3 && self.path[1] == "io" && self.path[2] == "input"
+        let len = self.path.len();
+        len >= 3 && self.path[len - 2] == "io" && self.path[len - 1] == "input"
     }
 
-    fn target_agent(&self) -> Option<&str> {
-        self.path.first().map(String::as_str)
+    fn target_agent_prefix(&self) -> Option<Vec<String>> {
+        if self.is_agent_io_input() {
+            Some(self.path[..self.path.len() - 2].to_vec())
+        } else {
+            None
+        }
     }
 }
 
 /// Wraps an [`AgentRootView`] for one Remote Attachment Lease so writes to any
-/// `/agent/<target>/io/input` record their exact UUID `submission_id`, and all
-/// operations fail closed once the lease is revoked or expired.
+/// `/agent/<target>/io/input` (including nested `children/<pid>/io/input` paths)
+/// record their exact UUID `submission_id`, and all operations fail closed once
+/// the lease is revoked or expired.
 pub(crate) struct LeaseTrackedAgentView {
     inner: Arc<AgentRootView>,
-    submitted_work: Arc<StdMutex<BTreeSet<(String, String)>>>,
+    submitted_work: SubmittedWorkSet,
     revoked: watch::Receiver<bool>,
     fids: StdMutex<HashMap<Fid, FidMeta>>,
 }
@@ -43,7 +52,7 @@ pub(crate) struct LeaseTrackedAgentView {
 impl LeaseTrackedAgentView {
     pub(crate) fn new(
         agent_root: &Arc<AgentRootFs>,
-        submitted_work: Arc<StdMutex<BTreeSet<(String, String)>>>,
+        submitted_work: SubmittedWorkSet,
         revoked: watch::Receiver<bool>,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -100,7 +109,15 @@ impl FileServer for LeaseTrackedAgentView {
         }
         let qid = self.inner.walk(fid, newfid, names).await?;
         let mut path = self.path_of(fid);
-        path.extend(names.iter().cloned());
+        for segment in names {
+            match segment.as_str() {
+                "" | "." => {}
+                ".." => {
+                    path.pop();
+                }
+                other => path.push(other.to_string()),
+            }
+        }
         self.fids.lock().unwrap_or_else(|p| p.into_inner()).insert(
             newfid,
             FidMeta {
@@ -116,7 +133,10 @@ impl FileServer for LeaseTrackedAgentView {
             return Err(ErrorCode::NoAccess);
         }
         let qid = self.inner.open(fid, mode).await?;
-        if matches!(mode, OpenMode::Write | OpenMode::ReadWrite) {
+        if matches!(
+            mode,
+            OpenMode::Write | OpenMode::ReadWrite | OpenMode::WriteExclusive
+        ) {
             let mut fids = self.fids.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(meta) = fids.get_mut(&fid)
                 && meta.is_agent_io_input()
@@ -215,11 +235,11 @@ impl FileServer for LeaseTrackedAgentView {
                 return Err(ErrorCode::NoAccess);
             }
             let (payload, submission_id) = ensure_tracked_input_payload(buf)?;
-            if let (Some(target), Some(id)) = (meta.target_agent(), submission_id) {
+            if let (Some(target_prefix), Some(id)) = (meta.target_agent_prefix(), submission_id) {
                 self.submitted_work
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .insert((target.to_string(), id));
+                    .insert((target_prefix, id));
             }
             self.inner.write(fid, 0, &payload).await?;
         }
@@ -231,7 +251,7 @@ impl FileServer for LeaseTrackedAgentView {
 /// remote lease, leaving unrelated local or other-peer work untouched.
 pub(crate) async fn cancel_submitted_work(
     agent_root: Option<&Arc<AgentRootFs>>,
-    submissions: Vec<(String, String)>,
+    submissions: Vec<(Vec<String>, String)>,
 ) {
     let Some(agent_root) = agent_root else {
         return;
@@ -240,10 +260,11 @@ pub(crate) async fn cancel_submitted_work(
         return;
     }
     let client_view = agent_root.actor_view(AgentActorView::Client);
-    for (target, submission_id) in submissions {
+    for (mut path, submission_id) in submissions {
         let command = format!("queue-v1 interrupt {submission_id}");
         let fid = Fid::fresh();
-        let path = vec![target, "machine".to_string(), "ctl".to_string()];
+        path.push("machine".to_string());
+        path.push("ctl".to_string());
         if client_view.walk(Fid::ROOT, fid, &path).await.is_err() {
             continue;
         }
