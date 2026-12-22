@@ -12,6 +12,7 @@ use rand::RngExt;
 use serde::{Deserialize, Serialize};
 
 use super::PAIR_TOKEN_PREFIX;
+use super::store::{PeerRole, validate_apns_token, validate_wake_bridge_url, validate_wake_secret};
 
 /// A short-lived single-use pairing token (`alan-pair-v1:<host_node_id>:<secret>:<relay_hint>`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,8 +158,41 @@ impl PairingToken {
     }
 }
 
+/// Optional mobile pairing credentials sent by `alan-ios` over encrypted `alan/pair/1`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MobilePairingCredentials {
+    /// Hex-encoded APNs device token (64..=256 hex chars).
+    pub apns_token: String,
+    /// Per-pair random wake secret (>= 32 non-whitespace ASCII chars; never logged).
+    pub wake_secret: String,
+    /// Optional custom stateless APNs wake bridge URL.
+    pub wake_bridge_url: Option<String>,
+}
+
+impl MobilePairingCredentials {
+    /// Validate APNs token, wake secret, and optional wake bridge URL.
+    pub fn validate(&self) -> Result<()> {
+        validate_apns_token(&self.apns_token)?;
+        validate_wake_secret(&self.wake_secret)?;
+        if let Some(url) = &self.wake_bridge_url {
+            validate_wake_bridge_url(url)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for MobilePairingCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MobilePairingCredentials")
+            .field("apns_token", &"[REDACTED]")
+            .field("wake_secret", &"[REDACTED]")
+            .field("wake_bridge_url", &self.wake_bridge_url)
+            .finish()
+    }
+}
+
 /// Wire request sent by the joining peer on `alan/pair/1`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PairRequest {
     /// One-time secret copied/scanned from the host's pairing token.
     pub secret: String,
@@ -170,6 +204,39 @@ pub struct PairRequest {
     /// Optional direct addresses for the joining device.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub direct_addrs: Vec<String>,
+    /// Authorization role requested by the joining device (`standard` or `owner_mobile`).
+    #[serde(default)]
+    pub role: PeerRole,
+    /// Optional hex-encoded APNs device token (present for `owner_mobile` peers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apns_token: Option<String>,
+    /// Optional per-pair random wake secret (present for `owner_mobile` peers; never logged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_secret: Option<String>,
+    /// Optional stateless APNs wake bridge URL override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_bridge_url: Option<String>,
+}
+
+impl std::fmt::Debug for PairRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairRequest")
+            .field("secret", &"[REDACTED]")
+            .field("device_label", &self.device_label)
+            .field("relay_url", &self.relay_url)
+            .field("direct_addrs", &self.direct_addrs)
+            .field("role", &self.role)
+            .field(
+                "apns_token",
+                &self.apns_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "wake_secret",
+                &self.wake_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("wake_bridge_url", &self.wake_bridge_url)
+            .finish()
+    }
 }
 
 /// Wire response returned by the host on `alan/pair/1`.

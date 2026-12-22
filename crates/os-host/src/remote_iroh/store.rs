@@ -5,10 +5,13 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use alan_service_manager::PeerRole;
 use anyhow::{Context, Result, ensure};
 use iroh::{EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::HostStorePaths;
 
@@ -16,9 +19,53 @@ const HOST_KEY_FILE: &str = "host_key";
 const PEERS_FILE: &str = "peers.json";
 const PEERS_LOCK_FILE: &str = "peers.lock";
 const CONFIG_FILE: &str = "config.json";
+const DEFAULT_WAKE_DEBOUNCE_SECS: u64 = 30;
+
+/// Validate a hex-encoded APNs device token.
+pub fn validate_apns_token(token: &str) -> Result<()> {
+    let trimmed = token.trim();
+    ensure!(
+        (64..=256).contains(&trimmed.len()) && trimmed.chars().all(|c| c.is_ascii_hexdigit()),
+        "APNs device token must be 64..=256 ASCII hex characters"
+    );
+    Ok(())
+}
+
+/// Validate a per-pair random wake secret.
+pub fn validate_wake_secret(secret: &str) -> Result<()> {
+    let trimmed = secret.trim();
+    ensure!(
+        (32..=256).contains(&trimmed.len())
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !b.is_ascii_whitespace()),
+        "wake_secret must be 32..=256 non-whitespace ASCII characters"
+    );
+    Ok(())
+}
+
+/// Validate a stateless APNs wake bridge URL (HTTPS required, except loopback HTTP for local tests).
+pub fn validate_wake_bridge_url(raw: &str) -> Result<()> {
+    let parsed = Url::parse(raw.trim()).context("invalid wake_bridge_url")?;
+    let is_https = parsed.scheme() == "https";
+    let is_loopback_http = parsed.scheme() == "http"
+        && matches!(
+            parsed.host_str(),
+            Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")
+        );
+    ensure!(
+        is_https || is_loopback_http,
+        "wake_bridge_url must use https:// (or loopback http:// for local tests)"
+    );
+    ensure!(
+        parsed.username().is_empty() && parsed.password().is_none(),
+        "wake_bridge_url must not contain embedded credentials"
+    );
+    Ok(())
+}
 
 /// Persisted allowlist record for one mutually paired peer.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairedPeerRecord {
     /// Peer's authenticated Ed25519 `NodeId` (`iroh::EndpointId`).
     pub peer_id: String,
@@ -35,9 +82,64 @@ pub struct PairedPeerRecord {
     /// Optional RFC-3339 UTC timestamp of last verified connection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen_at: Option<String>,
+    /// Authorization role (`standard` or `owner_mobile`).
+    #[serde(default)]
+    pub role: PeerRole,
+    /// Optional hex-encoded APNs device token for `owner_mobile` wake signals (stored `0600`, never logged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apns_token: Option<String>,
+    /// Optional per-pair random wake secret for stateless wake bridge auth (stored `0600`, never logged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_secret: Option<String>,
+    /// Optional custom stateless APNs wake bridge URL override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_bridge_url: Option<String>,
 }
 
-/// Optional Host Store configuration for remote reachability and relay URLs.
+impl PairedPeerRecord {
+    /// Whether this peer holds `owner_mobile` Owner Human Yield authority.
+    pub fn is_owner_mobile(&self) -> bool {
+        self.role.can_resolve_human_only_yield()
+    }
+
+    /// Whether this peer has complete mobile wake credentials (`owner_mobile` + APNs token + wake secret).
+    pub fn has_mobile_wake_target(&self) -> bool {
+        self.is_owner_mobile() && self.apns_token.is_some() && self.wake_secret.is_some()
+    }
+
+    /// Return a redacted copy safe for CLI output or diagnostics (strips `apns_token` and `wake_secret`).
+    pub fn redacted(&self) -> Self {
+        let mut copy = self.clone();
+        copy.apns_token = None;
+        copy.wake_secret = None;
+        copy
+    }
+}
+
+impl std::fmt::Debug for PairedPeerRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairedPeerRecord")
+            .field("peer_id", &self.peer_id)
+            .field("device_label", &self.device_label)
+            .field("relay_url", &self.relay_url)
+            .field("direct_addrs", &self.direct_addrs)
+            .field("paired_at", &self.paired_at)
+            .field("last_seen_at", &self.last_seen_at)
+            .field("role", &self.role)
+            .field(
+                "apns_token",
+                &self.apns_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "wake_secret",
+                &self.wake_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("wake_bridge_url", &self.wake_bridge_url)
+            .finish()
+    }
+}
+
+/// Optional Host Store configuration for remote reachability, relay URLs, and mobile wake dispatch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteHostConfig {
     /// Custom self-hosted `iroh-relay` URLs (empty means Iroh's public default relays).
@@ -46,6 +148,15 @@ pub struct RemoteHostConfig {
     /// Acquire a macOS AC sleep-prevention assertion while Remote Reachability is active.
     #[serde(default = "default_true")]
     pub prevent_idle_sleep_on_ac: bool,
+    /// Explicit opt-in toggle for dispatching content-free APNs wake signals to paired `owner_mobile` peers.
+    #[serde(default)]
+    pub wake_notifications_enabled: bool,
+    /// Optional default stateless APNs wake bridge URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_bridge_url: Option<String>,
+    /// Minimum debounce window in seconds for repeated wake signals on the same Yield/Proposal.
+    #[serde(default = "default_wake_debounce_secs")]
+    pub wake_debounce_secs: u64,
 }
 
 impl Default for RemoteHostConfig {
@@ -53,12 +164,19 @@ impl Default for RemoteHostConfig {
         Self {
             relay_urls: Vec::new(),
             prevent_idle_sleep_on_ac: true,
+            wake_notifications_enabled: false,
+            wake_bridge_url: None,
+            wake_debounce_secs: DEFAULT_WAKE_DEBOUNCE_SECS,
         }
     }
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_wake_debounce_secs() -> u64 {
+    DEFAULT_WAKE_DEBOUNCE_SECS
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -151,6 +269,16 @@ impl RemoteHostStore {
         Ok(self.read_peers_file()?.peers.into_values().collect())
     }
 
+    /// List paired `owner_mobile` peers that carry valid wake credentials.
+    pub fn owner_mobile_wake_peers(&self) -> Result<Vec<PairedPeerRecord>> {
+        Ok(self
+            .read_peers_file()?
+            .peers
+            .into_values()
+            .filter(PairedPeerRecord::has_mobile_wake_target)
+            .collect())
+    }
+
     /// Check whether `peer_id` is present in the local mutual allowlist.
     pub fn is_allowed(&self, peer_id: &str) -> Result<bool> {
         Ok(self.read_peers_file()?.peers.contains_key(peer_id))
@@ -185,6 +313,7 @@ impl RemoteHostStore {
             .peer_id
             .parse()
             .with_context(|| format!("invalid peer NodeId `{}`", record.peer_id))?;
+        validate_peer_mobile_fields(&record)?;
         let _lock = self.lock_store()?;
         let mut file = self.read_peers_file()?;
         file.peers.insert(record.peer_id.clone(), record);
@@ -305,4 +434,53 @@ impl RemoteHostStore {
         })?;
         Ok(())
     }
+}
+
+fn validate_peer_mobile_fields(record: &PairedPeerRecord) -> Result<()> {
+    let has_wake_creds = record.apns_token.is_some() || record.wake_secret.is_some();
+    if has_wake_creds {
+        ensure!(
+            record.role == PeerRole::OwnerMobile,
+            "mobile wake credentials require peer role `owner_mobile`"
+        );
+        let token = record.apns_token.as_deref().context(
+            "owner_mobile wake registration requires both `apns_token` and `wake_secret`",
+        )?;
+        let secret = record.wake_secret.as_deref().context(
+            "owner_mobile wake registration requires both `apns_token` and `wake_secret`",
+        )?;
+        validate_apns_token(token)?;
+        validate_wake_secret(secret)?;
+    }
+    if let Some(url) = record.wake_bridge_url.as_deref() {
+        ensure!(
+            record.role == PeerRole::OwnerMobile,
+            "wake_bridge_url requires peer role `owner_mobile`"
+        );
+        validate_wake_bridge_url(url)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn now_unix_rfc3339() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }

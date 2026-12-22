@@ -356,6 +356,7 @@ dependencies = [
  "libc",
  "qrcode",
  "rand 0.10.5",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
@@ -363,6 +364,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
+ "url",
  "uuid",
 ]
 

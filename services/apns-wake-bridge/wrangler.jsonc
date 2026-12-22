@@ -1,0 +1,19 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "alan-apns-wake-bridge",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-04-01",
+  // Zero storage bindings: no KV, no D1, no R2, no Durable Objects.
+  // Secrets configured via `wrangler secret put`:
+  //   - APNS_TEAM_ID
+  //   - APNS_KEY_ID
+  //   - APNS_PRIVATE_KEY_P8
+  "observability": {
+    "enabled": false
+  },
+  "vars": {
+    "APNS_BUNDLE_ID": "systems.thinksmart.alan.ios",
+    "WAKE_RATE_LIMIT_MAX_PER_WINDOW": "12",
+    "WAKE_RATE_LIMIT_WINDOW_SECS": "60"
+  }
+}

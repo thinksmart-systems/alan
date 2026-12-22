@@ -1,0 +1,276 @@
+import assert from "node:assert/strict";
+import { describe, it, beforeEach } from "node:test";
+
+import { resetApnsJwtCacheForTests } from "../src/apns_jwt.ts";
+import { createWorker, WAKE_GENERIC_TITLE, type WakeBridgeEnv } from "../src/index.ts";
+import { EphemeralRateLimiter } from "../src/rate_limit.ts";
+
+const VALID_APNS_TOKEN = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const VALID_WAKE_SECRET = "wk_secret_0123456789abcdef0123456789abcdef";
+const VALID_PEER_ID = "abc123def4567890abc123def4567890abc123def4567890abc123def4567890";
+
+async function generateTestKeyPair() {
+  const pair = await crypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["sign", "verify"],
+  );
+  const pkcs8 = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey));
+  let binary = "";
+  for (let i = 0; i < pkcs8.length; i += 1) {
+    binary += String.fromCharCode(pkcs8[i]);
+  }
+  const pem = `-----BEGIN PRIVATE KEY-----\n${btoa(binary)}\n-----END PRIVATE KEY-----`;
+  return { publicKey: pair.publicKey, privateKeyPem: pem };
+}
+
+function base64UrlDecode(segment: string): Uint8Array {
+  const padded = segment.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(segment.length / 4) * 4, "=");
+  const binary = atob(padded);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+describe("alan-apns-wake-bridge stateless Cloudflare Worker", () => {
+  beforeEach(() => {
+    resetApnsJwtCacheForTests();
+  });
+
+  it("responds to GET /healthz with stateless status", async () => {
+    const worker = createWorker();
+    const { privateKeyPem } = await generateTestKeyPair();
+    const env: WakeBridgeEnv = {
+      APNS_TEAM_ID: "TEAM123456",
+      APNS_KEY_ID: "KEY1234567",
+      APNS_PRIVATE_KEY_P8: privateKeyPem,
+      APNS_BUNDLE_ID: "systems.thinksmart.alan.ios",
+    };
+
+    const res = await worker.fetch(new Request("https://wake.example.com/healthz"), env);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true, stateless: true });
+  });
+
+  it("signs a valid ES256 APNs JWT and forwards strictly content-free push payload", async () => {
+    const { publicKey, privateKeyPem } = await generateTestKeyPair();
+    const captured: Array<{ url: string; init: RequestInit }> = [];
+    const nowMs = 1_766_400_000_000;
+
+    const worker = createWorker({
+      now: () => nowMs,
+      fetchImpl: async (input, init) => {
+        captured.push({ url: String(input), init: init ?? {} });
+        return new Response(null, { status: 200 });
+      },
+    });
+
+    const env: WakeBridgeEnv = {
+      APNS_TEAM_ID: "TEAM123456",
+      APNS_KEY_ID: "KEY1234567",
+      APNS_PRIVATE_KEY_P8: privateKeyPem,
+      APNS_BUNDLE_ID: "systems.thinksmart.alan.ios",
+    };
+
+    const res = await worker.fetch(
+      new Request("https://wake.example.com/v1/wake", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${VALID_WAKE_SECRET}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          apns_token: VALID_APNS_TOKEN,
+          peer_id: VALID_PEER_ID,
+          request_id: "req_yield_42",
+          kind: "yield",
+          apns_environment: "sandbox",
+        }),
+      }),
+      env,
+    );
+
+    assert.equal(res.status, 202);
+    assert.deepEqual(await res.json(), { accepted: true });
+    assert.equal(captured.length, 1);
+    assert.equal(
+      captured[0].url,
+      `https://api.sandbox.push.apple.com/3/device/${VALID_APNS_TOKEN}`,
+    );
+
+    const headers = captured[0].init.headers as Record<string, string>;
+    assert.equal(headers["apns-topic"], "systems.thinksmart.alan.ios");
+    assert.equal(headers["apns-push-type"], "alert");
+    assert.equal(headers["apns-priority"], "10");
+
+    // Verify ES256 JWT cryptographically against the P-256 public key.
+    const authHeader = headers.authorization;
+    assert.ok(authHeader.startsWith("bearer "));
+    const jwt = authHeader.slice("bearer ".length);
+    const [headerB64, claimsB64, sigB64] = jwt.split(".");
+    const header = JSON.parse(new TextDecoder().decode(base64UrlDecode(headerB64)));
+    const claims = JSON.parse(new TextDecoder().decode(base64UrlDecode(claimsB64)));
+    assert.deepEqual(header, { alg: "ES256", kid: "KEY1234567" });
+    assert.deepEqual(claims, { iss: "TEAM123456", iat: Math.floor(nowMs / 1000) });
+
+    const verified = await crypto.subtle.verify(
+      { name: "ECDSA", hash: "SHA-256" },
+      publicKey,
+      base64UrlDecode(sigB64),
+      new TextEncoder().encode(`${headerB64}.${claimsB64}`),
+    );
+    assert.equal(verified, true, "APNs ES256 JWT signature must verify");
+
+    // Verify forwarded APNs body is strictly content-free and never leaks wake_secret.
+    const rawBody = String(captured[0].init.body);
+    assert.ok(!rawBody.includes(VALID_WAKE_SECRET));
+    const apnsBody = JSON.parse(rawBody);
+    assert.deepEqual(apnsBody, {
+      aps: {
+        alert: { title: WAKE_GENERIC_TITLE },
+        sound: "default",
+        "interruption-level": "time-sensitive",
+        "mutable-content": 0,
+      },
+      alan: {
+        version: 1,
+        kind: "yield",
+        peer_id: VALID_PEER_ID,
+        request_id: "req_yield_42",
+      },
+    });
+  });
+
+  it("rejects plaintext prompt, diff, path, or unknown fields fail-closed with zero upstream calls", async () => {
+    const { privateKeyPem } = await generateTestKeyPair();
+    let upstreamCalls = 0;
+    const worker = createWorker({
+      fetchImpl: async () => {
+        upstreamCalls += 1;
+        return new Response(null, { status: 200 });
+      },
+    });
+    const env: WakeBridgeEnv = {
+      APNS_TEAM_ID: "TEAM123456",
+      APNS_KEY_ID: "KEY1234567",
+      APNS_PRIVATE_KEY_P8: privateKeyPem,
+      APNS_BUNDLE_ID: "systems.thinksmart.alan.ios",
+    };
+
+    const badPayloads = [
+      {
+        apns_token: VALID_APNS_TOKEN,
+        peer_id: VALID_PEER_ID,
+        request_id: "req_1",
+        kind: "yield",
+        prompt: "Delete production DB?",
+      },
+      {
+        apns_token: VALID_APNS_TOKEN,
+        peer_id: VALID_PEER_ID,
+        request_id: "req_1",
+        kind: "yield",
+        diff: "--- a/secret.rs",
+      },
+      {
+        apns_token: VALID_APNS_TOKEN,
+        peer_id: VALID_PEER_ID,
+        request_id: "/Users/morris/private/repo",
+        kind: "yield",
+      },
+    ];
+
+    for (const payload of badPayloads) {
+      const res = await worker.fetch(
+        new Request("https://wake.example.com/v1/wake", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${VALID_WAKE_SECRET}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(payload),
+        }),
+        env,
+      );
+      assert.equal(res.status, 400);
+    }
+    assert.equal(upstreamCalls, 0);
+  });
+
+  it("enforces per-wake_secret rate limiting and never echoes secrets on error", async () => {
+    const { privateKeyPem } = await generateTestKeyPair();
+    let clockMs = 1_766_400_000_000;
+    const worker = createWorker({
+      now: () => clockMs,
+      rateLimiter: new EphemeralRateLimiter(),
+      fetchImpl: async () => new Response(null, { status: 200 }),
+    });
+    const env: WakeBridgeEnv = {
+      APNS_TEAM_ID: "TEAM123456",
+      APNS_KEY_ID: "KEY1234567",
+      APNS_PRIVATE_KEY_P8: privateKeyPem,
+      APNS_BUNDLE_ID: "systems.thinksmart.alan.ios",
+      WAKE_RATE_LIMIT_MAX_PER_WINDOW: "2",
+      WAKE_RATE_LIMIT_WINDOW_SECS: "60",
+    };
+
+    const sendWithSecret = (secret: string) =>
+      worker.fetch(
+        new Request("https://wake.example.com/v1/wake", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${secret}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            apns_token: VALID_APNS_TOKEN,
+            peer_id: VALID_PEER_ID,
+            request_id: "prop_9",
+            kind: "proposal",
+          }),
+        }),
+        env,
+      );
+
+    assert.equal((await sendWithSecret(VALID_WAKE_SECRET)).status, 202);
+    assert.equal((await sendWithSecret(VALID_WAKE_SECRET)).status, 202);
+
+    const limited = await sendWithSecret(VALID_WAKE_SECRET);
+    assert.equal(limited.status, 429);
+    assert.ok(Number(limited.headers.get("retry-after")) >= 1);
+    const limitedText = await limited.text();
+    assert.ok(!limitedText.includes(VALID_WAKE_SECRET));
+    assert.ok(!limitedText.includes(VALID_APNS_TOKEN));
+
+    // A different wake_secret has an independent ephemeral bucket.
+    const otherSecret = "wk_other_secret_9876543210fedcba9876543210";
+    assert.equal((await sendWithSecret(otherSecret)).status, 202);
+
+    // After window elapses, original secret is permitted again.
+    clockMs += 61_000;
+    assert.equal((await sendWithSecret(VALID_WAKE_SECRET)).status, 202);
+  });
+
+  it("rejects missing or weak Authorization header with 401", async () => {
+    const { privateKeyPem } = await generateTestKeyPair();
+    const worker = createWorker();
+    const env: WakeBridgeEnv = {
+      APNS_TEAM_ID: "TEAM123456",
+      APNS_KEY_ID: "KEY1234567",
+      APNS_PRIVATE_KEY_P8: privateKeyPem,
+      APNS_BUNDLE_ID: "systems.thinksmart.alan.ios",
+    };
+
+    const res = await worker.fetch(
+      new Request("https://wake.example.com/v1/wake", {
+        method: "POST",
+        headers: { authorization: "Bearer too-short" },
+        body: "{}",
+      }),
+      env,
+    );
+    assert.equal(res.status, 401);
+  });
+});

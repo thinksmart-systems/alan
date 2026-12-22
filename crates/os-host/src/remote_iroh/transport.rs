@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use alan_ap::{ImportedFileServer, InProcessTransport, export_file_server};
 use alan_service_manager::{
@@ -20,9 +20,12 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use super::pairing::{PairRequest, PairResponse, PairingToken, PendingPairingRegistry};
+use super::pairing::{
+    MobilePairingCredentials, PairRequest, PairResponse, PairingToken, PendingPairingRegistry,
+};
 use super::sleep_guard::{SleepAssertionGuard, SleepAssertionStatus};
-use super::store::{PairedPeerRecord, RemoteHostStore};
+use super::store::{PairedPeerRecord, PeerRole, RemoteHostStore, now_unix_rfc3339};
+use super::wake::{HostWakeDispatcher, WakeDispatchConfig};
 use super::{ALPN_AP_V1, ALPN_PAIR_V1, IrohRelayConfig, IrohTransportConfig};
 
 const QUIC_CLOSE_UNAUTHORIZED: u32 = 403;
@@ -259,6 +262,13 @@ impl IrohRemoteServer {
         self.active.connected_peer_ids()
     }
 
+    /// Construct a host-side content-free APNs wake dispatcher bound to this server's `NodeId` and Host Store.
+    pub fn wake_dispatcher(&self) -> Result<HostWakeDispatcher> {
+        let cfg = self.store.load_config()?;
+        let wake_cfg = WakeDispatchConfig::from_host_config(&cfg);
+        HostWakeDispatcher::new(self.endpoint.id().to_string(), self.store.clone(), wake_cfg)
+    }
+
     /// Stop accepting new connections, close the endpoint, and release the sleep assertion.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
@@ -388,6 +398,10 @@ async fn handle_pairing_connection(
                         direct_addrs: req.direct_addrs,
                         paired_at: now_unix_rfc3339(),
                         last_seen_at: Some(now_unix_rfc3339()),
+                        role: req.role,
+                        apns_token: req.apns_token.map(|v| v.trim().to_string()),
+                        wake_secret: req.wake_secret.map(|v| v.trim().to_string()),
+                        wake_bridge_url: req.wake_bridge_url.map(|v| v.trim().to_string()),
                     };
                     match store.upsert_peer(record) {
                         Ok(()) => PairResponse {
@@ -452,6 +466,7 @@ async fn handle_ap_connection(
         peer_id: peer_id.clone(),
         device_label: peer_record.device_label,
         transport_path,
+        role: peer_record.role,
     };
 
     loop {
@@ -565,6 +580,50 @@ impl IrohRemoteClient {
         relay: IrohRelayConfig,
         timeout: Duration,
     ) -> Result<PairedPeerRecord> {
+        Self::pair_with_role_and_mobile(
+            store,
+            token,
+            device_label,
+            PeerRole::Standard,
+            None,
+            relay,
+            timeout,
+        )
+        .await
+    }
+
+    /// Complete zero-account mutual Ed25519 pairing as an `owner_mobile` device (`alan-ios`),
+    /// transferring the APNs device token and per-pair `wake_secret` over the encrypted pairing stream.
+    pub async fn pair_mobile_with_token(
+        store: &RemoteHostStore,
+        token: &PairingToken,
+        device_label: &str,
+        mobile: MobilePairingCredentials,
+        relay: IrohRelayConfig,
+        timeout: Duration,
+    ) -> Result<PairedPeerRecord> {
+        mobile.validate()?;
+        Self::pair_with_role_and_mobile(
+            store,
+            token,
+            device_label,
+            PeerRole::OwnerMobile,
+            Some(mobile),
+            relay,
+            timeout,
+        )
+        .await
+    }
+
+    async fn pair_with_role_and_mobile(
+        store: &RemoteHostStore,
+        token: &PairingToken,
+        device_label: &str,
+        role: PeerRole,
+        mobile: Option<MobilePairingCredentials>,
+        relay: IrohRelayConfig,
+        timeout: Duration,
+    ) -> Result<PairedPeerRecord> {
         let secret_key = store.load_or_create_secret_key()?;
         let relay_mode = relay.to_relay_mode()?;
         let endpoint = build_endpoint(secret_key, vec![], &relay, relay_mode).await?;
@@ -587,11 +646,23 @@ impl IrohRemoteClient {
             );
 
             let local_addr = endpoint.addr();
+            let (apns_token, wake_secret, wake_bridge_url) = match mobile {
+                Some(creds) => (
+                    Some(creds.apns_token),
+                    Some(creds.wake_secret),
+                    creds.wake_bridge_url,
+                ),
+                None => (None, None, None),
+            };
             let request = PairRequest {
                 secret: token.pairing_nonce.clone(),
                 device_label: device_label.trim().to_string(),
                 relay_url: local_addr.relay_urls().next().map(ToString::to_string),
                 direct_addrs: local_addr.ip_addrs().map(ToString::to_string).collect(),
+                role,
+                apns_token,
+                wake_secret,
+                wake_bridge_url,
             };
 
             let (mut send, mut recv) = conn
@@ -629,6 +700,10 @@ impl IrohRemoteClient {
                 direct_addrs: token.direct_addrs.clone(),
                 paired_at: now_unix_rfc3339(),
                 last_seen_at: Some(now_unix_rfc3339()),
+                role: PeerRole::Standard,
+                apns_token: None,
+                wake_secret: None,
+                wake_bridge_url: None,
             };
             store.upsert_peer(record.clone())?;
             Ok(record)
@@ -912,27 +987,4 @@ async fn read_stream_header<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Resul
     ensure!(read > 0, "remote stream closed before header");
     ensure!(line.ends_with('\n'), "stream header exceeded max length");
     Ok(line.trim().to_string())
-}
-
-fn now_unix_rfc3339() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let hour = rem / 3_600;
-    let minute = (rem % 3_600) / 60;
-    let second = rem % 60;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { y + 1 } else { y };
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
