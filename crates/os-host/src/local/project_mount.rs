@@ -3,9 +3,9 @@ use super::*;
 /// Same-user project mount plus its canonical native root for local completion.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HostProjectMount {
-    /// Logical Host Mount grant projected into the target Agent Process.
+    /// Logical Host Mount grant projected into the Root Agent.
     pub grant: HostMountGrantRecord,
-    /// Canonical host directory, returned only to the local Host adapter.
+    /// Canonical host directory, returned only to the local TUI adapter.
     pub host_path: PathBuf,
 }
 
@@ -34,44 +34,11 @@ impl HostCommandPlane {
         .context("Host Mount approval returned no grant")
     }
 
-    /// Reconcile an explicit project selection against the same operation and Host boot
-    /// onto the Root Agent Process.
+    /// Reconcile an explicit project selection against the same operation and Host boot.
     pub async fn mount_project(
         &self,
         operation_id: Uuid,
         expected_boot: Uuid,
-        host_path: PathBuf,
-        access: HostMountAccess,
-    ) -> Result<HostProjectMount> {
-        self.mount_project_inner(operation_id, expected_boot, None, host_path, access)
-            .await
-    }
-
-    /// Reconcile an explicit project selection onto a specific Agent Process (`target_pid`)
-    /// without exposing the mount to `/agent/root` or sibling Processes.
-    pub async fn mount_project_for(
-        &self,
-        operation_id: Uuid,
-        expected_boot: Uuid,
-        target_pid: u64,
-        host_path: PathBuf,
-        access: HostMountAccess,
-    ) -> Result<HostProjectMount> {
-        self.mount_project_inner(
-            operation_id,
-            expected_boot,
-            Some(target_pid),
-            host_path,
-            access,
-        )
-        .await
-    }
-
-    async fn mount_project_inner(
-        &self,
-        operation_id: Uuid,
-        expected_boot: Uuid,
-        target_pid: Option<u64>,
         host_path: PathBuf,
         access: HostMountAccess,
     ) -> Result<HostProjectMount> {
@@ -88,7 +55,6 @@ impl HostCommandPlane {
                 expected_boot,
                 host_path,
                 access,
-                target_pid,
             }),
         )
         .await?;
@@ -147,7 +113,7 @@ pub(super) struct ProjectOperations(std::collections::HashMap<Uuid, ProjectOpera
 struct ProjectOperation {
     host_path: PathBuf,
     access: HostMountAccess,
-    target_pid: alan_kernel::Pid,
+    root_pid: alan_kernel::Pid,
     outcome: std::result::Result<HostProjectMount, String>,
 }
 impl ProjectOperations {
@@ -157,15 +123,13 @@ impl ProjectOperations {
         root_pid: alan_kernel::Pid,
         boot: Uuid,
         request: ProjectMountRequest,
-    ) -> (alan_kernel::Pid, LocalResponse) {
+    ) -> LocalResponse {
         let ProjectMountRequest {
             operation_id,
             expected_boot,
             host_path,
             access,
-            target_pid,
         } = request;
-        let resolved_pid = target_pid.map(alan_kernel::Pid::new).unwrap_or(root_pid);
         let result = (|| {
             ensure!(
                 expected_boot == boot,
@@ -175,8 +139,8 @@ impl ProjectOperations {
                 ensure!(
                     prior.host_path == host_path
                         && prior.access == access
-                        && prior.target_pid == resolved_pid,
-                    "project operation identity cannot change directory, access or target Process"
+                        && prior.root_pid == root_pid,
+                    "project operation identity cannot change directory, access or Root"
                 );
             } else {
                 let outcome = (|| {
@@ -185,7 +149,7 @@ impl ProjectOperations {
                         canonical.is_dir(),
                         "selected project path is not a directory"
                     );
-                    let request = service.request_project_mount(resolved_pid, access)?;
+                    let request = service.request_project_mount(root_pid, access)?;
                     let grant = crate::host_mounts::approve_host_mount(
                         service,
                         &request,
@@ -205,7 +169,7 @@ impl ProjectOperations {
                     ProjectOperation {
                         host_path,
                         access,
-                        target_pid: resolved_pid,
+                        root_pid,
                         outcome,
                     },
                 );
@@ -227,18 +191,15 @@ impl ProjectOperations {
                 host_path: mounted.host_path.clone(),
             })
         })();
-        (
-            resolved_pid,
-            LocalResponse {
-                operation_id: Some(operation_id),
-                boot_id: boot,
-                grant: result.as_ref().ok().map(|m| m.grant.clone()),
-                host_path: result.as_ref().ok().map(|m| m.host_path.clone()),
-                session: None,
-                root_trust_posture: None,
-                error: result.err().map(|e: anyhow::Error| e.to_string()),
-            },
-        )
+        LocalResponse {
+            operation_id: Some(operation_id),
+            boot_id: boot,
+            grant: result.as_ref().ok().map(|m| m.grant.clone()),
+            host_path: result.as_ref().ok().map(|m| m.host_path.clone()),
+            session: None,
+            root_trust_posture: None,
+            error: result.err().map(|e: anyhow::Error| e.to_string()),
+        }
     }
 }
 
@@ -248,8 +209,6 @@ pub(super) struct ProjectMountRequest {
     pub expected_boot: Uuid,
     pub host_path: PathBuf,
     pub access: HostMountAccess,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_pid: Option<u64>,
 }
 
 #[cfg(test)]

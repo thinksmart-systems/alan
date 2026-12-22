@@ -154,13 +154,10 @@ async fn concurrent_workstreams_inside_one_host_isolate_mounts_from_root_and_sib
     let endpoint_root = dir.path().join("run");
     let project_a = dir.path().join("project-a");
     let project_b = dir.path().join("project-b");
-    let project_c = dir.path().join("project-c");
     std::fs::create_dir_all(&project_a).unwrap();
     std::fs::create_dir_all(&project_b).unwrap();
-    std::fs::create_dir_all(&project_c).unwrap();
     std::fs::write(project_a.join("secret_a.txt"), "alpha-secret").unwrap();
     std::fs::write(project_b.join("secret_b.txt"), "beta-secret").unwrap();
-    std::fs::write(project_c.join("secret_c.txt"), "gamma-secret").unwrap();
 
     let paths = HostEndpointPaths::from_endpoint_dir(&endpoint_root).unwrap();
     let host = AlanOsHost::boot(ephemeral_config(HostOwnerKind::Cli), paths.clone())
@@ -289,49 +286,7 @@ async fn concurrent_workstreams_inside_one_host_isolate_mounts_from_root_and_sib
         "Workstream B must not resolve Workstream A's mount"
     );
 
-    // 4. Scoped `mount_project_for` on Workstream B never leaks to `/agent/root` or Workstream A.
-    let extra_b = command_plane
-        .mount_project_for(
-            Uuid::new_v4(),
-            boot_id,
-            ws_b.pid,
-            project_c.clone(),
-            HostMountAccess::ReadOnly,
-        )
-        .await
-        .unwrap();
-    let mount_c = PathBuf::from(&extra_b.grant.namespace_path);
-    assert!(
-        host_mount_service
-            .project_knowledge_roots(root_pid)
-            .is_empty()
-    );
-    assert_eq!(
-        host_mount_service.project_knowledge_roots(ws_a.pid),
-        vec![mount_a.clone()]
-    );
-    assert_eq!(
-        host_mount_service.project_knowledge_roots(ws_b.pid).len(),
-        2
-    );
-    let binding_b_after = host_mount_service
-        .reconcile(
-            ws_b.pid,
-            ToolExecutionBinding::awaiting_host_projection(mount_c.clone(), scratch),
-        )
-        .unwrap();
-    assert_eq!(
-        binding_b_after
-            .adapter()
-            .expect("Workstream B must have updated adapter")
-            .resolve_path(&mount_c, &mount_c.join("secret_c.txt"))
-            .unwrap(),
-        dunce::canonicalize(&project_c)
-            .unwrap()
-            .join("secret_c.txt")
-    );
-
-    // 5. Both Workstreams are visible over aP (`/agent/<pid>`) from a single client attachment.
+    // 4. Both Workstreams are visible over aP (`/agent/<pid>`) from a single client attachment.
     let attachment = LocalAttachment::new(paths.clone()).connect().await.unwrap();
     let shell = Shell::new(attachment.root.clone());
     assert!(shell.ls(&ws_a.agent_path).await.is_ok());

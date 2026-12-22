@@ -287,13 +287,12 @@ impl AlanOsHost {
                                 .await
                             }
                             LocalRequest::MountProject(request) => {
-                                let (target_pid, response) = project_operations
+                                let response = project_operations
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .mount(&host_mount, root_pid, boot_id, request);
-                                if target_pid == root_pid
-                                    && let (Some(runtime), Some(grant)) =
-                                        (cow_runtime.as_ref(), response.grant.as_ref())
+                                if let (Some(runtime), Some(grant)) =
+                                    (cow_runtime.as_ref(), response.grant.as_ref())
                                 {
                                     runtime
                                         .branch_adapter()
