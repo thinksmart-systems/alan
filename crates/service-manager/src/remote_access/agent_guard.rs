@@ -137,6 +137,7 @@ fn extract_machine_ctl_submission_id(raw: &[u8]) -> Result<Option<String>, Error
 pub(crate) struct LeaseTrackedAgentView {
     inner: Arc<AgentRootView>,
     submitted_work: SubmittedWorkSet,
+    commit_gate: Arc<tokio::sync::Mutex<()>>,
     revoked: watch::Receiver<bool>,
     fids: StdMutex<HashMap<Fid, FidMeta>>,
 }
@@ -145,11 +146,13 @@ impl LeaseTrackedAgentView {
     pub(crate) fn new(
         agent_root: &Arc<AgentRootFs>,
         submitted_work: SubmittedWorkSet,
+        commit_gate: Arc<tokio::sync::Mutex<()>>,
         revoked: watch::Receiver<bool>,
     ) -> Arc<Self> {
         Arc::new(Self {
             inner: agent_root.actor_view(AgentActorView::Client),
             submitted_work,
+            commit_gate,
             revoked,
             fids: StdMutex::new(HashMap::new()),
         })
@@ -289,6 +292,7 @@ impl FileServer for LeaseTrackedAgentView {
             && let Some((surface, ref buf)) = meta.tracked_buf
             && !buf.is_empty()
         {
+            let _commit_guard = self.commit_gate.lock().await;
             if self.is_revoked() {
                 let _ = self.inner.clunk(fid).await;
                 return Err(ErrorCode::NoAccess);
@@ -307,6 +311,7 @@ impl FileServer for LeaseTrackedAgentView {
                     .insert((target_prefix, id));
             }
             self.inner.write(fid, 0, &payload).await?;
+            return self.inner.clunk(fid).await;
         }
         self.inner.clunk(fid).await
     }

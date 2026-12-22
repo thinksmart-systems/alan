@@ -277,7 +277,7 @@ impl RemoteBootstrapFileServer {
                 if peer_id.is_empty() {
                     return Err(ErrorCode::BadRequest);
                 }
-                let _ = self.service.revoke_peer(peer_id).await;
+                let _ = self.service.revoke_peer_checked(peer_id).await?;
                 Ok(())
             }
             _ => Err(ErrorCode::NoAccess),

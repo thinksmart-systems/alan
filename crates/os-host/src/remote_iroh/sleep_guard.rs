@@ -17,53 +17,82 @@ pub enum SleepAssertionStatus {
     UnsupportedPlatform,
 }
 
-/// RAII guard that releases the macOS `IOPMAssertion` when dropped.
+#[cfg(target_os = "macos")]
+use std::sync::{Arc, Mutex};
+#[cfg(target_os = "macos")]
+use std::time::Duration;
+
+#[cfg(target_os = "macos")]
+const AC_POLL_INTERVAL: Duration = Duration::from_secs(15);
+
+#[cfg(target_os = "macos")]
+struct MacSleepState {
+    status: SleepAssertionStatus,
+    assertion_id: Option<u32>,
+}
+
+/// RAII guard that manages the macOS AC `IOPMAssertion`, rechecking power-source
+/// transitions so plugging into AC acquires the assertion and unplugging releases it.
 pub struct SleepAssertionGuard {
+    #[cfg(not(target_os = "macos"))]
     status: SleepAssertionStatus,
     #[cfg(target_os = "macos")]
-    assertion_id: Option<u32>,
+    state: Arc<Mutex<MacSleepState>>,
+    #[cfg(target_os = "macos")]
+    watcher: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for SleepAssertionGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SleepAssertionGuard")
-            .field("status", &self.status)
+            .field("status", &self.status())
             .finish()
     }
 }
 
 impl SleepAssertionGuard {
     /// Acquire a sleep-prevention assertion if enabled, on macOS, and on AC power.
+    ///
+    /// When enabled on macOS inside a Tokio runtime, observes power-source changes
+    /// so transitioning from battery to AC acquires the assertion automatically.
     pub fn acquire_for_remote_reachability(enabled: bool, reason: &str) -> Self {
         if !enabled {
             return Self {
+                #[cfg(not(target_os = "macos"))]
                 status: SleepAssertionStatus::Disabled,
                 #[cfg(target_os = "macos")]
-                assertion_id: None,
+                state: Arc::new(Mutex::new(MacSleepState {
+                    status: SleepAssertionStatus::Disabled,
+                    assertion_id: None,
+                })),
+                #[cfg(target_os = "macos")]
+                watcher: None,
             };
         }
 
         #[cfg(target_os = "macos")]
         {
-            if !macos_iokit::is_on_ac_power() {
-                return Self {
-                    status: SleepAssertionStatus::SkippedOnBattery,
-                    assertion_id: None,
-                };
-            }
-            match macos_iokit::create_prevent_idle_sleep_assertion(reason) {
-                Ok(id) => Self {
-                    status: SleepAssertionStatus::Active,
-                    assertion_id: Some(id),
-                },
-                Err(error) => {
-                    tracing::warn!(%error, "failed to acquire macOS IOPMAssertion for remote reachability");
-                    Self {
-                        status: SleepAssertionStatus::Disabled,
-                        assertion_id: None,
+            let state = Arc::new(Mutex::new(MacSleepState {
+                status: SleepAssertionStatus::SkippedOnBattery,
+                assertion_id: None,
+            }));
+            reconcile_macos_assertion(&state, reason);
+
+            let watcher = tokio::runtime::Handle::try_current().ok().map(|handle| {
+                let state_bg = Arc::clone(&state);
+                let reason_bg = reason.to_string();
+                handle.spawn(async move {
+                    let mut ticker = tokio::time::interval(AC_POLL_INTERVAL);
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    ticker.tick().await;
+                    loop {
+                        ticker.tick().await;
+                        reconcile_macos_assertion(&state_bg, &reason_bg);
                     }
-                }
-            }
+                })
+            });
+
+            Self { state, watcher }
         }
 
         #[cfg(not(target_os = "macos"))]
@@ -77,16 +106,68 @@ impl SleepAssertionGuard {
 
     /// Return the current sleep-assertion status.
     pub fn status(&self) -> SleepAssertionStatus {
-        self.status.clone()
+        #[cfg(target_os = "macos")]
+        {
+            self.state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .status
+                .clone()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.status.clone()
+        }
     }
 }
 
 impl Drop for SleepAssertionGuard {
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]
-        if let Some(id) = self.assertion_id.take() {
-            macos_iokit::release_assertion(id);
+        {
+            if let Some(handle) = self.watcher.take() {
+                handle.abort();
+            }
+            if let Some(id) = self
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .assertion_id
+                .take()
+            {
+                macos_iokit::release_assertion(id);
+            }
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn reconcile_macos_assertion(state: &Arc<Mutex<MacSleepState>>, reason: &str) {
+    let on_ac = macos_iokit::is_on_ac_power();
+    let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+    match (on_ac, guard.assertion_id) {
+        (true, None) => match macos_iokit::create_prevent_idle_sleep_assertion(reason) {
+            Ok(id) => {
+                guard.assertion_id = Some(id);
+                guard.status = SleepAssertionStatus::Active;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "failed to acquire macOS IOPMAssertion for remote reachability"
+                );
+                guard.status = SleepAssertionStatus::Disabled;
+            }
+        },
+        (false, Some(id)) => {
+            macos_iokit::release_assertion(id);
+            guard.assertion_id = None;
+            guard.status = SleepAssertionStatus::SkippedOnBattery;
+        }
+        (false, None) => {
+            guard.status = SleepAssertionStatus::SkippedOnBattery;
+        }
+        (true, Some(_)) => {}
     }
 }
 

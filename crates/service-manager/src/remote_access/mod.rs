@@ -93,6 +93,7 @@ pub(crate) struct LeaseEntry {
     pub(crate) namespace: LiveNamespace,
     pub(crate) context_fs: Arc<RemoteContextFs>,
     pub(crate) submitted_work: SubmittedWorkSet,
+    pub(crate) commit_gate: Arc<Mutex<()>>,
     pub(crate) attachment_gen: u64,
     pub(crate) revoked_tx: watch::Sender<bool>,
 }
@@ -359,12 +360,24 @@ impl RemoteAccessService {
     /// leases, signal active streams, invoke the transport revocation hook,
     /// and terminate every Remote Entry Process lineage (root + descendants).
     pub async fn revoke_peer(&self, peer_id: &str) -> RevocationReport {
-        let (cancelled_bootstraps, revoked_leases, pids_to_kill, submitted_work, hook) = {
+        match self.revoke_peer_checked(peer_id).await {
+            Ok(report) => report,
+            Err(_) => RevocationReport {
+                peer_id: peer_id.to_string(),
+                ..RevocationReport::default()
+            },
+        }
+    }
+
+    /// Same as [`Self::revoke_peer`], propagating any transport deauthorization
+    /// persistence error returned by [`RemoteTransportRevocationHook`].
+    pub async fn revoke_peer_checked(&self, peer_id: &str) -> Result<RevocationReport, ErrorCode> {
+        let (cancelled_bootstraps, revoked_leases, pids_to_kill, lease_guards, hook) = {
             let mut state = self.state.lock().await;
             let mut cancelled_bootstraps = Vec::new();
             let mut revoked_leases = Vec::new();
             let mut pids_to_kill = Vec::new();
-            let mut submitted_work = BTreeSet::new();
+            let mut lease_guards = Vec::new();
 
             for (id, bootstrap) in &mut state.bootstraps {
                 if bootstrap.peer.peer_id == peer_id
@@ -388,14 +401,10 @@ impl RemoteAccessService {
                     let _ = lease.revoked_tx.send_replace(true);
                     revoked_leases.push(lease_id.clone());
                     pids_to_kill.push(lease.entry_pid);
-                    submitted_work.extend(
-                        lease
-                            .submitted_work
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .iter()
-                            .cloned(),
-                    );
+                    lease_guards.push((
+                        Arc::clone(&lease.commit_gate),
+                        Arc::clone(&lease.submitted_work),
+                    ));
                 }
             }
 
@@ -403,12 +412,27 @@ impl RemoteAccessService {
                 cancelled_bootstraps,
                 revoked_leases,
                 pids_to_kill,
-                submitted_work.into_iter().collect::<Vec<_>>(),
+                lease_guards,
                 state.revocation_hook.clone(),
             )
         };
 
-        cancel_submitted_work(self.agent_root.as_ref(), submitted_work).await;
+        let mut submitted_work = BTreeSet::new();
+        for (gate, work_set) in lease_guards {
+            let _guard = gate.lock().await;
+            submitted_work.extend(
+                work_set
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                    .cloned(),
+            );
+        }
+        cancel_submitted_work(
+            self.agent_root.as_ref(),
+            submitted_work.into_iter().collect(),
+        )
+        .await;
 
         let mut terminated_pids = Vec::new();
         for pid in pids_to_kill {
@@ -420,15 +444,15 @@ impl RemoteAccessService {
         }
 
         if let Some(hook) = hook {
-            hook.on_peer_revoked(peer_id).await;
+            hook.on_peer_revoked(peer_id).await?;
         }
 
-        RevocationReport {
+        Ok(RevocationReport {
             peer_id: peer_id.to_string(),
             revoked_leases,
             terminated_pids,
             cancelled_bootstraps,
-        }
+        })
     }
 
     /// Revoke a single lease by ID and terminate its Remote Entry Process lineage.
@@ -437,7 +461,7 @@ impl RemoteAccessService {
         lease_id: &str,
         caller_peer_id: Option<&str>,
     ) -> Result<RevocationReport, ErrorCode> {
-        let (peer_id, entry_pid, submitted_work) = {
+        let (peer_id, entry_pid, commit_gate, work_set) = {
             let mut state = self.state.lock().await;
             let lease = state.leases.get_mut(lease_id).ok_or(ErrorCode::NotFound)?;
             if let Some(expected_peer) = caller_peer_id
@@ -450,16 +474,23 @@ impl RemoteAccessService {
             }
             lease.status = RemoteLeaseStatus::Revoked;
             let _ = lease.revoked_tx.send_replace(true);
-            let submissions: Vec<(Vec<String>, String)> = lease
-                .submitted_work
+            (
+                lease.peer_id.clone(),
+                lease.entry_pid,
+                Arc::clone(&lease.commit_gate),
+                Arc::clone(&lease.submitted_work),
+            )
+        };
+
+        let submitted_work = {
+            let _guard = commit_gate.lock().await;
+            work_set
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .iter()
                 .cloned()
-                .collect();
-            (lease.peer_id.clone(), lease.entry_pid, submissions)
+                .collect()
         };
-
         cancel_submitted_work(self.agent_root.as_ref(), submitted_work).await;
 
         let terminated_pids = self
@@ -488,18 +519,12 @@ impl RemoteAccessService {
                 if lease.is_expired_at(now) {
                     lease.status = RemoteLeaseStatus::Expired;
                     let _ = lease.revoked_tx.send_replace(true);
-                    let submissions: Vec<(Vec<String>, String)> = lease
-                        .submitted_work
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .iter()
-                        .cloned()
-                        .collect();
                     due.push((
                         lease.peer_id.clone(),
                         lease_id.clone(),
                         lease.entry_pid,
-                        submissions,
+                        Arc::clone(&lease.commit_gate),
+                        Arc::clone(&lease.submitted_work),
                     ));
                 }
             }
@@ -507,7 +532,16 @@ impl RemoteAccessService {
         };
 
         let mut reports = Vec::new();
-        for (peer_id, lease_id, entry_pid, submitted_work) in expired {
+        for (peer_id, lease_id, entry_pid, commit_gate, work_set) in expired {
+            let submitted_work = {
+                let _guard = commit_gate.lock().await;
+                work_set
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                    .cloned()
+                    .collect()
+            };
             cancel_submitted_work(self.agent_root.as_ref(), submitted_work).await;
             let terminated_pids = self
                 .procfs
@@ -633,11 +667,13 @@ impl RemoteAccessService {
 
         let (revoked_tx, revoked_rx) = watch::channel(false);
         let submitted_work = Arc::new(StdMutex::new(BTreeSet::new()));
+        let commit_gate = Arc::new(Mutex::new(()));
         let namespace = LiveNamespace::new(self.login_namespace.snapshot().child());
         if let Some(agent_root) = &self.agent_root {
             let tracked = LeaseTrackedAgentView::new(
                 agent_root,
                 Arc::clone(&submitted_work),
+                Arc::clone(&commit_gate),
                 revoked_rx.clone(),
             );
             namespace.replace_mount(
@@ -730,6 +766,7 @@ impl RemoteAccessService {
                             namespace,
                             context_fs,
                             submitted_work,
+                            commit_gate,
                             attachment_gen: 0,
                             revoked_tx,
                         },

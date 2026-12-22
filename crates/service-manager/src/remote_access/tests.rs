@@ -35,8 +35,9 @@ impl RecordingRevocationHook {
 
 #[async_trait]
 impl RemoteTransportRevocationHook for RecordingRevocationHook {
-    async fn on_peer_revoked(&self, peer_id: &str) {
+    async fn on_peer_revoked(&self, peer_id: &str) -> Result<(), ErrorCode> {
         self.revoked.lock().await.push(peer_id.to_string());
+        Ok(())
     }
 }
 

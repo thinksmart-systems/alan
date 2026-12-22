@@ -101,13 +101,23 @@ impl ActiveConnections {
 }
 
 struct IrohRevocationHook {
+    store: RemoteHostStore,
     active: ActiveConnections,
 }
 
 #[async_trait]
 impl RemoteTransportRevocationHook for IrohRevocationHook {
-    async fn on_peer_revoked(&self, peer_id: &str) {
+    async fn on_peer_revoked(&self, peer_id: &str) -> Result<(), alan_ap::ErrorCode> {
+        self.store.remove_peer(peer_id).map_err(|error| {
+            tracing::error!(
+                %error,
+                peer_id = %peer_id,
+                "failed to remove revoked peer from Host Store"
+            );
+            alan_ap::ErrorCode::Io
+        })?;
         self.active.close_peer(peer_id, b"peer revoked");
+        Ok(())
     }
 }
 
@@ -119,8 +129,7 @@ pub struct IrohRemoteServer {
     pairing: Arc<PendingPairingRegistry>,
     active: ActiveConnections,
     host_label: String,
-    _sleep_guard: SleepAssertionGuard,
-    sleep_status: SleepAssertionStatus,
+    sleep_guard: SleepAssertionGuard,
     shutdown_tx: watch::Sender<bool>,
     accept_task: Option<JoinHandle<()>>,
 }
@@ -145,6 +154,7 @@ impl IrohRemoteServer {
         let active = ActiveConnections::default();
         service
             .set_revocation_hook(Arc::new(IrohRevocationHook {
+                store: store.clone(),
                 active: active.clone(),
             }))
             .await;
@@ -153,7 +163,6 @@ impl IrohRemoteServer {
             config.prevent_idle_sleep_on_ac,
             "Alan Remote Reachability",
         );
-        let sleep_status = sleep_guard.status();
 
         let pairing = Arc::new(PendingPairingRegistry::new());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -174,8 +183,7 @@ impl IrohRemoteServer {
             pairing,
             active,
             host_label: config.host_label,
-            _sleep_guard: sleep_guard,
-            sleep_status,
+            sleep_guard,
             shutdown_tx,
             accept_task: Some(accept_task),
         })
@@ -199,7 +207,7 @@ impl IrohRemoteServer {
 
     /// Current macOS AC sleep-prevention assertion status.
     pub fn sleep_assertion_status(&self) -> SleepAssertionStatus {
-        self.sleep_status.clone()
+        self.sleep_guard.status()
     }
 
     /// Issue a short-lived single-use `alan-pair-v1:...` token registered on this live server.

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use alan_ap::ErrorCode;
 use alan_kernel::{MountFs, Pid};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -156,10 +157,10 @@ pub struct RevocationReport {
 }
 
 /// Replaceable byte-transport hook invoked when a peer is revoked so the
-/// transport can drop active connections (e.g., Iroh QUIC endpoints) immediately.
+/// transport can persist deauthorization and drop active connections immediately.
 #[async_trait]
 pub trait RemoteTransportRevocationHook: Send + Sync {
-    async fn on_peer_revoked(&self, peer_id: &str);
+    async fn on_peer_revoked(&self, peer_id: &str) -> Result<(), ErrorCode>;
 }
 
 /// Configurable bounds for [`super::RemoteAccessService`].
