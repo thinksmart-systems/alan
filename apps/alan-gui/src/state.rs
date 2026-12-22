@@ -402,7 +402,9 @@ pub struct Store {
     pub memory_domain: Signal<String>,
     pub memory_query: Signal<String>,
     bridge: Stored<Option<Bridge>>,
-    pub(crate) managed_hosts: Stored<HashMap<Key, ManagedHost>>,
+    pub(crate) canonical_host: Stored<Option<ManagedHost>>,
+    pub(crate) scoped_workstreams: Stored<Vec<(Key, String, PathBuf, String)>>,
+    pub(crate) ephemeral_scoped_agents: Stored<Vec<(Key, String)>>,
     pub(crate) reified_mounts: Stored<HashMap<Key, ReifiedMount>>,
     // Only the callback owning this launch can promote its prompts to a boot.
     pending_start_prompts: Stored<HashMap<PathBuf, Vec<PendingStartPrompt>>>,
@@ -493,7 +495,9 @@ impl Store {
             memory_domain: signal("all".to_string()),
             memory_query: signal(String::new()),
             bridge: stored(None),
-            managed_hosts: stored(HashMap::new()),
+            canonical_host: stored(None),
+            scoped_workstreams: stored(Vec::new()),
+            ephemeral_scoped_agents: stored(Vec::new()),
             reified_mounts: stored(HashMap::new()),
             pending_start_prompts: stored(HashMap::new()),
             awaiting_root: stored(HashMap::new()),
@@ -517,6 +521,9 @@ impl Store {
             }
         });
         self.scan_with_feedback(false);
+        if crate::LAUNCH_ATTACH.get().is_none() {
+            self.attach_canonical_if_live();
+        }
         self.refresh_projects();
         self.refresh_host_grants();
         self.refresh_routing();

@@ -59,8 +59,25 @@ impl Store {
             .with_untracked(|b| b.active.and_then(|id| b.tile(id)).map(|t| t.target.clone()))
             .unwrap_or_else(|| current(*self));
         match source {
-            Target::Agent(k, _) | Target::Namespace(k) | Target::Diff(k) => {
-                if instance(*self, &k).is_some_and(|i| i.is_scratchpad()) {
+            Target::Agent(k, agent) => {
+                if let Some(project_key) = self.project_key_for_scoped_agent(&k, &agent) {
+                    Environment::Project(project_key)
+                } else if instance(*self, &k).is_some_and(|i| i.is_scratchpad())
+                    || self.is_ephemeral_scoped_agent(&k, &agent)
+                {
+                    Environment::Home
+                } else {
+                    Environment::Boot(k)
+                }
+            }
+            Target::Namespace(k) | Target::Diff(k) => {
+                let scoped_key = instance(*self, &k)
+                    .and_then(|i| self.project_key_for_scoped_agent(&k, &i.agent_path()));
+                if let Some(project_key) = scoped_key {
+                    Environment::Project(project_key)
+                } else if instance(*self, &k).is_some_and(|i| {
+                    i.is_scratchpad() || self.is_ephemeral_scoped_agent(&k, &i.agent_path())
+                }) {
                     Environment::Home
                 } else {
                     Environment::Boot(k)
@@ -238,7 +255,12 @@ impl Store {
     }
 
     // Retain the tile, its position and the user's current focus while the Host starts.
-    pub(crate) fn finish_blank(&self, id: Id, boot: Option<&str>) -> Option<(String, bool)> {
+    pub(crate) fn finish_blank(
+        &self,
+        id: Id,
+        boot: Option<&str>,
+        agent_path: Option<&str>,
+    ) -> Option<(String, bool)> {
         let d = self.desktop;
         let mut active = false;
         let mut bound = false;
@@ -246,7 +268,8 @@ impl Store {
             if let Some(t) = b.tiles.iter_mut().find(|t| t.id == id && t.starting) {
                 t.starting = false;
                 if let Some(k) = boot {
-                    t.target = Target::Agent(k.into(), "/agent/root".into());
+                    let path = agent_path.unwrap_or("/agent/root");
+                    t.target = Target::Agent(k.into(), path.into());
                     active = b.active == Some(id) && !b.overview;
                     bound = true;
                 }
@@ -751,17 +774,17 @@ mod tests {
             });
             d.board.update(|b| b.tiles[1].starting = true);
             assert!(store.ask_from_view(id).is_err());
-            assert_eq!(store.finish_blank(id, None), None);
+            assert_eq!(store.finish_blank(id, None, None), None);
             assert_eq!(d.blank_text.get()[&id], "!ls");
             d.board.update(|b| b.tiles[1].starting = true);
             store.new_unbound_view();
             let fresh = store.focus_view();
             assert!(fresh["environment"].is_null());
             assert_eq!(
-                store.finish_blank(id, Some("new")),
+                store.finish_blank(id, Some("new"), None),
                 Some(("!ls".into(), false))
             );
-            assert_eq!(store.finish_blank(id, Some("new")), None);
+            assert_eq!(store.finish_blank(id, Some("new"), None), None);
             assert_eq!(store.focus_view(), fresh);
             let board = d.board.get();
             assert_eq!(board.tiles.len(), 3);
@@ -830,6 +853,82 @@ mod tests {
             assert!(store.projects.get().is_empty());
             assert!(store.waking_projects.get().is_empty());
             assert!(store.toast.get().is_none());
+        });
+    }
+
+    #[test]
+    fn new_view_from_scoped_project_stays_pinned_after_switching_agents() {
+        use crate::agent_bridge::tests::mock_live_instance;
+        let (mut harness, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        harness.with_agent(move |_| {
+            let proj_a = crate::cli_bridge::ProjectRecordDto {
+                project_key: "proj-a".into(),
+                canonical_root_path: std::path::PathBuf::from("/tmp/alpha"),
+                grant_ref: None,
+                counts: Default::default(),
+                active_non_archived: 0,
+                unread_inbox_count: 0,
+                streams: Vec::new(),
+            };
+            let proj_b = crate::cli_bridge::ProjectRecordDto {
+                project_key: "proj-b".into(),
+                canonical_root_path: std::path::PathBuf::from("/tmp/beta"),
+                grant_ref: None,
+                counts: Default::default(),
+                active_non_archived: 0,
+                unread_inbox_count: 0,
+                streams: Vec::new(),
+            };
+            store.projects.set(vec![proj_a, proj_b]);
+            let inst = mock_live_instance("canonical", "/agent/1", "/agent/2");
+            store.instances.set(vec![inst]);
+            store.scoped_workstreams.with(|list| {
+                list.push((
+                    "canonical".into(),
+                    "/agent/2".into(),
+                    std::path::PathBuf::from("/tmp/alpha"),
+                    "governed".into(),
+                ));
+                list.push((
+                    "canonical".into(),
+                    "/agent/3".into(),
+                    std::path::PathBuf::from("/tmp/beta"),
+                    "governed".into(),
+                ));
+            });
+            store.open_tile(Target::Agent("canonical".into(), "/agent/2".into()), true);
+            store.new_view();
+            let blank_id = store.desktop.board.get().active.expect("blank tile");
+            assert_eq!(
+                store.focus_view()["environment"],
+                json!({"project_key": "proj-a"})
+            );
+            // Switch the canonical instance to Project B and confirm the blank
+            // view created from Project A stays pinned to Project A.
+            store.focus_agent("canonical", "/agent/3".into());
+            store.activate(blank_id);
+            assert_eq!(
+                store.focus_view()["environment"],
+                json!({"project_key": "proj-a"})
+            );
+            // Unbound ephemeral scoped Agents preserve Home identity on Command-N.
+            store
+                .ephemeral_scoped_agents
+                .with(|list| list.push(("canonical".into(), "/agent/4".into())));
+            store.open_tile(Target::Agent("canonical".into(), "/agent/4".into()), true);
+            store.new_view();
+            assert_eq!(store.focus_view()["environment"], Value::Null);
+            // Project-backed ephemeral Agents still preserve their project binding.
+            store
+                .ephemeral_scoped_agents
+                .with(|list| list.push(("canonical".into(), "/agent/2".into())));
+            store.open_tile(Target::Agent("canonical".into(), "/agent/2".into()), true);
+            store.new_view();
+            assert_eq!(
+                store.focus_view()["environment"],
+                json!({"project_key": "proj-a"})
+            );
         });
     }
 }

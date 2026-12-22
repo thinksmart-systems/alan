@@ -31,14 +31,60 @@ fn is_non_empty_ephemeral(inst: &Instance, has_live_output: bool) -> bool {
         || inst.snap.peers.iter().any(|p| !p.messages.is_empty())
 }
 
+fn has_non_empty_ephemeral_scoped(store: Store, inst: &Instance, has_live_output: bool) -> bool {
+    if !inst.managed {
+        return false;
+    }
+    let agents: Vec<String> = store.ephemeral_scoped_agents.with(|list| {
+        list.iter()
+            .filter(|(b, _)| b == inst.key())
+            .map(|(_, a)| a.clone())
+            .collect()
+    });
+    if agents.is_empty() {
+        return false;
+    }
+    if inst.link != Link::Live || !inst.snap_current() {
+        return true;
+    }
+    agents.into_iter().any(|agent_path| {
+        let live_proc = inst
+            .snap
+            .processes
+            .iter()
+            .find(|p| p.agent_path == agent_path);
+        if live_proc.is_some_and(|p| p.status == "exited") {
+            return false;
+        }
+        if inst.agent_path() == agent_path {
+            has_live_output
+                || !inst.live.is_empty()
+                || !inst.writes.is_empty()
+                || !inst.snap.messages.is_empty()
+                || !inst.snap.actions.is_empty()
+        } else {
+            // Fail closed if the peer has not been observed yet or has retained messages.
+            match inst.snap.peers.iter().find(|p| p.path == agent_path) {
+                Some(peer) => !peer.messages.is_empty(),
+                None => true,
+            }
+        }
+    })
+}
+
 fn active_child_count(inst: &Instance) -> usize {
     if inst.snap.root_agent.is_empty() {
         return 0;
     }
+    // Count only delegated child processes (`parent_pid.is_some()`). Independent
+    // top-level scoped sessions (`parent_pid.is_none()`) remain alive while idle
+    // and have their running/waiting state tracked separately by `inst.work()`.
     inst.snap
         .processes
         .iter()
-        .filter(|p| p.agent_path != inst.snap.root_agent && p.status != "exited")
+        .filter(|p| {
+            p.agent_path != inst.snap.root_agent && p.status != "exited" && p.parent_pid.is_some()
+        })
         .count()
 }
 
@@ -86,6 +132,12 @@ pub fn idle_blockers(store: Store) -> Vec<String> {
             if matches!(inst.snap.delegation, Some(("takeover", _))) {
                 active_delegations += 1;
             }
+            active_delegations += inst
+                .snap
+                .peers
+                .iter()
+                .filter(|p| matches!(p.delegation, Some(("takeover", _))))
+                .count();
             if !inst.managed {
                 continue;
             }
@@ -98,7 +150,9 @@ pub fn idle_blockers(store: Store) -> Vec<String> {
             let has_live_output = store
                 .live_output
                 .with(|m| m.get(inst.key()).is_some_and(|s| !s.is_empty()));
-            if is_non_empty_ephemeral(inst, has_live_output) {
+            if is_non_empty_ephemeral(inst, has_live_output)
+                || has_non_empty_ephemeral_scoped(store, inst, has_live_output)
+            {
                 ephemeral_sessions += 1;
             }
         }

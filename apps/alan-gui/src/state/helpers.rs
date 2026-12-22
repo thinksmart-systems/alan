@@ -179,18 +179,6 @@ pub(super) fn upsert_bound_project_in(list: &mut Vec<ProjectRecordDto>, bound: P
     }
 }
 
-pub(super) fn managed_instance_metadata(
-    project_name: &str,
-    project_dir: &Path,
-    scratchpad: bool,
-) -> (String, Option<PathBuf>) {
-    if scratchpad {
-        ("No project · Temporary".to_string(), None)
-    } else {
-        (project_name.to_string(), Some(project_dir.to_path_buf()))
-    }
-}
-
 pub(super) fn should_sync_instance_for_focus(
     current_focus: Option<&str>,
     selected_project: Option<&str>,

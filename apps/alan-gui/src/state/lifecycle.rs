@@ -21,7 +21,38 @@ impl Store {
             .is_some_and(|p| self.is_starting_project(&p.canonical_root_path))
     }
 
-    /// Launch an isolated `alan host serve` child process for `project_dir`.
+    /// True when `Alan.app` currently owns the single canonical `alan host serve` child.
+    pub fn owns_canonical_host(&self) -> bool {
+        self.canonical_host.with(|h| h.is_some())
+    }
+
+    /// Return the currently attached live canonical `alan9` instance, whether owned or external.
+    pub fn canonical_instance(&self) -> Option<Instance> {
+        let owned_boot = self
+            .canonical_host
+            .with(|h| h.as_ref().map(|host| host.candidate.status.boot_id.clone()));
+        self.instances.with_untracked(|list| {
+            list.iter()
+                .find(|i| {
+                    !matches!(i.link, Link::Lost(_))
+                        && (owned_boot.as_deref() == Some(i.key()) || i.candidate.is_canonical())
+                })
+                .cloned()
+        })
+    }
+
+    /// Attach to an already-live canonical `alan9` instance as a non-owning client.
+    /// Never spawns a host automatically; host creation requires an explicit user action.
+    pub fn attach_canonical_if_live(&self) {
+        if self.quitting.get_untracked() || self.canonical_instance().is_some() {
+            return;
+        }
+        if let Ok(candidate) = crate::discovery::inspect_canonical() {
+            self.attach(candidate);
+        }
+    }
+
+    /// Open a project as an isolated Workstream / Agent Process inside the single canonical host.
     pub fn open_project(&self, project_dir: PathBuf, mode: LaunchMode, posture: Posture) {
         self.spawn_project_host(project_dir, mode, posture, Vec::new(), None, None);
     }
@@ -35,13 +66,7 @@ impl Store {
         draft: Option<(u64, bool)>,
         after_attach: Option<fn(Store, String)>,
     ) {
-        let scratchpad = draft.is_some_and(|(_, temporary)| temporary);
         if self.quitting.get_untracked() {
-            return;
-        }
-        let independent = mode == LaunchMode::Fresh && self.has_project_boot(&project_dir);
-        if independent && draft.is_none() {
-            self.choose_project_boot(&project_dir);
             return;
         }
         let mut started_new = false;
@@ -64,55 +89,139 @@ impl Store {
         }
         spawn_detached(async move {
             let dir = project_dir.clone();
-            let booted = blocking(move || -> anyhow::Result<(ManagedHost, Vec<MountChip>)> {
-                if mode != LaunchMode::Ephemeral {
-                    let _ = crate::cli_bridge::bind_project_sync(&dir, None);
-                }
-                let mut resolved_chips = Vec::with_capacity(mounts.len());
-                let mut grant_ids = Vec::with_capacity(mounts.len());
-                for mut chip in mounts {
-                    if let (Some(id), Some(_)) = (&chip.grant_id, &chip.namespace_path) {
-                        grant_ids.push(id.clone());
-                        resolved_chips.push(chip);
-                    } else {
-                        let id = canonical_grant_id_for_path(&chip.path);
-                        let saved = save_host_grant_sync(&id, &chip.path, chip.read_write)?;
-                        grant_ids.push(saved.id.clone());
-                        chip.grant_id = Some(saved.id);
-                        chip.namespace_path = Some(saved.namespace_path);
+            let booted = blocking(
+                move || -> anyhow::Result<(
+                    Option<ManagedHost>,
+                    Candidate,
+                    crate::client::OpenedSession,
+                    Vec<MountChip>,
+                )> {
+                    if mode != LaunchMode::Ephemeral {
+                        let _ = crate::cli_bridge::bind_project_sync(&dir, None);
+                    }
+                    let mut resolved_chips = Vec::with_capacity(mounts.len());
+                    for mut chip in mounts {
+                        if chip.grant_id.is_none() || chip.namespace_path.is_none() {
+                            let id = canonical_grant_id_for_path(&chip.path);
+                            let saved = save_host_grant_sync(&id, &chip.path, chip.read_write)?;
+                            chip.grant_id = Some(saved.id);
+                            chip.namespace_path = Some(saved.namespace_path);
+                        }
                         resolved_chips.push(chip);
                     }
-                }
-                let host = if independent {
-                    ManagedHost::independent(&dir, posture, None)?
-                } else {
-                    ManagedHost::spawn_with_grants(&dir, mode, posture, &grant_ids)?
-                };
-                Ok((host, resolved_chips))
-            })
+                    // Always reinspect the live canonical endpoint so an exited or
+                    // restarted host never reuses a stale cached Candidate/boot_id.
+                    let (owned_host, candidate) =
+                        if let Ok(cand) = crate::discovery::inspect_canonical() {
+                            (None, cand)
+                        } else {
+                            match ManagedHost::spawn_canonical(posture) {
+                                Ok(host) => {
+                                    let cand = host.candidate.clone();
+                                    (Some(host), cand)
+                                }
+                                Err(err) => {
+                                    let cand =
+                                        crate::discovery::inspect_canonical().map_err(|_| err)?;
+                                    (None, cand)
+                                }
+                            }
+                        };
+                    let opened = match crate::client::open_session_sync(
+                        &candidate,
+                        &dir,
+                        mode,
+                        posture,
+                        &resolved_chips,
+                    ) {
+                        Ok(opened) => opened,
+                        Err(err) => {
+                            if owned_host.is_some() {
+                                let _ = crate::host_runner::shutdown_all(vec![], owned_host);
+                            }
+                            return Err(err);
+                        }
+                    };
+                    let actual_chips: Vec<MountChip> = resolved_chips
+                        .into_iter()
+                        .map(|chip| {
+                            if let Some(grant) = opened
+                                .grants
+                                .iter()
+                                .find(|g| same_dir(&g.host_path, &chip.path))
+                            {
+                                MountChip::new(chip.path, chip.read_write).with_grant(
+                                    grant.grant_id.clone(),
+                                    grant.namespace_path.clone(),
+                                )
+                            } else {
+                                chip
+                            }
+                        })
+                        .collect();
+                    Ok((owned_host, candidate, opened, actual_chips))
+                },
+            )
             .await;
+            if store.quitting.get_untracked() {
+                if let Some((id, _)) = draft {
+                    store.finish_blank(id, None, None);
+                }
+                if let Ok(Ok((owned_host, candidate, opened, _))) = booted {
+                    if owned_host.is_some() {
+                        store.drain_resources(vec![], owned_host);
+                    } else {
+                        let pid = opened.pid;
+                        let _ =
+                            blocking(move || crate::client::close_session_sync(&candidate, pid))
+                                .await;
+                    }
+                }
+                store.waking_projects.update(|set| {
+                    clear_waking(set, &project_dir);
+                });
+                store.finish_shutdown();
+                return;
+            }
             store.waking_projects.update(|set| {
                 clear_waking(set, &project_dir);
             });
             if !matches!(&booted, Ok(Ok(_)))
                 && let Some((id, _)) = draft
             {
-                store.finish_blank(id, None);
+                store.finish_blank(id, None, None);
             }
             match booted {
-                Ok(Ok((host, resolved_chips))) => {
+                Ok(Ok((owned_host, candidate, opened, resolved_chips))) => {
+                    let agent_path = opened.agent_path;
+                    let opened_pid = opened.pid;
+                    let project_ns_path = opened
+                        .grants
+                        .iter()
+                        .find(|g| same_dir(&g.host_path, &project_dir))
+                        .map(|g| g.namespace_path.clone());
                     if !resolved_chips.is_empty() {
                         store.pending_start_prompts.with(|map| {
                             update_queued_mount_grants(map, &project_dir, &resolved_chips);
                         });
                         store.refresh_host_grants();
                     }
+                    let boot_id = candidate.status.boot_id.clone();
                     let (inputs, focus) = if let Some((id, _)) = draft {
                         let Some((body, focus)) =
-                            store.finish_blank(id, Some(&host.candidate.status.boot_id))
+                            store.finish_blank(id, Some(&boot_id), Some(&agent_path))
                         else {
-                            store.drain_resources(vec![], vec![host]);
-                            store.finish_shutdown();
+                            // Preserve ownership of the shared canonical host in case another
+                            // concurrent launch already attached to it; close only `opened_pid`.
+                            if let Some(host) = owned_host {
+                                store.attach_canonical_owned(host, false);
+                            }
+                            spawn_detached(async move {
+                                let _ = blocking(move || {
+                                    crate::client::close_session_sync(&candidate, opened_pid)
+                                })
+                                .await;
+                            });
                             return;
                         };
                         (vec![(body, false, vec![])], focus)
@@ -124,27 +233,77 @@ impl Store {
                             true,
                         )
                     };
-                    if !inputs.is_empty() {
-                        store.awaiting_root.with(|pending| {
-                            pending.insert(
-                                host.candidate.status.boot_id.clone(),
-                                BoundPrompts {
-                                    project: draft_key,
-                                    root: host.root_agent.clone(),
-                                    inputs,
-                                },
-                            );
+                    if let Some(host) = owned_host {
+                        store.attach_canonical_owned(host, focus);
+                    } else if !store.instances.with_untracked(|list| {
+                        list.iter()
+                            .any(|i| i.key() == boot_id && !matches!(i.link, Link::Lost(_)))
+                    }) {
+                        store.attach(candidate);
+                    }
+                    let is_unbound_scratchpad = draft.is_some_and(|(_, temporary)| temporary);
+                    if mode == LaunchMode::Ephemeral {
+                        store.ephemeral_scoped_agents.with(|list| {
+                            if !list.iter().any(|(b, a)| b == &boot_id && a == &agent_path) {
+                                list.push((boot_id.clone(), agent_path.clone()));
+                            }
                         });
                     }
-                    let boot = host.candidate.status.boot_id.clone();
-                    store.attach_managed_with_options(
-                        host,
-                        mode == LaunchMode::Ephemeral,
-                        scratchpad,
-                        focus,
-                    );
+                    if !is_unbound_scratchpad {
+                        store.scoped_workstreams.with(|list| {
+                            if !list
+                                .iter()
+                                .any(|(b, a, _, _)| b == &boot_id && a == &agent_path)
+                            {
+                                list.push((
+                                    boot_id.clone(),
+                                    agent_path.clone(),
+                                    project_dir.clone(),
+                                    posture.to_wire().to_string(),
+                                ));
+                            }
+                        });
+                    }
+                    if let Some(ns_path) = project_ns_path {
+                        store.send(Intent::Control {
+                            key: boot_id.clone(),
+                            agent: agent_path.clone(),
+                            operation: crate::worker::Control::SelectProjectCwd(ns_path),
+                        });
+                    }
+                    if focus {
+                        store.focus_agent(&boot_id, agent_path.clone());
+                    }
+                    if !inputs.is_empty() {
+                        for (body, steer, extra) in inputs {
+                            let chips = if !extra.is_empty() {
+                                extra
+                                    .into_iter()
+                                    .map(|chip| {
+                                        if let Some(actual) = resolved_chips
+                                            .iter()
+                                            .find(|r| same_dir(&r.path, &chip.path))
+                                        {
+                                            actual.clone()
+                                        } else {
+                                            chip
+                                        }
+                                    })
+                                    .collect()
+                            } else {
+                                resolved_chips.clone()
+                            };
+                            store.send(Intent::SubmitScoped {
+                                key: boot_id.clone(),
+                                agent: agent_path.clone(),
+                                body,
+                                steer,
+                                mounts: chips,
+                            });
+                        }
+                    }
                     if let Some(open) = after_attach {
-                        open(store, boot);
+                        open(store, boot_id);
                     }
                     if mode != LaunchMode::Ephemeral {
                         store.refresh_projects();
@@ -159,25 +318,18 @@ impl Store {
         });
     }
 
-    pub(crate) fn attach_managed_with_options(
-        &self,
-        host: ManagedHost,
-        ephemeral: bool,
-        scratchpad: bool,
-        focus: bool,
-    ) {
+    pub(crate) fn attach_canonical_owned(&self, host: ManagedHost, focus: bool) {
         if self.quitting.get_untracked() {
-            self.drain_resources(vec![], vec![host]);
+            self.drain_resources(vec![], Some(host));
             return;
         }
         let candidate = host.candidate.clone();
         let key = candidate.status.boot_id.clone();
-        let (name, dir) =
-            managed_instance_metadata(&host.project_name, &host.project_dir, scratchpad);
         let posture = host.posture.clone();
-        self.managed_hosts.with(|map| {
-            map.insert(key.clone(), host);
-        });
+        let previous = self.canonical_host.with(|slot| slot.replace(host));
+        if let Some(prev) = previous {
+            self.drain_resources(vec![], Some(prev));
+        }
         let mut attach_epoch = None;
         let mut already_live = None;
         batch(|| {
@@ -186,9 +338,6 @@ impl Store {
             self.instances.update(|list| {
                 if let Some(existing) = list.iter_mut().find(|i| i.key() == key) {
                     existing.managed = true;
-                    existing.ephemeral = ephemeral;
-                    existing.project_dir = dir;
-                    existing.project_name = Some(name.clone());
                     existing.posture = posture;
                     if matches!(existing.link, Link::Lost(_)) {
                         attach_epoch = Some(existing.begin_reattach());
@@ -199,9 +348,9 @@ impl Store {
                     list.push(Instance::attaching(
                         candidate.clone(),
                         true,
-                        ephemeral,
-                        Some(name.clone()),
-                        dir,
+                        false,
+                        Some("Alan".to_string()),
+                        None,
                         posture,
                     ));
                     attach_epoch = Some(0);
@@ -245,12 +394,17 @@ impl Store {
             .with(|map| map.remove(key))
             .into_iter()
             .collect();
-        let hosts = self
-            .managed_hosts
-            .with(|map| map.remove(key))
-            .into_iter()
-            .collect();
-        self.drain_resources(mounts, hosts);
+        let host = self.canonical_host.with(|slot| {
+            if slot
+                .as_ref()
+                .is_some_and(|h| h.candidate.status.boot_id == key)
+            {
+                slot.take()
+            } else {
+                None
+            }
+        });
+        self.drain_resources(mounts, host);
         batch(|| {
             self.remove_boot(key);
             self.receipts
@@ -386,7 +540,19 @@ impl Store {
         {
             return Some(p);
         }
-        let dir = self.with_focused(|i| i.project_dir.clone()).flatten()?;
+        let dir = self
+            .with_focused(|i| {
+                i.project_dir.clone().or_else(|| {
+                    let boot = i.key().to_string();
+                    let agent = i.agent_path();
+                    self.scoped_workstreams.with(|list| {
+                        list.iter()
+                            .find(|(b, a, _, _)| b == &boot && a == &agent)
+                            .map(|(_, _, dir, _)| dir.clone())
+                    })
+                })
+            })
+            .flatten()?;
         self.projects.with(|list| {
             list.iter()
                 .find(|p| same_dir(&p.canonical_root_path, &dir))
@@ -394,19 +560,40 @@ impl Store {
         })
     }
 
+    fn scoped_workstream_for_dir(&self, dir: &Path) -> Option<(Key, String)> {
+        let live_boots: Vec<Key> = self
+            .instances
+            .with(|list| list.iter().map(|i| i.key().to_string()).collect());
+        self.scoped_workstreams.with(|list| {
+            list.iter()
+                .rev()
+                .find(|(boot, _, ws_dir, _)| {
+                    live_boots.iter().any(|b| b == boot) && same_dir(ws_dir, dir)
+                })
+                .map(|(boot, agent, _, _)| (boot.clone(), agent.clone()))
+        })
+    }
+
     pub(crate) fn has_project_boot(&self, dir: &Path) -> bool {
         self.instances
             .with(|list| list.iter().any(|i| i.belongs_to(dir)))
+            || self.scoped_workstream_for_dir(dir).is_some()
     }
 
     pub(super) fn project_boot(&self, dir: &Path) -> Option<Instance> {
         let focus = self.focus.get();
-        self.instances.with(|list| {
+        let direct = self.instances.with(|list| {
             list.iter()
                 .find(|i| Some(i.key()) == focus.as_deref() && i.belongs_to(dir))
                 .or_else(|| primary_instance_for_dir(list, dir))
                 .cloned()
-        })
+        });
+        if direct.is_some() {
+            return direct;
+        }
+        let (boot, _) = self.scoped_workstream_for_dir(dir)?;
+        self.instances
+            .with(|list| list.iter().find(|i| i.key() == boot).cloned())
     }
 
     pub fn instance_for_project(&self, project: &ProjectRecordDto) -> Option<Instance> {
@@ -414,7 +601,10 @@ impl Store {
     }
 
     pub(super) fn choose_project_boot(&self, dir: &Path) {
-        if let Some(inst) = self.project_boot(dir) {
+        if let Some((boot, agent)) = self.scoped_workstream_for_dir(dir) {
+            self.focus_agent(&boot, agent);
+            self.bind_instance(&boot);
+        } else if let Some(inst) = self.project_boot(dir) {
             self.select_instance(inst.key());
         } else {
             self.choosing_boot.set(Some(dir.to_owned()));
@@ -444,14 +634,50 @@ impl Store {
         self.persist_prefs();
     }
 
+    pub(crate) fn is_ephemeral_scoped_agent(&self, boot: &str, agent: &str) -> bool {
+        self.ephemeral_scoped_agents
+            .with(|list| list.iter().any(|(b, a)| b == boot && a == agent))
+    }
+
+    pub(crate) fn project_key_for_scoped_agent(&self, boot: &str, agent: &str) -> Option<String> {
+        let ws_dir = self.scoped_workstreams.with(|list| {
+            list.iter()
+                .find(|(b, a, _, _)| b == boot && a == agent)
+                .map(|(_, _, dir, _)| dir.clone())
+        })?;
+        self.projects.with_untracked(|projects| {
+            projects
+                .iter()
+                .find(|p| same_dir(&p.canonical_root_path, &ws_dir))
+                .map(|p| p.project_key.clone())
+        })
+    }
+
     pub(crate) fn matched_project_for_instance(
         &self,
         key: &str,
     ) -> Option<crate::cli_bridge::ProjectRecordDto> {
-        self.instances.with_untracked(|list| {
+        let direct = self.instances.with_untracked(|list| {
             self.projects.with_untracked(|projects| {
                 matched_project_for_instance_in(list, projects, key).cloned()
             })
+        });
+        if direct.is_some() {
+            return direct;
+        }
+        let focused_agent = self
+            .instances
+            .with_untracked(|list| list.iter().find(|i| i.key() == key).map(|i| i.agent_path()))?;
+        let ws_dir = self.scoped_workstreams.with(|list| {
+            list.iter()
+                .find(|(b, a, _, _)| b == key && a == &focused_agent)
+                .map(|(_, _, dir, _)| dir.clone())
+        })?;
+        self.projects.with_untracked(|projects| {
+            projects
+                .iter()
+                .find(|p| same_dir(&p.canonical_root_path, &ws_dir))
+                .cloned()
         })
     }
 

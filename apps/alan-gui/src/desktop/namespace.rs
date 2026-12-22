@@ -2,7 +2,7 @@
 use super::{Target, instance};
 use crate::client::Session;
 use crate::components::*;
-use crate::host_runner::{ManagedHost, Posture};
+use crate::host_runner::{LaunchMode, Posture};
 use crate::model::{FsEntry, FsPreview};
 use crate::state::{DrawerTab, Link, StageTab, Store, compact_path, preview};
 use crate::worker::Intent;
@@ -286,35 +286,15 @@ impl Store {
         store.launch_independent_in(dir, resume.map(|(_, id)| id));
     }
 
-    pub(crate) fn launch_independent_in(&self, dir: std::path::PathBuf, resume: Option<String>) {
-        let store = *self;
-        if store.quitting.get_untracked() || store.is_starting_project(&dir) {
-            return;
-        }
-        store.waking_projects.update(|set| {
-            set.insert(dir.clone());
-        });
-        store
-            .toast
-            .set(Some(("Starting independent instance…".into(), true)));
-        Owner::detached().run(move || {
-            drop(spawn(async move {
-                let path = dir.clone();
-                let result = blocking(move || {
-                    ManagedHost::independent(&path, Posture::Governed, resume.as_deref())
-                })
-                .await;
-                store.waking_projects.update(|set| {
-                    set.remove(&dir);
-                });
-                match result {
-                    Ok(Ok(host)) => store.attach_managed_with_options(host, false, false, true),
-                    Ok(Err(e)) => store.toast.set(Some((e.to_string(), false))),
-                    Err(_) => store.toast.set(Some(("Host launch failed".into(), false))),
-                }
-                store.finish_shutdown();
-            }))
-        });
+    pub(crate) fn launch_independent_in(&self, dir: std::path::PathBuf, _resume: Option<String>) {
+        self.spawn_project_host(
+            dir,
+            LaunchMode::Fresh,
+            Posture::Governed,
+            vec![],
+            None,
+            None,
+        );
     }
     fn can_resume(&self, key: &str, dir: &Path, id: &str) -> bool {
         let live = self.focused().is_some_and(|i| {

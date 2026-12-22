@@ -30,6 +30,7 @@ pub enum Control {
     ContinueQueue,
     DiscardQueue,
     Delegation(&'static str, u64),
+    SelectProjectCwd(String),
     Rollback { turns: usize, tape: u64 },
 }
 
@@ -65,6 +66,13 @@ pub enum Intent {
         key: Key,
         agent: String,
         body: String,
+    },
+    SubmitScoped {
+        key: Key,
+        agent: String,
+        body: String,
+        steer: bool,
+        mounts: Vec<MountChip>,
     },
     Keep {
         key: Key,
@@ -224,6 +232,7 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
                     Intent::Namespace { key, .. }
                     | Intent::ReferenceTargets { key, .. }
                     | Intent::FirstInput { key, .. }
+                    | Intent::SubmitScoped { key, .. }
                     | Intent::Resume { key, .. }
                     | Intent::Keep { key, .. }
                     | Intent::NewAgent { key, .. }
@@ -258,20 +267,21 @@ fn reject_write(intent: Intent, updates: &mpsc::UnboundedSender<Update>) {
             mounts: vec![],
             message,
         },
-        Intent::NewAgent { request, .. } => Update::CreationFailed { request, message },
-        Intent::Submit {
+        Intent::SubmitScoped {
             key,
             agent,
             body,
             mounts,
             ..
-        } => Update::SubmitFailed {
+        }
+        | Intent::Submit {
             key,
             agent,
             body,
             mounts,
-            message,
-        },
+            ..
+        } => submit_failed(key, agent, body, mounts, message),
+        Intent::NewAgent { request, .. } => Update::CreationFailed { request, message },
         Intent::Resume { key, .. }
         | Intent::Keep { key, .. }
         | Intent::Control { key, .. }
@@ -472,9 +482,15 @@ async fn rollback_hint(session: &Session, agent: &str, cursor: &mut Option<u64>)
 // boot_setup::mount_standard_namespace_roots installs empty directory servers
 // here. Seeing /mnt alone does not mean a Process has e.g. /mnt/work.
 fn covers_path(mounts: &str, path: &str) -> bool {
+    covers_path_access(mounts, path, false)
+}
+
+fn covers_path_access(mounts: &str, path: &str, require_rw: bool) -> bool {
     mounts.lines().any(|line| {
-        matches!(line.rsplit_once(' '), Some((base, "ro" | "rw"))
-            if !matches!(base, "/mnt" | "/lib" | "/bin") && base.starts_with('/')
+        matches!(line.rsplit_once(' '), Some((base, mode @ ("ro" | "rw")))
+            if (!require_rw || mode == "rw")
+                && !matches!(base, "/mnt" | "/lib" | "/bin")
+                && base.starts_with('/')
                 && std::path::Path::new(path).starts_with(base))
     })
 }
@@ -570,7 +586,8 @@ async fn refresh_loop(
                             continue;
                         };
                         let steer = match &other {
-                            Intent::Submit { body, steer: true, .. } => Some(body.clone()),
+                            Intent::Submit { body, steer: true, .. }
+                            | Intent::SubmitScoped { body, steer: true, .. } => Some(body.clone()),
                             _ => None,
                         };
                         let update = execute(session, agent, other).await;
@@ -601,7 +618,11 @@ pub(crate) fn validate_mount_target(
     root_agent: Option<&str>,
     mounts: &[MountChip],
 ) -> Option<String> {
-    if mounts.is_empty() {
+    if mounts.is_empty()
+        || mounts
+            .iter()
+            .all(|chip| chip.grant_id.is_some() && chip.namespace_path.is_some())
+    {
         return None;
     }
     let Some(root) = root_agent.filter(|r| !r.is_empty()) else {
@@ -635,6 +656,22 @@ pub(crate) fn prepare_submission_payload(
     Ok((intent, mode, effective_body))
 }
 
+fn submit_failed(
+    key: Key,
+    agent: String,
+    body: String,
+    mounts: Vec<MountChip>,
+    message: impl Into<String>,
+) -> Update {
+    Update::SubmitFailed {
+        agent,
+        key,
+        body,
+        mounts,
+        message: message.into(),
+    }
+}
+
 async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
     let command = match command {
         Intent::FirstInput {
@@ -643,13 +680,7 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
             body,
         } => {
             if session.root_agent().await.ok().as_deref() != Some(target.as_str()) {
-                return Update::SubmitFailed {
-                    key,
-                    agent: target,
-                    body,
-                    mounts: vec![],
-                    message: "Root changed before delivery".into(),
-                };
+                return submit_failed(key, target, body, vec![], "Root changed before delivery");
             }
             Intent::Submit {
                 key,
@@ -658,6 +689,42 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
                 steer: false,
                 mounts: vec![],
             }
+        }
+        Intent::SubmitScoped {
+            key,
+            agent: target,
+            body,
+            steer,
+            mounts,
+        } => {
+            if key != session.boot_id {
+                return submit_failed(key, target, body, mounts, "Host changed before delivery");
+            }
+            let valid_target = target == "/agent/root"
+                || target
+                    .strip_prefix("/agent/")
+                    .is_some_and(|pid| pid.parse::<u64>().is_ok());
+            if !valid_target || session.shell.stat(&target).await.is_err() {
+                return submit_failed(
+                    key,
+                    target,
+                    body,
+                    mounts,
+                    "Target agent unavailable before delivery",
+                );
+            }
+            let (intent, mode, effective_body) =
+                match prepare_submission_payload(&body, steer, &mounts) {
+                    Ok(payload) => payload,
+                    Err(msg) => return submit_failed(key, target, body, mounts, msg),
+                };
+            return match session.submit(&target, intent, &effective_body, mode).await {
+                Ok(mut write) => {
+                    write.preview = crate::state::preview(&body, 80);
+                    Update::InputWritten { key, write }
+                }
+                Err(err) => submit_failed(key, target, body, mounts, format!("{err:#}")),
+            };
         }
         other => other,
     };
@@ -694,22 +761,10 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
             mounts,
         } => {
             if key != session.boot_id || target != agent {
-                return Update::SubmitFailed {
-                    key,
-                    agent: target,
-                    body,
-                    mounts,
-                    message: "Agent changed before delivery".into(),
-                };
+                return submit_failed(key, target, body, mounts, "Agent changed before delivery");
             }
             if let Err(msg) = parse_submission_intent(&body) {
-                return Update::SubmitFailed {
-                    agent: target,
-                    key,
-                    body,
-                    mounts,
-                    message: msg.into(),
-                };
+                return submit_failed(key, target, body, mounts, msg);
             }
             let resolved_root = if !mounts.is_empty() {
                 session.root_agent().await.ok()
@@ -718,20 +773,38 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
             };
             let effective_root = resolved_root.as_deref();
             if let Some(message) = validate_mount_target(agent, effective_root, &mounts) {
-                return Update::SubmitFailed {
-                    agent: target,
-                    key,
-                    body,
-                    mounts,
-                    message,
-                };
+                return submit_failed(key, target, body, mounts, message);
             }
+            let agent_namespace = if mounts
+                .iter()
+                .any(|c| c.grant_id.is_some() && c.namespace_path.is_some())
+            {
+                if let Some(pid) = agent
+                    .strip_prefix("/agent/")
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    let ns_file = format!("/proc/{pid}/namespace");
+                    session
+                        .shell
+                        .read_range_bounded(&ns_file, 0, None, 64 * 1024, Duration::from_secs(1))
+                        .await
+                        .ok()
+                        .and_then(|bytes| String::from_utf8(bytes).ok())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let mut resolved_mounts = Vec::with_capacity(mounts.len());
             for chip in &mounts {
                 if let (Some(grant_id), Some(ns_path)) = (&chip.grant_id, &chip.namespace_path)
                     && session
                         .has_active_grant(grant_id, ns_path, chip.read_write)
                         .await
+                    && agent_namespace
+                        .as_deref()
+                        .is_some_and(|ns| covers_path_access(ns, ns_path, chip.read_write))
                 {
                     resolved_mounts.push(
                         MountChip::new(chip.path.clone(), chip.read_write)
@@ -739,47 +812,42 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
                     );
                     continue;
                 }
+                if effective_root != Some(agent) {
+                    return submit_failed(
+                        key,
+                        target,
+                        body,
+                        mounts,
+                        "Adding new host mounts to an already-open scoped Workstream is not yet supported; attach mounts when opening the Workstream",
+                    );
+                }
                 match session.mount_host_path(&chip.path, chip.read_write).await {
                     Ok(grant_ref) => resolved_mounts.push(
                         MountChip::new(chip.path.clone(), chip.read_write)
                             .with_grant(grant_ref.grant_id, grant_ref.namespace_path),
                     ),
                     Err(err) => {
-                        return Update::SubmitFailed {
-                            agent: target,
+                        return submit_failed(
                             key,
+                            target,
                             body,
                             mounts,
-                            message: format!("Host mount failed: {err:#}"),
-                        };
+                            format!("Host mount failed: {err:#}"),
+                        );
                     }
                 }
             }
             let (intent, mode, effective_body) =
                 match prepare_submission_payload(&body, steer, &resolved_mounts) {
                     Ok(payload) => payload,
-                    Err(msg) => {
-                        return Update::SubmitFailed {
-                            agent: target,
-                            key,
-                            body,
-                            mounts,
-                            message: msg.into(),
-                        };
-                    }
+                    Err(msg) => return submit_failed(key, target, body, mounts, msg),
                 };
             match session.submit(agent, intent, &effective_body, mode).await {
                 Ok(mut write) => {
                     write.preview = crate::state::preview(&body, 80);
                     Update::InputWritten { key, write }
                 }
-                Err(err) => Update::SubmitFailed {
-                    agent: target,
-                    key,
-                    body,
-                    mounts,
-                    message: format!("{err:#}"),
-                },
+                Err(err) => submit_failed(key, target, body, mounts, format!("{err:#}")),
             }
         }
         Intent::Respond {
@@ -837,9 +905,13 @@ async fn apply_control(
     target: &str,
     operation: Control,
 ) -> anyhow::Result<String> {
+    let is_scoped_control = matches!(
+        operation,
+        Control::Delegation(_, _) | Control::SelectProjectCwd(_)
+    );
     anyhow::ensure!(
         boot == session.boot_id
-            && target == active
+            && (is_scoped_control || target == active)
             && target
                 .strip_prefix("/agent/")
                 .is_some_and(|pid| pid.parse::<u64>().is_ok()),
@@ -852,6 +924,13 @@ async fn apply_control(
         Control::Delegation(verb, revision) => {
             (format!("{verb} {revision}"), "Agent control updated")
         }
+        Control::SelectProjectCwd(path) => (
+            format!(
+                "project-cwd-v1 {}",
+                serde_json::json!({ "id": crate::client::fresh_uuid_v4(), "path": path })
+            ),
+            "Project directory selected",
+        ),
         Control::Rollback { turns, tape } => {
             session.rollback(target, turns, tape).await?;
             return Ok("Rolled back in memory only".into());

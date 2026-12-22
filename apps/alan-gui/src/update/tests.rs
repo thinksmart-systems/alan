@@ -235,7 +235,32 @@ fn idle_blockers_fail_closed_across_all_owner_backed_conditions() {
         store.instances.update(|l| l[0].writes.clear());
         assert!(is_globally_idle(store));
 
-        // 4. Active non-exited child agent blocks.
+        // 4. Idle top-level scoped session (`parent_pid: None`) does not block;
+        //    active delegated child agent (`parent_pid: Some(_)`) does block.
+        store.instances.update(|l| {
+            l[0].snap.processes.push(ProcessNode {
+                pid: 10,
+                agent_path: "/agent/10".into(),
+                status: "running".into(),
+                parent_pid: None,
+                title: "Scoped".into(),
+            });
+            let queue = alan_agent_protocol::UiQueueSnapshot {
+                known: true,
+                revision: 1,
+                ..Default::default()
+            };
+            l[0].snap.peers.push(crate::client::Peer {
+                path: "/agent/10".into(),
+                activity: Activity::Idle,
+                queue,
+                delegation: None,
+                requests_complete: true,
+                messages: Vec::new(),
+                requests: Vec::new(),
+            });
+        });
+        assert!(is_globally_idle(store));
         store.instances.update(|l| {
             l[0].snap.processes.push(ProcessNode {
                 pid: 9,
@@ -252,6 +277,7 @@ fn idle_blockers_fail_closed_across_all_owner_backed_conditions() {
         );
         store.instances.update(|l| {
             l[0].snap.processes.retain(|p| p.pid == 8);
+            l[0].snap.peers.clear();
         });
         assert!(is_globally_idle(store));
 

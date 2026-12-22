@@ -99,6 +99,15 @@ pub(crate) async fn observe_receipt(
             anyhow::ensure!(key == &session.boot_id && agent == focused, "Agent changed");
             return Ok(Some((agent.clone(), observe(session, agent).await?, false)));
         }
+        Intent::SubmitScoped { key, agent, .. } => {
+            anyhow::ensure!(key == &session.boot_id, "Host changed");
+            let valid_target = agent == "/agent/root"
+                || agent
+                    .strip_prefix("/agent/")
+                    .is_some_and(|pid| pid.parse::<u64>().is_ok());
+            anyhow::ensure!(valid_target, "Target agent unavailable");
+            return Ok(Some((agent.clone(), observe(session, agent).await?, false)));
+        }
         Intent::NewAgent { key, request } => (key, request.boot_id, request.root_pid),
         Intent::Keep { key, request } => (key, request.boot_id, request.root_pid),
         Intent::Resume { key, request } => (key, request.boot_id, request.root_pid),

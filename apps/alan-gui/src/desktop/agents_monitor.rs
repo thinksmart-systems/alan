@@ -288,7 +288,7 @@ fn build_entry(inst: &Instance, agent_path: &str, proc_title: &str) -> AgentEntr
     let delegation = if is_focused_snap {
         inst.snap.delegation
     } else {
-        None
+        peer.and_then(|p| p.delegation)
     };
 
     let source = if delegation.is_some() {
@@ -342,14 +342,8 @@ fn build_entry(inst: &Instance, agent_path: &str, proc_title: &str) -> AgentEntr
     );
     let queue_paused = queue.is_some_and(|q| q.paused || q.deferred);
     let paused_queue_count = queue
-        .map(|q| {
-            if q.paused || q.deferred {
-                q.pending_submission_ids.len()
-            } else {
-                0
-            }
-        })
-        .unwrap_or(0);
+        .filter(|q| q.paused || q.deferred)
+        .map_or(0, |q| q.pending_submission_ids.len());
     let latest_preview = build_preview(requests, delegation, actions, messages, proc_title);
 
     AgentEntry {
@@ -446,21 +440,25 @@ fn build_preview(
     "No recent activity".into()
 }
 
-fn apply_delegation(store: Store, key: &str, agent: &str, verb: &'static str, rev: u64) {
+pub(crate) fn apply_delegation(store: Store, key: &str, agent: &str, verb: &'static str, rev: u64) {
     let still_valid = store.instances.with_untracked(|list| {
         list.iter().any(|i| {
             i.key() == key
                 && i.link == Link::Live
                 && i.snap_current()
-                && i.snap.agent == agent
-                && i.snap.delegation == Some((verb, rev))
+                && ((i.snap.agent == agent && i.snap.delegation == Some((verb, rev)))
+                    || i.snap
+                        .peers
+                        .iter()
+                        .any(|p| p.path == agent && p.delegation == Some((verb, rev))))
         })
     });
     if still_valid {
+        let operation = Control::Delegation(verb, rev);
         store.send(Intent::Control {
-            key: key.to_string(),
-            agent: agent.to_string(),
-            operation: Control::Delegation(verb, rev),
+            key: key.into(),
+            agent: agent.into(),
+            operation,
         });
     } else {
         store
@@ -501,34 +499,32 @@ fn render_card(store: Store, entry: AgentEntry) -> View {
 
     let open_key = entry.instance_key.clone();
     let open_path = entry.agent_path.clone();
-    let review_key = entry.instance_key.clone();
-    let review_path = entry.agent_path.clone();
-    let review_req = entry.first_request_id.clone();
-
     let mut actions_row = row().gap(px(6.)).flex_shrink_0();
     if entry.pending_requests > 0 {
+        let (rk, rp, rr) = (
+            entry.instance_key.clone(),
+            entry.agent_path.clone(),
+            entry.first_request_id.clone(),
+        );
         actions_row = actions_row.child(button_sized(
             "Review",
             Tone::Primary,
             BtnSize::Xs,
-            move || review_entry(store, &review_key, &review_path, review_req.as_deref()),
+            move || review_entry(store, &rk, &rp, rr.as_deref()),
         ));
     }
-    if let Some((verb, rev)) = entry.delegation {
-        let (btn_label, tone) = match verb {
-            "grant" => ("Allow", Tone::Primary),
-            "takeover" => ("Take Over", Tone::Plain),
-            "handback" => ("Hand Back", Tone::Plain),
-            _ => ("", Tone::Plain),
-        };
-        if !btn_label.is_empty() {
-            let del_key = entry.instance_key.clone();
-            let del_path = entry.agent_path.clone();
-            actions_row =
-                actions_row.child(button_sized(btn_label, tone, BtnSize::Xs, move || {
-                    apply_delegation(store, &del_key, &del_path, verb, rev);
-                }));
+    if let Some((verb, rev)) = entry.delegation
+        && let Some((btn_label, tone)) = match verb {
+            "grant" => Some(("Allow", Tone::Primary)),
+            "takeover" => Some(("Take Over", Tone::Plain)),
+            "handback" => Some(("Hand Back", Tone::Plain)),
+            _ => None,
         }
+    {
+        let (dk, dp) = (entry.instance_key.clone(), entry.agent_path.clone());
+        actions_row = actions_row.child(button_sized(btn_label, tone, BtnSize::Xs, move || {
+            apply_delegation(store, &dk, &dp, verb, rev);
+        }));
     }
     actions_row = actions_row.child(button_sized("Open", Tone::Plain, BtnSize::Xs, move || {
         store.desktop.agents_monitor.set(false);
