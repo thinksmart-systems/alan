@@ -27,6 +27,7 @@ pub struct HostBootConfig {
     pub ephemeral_rollout: bool,
     /// Skip writing `metadata/root-rollout` while keeping normal memory, context, and `--resume`.
     pub no_resume_update: bool,
+    owner_kind: crate::HostOwnerKind,
     saved_grants: Vec<String>,
     saved_grant_store_path: Option<std::path::PathBuf>,
     cow_runtime: Option<crate::CowHostRuntime>,
@@ -365,6 +366,7 @@ impl HostBootConfig {
             },
             ephemeral_rollout: false,
             no_resume_update: false,
+            owner_kind: crate::HostOwnerKind::Cli,
             saved_grants: Vec::new(),
             saved_grant_store_path: None,
             cow_runtime: Some(cow_runtime),
@@ -408,6 +410,7 @@ impl HostBootConfig {
             service_manager: config,
             ephemeral_rollout: false,
             no_resume_update: false,
+            owner_kind: crate::HostOwnerKind::Isolated,
             saved_grants: Vec::new(),
             saved_grant_store_path: None,
             cow_runtime: None,
@@ -455,6 +458,21 @@ impl HostBootConfig {
     /// Active explicit invocation trust posture.
     pub fn trust_posture(&self) -> alan_agent_engine::TrustPosture {
         self.service_manager.process.trust_posture
+    }
+
+    /// Record which surface owns this Host instance in `host.json`.
+    pub fn with_owner_kind(mut self, owner_kind: crate::HostOwnerKind) -> Self {
+        self.owner_kind = owner_kind;
+        self
+    }
+
+    /// Configured owner kind for this Host boot.
+    pub fn owner_kind(&self) -> crate::HostOwnerKind {
+        self.owner_kind
+    }
+
+    pub(crate) fn base_process_config(&self) -> AgentProcessConfig {
+        self.service_manager.process.clone()
     }
 
     /// Configure a dedicated Connection profile for Guardian escalation reviews.

@@ -125,6 +125,13 @@ impl AgentRuntimeService {
         })
     }
 
+    pub(crate) fn process_trust_posture(
+        &self,
+        pid: Pid,
+    ) -> Option<alan_agent_engine::TrustPosture> {
+        self.tool_runner.process_trust_posture(pid.as_u64())
+    }
+
     fn process_runner(self: &Arc<Self>) -> Arc<SystemProcessRunner> {
         Arc::new(SystemProcessRunner::new(
             Some(Arc::downgrade(self)),

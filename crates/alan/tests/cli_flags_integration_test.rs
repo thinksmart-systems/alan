@@ -342,7 +342,7 @@ fn no_resume_update_flag_and_env_preserve_resume_pointer_and_personal_memory() {
 
     // 1. Normal one-shot without flag sets the global resume pointer.
     let first = isolated_alan(&home, &xdg_data, &runtime)
-        .args(["-p", "interactive session marker alpha"])
+        .args(["--isolated", "-p", "interactive session marker alpha"])
         .output()
         .expect("run initial alan");
     assert!(
@@ -356,7 +356,12 @@ fn no_resume_update_flag_and_env_preserve_resume_pointer_and_personal_memory() {
 
     // 2. --no-resume-update leaves root-rollout untouched while loading personal memory.
     let flagged = isolated_alan(&home, &xdg_data, &runtime)
-        .args(["--no-resume-update", "-p", "book passage marker beta"])
+        .args([
+            "--isolated",
+            "--no-resume-update",
+            "-p",
+            "book passage marker beta",
+        ])
         .output()
         .expect("run --no-resume-update");
     assert!(
@@ -373,6 +378,7 @@ fn no_resume_update_flag_and_env_preserve_resume_pointer_and_personal_memory() {
 
     // 3. ALAN_NO_RESUME=1 on piped stdin leaves root-rollout untouched while loading personal memory.
     let mut child = isolated_alan(&home, &xdg_data, &runtime)
+        .arg("--isolated")
         .env("ALAN_NO_RESUME", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -400,7 +406,7 @@ fn no_resume_update_flag_and_env_preserve_resume_pointer_and_personal_memory() {
 
     // 4. `alan --resume` restores the first session, not the --no-resume-update / ALAN_NO_RESUME runs.
     let resumed = isolated_alan(&home, &xdg_data, &runtime)
-        .args(["--resume", "-p", "resume check delta"])
+        .args(["--isolated", "--resume", "-p", "resume check delta"])
         .output()
         .expect("run alan --resume");
     assert!(
@@ -416,7 +422,7 @@ fn no_resume_update_flag_and_env_preserve_resume_pointer_and_personal_memory() {
 
     // 5. Normal run without flag overwrites metadata/root-rollout as usual.
     let normal = isolated_alan(&home, &xdg_data, &runtime)
-        .args(["-p", "normal run marker epsilon"])
+        .args(["--isolated", "-p", "normal run marker epsilon"])
         .output()
         .expect("run normal alan");
     assert!(normal.status.success());

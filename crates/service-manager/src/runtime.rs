@@ -70,6 +70,7 @@ pub struct ServiceManager {
     procfs: alan_kernel::ProcFs,
     manager_pid: Pid,
     root_pid: Arc<AtomicU64>,
+    agent_runtime: Arc<AgentRuntimeService>,
     local_entry: Arc<LocalEntryService>,
     host_mount: Arc<HostMountService>,
     connection: Arc<ConnectionService>,
@@ -249,6 +250,7 @@ impl ServiceManager {
         })
         .await?;
         let root_pid = Arc::new(AtomicU64::new(assembled.root.pid().as_u64()));
+        let agent_runtime = assembled.agent_runtime.clone();
         let state = assembled.state.clone();
         let procfs = assembled.procfs.clone();
         let manager_pid = assembled.manager_pid;
@@ -281,6 +283,7 @@ impl ServiceManager {
             procfs,
             manager_pid,
             root_pid,
+            agent_runtime,
             local_entry,
             host_mount,
             connection,
@@ -357,6 +360,11 @@ impl ServiceManager {
 
     pub fn root_pid_atomic(&self) -> Arc<AtomicU64> {
         self.root_pid.clone()
+    }
+
+    /// Live trust posture of the running Root Agent Process.
+    pub fn root_trust_posture(&self) -> Option<alan_agent_engine::TrustPosture> {
+        self.agent_runtime.process_trust_posture(self.root_pid())
     }
 
     pub fn state(&self) -> Arc<tokio::sync::Mutex<ManagerState>> {

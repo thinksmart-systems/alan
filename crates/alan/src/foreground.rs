@@ -60,15 +60,25 @@ fn interactive_config_with_posture(
 #[path = "foreground_tests.rs"]
 mod tests;
 
-pub(super) fn foreground_runtime_dir() -> Result<(PathBuf, bool)> {
-    if let Some(runtime_dir) = std::env::var_os(cli::host::INSTANCE_RUNTIME_DIR_ENV) {
-        return Ok((PathBuf::from(runtime_dir), false));
+pub(super) fn foreground_runtime_dir(
+    isolated: bool,
+) -> Result<(HostEndpointPaths, PathBuf, bool, bool)> {
+    if isolated {
+        let runtime_dir = generated_foreground_runtime_dir(&std::env::temp_dir())?;
+        let paths = HostEndpointPaths::from_runtime_dir(&runtime_dir)?;
+        return Ok((paths, runtime_dir, true, false));
+    }
+    if let Some(runtime_dir) = std::env::var_os(cli::host::INSTANCE_RUNTIME_DIR_ENV)
+        && !runtime_dir.is_empty()
+    {
+        let dir = PathBuf::from(runtime_dir);
+        let paths = HostEndpointPaths::resolve(Some(&dir))?;
+        return Ok((paths, dir, false, false));
     }
 
-    Ok((
-        generated_foreground_runtime_dir(&std::env::temp_dir())?,
-        true,
-    ))
+    let paths = HostEndpointPaths::canonical()?;
+    let runtime_dir = paths.root.clone();
+    Ok((paths, runtime_dir, false, true))
 }
 
 pub(super) fn generated_foreground_runtime_dir(temp_root: &Path) -> Result<PathBuf> {
@@ -90,6 +100,8 @@ pub(super) fn generated_foreground_runtime_dir(temp_root: &Path) -> Result<PathB
 )]
 pub(super) async fn run_bare_in_foreground_instance(
     paths: HostEndpointPaths,
+    attach_first: bool,
+    isolated: bool,
     mode: BareRunMode,
     resume_root: bool,
     resume_rollout_id: Option<String>,
@@ -150,8 +162,65 @@ pub(super) async fn run_bare_in_foreground_instance(
         .map(|resolved| resolved.host_path.clone())
         .or(explicit_cwd)
         .or(ambient_cwd);
+
+    // Attach-first: if a canonical instance is already live, query its live posture and validate boot-only options before attaching.
+    if attach_first && paths.probe_live_host()?.is_some() {
+        let verified_posture = match async {
+            let live_posture = alan_os_host::HostCommandPlane::new(paths.clone())
+                .root_trust_posture()
+                .await?;
+            validate_attached_bare_invocation(
+                live_posture,
+                &trust_options,
+                ephemeral,
+                resume_root,
+                resume_rollout_id.as_deref(),
+                shadow_evaluator.as_deref(),
+            )
+        }
+        .await
+        {
+            Ok(posture) => posture,
+            Err(error) => {
+                if is_json_mode {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "type": "error",
+                            "message": format!("{error:#}"),
+                        })
+                    );
+                }
+                return Err(error);
+            }
+        };
+        return run_bare_attached_client(
+            paths,
+            mode,
+            ephemeral,
+            no_resume_update,
+            candidate_cwd,
+            oneshot_grant_cwd,
+            no_auto_mount,
+            verified_posture,
+            alan_agent_engine::MemoryDomain::Default,
+            &mut interrupt,
+            &mut terminate,
+            &mut hangup,
+        )
+        .await;
+    }
+
+    let owner_kind = if isolated {
+        alan_os_host::HostOwnerKind::Isolated
+    } else {
+        alan_os_host::HostOwnerKind::Cli
+    };
+    let attach_trust_options = trust_options.clone();
+    let attach_resume_rollout_id = resume_rollout_id.clone();
+    let attach_shadow_evaluator = shadow_evaluator.clone();
     let base_config = cli::trust::apply_boot_trust_options(
-        HostBootConfig::product_with_root_resume(resume_root)?,
+        HostBootConfig::product_with_root_resume(resume_root)?.with_owner_kind(owner_kind),
         trust_options,
         resume_rollout_id,
         ephemeral,
@@ -177,6 +246,70 @@ pub(super) async fn run_bare_in_foreground_instance(
         .unwrap_or(alan_agent_engine::MemoryDomain::Default);
     let host = match AlanOsHost::boot(config, paths.clone()).await {
         Ok(host) => host,
+        Err(error)
+            if attach_first
+                && error
+                    .downcast_ref::<alan_os_host::HostAlreadyRunning>()
+                    .is_some() =>
+        {
+            let verified_posture = match async {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    if paths.probe_live_host()?.is_some() {
+                        break;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        anyhow::bail!(
+                            "timed out waiting for canonical Alan host at {} to become ready",
+                            paths.socket.display()
+                        );
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                let live_posture = alan_os_host::HostCommandPlane::new(paths.clone())
+                    .root_trust_posture()
+                    .await?;
+                validate_attached_bare_invocation(
+                    live_posture,
+                    &attach_trust_options,
+                    ephemeral,
+                    resume_root,
+                    attach_resume_rollout_id.as_deref(),
+                    attach_shadow_evaluator.as_deref(),
+                )
+            }
+            .await
+            {
+                Ok(posture) => posture,
+                Err(error) => {
+                    if is_json_mode {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "type": "error",
+                                "message": format!("{error:#}"),
+                            })
+                        );
+                    }
+                    return Err(error);
+                }
+            };
+            return run_bare_attached_client(
+                paths,
+                mode,
+                ephemeral,
+                no_resume_update,
+                candidate_cwd,
+                oneshot_grant_cwd,
+                no_auto_mount,
+                verified_posture,
+                active_memory_domain,
+                &mut interrupt,
+                &mut terminate,
+                &mut hangup,
+            )
+            .await;
+        }
         Err(error) => {
             if is_json_mode {
                 println!(
@@ -200,9 +333,96 @@ pub(super) async fn run_bare_in_foreground_instance(
         .await
     });
 
-    let run_result: Result<i32> = tokio::select! {
+    let run_result = run_bare_client_session(
+        paths,
+        Some(project_boot),
+        root_model,
+        mode,
+        ephemeral,
+        no_resume_update,
+        candidate_cwd,
+        oneshot_grant_cwd,
+        no_auto_mount,
+        trust_posture,
+        active_memory_domain,
+        &mut interrupt,
+        &mut terminate,
+        &mut hangup,
+    )
+    .await;
+
+    let _ = shutdown.send(());
+    let server_result = server
+        .await
+        .context("Alan OS foreground instance task failed")?;
+    let exit_code = run_result?;
+    server_result?;
+    Ok(exit_code)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared bare client session runner"
+)]
+async fn run_bare_attached_client(
+    paths: HostEndpointPaths,
+    mode: BareRunMode,
+    ephemeral: bool,
+    no_resume_update: bool,
+    candidate_cwd: Option<PathBuf>,
+    oneshot_grant_cwd: Option<oneshot_cwd::ResolvedOneShotCwd>,
+    no_auto_mount: bool,
+    trust_posture: alan_agent_engine::TrustPosture,
+    active_memory_domain: alan_agent_engine::MemoryDomain,
+    interrupt: &mut tokio::signal::unix::Signal,
+    terminate: &mut tokio::signal::unix::Signal,
+    hangup: &mut tokio::signal::unix::Signal,
+) -> Result<i32> {
+    run_bare_client_session(
+        paths,
+        None,
+        None,
+        mode,
+        ephemeral,
+        no_resume_update,
+        candidate_cwd,
+        oneshot_grant_cwd,
+        no_auto_mount,
+        trust_posture,
+        active_memory_domain,
+        interrupt,
+        terminate,
+        hangup,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared bare client session runner"
+)]
+async fn run_bare_client_session(
+    paths: HostEndpointPaths,
+    owned_boot_id: Option<uuid::Uuid>,
+    root_model: Option<String>,
+    mode: BareRunMode,
+    ephemeral: bool,
+    no_resume_update: bool,
+    candidate_cwd: Option<PathBuf>,
+    oneshot_grant_cwd: Option<oneshot_cwd::ResolvedOneShotCwd>,
+    no_auto_mount: bool,
+    trust_posture: alan_agent_engine::TrustPosture,
+    active_memory_domain: alan_agent_engine::MemoryDomain,
+    interrupt: &mut tokio::signal::unix::Signal,
+    terminate: &mut tokio::signal::unix::Signal,
+    hangup: &mut tokio::signal::unix::Signal,
+) -> Result<i32> {
+    let mut scoped_session_pid: Option<u64> = None;
+    let session_paths = paths.clone();
+    let result = tokio::select! {
         result = async {
             let attachment = LocalAttachment::new(paths.clone()).connect().await?;
+            let project_boot = owned_boot_id.unwrap_or(attachment.boot_id);
             match mode {
                 BareRunMode::Interactive { images } => {
                     let store = alan_os_host::SystemStorePaths::detect()?;
@@ -211,7 +431,8 @@ pub(super) async fn run_bare_in_foreground_instance(
                         candidate_cwd.as_deref(),
                         &images,
                     )?;
-                    let initial_project_mount = if !no_auto_mount
+                    let initial_project_mount = if owned_boot_id.is_some()
+                        && !no_auto_mount
                         && let Some(candidate) = candidate_cwd.as_deref()
                         && should_auto_mount_cwd(candidate)
                     {
@@ -225,7 +446,7 @@ pub(super) async fn run_bare_in_foreground_instance(
                     } else {
                         None
                     };
-                    let is_unconfigured = root_model.is_none();
+                    let is_unconfigured = owned_boot_id.is_some() && root_model.is_none();
                     let workstream_root = attachment.root.clone();
                     let mut config = interactive_config_with_posture(
                         attachment.root,
@@ -376,6 +597,21 @@ pub(super) async fn run_bare_in_foreground_instance(
                     images,
                     response_schema,
                 } => {
+                    let target_agent = if owned_boot_id.is_none() {
+                        let session = alan_os_host::HostCommandPlane::new(paths.clone())
+                            .open_session(alan_os_host::OpenSessionRequest {
+                                cwd: None,
+                                trust_posture: Some(trust_posture),
+                                llm_connection: None,
+                                ephemeral_rollout: Some(ephemeral),
+                                host_mounts: Vec::new(),
+                            })
+                            .await?;
+                        scoped_session_pid = Some(session.pid);
+                        session.agent_path
+                    } else {
+                        "/agent/root".to_string()
+                    };
                     if let Some(resolved) = &oneshot_grant_cwd {
                         let command = format!(
                             "project-cwd-v1 {}",
@@ -385,7 +621,7 @@ pub(super) async fn run_bare_in_foreground_instance(
                             })
                         );
                         alan_shell::Shell::new(attachment.root.clone())
-                            .write("/agent/root/machine/ctl", command.as_bytes())
+                            .write(&format!("{target_agent}/machine/ctl"), command.as_bytes())
                             .await
                             .context("set initial OneShot project directory")?;
                     }
@@ -417,7 +653,7 @@ pub(super) async fn run_bare_in_foreground_instance(
                     )?;
                     let exit_code = alan_tui::run_stdio_task_with_options(
                         attachment.root,
-                        "/agent/root",
+                        &target_agent,
                         &input,
                         alan_tui::StdioTaskOptions {
                             parts,
@@ -438,14 +674,12 @@ pub(super) async fn run_bare_in_foreground_instance(
         _ = terminate.recv() => Ok(143),
         _ = hangup.recv() => Ok(129),
     };
-
-    let _ = shutdown.send(());
-    let server_result = server
-        .await
-        .context("Alan OS foreground instance task failed")?;
-    let exit_code = run_result?;
-    server_result?;
-    Ok(exit_code)
+    if let Some(pid) = scoped_session_pid {
+        let _ = alan_os_host::HostCommandPlane::new(session_paths)
+            .close_session(pid)
+            .await;
+    }
+    result
 }
 
 /// Resolve an explicit `ProjectBinding` for `candidate_dir` and attach its read-only
@@ -552,4 +786,45 @@ async fn auto_mount_initial_project(
         },
         mounted.host_path,
     ))
+}
+
+pub(crate) fn validate_attached_bare_invocation(
+    live_root_posture: alan_agent_engine::TrustPosture,
+    trust_options: &cli::trust::ResolvedBareTrustOptions,
+    ephemeral: bool,
+    resume_root: bool,
+    resume_rollout_id: Option<&str>,
+    shadow_evaluator: Option<&str>,
+) -> Result<alan_agent_engine::TrustPosture> {
+    let posture = validate_attached_root_posture(live_root_posture, trust_options.posture)?;
+    anyhow::ensure!(
+        !ephemeral,
+        "cannot attach `--ephemeral` to an already-running canonical Alan host; pass `--isolated` for an ephemeral instance"
+    );
+    anyhow::ensure!(
+        !resume_root && resume_rollout_id.is_none(),
+        "cannot apply `--resume` when attaching to an already-running canonical Alan host; pass `--isolated` or restart the canonical host"
+    );
+    anyhow::ensure!(
+        trust_options.grants.is_empty()
+            && trust_options.explicit_packages.is_empty()
+            && trust_options.guardian_profile.is_none()
+            && trust_options.smart_profile.is_none()
+            && shadow_evaluator.is_none(),
+        "cannot apply boot-time `--grant`, `--package`, `--fileserver`, `--guardian`, `--smart`, or `--shadow-evaluator` options when attaching to an already-running canonical Alan host; pass `--isolated` for an independent instance"
+    );
+    Ok(posture)
+}
+
+pub(crate) fn validate_attached_root_posture(
+    actual: alan_agent_engine::TrustPosture,
+    requested: alan_agent_engine::TrustPosture,
+) -> Result<alan_agent_engine::TrustPosture> {
+    anyhow::ensure!(
+        actual == requested,
+        "cannot attach bare `alan` with requested posture `{}` to running canonical host whose `/agent/root` runs with `{}` (pass `--isolated` for an independent instance, or restart the canonical host with the desired posture)",
+        requested.as_str(),
+        actual.as_str()
+    );
+    Ok(actual)
 }

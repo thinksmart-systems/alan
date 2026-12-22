@@ -646,3 +646,70 @@ async fn foreground_workstream_adapter_loads_overview_and_handles_controls() {
         WorkstreamState::Archived
     );
 }
+
+#[test]
+fn validate_attached_root_posture_rejects_mismatched_and_boot_only_options() {
+    assert_eq!(
+        validate_attached_root_posture(
+            alan_agent_engine::TrustPosture::Governed,
+            alan_agent_engine::TrustPosture::Governed
+        )
+        .unwrap(),
+        alan_agent_engine::TrustPosture::Governed
+    );
+
+    let err = validate_attached_root_posture(
+        alan_agent_engine::TrustPosture::HostAccountTrusted,
+        alan_agent_engine::TrustPosture::Governed,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("host_account_trusted"));
+    assert!(err.to_string().contains("--isolated"));
+
+    let runtime_upgraded = validate_attached_root_posture(
+        alan_agent_engine::TrustPosture::ConfinedTrusted,
+        alan_agent_engine::TrustPosture::Governed,
+    )
+    .unwrap_err();
+    assert!(runtime_upgraded.to_string().contains("confined_trusted"));
+
+    let default_trust = cli::trust::ResolvedBareTrustOptions::default();
+    assert_eq!(
+        validate_attached_bare_invocation(
+            alan_agent_engine::TrustPosture::Governed,
+            &default_trust,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap(),
+        alan_agent_engine::TrustPosture::Governed
+    );
+
+    let ephemeral_err = validate_attached_bare_invocation(
+        alan_agent_engine::TrustPosture::Governed,
+        &default_trust,
+        true,
+        false,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(ephemeral_err.to_string().contains("--ephemeral"));
+    assert!(ephemeral_err.to_string().contains("--isolated"));
+
+    let mut granted_trust = cli::trust::ResolvedBareTrustOptions::default();
+    granted_trust.grants.push("grant-1".to_string());
+    let grant_err = validate_attached_bare_invocation(
+        alan_agent_engine::TrustPosture::Governed,
+        &granted_trust,
+        false,
+        false,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(grant_err.to_string().contains("--grant"));
+    assert!(grant_err.to_string().contains("--isolated"));
+}

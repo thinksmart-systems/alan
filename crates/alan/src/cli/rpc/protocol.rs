@@ -158,6 +158,14 @@ pub(crate) struct StructuredError {
 
 /// Classify a control-plane error message into a stable `error_code` and optional remediation.
 pub(crate) fn classify_control_error(message: &str) -> StructuredError {
+    if message.contains("HOST_NOT_RUNNING") {
+        return StructuredError {
+            error_code: "HOST_NOT_RUNNING",
+            remediation: Some(
+                "Start Alan.app or run `alan host serve` to boot the canonical instance, or pass `--isolated` for an ephemeral instance.",
+            ),
+        };
+    }
     if message.contains("unsafe-host-account") || message.contains("HostAccountTrusted") {
         return StructuredError {
             error_code: "POSTURE_FORBIDDEN",

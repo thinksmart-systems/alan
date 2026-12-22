@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use alan_agent_engine::runtime::EvaluationSurface;
 use alan_os_host::{
-    AlanOsHost, HostBootConfig, HostCommandPlane, HostEndpointPaths, LocalAttachment,
-    SystemStorePaths,
+    AlanOsHost, HostBootConfig, HostCommandPlane, HostEndpointPaths, HostOwnerKind,
+    LocalAttachment, SystemStorePaths,
 };
 use anyhow::{Context, Result};
 use clap::Args;
@@ -33,6 +33,9 @@ pub struct HostServeArgs {
     /// Do not automatically mount the launch project directory into `/mnt`.
     #[arg(long)]
     pub no_auto_mount: bool,
+    /// Boot an independent isolated foreground instance instead of targeting the canonical runtime directory.
+    #[arg(long)]
+    pub isolated: bool,
     /// Do not read or overwrite the durable root rollout pointer for this invocation.
     #[arg(long)]
     pub ephemeral: bool,
@@ -287,14 +290,26 @@ impl alan_ap::FileServer for TransportFileServer {
     }
 }
 
-/// Resolve the runtime directory for a foreground host (`ALAN_INSTANCE_RUNTIME_DIR` or temp).
-pub(crate) fn resolve_serve_runtime_dir() -> Result<(PathBuf, bool)> {
+/// Resolve the runtime directory for `alan host serve`:
+/// `--isolated` -> fresh temp dir, `ALAN_INSTANCE_RUNTIME_DIR` -> explicit dir, else canonical.
+pub(crate) fn resolve_serve_runtime_dir(
+    isolated: bool,
+) -> Result<(HostEndpointPaths, PathBuf, bool)> {
+    if isolated {
+        let runtime_dir = generated_runtime_dir(&std::env::temp_dir())?;
+        let paths = HostEndpointPaths::from_runtime_dir(&runtime_dir)?;
+        return Ok((paths, runtime_dir, true));
+    }
     if let Some(runtime_dir) = std::env::var_os(super::host::INSTANCE_RUNTIME_DIR_ENV)
         && !runtime_dir.is_empty()
     {
-        return Ok((PathBuf::from(runtime_dir), false));
+        let dir = PathBuf::from(runtime_dir);
+        let paths = HostEndpointPaths::resolve(Some(&dir))?;
+        return Ok((paths, dir, false));
     }
-    Ok((generated_runtime_dir(&std::env::temp_dir())?, true))
+    let paths = HostEndpointPaths::canonical()?;
+    let runtime_dir = paths.root.clone();
+    Ok((paths, runtime_dir, false))
 }
 
 pub(crate) fn generated_runtime_dir(temp_root: &Path) -> Result<PathBuf> {
@@ -482,18 +497,23 @@ pub async fn run(args: HostServeArgs) -> Result<()> {
     );
     let trust_options = super::trust::resolve_bare_trust_options(&args.trust, false)?;
 
-    let (runtime_dir, remove_runtime_dir) = resolve_serve_runtime_dir()?;
-    let paths = HostEndpointPaths::from_runtime_dir(&runtime_dir)?;
+    let (paths, runtime_dir, remove_runtime_dir) = resolve_serve_runtime_dir(args.isolated)?;
 
     let ambient_cwd = std::env::current_dir().ok();
     let candidate_cwd = explicit_cwd.or(ambient_cwd);
 
+    let owner_kind = if args.isolated {
+        HostOwnerKind::Isolated
+    } else {
+        HostOwnerKind::Headless
+    };
     let mut base_config = super::trust::apply_boot_trust_options(
         HostBootConfig::product_with_app_options(
             resume_root,
             app_state_store.clone(),
             args.definition.as_deref(),
-        )?,
+        )?
+        .with_owner_kind(owner_kind),
         trust_options,
         resume_rollout_id,
         args.ephemeral,

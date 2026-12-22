@@ -1,7 +1,7 @@
 use super::*;
 
 /// Same-user project mount plus its canonical native root for local completion.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HostProjectMount {
     /// Logical Host Mount grant projected into the Root Agent.
     pub grant: HostMountGrantRecord,
@@ -196,6 +196,8 @@ impl ProjectOperations {
             boot_id: boot,
             grant: result.as_ref().ok().map(|m| m.grant.clone()),
             host_path: result.as_ref().ok().map(|m| m.host_path.clone()),
+            session: None,
+            root_trust_posture: None,
             error: result.err().map(|e: anyhow::Error| e.to_string()),
         }
     }
