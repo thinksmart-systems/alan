@@ -137,7 +137,6 @@ pub fn render(store: Store) -> View {
         editing.set("");
         custom.toggle()
     }));
-    let details = signal(false);
     let accounts = column()
         .gap(px(8.))
         .child(section_head("Accounts", None))
@@ -176,32 +175,6 @@ pub fn render(store: Store) -> View {
                         .child(view().flex_1())
                         .child(small(detail)),
                 );
-            }
-            list
-        }))
-        .child(row().child(button(
-            move || {
-                if details.get() {
-                    "Hide details"
-                } else {
-                    "Account details & pools"
-                }
-            },
-            Tone::Quiet,
-            move || details.update(|v| *v = !*v),
-        )))
-        .child(dynamic(move || {
-            let mut list = column().gap(px(8.));
-            if details.get()
-                && let Some(r) = store.routing.get()
-            {
-                let endpoints = r
-                    .connections
-                    .into_iter()
-                    .filter(|l| l.contains("endpoint="));
-                for line in r.accounts.into_iter().chain(r.pools).chain(endpoints) {
-                    list = list.child(mono_small(line));
-                }
             }
             list
         }));
@@ -301,6 +274,18 @@ fn connect_account(
     });
 }
 
+fn pool_available(pool: &serde_json::Value, eligible: &[&str]) -> bool {
+    let candidates = &pool["candidates"];
+    candidates.as_array().is_some_and(|members| {
+        members.iter().any(|c| {
+            c["account"]
+                .as_str()
+                .is_some_and(|id| eligible.contains(&id))
+                && (pool["cross_model_fallback"] == true || c["model"] == candidates[0]["model"])
+        })
+    })
+}
+
 fn editor(store: Store, role: &'static str, editing: Signal<&'static str>) -> View {
     let selected = signal(String::new());
     column().child(dynamic(move || {
@@ -308,7 +293,7 @@ fn editor(store: Store, role: &'static str, editing: Signal<&'static str>) -> Vi
             return column().child(small("Loading accounts…"));
         };
         let mut list = column().gap(px(4.));
-        let mut count = 0;
+        let mut eligible = Vec::new();
         for line in &r.accounts {
             let Some((id, _)) = line.split_once(" | ") else {
                 continue;
@@ -335,7 +320,7 @@ fn editor(store: Store, role: &'static str, editing: Signal<&'static str>) -> Vi
                     slug,
                 );
             }
-            count += 1;
+            eligible.push(id);
             list = list.child(
                 row()
                     .py(px(3.))
@@ -352,12 +337,14 @@ fn editor(store: Store, role: &'static str, editing: Signal<&'static str>) -> Vi
                     })),
             );
         }
-        for line in &r.pools {
-            let Some((id, _)) = line.split_once(" | ") else {
+        for pool in &r.pools {
+            let Some(id) = pool["id"]
+                .as_str()
+                .filter(|_| pool_available(pool, &eligible))
+            else {
                 continue;
             };
             let target = format!("pools/{id}");
-            count += 1;
             list = list.child(
                 row()
                     .child(body(format!("Pool · {id}")))
@@ -367,7 +354,7 @@ fn editor(store: Store, role: &'static str, editing: Signal<&'static str>) -> Vi
                     })),
             );
         }
-        if count == 0 {
+        if eligible.is_empty() {
             list = list.child(small("Connect an account below first."))
         }
         list
@@ -484,4 +471,18 @@ fn reads_roles_and_effort() {
     assert_eq!(binding(&rows, "system2"), None);
     assert_eq!(binding(&rows, "default"), Some((target, Some("high"))));
     assert_eq!(binding(&rows, "system"), None);
+}
+
+#[test]
+fn decision_pool_requires_an_eligible_candidate_for_generation() {
+    let mut pool = serde_json::json!({"candidates":[{"account":"jev","model":"decision"}]});
+    assert!(pool_available(&pool, &["jev"]));
+    assert!(!pool_available(&pool, &["chat"]));
+    pool["candidates"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"account":"chat","model":"reply"}));
+    assert!(!pool_available(&pool, &["chat"]));
+    pool["cross_model_fallback"] = true.into();
+    assert!(pool_available(&pool, &["chat"]));
 }

@@ -91,7 +91,7 @@ pub struct MemoryShowReport {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoutingOverview {
     pub accounts: Vec<String>,
-    pub pools: Vec<String>,
+    pub pools: Vec<Value>,
     pub roles: Vec<String>,
     pub connections: Vec<String>,
 }
@@ -255,7 +255,10 @@ pub fn load_routing_sync() -> Result<RoutingOverview> {
     Ok(RoutingOverview {
         connections: lines(&["connection", "list"]),
         accounts: lines(&["account", "list"]),
-        pools: lines(&["pool", "list"]),
+        pools: run_alan_sync(&["pool", "list", "--json"])
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default(),
         roles: lines(&["role", "list"]),
     })
 }
