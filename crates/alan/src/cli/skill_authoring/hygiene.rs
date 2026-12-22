@@ -142,7 +142,7 @@ fn validate_bundled_script_references(
 ) {
     let mut package_local_refs = BTreeSet::new();
     for declared in &skill.frontmatter.capabilities.disclosure.level3.scripts {
-        let trimmed = declared.trim();
+        let trimmed = declared.trim().split('#').next().unwrap_or_default().trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -204,7 +204,9 @@ pub(crate) fn extract_relative_script_references(
             .find(is_script_ref_terminator)
             .map_or(content.len(), |offset| rest_start + offset);
 
-        let rest = trim_trailing_prose_punctuation(&content[rest_start..rest_end]);
+        let raw_rest = &content[rest_start..rest_end];
+        let without_fragment = raw_rest.split('#').next().unwrap_or(raw_rest);
+        let rest = trim_trailing_prose_punctuation(without_fragment);
         if rest.is_empty()
             || rest == "."
             || is_placeholder_or_glob(rest)

@@ -322,7 +322,7 @@ metadata:
   short-description: Verify ledger totals
 ---
 
-Run `python3 scripts/check_totals.py` and [verify](./scripts/sub/verify.sh).
+Run `python3 scripts/check_totals.py`, [check totals](scripts/check_totals.py#L10), and [verify](./scripts/sub/verify.sh#L1-L2).
 Ignore placeholders like `scripts/*.py` or `scripts/<file>` and bare `scripts/`.
 "#,
     );
