@@ -287,17 +287,16 @@ pub(super) fn is_runtime_quiescent(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     !queue.paused
-        && queue.pending.is_empty()
+        && !queue
+            .pending
+            .iter()
+            .any(|item| !matches!(item, QueuedRuntimeItem::Deferred(_)))
         && queue.active_submission_ids.is_empty()
         && queue.inband.is_empty()
         && queue.buffered_inband_submissions.is_empty()
         && queue.queued_next_turn_inputs.is_empty()
         && queue.pending_binding_rejections.is_empty()
         && queue.queue_uncertain_ids.is_empty()
-        && !queue
-            .pending
-            .iter()
-            .any(|item| matches!(item, QueuedRuntimeItem::Deferred(_)))
 }
 
 /// Before the first turn, a posture change alone must not complete a child.

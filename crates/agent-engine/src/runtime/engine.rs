@@ -859,6 +859,13 @@ fn spawn_with_prepared_runtime_environment(
                         );
                 }
                 QueuedRuntimeItem::Deferred(action) => {
+                    control_plane::maybe_emit_agent_settled(
+                        &state,
+                        &queues,
+                        namespace_ready.is_empty(),
+                        &mut settlement,
+                    )
+                    .await;
                     queues.deferred_model_started().await;
                     let action_for_requeue = action.clone();
                     let mut requeue_if_cancelled = false;
@@ -926,7 +933,9 @@ fn spawn_with_prepared_runtime_environment(
                     if should_requeue_deferred_action(requeue_if_cancelled, exit) {
                         queues.push_outer_deferred(action_for_requeue);
                     }
-                    settlement = Settlement::Pending;
+                    if !matches!(settlement, Settlement::Published) {
+                        settlement = Settlement::Pending;
+                    }
                     namespace_batch_admitted = false;
                 }
             }

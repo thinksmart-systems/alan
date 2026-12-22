@@ -441,7 +441,13 @@ async fn rpc_handles_parse_error_submit_schema_state_tape_action_and_ceiling() {
         state_resp["id"] == "st-1"
             && state_resp["success"] == true
             && state_resp["data"]["activity"].is_object()
+            && state_resp["data"]["models"].get("catalog").is_none()
+            && state_resp["data"]["models"]["catalog_count"].is_u64()
     );
+    let state_full = h
+        .req("st-full", "get_state", json!({ "include_catalog": true }))
+        .await;
+    assert!(state_full["success"] == true && state_full["data"]["models"].get("catalog").is_some());
 
     let tape0 = h
         .req("tp-0", "get_tape", json!({ "since_offset": 0 }))

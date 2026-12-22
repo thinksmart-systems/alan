@@ -47,17 +47,41 @@ class AlanRpcClient:
         *,
         cwd: str | None = None,
         grants: list[str] | None = None,
+        posture: str | None = None,
         smart: bool = False,
+        trust: bool = False,
         extra_args: list[str] | None = None,
         env: dict[str, str] | None = None,
     ) -> "AlanRpcClient":
+        if smart and trust:
+            raise ValueError("Cannot pass both smart=True and trust=True")
+        if posture is not None:
+            normalized = posture.strip()
+            if normalized not in ("governed", "confined-smart", "confined-trusted"):
+                raise ValueError(
+                    f"Unsupported posture {posture!r}; expected 'governed', 'confined-smart', or 'confined-trusted'"
+                )
+            if smart and normalized != "confined-smart":
+                raise ValueError(f"Conflicting posture={posture!r} and smart=True")
+            if trust and normalized != "confined-trusted":
+                raise ValueError(f"Conflicting posture={posture!r} and trust=True")
+            resolved_posture = normalized
+        elif smart:
+            resolved_posture = "confined-smart"
+        elif trust:
+            resolved_posture = "confined-trusted"
+        else:
+            resolved_posture = "governed"
+
         args = ["rpc"]
         if cwd:
             args.extend(["--cwd", cwd])
         for grant in grants or ():
             args.extend(["--grant", grant])
-        if smart:
+        if resolved_posture == "confined-smart":
             args.append("--smart")
+        elif resolved_posture == "confined-trusted":
+            args.append("--trust")
         if extra_args:
             args.extend(extra_args)
         return self._spawn(args, env=env)
