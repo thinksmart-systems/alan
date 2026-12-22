@@ -121,7 +121,26 @@ impl RuntimeSubmissionQueues {
             .outer_queue
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if queue.paused || !self.pending_directory_actions.is_empty() {
+        if queue.paused {
+            // Boundary recovery controls queued during deferred housekeeping must
+            // still execute even while ordinary work is paused.
+            let idx = queue.pending.iter().position(|item| {
+                matches!(
+                    item,
+                    QueuedRuntimeItem::Submission(sub)
+                        if matches!(
+                            sub.op,
+                            alan_agent_protocol::Op::ContinueQueue
+                                | alan_agent_protocol::Op::DiscardQueue
+                                | alan_agent_protocol::Op::ResetSession
+                                | alan_agent_protocol::Op::SelectProjectDirectory { .. }
+                                | alan_agent_protocol::Op::SetTrustPosture { .. }
+                        )
+                )
+            })?;
+            return queue.pending.remove(idx);
+        }
+        if !self.pending_directory_actions.is_empty() {
             None
         } else {
             queue.pending.pop_front()
@@ -761,7 +780,8 @@ fn spawn_with_prepared_runtime_environment(
                                     }
                                 }
                                 _ = tokio::time::sleep(NAMESPACE_PENDING_RESPONSE_POLL_INTERVAL) => {
-                                    for event in queues.read_ready_namespace_submissions(&namespace_control).await {
+                                    let (events, _) = queues.read_ready_namespace_submissions(&namespace_control).await;
+                                    for event in events {
                                         match event {
                                             Ok(incoming) => {
                                                 // A machine/ctl interrupt must cancel the
@@ -898,7 +918,9 @@ fn spawn_with_prepared_runtime_environment(
                                     }
                                 }
                                 _ = tokio::time::sleep(NAMESPACE_PENDING_RESPONSE_POLL_INTERVAL) => {
-                                    for event in queues.read_ready_namespace_submissions(&namespace_control).await {
+                                    let (events, published_failure) = queues.read_ready_namespace_submissions(&namespace_control).await;
+                                    invalidate_settlement |= published_failure;
+                                    for event in events {
                                         match event {
                                             Ok(incoming) => {
                                                 let (requeue, invalidate) = queues
