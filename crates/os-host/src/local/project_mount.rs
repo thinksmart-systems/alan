@@ -198,6 +198,8 @@ impl ProjectOperations {
             host_path: result.as_ref().ok().map(|m| m.host_path.clone()),
             session: None,
             root_trust_posture: None,
+            pair_token: None,
+            revocation: None,
             error: result.err().map(|e: anyhow::Error| e.to_string()),
         }
     }

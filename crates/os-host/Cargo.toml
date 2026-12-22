@@ -40,7 +40,11 @@ anyhow.workspace = true
 async-trait.workspace = true
 dirs.workspace = true
 dunce.workspace = true
+hex.workspace = true
+iroh = { version = "1.7", default-features = false, features = ["tls-ring", "fast-apple-datapath"] }
 libc.workspace = true
+qrcode = { version = "0.15", default-features = false }
+rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

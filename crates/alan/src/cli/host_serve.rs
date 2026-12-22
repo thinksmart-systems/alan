@@ -60,6 +60,12 @@ pub struct HostServeArgs {
     /// Repeatable app-exported `aP` Unix socket mount (`<NS_PATH>=<UNIX_SOCK>[:ro|:rw]`).
     #[arg(long = "mount", value_name = "NS_PATH=SOCK[:ro|:rw]")]
     pub mounts: Vec<String>,
+    /// Explicitly opt in to Remote Reachability over Iroh `aP` (`alan/ap/1` + `alan/pair/1`).
+    #[arg(long)]
+    pub remote: bool,
+    /// Custom self-hosted `iroh-relay` URLs when `--remote` is enabled (repeatable).
+    #[arg(long = "relay", value_name = "URL", requires = "remote")]
+    pub relays: Vec<String>,
     #[command(flatten)]
     pub trust: super::trust::BareTrustArgs,
 }
@@ -75,6 +81,10 @@ struct InstanceReadyEvent<'a> {
     root_pid: u64,
     trust_posture: &'a str,
     reified_mount: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote_node_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sleep_assertion: Option<alan_os_host::remote_iroh::SleepAssertionStatus>,
 }
 
 #[cfg(target_os = "macos")]
@@ -546,6 +556,22 @@ pub async fn run(args: HostServeArgs) -> Result<()> {
         }
     };
 
+    let remote_options = if args.remote {
+        let store = alan_os_host::remote_iroh::RemoteHostStore::detect()?;
+        let relay = super::remote::resolve_relay_config(&store, args.relays)?;
+        let host_cfg = store.load_config()?;
+        Some((
+            store,
+            alan_os_host::remote_iroh::IrohTransportConfig {
+                relay,
+                host_label: alan_os_host::remote_iroh::default_device_label(),
+                prevent_idle_sleep_on_ac: host_cfg.prevent_idle_sleep_on_ac,
+            },
+        ))
+    } else {
+        None
+    };
+
     let eof_rx = spawn_stdin_eof_signal();
     let mut stdout = tokio::io::stdout();
     serve_host_with_config(
@@ -556,6 +582,7 @@ pub async fn run(args: HostServeArgs) -> Result<()> {
         candidate_cwd,
         args.no_auto_mount,
         reify_ro,
+        remote_options,
         &mut stdout,
         async move {
             let _ = eof_rx.await;
@@ -576,6 +603,10 @@ pub(crate) async fn serve_host_with_config<W, E>(
     candidate_cwd: Option<PathBuf>,
     no_auto_mount: bool,
     reify_ro: Option<PathBuf>,
+    remote_options: Option<(
+        alan_os_host::remote_iroh::RemoteHostStore,
+        alan_os_host::remote_iroh::IrohTransportConfig,
+    )>,
     readiness_out: &mut W,
     eof_signal: E,
 ) -> Result<()>
@@ -591,7 +622,15 @@ where
     let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         .context("listen for Alan host serve hangup")?;
 
-    let host = AlanOsHost::boot(config, paths.clone()).await?;
+    let mut host = AlanOsHost::boot(config, paths.clone()).await?;
+    let remote_info = if let Some((remote_store, remote_cfg)) = remote_options {
+        Some(
+            host.enable_remote_reachability(remote_store, remote_cfg)
+                .await?,
+        )
+    } else {
+        None
+    };
     let status = host.status().clone();
     let root_pid = host.root_pid().as_u64();
 
@@ -634,6 +673,10 @@ where
         root_pid,
         trust_posture,
         reified_mount: reified_mount_path,
+        remote_node_id: remote_info.as_ref().map(|info| info.node_id.clone()),
+        sleep_assertion: remote_info
+            .as_ref()
+            .map(|info| info.sleep_assertion.clone()),
     };
     let mut line = escape_json_line_separators(
         serde_json::to_string(&ready).context("serialize instance_ready event")?,
@@ -784,6 +827,7 @@ mod tests {
                 false,
                 None,
                 true,
+                None,
                 None,
                 &mut writer,
                 async move {

@@ -112,6 +112,8 @@ pub(super) async fn handle_open_session(
             host_path: None,
             session: Some(session),
             root_trust_posture: None,
+            pair_token: None,
+            revocation: None,
             error: None,
         },
         Err(error) => LocalResponse {
@@ -121,6 +123,8 @@ pub(super) async fn handle_open_session(
             host_path: None,
             session: None,
             root_trust_posture: None,
+            pair_token: None,
+            revocation: None,
             error: Some(error.to_string()),
         },
     }
