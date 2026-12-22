@@ -93,7 +93,7 @@ capabilities:
         - check_totals.py
 ---
 
-Run `python3 scripts/check_totals.py` and [verify](./scripts/verify.sh) before finishing.
+Run `python3 scripts/check_totals.py` and [verify](./scripts/verify.sh "Verification helper") before finishing.
 Also mention `scripts/` as a directory and `https://example.com/scripts/ignored.py`.
 "#,
     );

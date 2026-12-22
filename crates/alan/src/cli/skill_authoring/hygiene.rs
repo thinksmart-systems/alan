@@ -230,8 +230,52 @@ fn is_markdown_link_target(content: &str, token_start: usize, rest_end: usize) -
     if !prefix.ends_with("](") {
         return false;
     }
-    let suffix = content[rest_end..].trim_start_matches([' ', '\t', '>']);
-    suffix.starts_with(')')
+    let after_dest = content[rest_end..].trim_start_matches('>');
+    let trimmed = after_dest.trim_start_matches([' ', '\t']);
+    if trimmed.starts_with(')') {
+        return true;
+    }
+    if trimmed.len() == after_dest.len() {
+        return false;
+    }
+    // CommonMark allows an optional link title separated from the destination by whitespace:
+    // `[label](scripts/verify.sh "title")`, `'title'`, or `(title)`.
+    let Some(first) = trimmed.chars().next() else {
+        return false;
+    };
+    let close_delim = match first {
+        '"' => '"',
+        '\'' => '\'',
+        '(' => ')',
+        _ => return false,
+    };
+    let mut chars = trimmed[first.len_utf8()..].chars();
+    let mut escaped = false;
+    let mut closed = false;
+    for ch in chars.by_ref() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == close_delim {
+            closed = true;
+            break;
+        }
+        if ch == '\n' || ch == '\r' {
+            return false;
+        }
+    }
+    if !closed {
+        return false;
+    }
+    chars
+        .as_str()
+        .trim_start_matches([' ', '\t'])
+        .starts_with(')')
 }
 
 fn has_escape_component(script_ref: &str) -> bool {
