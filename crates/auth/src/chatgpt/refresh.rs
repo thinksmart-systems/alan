@@ -132,8 +132,32 @@ impl ChatgptAuthManager {
             .send()
             .await?;
 
-        if !response.status().is_success() {
-            let status = response.status();
+        let status = response.status();
+        if !status.is_success() {
+            // Only surface known OAuth codes. Provider descriptions can contain credentials.
+            if matches!(status.as_u16(), 400 | 401)
+                && let Ok(body) = response.json::<serde_json::Value>().await
+                && let Some(error) = body.get("error")
+                && let Some(code) = error.as_str().or_else(|| error.get("code")?.as_str())
+            {
+                match code {
+                    "invalid_grant"
+                    | "refresh_token_expired"
+                    | "refresh_token_reused"
+                    | "refresh_token_revoked"
+                    | "refresh_token_invalidated" => {
+                        return Err(ChatgptAuthError::RefreshFailed(format!(
+                            "ChatGPT rejected this session ({code}). Sign in again with `alan connection login <profile-id>`."
+                        )));
+                    }
+                    "invalid_client" | "invalid_request" | "invalid_scope" | "invalid_target" => {
+                        return Err(ChatgptAuthError::RefreshFailed(format!(
+                            "token endpoint returned HTTP {status} ({code})"
+                        )));
+                    }
+                    _ => {}
+                }
+            }
             return Err(ChatgptAuthError::RefreshFailed(format!(
                 "token endpoint returned HTTP {status}"
             )));
