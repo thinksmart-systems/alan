@@ -29,9 +29,19 @@ pub struct LiveInstance {
     pub attach_cmd: String,
 }
 
-/// Discover live attachable Alan instances under `$TMPDIR` and `/tmp` and print them.
+/// Discover live attachable Alan instances (canonical + isolated under `$TMPDIR` and `/tmp`) and print them.
 pub fn list_live_instances(json: bool) -> Result<()> {
-    let instances = discover_live_instances(&discovery_roots());
+    let mut instances = discover_live_instances(&discovery_roots());
+    if let Ok(canonical) = HostEndpointPaths::canonical()
+        && let Some(instance) =
+            inspect_direct_endpoint(&canonical.root, true, current_uid(), process_alive)
+        && !instances
+            .iter()
+            .any(|existing| existing.boot_id == instance.boot_id)
+    {
+        instances.push(instance);
+        instances.sort_by_key(|instance| std::cmp::Reverse(instance.pid));
+    }
     println!("{}", format_live_instances(&instances, json)?);
     Ok(())
 }
@@ -89,7 +99,26 @@ fn inspect_live_instance(
         return None;
     }
     let host_dir = runtime_dir.join(HOST_DIR);
-    if !is_owned_private_dir(&host_dir, uid) {
+    inspect_endpoint_dir(&host_dir, runtime_dir, false, uid, alive)
+}
+
+fn inspect_direct_endpoint(
+    endpoint_dir: &Path,
+    is_canonical: bool,
+    uid: u32,
+    alive: impl Fn(u32) -> bool,
+) -> Option<LiveInstance> {
+    inspect_endpoint_dir(endpoint_dir, endpoint_dir, is_canonical, uid, alive)
+}
+
+fn inspect_endpoint_dir(
+    host_dir: &Path,
+    runtime_dir: &Path,
+    is_canonical: bool,
+    uid: u32,
+    alive: impl Fn(u32) -> bool,
+) -> Option<LiveInstance> {
+    if !is_owned_private_dir(host_dir, uid) {
         return None;
     }
     let status_path = host_dir.join(STATUS_FILE);
@@ -113,13 +142,21 @@ fn inspect_live_instance(
     {
         return None;
     }
-    let endpoint_paths = HostEndpointPaths::from_runtime_dir(runtime_dir).ok()?;
+    let endpoint_paths = if is_canonical {
+        HostEndpointPaths::from_endpoint_dir(host_dir).ok()?
+    } else {
+        HostEndpointPaths::from_runtime_dir(runtime_dir).ok()?
+    };
     if !endpoint_paths.has_active_host_lock().ok()? {
         return None;
     }
     let boot_id = status.boot_id.to_string();
     let short_id: String = boot_id.chars().take(8).collect();
-    let attach_cmd = format_attach_cmd(runtime_dir);
+    let attach_cmd = if is_canonical {
+        "alan attach".to_string()
+    } else {
+        format_attach_cmd(runtime_dir)
+    };
     Some(LiveInstance {
         boot_id,
         short_id,
