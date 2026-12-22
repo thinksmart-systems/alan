@@ -69,14 +69,8 @@ impl Candidate {
     }
 }
 
-/// Canonical per-user runtime directory matching `alan-os-host::HostEndpointPaths::canonical`.
-pub fn canonical_runtime_dir() -> Option<PathBuf> {
-    if let Some(override_dir) = std::env::var_os("ALAN_INSTANCE_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        return Some(override_dir);
-    }
+/// Actual platform canonical per-user runtime directory (ignoring `ALAN_INSTANCE_RUNTIME_DIR`).
+fn platform_canonical_runtime_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         std::env::var_os("HOME")
@@ -99,15 +93,27 @@ pub fn canonical_runtime_dir() -> Option<PathBuf> {
     }
 }
 
+/// Canonical per-user runtime directory matching `alan-os-host::HostEndpointPaths::canonical`,
+/// honoring `ALAN_INSTANCE_RUNTIME_DIR` when explicitly overridden.
+pub fn canonical_runtime_dir() -> Option<PathBuf> {
+    if let Some(override_dir) = std::env::var_os("ALAN_INSTANCE_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        return Some(override_dir);
+    }
+    platform_canonical_runtime_dir()
+}
+
 /// Resolve the endpoint directory holding `host.json`, `namespace.ap.sock`, and `host.lock`.
 ///
 /// Mirrors `HostEndpointPaths::resolve`: direct layout when the directory itself holds
-/// endpoint files or matches the canonical runtime directory; `<dir>/Alan OS/` otherwise.
+/// endpoint files or matches the platform canonical runtime directory; `<dir>/Alan OS/` otherwise.
 pub fn endpoint_dir(runtime_dir: &Path) -> PathBuf {
     let direct = runtime_dir.join(STATUS_FILE).exists()
         || runtime_dir.join(SOCKET_FILE).exists()
         || runtime_dir.join(LOCK_FILE).exists()
-        || canonical_runtime_dir().is_some_and(|dir| dir == runtime_dir);
+        || platform_canonical_runtime_dir().is_some_and(|dir| dir == runtime_dir);
     if direct {
         runtime_dir.to_path_buf()
     } else {
