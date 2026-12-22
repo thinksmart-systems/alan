@@ -10,6 +10,9 @@
 //! clones, and flushes unapplied winning `.patch` evidence on exit.
 
 mod branch_client;
+mod contrast;
+#[cfg(test)]
+mod contrast_tests;
 mod orchestrator;
 mod specs;
 #[cfg(test)]
@@ -27,6 +30,11 @@ use crate::tools::{SandboxBackendKind, detect_backend};
 
 pub use branch_client::{
     BranchForkCommand, BranchFsApClient, BranchRecordView, BranchScoreCommand,
+};
+pub use contrast::{
+    ARENA_CONTRAST_RECORD_BEGIN, ARENA_CONTRAST_RECORD_END, ARENA_CONTRAST_RECORD_VERSION,
+    ArenaContrastContender, ArenaContrastRecord, ArenaProbeDimension, ArenaProbeProfile,
+    ArenaVerdictKind,
 };
 pub use orchestrator::{
     ArenaBakeoffResult, ArenaCandidateOutcome, ArenaScoreEntry, ArenaSpawnFn, ArenaSubagentOutput,

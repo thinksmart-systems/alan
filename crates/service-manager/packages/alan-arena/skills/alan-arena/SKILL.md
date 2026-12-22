@@ -10,7 +10,7 @@ description: |
   Use this when:
   - Comparing competing architectural designs, refactors, or trade-offs across models
   - Running competing root-cause diagnoses before writing a fix
-  - Running an opt-in `mode = "executable"` bakeoff where contenders edit isolated CoW clones and run checks behind OS confinement
+  - Running an opt-in `mode = "executable"` bakeoff (or `k = 1` `INV` vs `DOM` contrastive probe) where contenders edit isolated CoW clones and run checks behind OS confinement
   - Delegating the multi-model comparison step of an imported community playbook (such as `pstack`)
 metadata:
   short-description: Parallel multi-model bakeoff (`read_only` default, opt-in `executable` CoW mode)
@@ -55,6 +55,12 @@ If `mode = "executable"`:
 - Verify an OS-enforced sandbox (`Seatbelt`, `LinuxReifiedNamespace`, or `Landlock`) is active. Abort cleanly before creating CoW clones if only `HostMountPathGuard` is available.
 - Provision up to 4 isolated CoW clones via the Host CoW substrate (`workspace_ref` + `backing_kind`, keeping raw Host paths out of `/mnt/branch`) and fork candidate entries in `/mnt/branch/ctl`.
 
+#### Opt-In Contrastive Probe (`k = 1`, `INV` vs `DOM`)
+
+When invoking `$alan-arena` in `mode = "executable"` without custom contender prompts (no new CLI/TUI slash command required), default to a bounded `k = 1` contrastive probe against `base_branch_id` (`probe_profile`, still capped at `max_contenders <= 4`, `network_denied = true`, zero Host Store secrets, and zero replay of external side effects):
+- **`inv` contender (`probe-inv`)**: focuses on procedure, tool-use discipline, deterministic verification checks, and minimal scoped edits relative to the base branch.
+- **`dom` contender (`probe-dom`)**: focuses on domain contracts, practitioner invariants, edge-case semantics, and architectural correctness relative to the base branch.
+
 ### 2. Dispatch Parallel Contenders
 
 Emit a contiguous batch of 2 or more (max 4 in `executable` mode) `spawn_subagent` tool calls in one turn so Alan executes them concurrently:
@@ -73,16 +79,20 @@ Once all contenders finish (and in `executable` mode, after collecting opaque `d
 - Prompt containing ONLY the problem statement, acceptance criteria, read-only views/paths to spot-check, and neutrally labeled contender dossiers (`Contender A`, `Contender B`, ... with opaque `workspace_ref`, `diff_summary`, and `checks_summary` in `executable` mode—never raw Host paths).
 
 Instruct the verifier to:
-1. Verify factual file/symbol claims, diffs, and check outcomes read-only against the codebase/namespace.
+1. Verify factual file/symbol claims, diffs, and check outcomes read-only against the codebase/namespace relative to `base_branch_id`.
 2. Score each contender explicitly against every acceptance criterion.
 3. Flag ungrounded claims, hidden coupling, security/boundary risks, or missing edge cases.
-4. Recommend the strongest option (or concrete hybrid synthesis) with clear rationale.
+4. Emit an explicit verdict: `select_candidate` (adopt the strongest single contender), `keep_base` (`KEEP_BASE` with `winner: null` when no contender beats the baseline or all contenders fail deterministic checks), or `compose_guidance` (`winner: null`; synthesize cross-contender guidance with clear rationale without promoting a single contender patch).
 
 ### 4. Publish Verdict, Purge Losers & Deliver Scorecard
 
-- In `mode = "executable"`: record Verifier scores and `select` the winner in `/mnt/branch/ctl`, **immediately discard** all losing/non-selected candidate clones so physical CoW directories are reclaimed right away, and retain the unapplied winner (`workspace_ref`) for explicit confirmation (`apply` with 3-way conflict check, unified `.patch` export, or exit-time `.patch` + scorecard flush to System Store).
+- In `mode = "executable"`:
+  - Record Verifier scores in `/mnt/branch/ctl`.
+  - When the verdict is `select_candidate`: `select` the winner in `/mnt/branch/ctl`, **immediately discard** all losing/non-selected candidate clones so physical CoW directories are reclaimed right away, and retain the unapplied winner (`workspace_ref`) for explicit confirmation (`apply` with 3-way conflict check, unified `.patch` export, or exit-time `.patch` + scorecard flush to System Store).
+  - When the verdict is `keep_base` (`KEEP_BASE`): do **not** `select` any candidate, **immediately discard all contender CoW clones** and branches, and queue **zero** winning `.patch` artifacts for Host application.
+  - Record the secret-scrubbed, host-path-free behavioral contrast summary (`ArenaContrastRecord`) in standard Rollout evidence so offline `Memory Dream` can harvest recurring execution contrasts read-only without gaining execution privileges.
 - Present to Root / Operator:
-  - Active mode (`read_only` or `executable` + active OS sandbox backend).
+  - Active mode (`read_only` or `executable` + active OS sandbox backend) and whether contrastive probing (`k = 1`, `INV` vs `DOM`) was used.
   - Which distinct configured models participated (and any skipped/unavailable models).
-  - The verifier's side-by-side scorecard and verified findings (plus opaque `workspace_ref` / `diff_summary` / `checks_summary` when `executable`).
+  - The verifier's side-by-side scorecard, verdict (`select_candidate` / `keep_base` / `compose_guidance`), and verified findings (plus opaque `workspace_ref` / `diff_summary` / `checks_summary` when `executable`).
   - The recommended path and residual risks, stopping before modifying the Host project directory unless explicitly confirmed.

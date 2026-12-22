@@ -383,6 +383,7 @@ fn sample_request(mode: ArenaMode) -> ExecutableArenaRequest {
         why: Some("Compare two parser fixes with verified test runs".to_string()),
         network_denied: true,
         max_contenders: DEFAULT_MAX_EXECUTABLE_ARENA_CONTENDERS,
+        probe_profile: None,
         contenders: vec![
             ArenaContenderRequest {
                 candidate_id: "cand-alpha".to_string(),
@@ -390,6 +391,7 @@ fn sample_request(mode: ArenaMode) -> ExecutableArenaRequest {
                 model: Some("model-a".to_string()),
                 task: "Implement fix approach A".to_string(),
                 timeout_secs: Some(300),
+                dimension: None,
             },
             ArenaContenderRequest {
                 candidate_id: "cand-beta".to_string(),
@@ -397,6 +399,7 @@ fn sample_request(mode: ArenaMode) -> ExecutableArenaRequest {
                 model: Some("model-b".to_string()),
                 task: "Implement fix approach B".to_string(),
                 timeout_secs: Some(300),
+                dimension: None,
             },
         ],
         verifier: ArenaVerifierRequest {
@@ -527,7 +530,9 @@ async fn read_only_default_mode_runs_without_cow_workspaces_even_under_host_moun
         .unwrap();
 
     assert_eq!(res.mode, ArenaMode::ReadOnly);
-    assert_eq!(res.selected_candidate_id, "cand-alpha");
+    assert_eq!(res.verdict, ArenaVerdictKind::SelectCandidate);
+    assert!(!res.kept_base);
+    assert_eq!(res.selected_candidate_id.as_deref(), Some("cand-alpha"));
     assert!(res.selected_workspace_ref.is_none());
     assert!(port.created.lock().await.is_empty());
 
@@ -640,7 +645,10 @@ async fn executable_mode_isolates_contenders_coordinates_branchfs_purges_losers_
         .unwrap();
 
     assert_eq!(result.mode, ArenaMode::Executable);
-    assert_eq!(result.selected_candidate_id, "cand-alpha");
+    assert_eq!(result.verdict, ArenaVerdictKind::SelectCandidate);
+    assert!(!result.kept_base);
+    assert_eq!(result.selected_candidate_id.as_deref(), Some("cand-alpha"));
+    assert!(result.contrast_record.is_some());
     assert_eq!(
         result.selected_workspace_ref.as_deref(),
         Some("ws-cand-alpha")

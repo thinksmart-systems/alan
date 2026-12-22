@@ -17,10 +17,12 @@ use super::specs::{
     build_read_only_contender_spawn_spec, build_verifier_spawn_spec,
 };
 use super::{
-    ArenaExitFlushRegistry, ArenaMode, ArenaWinnerFlushRequest, ArenaWorkspaceBackingKind,
-    ArenaWorkspaceCreateRequest, ArenaWorkspacePort, ExecutableArenaError, ExecutableArenaRequest,
+    ArenaContrastRecord, ArenaExitFlushRegistry, ArenaMode, ArenaProbeDimension, ArenaVerdictKind,
+    ArenaWinnerFlushRequest, ArenaWorkspaceBackingKind, ArenaWorkspaceCreateRequest,
+    ArenaWorkspacePort, ExecutableArenaError, ExecutableArenaRequest,
     ensure_executable_arena_sandbox, validate_no_raw_host_path, validate_opaque_workspace_ref,
 };
+use crate::rollout::RolloutRecorder;
 use crate::runtime::delegated_child_run::ChildRuntimeStatus;
 use crate::tools::{SandboxBackendKind, detect_backend};
 
@@ -96,7 +98,10 @@ pub struct ArenaScoreEntry {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArenaVerifierScorecard {
     pub scores: Vec<ArenaScoreEntry>,
-    pub winner: String,
+    #[serde(default)]
+    pub verdict: ArenaVerdictKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rationale: Option<String>,
 }
@@ -105,6 +110,10 @@ pub struct ArenaVerifierScorecard {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArenaCandidateOutcome {
     pub candidate_id: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimension: Option<ArenaProbeDimension>,
     pub neutral_label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -130,12 +139,19 @@ pub struct ArenaCandidateOutcome {
 pub struct ArenaBakeoffResult {
     pub mode: ArenaMode,
     pub sandbox_backend: String,
-    pub selected_candidate_id: String,
+    #[serde(default)]
+    pub verdict: ArenaVerdictKind,
+    #[serde(default)]
+    pub kept_base: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_candidate_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_workspace_ref: Option<String>,
     pub verifier_rationale: Option<String>,
     pub purged_losers: Vec<String>,
     pub candidates: Vec<ArenaCandidateOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contrast_record: Option<ArenaContrastRecord>,
 }
 
 /// Coordinates `read_only` (default) and `executable` `alan-arena` runs.
@@ -143,6 +159,7 @@ pub struct ExecutableArenaCoordinator {
     sandbox_backend: SandboxBackendKind,
     workspace_port: Option<Arc<dyn ArenaWorkspacePort>>,
     branch_client: Option<BranchFsApClient>,
+    rollout_recorder: Option<Arc<RolloutRecorder>>,
     exit_registry: ArenaExitFlushRegistry,
 }
 
@@ -153,6 +170,7 @@ impl ExecutableArenaCoordinator {
             sandbox_backend: detect_backend(),
             workspace_port: None,
             branch_client: None,
+            rollout_recorder: None,
             exit_registry,
         }
     }
@@ -172,6 +190,13 @@ impl ExecutableArenaCoordinator {
     /// Attach `/mnt/branch` `aP` client for branch lifecycle coordination.
     pub fn with_branch_client(mut self, client: BranchFsApClient) -> Self {
         self.branch_client = Some(client);
+        self
+    }
+
+    /// Attach a [`RolloutRecorder`] so completed contrastive bakeoffs persist their
+    /// scrubbed [`ArenaContrastRecord`] into standard Rollout evidence.
+    pub fn with_rollout_recorder(mut self, recorder: Arc<RolloutRecorder>) -> Self {
+        self.rollout_recorder = Some(recorder);
         self
     }
 
@@ -201,21 +226,24 @@ impl ExecutableArenaCoordinator {
         spawn_fn: ArenaSpawnFn,
         cancel: &CancellationToken,
     ) -> Result<ArenaBakeoffResult, ExecutableArenaError> {
-        let mut specs = Vec::with_capacity(request.contenders.len());
-        for (idx, contender) in request.contenders.iter().enumerate() {
+        let contenders = request.effective_contenders();
+        let mut specs = Vec::with_capacity(contenders.len());
+        for (idx, contender) in contenders.iter().enumerate() {
             let spec = build_read_only_contender_spawn_spec(
                 request,
                 contender,
                 &request.read_only_mounts,
             )?;
             let label = neutral_contender_label(idx);
-            specs.push((
+            specs.push(ContenderLaunch {
                 idx,
-                contender.candidate_id.clone(),
-                label,
-                contender.model.clone(),
+                candidate_id: contender.candidate_id.clone(),
+                role: contender.role.clone(),
+                dimension: contender.dimension,
+                neutral_label: label,
+                model: contender.model.clone(),
                 spec,
-            ));
+            });
         }
 
         let outputs = execute_contender_specs(specs, spawn_fn.clone(), cancel).await?;
@@ -242,9 +270,11 @@ impl ExecutableArenaCoordinator {
         let mut outcomes = Vec::with_capacity(outputs.len());
         for entry in outputs {
             let score_entry = scorecard.scores.get(&entry.candidate_id);
-            let selected = scorecard.winner_id == entry.candidate_id;
+            let selected = scorecard.winner_id.as_deref() == Some(entry.candidate_id.as_str());
             outcomes.push(ArenaCandidateOutcome {
                 candidate_id: entry.candidate_id,
+                role: entry.role,
+                dimension: entry.dimension,
                 neutral_label: entry.neutral_label,
                 model: entry.model,
                 workspace_ref: None,
@@ -259,14 +289,34 @@ impl ExecutableArenaCoordinator {
             });
         }
 
+        let contrast_record = request
+            .probe_profile
+            .as_ref()
+            .map(|_| {
+                ArenaContrastRecord::from_bakeoff(
+                    request,
+                    scorecard.verdict,
+                    scorecard.winner_id.as_deref(),
+                    scorecard.rationale.as_deref(),
+                    &outcomes,
+                )
+            })
+            .transpose()?;
+        if let (Some(recorder), Some(record)) = (&self.rollout_recorder, &contrast_record) {
+            record.persist_to_rollout(recorder).await?;
+        }
+
         Ok(ArenaBakeoffResult {
             mode: ArenaMode::ReadOnly,
             sandbox_backend: self.sandbox_backend.name().to_string(),
+            verdict: scorecard.verdict,
+            kept_base: scorecard.verdict == ArenaVerdictKind::KeepBase,
             selected_candidate_id: scorecard.winner_id,
             selected_workspace_ref: None,
             verifier_rationale: scorecard.rationale,
             purged_losers: Vec::new(),
             candidates: outcomes,
+            contrast_record,
         })
     }
 
@@ -291,12 +341,13 @@ impl ExecutableArenaCoordinator {
         })?;
 
         // 2. Provision one isolated CoW workspace per contender, rolling back on error.
+        let contenders = request.effective_contenders();
         let input = Arc::clone(port)
             .pin_input(source_grant)
             .await
             .map_err(ExecutableArenaError::WorkspacePort)?;
-        let mut provisioned = Vec::with_capacity(request.contenders.len());
-        for (idx, contender) in request.contenders.iter().enumerate() {
+        let mut provisioned = Vec::with_capacity(contenders.len());
+        for (idx, contender) in contenders.iter().enumerate() {
             let ws = match input
                 .create_contender_workspace(&ArenaWorkspaceCreateRequest {
                     candidate_id: contender.candidate_id.clone(),
@@ -348,6 +399,8 @@ impl ExecutableArenaCoordinator {
             provisioned.push(ProvisionedContender {
                 idx,
                 candidate_id: contender.candidate_id.clone(),
+                role: contender.role.clone(),
+                dimension: contender.dimension,
                 neutral_label: neutral_contender_label(idx),
                 model: contender.model.clone(),
                 workspace_ref: ws.workspace_ref,
@@ -383,14 +436,14 @@ impl ExecutableArenaCoordinator {
         // 4. Execute all contenders concurrently in isolated clones.
         let specs = provisioned
             .iter()
-            .map(|item| {
-                (
-                    item.idx,
-                    item.candidate_id.clone(),
-                    item.neutral_label.clone(),
-                    item.model.clone(),
-                    item.spec.clone(),
-                )
+            .map(|item| ContenderLaunch {
+                idx: item.idx,
+                candidate_id: item.candidate_id.clone(),
+                role: item.role.clone(),
+                dimension: item.dimension,
+                neutral_label: item.neutral_label.clone(),
+                model: item.model.clone(),
+                spec: item.spec.clone(),
             })
             .collect::<Vec<_>>();
         let outputs = match execute_contender_specs(specs, spawn_fn.clone(), cancel).await {
@@ -511,7 +564,7 @@ impl ExecutableArenaCoordinator {
             }
         };
 
-        // 7. Publish scores & winner selection to /mnt/branch.
+        // 7. Publish scores & optional winner selection to /mnt/branch.
         if let Some(branch_client) = &self.branch_client {
             for item in &provisioned {
                 if let Some(entry) = scorecard.scores.get(&item.candidate_id) {
@@ -527,13 +580,15 @@ impl ExecutableArenaCoordinator {
                         .await?;
                 }
             }
-            branch_client.select(&scorecard.winner_id).await?;
+            if let Some(winner_id) = scorecard.winner_id.as_deref() {
+                branch_client.select(winner_id).await?;
+            }
         }
 
-        // 8. Immediately purge all losing clones and discard losing branches in /mnt/branch.
+        // 8. Immediately purge all non-selected clones (all contenders on KEEP_BASE).
         let mut purged_losers = Vec::new();
         for item in &provisioned {
-            if item.candidate_id != scorecard.winner_id {
+            if scorecard.winner_id.as_deref() != Some(item.candidate_id.as_str()) {
                 if let Some(branch_client) = &self.branch_client {
                     branch_client.discard(&item.candidate_id).await?;
                 }
@@ -544,51 +599,58 @@ impl ExecutableArenaCoordinator {
             }
         }
 
-        // 9. Register unapplied winner for exit-time .patch persistence & clone deletion.
-        let (winner_id, winner_workspace_ref) = {
-            let winner = provisioned
-                .iter()
-                .find(|item| item.candidate_id == scorecard.winner_id)
-                .ok_or_else(|| {
-                    ExecutableArenaError::ExecutionFailed(format!(
-                        "winner `{}` not found among provisioned contenders",
-                        scorecard.winner_id
-                    ))
-                })?;
-            let winner_inspection = inspections.get(&winner.candidate_id);
-            let winner_score = scorecard.scores.get(&winner.candidate_id);
-            self.exit_registry.register_winner(
-                Arc::clone(port),
-                ArenaWinnerFlushRequest {
-                    candidate_id: winner.candidate_id.clone(),
-                    workspace_ref: winner.workspace_ref.clone(),
-                    backing_kind: winner.backing_kind,
-                    workstream: request.workstream.clone(),
-                    rollout_ref: request.rollout_ref.clone(),
-                    why: request.why.clone(),
-                    score: winner_score.map(|s| s.score),
-                    verifier_summary: winner_score
-                        .and_then(|s| s.summary.clone())
-                        .or_else(|| scorecard.rationale.clone()),
-                    diff_summary: winner_inspection.map(|i| i.diff_summary.clone()),
-                    checks_summary: winner_inspection.and_then(|i| i.checks_summary.clone()),
-                },
-            );
-            (winner.candidate_id.clone(), winner.workspace_ref.clone())
-        };
+        // 9. Register unapplied winner for exit-time .patch persistence (skipped on KEEP_BASE).
+        let (winner_id, winner_workspace_ref) =
+            if let Some(selected_id) = scorecard.winner_id.as_deref() {
+                let winner = provisioned
+                    .iter()
+                    .find(|item| item.candidate_id == selected_id)
+                    .ok_or_else(|| {
+                        ExecutableArenaError::ExecutionFailed(format!(
+                            "winner `{selected_id}` not found among provisioned contenders"
+                        ))
+                    })?;
+                let winner_inspection = inspections.get(&winner.candidate_id);
+                let winner_score = scorecard.scores.get(&winner.candidate_id);
+                self.exit_registry.register_winner(
+                    Arc::clone(port),
+                    ArenaWinnerFlushRequest {
+                        candidate_id: winner.candidate_id.clone(),
+                        workspace_ref: winner.workspace_ref.clone(),
+                        backing_kind: winner.backing_kind,
+                        workstream: request.workstream.clone(),
+                        rollout_ref: request.rollout_ref.clone(),
+                        why: request.why.clone(),
+                        score: winner_score.map(|s| s.score),
+                        verifier_summary: winner_score
+                            .and_then(|s| s.summary.clone())
+                            .or_else(|| scorecard.rationale.clone()),
+                        diff_summary: winner_inspection.map(|i| i.diff_summary.clone()),
+                        checks_summary: winner_inspection.and_then(|i| i.checks_summary.clone()),
+                    },
+                );
+                (
+                    Some(winner.candidate_id.clone()),
+                    Some(winner.workspace_ref.clone()),
+                )
+            } else {
+                (None, None)
+            };
 
-        let outcomes = provisioned
+        let outcomes: Vec<ArenaCandidateOutcome> = provisioned
             .into_iter()
             .map(|item| {
                 let inspection = inspections.remove(&item.candidate_id);
                 let score_entry = scorecard.scores.get(&item.candidate_id);
-                let selected = item.candidate_id == scorecard.winner_id;
+                let selected = winner_id.as_deref() == Some(item.candidate_id.as_str());
                 let output_text = output_by_id
                     .get(item.candidate_id.as_str())
                     .map(|o| o.output_text.clone())
                     .unwrap_or_default();
                 ArenaCandidateOutcome {
                     candidate_id: item.candidate_id,
+                    role: item.role,
+                    dimension: item.dimension,
                     neutral_label: item.neutral_label,
                     model: item.model,
                     workspace_ref: Some(item.workspace_ref),
@@ -604,14 +666,28 @@ impl ExecutableArenaCoordinator {
             })
             .collect();
 
+        let contrast_record = ArenaContrastRecord::from_bakeoff(
+            request,
+            scorecard.verdict,
+            winner_id.as_deref(),
+            scorecard.rationale.as_deref(),
+            &outcomes,
+        )?;
+        if let Some(recorder) = &self.rollout_recorder {
+            contrast_record.persist_to_rollout(recorder).await?;
+        }
+
         Ok(ArenaBakeoffResult {
             mode: ArenaMode::Executable,
             sandbox_backend: self.sandbox_backend.name().to_string(),
+            verdict: scorecard.verdict,
+            kept_base: scorecard.verdict == ArenaVerdictKind::KeepBase,
             selected_candidate_id: winner_id,
-            selected_workspace_ref: Some(winner_workspace_ref),
+            selected_workspace_ref: winner_workspace_ref,
             verifier_rationale: scorecard.rationale,
             purged_losers,
             candidates: outcomes,
+            contrast_record: Some(contrast_record),
         })
     }
 }
@@ -619,6 +695,8 @@ impl ExecutableArenaCoordinator {
 struct ProvisionedContender {
     idx: usize,
     candidate_id: String,
+    role: String,
+    dimension: Option<ArenaProbeDimension>,
     neutral_label: String,
     model: Option<String>,
     workspace_ref: String,
@@ -627,10 +705,22 @@ struct ProvisionedContender {
     spec: SpawnSpec,
 }
 
+struct ContenderLaunch {
+    idx: usize,
+    candidate_id: String,
+    role: String,
+    dimension: Option<ArenaProbeDimension>,
+    neutral_label: String,
+    model: Option<String>,
+    spec: SpawnSpec,
+}
+
 #[derive(Debug)]
 pub struct ExecutedContenderOutput {
     pub idx: usize,
     pub candidate_id: String,
+    pub role: String,
+    pub dimension: Option<ArenaProbeDimension>,
     pub neutral_label: String,
     pub model: Option<String>,
     pub output_text: String,
@@ -640,7 +730,8 @@ pub struct ExecutedContenderOutput {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedScorecard {
     pub scores: HashMap<String, ArenaScoreEntry>,
-    pub winner_id: String,
+    pub verdict: ArenaVerdictKind,
+    pub winner_id: Option<String>,
     pub rationale: Option<String>,
 }
 
@@ -689,13 +780,39 @@ pub fn parse_verifier_scorecard(
         known_ids.insert(contender.candidate_id.as_str());
     }
 
+    let lookup_single = |part: &str| -> Option<&str> {
+        let part = part.trim();
+        if let Some(&id) = label_to_id.get(part) {
+            return Some(id);
+        }
+        known_ids.get(part).copied()
+    };
+
     let resolve_id = |token: &str| -> Result<String, ExecutableArenaError> {
         let trimmed = token.trim();
-        if let Some(&id) = label_to_id.get(trimmed) {
+        if let Some(id) = lookup_single(trimmed) {
             return Ok(id.to_string());
         }
-        if known_ids.contains(trimmed) {
-            return Ok(trimmed.to_string());
+        if let Some((outer, raw_inner)) = trimmed
+            .strip_suffix(')')
+            .and_then(|without_close| without_close.split_once('('))
+            && !raw_inner.contains('(')
+            && !raw_inner.contains(')')
+        {
+            let inner = raw_inner
+                .trim()
+                .strip_prefix("branch_id:")
+                .map(str::trim)
+                .unwrap_or(raw_inner.trim());
+            if let (Some(outer_id), Some(inner_id)) = (lookup_single(outer), lookup_single(inner)) {
+                if outer_id == inner_id {
+                    return Ok(outer_id.to_string());
+                }
+                return Err(ExecutableArenaError::ExecutionFailed(format!(
+                    "verifier scorecard referenced mismatched candidate `{trimmed}` \
+                     (`{outer_id}` vs `{inner_id}`)"
+                )));
+            }
         }
         Err(ExecutableArenaError::ExecutionFailed(format!(
             "verifier scorecard referenced unknown candidate `{trimmed}`"
@@ -724,36 +841,87 @@ pub fn parse_verifier_scorecard(
         );
     }
 
-    let winner_id = resolve_id(&raw_card.winner)?;
+    let raw_winner = raw_card
+        .winner
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let verdict = if raw_card.verdict == ArenaVerdictKind::SelectCandidate
+        && raw_winner
+            .is_some_and(|w| w.eq_ignore_ascii_case("keep_base") && lookup_single(w).is_none())
+    {
+        ArenaVerdictKind::KeepBase
+    } else {
+        raw_card.verdict
+    };
+    let winner_id = match verdict {
+        ArenaVerdictKind::KeepBase => {
+            if let Some(token) = raw_winner
+                && !token.eq_ignore_ascii_case("keep_base")
+            {
+                return Err(ExecutableArenaError::ExecutionFailed(format!(
+                    "KEEP_BASE verdict cannot also select winner `{token}`"
+                )));
+            }
+            None
+        }
+        ArenaVerdictKind::SelectCandidate => {
+            let token = raw_winner.ok_or_else(|| {
+                ExecutableArenaError::ExecutionFailed(
+                    "select_candidate verdict requires a winner candidate".to_string(),
+                )
+            })?;
+            Some(resolve_id(token)?)
+        }
+        ArenaVerdictKind::ComposeGuidance => {
+            if let Some(token) = raw_winner
+                && !token.eq_ignore_ascii_case("keep_base")
+            {
+                return Err(ExecutableArenaError::ExecutionFailed(format!(
+                    "compose_guidance verdict cannot also select winner `{token}`"
+                )));
+            }
+            None
+        }
+    };
     if let Some(rationale) = raw_card.rationale.as_deref() {
         validate_no_raw_host_path(rationale)?;
     }
 
     Ok(ParsedScorecard {
         scores,
+        verdict,
         winner_id,
         rationale: raw_card.rationale,
     })
 }
 
 async fn execute_contender_specs(
-    specs: Vec<(usize, String, String, Option<String>, SpawnSpec)>,
+    specs: Vec<ContenderLaunch>,
     spawn_fn: ArenaSpawnFn,
     cancel: &CancellationToken,
 ) -> Result<Vec<ExecutedContenderOutput>, ExecutableArenaError> {
     let mut join_set = JoinSet::new();
-    for (idx, candidate_id, neutral_label, model, spec) in specs {
+    for launch in specs {
         let slot_spawn = spawn_fn.clone();
         let slot_cancel = cancel.child_token();
         join_set.spawn(async move {
-            let res = slot_spawn(spec, slot_cancel).await;
-            (idx, candidate_id, neutral_label, model, res)
+            let res = slot_spawn(launch.spec, slot_cancel).await;
+            (
+                launch.idx,
+                launch.candidate_id,
+                launch.role,
+                launch.dimension,
+                launch.neutral_label,
+                launch.model,
+                res,
+            )
         });
     }
 
     let mut collected = Vec::new();
     while let Some(joined) = join_set.join_next().await {
-        let (idx, candidate_id, neutral_label, model, result) =
+        let (idx, candidate_id, role, dimension, neutral_label, model, result) =
             joined.map_err(|err| ExecutableArenaError::ExecutionFailed(err.to_string()))?;
         let child_res = result.map_err(|err| {
             ExecutableArenaError::ExecutionFailed(format!(
@@ -773,6 +941,8 @@ async fn execute_contender_specs(
         collected.push(ExecutedContenderOutput {
             idx,
             candidate_id,
+            role,
+            dimension,
             neutral_label,
             model,
             output_text: child_res.output_text,
