@@ -38,7 +38,9 @@ use tokio::time::Instant;
 
 use crate::{process_runner::SystemProcessRunner, process_spawn::spawn_process};
 
-use agent_guard::{LeaseTrackedAgentView, SubmittedWorkSet, cancel_submitted_work};
+use agent_guard::{
+    LeaseScopedProcFs, LeaseTrackedAgentView, SubmittedWorkSet, cancel_submitted_work,
+};
 use context_fs::{RemoteContextFs, RemoteContextSnapshot};
 use file_server::RemoteBootstrapFileServer;
 
@@ -633,8 +635,11 @@ impl RemoteAccessService {
         let submitted_work = Arc::new(StdMutex::new(BTreeSet::new()));
         let namespace = LiveNamespace::new(self.login_namespace.snapshot().child());
         if let Some(agent_root) = &self.agent_root {
-            let tracked =
-                LeaseTrackedAgentView::new(agent_root, Arc::clone(&submitted_work), revoked_rx);
+            let tracked = LeaseTrackedAgentView::new(
+                agent_root,
+                Arc::clone(&submitted_work),
+                revoked_rx.clone(),
+            );
             namespace.replace_mount(
                 "/agent",
                 InProcessTransport::new(tracked),
@@ -677,13 +682,18 @@ impl RemoteAccessService {
             .procfs
             .clone()
             .with_runner(Arc::clone(&self.command_runner));
-        namespace.replace_mount(
-            "/proc",
-            InProcessTransport::new(Arc::new(command_procfs.for_live_spawner(
+        let scoped_procfs = LeaseScopedProcFs::new(
+            Arc::new(command_procfs.for_live_spawner(
                 Some(entry_pid),
                 namespace.clone(),
                 Credentials::user(&user),
-            ))),
+            )),
+            entry_pid,
+            revoked_rx,
+        );
+        namespace.replace_mount(
+            "/proc",
+            InProcessTransport::new(scoped_procfs),
             Access::ReadWrite,
         );
 
