@@ -304,7 +304,20 @@ pub(crate) fn build_memory_routing_request(
     let scrubbed_request =
         truncate_chars(redact_secret_tokens(query).trim(), MAX_USER_REQUEST_CHARS);
     let recent_turns = build_recent_turns_json(recent_messages);
-    let cards: Vec<_> = candidates.iter().map(RecallCandidate::to_card).collect();
+    let cards: Vec<Value> = candidates
+        .iter()
+        .map(|candidate| {
+            let mut card = serde_json::Map::new();
+            card.insert("id".to_string(), json!(candidate.id));
+            card.insert("path".to_string(), json!(candidate.relative_path));
+            card.insert("kind".to_string(), json!(candidate.kind));
+            if let Some(bm25_rank) = candidate.bm25_rank {
+                card.insert("bm25_rank".to_string(), json!(bm25_rank));
+            }
+            card.insert("preview".to_string(), json!(candidate.preview));
+            Value::Object(card)
+        })
+        .collect();
 
     let state = json!({
         "user_request": scrubbed_request,

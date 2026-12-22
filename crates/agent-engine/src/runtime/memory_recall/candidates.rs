@@ -9,8 +9,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
-
 use crate::config::{MAX_MEMORY_ROUTING_MAX_CANDIDATES, MIN_MEMORY_ROUTING_MAX_CANDIDATES};
 use crate::prompts::read_memory_for_prompt;
 use crate::redact_secret_tokens;
@@ -43,17 +41,6 @@ pub(crate) fn compute_channel_quotas(max_candidates: usize) -> (usize, usize, us
     (lexical, topic, recent)
 }
 
-/// Compact candidate card serialized into `DecisionRequest.state.candidates`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct RecallCandidateCard {
-    pub(crate) id: String,
-    pub(crate) path: String,
-    pub(crate) kind: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) bm25_rank: Option<usize>,
-    pub(crate) preview: String,
-}
-
 /// One validated, secret-scrubbed candidate in the Stage 1 hybrid pool.
 #[derive(Debug, Clone)]
 pub(crate) struct RecallCandidate {
@@ -64,18 +51,6 @@ pub(crate) struct RecallCandidate {
     pub(crate) bm25_rank: Option<usize>,
     pub(crate) recency: u64,
     pub(crate) preview: String,
-}
-
-impl RecallCandidate {
-    pub(crate) fn to_card(&self) -> RecallCandidateCard {
-        RecallCandidateCard {
-            id: self.id.clone(),
-            path: self.relative_path.clone(),
-            kind: self.kind,
-            bm25_rank: self.bm25_rank,
-            preview: self.preview.clone(),
-        }
-    }
 }
 
 struct StoreScanContext {

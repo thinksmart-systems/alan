@@ -215,12 +215,24 @@ async fn eval_live_system1_memory_routing() {
                     .iter()
                     .map(|(k, v)| (k.as_str(), v.as_str()))
                     .collect();
-                let mut scored = Vec::new();
+                let mut deduped: std::collections::BTreeMap<&str, f64> =
+                    std::collections::BTreeMap::new();
                 for item in parsed.selected {
-                    if let Some(&path) = id_map.get(item.id.as_str()) {
-                        scored.push((path.to_string(), item.score));
+                    let Some(&path) = id_map.get(item.id.as_str()) else {
+                        anyhow::bail!("malformed sparse routing response: unknown candidate id");
+                    };
+                    if !item.score.is_finite() || !(0.0..=1.0).contains(&item.score) {
+                        anyhow::bail!("malformed sparse routing response: score out of range");
                     }
+                    deduped
+                        .entry(path)
+                        .and_modify(|existing| *existing = existing.max(item.score))
+                        .or_insert(item.score);
                 }
+                let scored: Vec<(String, f64)> = deduped
+                    .into_iter()
+                    .map(|(path, score)| (path.to_string(), score))
+                    .collect();
                 Ok((sparse_bytes, scored))
             }
         })
