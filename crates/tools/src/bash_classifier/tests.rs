@@ -511,6 +511,45 @@ fn test_classify_bash_command_sed_write_script_is_unknown() {
 }
 
 #[test]
+fn test_classify_bash_command_sed_regex_address_print_is_read() {
+    use alan_agent_protocol::ToolCapability;
+    for cmd in [
+        r#"sed -n '/\[workspace.lints/,/^$/p' Cargo.toml"#,
+        "sed -n '/^foo/p' file.txt",
+        "sed -n '/^foo\\/bar/Ip' file.txt",
+        "sed -n '1,/end/p' file.txt",
+        "sed -n '/start/,$p' file.txt",
+        r#"grep -n "reqwest" Cargo.toml; echo ---; sed -n '/\[workspace.lints/,/^$/p' Cargo.toml; echo ---; grep -rn "no_proxy\|reqwest::Client" a.rs b.rs | head"#,
+    ] {
+        assert_eq!(
+            classify_bash_command(cmd),
+            ToolCapability::Read,
+            "expected Read for `{cmd}`"
+        );
+    }
+}
+
+#[test]
+fn test_classify_bash_command_sed_regex_unsafe_scripts_are_not_read() {
+    use alan_agent_protocol::ToolCapability;
+    for cmd in [
+        "sed -n '/foo/w out.txt' file",
+        "sed -n '/foo/e id' file",
+        "sed -n '/foo/p; w out.txt' file",
+        "sed -n '/foo/p;w/tmp/p' file",
+        "sed -n '//p' file",
+        "sed -n '/unclosed/p",
+        "sed -i 's/a/b/' file",
+    ] {
+        assert_ne!(
+            classify_bash_command(cmd),
+            ToolCapability::Read,
+            "expected non-Read for `{cmd}`"
+        );
+    }
+}
+
+#[test]
 fn test_classify_bash_command_cargo_test_is_write() {
     let cap = classify_bash_command("cargo test -p alan-agent-engine delegated_skill --lib");
     assert_eq!(cap, alan_agent_protocol::ToolCapability::Write);

@@ -343,13 +343,31 @@ impl NamespaceAgentFiles {
         let kind = crate::approval::runtime_confirmation_control_kind(&pending.checkpoint_type)
             .unwrap_or("confirmation");
         let payload = crate::approval::runtime_confirmation_yield_payload(pending);
-        let options = serde_json::to_string(&serde_json::json!({
+        let mut envelope = serde_json::json!({
             "checkpoint_id": pending.checkpoint_id.clone(),
             "checkpoint_type": pending.checkpoint_type.clone(),
             "details": pending.details.clone(),
             "options": pending.options.clone(),
             "default_option": payload.default_option,
-        }))?;
+        });
+        if let Some(obj) = envelope.as_object_mut() {
+            fn non_empty_str(value: Option<&serde_json::Value>) -> Option<&str> {
+                value
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            }
+            if let Some(capability) = non_empty_str(pending.details.get("capability")) {
+                obj.insert("capability".to_string(), serde_json::json!(capability));
+            }
+            if let Some(reason) = non_empty_str(pending.details.pointer("/smart_approval/reason"))
+                .or_else(|| non_empty_str(pending.details.get("reason")))
+                .or_else(|| non_empty_str(pending.details.get("policy_reason")))
+            {
+                obj.insert("reason".to_string(), serde_json::json!(reason));
+            }
+        }
+        let options = serde_json::to_string(&envelope)?;
         self.write_request(
             NamespaceRequestRecord::new(kind, pending.summary.clone()).with_options(options),
         )
