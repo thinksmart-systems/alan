@@ -7,6 +7,22 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+## [0.1.14] - 2026-12-22
+
+### Added
+
+- Add live Alan instance discovery (`alan host list [--json]` and `alan attach --list [--json]`) backed by active Host singleton lock verification, and hide `[revoked]` grants by default in `alan host grant list` with `--all` (`#1479`).
+- Add bounded transient retry for release manifest fetches in `alan update` (`#1474`).
+- Add ergonomic `posture` and `trust` launch parameters to `AlanRpcClient.start()`, and omit the full model catalog from RPC `get_state` by default (`include_catalog: true` to opt in, exposing `catalog_count`) (`#1478`).
+- Add keyboard-driven project mention ranking and completion (`#1480`) and conversation selector for Namespace references (`#1468`) in `Alan.app`.
+
+### Fixed
+
+- Emit `agent_settled` immediately after `turn_finished` before post-turn deferred memory housekeeping, while preempting deferred work for settled-only controls and invalidating settlement on inline/immediate control results (`#1478`).
+- Classify safe read-only `sed` regex-address/range print scripts as `ToolCapability::Read` (with strict substitute flag allowlisting) and propagate `smart_approval.reason` / policy escalation reasons into `AppEvent::PendingRequest` and `RpcEvent::YieldRequested` (`#1476`).
+- Serialize Stable and Beta release pipelines (`queue: max`) to prevent concurrent macOS runner starvation (`#1475`).
+- Improve runtime durability, checkpoint evidence retention, compaction deadline recovery, budget-pause directory choice, ChatGPT grant/effort handling, and streaming/delegation boundaries (`#1463`, `#1465`–`#1467`, `#1469`, `#1470`, `#1473`, `#1477`, `#1482`, `#1484`).
+
 ## [0.1.13] - 2026-12-21
 
 ### Added
