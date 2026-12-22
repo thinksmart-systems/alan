@@ -556,7 +556,7 @@ fn push_shell_word_token(
 /// Only elide literal operands of data readers/printers. Never use this view
 /// for execution, scope checks, custom rules or delegation.
 pub(crate) fn review_command(command: &str) -> std::borrow::Cow<'_, str> {
-    if contains_shell_expansion(command) || command.contains("<<") {
+    if contains_shell_expansion(command) || command.contains("<<") || command.contains("\\\n") {
         return command.into();
     }
     let Ok(tokens) = shell_tokens_with_spans(command) else {
@@ -565,6 +565,7 @@ pub(crate) fn review_command(command: &str) -> std::borrow::Cow<'_, str> {
     let mut view = std::borrow::Cow::Borrowed(command);
     let mut end = 0;
     let mut data = false;
+    let mut ripgrep = false;
     let mut redirect = false;
     for token in tokens {
         let raw = &command[token.raw_start..token.raw_end];
@@ -581,11 +582,23 @@ pub(crate) fn review_command(command: &str) -> std::borrow::Cow<'_, str> {
             redirect = false;
         } else if boundary {
             let program = token.decoded.rsplit('/').next().unwrap_or_default();
-            data = matches!(
-                program,
-                "grep" | "egrep" | "fgrep" | "cat" | "printf" | "echo" | "head" | "tail" | "wc"
-            ) || (program == "rg" && !command.contains("--pre"));
+            ripgrep = program == "rg";
+            data = ripgrep
+                || matches!(
+                    program,
+                    "grep" | "egrep" | "fgrep" | "cat" | "printf" | "echo" | "head" | "tail" | "wc"
+                );
         } else if data {
+            // These options name an executable, even when the shell removes
+            // quotes or escapes from the option word.
+            if ripgrep
+                && matches!(
+                    token.decoded.split('=').next(),
+                    Some("--pre" | "--hostname-bin")
+                )
+            {
+                return command.into();
+            }
             // Preserve offsets without splitting UTF-8 characters.
             view.to_mut()
                 .replace_range(token.raw_start..end, &" ".repeat(raw.len()));

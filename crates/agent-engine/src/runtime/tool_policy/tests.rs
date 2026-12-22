@@ -935,6 +935,7 @@ fn literal_documentation_is_data_but_actual_operations_still_require_review() {
         "grep 'sudo' README.md",
         "/usr/bin/grep sudo README.md",
         "rg mkfs README.md",
+        "rg 'mkfs --pre' README.md",
         "printf '%s' 'git push --force'",
         "echo '删除 rm -rf /' | grep sudo",
         "grep 'mkfs' README.md | head -n 1",
@@ -951,6 +952,10 @@ fn literal_documentation_is_data_but_actual_operations_still_require_review() {
         "printf '%s' 'sudo true' | sh",
         "echo 'sudo true' | cat | sh",
         "echo ok; mkfs disk",
+        r"rg --pr\e mkfs disk.img",
+        "rg --'pre'=mkfs text disk.img",
+        "rg --pr\\\ne mkfs disk.img",
+        "rg '--hostname-bin'=mkfs text disk.img",
         r#"printf '%s' "$(sudo ls)""#,
     ] {
         assert!(
