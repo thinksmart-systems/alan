@@ -304,12 +304,27 @@ pub fn render_rail(store: Store) -> View {
             "General",
             SettingsTab::General,
         ))
+        .child(group("Intelligence"))
         .child(nav_item(
             store,
             tab_parts.as_ref(),
             "routing",
-            "Models & Accounts",
+            "Models",
             SettingsTab::Routing,
+        ))
+        .child(nav_item(
+            store,
+            tab_parts.as_ref(),
+            "accounts",
+            "Accounts",
+            SettingsTab::Accounts,
+        ))
+        .child(nav_item(
+            store,
+            tab_parts.as_ref(),
+            "pools",
+            "Pools",
+            SettingsTab::Pools,
         ))
         .child(group("Extensions"))
         .child(nav_item(
@@ -374,7 +389,12 @@ pub fn render_page(store: Store) -> View {
             move || mcp::render(store),
         ))
         .child(when(
-            move || store.settings_tab.get() == SettingsTab::Routing,
+            move || {
+                matches!(
+                    store.settings_tab.get(),
+                    SettingsTab::Routing | SettingsTab::Accounts | SettingsTab::Pools
+                )
+            },
             move || routing::render(store),
         ))
         .child(when(
@@ -406,26 +426,32 @@ fn nav_item(
     label: &'static str,
     tab: SettingsTab,
 ) -> View {
-    let item = row()
+    let mut item = row()
         .h(px(28.0))
         .px(px(8.0))
         .rounded(px(R_SM))
         .cursor_pointer()
         .bg(move || {
             if store.settings_tab.get() == tab {
-                ink::select()
+                ink::accent_wash()
             } else {
                 ink::clear()
             }
         })
-        .hover(|s| s.bg(ink::hover()))
-        .child(text(label).text_size(px(ts::BODY)).text_color(move || {
-            if store.settings_tab.get() == tab {
-                ink::text()
-            } else {
-                ink::muted()
-            }
-        }));
+        .hover(|s| s.bg(ink::hover()));
+    if matches!(
+        tab,
+        SettingsTab::Routing | SettingsTab::Accounts | SettingsTab::Pools
+    ) {
+        item = item.h(px(32.)).gap(px(8.)).child(routing::symbol(label));
+    }
+    let item = item.child(body(label).text_color(move || {
+        if store.settings_tab.get() == tab {
+            ink::accent()
+        } else {
+            ink::text()
+        }
+    }));
     if let Some(t) = tabs {
         t.bind_trigger(item, key, label)
     } else {

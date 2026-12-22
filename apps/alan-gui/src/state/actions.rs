@@ -372,7 +372,9 @@ impl Store {
         self.open_tile(crate::desktop::Target::Settings, false);
         match tab {
             SettingsTab::Mcp | SettingsTab::Skills => self.refresh_packages(),
-            SettingsTab::Routing => self.refresh_routing(),
+            SettingsTab::Routing | SettingsTab::Accounts | SettingsTab::Pools => {
+                self.refresh_routing()
+            }
             SettingsTab::Memory => self.refresh_memory("all".into(), String::new()),
             SettingsTab::General | SettingsTab::Integrations => {}
         }
