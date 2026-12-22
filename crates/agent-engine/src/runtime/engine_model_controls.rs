@@ -104,7 +104,20 @@ impl RuntimeSubmissionQueues {
         {
             authority.refresh_callable_catalog(confirmed).await;
         }
-        let admitted = if let Some(authority) = &bindings.authority {
+        let (selection, submission_effort) = environment.submission_controls(&input.id);
+        let admitted = if let Some(model) = selection {
+            // Capture an immutable operation view. Never install or persist a Root selection.
+            if !environment.has_default_generation_role() {
+                return Err(NoConfirmedCallable.into());
+            }
+            let authority = bindings.authority.as_ref().ok_or(NoConfirmedCallable)?;
+            Some(
+                authority
+                    .capture(Some(&model))
+                    .await
+                    .context(NoConfirmedCallable)?,
+            )
+        } else if let Some(authority) = &bindings.authority {
             authority
                 .capture_admitted(bindings.confirmed.as_ref())
                 .await?
@@ -112,7 +125,6 @@ impl RuntimeSubmissionQueues {
             bindings.confirmed.clone()
         };
         let callable = admitted.ok_or(NoConfirmedCallable)?;
-        let submission_effort = environment.submission_reasoning_effort(&input.id);
         let binding = bindings.resolve_with_effort(&callable, input, submission_effort)?;
         bindings.captured.insert(input.id.clone(), callable);
         self.outer_queue

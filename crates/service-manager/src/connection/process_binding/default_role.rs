@@ -227,10 +227,16 @@ impl ProcessConnection {
         if &current.identity == identity {
             return Ok(current);
         }
-        ensure!(
-            current.identity.provider != "pool",
-            "admitted generation pool is unavailable"
-        );
+        if identity.provider == "pool" {
+            let pool = self
+                .capture_role_selection(&format!("pools/{}", identity.profile))
+                .await?;
+            ensure!(
+                &pool.identity == identity,
+                "admitted generation pool is unavailable"
+            );
+            return Ok(pool);
+        }
         let expected = identity
             .revision
             .strip_prefix("default-account:")

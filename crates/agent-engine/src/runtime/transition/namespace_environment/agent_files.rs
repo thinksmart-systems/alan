@@ -67,10 +67,11 @@ impl NamespaceAgentFiles {
         &self,
         submission_id: &str,
     ) -> Option<alan_agent_protocol::ReasoningEffort> {
-        self.submission_reasoning_efforts
+        self.submission_controls
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(submission_id)
+            .and_then(|(_, effort)| effort)
     }
     fn client(&self) -> NamespaceClient {
         NamespaceClient::new(self.root.clone())
@@ -108,11 +109,14 @@ impl NamespaceAgentFiles {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .insert(record.submission_id.clone(), schema);
             }
-            if let Some(effort) = record.reasoning_effort {
-                self.submission_reasoning_efforts
+            if record.model_selection.is_some() || record.reasoning_effort.is_some() {
+                self.submission_controls
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(record.submission_id.clone(), effort);
+                    .insert(
+                        record.submission_id.clone(),
+                        (record.model_selection, record.reasoning_effort),
+                    );
             }
             let text_part = (!record.body.trim().is_empty() || record.parts.is_empty())
                 .then(|| ContentPart::text(record.body));
