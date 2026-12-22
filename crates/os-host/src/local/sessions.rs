@@ -133,11 +133,11 @@ async fn open_session_inner(
     request: OpenSessionRequest,
 ) -> Result<OpenedSession> {
     let mut options = SessionLaunchOptions::default();
-    let mut process_override = None;
+    let mut process = base_process_config.clone();
+    // Independent scoped sessions must not inherit the Root Agent's project ledger/inbox context.
+    process.set_project_startup_context(None);
     if let Some(trust_posture) = request.trust_posture {
-        let mut process = base_process_config.clone();
         process.trust_posture = trust_posture;
-        process_override = Some(process);
     }
     if let Some(cwd) = request.cwd {
         options = options.with_cwd(cwd);
@@ -148,13 +148,10 @@ async fn open_session_inner(
     if let Some(ephemeral_rollout) = request.ephemeral_rollout {
         options = options.with_ephemeral_rollout(ephemeral_rollout);
         if ephemeral_rollout {
-            let process = process_override.get_or_insert_with(|| base_process_config.clone());
             process.set_ephemeral_context(true);
         }
     }
-    if let Some(process) = process_override {
-        options = options.with_process(process);
-    }
+    options = options.with_process(process);
 
     // Validate all requested host mount directories (and saved grant records) before spawning.
     let mut canonical_mounts = Vec::with_capacity(request.host_mounts.len());

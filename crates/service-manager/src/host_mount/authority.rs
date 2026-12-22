@@ -43,7 +43,7 @@ impl HostMountService {
             .map(|(ns, _)| ns.clone())
             .with_context(|| format!("unknown Process {pid:?}"))?;
         ensure!(
-            !state.grants.contains_key(&id) && !state.requests.contains_key(&id),
+            !state.requests.contains_key(&id),
             "duplicate Host Mount id `{id}`"
         );
         ensure!(
@@ -61,31 +61,53 @@ impl HostMountService {
             "Host Mount namespace path overlaps an active Process projection"
         );
 
-        let record = HostMountGrantRecord {
-            id: id.clone(),
-            label,
-            namespace_path: namespace_path.clone(),
-            access,
-            provenance: provenance.into(),
-            active: true,
+        let record = if let Some(existing) = state.grants.get_mut(&id) {
+            ensure!(
+                existing.public.active
+                    && existing.public.namespace_path == namespace_path
+                    && existing.public.access == access,
+                "duplicate Host Mount id `{id}`"
+            );
+            namespace.replace_mount(
+                &namespace_path,
+                existing.export.file_tree(),
+                access.kernel(),
+            );
+            existing.projections.push(Projection {
+                pid,
+                namespace,
+                namespace_path,
+                access,
+            });
+            existing.public.clone()
+        } else {
+            let record = HostMountGrantRecord {
+                id: id.clone(),
+                label,
+                namespace_path: namespace_path.clone(),
+                access,
+                provenance: provenance.into(),
+                active: true,
+            };
+            namespace.replace_mount(&namespace_path, export.file_tree(), access.kernel());
+            state.grants.insert(
+                id.clone(),
+                Grant {
+                    history_id: uuid::Uuid::new_v4(),
+                    public: record.clone(),
+                    owner: pid,
+                    export,
+                    projections: vec![Projection {
+                        pid,
+                        namespace,
+                        namespace_path,
+                        access,
+                    }],
+                    git_push_scopes,
+                },
+            );
+            record
         };
-        namespace.replace_mount(&namespace_path, export.file_tree(), access.kernel());
-        state.grants.insert(
-            id.clone(),
-            Grant {
-                history_id: uuid::Uuid::new_v4(),
-                public: record.clone(),
-                owner: pid,
-                export,
-                projections: vec![Projection {
-                    pid,
-                    namespace,
-                    namespace_path,
-                    access,
-                }],
-                git_push_scopes,
-            },
-        );
         audit(
             &mut state,
             "grant_direct",
