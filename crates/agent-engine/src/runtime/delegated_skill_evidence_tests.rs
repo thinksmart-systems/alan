@@ -27,9 +27,24 @@ async fn redaction_expansion_preserves_delegated_output_reference_and_child_path
 
     assert!(result.output_text.chars().count() <= MAX_DELEGATED_RESULT_OUTPUT_INLINE_CHARS);
     let agent_files = state.agent_files();
-    let output_ref = persist_delegated_child_evidence(&agent_files, &request, &result, None)
+    let id = crate::runtime::subagent_tool::allocate_running_subagent_action(
+        &agent_files,
+        "delegate:repo-review",
+        &request.skill_id,
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let status = format!("/agent/1/actions/{id}/status");
+    assert_eq!(read_shell_utf8(&shell, &status).await, "running");
+    let output_ref = persist_delegated_child_evidence(&agent_files, &request, &result, Some(&id))
         .await
         .expect("redaction-expanded child output should retain a reference");
+    assert_eq!(read_shell_utf8(&shell, &status).await, "completed");
+    assert_eq!(output_ref.path, format!("/agent/1/actions/{id}/output"));
     let delegated = result.delegated_result(Some(output_ref.clone()));
     assert!(delegated.output_text.is_none());
     assert_eq!(delegated.output_ref.as_ref(), Some(&output_ref));

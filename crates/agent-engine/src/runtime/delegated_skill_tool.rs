@@ -207,6 +207,7 @@ where
     E: FnMut(Event) -> F,
     F: std::future::Future<Output = ()>,
 {
+    let parent = runtime.agent_files.clone();
     handle_invoke_delegated_skill_with_spawn(
         runtime,
         tool_call,
@@ -214,9 +215,9 @@ where
         cancel,
         task_cancel,
         emit,
-        |runtime, spec, cancel, resume| {
+        move |runtime, spec, cancel, resume, skill_id, action_id| {
             Box::pin(spawn_and_join_delegated_child(
-                runtime, spec, cancel, resume,
+                runtime, spec, cancel, resume, parent, skill_id, action_id,
             ))
         },
     )
@@ -240,6 +241,8 @@ where
         SpawnSpec,
         &'a CancellationToken,
         Option<crate::agent_machine::pending_resume::ResumeTarget>,
+        &'a str,
+        &'a mut Option<String>,
     ) -> Pin<
         Box<dyn std::future::Future<Output = Result<ChildRuntimeResult>> + Send + 'a>,
     >,
@@ -340,21 +343,20 @@ where
         Ok(spec) => {
             let persisted_request = request
                 .with_effective_launch_inputs(spec.launch.cwd.clone(), spec.launch.timeout_secs);
-            let tool = format!("delegate:{}", request.skill_id);
-            let action_id = super::subagent_tool::allocate_running_subagent_action(
-                &runtime.agent_files,
-                &tool,
-                &request.skill_id,
-                None,
-                None,
-                false,
-            )
-            .await?;
+            let mut action_id = None;
             let child_result = if cancel.is_cancelled() {
                 Ok(ChildRuntimeResult::cancelled_before_launch())
             } else {
                 let child_runtime = runtime.child_launch_runtime(&spec);
-                spawn_child(child_runtime, spec, cancel, resume.clone()).await
+                spawn_child(
+                    child_runtime,
+                    spec,
+                    cancel,
+                    resume.clone(),
+                    &request.skill_id,
+                    &mut action_id,
+                )
+                .await
             };
             match child_result {
                 Ok(mut child_result) => {
@@ -465,8 +467,11 @@ where
                 }
                 Err(err) => {
                     if let Some(id) = action_id {
-                        let failed = super::transition::NamespaceActionRecord::new(tool, "failed")
-                            .with_approval("not_required");
+                        let failed = super::transition::NamespaceActionRecord::new(
+                            format!("delegate:{}", request.skill_id),
+                            "failed",
+                        )
+                        .with_approval("not_required");
                         let _ = runtime.agent_files.finish_action(&id, failed).await;
                     }
                     if task_cancel.is_cancelled()
@@ -558,6 +563,9 @@ pub(super) async fn spawn_and_join_delegated_child(
     spec: SpawnSpec,
     cancel: &CancellationToken,
     resume: Option<crate::agent_machine::pending_resume::ResumeTarget>,
+    parent: super::transition::NamespaceAgentFiles,
+    skill_id: &str,
+    action_id: &mut Option<String>,
 ) -> Result<ChildRuntimeResult> {
     if cancel.is_cancelled() {
         return Ok(ChildRuntimeResult::cancelled_before_launch());
@@ -565,6 +573,16 @@ pub(super) async fn spawn_and_join_delegated_child(
 
     let controller =
         spawn_child_runtime_cancellable(runtime, spec, cancel, resume.as_ref()).await?;
+    // A rejection before this point has no child and must not create an Action.
+    *action_id = super::subagent_tool::allocate_running_subagent_action(
+        &parent,
+        &format!("delegate:{skill_id}"),
+        skill_id,
+        None,
+        None,
+        false,
+    )
+    .await?;
     controller.join_until_cancelled(cancel).await
 }
 
