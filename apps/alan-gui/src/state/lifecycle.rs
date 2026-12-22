@@ -38,45 +38,15 @@ impl Store {
         })
     }
 
-    /// Attach to an already-live canonical instance as a non-owning client, or
-    /// boot the single canonical `alan host serve` child owned by `Alan.app`.
-    pub fn attach_or_host_canonical(&self) {
+    /// Attach to an already-live canonical `alan9` instance as a non-owning client.
+    /// Never spawns a host automatically; host creation requires an explicit user action.
+    pub fn attach_canonical_if_live(&self) {
         if self.quitting.get_untracked() || self.canonical_instance().is_some() {
             return;
         }
         if let Ok(candidate) = crate::discovery::inspect_canonical() {
             self.attach(candidate);
-            return;
         }
-        let posture = self.default_posture.get_untracked();
-        let store = *self;
-        spawn_detached(async move {
-            let booted = blocking(move || -> anyhow::Result<Result<ManagedHost, Candidate>> {
-                match ManagedHost::spawn_canonical(posture) {
-                    Ok(host) => Ok(Ok(host)),
-                    Err(err) => match crate::discovery::inspect_canonical() {
-                        Ok(candidate) => Ok(Err(candidate)),
-                        Err(_) => Err(err),
-                    },
-                }
-            })
-            .await;
-            match booted {
-                Ok(Ok(Ok(host))) => {
-                    store.attach_canonical_owned(host, false);
-                }
-                Ok(Ok(Err(candidate))) => {
-                    store.attach(candidate);
-                }
-                Ok(Err(err)) => {
-                    tracing::warn!(error = %err, "canonical host auto-start failed");
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "canonical host auto-start task failed");
-                }
-            }
-            store.finish_shutdown();
-        });
     }
 
     /// Open a project as an isolated Workstream / Agent Process inside the single canonical host.
@@ -211,25 +181,32 @@ impl Store {
                     {
                         store.attach(candidate);
                     }
+                    if mode != LaunchMode::Ephemeral {
+                        store.scoped_workstreams.with(|list| {
+                            if !list
+                                .iter()
+                                .any(|(b, a, _, _)| b == &boot_id && a == &agent_path)
+                            {
+                                list.push((
+                                    boot_id.clone(),
+                                    agent_path.clone(),
+                                    project_dir.clone(),
+                                    posture.to_wire().to_string(),
+                                ));
+                            }
+                        });
+                    }
                     if focus {
                         store.focus_agent(&boot_id, agent_path.clone());
                     }
                     if !inputs.is_empty() {
                         for (body, steer, extra) in inputs {
-                            store.send(if !steer && extra.is_empty() {
-                                Intent::FirstInput {
-                                    key: boot_id.clone(),
-                                    agent: agent_path.clone(),
-                                    body,
-                                }
-                            } else {
-                                Intent::Submit {
-                                    key: boot_id.clone(),
-                                    agent: agent_path.clone(),
-                                    body,
-                                    steer,
-                                    mounts: extra,
-                                }
+                            store.send(Intent::Submit {
+                                key: boot_id.clone(),
+                                agent: agent_path.clone(),
+                                body,
+                                steer,
+                                mounts: extra,
                             });
                         }
                     }

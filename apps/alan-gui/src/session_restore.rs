@@ -21,7 +21,7 @@ use crate::session_snapshot::{
     RestoreSlot, RestoreSlotMeta, SessionSnapshot, clear_snapshot, finalize_shutdown,
     load_snapshot, save_snapshot,
 };
-use crate::state::{Instance, StageTab, Store, same_dir, spawn_detached};
+use crate::state::{Instance, Store, same_dir, spawn_detached};
 use crate::worker::{Intent, Key};
 
 const MAX_CONCURRENT_RESTORES: usize = 2;
@@ -49,6 +49,10 @@ pub(crate) struct RestoreSlotState {
     pub status: RestoreSlotStatus,
 }
 
+#[allow(
+    dead_code,
+    reason = "retained for session restore UI banners once canonical rollout resume is wired"
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RestoreNotice {
     InterruptedWhileRunning,
@@ -71,6 +75,10 @@ impl RestoreNotice {
         }
     }
 
+    #[allow(
+        dead_code,
+        reason = "retained for session restore UI banners once canonical rollout resume is wired"
+    )]
     pub(crate) fn from_slot(slot: &RestoreSlot) -> Option<Self> {
         if !slot.meta.shutdown_verified {
             Some(Self::ShutdownUnverified)
@@ -200,6 +208,53 @@ impl Store {
                 draft_text,
             });
             boot_to_slot.insert(boot, slot_id);
+        }
+
+        // Snapshot non-ephemeral scoped Workstreams opened inside the shared canonical host.
+        let scoped = self.scoped_workstreams.with(|list| list.clone());
+        for (boot, agent_path, project_dir, ws_posture) in scoped {
+            let Some(inst) = instances.iter().find(|i| i.key() == boot) else {
+                continue;
+            };
+            let slot_id = format!("slot-{}", slots.len());
+            if focused_boot.as_deref() == Some(boot.as_str()) && inst.agent_path() == agent_path {
+                focused_slot = Some(slot_id.clone());
+            }
+            let project_key = projects
+                .iter()
+                .find(|p| same_dir(&p.canonical_root_path, &project_dir))
+                .map(|p| p.project_key.clone());
+            let work = inst.work();
+            let (draft_text, stage_tab) =
+                self.draft_and_stage_for_root(&boot, &agent_path, &active_stage);
+            let posture = Posture::from_wire(&ws_posture)
+                .unwrap_or(Posture::Governed)
+                .to_wire()
+                .to_string();
+            let rollout_id = if inst.agent_path() == agent_path {
+                inst.snap
+                    .history
+                    .as_ref()
+                    .and_then(|h| h.current_rollout_id.clone())
+            } else {
+                None
+            };
+            slots.push(RestoreSlot {
+                id: slot_id.clone(),
+                meta: RestoreSlotMeta {
+                    project_key,
+                    project_dir,
+                    rollout_id,
+                    posture,
+                    grant_ids: Vec::new(),
+                    stage_tab,
+                    was_running: work.running > 0,
+                    had_pending_requests: work.waiting > 0,
+                    shutdown_verified: false,
+                },
+                draft_text,
+            });
+            boot_to_slot.entry(boot).or_insert(slot_id);
         }
 
         // Preserve any unresolved (failed or still-restoring) slots so their
@@ -453,12 +508,7 @@ impl Store {
         true
     }
 
-    async fn restore_one_slot(
-        &self,
-        mut slot: RestoreSlot,
-        is_focused: bool,
-        clean_shutdown: bool,
-    ) {
+    async fn restore_one_slot(&self, slot: RestoreSlot, _is_focused: bool, _clean_shutdown: bool) {
         if self.quitting.get_untracked() {
             return;
         }
@@ -480,145 +530,23 @@ impl Store {
             );
             return;
         }
-        let Some(rollout_id) = slot
+        let message = match slot
             .meta
             .rollout_id
             .as_deref()
             .map(str::trim)
             .filter(|id| !id.is_empty())
-            .map(str::to_string)
-        else {
-            self.mark_restore_failed(
-                &slot_id,
-                "Saved rollout ID was unavailable before quit. Start Fresh to open a new session."
-                    .into(),
-                true,
-            );
-            return;
-        };
-        let dir = slot.meta.project_dir.clone();
-        let posture = Posture::from_wire(&slot.meta.posture).unwrap_or(Posture::Governed);
-        let grants = slot.meta.grant_ids.clone();
-        let seed_rollout_id = rollout_id.clone();
-        let seed_grants = grants.clone();
-        let existing_canonical = self.canonical_instance().map(|i| i.candidate);
-
-        let booted = blocking(
-            move || -> anyhow::Result<(Option<ManagedHost>, crate::discovery::Candidate, String)> {
-                let (owned_host, candidate) = if let Some(cand) = existing_canonical {
-                    (None, cand)
-                } else if let Ok(cand) = crate::discovery::inspect_canonical() {
-                    (None, cand)
-                } else {
-                    match ManagedHost::spawn_canonical(posture) {
-                        Ok(host) => {
-                            let cand = host.candidate.clone();
-                            (Some(host), cand)
-                        }
-                        Err(err) => {
-                            let cand = crate::discovery::inspect_canonical().map_err(|_| err)?;
-                            (None, cand)
-                        }
-                    }
-                };
-                let opened = match crate::client::open_session_sync(
-                    &candidate,
-                    &dir,
-                    LaunchMode::Fresh,
-                    posture,
-                    &[],
-                ) {
-                    Ok(opened) => opened,
-                    Err(err) => {
-                        if owned_host.is_some() {
-                            let _ = crate::host_runner::shutdown_all(vec![], owned_host);
-                        }
-                        return Err(err);
-                    }
-                };
-                Ok((owned_host, candidate, opened.agent_path))
-            },
-        )
-        .await;
-
-        if self.quitting.get_untracked()
-            || !self
-                .restore_slots
-                .with_untracked(|m| m.contains_key(&slot_id))
         {
-            if let Ok(Ok((Some(host), _, _))) = booted {
-                self.drain_resources(vec![], Some(host));
-                self.finish_shutdown();
+            Some(rollout_id) => format!(
+                "Rollout `{rollout_id}` cannot be resumed inside the shared canonical host yet. Start Fresh to open a new Workstream in this project."
+            ),
+            None => {
+                "Saved rollout ID was unavailable before quit. Start Fresh to open a new session."
+                    .into()
             }
-            return;
-        }
-
-        match booted {
-            Ok(Ok((owned_host, candidate, seed_root_agent))) => {
-                let boot_id = candidate.status.boot_id.clone();
-                if !clean_shutdown {
-                    slot.meta.shutdown_verified = false;
-                }
-                let notice = RestoreNotice::from_slot(&slot);
-                let draft_text = slot.draft_text.clone();
-                let stage_tab = StageTab::from_wire(&slot.meta.stage_tab).unwrap_or_default();
-
-                self.restore_slots.update(|m| {
-                    m.remove(&slot_id);
-                });
-                if let Some(n) = notice {
-                    self.restore_notices.update(|m| {
-                        m.insert(boot_id.clone(), n);
-                    });
-                }
-                let target = Target::Agent(boot_id.clone(), seed_root_agent.clone());
-                self.desktop.rebind(Target::RestoringSlot(slot_id), &target);
-                if let Some(host) = owned_host {
-                    self.attach_canonical_owned(host, is_focused);
-                } else if !self
-                    .instances
-                    .with_untracked(|list| list.iter().any(|i| i.key() == boot_id))
-                {
-                    self.attach(candidate);
-                }
-                if is_focused {
-                    self.focus_agent(&boot_id, seed_root_agent.clone());
-                }
-                // Seed continuity and root identity on the attaching instance until
-                // the first live snapshot arrives so an immediate Quit (including
-                // between `Update::Live` and `Update::Snapshot`, or before
-                // `saved_grants` finishes loading) preserves `rollout_id`,
-                // `grant_ids`, and the root draft without misattributing child drafts.
-                self.quit_snapshot_slots.with(|t| {
-                    t.seeded_grants.insert(boot_id.clone(), seed_grants.clone());
-                });
-                self.instances.update(|list| {
-                    if let Some(inst) = list.iter_mut().find(|i| i.key() == boot_id) {
-                        if inst.snap.root_agent.is_empty() && !seed_root_agent.is_empty() {
-                            inst.snap.root_agent = seed_root_agent;
-                        }
-                        if inst.snap.history.is_none() {
-                            inst.snap.history = Some(crate::session_snapshot::HistoryContinuity {
-                                current_rollout_id: Some(seed_rollout_id),
-                                ephemeral: false,
-                                grant_ids: seed_grants,
-                            });
-                        }
-                    }
-                });
-                if !draft_text.is_empty() {
-                    self.restore_draft(target.clone(), draft_text, vec![]);
-                }
-                self.set_target_stage(target, stage_tab);
-                self.refresh_projects();
-            }
-            Ok(Err(err)) => {
-                self.mark_restore_failed(&slot_id, format!("{err:#}"), true);
-            }
-            Err(err) => {
-                self.mark_restore_failed(&slot_id, format!("{err}"), true);
-            }
-        }
+        };
+        // Fail closed rather than opening a fresh session and pretending the rollout restored.
+        self.mark_restore_failed(&slot_id, message, true);
     }
 
     fn mark_restore_failed(&self, slot_id: &str, message: String, dir_exists: bool) {
