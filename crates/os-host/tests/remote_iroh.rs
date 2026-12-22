@@ -1,6 +1,11 @@
 //! Automated integration tests for Iroh `aP` transport, zero-account pairing,
 //! fail-closed rejection, lease reattachment, relay config, and immediate revocation
 //! backed directly by `alan_service_manager::RemoteAccessService`.
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test fixtures fail fast"
+)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -14,7 +19,7 @@ use alan_kernel::{
 use alan_service_manager::{REMOTE_ACCESS_EXECUTABLE, RemoteAccessConfig, RemoteAccessService};
 use alan_shell::Shell;
 
-use super::{
+use alan_os_host::remote_iroh::{
     IrohRelayConfig, IrohRemoteClient, IrohRemoteServer, IrohTransportConfig, PairingToken,
     RemoteHostOffline, RemoteHostStore, SleepAssertionGuard, SleepAssertionStatus,
 };
@@ -134,7 +139,7 @@ fn peer_store_serializes_concurrent_revoke_and_touch_without_restoring_revoked_p
     let store = RemoteHostStore::from_root(dir.path().join("remote")).expect("store");
     let peer_id = iroh::SecretKey::generate().public().to_string();
     store
-        .upsert_peer(super::PairedPeerRecord {
+        .upsert_peer(alan_os_host::remote_iroh::PairedPeerRecord {
             peer_id: peer_id.clone(),
             device_label: "air".to_string(),
             relay_url: None,

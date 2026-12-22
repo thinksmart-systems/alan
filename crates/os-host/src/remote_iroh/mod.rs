@@ -9,9 +9,6 @@ pub mod sleep_guard;
 pub mod store;
 pub mod transport;
 
-#[cfg(test)]
-mod tests;
-
 use anyhow::{Context, Result};
 use iroh::{RelayMode, RelayUrl};
 
