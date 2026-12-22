@@ -49,7 +49,8 @@ pub use alan_agent_protocol::{
 pub use alan_llm::MockLlmProvider;
 pub use alan_llm::SharedLlmProvider;
 pub use config::{
-    Config, ConfigSourceKind, LlmProvider, LoadedConfig, PartialStreamRecoveryMode, StreamingMode,
+    Config, ConfigSourceKind, LlmProvider, LoadedConfig, MemoryConfig, MemoryRoutingMode,
+    PartialStreamRecoveryMode, StreamingMode,
 };
 pub use evidence::redact_secret_tokens;
 pub use file_tree::ProcessFileTree;

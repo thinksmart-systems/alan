@@ -944,3 +944,7 @@ mod tests {
 #[cfg(test)]
 #[path = "boot/live_credential_tests.rs"]
 mod live_credential_tests;
+
+#[cfg(test)]
+#[path = "boot/memory_routing_live_eval.rs"]
+mod memory_routing_live_eval;

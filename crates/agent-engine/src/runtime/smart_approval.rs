@@ -29,8 +29,8 @@ use super::{
 };
 
 mod rubric;
-pub(crate) mod tier2_fallback;
 
+use super::system1::{DecisionAttempt, remaining_duration, try_decision_with_tier2};
 #[cfg(test)]
 pub(crate) use rubric::{
     ActionRiskProfile, RUBRIC_Q_INTENT_ALIGNED, RUBRIC_Q_PROMPT_INJECTION_SIGNAL,
@@ -41,7 +41,6 @@ pub(crate) use rubric::{
     RubricAssessment, RubricContext, SmartRubricDecision, aggregate_rubric, build_rubric_request,
     classify_action_risk, uncalibrated_requires_human_review,
 };
-use tier2_fallback::{DecisionAttempt, remaining_duration, try_decision_with_tier2};
 
 pub(crate) const SMART_APPROVAL_ROLLOUT_EVENT: &str = "smart_approval_decision";
 

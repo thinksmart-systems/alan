@@ -191,12 +191,25 @@ where
             .default_cwd()
             .map(|p| p.to_string_lossy().into_owned());
         let memory_bootstrap_section = state.prompt_cache.current_memory_bootstrap_section();
-        crate::runtime::memory_recall::build_turn_recall_bundle_for_turn(
-            state.core_config.memory.store_dir.as_deref(),
-            user_input_for_skills.as_deref(),
-            project_cwd.as_deref(),
-            memory_bootstrap_section.as_deref(),
-        )
+        let system1_connection = state.tool_authorization().system1_decision_connection();
+        let (recall_bundle, recall_rollout_event) =
+            crate::runtime::memory_recall::system1_routing::resolve_turn_recall_bundle(
+                &state.core_config.memory,
+                user_input_for_skills.as_deref(),
+                state.machine.messages(),
+                project_cwd.as_deref(),
+                memory_bootstrap_section.as_deref(),
+                Some(&system1_connection),
+                cancel,
+            )
+            .await;
+        if let Some(payload) = recall_rollout_event {
+            state.machine.record_event(
+                crate::runtime::memory_recall::system1_routing::MEMORY_RECALL_DECISION_ROLLOUT_EVENT,
+                payload,
+            );
+        }
+        recall_bundle
     } else {
         None
     };

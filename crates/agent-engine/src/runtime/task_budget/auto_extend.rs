@@ -23,10 +23,8 @@ use tokio_util::sync::CancellationToken;
 use crate::agent_machine::task_budget::{Exhausted, Extension, Phase, Snapshot};
 use crate::policy::TrustPosture;
 use crate::runtime::guardian::build_transcript;
-use crate::runtime::smart_approval::{
-    map_calibration, publish_system1_snapshot,
-    tier2_fallback::{DecisionAttempt, try_decision_with_tier2},
-};
+use crate::runtime::smart_approval::{map_calibration, publish_system1_snapshot};
+use crate::runtime::system1::{DecisionAttempt, try_decision_with_tier2};
 use crate::runtime::transition::{DecisionProvenance, RuntimeLoopState};
 
 /// Maximum number of automatic budget extensions permitted per task under `ConfinedSmart`.

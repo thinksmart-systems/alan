@@ -464,7 +464,7 @@ fn push_cjk_needles(cjk: &mut Vec<char>, needles: &mut Vec<String>) {
     }
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
+pub(super) fn truncate_chars(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_string();
     }

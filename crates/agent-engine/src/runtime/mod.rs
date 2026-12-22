@@ -41,6 +41,7 @@ mod smart_approval;
 mod steering_queue;
 mod subagent_tool;
 mod submission_handlers;
+pub(crate) mod system1;
 mod task_budget;
 #[cfg(test)]
 pub(crate) mod test_host_mount;
