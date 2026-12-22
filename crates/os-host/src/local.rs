@@ -103,7 +103,7 @@ struct LocalResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pair_token: Option<crate::remote_iroh::PairingToken>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    revocation: Option<crate::remote_iroh::RemoteRevocationReport>,
+    revocation: Option<alan_service_manager::RevocationReport>,
     error: Option<String>,
 }
 

@@ -4,7 +4,6 @@
 //! This module implements ADR-0028 D11 and ADR-0072 M2 while keeping
 //! `alan-kernel` and `alan-ap` completely free of `iroh` dependencies.
 
-pub mod backend;
 pub mod pairing;
 pub mod sleep_guard;
 pub mod store;
@@ -116,10 +115,10 @@ pub fn default_device_label() -> String {
     "alan-mac".to_string()
 }
 
-pub use backend::{
-    RemoteAccessBackend, RemoteBootstrapRequest, RemoteHandoffReceipt, RemoteLeaseMetadata,
-    RemoteLeaseStatus, RemoteNamespaceAttachment, RemotePeerProvenance, RemoteRevocationReport,
-    RemoteRevocationSignal, RemoteTransportRevocationHook, ServiceRemoteAccessBackend,
+pub use alan_service_manager::{
+    RemoteAccessService, RemoteBootstrapRequest, RemoteHandoffReceipt, RemoteLeaseMetadata,
+    RemoteLeaseStatus, RemoteNamespaceAttachment, RemotePeerProvenance, RemoteRevocationSignal,
+    RemoteTransportRevocationHook, RevocationReport,
 };
 pub use pairing::{PairRequest, PairResponse, PairingToken, PendingPairingRegistry};
 pub use sleep_guard::{SleepAssertionGuard, SleepAssertionStatus};

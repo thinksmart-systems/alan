@@ -281,17 +281,17 @@ async fn live_host_iroh_remote_access_full_lifecycle_and_transitive_revocation()
         .expect("revocation report present");
     assert_eq!(report.revoked_leases, vec![lease_id]);
     assert!(
-        report.terminated_pids.contains(&entry_pid.as_u64()),
+        report.terminated_pids.contains(&entry_pid),
         "entry_pid must be terminated on revoke: {:?}",
         report.terminated_pids
     );
     assert!(
-        report.terminated_pids.contains(&child_pid.as_u64()),
+        report.terminated_pids.contains(&child_pid),
         "child_pid must be terminated on revoke: {:?}",
         report.terminated_pids
     );
     assert!(
-        report.terminated_pids.contains(&grandchild_pid.as_u64()),
+        report.terminated_pids.contains(&grandchild_pid),
         "grandchild_pid must be terminated on revoke: {:?}",
         report.terminated_pids
     );

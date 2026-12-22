@@ -6,13 +6,21 @@
 //! `/mnt/remote` provenance mounts, and immediate lineage termination on peer
 //! revocation or lease expiry.
 
+mod agent_guard;
 mod context_fs;
 mod file_server;
 #[cfg(test)]
 mod tests;
+mod types;
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+pub use types::{
+    RemoteAccessConfig, RemoteBootstrapRequest, RemoteHandoffReceipt, RemoteLeaseMetadata,
+    RemoteLeaseStatus, RemoteNamespaceAttachment, RemotePeerProvenance, RemoteRevocationSignal,
+    RemoteTransportRevocationHook, RevocationReport,
+};
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use alan_agentfs::{AgentActorView, AgentRootFs};
@@ -23,7 +31,6 @@ use alan_ap::{
 use alan_kernel::{Access, Credentials, LiveNamespace, MountFs, Pid, ProcFs, ProcessRunner};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncWrite};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
@@ -31,6 +38,7 @@ use tokio::time::Instant;
 
 use crate::{process_runner::SystemProcessRunner, process_spawn::spawn_process};
 
+use agent_guard::{LeaseTrackedAgentView, cancel_touched_agents};
 use context_fs::{RemoteContextFs, RemoteContextSnapshot};
 use file_server::RemoteBootstrapFileServer;
 
@@ -38,156 +46,6 @@ use file_server::RemoteBootstrapFileServer;
 pub const REMOTE_ACCESS_EXECUTABLE: &str = "/bin/remote-access-service";
 
 const SHELL_EXECUTABLE: &str = "/bin/alan-shell";
-const DEFAULT_USER: &str = "alan";
-const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(300);
-const MIN_LEASE_TTL: Duration = Duration::from_secs(1);
-const MAX_LEASE_TTL: Duration = Duration::from_secs(86_400);
-
-/// Verified remote peer identity and transport provenance supplied by the
-/// authenticated byte transport (for example, Iroh TLS 1.3 Ed25519 `NodeId`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemotePeerProvenance {
-    pub peer_id: String,
-    pub device_label: String,
-    pub transport_path: String,
-}
-
-/// Optional request document written to `new/<id>/request` before handoff.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemoteBootstrapRequest {
-    /// Requested lease TTL in seconds (clamped to configured service bounds).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lease_ttl_secs: Option<u64>,
-    /// Optional target user credential name (defaults to the host user).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user: Option<String>,
-}
-
-/// One-shot handoff receipt returned by reading `new/<id>/handoff`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemoteHandoffReceipt {
-    pub bootstrap_id: String,
-    pub lease_id: String,
-    pub entry_pid: u64,
-    pub peer_id: String,
-    pub lease_expires_at: String,
-}
-
-/// Lifecycle state of a Remote Attachment Lease.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RemoteLeaseStatus {
-    Active,
-    Detached,
-    Expired,
-    Revoked,
-}
-
-impl RemoteLeaseStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Detached => "detached",
-            Self::Expired => "expired",
-            Self::Revoked => "revoked",
-        }
-    }
-
-    fn is_reattachable(self) -> bool {
-        matches!(self, Self::Active | Self::Detached)
-    }
-}
-
-/// Neutral lease metadata exposed under `leases/<lease_id>/`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemoteLeaseMetadata {
-    pub lease_id: String,
-    pub entry_pid: u64,
-    pub peer_id: String,
-    pub device_label: String,
-    pub transport_path: String,
-    pub status: RemoteLeaseStatus,
-    pub expires_at: String,
-}
-
-/// Cheaply cloneable cancellation signal fired immediately when a lease expires
-/// or its peer is revoked.
-#[derive(Clone, Debug)]
-pub struct RemoteRevocationSignal {
-    rx: watch::Receiver<bool>,
-}
-
-impl RemoteRevocationSignal {
-    /// Create a revocation signal backed by a `watch::Receiver<bool>`.
-    pub fn new(rx: watch::Receiver<bool>) -> Self {
-        Self { rx }
-    }
-
-    /// Resolves as soon as the lease is revoked or expired.
-    pub async fn cancelled(&mut self) {
-        if *self.rx.borrow() {
-            return;
-        }
-        while self.rx.changed().await.is_ok() {
-            if *self.rx.borrow() {
-                return;
-            }
-        }
-    }
-
-    /// Returns `true` if revocation or lease expiry has already fired.
-    pub fn is_cancelled(&self) -> bool {
-        *self.rx.borrow()
-    }
-}
-
-/// Direct handle to a Remote Entry Process namespace root for a verified peer.
-///
-/// Steady-state `aP` traffic executes directly against `namespace` rather than
-/// proxying through [`RemoteAccessService`], while `revoked` cancels immediately
-/// on peer revocation or lease expiry.
-pub struct RemoteNamespaceAttachment {
-    pub lease_id: String,
-    pub entry_pid: Pid,
-    pub namespace: Arc<MountFs>,
-    pub revoked: RemoteRevocationSignal,
-}
-
-/// Observable summary of a peer revocation or lease expiry sweep.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RevocationReport {
-    pub peer_id: String,
-    pub revoked_leases: Vec<String>,
-    pub terminated_pids: Vec<Pid>,
-    pub cancelled_bootstraps: Vec<String>,
-}
-
-/// Replaceable byte-transport hook invoked when a peer is revoked so the
-/// transport can drop active connections (e.g., Iroh QUIC endpoints) immediately.
-#[async_trait]
-pub trait RemoteTransportRevocationHook: Send + Sync {
-    async fn on_peer_revoked(&self, peer_id: &str);
-}
-
-/// Configurable bounds for [`RemoteAccessService`].
-#[derive(Clone, Debug)]
-pub struct RemoteAccessConfig {
-    pub default_lease_ttl: Duration,
-    pub min_lease_ttl: Duration,
-    pub max_lease_ttl: Duration,
-    pub default_user: String,
-}
-
-impl Default for RemoteAccessConfig {
-    fn default() -> Self {
-        Self {
-            default_lease_ttl: DEFAULT_LEASE_TTL,
-            min_lease_ttl: MIN_LEASE_TTL,
-            max_lease_ttl: MAX_LEASE_TTL,
-            default_user: DEFAULT_USER.to_string(),
-        }
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BootstrapPhase {
@@ -232,6 +90,7 @@ pub(crate) struct LeaseEntry {
     pub(crate) expires_at_utc: DateTime<Utc>,
     pub(crate) namespace: LiveNamespace,
     pub(crate) context_fs: Arc<RemoteContextFs>,
+    pub(crate) touched_agents: Arc<StdMutex<BTreeSet<String>>>,
     pub(crate) revoked_tx: watch::Sender<bool>,
 }
 
@@ -384,25 +243,61 @@ impl RemoteAccessService {
             lease_id: lease.lease_id.clone(),
             entry_pid: lease.entry_pid,
             namespace: Arc::new(MountFs::from_live_namespace(lease.namespace.clone())),
-            revoked: RemoteRevocationSignal {
-                rx: lease.revoked_tx.subscribe(),
-            },
+            revoked: RemoteRevocationSignal::new(lease.revoked_tx.subscribe()),
         })
     }
 
     /// Mark an active lease as detached after transport loss.
-    /// The Remote Entry Process remains alive until lease expiry or revocation.
+    /// The Remote Entry Process remains alive for its bounded TTL survival window.
     pub async fn mark_lease_detached(&self, lease_id: &str) {
+        let now = Instant::now();
+        let now_utc = Utc::now();
         let mut state = self.state.lock().await;
         if let Some(lease) = state.leases.get_mut(lease_id)
             && lease.status == RemoteLeaseStatus::Active
         {
             lease.status = RemoteLeaseStatus::Detached;
+            lease.expires_at_instant = now + lease.ttl;
+            lease.expires_at_utc =
+                now_utc + chrono::Duration::from_std(lease.ttl).unwrap_or_default();
+            lease.context_fs.update(
+                lease.device_label.clone(),
+                lease.transport_path.clone(),
+                lease.expires_at_utc.to_rfc3339(),
+            );
         }
     }
 
-    /// Serve a direct `aP` stream for an attached remote namespace, racing
-    /// [`export_file_server`] against [`RemoteRevocationSignal::cancelled`].
+    async fn renew_active_lease(&self, lease_id: &str) {
+        let now = Instant::now();
+        let now_utc = Utc::now();
+        let mut state = self.state.lock().await;
+        if let Some(lease) = state.leases.get_mut(lease_id)
+            && lease.status == RemoteLeaseStatus::Active
+        {
+            lease.expires_at_instant = now + lease.ttl;
+            lease.expires_at_utc =
+                now_utc + chrono::Duration::from_std(lease.ttl).unwrap_or_default();
+            lease.context_fs.update(
+                lease.device_label.clone(),
+                lease.transport_path.clone(),
+                lease.expires_at_utc.to_rfc3339(),
+            );
+        }
+    }
+
+    async fn lease_ttl(&self, lease_id: &str) -> Option<Duration> {
+        self.state
+            .lock()
+            .await
+            .leases
+            .get(lease_id)
+            .map(|lease| lease.ttl)
+    }
+
+    /// Serve a direct `aP` stream for an attached remote namespace, renewing the
+    /// active lease while connected and racing [`export_file_server`] against
+    /// [`RemoteRevocationSignal::cancelled`].
     ///
     /// Automatically marks the lease detached if the byte stream closes without
     /// revocation.
@@ -417,16 +312,31 @@ impl RemoteAccessService {
         W: AsyncWrite + Unpin,
     {
         let lease_id = attachment.lease_id.clone();
+        let renew_interval = self
+            .lease_ttl(&lease_id)
+            .await
+            .map(|ttl| (ttl / 2).max(Duration::from_millis(10)))
+            .unwrap_or(Duration::from_secs(60));
+        let mut renew_ticker = tokio::time::interval(renew_interval);
+        renew_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        renew_ticker.tick().await;
         let export_fut = export_file_server(attachment.namespace, reader, writer);
         tokio::pin!(export_fut);
-        tokio::select! {
-            biased;
-            () = attachment.revoked.cancelled() => {
-                Err(WireError::Closed)
-            }
-            result = &mut export_fut => {
-                self.mark_lease_detached(&lease_id).await;
-                result
+        loop {
+            tokio::select! {
+                biased;
+                () = attachment.revoked.cancelled() => {
+                    return Err(WireError::Closed);
+                }
+                result = &mut export_fut => {
+                    if !attachment.revoked.is_cancelled() {
+                        self.mark_lease_detached(&lease_id).await;
+                    }
+                    return result;
+                }
+                _ = renew_ticker.tick() => {
+                    self.renew_active_lease(&lease_id).await;
+                }
             }
         }
     }
@@ -435,11 +345,12 @@ impl RemoteAccessService {
     /// leases, signal active streams, invoke the transport revocation hook,
     /// and terminate every Remote Entry Process lineage (root + descendants).
     pub async fn revoke_peer(&self, peer_id: &str) -> RevocationReport {
-        let (cancelled_bootstraps, revoked_leases, pids_to_kill, hook) = {
+        let (cancelled_bootstraps, revoked_leases, pids_to_kill, touched_agents, hook) = {
             let mut state = self.state.lock().await;
             let mut cancelled_bootstraps = Vec::new();
             let mut revoked_leases = Vec::new();
             let mut pids_to_kill = Vec::new();
+            let mut touched_agents = BTreeSet::new();
 
             for (id, bootstrap) in &mut state.bootstraps {
                 if bootstrap.peer.peer_id == peer_id
@@ -463,6 +374,14 @@ impl RemoteAccessService {
                     let _ = lease.revoked_tx.send_replace(true);
                     revoked_leases.push(lease_id.clone());
                     pids_to_kill.push(lease.entry_pid);
+                    touched_agents.extend(
+                        lease
+                            .touched_agents
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .iter()
+                            .cloned(),
+                    );
                 }
             }
 
@@ -470,9 +389,12 @@ impl RemoteAccessService {
                 cancelled_bootstraps,
                 revoked_leases,
                 pids_to_kill,
+                touched_agents.into_iter().collect::<Vec<_>>(),
                 state.revocation_hook.clone(),
             )
         };
+
+        cancel_touched_agents(self.agent_root.as_ref(), touched_agents).await;
 
         let mut terminated_pids = Vec::new();
         for pid in pids_to_kill {
@@ -501,7 +423,7 @@ impl RemoteAccessService {
         lease_id: &str,
         caller_peer_id: Option<&str>,
     ) -> Result<RevocationReport, ErrorCode> {
-        let (peer_id, entry_pid) = {
+        let (peer_id, entry_pid, touched_agents) = {
             let mut state = self.state.lock().await;
             let lease = state.leases.get_mut(lease_id).ok_or(ErrorCode::NotFound)?;
             if let Some(expected_peer) = caller_peer_id
@@ -514,8 +436,17 @@ impl RemoteAccessService {
             }
             lease.status = RemoteLeaseStatus::Revoked;
             let _ = lease.revoked_tx.send_replace(true);
-            (lease.peer_id.clone(), lease.entry_pid)
+            let targets: Vec<String> = lease
+                .touched_agents
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .cloned()
+                .collect();
+            (lease.peer_id.clone(), lease.entry_pid, targets)
         };
+
+        cancel_touched_agents(self.agent_root.as_ref(), touched_agents).await;
 
         let terminated_pids = self
             .procfs
@@ -536,21 +467,34 @@ impl RemoteAccessService {
     /// Expire all leases whose deadline has elapsed and terminate their lineages.
     pub async fn expire_due_leases(&self) -> Vec<RevocationReport> {
         let now = Instant::now();
-        let expired: Vec<(String, String, Pid)> = {
+        let expired: Vec<(String, String, Pid, Vec<String>)> = {
             let mut state = self.state.lock().await;
             let mut due = Vec::new();
             for (lease_id, lease) in &mut state.leases {
                 if lease.is_expired_at(now) {
                     lease.status = RemoteLeaseStatus::Expired;
                     let _ = lease.revoked_tx.send_replace(true);
-                    due.push((lease.peer_id.clone(), lease_id.clone(), lease.entry_pid));
+                    let targets: Vec<String> = lease
+                        .touched_agents
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .iter()
+                        .cloned()
+                        .collect();
+                    due.push((
+                        lease.peer_id.clone(),
+                        lease_id.clone(),
+                        lease.entry_pid,
+                        targets,
+                    ));
                 }
             }
             due
         };
 
         let mut reports = Vec::new();
-        for (peer_id, lease_id, entry_pid) in expired {
+        for (peer_id, lease_id, entry_pid, touched_agents) in expired {
+            cancel_touched_agents(self.agent_root.as_ref(), touched_agents).await;
             let terminated_pids = self
                 .procfs
                 .terminate_lineage(entry_pid)
@@ -673,11 +617,15 @@ impl RemoteAccessService {
             lease_expires_at: expires_at_str.clone(),
         });
 
+        let (revoked_tx, revoked_rx) = watch::channel(false);
+        let touched_agents = Arc::new(StdMutex::new(BTreeSet::new()));
         let namespace = LiveNamespace::new(self.login_namespace.snapshot().child());
         if let Some(agent_root) = &self.agent_root {
+            let tracked =
+                LeaseTrackedAgentView::new(agent_root, Arc::clone(&touched_agents), revoked_rx);
             namespace.replace_mount(
                 "/agent",
-                InProcessTransport::new(agent_root.actor_view(AgentActorView::Client)),
+                InProcessTransport::new(tracked),
                 Access::ReadWrite,
             );
         }
@@ -741,7 +689,6 @@ impl RemoteAccessService {
                 if entry.phase != BootstrapPhase::Preparing {
                     true
                 } else {
-                    let (revoked_tx, _revoked_rx) = watch::channel(false);
                     entry.lease_id = Some(lease_id.clone());
                     entry.entry_pid = Some(entry_pid);
                     entry.phase = BootstrapPhase::Ready(receipt.clone());
@@ -760,6 +707,7 @@ impl RemoteAccessService {
                             expires_at_utc,
                             namespace,
                             context_fs,
+                            touched_agents,
                             revoked_tx,
                         },
                     );

@@ -7,6 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alan_ap::{ImportedFileServer, InProcessTransport, export_file_server};
+use alan_service_manager::{
+    RemoteAccessService, RemoteBootstrapRequest, RemoteHandoffReceipt, RemotePeerProvenance,
+    RemoteTransportRevocationHook, RevocationReport,
+};
 use alan_shell::Shell;
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
@@ -16,10 +20,6 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use super::backend::{
-    RemoteAccessBackend, RemoteBootstrapRequest, RemoteHandoffReceipt, RemotePeerProvenance,
-    RemoteRevocationReport, RemoteTransportRevocationHook,
-};
 use super::pairing::{PairRequest, PairResponse, PairingToken, PendingPairingRegistry};
 use super::sleep_guard::{SleepAssertionGuard, SleepAssertionStatus};
 use super::store::{PairedPeerRecord, RemoteHostStore};
@@ -115,7 +115,7 @@ impl RemoteTransportRevocationHook for IrohRevocationHook {
 pub struct IrohRemoteServer {
     endpoint: Endpoint,
     store: RemoteHostStore,
-    backend: Arc<dyn RemoteAccessBackend>,
+    service: Arc<RemoteAccessService>,
     pairing: Arc<PendingPairingRegistry>,
     active: ActiveConnections,
     host_label: String,
@@ -129,7 +129,7 @@ impl IrohRemoteServer {
     /// Bind an Iroh endpoint with the Host Store's persistent Ed25519 key and start accepting.
     pub async fn start(
         store: RemoteHostStore,
-        backend: Arc<dyn RemoteAccessBackend>,
+        service: Arc<RemoteAccessService>,
         config: IrohTransportConfig,
     ) -> Result<Self> {
         let secret_key = store.load_or_create_secret_key()?;
@@ -143,7 +143,7 @@ impl IrohRemoteServer {
         .await?;
 
         let active = ActiveConnections::default();
-        backend
+        service
             .set_revocation_hook(Arc::new(IrohRevocationHook {
                 active: active.clone(),
             }))
@@ -161,7 +161,7 @@ impl IrohRemoteServer {
         let accept_task = tokio::spawn(run_accept_loop(
             endpoint.clone(),
             store.clone(),
-            Arc::clone(&backend),
+            Arc::clone(&service),
             Arc::clone(&pairing),
             active.clone(),
             shutdown_rx,
@@ -170,7 +170,7 @@ impl IrohRemoteServer {
         Ok(Self {
             endpoint,
             store,
-            backend,
+            service,
             pairing,
             active,
             host_label: config.host_label,
@@ -227,7 +227,7 @@ impl IrohRemoteServer {
 
     /// Revoke a paired peer: remove from allowlist, drop active QUIC connections,
     /// and terminate its remote Process lineage immediately.
-    pub async fn revoke_peer(&self, selector: &str) -> Result<Option<RemoteRevocationReport>> {
+    pub async fn revoke_peer(&self, selector: &str) -> Result<Option<RevocationReport>> {
         let removed = self.store.remove_peer(selector)?;
         let peer_id = match removed {
             Some(record) => record.peer_id,
@@ -241,7 +241,7 @@ impl IrohRemoteServer {
                 }
             }
         };
-        let report = self.backend.revoke_peer(&peer_id).await;
+        let report = self.service.revoke_peer(&peer_id).await;
         self.active.close_peer(&peer_id, b"peer revoked");
         Ok(Some(report))
     }
@@ -274,7 +274,7 @@ impl Drop for IrohRemoteServer {
 async fn run_accept_loop(
     endpoint: Endpoint,
     store: RemoteHostStore,
-    backend: Arc<dyn RemoteAccessBackend>,
+    service: Arc<RemoteAccessService>,
     pairing: Arc<PendingPairingRegistry>,
     active: ActiveConnections,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -293,7 +293,7 @@ async fn run_accept_loop(
             break;
         };
         let store = store.clone();
-        let backend = Arc::clone(&backend);
+        let service = Arc::clone(&service);
         let pairing = Arc::clone(&pairing);
         let active = active.clone();
         tokio::spawn(async move {
@@ -308,7 +308,7 @@ async fn run_accept_loop(
             if alpn == ALPN_PAIR_V1 {
                 handle_pairing_connection(conn, store, pairing).await;
             } else if alpn == ALPN_AP_V1 {
-                handle_ap_connection(conn, store, backend, active).await;
+                handle_ap_connection(conn, store, service, active).await;
             } else {
                 conn.close(VarInt::from_u32(QUIC_CLOSE_BAD_ALPN), b"unsupported alpn");
             }
@@ -388,7 +388,7 @@ async fn handle_pairing_connection(
 async fn handle_ap_connection(
     conn: Connection,
     store: RemoteHostStore,
-    backend: Arc<dyn RemoteAccessBackend>,
+    service: Arc<RemoteAccessService>,
     active: ActiveConnections,
 ) {
     let peer_id = conn.remote_id().to_string();
@@ -417,7 +417,7 @@ async fn handle_ap_connection(
             Ok(streams) => streams,
             Err(_) => break,
         };
-        let backend = Arc::clone(&backend);
+        let service = Arc::clone(&service);
         let provenance = provenance.clone();
         let store = store.clone();
         let peer_id_check = peer_id.clone();
@@ -426,7 +426,7 @@ async fn handle_ap_connection(
             if !store.is_allowed(&peer_id_check).unwrap_or(false) {
                 return;
             }
-            if let Err(error) = handle_ap_stream(backend, provenance, recv, send).await {
+            if let Err(error) = handle_ap_stream(service, provenance, recv, send).await {
                 tracing::debug!(%error, "remote aP stream ended");
             }
         });
@@ -436,7 +436,7 @@ async fn handle_ap_connection(
 }
 
 async fn handle_ap_stream(
-    backend: Arc<dyn RemoteAccessBackend>,
+    service: Arc<RemoteAccessService>,
     provenance: RemotePeerProvenance,
     recv: iroh::endpoint::RecvStream,
     mut send: iroh::endpoint::SendStream,
@@ -444,7 +444,7 @@ async fn handle_ap_stream(
     let mut reader = BufReader::new(recv);
     let header = read_stream_header(&mut reader).await?;
     if header == "bootstrap" {
-        let bootstrap_server = backend.bootstrap_server_for_peer(provenance);
+        let bootstrap_server = service.bootstrap_server_for_peer(provenance);
         send.write_all(b"ok\n").await?;
         send.flush().await?;
         export_file_server(bootstrap_server, reader, send).await?;
@@ -452,7 +452,7 @@ async fn handle_ap_stream(
     }
     if let Some(lease_id) = header.strip_prefix("attach ") {
         let lease_id = lease_id.trim();
-        let mut attachment = match backend.attach_lease(&provenance, lease_id).await {
+        let attachment = match service.attach_lease(&provenance, lease_id).await {
             Ok(attachment) => attachment,
             Err(code) => {
                 let _ = send.write_all(format!("err {code:?}\n").as_bytes()).await;
@@ -462,17 +462,9 @@ async fn handle_ap_stream(
         };
         send.write_all(b"ok\n").await?;
         send.flush().await?;
-        let lease_id_owned = attachment.lease_id.clone();
-        let export = export_file_server(attachment.namespace, reader, send);
-        tokio::pin!(export);
-        let result = tokio::select! {
-            res = &mut export => res,
-            () = attachment.revoked.cancelled() => Err(alan_ap::WireError::Closed),
-        };
-        if !attachment.revoked.is_cancelled() {
-            backend.mark_lease_detached(&lease_id_owned).await;
-        }
-        result?;
+        service
+            .serve_attached_namespace(attachment, reader, send)
+            .await?;
         return Ok(());
     }
     let _ = send.write_all(b"err invalid_header\n").await;

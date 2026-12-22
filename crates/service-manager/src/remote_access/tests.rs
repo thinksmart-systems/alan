@@ -650,3 +650,67 @@ async fn lease_expiry_terminates_remote_lineage() {
         Some(ErrorCode::NoAccess)
     );
 }
+
+#[tokio::test]
+async fn active_attached_lease_renews_past_ttl_and_expires_after_disconnect() {
+    let config = RemoteAccessConfig {
+        default_lease_ttl: Duration::from_millis(80),
+        min_lease_ttl: Duration::from_millis(40),
+        max_lease_ttl: Duration::from_secs(60),
+        default_user: "alan".to_string(),
+    };
+    let (procfs, _, service, _) = setup_fixture(config).await;
+    let peer_a = peer("node-renew", "MacBook", "iroh-direct");
+    let transport = InProcessTransport::new(service.bootstrap_server_for_peer(peer_a.clone()));
+    let shell = Shell::new(transport.clone());
+
+    let boot_id = clone_bootstrap(&transport).await;
+    shell
+        .write(&format!("/new/{boot_id}/request"), b"{}")
+        .await
+        .expect("request");
+    let receipt: RemoteHandoffReceipt = serde_json::from_slice(
+        &shell
+            .cat(&format!("/new/{boot_id}/handoff"))
+            .await
+            .expect("handoff"),
+    )
+    .expect("receipt");
+
+    let attachment = service
+        .attach_lease(&peer_a, &receipt.lease_id)
+        .await
+        .expect("attach");
+    let (client_io, server_io) = duplex(16 * 1024);
+    let (server_read, server_write) = tokio::io::split(server_io);
+    let svc_clone = Arc::clone(&service);
+    let server_task = tokio::spawn(async move {
+        svc_clone
+            .serve_attached_namespace(attachment, BufReader::new(server_read), server_write)
+            .await
+    });
+
+    // Stay attached for 2x the TTL while running expiry sweeps: lease must stay alive.
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        assert!(
+            service.expire_due_leases().await.is_empty(),
+            "actively attached lease must renew and never expire while connected"
+        );
+    }
+    assert_eq!(
+        procfs.try_observe_process_lifecycle(Pid::new(receipt.entry_pid)),
+        Some((Status::Running, None))
+    );
+
+    // Drop transport -> bounded TTL survival window expires and terminates the lineage.
+    drop(client_io);
+    let _ = server_task.await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let expired = service.expire_due_leases().await;
+    assert_eq!(expired.len(), 1);
+    assert_eq!(
+        procfs.try_observe_process_lifecycle(Pid::new(receipt.entry_pid)),
+        Some((Status::Exited, Some(130)))
+    );
+}

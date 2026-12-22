@@ -7,8 +7,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::remote_iroh::{
-    IrohRemoteServer, IrohTransportConfig, PairingToken, RemoteAccessBackend, RemoteHostStore,
-    RemoteRevocationReport, ServiceRemoteAccessBackend, SleepAssertionStatus,
+    IrohRemoteServer, IrohTransportConfig, PairingToken, RemoteHostStore, RevocationReport,
+    SleepAssertionStatus,
 };
 
 use super::{AlanOsHost, HostCommandPlane, LocalRequest, LocalResponse};
@@ -31,9 +31,7 @@ impl AlanOsHost {
         config: IrohTransportConfig,
     ) -> Result<RemoteReachabilityInfo> {
         let service = self.enable_remote_access().await?;
-        let backend: Arc<dyn RemoteAccessBackend> =
-            Arc::new(ServiceRemoteAccessBackend::new(service));
-        let server = IrohRemoteServer::start(store, backend, config).await?;
+        let server = IrohRemoteServer::start(store, service, config).await?;
         let info = RemoteReachabilityInfo {
             node_id: server.node_id().to_string(),
             sleep_assertion: server.sleep_assertion_status(),
@@ -62,10 +60,7 @@ impl HostCommandPlane {
     }
 
     /// Ask the running host to revoke a paired peer, close its Iroh connections, and kill its lineage.
-    pub async fn revoke_remote_peer(
-        &self,
-        selector: &str,
-    ) -> Result<Option<RemoteRevocationReport>> {
+    pub async fn revoke_remote_peer(&self, selector: &str) -> Result<Option<RevocationReport>> {
         let response = self
             .call(LocalRequest::RevokeRemotePeer {
                 selector: selector.to_string(),

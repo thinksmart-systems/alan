@@ -1,190 +1,78 @@
 //! Automated integration tests for Iroh `aP` transport, zero-account pairing,
-//! fail-closed rejection, lease reattachment, relay config, and immediate revocation.
+//! fail-closed rejection, lease reattachment, relay config, and immediate revocation
+//! backed directly by `alan_service_manager::RemoteAccessService`.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
-use alan_ap::{ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, Qid, Stat};
-use alan_kernel::Pid;
+use alan_ap::{Fid, FileServer, InProcessTransport, OpenMode};
+use alan_kernel::{
+    Access, Credentials, ExecNamespaceManifest, ExecSpec, LiveNamespace, Namespace, Pid, ProcFs,
+    Status,
+};
+use alan_service_manager::{REMOTE_ACCESS_EXECUTABLE, RemoteAccessConfig, RemoteAccessService};
 use alan_shell::Shell;
-use async_trait::async_trait;
 
-use super::backend::{RemoteAccessBackend, StandaloneRemoteAccessBackend};
 use super::{
     IrohRelayConfig, IrohRemoteClient, IrohRemoteServer, IrohTransportConfig, PairingToken,
     RemoteHostOffline, RemoteHostStore, SleepAssertionGuard, SleepAssertionStatus,
 };
 
-struct StubNamespaceServer {
-    banner: String,
-    fids: Mutex<HashMap<Fid, String>>,
-}
-
-impl StubNamespaceServer {
-    fn new(banner: String) -> Self {
-        Self {
-            banner,
-            fids: Mutex::new(HashMap::from([(Fid::ROOT, "/".to_string())])),
-        }
+async fn make_test_service() -> (ProcFs, Arc<RemoteAccessService>) {
+    let procfs = ProcFs::new();
+    let mut ns = Namespace::new();
+    ns.mount(
+        "/proc",
+        InProcessTransport::new(Arc::new(procfs.for_spawner(
+            None,
+            Namespace::new(),
+            Credentials::system(),
+        ))),
+        Access::ReadWrite,
+    );
+    for exec in [REMOTE_ACCESS_EXECUTABLE, "/bin/alan-shell"] {
+        ns.mount(
+            exec,
+            InProcessTransport::new(Arc::new(alan_ap::reference::MemFs::empty())),
+            Access::ReadOnly,
+        );
     }
-}
+    let live_ns = LiveNamespace::new(ns);
+    let spawner = procfs.for_live_spawner(None, live_ns.clone(), Credentials::system());
+    let (snapshot, generation) = live_ns.snapshot_with_generation();
+    let fid = Fid::fresh();
+    spawner
+        .walk(Fid::ROOT, fid, &["clone".to_string()])
+        .await
+        .expect("walk /proc/clone");
+    spawner
+        .open(fid, OpenMode::ReadWrite)
+        .await
+        .expect("open /proc/clone");
+    let pid: u64 = String::from_utf8(spawner.read(fid, 0, 64).await.expect("read pid"))
+        .expect("utf8")
+        .trim()
+        .parse()
+        .expect("numeric pid");
+    let exec = ExecSpec {
+        executable: REMOTE_ACCESS_EXECUTABLE.to_string(),
+        args: Vec::new(),
+        namespace: ExecNamespaceManifest::from_snapshot(&snapshot, generation),
+        descriptors: BTreeMap::new(),
+        link_parent: false,
+    };
+    spawner
+        .write(fid, 0, &serde_json::to_vec(&exec).expect("encode exec"))
+        .await
+        .expect("write exec");
+    spawner.clunk(fid).await.expect("commit service pid");
 
-#[async_trait]
-impl FileServer for StubNamespaceServer {
-    async fn walk(&self, fid: Fid, newfid: Fid, names: &[String]) -> Result<Qid, ErrorCode> {
-        let base = self
-            .fids
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&fid)
-            .cloned()
-            .ok_or(ErrorCode::NotFound)?;
-        let mut path = base;
-        for name in names {
-            if !path.ends_with('/') {
-                path.push('/');
-            }
-            path.push_str(name);
-        }
-        let kind = if path == "/" || path == "/agent" || path == "/agent/root" {
-            FileKind::Dir
-        } else if path == "/agent/root/status" {
-            FileKind::File
-        } else {
-            return Err(ErrorCode::NotFound);
-        };
-        self.fids
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(newfid, path);
-        Ok(Qid {
-            kind,
-            version: 0,
-            path: 1,
-        })
-    }
-
-    async fn open(&self, fid: Fid, _mode: OpenMode) -> Result<Qid, ErrorCode> {
-        let path = self
-            .fids
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&fid)
-            .cloned()
-            .ok_or(ErrorCode::NotFound)?;
-        let kind = if path == "/agent/root/status" {
-            FileKind::File
-        } else {
-            FileKind::Dir
-        };
-        Ok(Qid {
-            kind,
-            version: 0,
-            path: 1,
-        })
-    }
-
-    async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
-        let path = self
-            .fids
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&fid)
-            .cloned()
-            .ok_or(ErrorCode::NotFound)?;
-        let data = match path.as_str() {
-            "/" => b"agent\n".to_vec(),
-            "/agent" => b"root\n".to_vec(),
-            "/agent/root" => b"status\n".to_vec(),
-            "/agent/root/status" => self.banner.as_bytes().to_vec(),
-            _ => return Err(ErrorCode::NotFound),
-        };
-        let start = offset as usize;
-        if start >= data.len() {
-            return Ok(Vec::new());
-        }
-        let end = data.len().min(start + count as usize);
-        Ok(data[start..end].to_vec())
-    }
-
-    async fn write(&self, _fid: Fid, _offset: Offset, _data: &[u8]) -> Result<u32, ErrorCode> {
-        Err(ErrorCode::NoAccess)
-    }
-
-    async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
-        let path = self
-            .fids
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&fid)
-            .cloned()
-            .ok_or(ErrorCode::NotFound)?;
-        let kind = if path == "/agent/root/status" {
-            FileKind::File
-        } else {
-            FileKind::Dir
-        };
-        Ok(Stat {
-            name: path,
-            qid: Qid {
-                kind,
-                version: 0,
-                path: 1,
-            },
-            length: self.banner.len() as u64,
-            executable: false,
-            writable: false,
-        })
-    }
-
-    async fn create(
-        &self,
-        _fid: Fid,
-        _newfid: Fid,
-        _name: &str,
-        _kind: FileKind,
-    ) -> Result<Qid, ErrorCode> {
-        Err(ErrorCode::NoAccess)
-    }
-
-    async fn remove(&self, _fid: Fid) -> Result<(), ErrorCode> {
-        Err(ErrorCode::NoAccess)
-    }
-
-    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
-        self.fids
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&fid);
-        Ok(())
-    }
-}
-
-fn make_test_backend(
-    created_count: Arc<AtomicU64>,
-    terminated_pids: Arc<Mutex<Vec<u64>>>,
-) -> Arc<StandaloneRemoteAccessBackend> {
-    let next_pid = Arc::new(AtomicU64::new(100));
-    Arc::new(StandaloneRemoteAccessBackend::new(
-        Arc::new(move |peer| {
-            let pid_num = next_pid.fetch_add(1, Ordering::SeqCst);
-            created_count.fetch_add(1, Ordering::SeqCst);
-            let server: Arc<dyn FileServer> = Arc::new(StubNamespaceServer::new(format!(
-                "pid={pid_num};peer={}\n",
-                peer.peer_id
-            )));
-            (Pid::new(pid_num), server)
-        }),
-        Arc::new(move |pid| {
-            terminated_pids
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(pid.as_u64());
-        }),
-        Duration::from_secs(300),
-    ))
+    let service =
+        RemoteAccessService::new(procfs.clone(), live_ns, None, RemoteAccessConfig::default());
+    service.set_service_pid(Pid::new(pid)).await;
+    service.init_local_view().await;
+    (procfs, service)
 }
 
 #[test]
@@ -284,13 +172,10 @@ async fn unpaired_node_id_is_rejected_fail_closed_before_remote_access() {
     let client_store =
         RemoteHostStore::from_root(client_dir.path().join("remote")).expect("client store");
 
-    let created = Arc::new(AtomicU64::new(0));
-    let terminated = Arc::new(Mutex::new(Vec::new()));
-    let backend = make_test_backend(Arc::clone(&created), Arc::clone(&terminated));
-
+    let (_procfs, service) = make_test_service().await;
     let server = IrohRemoteServer::start(
         host_store,
-        backend,
+        Arc::clone(&service),
         IrohTransportConfig {
             relay: IrohRelayConfig::Disabled,
             host_label: "home-mac".to_string(),
@@ -317,9 +202,8 @@ async fn unpaired_node_id_is_rejected_fail_closed_before_remote_access() {
         !err.to_string().contains("timed out"),
         "unpaired peer must be rejected immediately, not time out: {err}"
     );
-    assert_eq!(
-        created.load(Ordering::SeqCst),
-        0,
+    assert!(
+        service.list_leases().await.is_empty(),
         "unpaired peer must never reach /srv/remote-access or spawn an entry process"
     );
 
@@ -338,13 +222,10 @@ async fn expired_and_reused_pairing_secrets_are_rejected_fail_closed() {
     let client_b_store =
         RemoteHostStore::from_root(client_b_dir.path().join("remote")).expect("client b store");
 
-    let backend = make_test_backend(
-        Arc::new(AtomicU64::new(0)),
-        Arc::new(Mutex::new(Vec::new())),
-    );
+    let (_procfs, service) = make_test_service().await;
     let server = IrohRemoteServer::start(
         host_store.clone(),
-        backend,
+        service,
         IrohTransportConfig {
             relay: IrohRelayConfig::Disabled,
             host_label: "studio-mac".to_string(),
@@ -413,13 +294,10 @@ async fn paired_peer_attaches_reattaches_lease_and_revocation_terminates_lineage
     let client_store =
         RemoteHostStore::from_root(client_dir.path().join("remote")).expect("client store");
 
-    let created = Arc::new(AtomicU64::new(0));
-    let terminated = Arc::new(Mutex::new(Vec::new()));
-    let backend = make_test_backend(Arc::clone(&created), Arc::clone(&terminated));
-
+    let (procfs, service) = make_test_service().await;
     let server = IrohRemoteServer::start(
         host_store.clone(),
-        Arc::clone(&backend) as Arc<dyn RemoteAccessBackend>,
+        Arc::clone(&service),
         IrohTransportConfig {
             relay: IrohRelayConfig::Disabled,
             host_label: "mac-studio".to_string(),
@@ -454,14 +332,17 @@ async fn paired_peer_attaches_reattaches_lease_and_revocation_terminates_lineage
     .expect("fresh remote attach");
     let first_pid = attached.entry_pid;
     let lease_id = attached.lease_id.clone();
-    assert_eq!(created.load(Ordering::SeqCst), 1);
+    assert_eq!(service.list_leases().await.len(), 1);
 
-    let status = Shell::new(attached.root.clone())
-        .cat("/agent/root/status")
+    let peer_id_bytes = Shell::new(attached.root.clone())
+        .cat("/mnt/remote/peer_id")
         .await
-        .expect("read remote namespace over Iroh aP");
-    let status_text = String::from_utf8(status).expect("utf8");
-    assert!(status_text.contains(&format!("pid={first_pid};")));
+        .expect("read /mnt/remote/peer_id over Iroh aP");
+    let peer_id_text = String::from_utf8(peer_id_bytes).expect("utf8");
+    assert_eq!(
+        peer_id_text.trim(),
+        client_store.node_id().expect("client node id").to_string()
+    );
 
     // 2. Drop transport and reattach the same lease without re-driving / spawning a second process.
     attached.disconnect().await;
@@ -476,15 +357,10 @@ async fn paired_peer_attaches_reattaches_lease_and_revocation_terminates_lineage
     .expect("reattach existing lease after transport drop");
     assert_eq!(reattached.entry_pid, first_pid);
     assert_eq!(
-        created.load(Ordering::SeqCst),
+        service.list_leases().await.len(),
         1,
         "lease reattachment must not re-drive or spawn a new entry process"
     );
-    let status_after = Shell::new(reattached.root.clone())
-        .cat("/agent/root/status")
-        .await
-        .expect("read remote namespace after reattach");
-    assert_eq!(status_after, status_text.as_bytes());
 
     // 3. Revoking the peer immediately removes allowlist, drops QUIC connection, and kills lineage.
     let report = server
@@ -493,17 +369,17 @@ async fn paired_peer_attaches_reattaches_lease_and_revocation_terminates_lineage
         .expect("revoke peer")
         .expect("peer existed");
     assert_eq!(report.revoked_leases, vec![lease_id.clone()]);
-    assert_eq!(report.terminated_pids, vec![first_pid]);
+    assert_eq!(report.terminated_pids, vec![Pid::new(first_pid)]);
     assert!(host_store.list_peers().expect("list peers").is_empty());
-    assert_eq!(
-        *terminated.lock().unwrap_or_else(|p| p.into_inner()),
-        vec![first_pid]
-    );
+    assert!(matches!(
+        procfs.try_observe_process_lifecycle(Pid::new(first_pid)),
+        Some((Status::Exited, _))
+    ));
 
     // Subsequent aP call on the dropped connection fails.
     let post_revoke = tokio::time::timeout(
         Duration::from_secs(2),
-        Shell::new(reattached.root.clone()).cat("/agent/root/status"),
+        Shell::new(reattached.root.clone()).cat("/mnt/remote/peer_id"),
     )
     .await;
     assert!(
