@@ -199,7 +199,7 @@ pub(crate) fn format_live_instances(instances: &[LiveInstance], json: bool) -> R
 pub fn explicit_instance_paths() -> Result<alan_os_host::HostEndpointPaths> {
     let runtime = std::env::var_os(INSTANCE_RUNTIME_DIR_ENV)
         .context("select a live Alan instance with ALAN_INSTANCE_RUNTIME_DIR")?;
-    alan_os_host::HostEndpointPaths::from_runtime_dir(&PathBuf::from(runtime))
+    alan_os_host::HostEndpointPaths::resolve(Some(&PathBuf::from(runtime)))
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]

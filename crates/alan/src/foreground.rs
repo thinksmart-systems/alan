@@ -404,7 +404,9 @@ async fn run_bare_client_session(
     terminate: &mut tokio::signal::unix::Signal,
     hangup: &mut tokio::signal::unix::Signal,
 ) -> Result<i32> {
-    tokio::select! {
+    let mut scoped_session_pid: Option<u64> = None;
+    let session_paths = paths.clone();
+    let result = tokio::select! {
         result = async {
             let attachment = LocalAttachment::new(paths.clone()).connect().await?;
             let project_boot = owned_boot_id.unwrap_or(attachment.boot_id);
@@ -582,6 +584,21 @@ async fn run_bare_client_session(
                     images,
                     response_schema,
                 } => {
+                    let target_agent = if owned_boot_id.is_none() {
+                        let session = alan_os_host::HostCommandPlane::new(paths.clone())
+                            .open_session(alan_os_host::OpenSessionRequest {
+                                cwd: None,
+                                trust_posture: Some(trust_posture),
+                                llm_connection: None,
+                                ephemeral_rollout: Some(ephemeral),
+                                host_mounts: Vec::new(),
+                            })
+                            .await?;
+                        scoped_session_pid = Some(session.pid);
+                        session.agent_path
+                    } else {
+                        "/agent/root".to_string()
+                    };
                     if let Some(resolved) = &oneshot_grant_cwd {
                         let command = format!(
                             "project-cwd-v1 {}",
@@ -591,7 +608,7 @@ async fn run_bare_client_session(
                             })
                         );
                         alan_shell::Shell::new(attachment.root.clone())
-                            .write("/agent/root/machine/ctl", command.as_bytes())
+                            .write(&format!("{target_agent}/machine/ctl"), command.as_bytes())
                             .await
                             .context("set initial OneShot project directory")?;
                     }
@@ -623,7 +640,7 @@ async fn run_bare_client_session(
                     )?;
                     let exit_code = alan_tui::run_stdio_task_with_options(
                         attachment.root,
-                        "/agent/root",
+                        &target_agent,
                         &input,
                         alan_tui::StdioTaskOptions {
                             parts,
@@ -643,7 +660,13 @@ async fn run_bare_client_session(
         => result,
         _ = terminate.recv() => Ok(143),
         _ = hangup.recv() => Ok(129),
+    };
+    if let Some(pid) = scoped_session_pid {
+        let _ = alan_os_host::HostCommandPlane::new(session_paths)
+            .close_session(pid)
+            .await;
     }
+    result
 }
 
 /// Resolve an explicit `ProjectBinding` for `candidate_dir` and attach its read-only
