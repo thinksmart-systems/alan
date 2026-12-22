@@ -3,6 +3,7 @@
 mod app_bundle;
 mod archive;
 pub mod channel;
+mod manifest_fetch;
 mod ownership;
 pub mod passive_check;
 mod progress;
@@ -15,10 +16,8 @@ use app_bundle::{
     atomic_install_app_bundle, detect_enclosing_app_bundle, inspect_and_extract_app_zip,
     resolve_app_update_plan,
 };
-use archive::{
-    TempStagingDir, download_and_verify_archive, inspect_and_extract_alan, is_valid_sha256_hex,
-    sha256_file,
-};
+use archive::{TempStagingDir, download_and_verify_archive, inspect_and_extract_alan, sha256_file};
+use manifest_fetch::fetch_and_validate_manifest;
 use ownership::{
     InstallLock, atomic_install_binary, detect_invoked_cli_symlink, ensure_writable_install_dir,
     is_already_linked_to_bundle, is_owned_app_bundle_symlink, link_bundled_cli,
@@ -33,7 +32,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 pub use channel::{
     UpdateCommand, effective_channel, read_configured_channel, set_configured_channel,
@@ -48,7 +46,6 @@ pub const DEFAULT_BETA_MANIFEST_URL: &str = "https://alanworks.app/beta.json";
 /// Default tagged release download base URL when `--version` is requested without `--manifest-url`.
 pub const DEFAULT_RELEASE_BASE_URL: &str =
     "https://github.com/thinksmart-systems/alan/releases/download";
-const MANIFEST_FETCH_TIMEOUT_SECS: u64 = 15;
 
 /// Supported release distribution channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -904,63 +901,6 @@ pub(crate) fn validate_manifest_metadata(
     }
 
     Ok((manifest_ver, manifest_channel))
-}
-
-async fn fetch_and_validate_manifest(
-    client: &reqwest::Client,
-    manifest_url: &str,
-    target_triple: &str,
-    requested_ver: Option<&SemVer>,
-    expected_channel: Option<ReleaseChannel>,
-) -> Result<ReleaseManifest> {
-    let response = client
-        .get(manifest_url)
-        .timeout(Duration::from_secs(MANIFEST_FETCH_TIMEOUT_SECS))
-        .send()
-        .await
-        .with_context(|| format!("fetch release manifest from `{manifest_url}`"))?
-        .error_for_status()
-        .with_context(|| format!("release manifest request failed for `{manifest_url}`"))?;
-    let manifest: ReleaseManifest = response
-        .json()
-        .await
-        .with_context(|| format!("parse release manifest JSON from `{manifest_url}`"))?;
-
-    validate_manifest_metadata(&manifest, requested_ver, expected_channel)?;
-
-    let artifact = manifest.targets.get(target_triple).with_context(|| {
-        let available = manifest
-            .targets
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!(
-            "release manifest has no target `{target_triple}` (available: {})",
-            if available.is_empty() {
-                "<none>"
-            } else {
-                &available
-            }
-        )
-    })?;
-
-    validate_http_url("target download URL", &artifact.url)?;
-    ensure!(
-        is_valid_sha256_hex(&artifact.sha256),
-        "release manifest target `{target_triple}` has invalid sha256 digest `{}`",
-        artifact.sha256
-    );
-    if let Some(app_artifact) = manifest.apps.get(target_triple).or(artifact.app.as_deref()) {
-        validate_http_url("target app bundle download URL", &app_artifact.url)?;
-        ensure!(
-            is_valid_sha256_hex(&app_artifact.sha256),
-            "release manifest target `{target_triple}` app has invalid sha256 digest `{}`",
-            app_artifact.sha256
-        );
-    }
-
-    Ok(manifest)
 }
 
 fn existing_regular_file_sha256(path: &Path) -> Option<String> {
