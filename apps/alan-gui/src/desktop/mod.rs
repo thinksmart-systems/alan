@@ -24,6 +24,7 @@ struct Draft {
     text: String,
     mounts: Vec<MountChip>,
     stage: StageTab,
+    missed_steer: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -210,6 +211,7 @@ pub(crate) fn install(store: Store) {
                 text: store.draft.get_untracked(),
                 mounts: store.mount_chips.get_untracked(),
                 stage: store.stage_tab.get_untracked(),
+                ..Default::default()
             };
             let mut saved = None;
             d.drafts.update(|m| {
@@ -472,6 +474,29 @@ impl Store {
                 }
             });
         }
+    }
+
+    pub(crate) fn park_missed_steer(&self, key: String, agent: String, text: String) {
+        // Only restore editable text. A later submission chooses its own mounts.
+        self.desktop.parked.update(|all| {
+            all.entry(Target::Agent(key, agent))
+                .or_default()
+                .push_front(Draft {
+                    text,
+                    missed_steer: true,
+                    ..Default::default()
+                });
+        });
+    }
+
+    pub(crate) fn missed_steer_preview(&self) -> Option<String> {
+        let target = self.desktop.owner.get();
+        self.desktop.parked.with(|all| {
+            let draft = all.get(&target)?.front()?;
+            draft
+                .missed_steer
+                .then(|| crate::state::preview(&draft.text, 60))
+        })
     }
 
     pub(crate) fn parked_count(&self) -> usize {
@@ -787,6 +812,53 @@ pub(crate) use surface::hint;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missed_steer_is_editable_only_in_its_original_chat() {
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            install(store);
+            (view(), store)
+        });
+        harness.with_agent(move |_| {
+            let mock = crate::agent_bridge::tests::mock_live_instance;
+            store.instances.set(vec![
+                mock("a", "/agent/8", "/agent/8"),
+                mock("b", "/agent/8", "/agent/8"),
+            ]);
+            store.select_instance("b");
+        });
+        harness.with_agent(move |_| {
+            store.apply_batch(vec![crate::worker::Update::InputEnded {
+                key: "a".into(),
+                agent: "/agent/8".into(),
+                id: "late".into(),
+                status: alan_agent_protocol::UiInputStatus::Failed,
+                missed_steer: Some("keep this text ".repeat(10)),
+            }]);
+            assert_eq!(store.parked_count(), 0);
+            store.select_instance("a");
+        });
+        harness.with_agent(move |_| {
+            store.draft.set("newer".into());
+            store
+                .mount_chips
+                .set(vec![MountChip::new("/other".into(), false)]);
+            assert!(
+                store
+                    .missed_steer_preview()
+                    .unwrap()
+                    .starts_with("keep this")
+            );
+            store.next_draft();
+            assert_eq!(store.draft.get(), "keep this text ".repeat(10));
+            assert!(store.mount_chips.get().is_empty());
+            assert!(store.missed_steer_preview().is_none());
+            store.next_draft();
+            assert_eq!(store.draft.get(), "newer");
+            assert_eq!(store.mount_chips.get().len(), 1);
+        });
+    }
 
     #[test]
     fn active_root_alias_preserves_a_previously_saved_concrete_draft() {

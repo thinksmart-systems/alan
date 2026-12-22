@@ -394,10 +394,7 @@ where
                     "Steering input cancelled with the active turn",
                 )
             } else {
-                (
-                    UiInputStatus::Failed,
-                    "Steering input arrived after the turn completed; submit a new turn",
-                )
+                (UiInputStatus::Failed, alan_agent_protocol::STEER_AFTER_TURN)
             };
             agent_files
                 .append_ui_event(&UiEvent::InputCompleted {

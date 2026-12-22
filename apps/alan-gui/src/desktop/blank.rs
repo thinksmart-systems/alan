@@ -232,7 +232,7 @@ impl Store {
             self.default_posture.get_untracked(),
             vec![],
             Some((id, temporary)),
-            false,
+            None,
         );
         Ok(())
     }

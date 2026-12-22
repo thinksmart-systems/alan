@@ -96,7 +96,17 @@ pub(crate) fn message_row(message: Message, owner: Option<Store>) -> View {
                 ),
             );
         if let Some(store) = owner {
-            turn = turn.child(row().child(button_sized(
+            let mut actions = row().flex_wrap();
+            if let Some((path, line)) = result_location(&output)
+                && let Some(boot) = store.focus.get_untracked()
+            {
+                let label = format!("Open {}:{line} ↗", path.rsplit('/').next().unwrap_or(path));
+                let path = path.to_owned();
+                actions = actions.child(button_sized(label, Tone::Quiet, BtnSize::Sm, move || {
+                    store.browse_location(&boot, &path, line)
+                }));
+            }
+            turn = turn.child(actions.child(button_sized(
                 "Browse mounted files ↗",
                 Tone::Quiet,
                 BtnSize::Sm,
@@ -170,6 +180,28 @@ pub(super) fn usage_footer(store: Store) -> View {
         .child(mono_small(move || line(compact.get())).truncate())
 }
 
+// An explicit namespace location is a navigation hint, never a Host path.
+fn result_location(output: &str) -> Option<(&str, usize)> {
+    let positive = |s: &str| {
+        s.parse::<usize>()
+            .ok()
+            .filter(|&n| n > 0 && !s.starts_with('+'))
+    };
+    output.split_whitespace().find_map(|word| {
+        let (path, rest) = word.split_once(':')?;
+        if !path.starts_with("/mnt/") || path[1..].split('/').any(|p| matches!(p, "" | "." | ".."))
+        {
+            return None;
+        }
+        let mut parts = rest.strip_suffix(':').unwrap_or(rest).split(':');
+        let n = positive(parts.next()?)?;
+        if let Some(col) = parts.next() {
+            positive(col)?;
+        }
+        (parts.next().is_none()).then_some((path, n))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +220,24 @@ mod tests {
         assert_eq!(readout(&old, true, false), "");
         let zero = parse_usage(br#"{"version":1,"input_tokens":30,"cached_input_tokens":0,"output_tokens":20,"generation_ms":0}"#).unwrap();
         assert_eq!(readout(&zero, true, false), "cache 0%");
+    }
+    #[test]
+    fn finds_first_valid_mnt_location() {
+        let out = "error: /home/x/a.rs:1:2\n--> /mnt/work/src/lib.rs:22:4\n/mnt/work/test.sh:9: failed\n/mnt/../bad:1 /mnt/a//b:2 /mnt/ok.rs:0 /mnt/ok.rs:3:0 /mnt/ok.rs:4:5:6 /mnt/ok.rs:7";
+        assert_eq!(result_location(out), Some(("/mnt/work/src/lib.rs", 22)));
+        assert_eq!(
+            result_location("/mnt/work/test.sh:9: failed"),
+            Some(("/mnt/work/test.sh", 9))
+        );
+        assert_eq!(
+            result_location(
+                "/mnt/../bad:1 /mnt/a//b:2 /mnt/ok.rs:0 /mnt/ok.rs:3:0 /mnt/ok.rs:4:5:6 /mnt/ok.rs:7"
+            ),
+            Some(("/mnt/ok.rs", 7))
+        );
+        assert_eq!(
+            result_location("/home/mnt/a.rs:1 /mnt/./a:1 /mnt/a:1:abc"),
+            None
+        );
     }
 }

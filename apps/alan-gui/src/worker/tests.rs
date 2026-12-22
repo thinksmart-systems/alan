@@ -122,7 +122,7 @@ async fn creation_rechecks_the_bound_root_and_cannot_become_prompt_input() {
     assert_eq!(owner, "/agent/7");
     assert_eq!(
         crate::submissions::wait_for_receipt(tail, &request.id.to_string(), partial).await,
-        Some(alan_agent_protocol::UiInputStatus::Completed)
+        Some((alan_agent_protocol::UiInputStatus::Completed, false))
     );
     for case in 0..3 {
         let mut wrong = request.clone();

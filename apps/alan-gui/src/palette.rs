@@ -127,6 +127,7 @@ pub enum Command {
     Work(Box<crate::work::Choice>),
     Decision(String, String, String),
     Namespace(String),
+    ProjectHistory(String),
     NewView,
     NewAgent,
     Independent,
@@ -222,7 +223,7 @@ pub fn items(store: Store) -> Vec<Item> {
             store.instances.with(|list| {
                 list.iter()
                     .find(|i| i.key() == boot)
-                    .map(|i| format!("Agent · {}", i.agent_status(&path)))
+                    .map(|i| format!("Return · {}", i.agent_status(&path)))
                     .unwrap_or_else(|| "Agent · disconnected".into())
             })
         } else {
@@ -283,9 +284,15 @@ pub fn items(store: Store) -> Vec<Item> {
     });
     if let Some(i) = store.focused() {
         let pid = i.agent_path();
+        if i.link == crate::state::Link::Live {
+            desktop.push(Item {
+                label: format!("Session history · {}", i.label()),
+                hint: "Browse & resume…".into(),
+                command: Command::Namespace(crate::desktop::HISTORY.into()),
+            });
+        }
         for (label, path) in [
             ("Namespace", "/".into()),
-            ("Session history", crate::desktop::HISTORY.into()),
             ("Agent files", pid.clone()),
             (
                 "Process namespace",
@@ -347,6 +354,17 @@ pub fn items(store: Store) -> Vec<Item> {
             if store.has_due_memory_brief(&format!("project:{}", p.project_key)) {
                 state.push_str(" · 1 brief");
             }
+            if !store.has_project_boot(&p.canonical_root_path)
+                && p.path_exists()
+                && !store.is_starting_project(&p.canonical_root_path)
+                && store.palette_query.with(|q| !q.trim().is_empty())
+            {
+                out.push(Item {
+                    label: format!("Session history · {}", p.display_name()),
+                    hint: "Open project to resume…".into(),
+                    command: Command::ProjectHistory(p.project_key.clone()),
+                });
+            }
             out.push(Item {
                 label: format!("Go to {}", p.display_name()),
                 hint: state,
@@ -356,6 +374,9 @@ pub fn items(store: Store) -> Vec<Item> {
     });
     store.instances.with(|list| {
         for i in list {
+            if presented.contains(&(i.key().to_owned(), i.agent_path())) {
+                continue;
+            }
             let word = crate::components::status_word(&i.state_text());
             let mut hint = if i.is_tty() {
                 format!("terminal · {word}")
@@ -368,7 +389,7 @@ pub fn items(store: Store) -> Vec<Item> {
                 hint.push_str(&format!(" · {usage}"));
             }
             out.push(Item {
-                label: format!("Go to session {} · {}", i.label(), i.candidate.short_id()),
+                label: format!("Return to {} · {}", i.label(), i.candidate.short_id()),
                 hint,
                 command: Command::Focus(i.key().to_string()),
             });
@@ -488,6 +509,28 @@ pub(crate) fn run(store: Store, command: &Command) {
         Command::Agent(key, path) => store.reveal_process(key, path),
         Command::Work(choice) => crate::desktop::delegation::select_work(store, choice),
         Command::Namespace(path) => store.browse_active(path),
+        Command::ProjectHistory(key) => {
+            let Some(p) = store
+                .projects
+                .with_untracked(|ps| ps.iter().find(|p| &p.project_key == key).cloned())
+            else {
+                return;
+            };
+            if store.has_project_boot(&p.canonical_root_path) || !p.path_exists() {
+                store
+                    .toast
+                    .set(Some(("Project changed. Reopen Quick Open.".into(), false)));
+                return;
+            }
+            store.spawn_project_host(
+                p.canonical_root_path,
+                crate::host_runner::LaunchMode::Fresh,
+                crate::host_runner::Posture::Governed,
+                vec![],
+                None,
+                Some(|s, boot| s.browse(boot, crate::desktop::HISTORY.into())),
+            );
+        }
         Command::Independent => store.independent(None),
         Command::NewView => store.new_view(),
         Command::NewAgent => store.delegate(),

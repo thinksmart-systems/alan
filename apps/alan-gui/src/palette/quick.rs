@@ -28,17 +28,23 @@ impl Command {
         use Command::*;
         match self {
             Decision(..) | NextYield => (0, "Needs you"),
-            Guide(..) | Delegation(..) | Agent(..) | Window(_) | Work(_) => (1, "Agents & windows"),
-            SelectProject(_) | Focus(_) => (2, "Projects & sessions"),
-            Namespace(path) if path == crate::desktop::HISTORY => (2, "Projects & sessions"),
-            NewView | OpenProject | UnboundView | NewWorkstream | NewAgent | Independent => {
-                (3, "Start")
+            Work(w) if !matches!(w.destination, crate::work::Destination::Focus { .. }) => {
+                (2, "Saved work")
             }
-            Namespace(_) | OpenMountPicker | ToggleMountFinder => (4, "Files & namespace"),
-            Attach(_) | CopyAttach | Scan => (5, "Hosts & terminals"),
+            Guide(..) | Delegation(..) | Agent(..) | Window(_) | Work(_) | Focus(_) => {
+                (1, "Open now")
+            }
+            ProjectHistory(_) => (2, "Saved work"),
+            Namespace(path) if path == crate::desktop::HISTORY => (2, "Saved work"),
+            SelectProject(_) => (3, "Projects"),
+            NewView | OpenProject | UnboundView | NewWorkstream | NewAgent | Independent => {
+                (4, "Start")
+            }
+            Namespace(_) | OpenMountPicker | ToggleMountFinder => (5, "Files & namespace"),
+            Attach(_) | CopyAttach | Scan => (6, "Hosts & terminals"),
             AnotherView | Stage(_) | Diff(_) | ToggleDesktop | AgentsMonitor | OpenDrawer(_)
-            | ToggleDrawer => (6, "View"),
-            OpenSettings | CheckUpdates | SetTheme(_) | Stop => (7, "System"),
+            | ToggleDrawer => (7, "View"),
+            OpenSettings | CheckUpdates | SetTheme(_) | Stop => (8, "System"),
         }
     }
 }

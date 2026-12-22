@@ -769,12 +769,27 @@ pub(super) fn composer(store: Store) -> View {
             move || store.parked_count() > 0,
             move || {
                 row()
-                    .gap(px(8.0))
-                    .child(caption(move || {
-                        format!("Saved drafts · {}", store.parked_count())
-                    }))
+                    .gap(px(8.))
+                    .child(
+                        view().flex_1().min_w(px(0.)).child(
+                            caption(move || {
+                                if let Some(text) = store.missed_steer_preview() {
+                                    format!("Steer not delivered · {text}")
+                                } else {
+                                    format!("Saved drafts · {}", store.parked_count())
+                                }
+                            })
+                            .truncate(),
+                        ),
+                    )
                     .child(button_sized(
-                        "Next draft",
+                        move || {
+                            if store.missed_steer_preview().is_some() {
+                                "Restore draft"
+                            } else {
+                                "Next draft"
+                            }
+                        },
                         Tone::Quiet,
                         BtnSize::Xs,
                         move || store.next_draft(),
