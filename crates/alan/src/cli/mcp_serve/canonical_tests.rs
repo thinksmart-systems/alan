@@ -1,0 +1,122 @@
+//! Behavior-driven tests for M1 single-instance canonical attach-first MCP & concurrent clients.
+
+use alan_agent_engine::tools::ToolRegistry;
+use alan_agent_engine::{AgentProcessConfig, LlmClient, TrustPosture};
+use alan_llm::MockLlmProvider;
+use alan_os_host::{AlanOsHost, HostBootConfig, HostEndpointPaths, LocalAttachment};
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+
+use super::McpRegistry;
+use super::tools::dispatch_tool_call;
+
+fn parse_tool_result(resp: &Value) -> (Value, bool) {
+    let is_error = resp["isError"].as_bool().unwrap_or(false);
+    let text = resp["content"][0]["text"].as_str().unwrap();
+    (serde_json::from_str(text).unwrap(), is_error)
+}
+
+#[tokio::test]
+async fn attach_first_mcp_fails_closed_with_host_not_running_when_canonical_offline() {
+    let offline_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let registry = McpRegistry::with_options(false, Some(offline_dir.path().to_path_buf()));
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+
+    let res = dispatch_tool_call(&registry, "alan_start", json!({}), rx).await;
+    let (payload, is_error) = parse_tool_result(&res);
+    assert!(is_error, "expected fail-closed error: {payload}");
+    assert_eq!(payload["error_code"], "HOST_NOT_RUNNING");
+    assert!(
+        payload["remediation"]
+            .as_str()
+            .is_some_and(|r| r.contains("alan host serve") && r.contains("--isolated")),
+        "expected actionable remediation: {payload}"
+    );
+    // Must not silently spawn a host or create socket files in the offline directory.
+    let paths = HostEndpointPaths::resolve(Some(offline_dir.path())).unwrap();
+    assert!(paths.probe_live_host().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn concurrent_external_mcp_clients_share_canonical_host_with_distinct_scoped_processes() {
+    let runtime = tempfile::tempdir_in("/tmp").unwrap();
+    let paths = HostEndpointPaths::from_endpoint_dir(runtime.path()).unwrap();
+    let config = HostBootConfig::ephemeral(
+        AgentProcessConfig {
+            trust_posture: TrustPosture::Governed,
+            ..Default::default()
+        },
+        LlmClient::new(MockLlmProvider::new()),
+        ToolRegistry::new(),
+    );
+    let host = AlanOsHost::boot(config, paths.clone()).await.unwrap();
+    let boot_id = host.status().boot_id.to_string();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let server_task = tokio::spawn(async move {
+        host.serve_until(async move {
+            let _ = stop_rx.await;
+        })
+        .await
+    });
+
+    // Simulate Codex and Antigravity each connecting via their own attach-first MCP server.
+    let codex_registry = McpRegistry::with_options(false, Some(runtime.path().to_path_buf()));
+    let antigravity_registry = McpRegistry::with_options(false, Some(runtime.path().to_path_buf()));
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+
+    let (codex_start, codex_err) = parse_tool_result(
+        &dispatch_tool_call(&codex_registry, "alan_start", json!({}), rx.clone()).await,
+    );
+    assert!(!codex_err, "codex alan_start failed: {codex_start}");
+
+    let (agy_start, agy_err) = parse_tool_result(
+        &dispatch_tool_call(&antigravity_registry, "alan_start", json!({}), rx.clone()).await,
+    );
+    assert!(!agy_err, "antigravity alan_start failed: {agy_start}");
+
+    // Both clients share the same canonical boot_id and socket, but own distinct scoped Processes.
+    assert_eq!(codex_start["boot_id"], boot_id);
+    assert_eq!(agy_start["boot_id"], boot_id);
+    assert_eq!(codex_start["socket"], paths.socket.display().to_string());
+    assert_eq!(agy_start["socket"], paths.socket.display().to_string());
+    assert_ne!(codex_start["pid"], agy_start["pid"]);
+    assert_ne!(codex_start["target"], agy_start["target"]);
+
+    // Stopping Codex's MCP attachment detaches without terminating the canonical host.
+    let (codex_stop, stop_err) = parse_tool_result(
+        &dispatch_tool_call(
+            &codex_registry,
+            "alan_stop",
+            json!({ "instance_id": codex_start["instance_id"] }),
+            rx.clone(),
+        )
+        .await,
+    );
+    assert!(!stop_err, "codex alan_stop failed: {codex_stop}");
+    assert_eq!(codex_stop["stopped"], true);
+
+    // Canonical host is still live and Antigravity can still inspect its namespace.
+    assert!(paths.probe_live_host().unwrap().is_some());
+    let (inspect_res, inspect_err) = parse_tool_result(
+        &dispatch_tool_call(
+            &antigravity_registry,
+            "alan_inspect",
+            json!({
+                "instance_id": agy_start["instance_id"],
+                "path": agy_start["target"],
+            }),
+            rx,
+        )
+        .await,
+    );
+    assert!(!inspect_err, "antigravity inspect failed: {inspect_res}");
+
+    // Detach Antigravity and verify canonical host remains live until owner shuts it down.
+    antigravity_registry.shutdown_all().await;
+    let observer = LocalAttachment::new(paths).connect().await.unwrap();
+    assert_eq!(observer.boot_id.to_string(), boot_id);
+    drop(observer);
+
+    let _ = stop_tx.send(());
+    server_task.await.unwrap().unwrap();
+}

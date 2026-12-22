@@ -249,6 +249,7 @@ fn oneshot_grant_sets_namespace_cwd_for_bash_and_fails_closed_for_ungranted_cwd(
     let ungranted_out = isolated_alan(&home, &xdg_data, &runtime)
         .current_dir(&ambient)
         .args([
+            "--isolated",
             "--cwd",
             ungranted.to_str().unwrap(),
             "--ephemeral",
@@ -275,6 +276,7 @@ fn oneshot_grant_sets_namespace_cwd_for_bash_and_fails_closed_for_ungranted_cwd(
     let saved_unpassed = isolated_alan(&home, &xdg_data, &runtime)
         .current_dir(&ambient)
         .args([
+            "--isolated",
             "--cwd",
             subdir.to_str().unwrap(),
             "--ephemeral",
@@ -295,6 +297,7 @@ fn oneshot_grant_sets_namespace_cwd_for_bash_and_fails_closed_for_ungranted_cwd(
     let granted_out = isolated_alan(&home, &xdg_data, &runtime)
         .current_dir(&ambient)
         .args([
+            "--isolated",
             "--grant",
             "repo-wt",
             "--ephemeral",
@@ -348,6 +351,7 @@ fn oneshot_grant_sets_namespace_cwd_for_bash_and_fails_closed_for_ungranted_cwd(
     let cwd_granted = isolated_alan(&home, &xdg_data, &runtime)
         .current_dir(&ambient)
         .args([
+            "--isolated",
             "--grant",
             "repo-wt",
             "--cwd",
@@ -386,6 +390,7 @@ fn oneshot_grant_sets_namespace_cwd_for_bash_and_fails_closed_for_ungranted_cwd(
     let root_ambient_out = isolated_alan(&home, &xdg_data, &runtime)
         .current_dir(&repo)
         .args([
+            "--isolated",
             "--grant",
             "repo-wt",
             "--ephemeral",

@@ -36,7 +36,9 @@ fn spawn_blocked_bare_cli(runtime: &Path, runtime_dir: Option<&Path>) -> Child {
     if let Some(runtime_dir) = runtime_dir {
         command.env("ALAN_INSTANCE_RUNTIME_DIR", runtime_dir);
     } else {
-        command.env_remove("ALAN_INSTANCE_RUNTIME_DIR");
+        command
+            .env_remove("ALAN_INSTANCE_RUNTIME_DIR")
+            .arg("--isolated");
     }
     let stderr_path = runtime.join(format!("child-{}.stderr", uuid::Uuid::new_v4()));
     let child = command
@@ -130,6 +132,7 @@ async fn bare_cli_uses_an_independent_foreground_instance() {
     let data_home = runtime.path().join("data");
     let output = tokio::task::spawn_blocking(move || {
         let mut child = Command::new(env!("CARGO_BIN_EXE_alan"))
+            .arg("--isolated")
             .env_remove("ALAN_INSTALL_CHANNEL")
             .env("HOME", home)
             .env("TMPDIR", temporary_root)
@@ -444,9 +447,9 @@ fn host_status_reports_stopping_without_attaching() {
     let status = HostStatus {
         version: 2,
         local_attachment_protocol_version: 2,
-
         boot_id: uuid::Uuid::new_v4(),
         pid: std::process::id(),
+        owner_kind: alan_os_host::HostOwnerKind::Cli,
         readiness: HostReadiness::Stopping,
         socket: paths.socket,
     };

@@ -64,7 +64,7 @@ pub fn validate_agent_path(raw: &str) -> Result<String> {
     Ok(normalized.to_string())
 }
 
-/// Resolve `HostEndpointPaths` from `--runtime-dir` or `ALAN_INSTANCE_RUNTIME_DIR`.
+/// Resolve `HostEndpointPaths` from `--runtime-dir`, `ALAN_INSTANCE_RUNTIME_DIR`, or canonical.
 pub(crate) fn resolve_runtime_paths(runtime_dir: Option<&Path>) -> Result<HostEndpointPaths> {
     resolve_runtime_paths_with_env(
         runtime_dir,
@@ -77,17 +77,12 @@ fn resolve_runtime_paths_with_env(
     env_runtime_dir: Option<&std::ffi::OsStr>,
 ) -> Result<HostEndpointPaths> {
     if let Some(dir) = runtime_dir {
-        return HostEndpointPaths::from_runtime_dir(dir);
+        return HostEndpointPaths::resolve(Some(dir));
     }
-    let env_dir = env_runtime_dir
-        .filter(|value| !value.is_empty())
-        .with_context(|| {
-            format!(
-                "select a live Alan instance with `--runtime-dir` or `{}`",
-                super::host::INSTANCE_RUNTIME_DIR_ENV
-            )
-        })?;
-    HostEndpointPaths::from_runtime_dir(&PathBuf::from(env_dir))
+    if let Some(env_dir) = env_runtime_dir.filter(|value| !value.is_empty()) {
+        return HostEndpointPaths::resolve(Some(&PathBuf::from(env_dir)));
+    }
+    HostEndpointPaths::canonical()
 }
 
 /// Connect via `AttachClient` (`AgentActorView::Client`) and verify the target agent path exists.
@@ -183,13 +178,16 @@ mod tests {
     }
 
     #[test]
-    fn resolve_runtime_paths_requires_explicit_or_env_dir_and_prefers_flag() {
-        let missing = resolve_runtime_paths_with_env(None, None).unwrap_err();
-        assert!(missing.to_string().contains("ALAN_INSTANCE_RUNTIME_DIR"));
-
-        let empty_env =
-            resolve_runtime_paths_with_env(None, Some(std::ffi::OsStr::new(""))).unwrap_err();
-        assert!(empty_env.to_string().contains("ALAN_INSTANCE_RUNTIME_DIR"));
+    fn resolve_runtime_paths_defaults_to_canonical_and_prefers_flag_over_env() {
+        let canonical = HostEndpointPaths::canonical().unwrap();
+        assert_eq!(
+            resolve_runtime_paths_with_env(None, None).unwrap(),
+            canonical
+        );
+        assert_eq!(
+            resolve_runtime_paths_with_env(None, Some(std::ffi::OsStr::new(""))).unwrap(),
+            canonical
+        );
 
         let explicit = Path::new("/tmp/alan-explicit");
         let env_dir = std::ffi::OsStr::new("/tmp/alan-env");

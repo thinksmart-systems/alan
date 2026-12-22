@@ -4,6 +4,8 @@ pub(crate) mod protocol;
 pub(crate) mod tools;
 
 #[cfg(test)]
+mod canonical_tests;
+#[cfg(test)]
 mod delegation_tests;
 #[cfg(test)]
 mod tests;
@@ -35,13 +37,16 @@ use protocol::{
 };
 use tools::{dispatch_tool_call, read_mcp_resource};
 
-/// Arguments for `alan mcp-serve [--attach]`.
+/// Arguments for `alan mcp-serve [--attach | --isolated]`.
 #[derive(Args, Debug, Clone)]
 pub struct McpServeArgs {
     /// Pre-attach to an existing live Alan instance at startup.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "isolated")]
     pub attach: bool,
-    /// Explicit Alan instance runtime directory (falls back to `ALAN_INSTANCE_RUNTIME_DIR`).
+    /// Allow `alan_start` to boot an independent isolated foreground instance instead of attaching to the canonical instance.
+    #[arg(long)]
+    pub isolated: bool,
+    /// Explicit Alan instance runtime directory (falls back to `ALAN_INSTANCE_RUNTIME_DIR`, then canonical).
     #[arg(long, value_name = "PATH")]
     pub runtime_dir: Option<PathBuf>,
     /// Default target Agent Process path when pre-attaching with `--attach`.
@@ -64,10 +69,21 @@ pub(crate) struct McpInstance {
 
 impl McpInstance {
     pub(crate) fn attach_cmd(&self) -> String {
-        format!(
-            "ALAN_INSTANCE_RUNTIME_DIR={} alan attach",
-            self.runtime_dir.display()
-        )
+        let is_canonical = HostEndpointPaths::canonical()
+            .is_ok_and(|canonical| canonical.root == self.runtime_dir);
+        let target_arg = if self.default_target == "/agent/root" {
+            String::new()
+        } else {
+            format!(" --agent {}", self.default_target)
+        };
+        if is_canonical {
+            format!("alan attach{target_arg}")
+        } else {
+            format!(
+                "ALAN_INSTANCE_RUNTIME_DIR={} alan attach{target_arg}",
+                self.runtime_dir.display()
+            )
+        }
     }
 
     pub(crate) fn resolve_target(&self, explicit: Option<&str>) -> Result<String> {
@@ -100,11 +116,32 @@ impl McpInstance {
 #[derive(Default)]
 pub(crate) struct McpRegistry {
     instances: StdMutex<HashMap<String, Arc<McpInstance>>>,
+    pub(crate) isolated: bool,
+    pub(crate) default_runtime_dir: Option<PathBuf>,
 }
 
 impl McpRegistry {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn with_options(isolated: bool, default_runtime_dir: Option<PathBuf>) -> Self {
+        Self {
+            instances: StdMutex::new(HashMap::new()),
+            isolated,
+            default_runtime_dir,
+        }
+    }
+
+    pub(crate) fn resolve_target_paths(&self) -> Result<HostEndpointPaths> {
+        if let Some(dir) = self.default_runtime_dir.as_deref() {
+            return HostEndpointPaths::resolve(Some(dir));
+        }
+        if let Some(dir) = std::env::var_os(INSTANCE_RUNTIME_DIR_ENV).filter(|v| !v.is_empty()) {
+            return HostEndpointPaths::resolve(Some(&PathBuf::from(dir)));
+        }
+        HostEndpointPaths::canonical()
     }
 
     pub(crate) fn instance_targets(&self) -> Vec<(String, String)> {
@@ -187,7 +224,13 @@ impl McpRegistry {
         reify_ro: Option<PathBuf>,
     ) -> Result<Value> {
         let target = validate_agent_target(default_target)?;
-        let paths = HostEndpointPaths::from_runtime_dir(&runtime_dir)?;
+        let paths = HostEndpointPaths::resolve(Some(&runtime_dir))?;
+        if paths.probe_live_host()?.is_none() {
+            bail!(
+                "HOST_NOT_RUNNING: No live Alan host is running at {}. Start Alan.app or run `alan host serve` (or launch `alan mcp-serve --isolated` for an ephemeral instance).",
+                paths.socket.display()
+            );
+        }
         let attachment = LocalAttachment::new(paths.clone())
             .connect_automation(&target)
             .await?;
@@ -375,9 +418,21 @@ pub(crate) async fn stop_instance_arc(inst: Arc<McpInstance>) -> Result<()> {
 
 /// Run the stdio JSON-RPC 2.0 MCP server (`alan mcp-serve`).
 pub async fn run_mcp_serve(args: McpServeArgs) -> Result<()> {
-    let registry = Arc::new(McpRegistry::new());
+    let registry = Arc::new(McpRegistry::with_options(
+        args.isolated,
+        args.runtime_dir.clone(),
+    ));
     if args.attach {
-        let runtime_dir = resolve_attach_runtime_dir(args.runtime_dir.as_ref())?;
+        let paths = registry.resolve_target_paths()?;
+        let runtime_dir = args
+            .runtime_dir
+            .clone()
+            .or_else(|| {
+                std::env::var_os(INSTANCE_RUNTIME_DIR_ENV)
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| paths.root.clone());
         registry
             .attach_instance("default".to_string(), runtime_dir, &args.target, None)
             .await?;
@@ -588,15 +643,4 @@ async fn handle_resources_read(
         ),
         Err(err) => JsonRpcResponse::err(id, INTERNAL_ERROR, format!("{err:#}")),
     }
-}
-
-fn resolve_attach_runtime_dir(explicit: Option<&PathBuf>) -> Result<PathBuf> {
-    if let Some(dir) = explicit {
-        return Ok(dir.clone());
-    }
-    std::env::var_os(INSTANCE_RUNTIME_DIR_ENV)
-        .map(PathBuf::from)
-        .context(
-            "`alan mcp-serve --attach` requires `--runtime-dir` or `ALAN_INSTANCE_RUNTIME_DIR`",
-        )
 }

@@ -19,8 +19,8 @@ use alan_ap::{
     Response, Stat,
 };
 use alan_os_host::{
-    AlanOsHost, EmbedEventStream, HostBootConfig, HostEndpointPaths, LocalAttachment,
-    ReifiedMountHandle, SavedProjectGrantStore, SystemStorePaths,
+    AlanOsHost, EmbedEventStream, HostBootConfig, HostEndpointPaths, HostOwnerKind,
+    LocalAttachment, ReifiedMountHandle, SavedProjectGrantStore, SystemStorePaths,
 };
 use alan_shell::Shell;
 use anyhow::{Context, Result, ensure};
@@ -43,13 +43,16 @@ use protocol::{
     parse_rpc_request, split_lf_frame,
 };
 
-/// Arguments for `alan rpc [--attach]`.
+/// Arguments for `alan rpc [--isolated]`.
 #[derive(Args, Debug, Clone)]
 pub struct RpcArgs {
-    /// Attach to an existing live Alan instance instead of booting a foreground host.
-    #[arg(long)]
+    /// Attach to an existing live Alan instance (default unless `--isolated` is passed).
+    #[arg(long, conflicts_with = "isolated")]
     pub attach: bool,
-    /// Explicit Alan instance runtime directory (falls back to `ALAN_INSTANCE_RUNTIME_DIR`).
+    /// Boot an independent isolated foreground instance instead of attaching to the canonical instance.
+    #[arg(long)]
+    pub isolated: bool,
+    /// Explicit Alan instance runtime directory (falls back to `ALAN_INSTANCE_RUNTIME_DIR`, then canonical).
     #[arg(long, value_name = "PATH")]
     pub runtime_dir: Option<PathBuf>,
     /// Target Agent Process path inside the mounted namespace.
@@ -267,7 +270,8 @@ pub(crate) async fn boot_owned_host_instance(
         .or(explicit_cwd)
         .or(ambient_cwd);
     let base_config = apply_boot_trust_options(
-        HostBootConfig::product_with_root_resume(resume_root)?,
+        HostBootConfig::product_with_root_resume(resume_root)?
+            .with_owner_kind(HostOwnerKind::Isolated),
         trust_options,
         resume_rollout_id,
         ephemeral,
@@ -359,10 +363,31 @@ pub async fn run_rpc(args: RpcArgs) -> Result<()> {
     let target = validate_agent_target(&args.target)?;
     let (signal_tx, signal_rx) = oneshot::channel();
     spawn_signal_listener(signal_tx)?;
-    if args.attach {
+    if !args.isolated {
         validate_attach_args(&args)?;
-        let runtime_dir = resolve_attach_runtime_dir(args.runtime_dir.as_ref())?;
-        let paths = HostEndpointPaths::from_runtime_dir(&runtime_dir)?;
+        let paths = resolve_attach_paths(args.runtime_dir.as_deref())?;
+        if paths.probe_live_host()?.is_none() {
+            let msg = format!(
+                "HOST_NOT_RUNNING: No live canonical Alan host is running at {}. Start Alan.app or run `alan host serve` (or pass `--isolated` for an ephemeral instance).",
+                paths.socket.display()
+            );
+            let frame = RpcResponse::err(None, "attach", msg.clone());
+            if let Ok(line) = encode_lf_jsonl_line(&frame) {
+                let mut stdout = tokio::io::stdout();
+                let _ = stdout.write_all(&line).await;
+                let _ = stdout.flush().await;
+            }
+            anyhow::bail!("{msg}");
+        }
+        let runtime_dir = args
+            .runtime_dir
+            .clone()
+            .or_else(|| {
+                std::env::var_os(INSTANCE_RUNTIME_DIR_ENV)
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| paths.root.clone());
         let attachment = LocalAttachment::new(paths.clone())
             .connect_automation(&target)
             .await?;
@@ -734,18 +759,19 @@ fn validate_attach_args(args: &RpcArgs) -> Result<()> {
             && args.trust.grants.is_empty()
             && args.trust.packages.is_empty()
             && args.trust.fileservers.is_empty(),
-        "owner boot flags cannot be combined with `--attach`"
+        "owner boot flags require `--isolated` (attach-first is the default)"
     );
     Ok(())
 }
 
-fn resolve_attach_runtime_dir(explicit: Option<&PathBuf>) -> Result<PathBuf> {
+pub(crate) fn resolve_attach_paths(explicit: Option<&Path>) -> Result<HostEndpointPaths> {
     if let Some(dir) = explicit {
-        return Ok(dir.clone());
+        return HostEndpointPaths::resolve(Some(dir));
     }
-    std::env::var_os(INSTANCE_RUNTIME_DIR_ENV)
-        .map(PathBuf::from)
-        .context("select a live Alan instance with `--runtime-dir` or `ALAN_INSTANCE_RUNTIME_DIR`")
+    if let Some(dir) = std::env::var_os(INSTANCE_RUNTIME_DIR_ENV).filter(|v| !v.is_empty()) {
+        return HostEndpointPaths::resolve(Some(&PathBuf::from(dir)));
+    }
+    HostEndpointPaths::canonical()
 }
 
 fn resolve_owner_runtime_dir(explicit: Option<&PathBuf>) -> Result<(PathBuf, bool)> {

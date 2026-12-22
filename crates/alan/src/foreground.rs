@@ -60,15 +60,25 @@ fn interactive_config_with_posture(
 #[path = "foreground_tests.rs"]
 mod tests;
 
-pub(super) fn foreground_runtime_dir() -> Result<(PathBuf, bool)> {
-    if let Some(runtime_dir) = std::env::var_os(cli::host::INSTANCE_RUNTIME_DIR_ENV) {
-        return Ok((PathBuf::from(runtime_dir), false));
+pub(super) fn foreground_runtime_dir(
+    isolated: bool,
+) -> Result<(HostEndpointPaths, PathBuf, bool, bool)> {
+    if isolated {
+        let runtime_dir = generated_foreground_runtime_dir(&std::env::temp_dir())?;
+        let paths = HostEndpointPaths::from_runtime_dir(&runtime_dir)?;
+        return Ok((paths, runtime_dir, true, false));
+    }
+    if let Some(runtime_dir) = std::env::var_os(cli::host::INSTANCE_RUNTIME_DIR_ENV)
+        && !runtime_dir.is_empty()
+    {
+        let dir = PathBuf::from(runtime_dir);
+        let paths = HostEndpointPaths::resolve(Some(&dir))?;
+        return Ok((paths, dir, false, false));
     }
 
-    Ok((
-        generated_foreground_runtime_dir(&std::env::temp_dir())?,
-        true,
-    ))
+    let paths = HostEndpointPaths::canonical()?;
+    let runtime_dir = paths.root.clone();
+    Ok((paths, runtime_dir, false, true))
 }
 
 pub(super) fn generated_foreground_runtime_dir(temp_root: &Path) -> Result<PathBuf> {
@@ -90,6 +100,8 @@ pub(super) fn generated_foreground_runtime_dir(temp_root: &Path) -> Result<PathB
 )]
 pub(super) async fn run_bare_in_foreground_instance(
     paths: HostEndpointPaths,
+    attach_first: bool,
+    isolated: bool,
     mode: BareRunMode,
     resume_root: bool,
     resume_rollout_id: Option<String>,
@@ -150,8 +162,33 @@ pub(super) async fn run_bare_in_foreground_instance(
         .map(|resolved| resolved.host_path.clone())
         .or(explicit_cwd)
         .or(ambient_cwd);
+
+    // Attach-first: if a canonical instance is already live, attach as a non-owning client.
+    if attach_first && paths.probe_live_host()?.is_some() {
+        return run_bare_attached_client(
+            paths,
+            mode,
+            ephemeral,
+            no_resume_update,
+            candidate_cwd,
+            oneshot_grant_cwd,
+            no_auto_mount,
+            trust_posture,
+            alan_agent_engine::MemoryDomain::Default,
+            &mut interrupt,
+            &mut terminate,
+            &mut hangup,
+        )
+        .await;
+    }
+
+    let owner_kind = if isolated {
+        alan_os_host::HostOwnerKind::Isolated
+    } else {
+        alan_os_host::HostOwnerKind::Cli
+    };
     let base_config = cli::trust::apply_boot_trust_options(
-        HostBootConfig::product_with_root_resume(resume_root)?,
+        HostBootConfig::product_with_root_resume(resume_root)?.with_owner_kind(owner_kind),
         trust_options,
         resume_rollout_id,
         ephemeral,
@@ -177,6 +214,28 @@ pub(super) async fn run_bare_in_foreground_instance(
         .unwrap_or(alan_agent_engine::MemoryDomain::Default);
     let host = match AlanOsHost::boot(config, paths.clone()).await {
         Ok(host) => host,
+        Err(error)
+            if attach_first
+                && error
+                    .downcast_ref::<alan_os_host::HostAlreadyRunning>()
+                    .is_some() =>
+        {
+            return run_bare_attached_client(
+                paths,
+                mode,
+                ephemeral,
+                no_resume_update,
+                candidate_cwd,
+                oneshot_grant_cwd,
+                no_auto_mount,
+                trust_posture,
+                active_memory_domain,
+                &mut interrupt,
+                &mut terminate,
+                &mut hangup,
+            )
+            .await;
+        }
         Err(error) => {
             if is_json_mode {
                 println!(
@@ -200,9 +259,94 @@ pub(super) async fn run_bare_in_foreground_instance(
         .await
     });
 
-    let run_result: Result<i32> = tokio::select! {
+    let run_result = run_bare_client_session(
+        paths,
+        Some(project_boot),
+        root_model,
+        mode,
+        ephemeral,
+        no_resume_update,
+        candidate_cwd,
+        oneshot_grant_cwd,
+        no_auto_mount,
+        trust_posture,
+        active_memory_domain,
+        &mut interrupt,
+        &mut terminate,
+        &mut hangup,
+    )
+    .await;
+
+    let _ = shutdown.send(());
+    let server_result = server
+        .await
+        .context("Alan OS foreground instance task failed")?;
+    let exit_code = run_result?;
+    server_result?;
+    Ok(exit_code)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared bare client session runner"
+)]
+async fn run_bare_attached_client(
+    paths: HostEndpointPaths,
+    mode: BareRunMode,
+    ephemeral: bool,
+    no_resume_update: bool,
+    candidate_cwd: Option<PathBuf>,
+    oneshot_grant_cwd: Option<oneshot_cwd::ResolvedOneShotCwd>,
+    no_auto_mount: bool,
+    trust_posture: alan_agent_engine::TrustPosture,
+    active_memory_domain: alan_agent_engine::MemoryDomain,
+    interrupt: &mut tokio::signal::unix::Signal,
+    terminate: &mut tokio::signal::unix::Signal,
+    hangup: &mut tokio::signal::unix::Signal,
+) -> Result<i32> {
+    run_bare_client_session(
+        paths,
+        None,
+        None,
+        mode,
+        ephemeral,
+        no_resume_update,
+        candidate_cwd,
+        oneshot_grant_cwd,
+        no_auto_mount,
+        trust_posture,
+        active_memory_domain,
+        interrupt,
+        terminate,
+        hangup,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared bare client session runner"
+)]
+async fn run_bare_client_session(
+    paths: HostEndpointPaths,
+    owned_boot_id: Option<uuid::Uuid>,
+    root_model: Option<String>,
+    mode: BareRunMode,
+    ephemeral: bool,
+    no_resume_update: bool,
+    candidate_cwd: Option<PathBuf>,
+    oneshot_grant_cwd: Option<oneshot_cwd::ResolvedOneShotCwd>,
+    no_auto_mount: bool,
+    trust_posture: alan_agent_engine::TrustPosture,
+    active_memory_domain: alan_agent_engine::MemoryDomain,
+    interrupt: &mut tokio::signal::unix::Signal,
+    terminate: &mut tokio::signal::unix::Signal,
+    hangup: &mut tokio::signal::unix::Signal,
+) -> Result<i32> {
+    tokio::select! {
         result = async {
             let attachment = LocalAttachment::new(paths.clone()).connect().await?;
+            let project_boot = owned_boot_id.unwrap_or(attachment.boot_id);
             match mode {
                 BareRunMode::Interactive { images } => {
                     let store = alan_os_host::SystemStorePaths::detect()?;
@@ -211,7 +355,8 @@ pub(super) async fn run_bare_in_foreground_instance(
                         candidate_cwd.as_deref(),
                         &images,
                     )?;
-                    let initial_project_mount = if !no_auto_mount
+                    let initial_project_mount = if owned_boot_id.is_some()
+                        && !no_auto_mount
                         && let Some(candidate) = candidate_cwd.as_deref()
                         && should_auto_mount_cwd(candidate)
                     {
@@ -225,7 +370,7 @@ pub(super) async fn run_bare_in_foreground_instance(
                     } else {
                         None
                     };
-                    let is_unconfigured = root_model.is_none();
+                    let is_unconfigured = owned_boot_id.is_some() && root_model.is_none();
                     let workstream_root = attachment.root.clone();
                     let mut config = interactive_config_with_posture(
                         attachment.root,
@@ -437,15 +582,7 @@ pub(super) async fn run_bare_in_foreground_instance(
         => result,
         _ = terminate.recv() => Ok(143),
         _ = hangup.recv() => Ok(129),
-    };
-
-    let _ = shutdown.send(());
-    let server_result = server
-        .await
-        .context("Alan OS foreground instance task failed")?;
-    let exit_code = run_result?;
-    server_result?;
-    Ok(exit_code)
+    }
 }
 
 /// Resolve an explicit `ProjectBinding` for `candidate_dir` and attach its read-only

@@ -8,8 +8,13 @@ use std::time::Duration;
 use alan_agent_engine::TrustPosture;
 use alan_agent_protocol::{ContentPart, InputIntent, InputMode, ReasoningEffort};
 use alan_ap::FileKind;
-use alan_os_host::{EmbedEvent, EmbedEventStream, HostEndpointPaths, RootAgentClient};
+use alan_os_host::{
+    EmbedEvent, EmbedEventStream, HostCommandPlane, HostEndpointPaths, LocalAttachment,
+    OpenSessionRequest, ReifiedMountHandle, RootAgentClient, SavedProjectGrantStore,
+    SessionMountSpec,
+};
 use alan_service_manager::{RootBindingMode, RootPackageBinding, validate_package_id};
+use alan_shell::Shell;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -17,9 +22,11 @@ use uuid::Uuid;
 
 use crate::cli::rpc::handler::{
     classify_control_error, enforce_posture_ceiling, parse_confined_posture, read_bounded_ap_file,
-    validate_checkpoint_sha256, validate_ns_path,
+    resolve_granted_cwd, validate_agent_target, validate_checkpoint_sha256, validate_ns_path,
 };
-use crate::cli::rpc::{OwnedHostHandle, boot_owned_host_instance, generated_runtime_dir};
+use crate::cli::rpc::{
+    OwnedHostHandle, TransportFileServer, boot_owned_host_instance, generated_runtime_dir,
+};
 use crate::cli::trust::{ResolvedBareTrustOptions, parse_fileserver_cli_spec};
 
 use super::protocol::{EventCollector, WaitAccumulator, scan_wait_events, tool_text_result};
@@ -133,14 +140,14 @@ struct AlanStartArgs {
 }
 
 async fn tool_start(registry: &McpRegistry, args: Value) -> Result<Value> {
-    let args: AlanStartArgs = serde_json::from_value(args)?;
+    let mut args: AlanStartArgs = serde_json::from_value(args)?;
     let posture = match args.posture.as_deref() {
         Some(raw) => parse_confined_posture(raw)?.0,
         None => TrustPosture::Governed,
     };
     let instance_id = Uuid::new_v4().to_string();
-    let reify_ro = args.reify_ro.map(PathBuf::from);
-    if let Some(runtime_dir) = args.attach_runtime_dir {
+    let reify_ro = args.reify_ro.take().map(PathBuf::from);
+    if let Some(runtime_dir) = args.attach_runtime_dir.take() {
         ensure!(
             args.grants.is_empty()
                 && args.packages.is_empty()
@@ -157,6 +164,11 @@ async fn tool_start(registry: &McpRegistry, args: Value) -> Result<Value> {
                 "/agent/root",
                 reify_ro,
             )
+            .await;
+    }
+
+    if !registry.isolated {
+        return start_scoped_canonical_session(registry, instance_id, args, posture, reify_ro)
             .await;
     }
 
@@ -248,6 +260,111 @@ async fn tool_start(registry: &McpRegistry, args: Value) -> Result<Value> {
         "runtime_dir": runtime_dir.display().to_string(),
         "socket": paths.socket.display().to_string(),
         "root_pid": root_pid,
+        "attach_cmd": attach_cmd,
+    });
+    if let Some(mount) = reified_str {
+        out["reified_mount"] = Value::String(mount);
+    }
+    Ok(out)
+}
+
+async fn start_scoped_canonical_session(
+    registry: &McpRegistry,
+    instance_id: String,
+    args: AlanStartArgs,
+    posture: TrustPosture,
+    reify_ro: Option<PathBuf>,
+) -> Result<Value> {
+    let explicit_cwd = args.cwd.map(PathBuf::from);
+    let mut host_mounts = Vec::new();
+    let granted_cwd = if !args.grants.is_empty() || explicit_cwd.is_some() {
+        let store = SavedProjectGrantStore::system().ok();
+        let resolved =
+            resolve_granted_cwd(store.as_ref(), &args.grants, explicit_cwd.as_deref(), None)?;
+        if let Some(store) = store.as_ref() {
+            for grant_id in &args.grants {
+                let record = store.revalidate_grant(grant_id)?;
+                host_mounts.push(SessionMountSpec {
+                    host_path: record.canonical_path,
+                    access: record.access,
+                });
+            }
+        }
+        resolved
+    } else {
+        None
+    };
+
+    let paths = registry.resolve_target_paths()?;
+    if paths.probe_live_host()?.is_none() {
+        bail!(
+            "HOST_NOT_RUNNING: No live canonical Alan host is running at {}. Start Alan.app or run `alan host serve`, or launch `alan mcp-serve --isolated` for an ephemeral instance.",
+            paths.socket.display()
+        );
+    }
+
+    let opened = HostCommandPlane::new(paths.clone())
+        .open_session(OpenSessionRequest {
+            cwd: granted_cwd
+                .as_ref()
+                .map(|r| r.namespace_path.display().to_string()),
+            trust_posture: Some(posture),
+            llm_connection: None,
+            ephemeral_rollout: Some(args.ephemeral),
+            host_mounts,
+        })
+        .await?;
+
+    let target = validate_agent_target(&opened.agent_path)?;
+    let attachment = LocalAttachment::new(paths.clone())
+        .connect_automation(&target)
+        .await?;
+    let shell = Shell::new(attachment.root.clone());
+    let stream = EmbedEventStream::open(shell.clone(), target.clone()).await?;
+    let collector = EventCollector::start(stream);
+    let reified_mount = match reify_ro {
+        Some(dir) => Some(
+            ReifiedMountHandle::mount_at(
+                dir,
+                Arc::new(TransportFileServer(attachment.root.clone())),
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    let reified_str = reified_mount
+        .as_ref()
+        .map(|m| m.mount_point().display().to_string());
+    let runtime_dir = registry
+        .default_runtime_dir
+        .clone()
+        .or_else(|| {
+            std::env::var_os(crate::cli::host::INSTANCE_RUNTIME_DIR_ENV)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| paths.root.clone());
+    let inst = Arc::new(McpInstance {
+        runtime_dir: runtime_dir.clone(),
+        owned: false,
+        default_target: target.clone(),
+        boot_ceiling: Some(posture),
+        shell,
+        reified_mount: StdMutex::new(reified_mount),
+        host_shutdown: StdMutex::new(None),
+        host_task: StdMutex::new(None),
+        temp_runtime_dir: StdMutex::new(None),
+        collectors: StdMutex::new(HashMap::from([(target.clone(), collector)])),
+    });
+    let attach_cmd = inst.attach_cmd();
+    registry.insert(instance_id.clone(), inst);
+    let mut out = json!({
+        "instance_id": instance_id,
+        "boot_id": opened.boot_id.to_string(),
+        "pid": opened.pid,
+        "target": target,
+        "runtime_dir": runtime_dir.display().to_string(),
+        "socket": paths.socket.display().to_string(),
         "attach_cmd": attach_cmd,
     });
     if let Some(mount) = reified_str {

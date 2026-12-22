@@ -101,7 +101,7 @@ pub(crate) fn tool_definitions() -> Value {
         "tools": [
             {
                 "name": "alan_start",
-                "description": "Boot with explicit saved grants or attach to a live instance. Attachments start read-only. Ask the owner to grant control. Inspect /agent/root/machine/ctl for writable and /agent/root/namespace for mounts. A cwd alone grants no access.",
+                "description": "Bind or create a scoped Agent Process inside the canonical Alan host (fail-closed with HOST_NOT_RUNNING when offline unless mcp-serve was launched with --isolated). Attachments start read-only until granted under ADR-0071. A cwd alone grants no access.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

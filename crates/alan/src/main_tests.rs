@@ -322,13 +322,29 @@ fn external_control_subcommands_and_schema_flag_parse_cleanly() {
     assert!(!uses_product_stores(ns_ls.command.as_ref()));
     assert!(matches!(ns_ls.command, Some(Commands::Ns(_))));
 
-    let rpc_owner = Cli::try_parse_from(["alan", "rpc"]).unwrap();
-    assert!(uses_product_stores(rpc_owner.command.as_ref()));
+    let rpc_default = Cli::try_parse_from(["alan", "rpc"]).unwrap();
+    assert!(!uses_product_stores(rpc_default.command.as_ref()));
     let rpc_attach = Cli::try_parse_from(["alan", "rpc", "--attach"]).unwrap();
     assert!(!uses_product_stores(rpc_attach.command.as_ref()));
+    let rpc_isolated = Cli::try_parse_from(["alan", "rpc", "--isolated"]).unwrap();
+    assert!(uses_product_stores(rpc_isolated.command.as_ref()));
+    assert!(Cli::try_parse_from(["alan", "rpc", "--attach", "--isolated"]).is_err());
 
-    let mcp_owner = Cli::try_parse_from(["alan", "mcp-serve"]).unwrap();
-    assert!(uses_product_stores(mcp_owner.command.as_ref()));
+    let mcp_default = Cli::try_parse_from(["alan", "mcp-serve"]).unwrap();
+    assert!(!uses_product_stores(mcp_default.command.as_ref()));
     let mcp_attach = Cli::try_parse_from(["alan", "mcp-serve", "--attach"]).unwrap();
     assert!(!uses_product_stores(mcp_attach.command.as_ref()));
+    let mcp_isolated = Cli::try_parse_from(["alan", "mcp-serve", "--isolated"]).unwrap();
+    assert!(uses_product_stores(mcp_isolated.command.as_ref()));
+    assert!(Cli::try_parse_from(["alan", "mcp-serve", "--attach", "--isolated"]).is_err());
+
+    let bare_isolated = Cli::try_parse_from(["alan", "--isolated"]).unwrap();
+    assert!(bare_isolated.isolated);
+    let host_serve_isolated = Cli::try_parse_from(["alan", "host", "serve", "--isolated"]).unwrap();
+    assert!(matches!(
+        host_serve_isolated.command,
+        Some(Commands::Host {
+            action: HostAction::Serve(args)
+        }) if args.isolated
+    ));
 }

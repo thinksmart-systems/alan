@@ -66,6 +66,10 @@ async fn main() -> Result<()> {
         "`--no-auto-mount` only applies to bare `alan`"
     );
     anyhow::ensure!(
+        !cli.isolated || cli.command.is_none(),
+        "`--isolated` before a subcommand only applies to bare `alan`; pass `--isolated` after the subcommand"
+    );
+    anyhow::ensure!(
         cli.schema.is_none() || cli.command.is_none(),
         "`--schema` only applies to bare `alan`"
     );
@@ -118,10 +122,12 @@ async fn main() -> Result<()> {
                     response_schema,
                 )?;
 
-                let (runtime_dir, remove_runtime_dir) = foreground::foreground_runtime_dir()?;
-                let paths = HostEndpointPaths::from_runtime_dir(&runtime_dir)?;
+                let (paths, runtime_dir, remove_runtime_dir, attach_first) =
+                    foreground::foreground_runtime_dir(cli.isolated)?;
                 let result = foreground::run_bare_in_foreground_instance(
                     paths,
+                    attach_first,
+                    cli.isolated,
                     mode,
                     resume,
                     resume_rollout_id,

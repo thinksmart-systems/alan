@@ -36,6 +36,9 @@ pub struct Cli {
     /// Do not automatically mount the launch project directory into `/mnt`.
     #[arg(long)]
     pub no_auto_mount: bool,
+    /// Boot an independent isolated foreground instance instead of targeting the canonical runtime directory.
+    #[arg(long)]
+    pub isolated: bool,
     /// Record typed input advice using this evaluator profile; never auto-run advice.
     #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub shadow_evaluator: Option<String>,
@@ -623,8 +626,8 @@ pub fn validate_bare_flags(
 /// Whether the parsed command accesses product stores and should retain `InstallationAccess`.
 pub fn uses_product_stores(command: Option<&Commands>) -> bool {
     match command {
-        Some(Commands::Rpc(args)) => !args.attach,
-        Some(Commands::McpServe(args)) => !args.attach,
+        Some(Commands::Rpc(args)) => args.isolated,
+        Some(Commands::McpServe(args)) => args.isolated,
         _ => matches!(
             command,
             None | Some(Commands::Connection { .. })
