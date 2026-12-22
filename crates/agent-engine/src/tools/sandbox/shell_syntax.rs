@@ -568,8 +568,8 @@ pub(crate) fn review_command(command: &str) -> std::borrow::Cow<'_, str> {
     let mut redirect = false;
     for token in tokens {
         let raw = &command[token.raw_start..token.raw_end];
-        let boundary = end == 0
-            || command[end..token.raw_start].contains([';', '&', '|', '(', ')', '{', '}', '\n']);
+        let gap = &command[end..token.raw_start];
+        let boundary = end == 0 || gap.contains([';', '&', '|', '(', ')', '{', '}', '\n']);
         end = token.raw_end;
         if boundary {
             data = false;
@@ -589,6 +589,11 @@ pub(crate) fn review_command(command: &str) -> std::borrow::Cow<'_, str> {
             // Preserve offsets without splitting UTF-8 characters.
             view.to_mut()
                 .replace_range(token.raw_start..end, &" ".repeat(raw.len()));
+        }
+        // A downstream program can execute its stdin. Keep the original
+        // pipeline unless the consumer is itself a known data operation.
+        if !data && gap.split("||").any(|part| part.contains('|')) {
+            return command.into();
         }
     }
     view

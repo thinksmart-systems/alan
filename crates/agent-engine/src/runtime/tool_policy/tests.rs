@@ -937,6 +937,8 @@ fn literal_documentation_is_data_but_actual_operations_still_require_review() {
         "rg mkfs README.md",
         "printf '%s' 'git push --force'",
         "echo '删除 rm -rf /' | grep sudo",
+        "grep 'mkfs' README.md | head -n 1",
+        "grep 'mkfs' README.md || true",
     ] {
         assert!(
             matches!(check(command), ToolPolicyDecision::Allow { .. }),
@@ -946,6 +948,8 @@ fn literal_documentation_is_data_but_actual_operations_still_require_review() {
     for command in [
         "grep sudo README.md && sudo ls",
         "printf data > .git/hooks/pre-commit",
+        "printf '%s' 'sudo true' | sh",
+        "echo 'sudo true' | cat | sh",
         "echo ok; mkfs disk",
         r#"printf '%s' "$(sudo ls)""#,
     ] {
