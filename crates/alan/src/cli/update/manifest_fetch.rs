@@ -5,43 +5,19 @@ use super::semver::SemVer;
 use super::{ReleaseChannel, ReleaseManifest, validate_http_url, validate_manifest_metadata};
 use anyhow::{Context, Result, anyhow, ensure};
 use reqwest::StatusCode;
-use std::future::Future;
 use std::time::Duration;
 
 /// Per-attempt timeout for release manifest HTTP requests.
 pub(crate) const MANIFEST_FETCH_TIMEOUT_SECS: u64 = 15;
 /// Maximum number of manifest fetch attempts (initial request plus retries).
-pub(crate) const MANIFEST_FETCH_MAX_ATTEMPTS: usize = 3;
+const MANIFEST_FETCH_MAX_ATTEMPTS: usize = 3;
 /// Base delay between manifest fetch retries.
-pub(crate) const MANIFEST_FETCH_BACKOFF_MILLIS: u64 = 250;
+#[cfg(not(test))]
+const MANIFEST_FETCH_BACKOFF_MILLIS: u64 = 250;
+#[cfg(test)]
+const MANIFEST_FETCH_BACKOFF_MILLIS: u64 = 1;
 
-/// Retry policy for release manifest fetching.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ManifestFetchPolicy {
-    /// Per-attempt request timeout.
-    pub timeout: Duration,
-    /// Total attempts, including the initial request.
-    pub max_attempts: usize,
-    /// Base backoff delay, doubled after each failed attempt.
-    pub backoff: Duration,
-}
-
-impl Default for ManifestFetchPolicy {
-    fn default() -> Self {
-        Self {
-            timeout: Duration::from_secs(MANIFEST_FETCH_TIMEOUT_SECS),
-            max_attempts: MANIFEST_FETCH_MAX_ATTEMPTS,
-            backoff: Duration::from_millis(MANIFEST_FETCH_BACKOFF_MILLIS),
-        }
-    }
-}
-
-pub(crate) struct ManifestFetchAttemptError {
-    pub retryable: bool,
-    pub error: anyhow::Error,
-}
-
-/// Fetch and validate the release manifest using the default retry policy.
+/// Fetch and validate the release manifest, retrying bounded transient failures.
 pub(crate) async fn fetch_and_validate_manifest(
     client: &reqwest::Client,
     manifest_url: &str,
@@ -49,133 +25,56 @@ pub(crate) async fn fetch_and_validate_manifest(
     requested_ver: Option<&SemVer>,
     expected_channel: Option<ReleaseChannel>,
 ) -> Result<ReleaseManifest> {
-    fetch_and_validate_manifest_with(
-        client,
-        manifest_url,
-        target_triple,
-        requested_ver,
-        expected_channel,
-        &ManifestFetchPolicy::default(),
-        tokio::time::sleep,
-    )
-    .await
-}
+    let timeout = Duration::from_secs(MANIFEST_FETCH_TIMEOUT_SECS);
+    let base_backoff = Duration::from_millis(MANIFEST_FETCH_BACKOFF_MILLIS);
+    let mut attempt = 0usize;
 
-/// Fetch and validate the release manifest with an injectable retry policy and sleep function.
-pub(crate) async fn fetch_and_validate_manifest_with<S, SFut>(
-    client: &reqwest::Client,
-    manifest_url: &str,
-    target_triple: &str,
-    requested_ver: Option<&SemVer>,
-    expected_channel: Option<ReleaseChannel>,
-    policy: &ManifestFetchPolicy,
-    sleep: S,
-) -> Result<ReleaseManifest>
-where
-    S: FnMut(Duration) -> SFut,
-    SFut: Future<Output = ()>,
-{
-    fetch_and_validate_manifest_with_attempt(
-        manifest_url,
-        target_triple,
-        requested_ver,
-        expected_channel,
-        policy,
-        || fetch_manifest_body_once(client, manifest_url, policy.timeout),
-        sleep,
-    )
-    .await
-}
+    let body = loop {
+        attempt += 1;
+        let outcome = fetch_manifest_body_once(client, manifest_url, timeout).await;
+        match outcome {
+            Ok(bytes) => break bytes,
+            Err((true, _)) if attempt < MANIFEST_FETCH_MAX_ATTEMPTS => {
+                let delay = base_backoff.saturating_mul(1u32 << (attempt - 1));
+                tokio::time::sleep(delay).await;
+            }
+            Err((_, err)) => {
+                return Err(err.context(format!("fetch release manifest from `{manifest_url}`")));
+            }
+        }
+    };
 
-/// Fetch and validate the release manifest with an injectable attempt function.
-pub(crate) async fn fetch_and_validate_manifest_with_attempt<F, Fut, S, SFut>(
-    manifest_url: &str,
-    target_triple: &str,
-    requested_ver: Option<&SemVer>,
-    expected_channel: Option<ReleaseChannel>,
-    policy: &ManifestFetchPolicy,
-    attempt: F,
-    sleep: S,
-) -> Result<ReleaseManifest>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<Vec<u8>, ManifestFetchAttemptError>>,
-    S: FnMut(Duration) -> SFut,
-    SFut: Future<Output = ()>,
-{
-    let body = retry_manifest_fetch(manifest_url, policy, attempt, sleep).await?;
     let manifest: ReleaseManifest = serde_json::from_slice(&body)
         .with_context(|| format!("parse release manifest JSON from `{manifest_url}`"))?;
     validate_manifest(&manifest, target_triple, requested_ver, expected_channel)?;
     Ok(manifest)
 }
 
-/// Run a manifest fetch attempt up to `policy.max_attempts` times, retrying transient failures.
-pub(crate) async fn retry_manifest_fetch<T, F, Fut, S, SFut>(
-    manifest_url: &str,
-    policy: &ManifestFetchPolicy,
-    mut attempt: F,
-    mut sleep: S,
-) -> Result<T>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<T, ManifestFetchAttemptError>>,
-    S: FnMut(Duration) -> SFut,
-    SFut: Future<Output = ()>,
-{
-    let max_attempts = policy.max_attempts.max(1);
-    let mut attempt_index = 0usize;
-    loop {
-        attempt_index += 1;
-        match attempt().await {
-            Ok(value) => return Ok(value),
-            Err(err) if err.retryable && attempt_index < max_attempts => {
-                let delay = policy
-                    .backoff
-                    .saturating_mul(1u32 << (attempt_index - 1).min(8));
-                sleep(delay).await;
-            }
-            Err(err) => {
-                return Err(err
-                    .error
-                    .context(format!("fetch release manifest from `{manifest_url}`")));
-            }
-        }
-    }
-}
-
 async fn fetch_manifest_body_once(
     client: &reqwest::Client,
     manifest_url: &str,
     timeout: Duration,
-) -> Result<Vec<u8>, ManifestFetchAttemptError> {
+) -> std::result::Result<Vec<u8>, (bool, anyhow::Error)> {
     let response = client
         .get(manifest_url)
         .timeout(timeout)
         .send()
         .await
-        .map_err(transport_attempt_error)?;
+        .map_err(|err| (is_retryable_transport_error(&err), anyhow::Error::new(err)))?;
 
     let status = response.status();
     if !status.is_success() {
-        return Err(ManifestFetchAttemptError {
-            retryable: is_retryable_status(status),
-            error: anyhow!("release manifest request failed: HTTP {status}"),
-        });
+        return Err((
+            is_retryable_status(status),
+            anyhow!("release manifest request failed: HTTP {status}"),
+        ));
     }
 
     response
         .bytes()
         .await
         .map(|bytes| bytes.to_vec())
-        .map_err(transport_attempt_error)
-}
-
-fn transport_attempt_error(err: reqwest::Error) -> ManifestFetchAttemptError {
-    ManifestFetchAttemptError {
-        retryable: is_retryable_transport_error(&err),
-        error: anyhow::Error::new(err),
-    }
+        .map_err(|err| (is_retryable_transport_error(&err), anyhow::Error::new(err)))
 }
 
 fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
