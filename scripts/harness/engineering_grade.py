@@ -62,8 +62,20 @@ assert result.wasSuccessful() and not result.skipped and result.testsRun>=12
 """
 CLI = """
 import hidden_release as h
-args=h.manifest_mod.parse_args(['--assets-dir','.', '--version','0.1.11','--require-host-targets','aarch64-apple-darwin'])
-assert args.require_host_targets=='aarch64-apple-darwin'
+from unittest.mock import patch
+m=h.manifest_mod
+base=['--assets-dir','.', '--version','0.1.11','--require-host-targets']
+target='aarch64-apple-darwin'
+with patch.object(m,'build_release_manifest',side_effect=StopIteration) as generate:
+    try: m.main(base+[target+', '+target])
+    except StopIteration: pass
+    else: raise AssertionError('main did not invoke the generator')
+    assert set(generate.call_args.kwargs['require_host_targets'])=={target}
+    generate.reset_mock()
+    try: m.main(base+['unknown-target'])
+    except m.ManifestError: pass
+    else: raise AssertionError('unknown host target allowed')
+    generate.assert_not_called()
 """
 
 

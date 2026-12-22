@@ -8,16 +8,24 @@ const MODEL: &str = "deepseek/deepseek-v4.1-flash";
 #[derive(Default)]
 struct Workspace {
     source: String,
+    files: std::collections::BTreeMap<String, String>,
     actions: Vec<Value>,
 }
 
-struct SnapshotTool(&'static str, Arc<Mutex<Workspace>>);
+struct SnapshotTool(&'static str, Arc<Mutex<Workspace>>, bool);
 
 impl Tool for SnapshotTool {
     fn name(&self) -> &str {
         self.0
     }
     fn description(&self) -> &str {
+        if self.2 {
+            return if self.0 == "read_snapshot" {
+                "Read a workspace file by alias. Lines start at 1, up to 200 lines per read."
+            } else {
+                "Replace one unique literal old substring with new in the named file. Include enough surrounding text."
+            };
+        }
         if self.0 == "read_snapshot" {
             "Read the sole writable file in the isolated repository snapshot. Lines start at 1."
         } else {
@@ -25,19 +33,42 @@ impl Tool for SnapshotTool {
         }
     }
     fn parameters_schema(&self) -> Value {
-        if self.0 == "read_snapshot" {
+        let mut schema = if self.0 == "read_snapshot" {
             json!({"type":"object","properties":{"start":{"type":"integer"},"end":{"type":"integer"}},"additionalProperties":false})
         } else {
             json!({"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"],"additionalProperties":false})
+        };
+        if self.2 {
+            schema["properties"]["file"] =
+                json!({"type":"string","enum":["rpc","checkout","release","delivery"]});
+            if schema["required"].is_null() {
+                schema["required"] = json!([]);
+            }
+            schema["required"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("file"));
         }
+        schema
     }
     fn execute(&self, args: Value, _: &ToolContext) -> ToolResult {
         let mut file = self.1.lock().unwrap();
+        let alias = args["file"].as_str().unwrap_or("");
+        let source = if self.2 {
+            let Some(source) = file.files.get_mut(alias) else {
+                file.actions
+                    .push(json!({"tool":self.0,"file":alias,"changed":false,"invalid":true}));
+                return Box::pin(async { Ok(json!("Unknown file alias")) });
+            };
+            source
+        } else {
+            &mut file.source
+        };
         let mut changed = false;
         let text = if self.0 == "read_snapshot" {
             let start = args["start"].as_u64().unwrap_or(1).max(1);
             let end = args["end"].as_u64().unwrap_or(start.saturating_add(159));
-            file.source
+            source
                 .lines()
                 .skip((start - 1) as usize)
                 .take((end.saturating_sub(start - 1)).min(200) as usize)
@@ -46,15 +77,16 @@ impl Tool for SnapshotTool {
         } else if let (Some(old), Some(new)) = (args["old"].as_str(), args["new"].as_str())
             && !old.is_empty()
             && old != new
-            && file.source.matches(old).count() == 1
+            && source.matches(old).count() == 1
         {
-            file.source = file.source.replacen(old, new, 1);
+            *source = source.replacen(old, new, 1);
             changed = true;
             "Applied one replacement.".to_string()
         } else {
             "Rejected. Read the current source and provide a unique nonempty old string and a different new string.".to_string()
         };
-        file.actions.push(json!({"tool":self.0,"changed":changed}));
+        file.actions
+            .push(json!({"tool":self.0,"changed":changed,"file":alias}));
         Box::pin(async move { Ok(serde_json::to_value(ContentPart::text(text))?) })
     }
 }
@@ -127,7 +159,10 @@ impl Meter {
             .is_some_and(|s| {
                 !s.trim().is_empty() && req.messages.iter().any(|m| m.content.contains(s.trim()))
             });
-        calls.push(json!({"start_ms":self.started.elapsed().as_millis(),"summary":summary,"read":read,"stream":stream,"limit":limit,"reserve":input,"usage":null,"effort":req.reasoning.effort}));
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        calls.push(json!({"unix":unix,"start_ms":self.started.elapsed().as_millis(),"summary":summary,"read":read,"stream":stream,"limit":limit,"reserve":input,"usage":null,"effort":req.reasoning.effort}));
         eprintln!(
             "ENGINEERING call={} summary={summary} limit={limit} stream={stream}",
             index + 1
@@ -214,27 +249,41 @@ impl LlmProvider for Meter {
 fn append_history<'a>(
     state: &mut RuntimeLoopState,
     refs: &mut impl Iterator<Item = (usize, &'a Value)>,
+    batch: Option<usize>,
 ) -> usize {
     let target = state.context_window_tokens() as usize * 73 / 100;
     let mut count = 0;
-    while state.machine.estimated_prompt_tokens() < target {
+    while batch.map_or_else(
+        || state.machine.estimated_prompt_tokens() < target,
+        |n| count < n,
+    ) {
         let Some((idx, item)) = refs.next() else {
             break;
         };
         let id = format!("history_{idx}");
         state
             .machine
-            .push_tape_message(Message::assistant_with_tools(
+            .add_assistant_message_with_tool_calls_and_reasoning(
                 "",
                 vec![ToolRequest {
                     id: id.clone(),
                     name: "read_reference".into(),
                     arguments: json!({"file":item["file"],"offset":item["offset"]}),
                 }],
-            ));
+                None,
+                None,
+                &[],
+            );
+        // Paired arms replay identical structured chunks. Native file reads
+        // use the same text payload as the live read_snapshot tool.
+        let payload = if batch.is_some() {
+            item["text"].clone()
+        } else {
+            serde_json::to_value(ContentPart::text(item["text"].as_str().unwrap())).unwrap()
+        };
         state
             .machine
-            .push_tape_message(Message::tool_text(id, item["text"].as_str().unwrap()));
+            .add_tool_message(&id, "read_reference", payload);
         count += 1;
     }
     count
@@ -303,17 +352,36 @@ async fn engineering_history() {
         limits,
         rejected: rejected.clone(),
     };
+    let endurance = case["arm"].is_string();
+    let batch = case["batch"].as_u64().map(|n| n as usize);
+    let files = if endurance {
+        serde_json::from_value(case["files"].clone()).unwrap()
+    } else {
+        Default::default()
+    };
     let workspace = Arc::new(Mutex::new(Workspace {
-        source: case["source"].as_str().unwrap().into(),
+        source: case["source"].as_str().unwrap_or_default().into(),
+        files,
         ..Default::default()
     }));
     let mut tools = ToolRegistry::new();
     for name in ["read_snapshot", "edit_snapshot"] {
-        tools.register(SnapshotTool(name, workspace.clone()));
+        tools.register(SnapshotTool(name, workspace.clone(), endurance));
     }
     let mut state = create_test_state_with_provider_and_tools(meter, tools).await;
     state.runtime_config = RuntimeConfig::from(&config);
     state.core_config = config;
+    let store = tempfile::tempdir().unwrap();
+    if endurance {
+        state.machine = AgentMachine::new_with_recorder_in_dir("/proc/1", MODEL, store.path())
+            .await
+            .unwrap();
+        state.runtime_config.compaction_preserve_kv_cache_prefix = case["arm"] == "prefix";
+        // Paired short-history arms differ only in elective pre-turn pressure.
+        if batch.is_some() && case["arm"] != "full" {
+            state.runtime_config.compaction_soft_trigger_ratio = 0.025;
+        }
+    }
     let cfg = &state.runtime_config;
     let runtime = json!({"timeout_secs":cfg.llm_request_timeout_secs,"catalog_window":catalog_window,"override":case["window"],"feedback":case["feedback"]==true,"model":MODEL,"live":live,"window":state.context_window_tokens(),
         "max":cfg.max_tokens,
@@ -322,8 +390,29 @@ async fn engineering_history() {
     println!("RUNTIME {runtime}");
     let mut refs = case["history"].as_array().unwrap().iter().enumerate();
     for (phase, input) in case["turns"].as_array().unwrap().iter().enumerate() {
+        let mut recovered = false;
+        if case["restart"].as_u64() == Some(phase as u64) {
+            state.machine.flush_recorder().await.unwrap();
+            let path = state.machine.rollout_path().unwrap().clone();
+            let old = state.machine.tape_summary().map(str::to_owned);
+            let count = state.machine.compaction_count();
+            let len = state.machine.tape_len();
+            state.machine = AgentMachine::new();
+            state.machine =
+                AgentMachine::load_from_rollout_in_dir(&path, "/proc/2", MODEL, store.path())
+                    .await
+                    .unwrap();
+            recovered = state.machine.tape_summary() == old.as_deref()
+                && count == state.machine.compaction_count()
+                && state.machine.tape_len() == len;
+            eprintln!(
+                "RELOAD ok={recovered} lengths={len}/{} counts={count}/{}",
+                state.machine.tape_len(),
+                state.machine.compaction_count()
+            );
+        }
         let injected = if phase > 0 {
-            append_history(&mut state, &mut refs)
+            append_history(&mut state, &mut refs, batch)
         } else {
             0
         };
@@ -374,12 +463,19 @@ async fn engineering_history() {
             }
         }
         let mut ws = workspace.lock().unwrap();
-        let report = json!({"phase":phase,"injected":injected,"estimate":estimate,"turn_ok":result.is_ok(),
+        let reply = if endurance {
+            state.machine.messages().last().and_then(|msg| {
+                matches!(msg, Message::Assistant { .. }).then(|| msg.non_thinking_text_content())
+            })
+        } else {
+            None
+        };
+        let report = json!({"files":ws.files,"reply":reply,"recovered":recovered,"phase":phase,"injected":injected,"estimate":estimate,"turn_ok":result.is_ok(),
             "elapsed_ms":now.elapsed().as_millis(),"compactions":state.machine.compaction_count()-before,
             "committed":committed,"calls":fresh,"source":ws.source,"actions":std::mem::take(&mut ws.actions),
             "failure":failure, "rejected": rejected.lock().unwrap().take(), "smoke": smoke});
         println!("PHASE {report}");
-        if result.is_err() {
+        if result.is_err() || (endurance && report["rejected"].is_string()) {
             break;
         }
     }
