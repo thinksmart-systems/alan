@@ -388,7 +388,7 @@ impl Store {
             });
             self.toast
                 .set(Some(("Unmounting Finder view…".into(), true)));
-            self.drain_resources(vec![mount], vec![]);
+            self.drain_resources(vec![mount], None);
             return;
         }
         let Some(instance) = self
@@ -424,7 +424,7 @@ impl Store {
                             .instances
                             .with_untracked(|list| list.iter().any(|i| i.key() == k)) =>
                 {
-                    store.drain_resources(vec![mount], vec![]);
+                    store.drain_resources(vec![mount], None);
                 }
                 Ok(mount) => {
                     let shown = mount.mount_dir.clone();

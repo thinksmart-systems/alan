@@ -238,7 +238,12 @@ impl Store {
     }
 
     // Retain the tile, its position and the user's current focus while the Host starts.
-    pub(crate) fn finish_blank(&self, id: Id, boot: Option<&str>) -> Option<(String, bool)> {
+    pub(crate) fn finish_blank(
+        &self,
+        id: Id,
+        boot: Option<&str>,
+        agent_path: Option<&str>,
+    ) -> Option<(String, bool)> {
         let d = self.desktop;
         let mut active = false;
         let mut bound = false;
@@ -246,7 +251,8 @@ impl Store {
             if let Some(t) = b.tiles.iter_mut().find(|t| t.id == id && t.starting) {
                 t.starting = false;
                 if let Some(k) = boot {
-                    t.target = Target::Agent(k.into(), "/agent/root".into());
+                    let path = agent_path.unwrap_or("/agent/root");
+                    t.target = Target::Agent(k.into(), path.into());
                     active = b.active == Some(id) && !b.overview;
                     bound = true;
                 }
@@ -751,17 +757,17 @@ mod tests {
             });
             d.board.update(|b| b.tiles[1].starting = true);
             assert!(store.ask_from_view(id).is_err());
-            assert_eq!(store.finish_blank(id, None), None);
+            assert_eq!(store.finish_blank(id, None, None), None);
             assert_eq!(d.blank_text.get()[&id], "!ls");
             d.board.update(|b| b.tiles[1].starting = true);
             store.new_unbound_view();
             let fresh = store.focus_view();
             assert!(fresh["environment"].is_null());
             assert_eq!(
-                store.finish_blank(id, Some("new")),
+                store.finish_blank(id, Some("new"), None),
                 Some(("!ls".into(), false))
             );
-            assert_eq!(store.finish_blank(id, Some("new")), None);
+            assert_eq!(store.finish_blank(id, Some("new"), None), None);
             assert_eq!(store.focus_view(), fresh);
             let board = d.board.get();
             assert_eq!(board.tiles.len(), 3);

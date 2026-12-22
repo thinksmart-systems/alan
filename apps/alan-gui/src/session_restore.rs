@@ -303,17 +303,15 @@ impl Store {
         for k in keys {
             self.send(Intent::Detach(k));
         }
-        let hosts: Vec<ManagedHost> = self
-            .managed_hosts
-            .with(|map| map.drain().map(|(_, h)| h).collect());
+        let canonical_host = self.canonical_host.with(Option::take);
         let mounts: Vec<ReifiedMount> = self
             .reified_mounts
             .with(|map| map.drain().map(|(_, m)| m).collect());
         self.mounted_paths.update(HashMap::clear);
-        if mounts.is_empty() && hosts.is_empty() {
+        if mounts.is_empty() && canonical_host.is_none() {
             self.try_finalize_quit_snapshot();
         } else {
-            self.drain_resources(mounts, hosts);
+            self.drain_resources(mounts, canonical_host);
         }
         self.finish_shutdown();
     }
@@ -337,15 +335,19 @@ impl Store {
         }
     }
 
-    pub(crate) fn drain_resources(&self, mounts: Vec<ReifiedMount>, hosts: Vec<ManagedHost>) {
-        if mounts.is_empty() && hosts.is_empty() {
+    pub(crate) fn drain_resources(
+        &self,
+        mounts: Vec<ReifiedMount>,
+        canonical_host: Option<ManagedHost>,
+    ) {
+        if mounts.is_empty() && canonical_host.is_none() {
             return;
         }
         let store = *self;
         self.stopping.update(|count| *count += 1);
         spawn_detached(async move {
             let (errors, failed_boots) =
-                blocking(move || crate::host_runner::shutdown_all(mounts, hosts))
+                blocking(move || crate::host_runner::shutdown_all(mounts, canonical_host))
                     .await
                     .unwrap_or_else(|_| (vec!["Shutdown worker failed".into()], HashSet::new()));
             let clean = errors.is_empty();
@@ -499,27 +501,53 @@ impl Store {
         let grants = slot.meta.grant_ids.clone();
         let seed_rollout_id = rollout_id.clone();
         let seed_grants = grants.clone();
+        let existing_canonical = self.canonical_instance().map(|i| i.candidate);
 
-        let booted =
-            blocking(move || ManagedHost::resume_with_grants(&dir, posture, &grants, &rollout_id))
-                .await;
+        let booted = blocking(
+            move || -> anyhow::Result<(Option<ManagedHost>, crate::discovery::Candidate, String)> {
+                let (owned_host, candidate) = if let Some(cand) = existing_canonical {
+                    (None, cand)
+                } else if let Ok(cand) = crate::discovery::inspect_canonical() {
+                    (None, cand)
+                } else {
+                    match ManagedHost::spawn_canonical(posture) {
+                        Ok(host) => {
+                            let cand = host.candidate.clone();
+                            (Some(host), cand)
+                        }
+                        Err(err) => {
+                            let cand = crate::discovery::inspect_canonical().map_err(|_| err)?;
+                            (None, cand)
+                        }
+                    }
+                };
+                let opened = crate::client::open_session_sync(
+                    &candidate,
+                    &dir,
+                    LaunchMode::Fresh,
+                    posture,
+                    &[],
+                )?;
+                Ok((owned_host, candidate, opened.agent_path))
+            },
+        )
+        .await;
 
         if self.quitting.get_untracked()
             || !self
                 .restore_slots
                 .with_untracked(|m| m.contains_key(&slot_id))
         {
-            if let Ok(Ok(host)) = booted {
-                self.drain_resources(vec![], vec![host]);
+            if let Ok(Ok((Some(host), _, _))) = booted {
+                self.drain_resources(vec![], Some(host));
                 self.finish_shutdown();
             }
             return;
         }
 
         match booted {
-            Ok(Ok(host)) => {
-                let boot_id = host.candidate.status.boot_id.clone();
-                let seed_root_agent = host.root_agent.clone();
+            Ok(Ok((owned_host, candidate, seed_root_agent))) => {
+                let boot_id = candidate.status.boot_id.clone();
                 if !clean_shutdown {
                     slot.meta.shutdown_verified = false;
                 }
@@ -535,13 +563,19 @@ impl Store {
                         m.insert(boot_id.clone(), n);
                     });
                 }
-                // Bind through the attaching `/agent/root` alias so the focused
-                // composer receives the restored draft directly and `Desktop::rebind`
-                // migrates it to the concrete root PID when `Update::Live` arrives.
-                let attaching_target = Target::Agent(boot_id.clone(), "/agent/root".into());
-                self.desktop
-                    .rebind(Target::RestoringSlot(slot_id), &attaching_target);
-                self.attach_managed_with_options(host, false, false, is_focused);
+                let target = Target::Agent(boot_id.clone(), seed_root_agent.clone());
+                self.desktop.rebind(Target::RestoringSlot(slot_id), &target);
+                if let Some(host) = owned_host {
+                    self.attach_canonical_owned(host, is_focused);
+                } else if !self
+                    .instances
+                    .with_untracked(|list| list.iter().any(|i| i.key() == boot_id))
+                {
+                    self.attach(candidate);
+                }
+                if is_focused {
+                    self.focus_agent(&boot_id, seed_root_agent.clone());
+                }
                 // Seed continuity and root identity on the attaching instance until
                 // the first live snapshot arrives so an immediate Quit (including
                 // between `Update::Live` and `Update::Snapshot`, or before
@@ -565,9 +599,9 @@ impl Store {
                     }
                 });
                 if !draft_text.is_empty() {
-                    self.restore_draft(attaching_target.clone(), draft_text, vec![]);
+                    self.restore_draft(target.clone(), draft_text, vec![]);
                 }
-                self.set_target_stage(attaching_target, stage_tab);
+                self.set_target_stage(target, stage_tab);
                 self.refresh_projects();
             }
             Ok(Err(err)) => {

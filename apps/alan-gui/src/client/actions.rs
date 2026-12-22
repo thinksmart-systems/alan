@@ -1,4 +1,135 @@
 use super::*;
+use crate::host_runner::{LaunchMode, Posture};
+use crate::model::MountChip;
+
+/// Result of opening an isolated scoped Agent Process inside the canonical host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenedSession {
+    pub boot_id: String,
+    pub pid: u64,
+    pub agent_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenSessionWireResponse {
+    boot_id: Option<String>,
+    pid: Option<u64>,
+    agent_path: Option<String>,
+    error: Option<String>,
+}
+
+fn trust_posture_wire(posture: Posture) -> &'static str {
+    match posture {
+        Posture::Governed => "governed",
+        Posture::Smart => "confined_smart",
+        Posture::Trusted => "confined_trusted",
+    }
+}
+
+pub(crate) fn fresh_uuid_v4() -> String {
+    let mut bytes = [0u8; 16];
+    let read_ok = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))
+        .is_ok();
+    if !read_ok {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = OP_SEQ.fetch_add(1, Ordering::Relaxed) as u128;
+        let combined = nanos ^ (seq << 64) ^ (std::process::id() as u128);
+        bytes = combined.to_le_bytes();
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
+}
+
+/// Request a new isolated Agent Process inside an already-running canonical host.
+pub fn open_session_sync(
+    candidate: &Candidate,
+    project_dir: &Path,
+    mode: LaunchMode,
+    posture: Posture,
+    extra_mounts: &[MountChip],
+) -> Result<OpenedSession> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream as StdUnixStream;
+
+    let mut host_mounts = vec![serde_json::json!({
+        "host_path": project_dir,
+        "access": "read_write",
+    })];
+    for chip in extra_mounts {
+        if !crate::state::same_dir(&chip.path, project_dir) {
+            host_mounts.push(serde_json::json!({
+                "host_path": chip.path,
+                "access": if chip.read_write { "read_write" } else { "read_only" },
+            }));
+        }
+    }
+    let req = serde_json::json!({
+        "op": "open_session",
+        "cwd": project_dir.display().to_string(),
+        "trust_posture": trust_posture_wire(posture),
+        "ephemeral_rollout": mode == LaunchMode::Ephemeral,
+        "host_mounts": host_mounts,
+    });
+    let req_bytes = serde_json::to_vec(&req)?;
+    let sock_path = candidate.socket_path();
+    let mut stream = StdUnixStream::connect(&sock_path)
+        .with_context(|| format!("connect to canonical host socket {}", sock_path.display()))?;
+    stream.set_read_timeout(Some(CONNECT_TIMEOUT))?;
+    stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+    stream.write_all(&(req_bytes.len() as u32).to_be_bytes())?;
+    stream.write_all(&req_bytes)?;
+    stream.flush()?;
+
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf)?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    ensure!(
+        len <= MAX_LOCAL_RESPONSE_BYTES,
+        "open_session response too large"
+    );
+    let mut buf = vec![0u8; len];
+    stream.read_exact(&mut buf)?;
+    let resp: OpenSessionWireResponse =
+        serde_json::from_slice(&buf).context("decode open_session response")?;
+    if let Some(err) = resp.error {
+        bail!("{err}");
+    }
+    let boot_id = resp.boot_id.context("open_session missing boot_id")?;
+    ensure!(
+        boot_id == candidate.status.boot_id,
+        "open_session response belongs to another boot"
+    );
+    let pid = resp.pid.context("open_session missing pid")?;
+    let agent_path = resp.agent_path.unwrap_or_else(|| format!("/agent/{pid}"));
+    Ok(OpenedSession {
+        boot_id,
+        pid,
+        agent_path,
+    })
+}
 
 impl Session {
     pub(super) async fn actions(

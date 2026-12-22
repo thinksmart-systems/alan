@@ -21,7 +21,65 @@ impl Store {
             .is_some_and(|p| self.is_starting_project(&p.canonical_root_path))
     }
 
-    /// Launch an isolated `alan host serve` child process for `project_dir`.
+    /// True when `Alan.app` currently owns the single canonical `alan host serve` child.
+    pub fn owns_canonical_host(&self) -> bool {
+        self.canonical_host.with(|h| h.is_some())
+    }
+
+    /// Return the currently attached canonical `alan9` instance, whether owned or external.
+    pub fn canonical_instance(&self) -> Option<Instance> {
+        let owned_boot = self
+            .canonical_host
+            .with(|h| h.as_ref().map(|host| host.candidate.status.boot_id.clone()));
+        self.instances.with_untracked(|list| {
+            list.iter()
+                .find(|i| owned_boot.as_deref() == Some(i.key()) || i.candidate.is_canonical())
+                .cloned()
+        })
+    }
+
+    /// Attach to an already-live canonical instance as a non-owning client, or
+    /// boot the single canonical `alan host serve` child owned by `Alan.app`.
+    pub fn attach_or_host_canonical(&self) {
+        if self.quitting.get_untracked() || self.canonical_instance().is_some() {
+            return;
+        }
+        if let Ok(candidate) = crate::discovery::inspect_canonical() {
+            self.attach(candidate);
+            return;
+        }
+        let posture = self.default_posture.get_untracked();
+        let store = *self;
+        spawn_detached(async move {
+            let booted = blocking(move || -> anyhow::Result<Result<ManagedHost, Candidate>> {
+                match ManagedHost::spawn_canonical(posture) {
+                    Ok(host) => Ok(Ok(host)),
+                    Err(err) => match crate::discovery::inspect_canonical() {
+                        Ok(candidate) => Ok(Err(candidate)),
+                        Err(_) => Err(err),
+                    },
+                }
+            })
+            .await;
+            match booted {
+                Ok(Ok(Ok(host))) => {
+                    store.attach_canonical_owned(host, false);
+                }
+                Ok(Ok(Err(candidate))) => {
+                    store.attach(candidate);
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "canonical host auto-start failed");
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "canonical host auto-start task failed");
+                }
+            }
+            store.finish_shutdown();
+        });
+    }
+
+    /// Open a project as an isolated Workstream / Agent Process inside the single canonical host.
     pub fn open_project(&self, project_dir: PathBuf, mode: LaunchMode, posture: Posture) {
         self.spawn_project_host(project_dir, mode, posture, Vec::new(), None, None);
     }
@@ -35,13 +93,7 @@ impl Store {
         draft: Option<(u64, bool)>,
         after_attach: Option<fn(Store, String)>,
     ) {
-        let scratchpad = draft.is_some_and(|(_, temporary)| temporary);
         if self.quitting.get_untracked() {
-            return;
-        }
-        let independent = mode == LaunchMode::Fresh && self.has_project_boot(&project_dir);
-        if independent && draft.is_none() {
-            self.choose_project_boot(&project_dir);
             return;
         }
         let mut started_new = false;
@@ -56,6 +108,7 @@ impl Store {
                 .find(|p| p.canonical_root_path == project_dir)
                 .map(|p| p.project_key.clone())
         });
+        let existing_canonical = self.canonical_instance().map(|i| i.candidate);
         let store = *self;
         self.settings_open.set(false);
         if draft.is_none() {
@@ -64,32 +117,47 @@ impl Store {
         }
         spawn_detached(async move {
             let dir = project_dir.clone();
-            let booted = blocking(move || -> anyhow::Result<(ManagedHost, Vec<MountChip>)> {
-                if mode != LaunchMode::Ephemeral {
-                    let _ = crate::cli_bridge::bind_project_sync(&dir, None);
-                }
-                let mut resolved_chips = Vec::with_capacity(mounts.len());
-                let mut grant_ids = Vec::with_capacity(mounts.len());
-                for mut chip in mounts {
-                    if let (Some(id), Some(_)) = (&chip.grant_id, &chip.namespace_path) {
-                        grant_ids.push(id.clone());
-                        resolved_chips.push(chip);
-                    } else {
-                        let id = canonical_grant_id_for_path(&chip.path);
-                        let saved = save_host_grant_sync(&id, &chip.path, chip.read_write)?;
-                        grant_ids.push(saved.id.clone());
-                        chip.grant_id = Some(saved.id);
-                        chip.namespace_path = Some(saved.namespace_path);
+            let booted = blocking(
+                move || -> anyhow::Result<(Option<ManagedHost>, Candidate, String, Vec<MountChip>)> {
+                    if mode != LaunchMode::Ephemeral {
+                        let _ = crate::cli_bridge::bind_project_sync(&dir, None);
+                    }
+                    let mut resolved_chips = Vec::with_capacity(mounts.len());
+                    for mut chip in mounts {
+                        if chip.grant_id.is_none() || chip.namespace_path.is_none() {
+                            let id = canonical_grant_id_for_path(&chip.path);
+                            let saved = save_host_grant_sync(&id, &chip.path, chip.read_write)?;
+                            chip.grant_id = Some(saved.id);
+                            chip.namespace_path = Some(saved.namespace_path);
+                        }
                         resolved_chips.push(chip);
                     }
-                }
-                let host = if independent {
-                    ManagedHost::independent(&dir, posture, None)?
-                } else {
-                    ManagedHost::spawn_with_grants(&dir, mode, posture, &grant_ids)?
-                };
-                Ok((host, resolved_chips))
-            })
+                    let (owned_host, candidate) = if let Some(cand) = existing_canonical {
+                        (None, cand)
+                    } else if let Ok(cand) = crate::discovery::inspect_canonical() {
+                        (None, cand)
+                    } else {
+                        match ManagedHost::spawn_canonical(posture) {
+                            Ok(host) => {
+                                let cand = host.candidate.clone();
+                                (Some(host), cand)
+                            }
+                            Err(err) => {
+                                let cand = crate::discovery::inspect_canonical().map_err(|_| err)?;
+                                (None, cand)
+                            }
+                        }
+                    };
+                    let opened = crate::client::open_session_sync(
+                        &candidate,
+                        &dir,
+                        mode,
+                        posture,
+                        &resolved_chips,
+                    )?;
+                    Ok((owned_host, candidate, opened.agent_path, resolved_chips))
+                },
+            )
             .await;
             store.waking_projects.update(|set| {
                 clear_waking(set, &project_dir);
@@ -97,22 +165,25 @@ impl Store {
             if !matches!(&booted, Ok(Ok(_)))
                 && let Some((id, _)) = draft
             {
-                store.finish_blank(id, None);
+                store.finish_blank(id, None, None);
             }
             match booted {
-                Ok(Ok((host, resolved_chips))) => {
+                Ok(Ok((owned_host, candidate, agent_path, resolved_chips))) => {
                     if !resolved_chips.is_empty() {
                         store.pending_start_prompts.with(|map| {
                             update_queued_mount_grants(map, &project_dir, &resolved_chips);
                         });
                         store.refresh_host_grants();
                     }
+                    let boot_id = candidate.status.boot_id.clone();
                     let (inputs, focus) = if let Some((id, _)) = draft {
                         let Some((body, focus)) =
-                            store.finish_blank(id, Some(&host.candidate.status.boot_id))
+                            store.finish_blank(id, Some(&boot_id), Some(&agent_path))
                         else {
-                            store.drain_resources(vec![], vec![host]);
-                            store.finish_shutdown();
+                            if owned_host.is_some() {
+                                store.drain_resources(vec![], owned_host);
+                                store.finish_shutdown();
+                            }
                             return;
                         };
                         (vec![(body, false, vec![])], focus)
@@ -124,27 +195,38 @@ impl Store {
                             true,
                         )
                     };
-                    if !inputs.is_empty() {
-                        store.awaiting_root.with(|pending| {
-                            pending.insert(
-                                host.candidate.status.boot_id.clone(),
-                                BoundPrompts {
-                                    project: draft_key,
-                                    root: host.root_agent.clone(),
-                                    inputs,
-                                },
-                            );
-                        });
+                    if let Some(host) = owned_host {
+                        store.attach_canonical_owned(host, focus);
+                    } else if !store
+                        .instances
+                        .with_untracked(|list| list.iter().any(|i| i.key() == boot_id))
+                    {
+                        store.attach(candidate);
                     }
-                    let boot = host.candidate.status.boot_id.clone();
-                    store.attach_managed_with_options(
-                        host,
-                        mode == LaunchMode::Ephemeral,
-                        scratchpad,
-                        focus,
-                    );
+                    if focus {
+                        store.focus_agent(&boot_id, agent_path.clone());
+                    }
+                    if !inputs.is_empty() {
+                        for (body, steer, extra) in inputs {
+                            store.send(if !steer && extra.is_empty() {
+                                Intent::FirstInput {
+                                    key: boot_id.clone(),
+                                    agent: agent_path.clone(),
+                                    body,
+                                }
+                            } else {
+                                Intent::Submit {
+                                    key: boot_id.clone(),
+                                    agent: agent_path.clone(),
+                                    body,
+                                    steer,
+                                    mounts: extra,
+                                }
+                            });
+                        }
+                    }
                     if let Some(open) = after_attach {
-                        open(store, boot);
+                        open(store, boot_id);
                     }
                     if mode != LaunchMode::Ephemeral {
                         store.refresh_projects();
@@ -159,25 +241,18 @@ impl Store {
         });
     }
 
-    pub(crate) fn attach_managed_with_options(
-        &self,
-        host: ManagedHost,
-        ephemeral: bool,
-        scratchpad: bool,
-        focus: bool,
-    ) {
+    pub(crate) fn attach_canonical_owned(&self, host: ManagedHost, focus: bool) {
         if self.quitting.get_untracked() {
-            self.drain_resources(vec![], vec![host]);
+            self.drain_resources(vec![], Some(host));
             return;
         }
         let candidate = host.candidate.clone();
         let key = candidate.status.boot_id.clone();
-        let (name, dir) =
-            managed_instance_metadata(&host.project_name, &host.project_dir, scratchpad);
         let posture = host.posture.clone();
-        self.managed_hosts.with(|map| {
-            map.insert(key.clone(), host);
-        });
+        let previous = self.canonical_host.with(|slot| slot.replace(host));
+        if let Some(prev) = previous {
+            self.drain_resources(vec![], Some(prev));
+        }
         let mut attach_epoch = None;
         let mut already_live = None;
         batch(|| {
@@ -186,9 +261,6 @@ impl Store {
             self.instances.update(|list| {
                 if let Some(existing) = list.iter_mut().find(|i| i.key() == key) {
                     existing.managed = true;
-                    existing.ephemeral = ephemeral;
-                    existing.project_dir = dir;
-                    existing.project_name = Some(name.clone());
                     existing.posture = posture;
                     if matches!(existing.link, Link::Lost(_)) {
                         attach_epoch = Some(existing.begin_reattach());
@@ -199,9 +271,9 @@ impl Store {
                     list.push(Instance::attaching(
                         candidate.clone(),
                         true,
-                        ephemeral,
-                        Some(name.clone()),
-                        dir,
+                        false,
+                        Some("Alan".to_string()),
+                        None,
                         posture,
                     ));
                     attach_epoch = Some(0);
@@ -245,12 +317,17 @@ impl Store {
             .with(|map| map.remove(key))
             .into_iter()
             .collect();
-        let hosts = self
-            .managed_hosts
-            .with(|map| map.remove(key))
-            .into_iter()
-            .collect();
-        self.drain_resources(mounts, hosts);
+        let host = self.canonical_host.with(|slot| {
+            if slot
+                .as_ref()
+                .is_some_and(|h| h.candidate.status.boot_id == key)
+            {
+                slot.take()
+            } else {
+                None
+            }
+        });
+        self.drain_resources(mounts, host);
         batch(|| {
             self.remove_boot(key);
             self.receipts

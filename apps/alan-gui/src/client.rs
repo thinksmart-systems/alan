@@ -19,7 +19,7 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
-use crate::discovery::{Candidate, HOST_DIR, inspect_live};
+use crate::discovery::{Candidate, inspect_live, socket_path};
 use crate::model::{
     ActionReceipt, Activity, BranchInfo, Budget, FsEntry, FsPreview, MAX_ACTIONS, MAX_MESSAGES,
     Message, MountedGrantRef, PendingRequest, PlanStep, ProcessNode, RouteEdge, RuntimeNotice,
@@ -29,6 +29,8 @@ use crate::model::{
 };
 
 mod actions;
+pub(crate) use actions::fresh_uuid_v4;
+pub use actions::{OpenedSession, open_session_sync};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const ROOT_PID_PATH: &str = "/mnt/service-manager/units/root-agent/pid";
@@ -47,8 +49,7 @@ pub struct Session {
 /// Connect with the same handshake and identity checks as the CLI.
 pub async fn attach(candidate: &Candidate) -> Result<Session> {
     tokio::time::timeout(CONNECT_TIMEOUT, async {
-        let host = candidate.runtime_dir.join(HOST_DIR);
-        let mut stream = UnixStream::connect(host.join("namespace.ap.sock"))
+        let mut stream = UnixStream::connect(candidate.socket_path())
             .await
             .context("connect to the instance socket")?;
         // Re-read status after connecting so a replaced Host is never trusted.
@@ -79,43 +80,6 @@ pub async fn attach(candidate: &Candidate) -> Result<Session> {
     })
     .await
     .context("timed out attaching")?
-}
-
-pub(crate) fn fresh_uuid_v4() -> String {
-    let mut bytes = [0u8; 16];
-    let read_ok = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))
-        .is_ok();
-    if !read_ok {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let seq = OP_SEQ.fetch_add(1, Ordering::Relaxed) as u128;
-        let combined = nanos ^ (seq << 64) ^ (std::process::id() as u128);
-        bytes = combined.to_le_bytes();
-    }
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0],
-        bytes[1],
-        bytes[2],
-        bytes[3],
-        bytes[4],
-        bytes[5],
-        bytes[6],
-        bytes[7],
-        bytes[8],
-        bytes[9],
-        bytes[10],
-        bytes[11],
-        bytes[12],
-        bytes[13],
-        bytes[14],
-        bytes[15]
-    )
 }
 
 #[derive(Deserialize)]
@@ -319,6 +283,11 @@ impl Session {
             let path = &p.agent_path;
             let (activity, queue) = self.work_state(path).await;
             let (requests, requests_complete) = self.pending_requests(path).await;
+            let delegation = sh
+                .cat(&format!("{path}/machine/delegation"))
+                .await
+                .ok()
+                .and_then(|bytes| crate::desktop::delegation::parse_control(&bytes));
             let tape = format!("{path}/machine/tape");
             let messages = match sh.stat(&tape).await {
                 Ok(stat) if stat.length > 0 => {
@@ -339,6 +308,7 @@ impl Session {
             peers.push(Peer {
                 path: path.clone(),
                 queue,
+                delegation,
                 requests_complete,
                 activity,
                 requests,
@@ -673,7 +643,7 @@ impl Session {
             "access": if read_write { "read_write" } else { "read_only" },
         });
         let req_bytes = serde_json::to_vec(&req)?;
-        let sock_path = self.runtime_dir.join(HOST_DIR).join("namespace.ap.sock");
+        let sock_path = socket_path(&self.runtime_dir);
         let resp: LocalMountResponse = tokio::time::timeout(CONNECT_TIMEOUT, async {
             let mut stream = UnixStream::connect(&sock_path)
                 .await
@@ -840,6 +810,7 @@ pub struct Peer {
     pub path: String,
     pub activity: Activity,
     pub queue: UiQueueSnapshot,
+    pub delegation: Option<(&'static str, u64)>,
     pub requests_complete: bool,
     pub messages: Vec<Message>,
     pub requests: Vec<PendingRequest>,

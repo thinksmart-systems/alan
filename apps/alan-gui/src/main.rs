@@ -31,7 +31,20 @@ fn probe(dir: Option<String>) -> std::process::ExitCode {
                 return std::process::ExitCode::FAILURE;
             }
         },
-        None => discovery::discover(&discovery::search_roots()),
+        None => {
+            let mut list = discovery::inspect_canonical()
+                .into_iter()
+                .collect::<Vec<_>>();
+            for c in discovery::discover(&discovery::search_roots()) {
+                if !list
+                    .iter()
+                    .any(|existing| existing.status.boot_id == c.status.boot_id)
+                {
+                    list.push(c);
+                }
+            }
+            list
+        }
     };
     println!("{} candidate(s)", candidates.len());
     let runtime = match tokio::runtime::Runtime::new() {

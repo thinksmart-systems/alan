@@ -22,6 +22,7 @@ fn instance(boot: &str, link: Link, requests: usize) -> Instance {
                 local_attachment_protocol_version: 4,
                 boot_id: boot.into(),
                 pid: 1,
+                owner_kind: "cli".into(),
                 readiness: "ready".into(),
                 socket: "/tmp/alan-x/Alan OS/namespace.ap.sock".into(),
             },
@@ -654,19 +655,8 @@ fn theme_mode_resolves_system_and_round_trips_wire_values() {
 }
 
 #[test]
-fn ephemeral_project_launch_preserves_directory_and_queued_prompts() {
+fn ephemeral_project_launch_preserves_queued_prompts() {
     let project_dir = PathBuf::from("/tmp/ephemeral-proj");
-    let (name, dir) = managed_instance_metadata("ephemeral-proj", &project_dir, false);
-    assert_eq!(name, "ephemeral-proj");
-    assert_eq!(dir.as_deref(), Some(project_dir.as_path()));
-
-    let mut proj_ephemeral = instance("eeeeeeee-1", Link::Live, 0);
-    proj_ephemeral.managed = true;
-    proj_ephemeral.ephemeral = true;
-    proj_ephemeral.project_name = Some(name);
-    proj_ephemeral.project_dir = dir;
-    assert!(!proj_ephemeral.is_scratchpad());
-
     let mut prompts = HashMap::new();
     enqueue_start_prompt(
         &mut prompts,
@@ -675,25 +665,14 @@ fn ephemeral_project_launch_preserves_directory_and_queued_prompts() {
         false,
         Vec::new(),
     );
-    let drained_dir = proj_ephemeral
-        .project_dir
-        .as_deref()
-        .expect("ephemeral project launch retains launch directory");
     assert_eq!(
-        take_start_prompts(&mut prompts, drained_dir),
+        take_start_prompts(&mut prompts, &project_dir),
         vec![("first prompt".into(), false, Vec::new())]
     );
-
-    let (scratch_name, scratch_dir) =
-        managed_instance_metadata("scratch", Path::new("/tmp/alan-scratch-1"), true);
-    assert_eq!(scratch_name, "No project · Temporary");
-    assert_eq!(scratch_dir, None);
-
     let mut scratchpad = instance("ffffffff-1", Link::Live, 0);
     scratchpad.managed = true;
     scratchpad.ephemeral = true;
-    scratchpad.project_name = Some(scratch_name);
-    scratchpad.project_dir = scratch_dir;
+    scratchpad.project_dir = None;
     assert!(scratchpad.is_scratchpad());
 }
 
@@ -772,6 +751,224 @@ fn open_in_editor_is_suppressed_during_agent_action() {
         assert!(!nsh_ui_sdk::is_agent_action_in_progress());
         assert!(store.toast.get().is_none());
     });
+}
+
+#[test]
+fn canonical_attach_vs_own_preserves_quit_confirmation_and_detach_semantics() {
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        let mut rx = store.record_intents();
+        // Attached to an externally owned canonical host (`managed = false`):
+        // even with running work, Quit does not claim ownership or prompt to stop it.
+        let mut external = instance("canonical-ext", Link::Live, 0);
+        external.managed = false;
+        external.snap.activity = Activity::Running;
+        external.snap.observed = Some(std::time::Instant::now());
+        external.snap.peers_observed = external.snap.observed;
+        external.snap.census_complete = true;
+        external.snap.processes = vec![crate::model::ProcessNode {
+            pid: 7,
+            agent_path: "/agent/7".into(),
+            parent_pid: None,
+            title: "Root".into(),
+            status: "running".into(),
+        }];
+        store.instances.set(vec![external]);
+        assert!(!store.owns_canonical_host());
+        assert!(!store.stop_summary().contains("canonical-ext"));
+
+        // Owned canonical host (`managed = true`) with running work requires Quit confirmation.
+        store.instances.update(|list| list[0].managed = true);
+        store.request_quit();
+        assert!(store.confirm_quit.get_untracked());
+        store.cancel_shutdown();
+        assert!(!store.confirm_quit.get_untracked());
+        assert!(rx.try_recv().is_err());
+    });
+}
+
+#[test]
+fn external_workstream_peer_delegation_surfaces_live_yield_and_takeover_handback() {
+    use crate::client::Peer;
+    use crate::desktop::agents_monitor::{
+        AgentSource, AgentState, apply_delegation, project_agents,
+    };
+    use crate::desktop::delegation::parse_control;
+    use crate::model::{PendingRequest, ProcessNode};
+
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        let mut rx = store.record_intents();
+        let now = std::time::Instant::now();
+        let mut canonical = instance("canonical-1", Link::Live, 0);
+        canonical.managed = true;
+        canonical.snap.root_agent = "/agent/7".into();
+        canonical.snap.agent = "/agent/7".into();
+        canonical.snap.observed = Some(now);
+        canonical.snap.peers_observed = Some(now);
+        canonical.snap.census_complete = true;
+        canonical.snap.requests_complete = true;
+        canonical.snap.processes = vec![
+            ProcessNode {
+                pid: 7,
+                agent_path: "/agent/7".into(),
+                parent_pid: None,
+                title: "Root".into(),
+                status: "running".into(),
+            },
+            ProcessNode {
+                pid: 12,
+                agent_path: "/agent/12".into(),
+                parent_pid: Some(7),
+                title: "Codex MCP task".into(),
+                status: "running".into(),
+            },
+        ];
+        canonical.snap.peers = vec![Peer {
+            path: "/agent/12".into(),
+            activity: Activity::Idle,
+            delegation: parse_control(b"active 11"),
+            requests_complete: true,
+            requests: vec![],
+            messages: vec![],
+            ..Default::default()
+        }];
+        store.instances.set(vec![canonical]);
+
+        // Externally delegated peer workstream appears live with External badge and Takeover control.
+        let entries = project_agents(&store.instances.get_untracked());
+        let ext = entries
+            .iter()
+            .find(|e| e.agent_path == "/agent/12")
+            .expect("peer workstream projected");
+        assert_eq!(ext.source, AgentSource::External);
+        assert_eq!(ext.state, AgentState::ExternalActive);
+        assert_eq!(ext.delegation, Some(("takeover", 11)));
+
+        // Clicking Take Over dispatches Control::Delegation("takeover", 11) for the peer agent.
+        apply_delegation(store, "canonical-1", "/agent/12", "takeover", 11);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Intent::Control {
+                ref key,
+                ref agent,
+                operation: Control::Delegation("takeover", 11)
+            }) if key == "canonical-1" && agent == "/agent/12"
+        ));
+
+        // Stale revision is rejected without sending control.
+        apply_delegation(store, "canonical-1", "/agent/12", "takeover", 10);
+        assert!(rx.try_recv().is_err());
+
+        // Human-only Yield on peer workstream promotes it to NeedsYou and attention list.
+        store.instances.update(|list| {
+            list[0].snap.peers[0].delegation = parse_control(b"held 12");
+            list[0].snap.peers[0]
+                .requests
+                .push(PendingRequest::from_files(
+                    "req-1",
+                    "approval",
+                    "Approve host write?",
+                    "",
+                ));
+        });
+        let entries = project_agents(&store.instances.get_untracked());
+        let ext = entries
+            .iter()
+            .find(|e| e.agent_path == "/agent/12")
+            .expect("peer workstream");
+        assert_eq!(ext.state, AgentState::NeedsYou);
+        assert_eq!(ext.delegation, Some(("handback", 12)));
+        assert_eq!(collect_attention(&store.instances.get_untracked()).len(), 1);
+
+        // Hand-back dispatches cleanly for the peer agent.
+        apply_delegation(store, "canonical-1", "/agent/12", "handback", 12);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Intent::Control {
+                ref agent,
+                operation: Control::Delegation("handback", 12),
+                ..
+            }) if agent == "/agent/12"
+        ));
+    });
+}
+
+#[test]
+fn open_session_wire_protocol_reuses_single_canonical_socket_for_multiple_projects() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    let dir = std::env::temp_dir().join(format!("alan-gui-open-session-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join(crate::discovery::SOCKET_FILE);
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let server = std::thread::spawn(move || {
+        let mut received = Vec::new();
+        for next_pid in [10u64, 11u64] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).unwrap();
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).unwrap();
+            let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            received.push(req);
+            let resp = serde_json::json!({
+                "boot_id": "canonical-boot",
+                "pid": next_pid,
+                "agent_path": format!("/agent/{next_pid}"),
+            });
+            let bytes = serde_json::to_vec(&resp).unwrap();
+            stream
+                .write_all(&(bytes.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(&bytes).unwrap();
+        }
+        received
+    });
+
+    let candidate = Candidate {
+        runtime_dir: dir.clone(),
+        status: HostStatus {
+            version: 2,
+            local_attachment_protocol_version: 4,
+            boot_id: "canonical-boot".into(),
+            pid: std::process::id(),
+            owner_kind: "desktop_app".into(),
+            readiness: "ready".into(),
+            socket: sock,
+        },
+    };
+    let s1 = crate::client::open_session_sync(
+        &candidate,
+        Path::new("/tmp/project-alpha"),
+        LaunchMode::Fresh,
+        Posture::Governed,
+        &[],
+    )
+    .unwrap();
+    let s2 = crate::client::open_session_sync(
+        &candidate,
+        Path::new("/tmp/project-beta"),
+        LaunchMode::Fresh,
+        Posture::Smart,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(s1.agent_path, "/agent/10");
+    assert_eq!(s2.agent_path, "/agent/11");
+
+    let reqs = server.join().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0]["op"], "open_session");
+    assert_eq!(reqs[0]["cwd"], "/tmp/project-alpha");
+    assert_eq!(reqs[0]["trust_posture"], "governed");
+    assert_eq!(reqs[1]["cwd"], "/tmp/project-beta");
+    assert_eq!(reqs[1]["trust_posture"], "confined_smart");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 impl Store {

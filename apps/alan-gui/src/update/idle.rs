@@ -86,6 +86,12 @@ pub fn idle_blockers(store: Store) -> Vec<String> {
             if matches!(inst.snap.delegation, Some(("takeover", _))) {
                 active_delegations += 1;
             }
+            active_delegations += inst
+                .snap
+                .peers
+                .iter()
+                .filter(|p| matches!(p.delegation, Some(("takeover", _))))
+                .count();
             if !inst.managed {
                 continue;
             }

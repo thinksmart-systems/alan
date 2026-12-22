@@ -1,9 +1,11 @@
-//! App-first per-project `alan host serve` lifecycle manager.
+//! Single-host `alan host serve` lifecycle manager.
 //!
-//! Each project opened in Alan.app spawns an isolated `alan host serve` child
-//! process using the bundled `alan` binary (`Alan.app/Contents/Resources/bin/alan`
-//! or dev/PATH fallback). Closing its stdin pipe triggers graceful checkpoint &
-//! shutdown; externally started terminal instances are never owned or stopped.
+//! `Alan.app` owns at most one canonical `alan host serve` child process using
+//! the bundled `alan` binary (`Alan.app/Contents/Resources/bin/alan` or
+//! dev/PATH fallback). When a canonical host is already live (for example,
+//! started in a terminal or dedicated headless host), `Alan.app` attaches as a
+//! non-owning client and never stops it. Closing an owned host's stdin pipe
+//! triggers graceful checkpoint & shutdown.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -120,10 +122,16 @@ struct InstanceReady {
     event_type: String,
     boot_id: String,
     pid: u32,
+    #[serde(default = "default_owner_kind")]
+    owner_kind: String,
     root_pid: u64,
     runtime_dir: PathBuf,
     socket: PathBuf,
     trust_posture: String,
+}
+
+fn default_owner_kind() -> String {
+    "desktop_app".to_string()
 }
 
 /// Locate the official `alan` binary bundled inside Alan.app (or dev/PATH).
@@ -173,74 +181,11 @@ fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file())
 }
 
-fn validate_rollout_id(id: &str) -> Result<()> {
-    anyhow::ensure!(
-        !id.is_empty()
-            && id.len() <= 256
-            && id
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
-        "Invalid rollout identifier"
-    );
-    Ok(())
-}
-
-fn independent_args(dir: &Path, posture: Posture, resume: Option<&str>) -> Result<Vec<String>> {
-    let mut args = build_host_serve_args(dir, LaunchMode::Fresh, posture);
-    args.push("--no-resume-update".into());
-    if let Some(id) = resume {
-        validate_rollout_id(id)?;
-        args.push(format!("--resume={id}"));
-    }
-    Ok(args)
-}
-
-pub(crate) fn build_resume_args(
-    project_dir: &Path,
-    posture: Posture,
-    grants: &[String],
-    rollout_id: &str,
-) -> Result<Vec<String>> {
-    validate_rollout_id(rollout_id)?;
-    let mut args =
-        build_host_serve_args_with_grants(project_dir, LaunchMode::Fresh, posture, grants);
-    args.push(format!("--resume={rollout_id}"));
-    Ok(args)
-}
-
-pub fn build_host_serve_args(
-    project_dir: &Path,
-    mode: LaunchMode,
-    posture: Posture,
-) -> Vec<String> {
-    build_host_serve_args_with_grants(project_dir, mode, posture, &[])
-}
-
-pub fn build_host_serve_args_with_grants(
-    project_dir: &Path,
-    mode: LaunchMode,
-    posture: Posture,
-    grants: &[String],
-) -> Vec<String> {
-    let mut args = vec![
-        "host".to_string(),
-        "serve".to_string(),
-        "--cwd".to_string(),
-        project_dir.display().to_string(),
-    ];
-    match mode {
-        LaunchMode::Fresh => {}
-        LaunchMode::Ephemeral => args.push("--ephemeral".to_string()),
-    }
+/// Build CLI arguments for booting the single canonical `alan9` host.
+pub fn build_canonical_host_args(posture: Posture) -> Vec<String> {
+    let mut args = vec!["host".to_string(), "serve".to_string()];
     if let Some(flag) = posture.cli_flag() {
         args.push(flag.to_string());
-    }
-    for grant in grants {
-        let trimmed = grant.trim();
-        if !trimmed.is_empty() {
-            args.push("--grant".to_string());
-            args.push(trimmed.to_string());
-        }
     }
     args
 }
@@ -258,6 +203,7 @@ pub fn parse_ready_line(line: &str) -> Result<(Candidate, String, String)> {
             local_attachment_protocol_version: MIN_CLIENT_PROTOCOL,
             boot_id: ready.boot_id,
             pid: ready.pid,
+            owner_kind: ready.owner_kind,
             readiness: "ready".to_string(),
             socket: ready.socket,
         },
@@ -277,10 +223,8 @@ pub fn project_label(project_dir: &Path) -> String {
         .unwrap_or_else(|| project_dir.display().to_string())
 }
 
-/// One running `alan host serve` child owned by Alan.app.
+/// The single canonical `alan host serve` child owned by `Alan.app`.
 pub struct ManagedHost {
-    pub project_dir: PathBuf,
-    pub project_name: String,
     pub candidate: Candidate,
     pub root_agent: String,
     pub posture: String,
@@ -289,43 +233,13 @@ pub struct ManagedHost {
 }
 
 impl ManagedHost {
-    /// Spawn `alan host serve` for `project_dir` and wait for `instance_ready`.
-    pub fn spawn(project_dir: &Path, mode: LaunchMode, posture: Posture) -> Result<Self> {
-        Self::spawn_with_grants(project_dir, mode, posture, &[])
+    /// Spawn the single canonical `alan host serve` child and wait for `instance_ready`.
+    pub fn spawn_canonical(posture: Posture) -> Result<Self> {
+        let args = build_canonical_host_args(posture);
+        Self::launch(args)
     }
 
-    /// Spawn `alan host serve` for `project_dir` with explicit `--grant <id>` flags.
-    pub fn spawn_with_grants(
-        project_dir: &Path,
-        mode: LaunchMode,
-        posture: Posture,
-        grants: &[String],
-    ) -> Result<Self> {
-        let args = build_host_serve_args_with_grants(project_dir, mode, posture, grants);
-        Self::launch(project_dir, args)
-    }
-
-    /// Spawn `alan host serve` for `project_dir` resuming an explicit `rollout_id` with grants.
-    pub(crate) fn resume_with_grants(
-        project_dir: &Path,
-        posture: Posture,
-        grants: &[String],
-        rollout_id: &str,
-    ) -> Result<Self> {
-        let args = build_resume_args(project_dir, posture, grants, rollout_id)?;
-        Self::launch(project_dir, args)
-    }
-
-    pub(crate) fn independent(
-        project_dir: &Path,
-        posture: Posture,
-        resume: Option<&str>,
-    ) -> Result<Self> {
-        let args = independent_args(project_dir, posture, resume)?;
-        Self::launch(project_dir, args)
-    }
-
-    fn launch(project_dir: &Path, args: Vec<String>) -> Result<Self> {
+    fn launch(args: Vec<String>) -> Result<Self> {
         let bin = resolve_alan_bin().ok_or_else(|| {
             anyhow!("could not find `alan` binary beside Alan.app, in ALAN_BIN, or on PATH")
         })?;
@@ -336,7 +250,7 @@ impl ManagedHost {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .with_context(|| format!("launch `{}` for {}", bin.display(), project_dir.display()))?;
+            .with_context(|| format!("launch `{}` for canonical host", bin.display()))?;
 
         let stdin = child.stdin.take();
         let stdout = child
@@ -410,8 +324,6 @@ impl ManagedHost {
         };
 
         Ok(Self {
-            project_dir: project_dir.to_path_buf(),
-            project_name: project_label(project_dir),
             candidate,
             root_agent,
             posture,
@@ -430,12 +342,12 @@ impl ManagedHost {
     }
 }
 
-/// Release Finder first. Signal each group together so one slow process
-/// does not delay EOF for other instances or multiply the grace period.
+/// Release Finder mounts first, then shut down the owned canonical host (if any).
+/// Externally owned canonical hosts are never passed here and remain running.
 /// Returns `(errors, failed_host_boot_ids)`.
 pub(crate) fn shutdown_all(
     mut mounts: Vec<ReifiedMount>,
-    mut hosts: Vec<ManagedHost>,
+    mut canonical_host: Option<ManagedHost>,
 ) -> (Vec<String>, std::collections::HashSet<String>) {
     let mut failures = Vec::new();
     let mut failed_boots = std::collections::HashSet::new();
@@ -448,11 +360,11 @@ pub(crate) fn shutdown_all(
             failures.push(format!("{err:#}"));
         }
     }
-    for host in &mut hosts {
+    if let Some(ref mut host) = canonical_host {
         drop(host.stdin.take());
     }
-    let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
-    for host in hosts {
+    if let Some(host) = canonical_host {
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
         let boot_id = host.candidate.status.boot_id.clone();
         if let Err(err) = host.shutdown(deadline) {
             failed_boots.insert(boot_id);
@@ -628,108 +540,29 @@ mod tests {
     }
 
     #[test]
-    fn new_instance_keeps_the_chosen_folder_without_resuming_or_replacing_the_pointer() {
-        let folder = Path::new("/projects/Selected folder");
+    fn builds_canonical_host_args_without_per_project_cwd_or_isolated() {
         assert_eq!(
-            independent_args(folder, Posture::Smart, None).expect("fresh instance"),
-            [
-                "host",
-                "serve",
-                "--cwd",
-                "/projects/Selected folder",
-                "--smart",
-                "--no-resume-update"
-            ]
+            build_canonical_host_args(Posture::Governed),
+            vec!["host", "serve"]
         );
-    }
-
-    #[test]
-    fn build_resume_args_includes_grants_and_validates_rollout_id() {
-        let folder = Path::new("/projects/demo");
-        let grants = vec!["grant-a".to_string()];
-        let args = build_resume_args(folder, Posture::Smart, &grants, "rollout-42")
-            .expect("valid resume args");
         assert_eq!(
-            args,
-            [
-                "host",
-                "serve",
-                "--cwd",
-                "/projects/demo",
-                "--smart",
-                "--grant",
-                "grant-a",
-                "--resume=rollout-42"
-            ]
+            build_canonical_host_args(Posture::Smart),
+            vec!["host", "serve", "--smart"]
         );
-        assert!(build_resume_args(folder, Posture::Governed, &[], "").is_err());
-        assert!(build_resume_args(folder, Posture::Governed, &[], "../bad").is_err());
-    }
-
-    #[test]
-    fn independent_resume_pins_id_and_does_not_forward_grants() {
-        let dir = Path::new("/projects/a");
         assert_eq!(
-            independent_args(dir, Posture::Governed, Some("r-42")).expect("valid id"),
-            [
-                "host",
-                "serve",
-                "--cwd",
-                "/projects/a",
-                "--no-resume-update",
-                "--resume=r-42"
-            ]
+            build_canonical_host_args(Posture::Trusted),
+            vec!["host", "serve", "--trust"]
         );
-        for id in ["", "../other", "--grant x"] {
-            assert!(independent_args(dir, Posture::Governed, Some(id)).is_err());
-        }
     }
 
     #[test]
     fn parses_instance_ready_json_into_candidate() {
-        let line = r#"{"type":"instance_ready","boot_id":"b00d0000-0000-4000-8000-000000000001","pid":777,"runtime_dir":"/tmp/alan-1","socket":"/tmp/alan-1/Alan OS/namespace.ap.sock","root_pid":8,"trust_posture":"governed","reified_mount":null}"#;
+        let line = r#"{"type":"instance_ready","boot_id":"b00d0000-0000-4000-8000-000000000001","pid":777,"owner_kind":"desktop_app","runtime_dir":"/tmp/alan-1","socket":"/tmp/alan-1/namespace.ap.sock","root_pid":8,"trust_posture":"governed","reified_mount":null}"#;
         let (candidate, posture, root) = parse_ready_line(line).unwrap();
         assert_eq!(root, "/agent/8");
         assert_eq!(candidate.status.pid, 777);
+        assert_eq!(candidate.status.owner_kind, "desktop_app");
         assert_eq!(candidate.short_id(), "b00d0000");
         assert_eq!(posture, "governed");
-    }
-
-    #[test]
-    fn builds_expected_host_serve_flags() {
-        let dir = Path::new("/tmp/my-repo");
-        assert_eq!(
-            build_host_serve_args(dir, LaunchMode::Fresh, Posture::Governed),
-            vec!["host", "serve", "--cwd", "/tmp/my-repo"]
-        );
-        assert_eq!(
-            build_host_serve_args(dir, LaunchMode::Ephemeral, Posture::Smart),
-            vec![
-                "host",
-                "serve",
-                "--cwd",
-                "/tmp/my-repo",
-                "--ephemeral",
-                "--smart"
-            ]
-        );
-        assert_eq!(
-            build_host_serve_args_with_grants(
-                dir,
-                LaunchMode::Fresh,
-                Posture::Governed,
-                &["notes-ro".into(), "docs-rw".into()]
-            ),
-            vec![
-                "host",
-                "serve",
-                "--cwd",
-                "/tmp/my-repo",
-                "--grant",
-                "notes-ro",
-                "--grant",
-                "docs-rw"
-            ]
-        );
     }
 }
