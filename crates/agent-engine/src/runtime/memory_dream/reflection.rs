@@ -178,6 +178,13 @@ pub fn aggregate_recurring_reflections(
             &target_path,
             &candidate.companion_scripts,
         );
+        if candidate_references_dropped_script(
+            candidate.unified_diff.as_deref(),
+            &candidate.companion_scripts,
+            &sanitized_scripts,
+        ) {
+            continue;
+        }
         let entry = buckets
             .entry((candidate.target_kind, target_path, pattern_key))
             .or_default();
@@ -879,6 +886,37 @@ pub(super) fn write_atomic_synced(target: &Path, bytes: &[u8]) -> Result<()> {
         .map_err(|err| err.error)
         .with_context(|| format!("persist {}", target.display()))?;
     Ok(())
+}
+
+fn candidate_references_dropped_script(
+    unified_diff: Option<&str>,
+    raw_scripts: &[ProposedSkillScript],
+    kept_scripts: &[ProposedSkillScript],
+) -> bool {
+    if raw_scripts.len() <= kept_scripts.len() {
+        return false;
+    }
+    let Some(diff) = unified_diff else {
+        return false;
+    };
+    let kept_subpaths: BTreeSet<&str> = kept_scripts
+        .iter()
+        .filter_map(|s| s.relative_path.split_once("/scripts/").map(|(_, sub)| sub))
+        .collect();
+    let dropped_subpaths: BTreeSet<&str> = raw_scripts
+        .iter()
+        .filter_map(|s| s.relative_path.split_once("/scripts/").map(|(_, sub)| sub))
+        .filter(|sub| !kept_subpaths.contains(sub))
+        .collect();
+    if dropped_subpaths.is_empty() {
+        return false;
+    }
+    match super::reflection_scripts::extract_relative_script_references(diff) {
+        Ok(refs) => refs
+            .iter()
+            .any(|(sub, _)| dropped_subpaths.contains(sub.as_str())),
+        Err(_) => true,
+    }
 }
 
 fn deterministic_proposal_id(

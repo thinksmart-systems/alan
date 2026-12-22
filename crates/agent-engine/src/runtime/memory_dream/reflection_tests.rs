@@ -594,6 +594,12 @@ fn deserializes_legacy_proposals_and_aggregates_dimension_experience_and_scripts
         p.companion_scripts[0].relative_path,
         "skills/tm/scripts/parse.sh"
     );
+
+    // Candidate whose diff references a filtered-out companion script must be rejected.
+    let mut broken = candidates;
+    broken[0].unified_diff = Some("+- Run `scripts/secret.sh`".into());
+    broken[0].companion_scripts = vec![mk_s("skills/tm/scripts/secret.sh", "token = next(t)\n")];
+    assert!(aggregate_recurring_reflections(&broken, DEFAULT_REFLECTION_MIN_ROLLOUTS).is_empty());
 }
 
 #[test]
@@ -709,23 +715,14 @@ fn apply_fails_closed_on_missing_triggers_dangling_scripts_and_invalid_script_pa
     );
 
     // 4b. Oversized companion script (>16,000 chars) must fail closed rather than truncate.
-    let oversized_script = DreamReflectionProposal {
-        id: "refl-over00000004".to_string(),
-        target_kind: ReflectionTargetKind::SkillPatch,
-        target_path: "tm/SKILL.md".to_string(),
-        pattern_key: "oversized-script".to_string(),
-        summary: "Oversized script content".to_string(),
-        evidence_rollouts: vec!["r1".to_string(), "r2".to_string()],
-        unified_diff: Some("+- Run `scripts/huge.sh`".to_string()),
-        dimension: Some(ReflectionDimension::Inv),
-        experience: None,
-        companion_scripts: vec![ProposedSkillScript {
-            relative_path: "skills/tm/scripts/huge.sh".to_string(),
-            content: format!("#!/bin/sh\n# {}\n", "x".repeat(16_500)),
-        }],
-        eval_delta_summary: None,
-        created_at: "2026-12-19T00:00:00Z".to_string(),
-    };
+    let mut oversized_script = bad_script;
+    oversized_script.id = "refl-over00000004".into();
+    oversized_script.pattern_key = "oversized-script".into();
+    oversized_script.unified_diff = Some("+- Run `scripts/huge.sh`".into());
+    oversized_script.companion_scripts = vec![ProposedSkillScript {
+        relative_path: "skills/tm/scripts/huge.sh".into(),
+        content: format!("#!/bin/sh\n# {}\n", "x".repeat(16_500)),
+    }];
     persist_reflection_proposals(&memory_dir, std::slice::from_ref(&oversized_script)).unwrap();
     let err = apply_reflection_proposal(&memory_dir, Some(&skills_root), &oversized_script.id)
         .unwrap_err();
