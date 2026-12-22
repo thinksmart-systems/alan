@@ -760,6 +760,14 @@ fn render_message_block(record: &MessageRecord) -> Option<String> {
             let name = record.tool_name.as_deref().unwrap_or("tool");
             format!("TOOL RESULT ({name}):")
         }
+        RolloutMessageRole::System
+            if record.tool_name.as_deref() == Some("alan_arena")
+                || record.content.as_deref().is_some_and(|text| {
+                    text.contains(crate::runtime::executable_arena::ARENA_CONTRAST_RECORD_BEGIN)
+                }) =>
+        {
+            "ARENA CONTRAST EVIDENCE:".to_string()
+        }
         RolloutMessageRole::System | RolloutMessageRole::Context | RolloutMessageRole::Other(_) => {
             return None;
         }
@@ -777,6 +785,18 @@ fn render_message_block(record: &MessageRecord) -> Option<String> {
 
     let scrubbed = redact_secret_tokens(trimmed);
     Some(format!("{label}\n{}", escape_reserved_lines(&scrubbed)))
+}
+
+pub(super) async fn collect_rollout_contrast_reflections(
+    rollouts: &[ExportedRollout],
+) -> Vec<DreamAnalyzedReflection> {
+    let mut signals = Vec::new();
+    for rollout in rollouts {
+        if let Ok(items) = crate::rollout::RolloutRecorder::load_history(&rollout.path).await {
+            signals.extend(extract_arena_contrast_signals(&rollout.rollout_id, &items));
+        }
+    }
+    signals
 }
 
 fn render_tool_call_block(record: &ToolCallRecord) -> String {

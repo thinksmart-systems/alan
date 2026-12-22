@@ -877,39 +877,34 @@ fn apply_and_revert_skill_patch_with_bundled_companion_scripts() {
     );
 }
 
-#[test]
-fn extracts_read_only_arena_contrast_signals_and_ignores_host_path_leaks() {
-    use crate::runtime::executable_arena::{
-        ArenaContrastContender, ArenaContrastRecord, ArenaMode, ArenaProbeDimension,
-        ArenaVerdictKind,
+#[tokio::test]
+async fn extracts_read_only_arena_contrast_signals_and_ignores_host_path_leaks() {
+    use crate::llm::LlmClient;
+    use crate::rollout::RolloutRecorder;
+    use crate::runtime::executable_arena::ArenaContrastRecord;
+    use crate::runtime::memory_dream::{
+        DreamAnalysisPatch, DreamBudget, DreamOrganizePlan, export_finished_rollout,
+        run_memory_dream_with_client,
     };
+    use alan_llm::{GenerationResponse, MockLlmProvider};
+    use tokio_util::sync::CancellationToken;
 
-    let record = ArenaContrastRecord {
-        version: 1,
-        mode: ArenaMode::Executable,
-        base_branch_id: "branch-base".to_string(),
-        baseline_summary: "cargo test failed on borrow checker".to_string(),
-        verdict: ArenaVerdictKind::SelectCandidate,
-        kept_base: false,
-        selected_candidate_id: Some("inv-1".to_string()),
-        verifier_rationale: Some("INV contender added cargo check preflight".to_string()),
-        workstream: Some("ws-1".to_string()),
-        rollout_ref: Some("rollout-arena-1".to_string()),
-        contenders: vec![ArenaContrastContender {
-            candidate_id: "inv-1".to_string(),
-            role: "inv-procedure".to_string(),
-            dimension: Some(ArenaProbeDimension::Inv),
-            model: Some("test-model".to_string()),
-            diff_summary: Some("added preflight check".to_string()),
-            checks_summary: Some("cargo test passed".to_string()),
-            score: Some(95.0),
-            verifier_summary: Some("clean fix".to_string()),
-            selected: true,
-            discarded: false,
-        }],
-    };
+    let record: ArenaContrastRecord = serde_json::from_value(serde_json::json!({
+        "version": 1, "mode": "executable", "base_branch_id": "branch-base",
+        "baseline_summary": "cargo test failed on borrow checker",
+        "verdict": "select_candidate", "kept_base": false,
+        "selected_candidate_id": "inv-1",
+        "verifier_rationale": "INV contender added cargo check preflight",
+        "workstream": "ws-1", "rollout_ref": "rollout-arena-1",
+        "contenders": [{
+            "candidate_id": "inv-1", "role": "inv-procedure", "dimension": "inv",
+            "model": "test-model", "diff_summary": "added preflight check",
+            "checks_summary": "cargo test passed", "score": 95.0,
+            "verifier_summary": "clean fix", "selected": true, "discarded": false
+        }]
+    }))
+    .unwrap();
     let evidence_text = record.to_rollout_evidence_text().unwrap();
-
     let items = vec![RolloutItem::Message(MessageRecord {
         role: RolloutMessageRole::Assistant,
         content: Some(evidence_text),
@@ -917,23 +912,86 @@ fn extracts_read_only_arena_contrast_signals_and_ignores_host_path_leaks() {
         message: None,
         timestamp: "2026-12-21T00:00:00Z".to_string(),
     })];
-
     let s1 = extract_arena_contrast_signals("rollout-arena-1", &items);
     let s2 = extract_arena_contrast_signals("rollout-arena-2", &items);
     assert_eq!(s1.len(), 1);
     assert_eq!(s1[0].dimension, Some(ReflectionDimension::Inv));
     assert_eq!(s1[0].target_kind, ReflectionTargetKind::SystemDiagnostic);
     let exp = s1[0].experience.as_ref().expect("experience extracted");
-    assert!(exp.cue.contains("borrow checker"));
-    assert!(exp.lesson.contains("cargo check preflight"));
-
-    let mut combined = s1;
-    combined.extend(s2);
-    let proposals = aggregate_recurring_reflections(&combined, DEFAULT_REFLECTION_MIN_ROLLOUTS);
-    assert_eq!(proposals.len(), 1);
-    assert_eq!(proposals[0].dimension, Some(ReflectionDimension::Inv));
+    assert!(exp.cue.contains("borrow checker") && exp.lesson.contains("cargo check preflight"));
+    let proposals =
+        aggregate_recurring_reflections(&[s1, s2].concat(), DEFAULT_REFLECTION_MIN_ROLLOUTS);
+    assert_eq!(
+        (proposals.len(), proposals[0].dimension),
+        (1, Some(ReflectionDimension::Inv))
+    );
 
     // Malformed / raw Host path contrast block must be silently ignored.
     let bad_block = "<!-- ALAN_ARENA_CONTRAST_RECORD_V1 -->\n{\"version\":1,\"mode\":\"executable\",\"base_branch_id\":\"b\",\"baseline_summary\":\"/Users/morris/secret/path\",\"verdict\":\"keep_base\",\"kept_base\":true,\"contenders\":[]}\n<!-- END_ALAN_ARENA_CONTRAST_RECORD_V1 -->";
     assert!(extract_arena_contrast_signals_from_text("rollout-bad", bad_block).is_empty());
+
+    // Production Dream pass: persisted arena contrast rollouts surface to export and aggregate.
+    let temp = tempfile::TempDir::new().unwrap();
+    let (memory_dir, rollouts_dir) = (temp.path().join("memory"), temp.path().join("rollouts"));
+    fs::create_dir_all(&memory_dir).unwrap();
+    fs::create_dir_all(&rollouts_dir).unwrap();
+    for id in ["arena-r1", "arena-r2"] {
+        let rec = RolloutRecorder::new_in_dir(id, "mock-model", &rollouts_dir)
+            .await
+            .unwrap();
+        rec.record_message(RolloutMessageRole::User, Some("Fix build"), None)
+            .await
+            .unwrap();
+        record.persist_to_rollout(&rec).await.unwrap();
+        let path = rec.path().to_path_buf();
+        drop(rec);
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert!(
+            export_finished_rollout(&path)
+                .await
+                .unwrap()
+                .unwrap()
+                .rendered_text
+                .contains("ARENA CONTRAST EVIDENCE:")
+        );
+    }
+    let patch = serde_json::to_string(&DreamAnalysisPatch::default()).unwrap();
+    let plan = serde_json::to_string(&DreamOrganizePlan::default()).unwrap();
+    let mk = |content| GenerationResponse {
+        content,
+        thinking: None,
+        thinking_signature: None,
+        redacted_thinking: vec![],
+        tool_calls: vec![],
+        usage: None,
+        finish_reason: None,
+        provider_response_id: None,
+        provider_response_status: None,
+        warnings: vec![],
+    };
+    let mut client = LlmClient::new(
+        MockLlmProvider::new()
+            .with_response(mk(patch.clone()))
+            .with_response(mk(patch))
+            .with_response(mk(plan)),
+    );
+    let outcome = run_memory_dream_with_client(
+        &mut client,
+        &memory_dir,
+        &rollouts_dir,
+        DreamBudget::default(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.rollouts_processed, 2);
+    let dream_proposals = load_reflection_proposals(&memory_dir).unwrap();
+    assert_eq!(
+        (
+            dream_proposals.len(),
+            dream_proposals[0].dimension,
+            dream_proposals[0].evidence_rollouts.len()
+        ),
+        (1, Some(ReflectionDimension::Inv), 2)
+    );
 }
