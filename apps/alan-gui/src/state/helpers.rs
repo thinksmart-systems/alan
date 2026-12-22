@@ -45,6 +45,83 @@ pub fn preview(text: &str, max: usize) -> String {
     }
 }
 
+/// Middle/head truncation for paths sharing prefixes (`/agent/...`, repo paths)
+/// so the distinguishing tail (filename + nearest parent) stays visible.
+pub fn compact_path(raw: &str, max_chars: usize) -> String {
+    let char_len = raw.chars().count();
+    if char_len <= max_chars || max_chars < 6 {
+        return raw.to_string();
+    }
+    let leading_slash = raw.starts_with('/');
+    let trailing_slash = raw.len() > 1 && raw.ends_with('/');
+    let segments: Vec<&str> = raw
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.is_empty() {
+        return raw.to_string();
+    }
+    let suffix = if trailing_slash { "/" } else { "" };
+    if segments.len() == 1 {
+        return middle_truncate_segment(raw, max_chars);
+    }
+
+    let first = segments[0];
+    let last = segments[segments.len() - 1];
+    let second_last = if segments.len() >= 3 {
+        Some(segments[segments.len() - 2])
+    } else {
+        None
+    };
+
+    let head_prefix = if leading_slash {
+        format!("/{first}/…/")
+    } else {
+        format!("{first}/…/")
+    };
+
+    // Try keeping leading anchor + parent + filename.
+    if let Some(parent) = second_last {
+        let candidate = format!("{head_prefix}{parent}/{last}{suffix}");
+        if candidate.chars().count() <= max_chars {
+            return candidate;
+        }
+        // Drop leading prefix before dropping parent directory.
+        let tail_two = format!("…/{parent}/{last}{suffix}");
+        if tail_two.chars().count() <= max_chars {
+            return tail_two;
+        }
+    }
+
+    // Try keeping leading anchor + filename.
+    let anchor_last = format!("{head_prefix}{last}{suffix}");
+    if anchor_last.chars().count() <= max_chars {
+        return anchor_last;
+    }
+
+    // Keep ellipsis + filename, middle-truncating the filename only if it alone exceeds budget.
+    let tail_one = format!("…/{last}{suffix}");
+    if tail_one.chars().count() <= max_chars {
+        return tail_one;
+    }
+    let tail_budget = max_chars.saturating_sub(2 + suffix.len());
+    format!("…/{}{suffix}", middle_truncate_segment(last, tail_budget))
+}
+
+fn middle_truncate_segment(segment: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = segment.chars().collect();
+    if chars.len() <= max_chars || max_chars < 4 {
+        return segment.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let tail_len = (keep / 2).max(keep.saturating_sub(keep / 2));
+    let head_len = keep.saturating_sub(tail_len);
+    let head: String = chars[..head_len].iter().collect();
+    let tail: String = chars[chars.len() - tail_len..].iter().collect();
+    format!("{head}…{tail}")
+}
+
 impl Instance {
     pub(crate) fn belongs_to(&self, dir: &Path) -> bool {
         self.project_dir
@@ -245,5 +322,31 @@ pub(super) fn evaluate_draft_submit(body: &str) -> DraftSubmitGate {
     match parse_submission_intent(body) {
         Ok(_) => DraftSubmitGate::Proceed,
         Err(msg) => DraftSubmitGate::Reject(msg.into()),
+    }
+}
+
+#[cfg(test)]
+mod compact_path_tests {
+    use super::compact_path;
+
+    #[test]
+    fn compact_path_preserves_distinguishing_tail_for_shared_prefixes() {
+        assert_eq!(compact_path("src/lib.rs", 40), "src/lib.rs");
+        let a = "/agent/42/machine/workstreams/alpha/src/components/button.rs";
+        let b = "/agent/42/machine/workstreams/alpha/src/components/dialog.rs";
+        let ca = compact_path(a, 36);
+        let cb = compact_path(b, 36);
+        assert!(ca.chars().count() <= 36, "{ca}");
+        assert!(cb.chars().count() <= 36, "{cb}");
+        assert!(ca.ends_with("components/button.rs"), "{ca}");
+        assert!(cb.ends_with("components/dialog.rs"), "{cb}");
+        assert_ne!(ca, cb);
+
+        let deep =
+            "/mnt/project/crates/super-long-subsystem-name/src/very_long_module_identifier_file.rs";
+        let cd = compact_path(deep, 28);
+        assert!(cd.chars().count() <= 28, "{cd}");
+        assert!(cd.ends_with(".rs"), "{cd}");
+        assert!(cd.contains('…'), "{cd}");
     }
 }

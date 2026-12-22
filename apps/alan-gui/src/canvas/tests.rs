@@ -21,6 +21,7 @@ fn groups_adjacent_read_only_actions_into_action_summary() {
         status: status.into(),
         title: name.into(),
         command: None,
+        diff_stats: None,
         in_current_turn: true,
     };
     let grouped = group_actions(vec![
@@ -479,4 +480,25 @@ fn exact_basename_beats_substring_matches_and_nested_dir_kind() {
     assert!(find("target").is_empty());
     assert!(find("alias/").is_empty());
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn action_receipt_extracts_diff_line_counts_from_fields_or_patch() {
+    let from_counts = ActionReceipt::from_files(
+        "a1",
+        "edit_file",
+        "completed",
+        r#"{"title":"Edit src/lib.rs","lines_added":12,"lines_removed":3}"#,
+    );
+    assert_eq!(from_counts.diff_stats, Some((12, 3)));
+    assert!(!from_counts.failed());
+
+    let from_diff = ActionReceipt::from_files(
+        "a2",
+        "edit_file",
+        "failed",
+        r#"{"title":"Edit src/main.rs","diff":"--- a/src/main.rs\n+++ b/src/main.rs\n-old\n+new1\n+new2\n"}"#,
+    );
+    assert_eq!(from_diff.diff_stats, Some((2, 1)));
+    assert!(from_diff.failed());
 }

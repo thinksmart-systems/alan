@@ -46,28 +46,22 @@ pub(crate) fn approval_control(store: Store, live: bool) -> View {
     view().child(trigger).child(when(
         move || open.get(),
         move || {
-            let mut menu = column()
-                .bg(ink::card)
-                .border_1()
-                .border_color(ink::line_strong)
-                .p(px(5.))
-                .w(px(300.))
-                .shadow(floating())
-                .child(
-                    view()
-                        .p(px(8.))
-                        .child(small("Default for new chats").font_weight(FontWeight::SEMIBOLD)),
-                );
+            let mut header = column().gap(px(0.)).child(
+                view()
+                    .p(px(8.))
+                    .child(small("Default for new chats").font_weight(FontWeight::SEMIBOLD)),
+            );
             if live {
-                menu = menu.child(
+                header = header.child(
                     view()
                         .px(px(8.))
                         .pb(px(6.))
                         .child(small("This chat won’t change.")),
                 );
             }
+            let mut options_col = column().gap(px(0.));
             for mode in Posture::ALL {
-                menu = menu.child(
+                options_col = options_col.child(
                     column()
                         .p(px(8.))
                         .cursor_pointer()
@@ -95,11 +89,23 @@ pub(crate) fn approval_control(store: Store, live: bool) -> View {
                         }),
                 );
             }
+            let menu = column()
+                .gap(px(0.))
+                .bg(ink::card)
+                .border_1()
+                .border_color(ink::line_strong)
+                .p(px(5.))
+                .w(px(300.))
+                .max_w(px(300.))
+                .shadow(floating())
+                .child(header)
+                .child(scroll().max_h(px(280.)).child(options_col));
             nsh_core::element::overlay()
                 .anchor(&anchor)
                 .placement(nsh_core::overlay::Placement::Top)
                 .align(nsh_core::overlay::Align::Start)
                 .offset(px(4.))
+                .margin(px(8.))
                 .on_press_outside(move |_: &Point<Points>| open.set(false))
                 .on_cancel(move || open.set(false))
                 .child(parts.bind_content(menu))

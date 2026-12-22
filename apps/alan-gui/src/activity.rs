@@ -4,6 +4,40 @@ use crate::model::Activity;
 use crate::state::{Instance, Link, Store};
 use alan_agent_protocol::UiQueueSnapshot;
 
+/// Unified 5-state Agent phase surfaced in the live turn status row and summaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum AgentPhase {
+    Thinking,
+    Working,
+    Waiting,
+    Done,
+    Error,
+}
+
+impl AgentPhase {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Thinking => "Thinking",
+            Self::Working => "Working",
+            Self::Waiting => "Waiting",
+            Self::Done => "Done",
+            Self::Error => "Error",
+        }
+    }
+
+    pub(crate) fn is_active(self) -> bool {
+        matches!(self, Self::Thinking | Self::Working | Self::Waiting)
+    }
+}
+
+/// Live bottom status snapshot for the active turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TurnStatus {
+    pub phase: AgentPhase,
+    pub detail: Option<String>,
+    pub elapsed_ms: Option<u64>,
+}
+
 #[derive(Default)]
 pub(crate) struct Work {
     pub running: usize,
@@ -131,6 +165,105 @@ impl Instance {
         }
         work
     }
+
+    /// Maps the focused Agent's runtime state onto the unified 5-state phase model.
+    pub(crate) fn agent_phase(&self, has_live: bool) -> Option<AgentPhase> {
+        if matches!(self.link, Link::Lost(_))
+            || self.snap.child_issue.is_some()
+            || self.snap.notice.as_ref().is_some_and(|n| n.is_error)
+        {
+            return Some(AgentPhase::Error);
+        }
+        if self.link != Link::Live || !self.snap_current() {
+            return Some(AgentPhase::Thinking);
+        }
+        let snap = &self.snap;
+        if !snap.requests.is_empty() || snap.activity == Activity::Paused || snap.queue.paused {
+            return Some(AgentPhase::Waiting);
+        }
+        let running_tools = snap.actions.iter().filter(|a| a.running()).count();
+        let active_turn = snap.activity == Activity::Running
+            || has_live
+            || !snap.queue.active_submission_ids.is_empty();
+        if active_turn {
+            if running_tools > 0 {
+                return Some(AgentPhase::Working);
+            }
+            return Some(AgentPhase::Thinking);
+        }
+        if snap
+            .actions
+            .iter()
+            .rev()
+            .find(|a| a.in_current_turn)
+            .is_some_and(|a| a.failed())
+        {
+            return Some(AgentPhase::Error);
+        }
+        let has_work = !snap.messages.is_empty()
+            || !snap.actions.is_empty()
+            || snap.telemetry.turns.is_some_and(|n| n > 0);
+        has_work.then_some(AgentPhase::Done)
+    }
+
+    /// Concise live status line for the bottom of the active turn.
+    pub(crate) fn turn_status(&self, has_live: bool) -> Option<TurnStatus> {
+        let phase = self.agent_phase(has_live)?;
+        let snap = &self.snap;
+        let running_actions: Vec<&crate::model::ActionReceipt> =
+            snap.actions.iter().filter(|a| a.running()).collect();
+        let detail = match phase {
+            AgentPhase::Working => {
+                if running_actions.len() > 1 {
+                    Some(format!("Running {} tools", running_actions.len()))
+                } else {
+                    running_actions
+                        .first()
+                        .map(|a| crate::state::preview(&a.title, 48))
+                }
+            }
+            AgentPhase::Thinking => {
+                if self.link != Link::Live || !self.snap_current() {
+                    Some("Connecting…".into())
+                } else if has_live {
+                    Some("Responding…".into())
+                } else {
+                    None
+                }
+            }
+            AgentPhase::Waiting => {
+                if !snap.requests.is_empty() {
+                    Some("Waiting for your decision".into())
+                } else if snap.queue.paused {
+                    Some("Queue paused".into())
+                } else {
+                    Some("Paused".into())
+                }
+            }
+            AgentPhase::Error => snap
+                .notice
+                .as_ref()
+                .filter(|n| n.is_error)
+                .map(|n| crate::state::preview(&n.message, 56))
+                .or_else(|| {
+                    snap.actions
+                        .iter()
+                        .rev()
+                        .find(|a| a.in_current_turn && a.failed())
+                        .map(|a| format!("{} failed", crate::state::preview(&a.title, 44)))
+                })
+                .or_else(|| match &self.link {
+                    Link::Lost(_) => Some("Disconnected".into()),
+                    _ => None,
+                }),
+            AgentPhase::Done => None,
+        };
+        Some(TurnStatus {
+            phase,
+            detail,
+            elapsed_ms: snap.telemetry.elapsed_ms,
+        })
+    }
 }
 
 impl Store {
@@ -252,6 +385,7 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+    use super::AgentPhase;
     use crate::{
         agent_bridge::tests::mock_live_instance,
         client::Peer,
@@ -287,5 +421,79 @@ mod tests {
         assert_eq!(i.agent_status(path), "unknown");
         i.snap.processes.last_mut().unwrap().status = "exited".into();
         assert_eq!(i.agent_status(path), "exited");
+    }
+
+    #[test]
+    fn agent_phase_maps_runtime_states_to_five_unified_phases() {
+        use crate::model::{ActionReceipt, Message, Role, RuntimeNotice};
+
+        let mut i = mock_live_instance("boot", "/agent/8", "/agent/8");
+        i.snap.activity = Activity::Idle;
+        assert_eq!(i.agent_phase(false), None);
+
+        // Active turn with no running tools -> Thinking.
+        i.snap.activity = Activity::Running;
+        assert_eq!(i.agent_phase(false), Some(AgentPhase::Thinking));
+        assert_eq!(
+            i.turn_status(true).unwrap().detail.as_deref(),
+            Some("Responding…")
+        );
+
+        // Active turn with running tools -> Working (single and parallel).
+        i.snap.actions.push(ActionReceipt::from_files(
+            "a1",
+            "edit_file",
+            "running",
+            r#"{"title":"Edit src/lib.rs"}"#,
+        ));
+        assert_eq!(i.agent_phase(false), Some(AgentPhase::Working));
+        assert_eq!(
+            i.turn_status(false).unwrap().detail.as_deref(),
+            Some("Edit src/lib.rs")
+        );
+        i.snap.actions.push(ActionReceipt::from_files(
+            "a2",
+            "bash",
+            "running",
+            r#"{"title":"cargo test"}"#,
+        ));
+        assert_eq!(
+            i.turn_status(false).unwrap().detail.as_deref(),
+            Some("Running 2 tools")
+        );
+
+        // Pending approval -> Waiting.
+        i.snap.requests.push(PendingRequest::from_files(
+            "r1",
+            "confirmation",
+            "Allow edit?",
+            "",
+        ));
+        assert_eq!(i.agent_phase(false), Some(AgentPhase::Waiting));
+        i.snap.requests.clear();
+
+        // Completed work -> Done.
+        i.snap.activity = Activity::Idle;
+        i.snap.actions.clear();
+        i.snap.messages.push(Message {
+            source: None,
+            command_id: None,
+            output: None,
+            role: Role::Assistant,
+            text: "Done".into(),
+        });
+        assert_eq!(i.agent_phase(false), Some(AgentPhase::Done));
+
+        // Runtime error notice -> Error.
+        i.snap.notice = Some(RuntimeNotice {
+            kind: "error",
+            message: "Provider timeout".into(),
+            is_error: true,
+        });
+        assert_eq!(i.agent_phase(false), Some(AgentPhase::Error));
+        assert_eq!(
+            i.turn_status(false).unwrap().detail.as_deref(),
+            Some("Provider timeout")
+        );
     }
 }

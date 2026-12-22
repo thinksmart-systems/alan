@@ -2,18 +2,110 @@
 use crate::{
     agent_bridge::ids,
     components::*,
-    model::{RequestKind, is_reject, option_label},
-    state::{Attention, Store},
+    model::{PendingRequest, RequestKind, is_reject, option_label},
+    state::{Attention, Store, compact_path, preview},
     tactile,
 };
 use nsh_core::element::input;
 use nsh_core::prelude::*;
 use nsh_ui_sdk::{InputParts, use_part};
 
-/// A decision: what is asked and the owner's choices up front; why, scope and
-/// the namespace source behind "Details".
+/// Plain-language presentation of a pending request, keeping raw payloads secondary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RequestSummary {
+    headline: String,
+    scope: Option<String>,
+    raw_detail: Option<String>,
+}
+
+fn humanize_capability(cap: &str) -> String {
+    match cap.trim().to_ascii_lowercase().as_str() {
+        "fs.write" | "file.write" | "write_file" | "edit_file" => "Modify project files".into(),
+        "fs.read" | "file.read" | "read_file" => "Read files".into(),
+        "shell.exec" | "bash" | "exec" | "command" | "run_command" => "Run a shell command".into(),
+        "host.mount" | "mount" => "Access a host folder".into(),
+        "net.http" | "network" | "web" => "Access the network".into(),
+        other => other.replace(['.', '_', '-'], " "),
+    }
+}
+
+fn looks_like_raw_payload(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.lines().count() > 2
+        || trimmed.chars().count() > 180
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || trimmed.starts_with("diff --git")
+        || trimmed.contains("```")
+}
+
+fn summarize_request_intent(request: &PendingRequest) -> RequestSummary {
+    let headline = if !request.title.trim().is_empty() && !looks_like_raw_payload(&request.title) {
+        request.title.trim().to_string()
+    } else if let Some(cap) = request
+        .capability
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        humanize_capability(cap)
+    } else {
+        preview(&request.title, 96)
+    };
+
+    let mut scope_parts = Vec::new();
+    if let Some(cap) = request
+        .capability
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let human = humanize_capability(cap);
+        if !headline
+            .to_ascii_lowercase()
+            .contains(&human.to_ascii_lowercase())
+        {
+            scope_parts.push(human);
+        }
+    }
+    if let Some(reason) = request
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        scope_parts.push(preview(reason, 140));
+    }
+
+    let raw_detail = request
+        .detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let deferred_raw = if let Some(detail) = raw_detail {
+        if looks_like_raw_payload(detail) {
+            Some(detail.to_string())
+        } else {
+            if detail != headline && !scope_parts.iter().any(|p| p == detail) {
+                scope_parts.push(detail.to_string());
+            }
+            None
+        }
+    } else {
+        None
+    };
+
+    let scope = (!scope_parts.is_empty()).then(|| scope_parts.join(" · "));
+    RequestSummary {
+        headline,
+        scope,
+        raw_detail: deferred_raw,
+    }
+}
+
+/// A decision: natural-language intent and choices up front; raw details,
+/// capability, kind, and namespace source behind "Details".
 pub(crate) fn render(store: Store, attention: Attention) -> View {
     let request = attention.request.clone();
+    let summary = summarize_request_intent(&request);
     let id = attention.identity();
     let details_id = id.clone();
     let toggle_id = id.clone();
@@ -21,14 +113,14 @@ pub(crate) fn render(store: Store, attention: Attention) -> View {
         .gap(px(4.0))
         .child(
             row().gap(px(6.0)).child(status_dot(8.0, ink::wait)).child(
-                small("Needs you")
+                small("Waiting for approval")
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(ink::wait),
             ),
         )
-        .child(title(request.title.clone()));
-    if let Some(detail) = &request.detail {
-        head = head.child(body(detail.clone()).text_color(ink::muted));
+        .child(title(summary.headline));
+    if let Some(scope) = &summary.scope {
+        head = head.child(body(scope.clone()).text_color(ink::muted));
     }
     if let Some(q) = &request.question
         && !q.prompt.is_empty()
@@ -39,21 +131,29 @@ pub(crate) fn render(store: Store, attention: Attention) -> View {
 
     let reason = request.reason.clone();
     let capability = request.capability.clone();
+    let raw_detail = summary.raw_detail;
     let source = attention.source.clone();
     let raw_kind = request.raw_kind;
     let details = when(
         move || store.details_open.get().as_deref() == Some(details_id.as_str()),
         move || {
             let mut d = column().gap(px(4.0));
+            if let Some(raw) = &raw_detail {
+                d = d.child(mono_small(raw.clone()).selectable(true));
+            }
             if let Some(reason) = &reason {
                 d = d.child(small(format!("Why: {reason}")));
             }
             if let Some(capability) = &capability {
                 d = d.child(small(format!("Capability: {capability}")));
             }
-            let inner = d
-                .child(small(format!("Kind: {raw_kind}")))
-                .child(path(source.clone()));
+            let compact_src = compact_path(&source, 64);
+            let full_src = source.clone();
+            let mut src_view = path(compact_src);
+            if source.chars().count() > 64 {
+                src_view = src_view.tooltip(crate::desktop::hint(full_src));
+            }
+            let inner = d.child(small(format!("Kind: {raw_kind}"))).child(src_view);
             let well = column()
                 .p(px(12.0))
                 .rounded(px(R_SM))
@@ -202,4 +302,44 @@ pub(crate) fn answers(store: Store, attention: &Attention) -> View {
     }
 
     choices
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summarize_request_intent_leads_with_plain_language_and_defers_raw_payloads() {
+        let req = PendingRequest::from_files(
+            "r1",
+            "confirmation",
+            "Run cargo test",
+            r#"{
+                "title": "Run workspace tests",
+                "details": {
+                    "capability": "shell.exec",
+                    "policy": { "reason": "Verify the patch before finishing" }
+                }
+            }"#,
+        );
+        let summary = summarize_request_intent(&req);
+        assert_eq!(summary.headline, "Run workspace tests");
+        assert_eq!(
+            summary.scope.as_deref(),
+            Some("Run a shell command · Verify the patch before finishing")
+        );
+        assert_eq!(summary.raw_detail, None);
+
+        let mut raw_req = PendingRequest::from_files(
+            "r2",
+            "confirmation",
+            "Apply patch",
+            r#"{"title":"Apply patch","details":"diff --git a/src/a.rs b/src/a.rs\n+let x = 1;\n+let y = 2;"}"#,
+        );
+        raw_req.capability = Some("fs.write".into());
+        let raw_summary = summarize_request_intent(&raw_req);
+        assert_eq!(raw_summary.headline, "Apply patch");
+        assert_eq!(raw_summary.scope.as_deref(), Some("Modify project files"));
+        assert!(raw_summary.raw_detail.is_some());
+    }
 }

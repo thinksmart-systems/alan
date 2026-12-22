@@ -33,7 +33,50 @@ pub struct ActionReceipt {
     pub status: String,
     pub title: String,
     pub command: Option<String>,
+    pub diff_stats: Option<(usize, usize)>,
     pub in_current_turn: bool,
+}
+
+fn parse_action_diff_stats(parsed: &Value) -> Option<(usize, usize)> {
+    let added = parsed
+        .get("lines_added")
+        .or_else(|| parsed.get("added"))
+        .or_else(|| {
+            parsed
+                .get("presentation")
+                .and_then(|p| p.get("lines_added"))
+        })
+        .and_then(Value::as_u64);
+    let removed = parsed
+        .get("lines_removed")
+        .or_else(|| parsed.get("removed"))
+        .or_else(|| {
+            parsed
+                .get("presentation")
+                .and_then(|p| p.get("lines_removed"))
+        })
+        .and_then(Value::as_u64);
+    if added.is_some() || removed.is_some() {
+        let a = added.unwrap_or(0) as usize;
+        let r = removed.unwrap_or(0) as usize;
+        if a > 0 || r > 0 {
+            return Some((a, r));
+        }
+    }
+    let diff = parsed
+        .get("diff")
+        .or_else(|| parsed.get("patch"))
+        .or_else(|| parsed.get("presentation").and_then(|p| p.get("diff")))
+        .and_then(Value::as_str)?;
+    let (mut a, mut r) = (0usize, 0usize);
+    for line in diff.lines() {
+        if line.starts_with('+') && !line.starts_with("+++") {
+            a += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            r += 1;
+        }
+    }
+    (a > 0 || r > 0).then_some((a, r))
 }
 
 impl ActionReceipt {
@@ -78,12 +121,14 @@ impl ActionReceipt {
         } else {
             status
         };
+        let diff_stats = parsed.as_ref().and_then(parse_action_diff_stats);
         Self {
             id: id.to_string(),
             name: trimmed_name,
             status: status.to_string(),
             title,
             command,
+            diff_stats,
             in_current_turn: true,
         }
     }
@@ -98,6 +143,13 @@ impl ActionReceipt {
 
     pub fn running(&self) -> bool {
         self.status == "running"
+    }
+
+    pub fn failed(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "failed" | "error" | "denied" | "rejected"
+        )
     }
 
     pub fn glyph(&self) -> &'static str {

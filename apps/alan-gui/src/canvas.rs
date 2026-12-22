@@ -327,6 +327,7 @@ fn is_empty_live_session(i: &Instance, has_live: bool) -> bool {
 fn stage_conversation(store: Store) -> View {
     let end = element_ref();
     let at_bottom = signal(true);
+    let scrolled_up = signal(false);
     let last_seen = std::rc::Rc::new(std::cell::RefCell::new(
         None::<(String, usize, usize, usize)>,
     ));
@@ -353,6 +354,7 @@ fn stage_conversation(store: Store) -> View {
         drop(prev);
         if focus_changed {
             at_bottom.set(true);
+            scrolled_up.set(false);
             end.scroll_to_end(false);
         } else if content_grew && at_bottom.get_untracked() {
             end.scroll_to_end(false);
@@ -368,47 +370,77 @@ fn stage_conversation(store: Store) -> View {
             .unwrap_or(false)
     });
 
-    view().flex().flex_col().flex_1().min_h(px(0.0)).child(
-        scroll()
-            .element_ref(&end)
-            .flex_1()
-            .min_h(px(0.0))
-            .on_scroll(move |ev: &nsh_core::element::ScrollEvent| {
-                let near_bottom =
-                    ev.offset.y.0 + ev.size.height.0 + 48.0 >= ev.content_size.height.0;
-                at_bottom.set(near_bottom);
-            })
-            .child(reading(
-                column()
-                    .gap(px(16.0))
-                    .py(px(12.0))
-                    .child(when(
-                        move || !has_focus() && has_project(),
-                        move || project_launchpad(store),
-                    ))
-                    .child(when(has_focus, move || {
-                        column()
-                            .gap(px(0.))
-                            .child(lost_banner(store))
-                            .child(notice_banner(store))
-                            .child(when(
-                                move || is_empty.get(),
-                                crate::desktop::empty_conversation,
-                            ))
-                            .child(when(
-                                move || !is_empty.get(),
-                                move || {
-                                    column()
-                                        .gap(px(0.))
-                                        .child(plan(store))
-                                        .child(process_receipts(store))
-                                        .child(transcript(store))
-                                        .child(handoff_receipt(store))
-                                },
-                            ))
-                    })),
-            )),
-    )
+    let jump_to_latest = when(
+        move || scrolled_up.get() && has_focus() && !is_empty.get(),
+        move || {
+            view()
+                .absolute()
+                .right(px(20.0))
+                .bottom(px(12.0))
+                .shadow(floating())
+                .child(button_sized(
+                    "Jump to latest ↓",
+                    Tone::Plain,
+                    BtnSize::Xs,
+                    move || {
+                        at_bottom.set(true);
+                        scrolled_up.set(false);
+                        end.scroll_to_end(true);
+                    },
+                ))
+        },
+    );
+
+    view()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(
+            scroll()
+                .element_ref(&end)
+                .flex_1()
+                .min_h(px(0.0))
+                .on_scroll(move |ev: &nsh_core::element::ScrollEvent| {
+                    let scrollable = ev.content_size.height.0 > ev.size.height.0 + 48.0;
+                    let near_bottom =
+                        ev.offset.y.0 + ev.size.height.0 + 48.0 >= ev.content_size.height.0;
+                    at_bottom.set(near_bottom);
+                    scrolled_up.set(scrollable && !near_bottom);
+                })
+                .child(reading(
+                    column()
+                        .gap(px(16.0))
+                        .py(px(12.0))
+                        .child(when(
+                            move || !has_focus() && has_project(),
+                            move || project_launchpad(store),
+                        ))
+                        .child(when(has_focus, move || {
+                            column()
+                                .gap(px(0.))
+                                .child(lost_banner(store))
+                                .child(notice_banner(store))
+                                .child(when(
+                                    move || is_empty.get(),
+                                    crate::desktop::empty_conversation,
+                                ))
+                                .child(when(
+                                    move || !is_empty.get(),
+                                    move || {
+                                        column()
+                                            .gap(px(0.))
+                                            .child(plan(store))
+                                            .child(process_receipts(store))
+                                            .child(transcript(store))
+                                            .child(handoff_receipt(store))
+                                    },
+                                ))
+                        })),
+                )),
+        )
+        .child(jump_to_latest)
 }
 
 const STARTERS: [(&str, &str, &str); 3] = [
@@ -810,10 +842,11 @@ fn transcript(store: Store) -> View {
         ))
         .child(when(
             move || store.focused_has_live(),
-            move || message::reply(move || format!("{} ▍", store.focused_live()), true),
+            move || message::reply(move || store.focused_live(), true),
         ))
         .child(kept_work::receipts(store))
         .child(actions(store))
+        .child(message::turn_status_line(store))
 }
 
 mod kept_work;
