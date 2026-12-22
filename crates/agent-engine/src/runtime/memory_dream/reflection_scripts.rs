@@ -18,7 +18,7 @@ use crate::rollout::RolloutItem;
 use crate::runtime::executable_arena::{
     ArenaContrastRecord, ArenaProbeDimension, ArenaVerdictKind,
 };
-use crate::skills::{SkillScope, parse_skill_metadata};
+use crate::skills::{SkillContentSource, SkillScope, load_skill_from_content};
 
 const MAX_EXPERIENCE_FIELD_CHARS: usize = 400;
 const MAX_COMPANION_SCRIPTS: usize = 8;
@@ -72,6 +72,8 @@ pub struct AppliedCompanionScriptOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_path: Option<PathBuf>,
     pub created_new_file: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_unix_mode: Option<u32>,
 }
 
 /// Sanitize and bound a `TransferableExperience`, returning `None` if all fields are empty.
@@ -211,13 +213,16 @@ pub(super) fn validate_staged_skill_package(
 ) -> Result<()> {
     let (skill_dir_rel, _slug) = extract_skill_dir_and_slug(skill_target_rel)?;
     let virtual_skill_path = skills_root.join(skill_target_rel);
-    let metadata =
-        parse_skill_metadata(staged_skill_md, &virtual_skill_path, SkillScope::Descriptor)
-            .map_err(|err| {
-                anyhow!("staged SKILL.md failed static metadata/trigger validation: {err}")
-            })?;
+    let skill = load_skill_from_content(
+        staged_skill_md,
+        &virtual_skill_path,
+        SkillScope::Descriptor,
+        SkillContentSource::File(virtual_skill_path.clone()),
+        None,
+    )
+    .map_err(|err| anyhow!("staged SKILL.md failed static metadata/trigger validation: {err}"))?;
 
-    let desc = metadata.description.trim();
+    let desc = skill.metadata.description.trim();
     ensure!(
         !desc.is_empty() && !desc.to_ascii_lowercase().starts_with("todo:"),
         "staged SKILL.md must provide an actionable non-placeholder `description` trigger"
@@ -227,28 +232,58 @@ pub(super) fn validate_staged_skill_package(
         "staged SKILL.md `description` exceeds always-on budget ({MAX_SKILL_DESCRIPTION_CHARS} chars)"
     );
 
-    let referenced_scripts = extract_relative_script_references(staged_skill_md)?;
-    if referenced_scripts.is_empty() {
+    let skill_dir_on_disk = skills_root.join(&skill_dir_rel);
+    let existing_scripts_dir = skill_dir_on_disk.join("scripts");
+    let has_package_scripts =
+        !staged_script_subpaths.is_empty() || existing_scripts_dir.symlink_metadata().is_ok();
+
+    let mut package_local_refs = BTreeSet::new();
+    for declared in &skill.frontmatter.capabilities.disclosure.level3.scripts {
+        let trimmed = declared.trim().split('#').next().unwrap_or_default().trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let normalized = trimmed
+            .strip_prefix("./")
+            .unwrap_or(trimmed)
+            .strip_prefix("scripts/")
+            .unwrap_or(trimmed);
+        package_local_refs.insert(normalize_script_subpath(normalized, declared)?);
+    }
+
+    for (script_subpath, is_markdown_link) in extract_relative_script_references(&skill.content)? {
+        if is_markdown_link || has_package_scripts {
+            package_local_refs.insert(script_subpath);
+        }
+    }
+
+    if package_local_refs.is_empty() {
         return Ok(());
     }
 
-    let skill_dir_on_disk = skills_root.join(&skill_dir_rel);
     let canonical_root = ensure_real_directory(skills_root)?;
-    let existing_scripts_dir = skill_dir_on_disk.join("scripts");
+    let canonical_scripts_dir = existing_scripts_dir
+        .symlink_metadata()
+        .ok()
+        .filter(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+        .and_then(|_| fs::canonicalize(&existing_scripts_dir).ok())
+        .filter(|dir| dir.starts_with(&canonical_root));
 
-    for script_subpath in referenced_scripts {
+    for script_subpath in package_local_refs {
         if staged_script_subpaths.contains(&script_subpath) {
             continue;
         }
         let candidate = existing_scripts_dir.join(&script_subpath);
-        let exists_as_confined_file = match fs::symlink_metadata(&candidate) {
-            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
-                fs::canonicalize(&candidate)
-                    .map(|c| c.starts_with(&canonical_root))
-                    .unwrap_or(false)
+        let exists_as_confined_file = canonical_scripts_dir.as_ref().is_some_and(|scripts_dir| {
+            match fs::symlink_metadata(&candidate) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                    fs::canonicalize(&candidate)
+                        .map(|c| c.starts_with(scripts_dir))
+                        .unwrap_or(false)
+                }
+                _ => false,
             }
-            _ => false,
-        };
+        });
         ensure!(
             exists_as_confined_file,
             "staged SKILL.md references missing or unconfined helper `scripts/{script_subpath}`"
@@ -258,31 +293,24 @@ pub(super) fn validate_staged_skill_package(
     Ok(())
 }
 
-/// Scan `SKILL.md` text for relative `scripts/<file>` references, rejecting path escapes.
-pub(super) fn extract_relative_script_references(skill_md: &str) -> Result<BTreeSet<String>> {
+/// Scan `SKILL.md` text for relative `scripts/<file>` references, rejecting path escapes
+/// and tagging Markdown link targets (`[label](scripts/...)`) as package-local.
+pub(super) fn extract_relative_script_references(
+    skill_md: &str,
+) -> Result<BTreeSet<(String, bool)>> {
     let mut refs = BTreeSet::new();
     for line in skill_md.lines() {
-        for raw_token in line.split(|c: char| {
-            c.is_whitespace()
-                || matches!(
-                    c,
-                    '(' | ')'
-                        | '['
-                        | ']'
-                        | '{'
-                        | '}'
-                        | '<'
-                        | '>'
-                        | '"'
-                        | '\''
-                        | '`'
-                        | ','
-                        | ';'
-                        | '|'
-                        | '&'
-                        | '='
-                )
-        }) {
+        let mut cursor = 0usize;
+        while cursor < line.len() {
+            let Some(offset) = line[cursor..].find(|c: char| !is_script_token_delim(c)) else {
+                break;
+            };
+            let start = cursor + offset;
+            let end = line[start..]
+                .find(is_script_token_delim)
+                .map_or(line.len(), |len| start + len);
+            cursor = end;
+            let raw_token = &line[start..end];
             let token = raw_token
                 .split('#')
                 .next()
@@ -311,31 +339,79 @@ pub(super) fn extract_relative_script_references(skill_md: &str) -> Result<BTree
             {
                 continue;
             }
-            let mut normalized = Vec::new();
-            for comp in Path::new(rest).components() {
-                match comp {
-                    Component::Normal(part) => {
-                        let s = part.to_str().ok_or_else(|| {
-                            anyhow!("non-UTF-8 script reference `{token}` in SKILL.md")
-                        })?;
-                        ensure!(
-                            !s.is_empty() && !s.starts_with('.'),
-                            "refusing hidden or invalid script reference `{token}` in SKILL.md"
-                        );
-                        normalized.push(s);
-                    }
-                    Component::CurDir => {}
-                    Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                        bail!("refusing path-escaping script reference `{token}` in SKILL.md");
-                    }
-                }
-            }
-            if !normalized.is_empty() {
-                refs.insert(normalized.join("/"));
-            }
+            let normalized = normalize_script_subpath(rest, &token)?;
+            let is_md_link = is_markdown_link_target(line, start, end);
+            refs.insert((normalized, is_md_link));
         }
     }
     Ok(refs)
+}
+
+fn is_script_token_delim(c: char) -> bool {
+    c.is_whitespace() || "()[]{}<>\"'`,;|&=".contains(c)
+}
+
+fn is_markdown_link_target(line: &str, token_start: usize, token_end: usize) -> bool {
+    let prefix = line[..token_start].trim_end_matches([' ', '\t', '<']);
+    if !prefix.ends_with("](") {
+        return false;
+    }
+    let after_dest = line[token_end..].trim_start_matches('>');
+    let trimmed = after_dest.trim_start_matches([' ', '\t']);
+    if trimmed.starts_with(')') {
+        return true;
+    }
+    if trimmed.len() == after_dest.len() {
+        return false;
+    }
+    let close_delim = match trimmed.chars().next() {
+        Some('"') => '"',
+        Some('\'') => '\'',
+        Some('(') => ')',
+        _ => return false,
+    };
+    let mut chars = trimmed[1..].chars();
+    let mut escaped = false;
+    while let Some(ch) = chars.next() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == close_delim {
+            return chars
+                .as_str()
+                .trim_start_matches([' ', '\t'])
+                .starts_with(')');
+        }
+    }
+    false
+}
+
+fn normalize_script_subpath(rest: &str, raw_token: &str) -> Result<String> {
+    let mut normalized = Vec::new();
+    for comp in Path::new(rest).components() {
+        match comp {
+            Component::Normal(part) => {
+                let s = part.to_str().ok_or_else(|| {
+                    anyhow!("non-UTF-8 script reference `{raw_token}` in SKILL.md")
+                })?;
+                ensure!(
+                    !s.is_empty() && !s.starts_with('.'),
+                    "refusing hidden or invalid script reference `{raw_token}` in SKILL.md"
+                );
+                normalized.push(s);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("refusing path-escaping script reference `{raw_token}` in SKILL.md");
+            }
+        }
+    }
+    ensure!(
+        !normalized.is_empty(),
+        "invalid empty script reference `{raw_token}` in SKILL.md"
+    );
+    Ok(normalized.join("/"))
 }
 
 /// Read-only pre-flight confinement check that verifies `root` and every existing component
@@ -430,6 +506,7 @@ pub(super) struct StagedCompanionScript {
     pub(super) target_path: PathBuf,
     pub(super) existed: bool,
     pub(super) prior_bytes: Option<Vec<u8>>,
+    pub(super) prior_unix_mode: Option<u32>,
     pub(super) scrubbed_content: String,
 }
 
@@ -465,6 +542,11 @@ pub(super) fn preflight_companion_scripts(
         } else {
             None
         };
+        let prior_unix_mode = if existed {
+            read_unix_mode(&target_path)?
+        } else {
+            None
+        };
 
         if let Some((_, subpath)) = canonical_proposal_path.split_once("/scripts/") {
             subpaths.insert(subpath.to_string());
@@ -475,6 +557,7 @@ pub(super) fn preflight_companion_scripts(
             target_path,
             existed,
             prior_bytes,
+            prior_unix_mode,
             scrubbed_content,
         });
     }
@@ -508,11 +591,18 @@ pub(super) fn commit_staged_companion_scripts(
                 body.push('\n');
             }
             write_atomic_synced(&script.target_path, body.as_bytes())?;
+            apply_script_unix_mode(
+                &script.target_path,
+                &script.skill_root_rel,
+                &body,
+                script.prior_unix_mode,
+            )?;
             Ok(AppliedCompanionScriptOutcome {
                 target_path: script.target_path,
                 relative_target: script.skill_root_rel,
                 snapshot_path,
                 created_new_file: !script.existed,
+                prior_unix_mode: script.prior_unix_mode,
             })
         })();
 
@@ -550,6 +640,7 @@ pub(super) fn revert_companion_scripts(scripts: &[AppliedCompanionScriptOutcome]
                 format!("read companion script snapshot {}", snap_path.display())
             })?;
             write_atomic_synced(&script.target_path, &prior_bytes)?;
+            restore_unix_mode(&script.target_path, script.prior_unix_mode)?;
         } else if script.created_new_file && script.target_path.exists() {
             fs::remove_file(&script.target_path).with_context(|| {
                 format!(
@@ -559,6 +650,59 @@ pub(super) fn revert_companion_scripts(scripts: &[AppliedCompanionScriptOutcome]
             })?;
         }
     }
+    Ok(())
+}
+
+fn read_unix_mode(path: &Path) -> Result<Option<u32>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+        Ok(Some(meta.permissions().mode()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(None)
+    }
+}
+
+fn apply_script_unix_mode(
+    path: &Path,
+    relative_path: &str,
+    body: &str,
+    prior_mode: Option<u32>,
+) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let is_exec = body.starts_with("#!")
+            || [".sh", ".bash", ".zsh", ".py"]
+                .iter()
+                .any(|ext| relative_path.ends_with(ext));
+        let target_mode = match prior_mode {
+            Some(mode) if is_exec => Some(mode | 0o100),
+            Some(mode) => Some(mode),
+            None if is_exec => Some(0o755),
+            None => None,
+        };
+        restore_unix_mode(path, target_mode)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, relative_path, body, prior_mode);
+    }
+    Ok(())
+}
+
+fn restore_unix_mode(path: &Path, prior_mode: Option<u32>) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(mode) = prior_mode {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .with_context(|| format!("set permissions on {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, prior_mode);
     Ok(())
 }
 
@@ -616,20 +760,17 @@ fn extract_diff_addition(proposal: &DreamReflectionProposal) -> String {
     if let Some(diff) = proposal.unified_diff.as_deref() {
         let added: Vec<&str> = diff
             .lines()
-            .filter_map(|line| {
-                if line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("@@ ") {
-                    None
-                } else {
-                    line.strip_prefix('+')
-                }
+            .filter_map(|l| {
+                (!l.starts_with("+++ ") && !l.starts_with("--- ") && !l.starts_with("@@ "))
+                    .then(|| l.strip_prefix('+'))
+                    .flatten()
             })
             .collect();
         if !added.is_empty() {
             return added.join("\n").trim().to_string();
         }
-        let trimmed = diff.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
+        if !diff.trim().is_empty() {
+            return diff.trim().to_string();
         }
     }
     format!("- {}", proposal.summary.trim())

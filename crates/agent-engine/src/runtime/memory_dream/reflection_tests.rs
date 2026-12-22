@@ -604,7 +604,7 @@ fn apply_fails_closed_on_missing_triggers_dangling_scripts_and_invalid_script_pa
         "---\nname: tm\ndescription: Run deterministic checks before PR.\n---\n\n# TM\n- Base\n";
     fs::write(skills_root.join("tm/SKILL.md"), valid_skill).unwrap();
 
-    // 1. Dangling relative scripts/<file> reference must fail closed without mutating live file.
+    // 1. Dangling package-local Markdown script link must fail closed without mutating live file.
     let dangling = DreamReflectionProposal {
         id: "refl-dang00000001".to_string(),
         target_kind: ReflectionTargetKind::SkillPatch,
@@ -612,7 +612,7 @@ fn apply_fails_closed_on_missing_triggers_dangling_scripts_and_invalid_script_pa
         pattern_key: "dangling-script".to_string(),
         summary: "Reference missing helper".to_string(),
         evidence_rollouts: vec!["r1".to_string(), "r2".to_string()],
-        unified_diff: Some("+- Run `scripts/missing.sh` before push".to_string()),
+        unified_diff: Some("+- Run [missing](scripts/missing.sh) before push".to_string()),
         dimension: Some(ReflectionDimension::Inv),
         experience: None,
         companion_scripts: Vec::new(),
@@ -703,6 +703,32 @@ fn apply_fails_closed_on_missing_triggers_dangling_scripts_and_invalid_script_pa
         fs::read_to_string(skills_root.join("tm/SKILL.md")).unwrap(),
         valid_skill
     );
+
+    // 5. Workspace commands like `./scripts/check-rust-source-size.sh` are allowed when the
+    // package neither declares `level3.scripts`, links via Markdown, nor ships a `scripts/` dir.
+    let workspace_cmd = DreamReflectionProposal {
+        id: "refl-wcmd00000005".to_string(),
+        target_kind: ReflectionTargetKind::SkillPatch,
+        target_path: "tm/SKILL.md".to_string(),
+        pattern_key: "workspace-script-cmd".to_string(),
+        summary: "Run repo script".to_string(),
+        evidence_rollouts: vec!["r1".to_string(), "r2".to_string()],
+        unified_diff: Some("+- Run `./scripts/check-rust-source-size.sh` in worktree".to_string()),
+        dimension: Some(ReflectionDimension::Inv),
+        experience: None,
+        companion_scripts: Vec::new(),
+        eval_delta_summary: None,
+        created_at: "2026-12-19T00:00:00Z".to_string(),
+    };
+    persist_reflection_proposals(&memory_dir, std::slice::from_ref(&workspace_cmd)).unwrap();
+    let ws_outcome =
+        apply_reflection_proposal(&memory_dir, Some(&skills_root), &workspace_cmd.id).unwrap();
+    assert!(
+        fs::read_to_string(skills_root.join("tm/SKILL.md"))
+            .unwrap()
+            .contains("./scripts/check-rust-source-size.sh")
+    );
+    revert_applied_reflection(&ws_outcome).unwrap();
 }
 
 #[test]
@@ -722,6 +748,15 @@ fn apply_and_revert_skill_patch_with_bundled_companion_scripts() {
         initial_existing_script,
     )
     .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            skills_root.join("tm/scripts/existing.sh"),
+            fs::Permissions::from_mode(0o750),
+        )
+        .unwrap();
+    }
 
     let proposal = DreamReflectionProposal {
         id: "refl-comp00000001".to_string(),
@@ -773,9 +808,40 @@ fn apply_and_revert_skill_patch_with_bundled_companion_scripts() {
         fs::read_to_string(skills_root.join("tm/scripts/existing.sh")).unwrap(),
         "#!/bin/sh\necho updated\n"
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let new_mode = fs::metadata(skills_root.join("tm/scripts/check.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(new_mode & 0o100, 0, "new script should be executable");
+        let existing_mode = fs::metadata(skills_root.join("tm/scripts/existing.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(
+            existing_mode & 0o777,
+            0o750,
+            "existing script mode should be preserved"
+        );
+    }
 
     // Clean atomic revert restores SKILL.md, restores pre-existing script, and removes new script.
     revert_applied_reflection(&outcome).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let restored_mode = fs::metadata(skills_root.join("tm/scripts/existing.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(
+            restored_mode & 0o777,
+            0o750,
+            "revert should restore prior script permissions"
+        );
+    }
     assert_eq!(
         fs::read_to_string(skills_root.join("tm/SKILL.md")).unwrap(),
         initial_skill
