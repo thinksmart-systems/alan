@@ -129,7 +129,7 @@ Root SHALL manage named child workstreams recorded in the project's System Store
 - **AND** its durable rollout evidence remains inspectable through existing evidence paths
 
 ### Requirement: Foreground Root supports in-instance asynchronous workstream concurrency with tiered write isolation
-Foreground Root SHALL run multiple child workstreams asynchronously while staying responsive. Read-only streams SHALL run concurrently; routine writes on the same Host Mount SHALL serialize via a single-writer queue; and concurrent long-running writes SHALL isolate in an on-demand `git worktree` with narrowed write grants and explicit merge handoff.
+Foreground Root SHALL run multiple child workstreams asynchronously while staying responsive. Read-only streams SHALL run concurrently. Routine writes on the same Host Mount SHALL serialize via a single-writer queue. Concurrent long-running writes SHALL isolate in an on-demand Host workspace with narrowed write grants and explicit merge handoff.
 
 #### Scenario: Read-only workstreams run concurrently while Root stays interactive
 - **WHEN** Root dispatches two `read_only` research workstreams asynchronously
@@ -141,9 +141,14 @@ Foreground Root SHALL run multiple child workstreams asynchronously while stayin
 - **THEN** it waits in the per-grant FIFO writer queue until the first writer completes and releases the lock
 
 #### Scenario: Concurrent long-running write workstreams isolate via git worktree
-- **WHEN** concurrent long-running write execution is requested on a repository with an active writer
-- **THEN** Alan allocates an isolated `git worktree` and narrows the new child Process's Host Mount write grant to that worktree path
-- **AND** on completion the child returns a diff and merge handoff rather than silently mutating the primary working tree
+- **WHEN** Host selects the Git fallback for concurrent work on an eligible repository
+- **THEN** Host creates an isolated Git worktree and returns a write grant narrowed to that worktree
+- **AND** completion returns a merge handoff without implicitly changing the primary working tree
+
+#### Scenario: Concurrent long-running writes use Host isolation
+- **WHEN** a workstream requests isolation on a repository with an active writer
+- **THEN** Host allocates an isolated workspace using a native clone or supported Git fallback and narrows the child write grant to that workspace
+- **AND** the child returns a diff and merge handoff without implicitly applying changes to the original
 
 ### Requirement: Per-stream lease locks prevent concurrent checkpoint corruption
 Every interactive resumption or scheduled Stateful Cron Stream execution targeting a named workstream SHALL acquire that stream's System Store lease lock before mutating its checkpoint or rollout pointer.

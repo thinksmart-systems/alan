@@ -12,4 +12,4 @@
 - [x] Consolidate handoff ownership with routefs and reconcile scope.
 ## P3
 - [x] Run capped live CLI evaluation with positive and negative controls.
-- [ ] Verify adjacent flows, synchronize contracts and archive.
+- [x] Verify adjacent flows, synchronize contracts and archive.
