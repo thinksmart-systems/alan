@@ -7,9 +7,9 @@
 - [x] Check concrete delegated capabilities.
 - [x] Retire bypass paths for ordinary read and child batches.
 ## P2
-- [ ] Accept non-secret tokenizer configuration while protecting credentials.
-- [ ] Consolidate workspace isolation on the Host.
-- [ ] Consolidate handoff ownership with routefs and reconcile scope.
+- [x] Accept non-secret tokenizer configuration while protecting credentials.
+- [x] Consolidate workspace isolation on the Host.
+- [x] Consolidate handoff ownership with routefs and reconcile scope.
 ## P3
-- [ ] Run capped live CLI evaluation with positive and negative controls.
+- [x] Run capped live CLI evaluation with positive and negative controls.
 - [ ] Verify adjacent flows, synchronize contracts and archive.

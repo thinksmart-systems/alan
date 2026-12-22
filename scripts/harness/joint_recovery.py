@@ -189,11 +189,14 @@ def observe(obs, stack, call, cli):
             check()
 
 
-def run(binary, obs, home, scenario=None, path=None):
+def run(binary, obs, home, scenario=None, path=None, config=None):
     with ExitStack() as stack:
         port = stack.enter_context(serve(obs))
         env = dict(HOME=home, XDG_DATA_HOME=home + "/xdg", TMPDIR=home, PATH=path or "/usr/bin:/bin:/usr/sbin:/sbin",
                    LANG="en_US.UTF-8", ALAN_NO_UPDATE_CHECK="1")
+
+        if config is not None:
+            env["ALAN_CONFIG_PATH"] = str(config)
 
         def cli(*args, runtime=None):
             e = dict(env, ALAN_INSTANCE_RUNTIME_DIR=runtime) if runtime else env
