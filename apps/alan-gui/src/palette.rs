@@ -581,7 +581,7 @@ pub(crate) fn run(store: Store, command: &Command) {
     store.palette_query.set(String::new());
 }
 
-fn move_highlight_index(current: usize, len: usize, key: &str) -> Option<usize> {
+pub(crate) fn move_highlight_index(current: usize, len: usize, key: &str) -> Option<usize> {
     if len == 0 {
         return None;
     }

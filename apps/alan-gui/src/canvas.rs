@@ -49,7 +49,7 @@ fn submit_composer_or_slash(store: Store) {
 
 /// Registers Composer, Mount Chip, and Stage Editor semantic controls.
 pub(crate) fn register_canvas_controls(store: Store) {
-    let _ = use_input_parts(
+    let draft_parts = use_input_parts(
         InputPartsConfig::new(
             ids::COMPOSER_DRAFT,
             "Composer Draft",
@@ -65,6 +65,9 @@ pub(crate) fn register_canvas_controls(store: Store) {
             Ok(())
         }),
     );
+
+    // Keep the shared input ref alive when individual tiles are replaced.
+    let _ = draft_parts.input_ref();
 
     fn non_empty_str_field<'a>(
         obj: &'a serde_json::Map<String, Value>,
