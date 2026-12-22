@@ -11,10 +11,16 @@ pub struct OpenedSession {
 }
 
 #[derive(Debug, Deserialize)]
+struct OpenedSessionDto {
+    boot_id: String,
+    pid: u64,
+    agent_path: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct OpenSessionWireResponse {
     boot_id: Option<String>,
-    pid: Option<u64>,
-    agent_path: Option<String>,
+    session: Option<OpenedSessionDto>,
     error: Option<String>,
 }
 
@@ -117,16 +123,24 @@ pub fn open_session_sync(
     if let Some(err) = resp.error {
         bail!("{err}");
     }
-    let boot_id = resp.boot_id.context("open_session missing boot_id")?;
+    let resp_boot_id = resp.boot_id.context("open_session missing boot_id")?;
     ensure!(
-        boot_id == candidate.status.boot_id,
+        resp_boot_id == candidate.status.boot_id,
         "open_session response belongs to another boot"
     );
-    let pid = resp.pid.context("open_session missing pid")?;
-    let agent_path = resp.agent_path.unwrap_or_else(|| format!("/agent/{pid}"));
+    let session = resp.session.context("open_session missing session")?;
+    ensure!(
+        session.boot_id == candidate.status.boot_id,
+        "open_session session belongs to another boot"
+    );
+    let agent_path = if session.agent_path.is_empty() {
+        format!("/agent/{}", session.pid)
+    } else {
+        session.agent_path
+    };
     Ok(OpenedSession {
-        boot_id,
-        pid,
+        boot_id: session.boot_id,
+        pid: session.pid,
         agent_path,
     })
 }

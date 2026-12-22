@@ -633,15 +633,19 @@ impl Session {
         &self,
         host_path: &Path,
         read_write: bool,
+        target_pid: Option<u64>,
     ) -> Result<MountedGrantRef> {
         let op_id = fresh_uuid_v4();
-        let req = serde_json::json!({
+        let mut req = serde_json::json!({
             "op": "mount_project",
             "operation_id": op_id,
             "expected_boot": self.boot_id,
             "host_path": host_path,
             "access": if read_write { "read_write" } else { "read_only" },
         });
+        if let Some(pid) = target_pid {
+            req["target_pid"] = serde_json::json!(pid);
+        }
         let req_bytes = serde_json::to_vec(&req)?;
         let sock_path = socket_path(&self.runtime_dir);
         let resp: LocalMountResponse = tokio::time::timeout(CONNECT_TIMEOUT, async {

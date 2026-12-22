@@ -148,13 +148,21 @@ impl Store {
                             }
                         }
                     };
-                    let opened = crate::client::open_session_sync(
+                    let opened = match crate::client::open_session_sync(
                         &candidate,
                         &dir,
                         mode,
                         posture,
                         &resolved_chips,
-                    )?;
+                    ) {
+                        Ok(opened) => opened,
+                        Err(err) => {
+                            if owned_host.is_some() {
+                                let _ = crate::host_runner::shutdown_all(vec![], owned_host);
+                            }
+                            return Err(err);
+                        }
+                    };
                     Ok((owned_host, candidate, opened.agent_path, resolved_chips))
                 },
             )

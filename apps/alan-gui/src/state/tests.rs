@@ -918,8 +918,13 @@ fn open_session_wire_protocol_reuses_single_canonical_socket_for_multiple_projec
             received.push(req);
             let resp = serde_json::json!({
                 "boot_id": "canonical-boot",
-                "pid": next_pid,
-                "agent_path": format!("/agent/{next_pid}"),
+                "session": {
+                    "boot_id": "canonical-boot",
+                    "pid": next_pid,
+                    "agent_path": format!("/agent/{next_pid}"),
+                    "grants": [],
+                },
+                "error": null,
             });
             let bytes = serde_json::to_vec(&resp).unwrap();
             stream
