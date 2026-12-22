@@ -213,6 +213,9 @@ impl Store {
         // Snapshot non-ephemeral scoped Workstreams opened inside the shared canonical host.
         let scoped = self.scoped_workstreams.with(|list| list.clone());
         for (boot, agent_path, project_dir, ws_posture) in scoped {
+            if self.is_ephemeral_scoped_agent(&boot, &agent_path) {
+                continue;
+            }
             let Some(inst) = instances.iter().find(|i| i.key() == boot) else {
                 continue;
             };

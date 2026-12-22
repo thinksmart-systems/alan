@@ -195,6 +195,11 @@ impl Store {
                 Ok(Ok((owned_host, candidate, opened, resolved_chips))) => {
                     let agent_path = opened.agent_path;
                     let opened_pid = opened.pid;
+                    let project_ns_path = opened
+                        .grants
+                        .iter()
+                        .find(|g| same_dir(&g.host_path, &project_dir))
+                        .map(|g| g.namespace_path.clone());
                     if !resolved_chips.is_empty() {
                         store.pending_start_prompts.with(|map| {
                             update_queued_mount_grants(map, &project_dir, &resolved_chips);
@@ -236,13 +241,15 @@ impl Store {
                     }) {
                         store.attach(candidate);
                     }
+                    let is_unbound_scratchpad = draft.is_some_and(|(_, temporary)| temporary);
                     if mode == LaunchMode::Ephemeral {
                         store.ephemeral_scoped_agents.with(|list| {
                             if !list.iter().any(|(b, a)| b == &boot_id && a == &agent_path) {
                                 list.push((boot_id.clone(), agent_path.clone()));
                             }
                         });
-                    } else {
+                    }
+                    if !is_unbound_scratchpad {
                         store.scoped_workstreams.with(|list| {
                             if !list
                                 .iter()
@@ -255,6 +262,13 @@ impl Store {
                                     posture.to_wire().to_string(),
                                 ));
                             }
+                        });
+                    }
+                    if let Some(ns_path) = project_ns_path {
+                        store.send(Intent::Control {
+                            key: boot_id.clone(),
+                            agent: agent_path.clone(),
+                            operation: crate::worker::Control::SelectProjectCwd(ns_path),
                         });
                     }
                     if focus {

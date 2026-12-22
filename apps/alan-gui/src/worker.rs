@@ -30,6 +30,7 @@ pub enum Control {
     ContinueQueue,
     DiscardQueue,
     Delegation(&'static str, u64),
+    SelectProjectCwd(String),
     Rollback { turns: usize, tape: u64 },
 }
 
@@ -904,10 +905,13 @@ async fn apply_control(
     target: &str,
     operation: Control,
 ) -> anyhow::Result<String> {
-    let is_peer_delegation = matches!(operation, Control::Delegation(_, _));
+    let is_scoped_control = matches!(
+        operation,
+        Control::Delegation(_, _) | Control::SelectProjectCwd(_)
+    );
     anyhow::ensure!(
         boot == session.boot_id
-            && (is_peer_delegation || target == active)
+            && (is_scoped_control || target == active)
             && target
                 .strip_prefix("/agent/")
                 .is_some_and(|pid| pid.parse::<u64>().is_ok()),
@@ -920,6 +924,13 @@ async fn apply_control(
         Control::Delegation(verb, revision) => {
             (format!("{verb} {revision}"), "Agent control updated")
         }
+        Control::SelectProjectCwd(path) => (
+            format!(
+                "project-cwd-v1 {}",
+                serde_json::json!({ "id": crate::client::fresh_uuid_v4(), "path": path })
+            ),
+            "Project directory selected",
+        ),
         Control::Rollback { turns, tape } => {
             session.rollback(target, turns, tape).await?;
             return Ok("Rolled back in memory only".into());
