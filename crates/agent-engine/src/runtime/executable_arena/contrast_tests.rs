@@ -311,6 +311,25 @@ fn parse_verifier_scorecard_supports_keep_base_shorthand_and_rejects_contradicto
     let parsed_compose = parse_verifier_scorecard(&compose_null_winner, &contenders).unwrap();
     assert_eq!(parsed_compose.verdict, ArenaVerdictKind::ComposeGuidance);
     assert!(parsed_compose.winner_id.is_none());
+
+    // A literal candidate named `keep_base` is resolved as a candidate rather than coerced to KeepBase.
+    let named_keep_base = vec![ExecutedContenderOutput {
+        idx: 0,
+        candidate_id: "keep_base".to_string(),
+        role: "arena-contender-a".to_string(),
+        dimension: None,
+        neutral_label: "Contender A".to_string(),
+        model: None,
+        output_text: "done".to_string(),
+    }];
+    let literal_select = ArenaSubagentOutput::completed("literal").with_structured_output(json!({
+        "scores": [{"candidate": "keep_base", "score": 0.9}],
+        "verdict": "select_candidate",
+        "winner": "keep_base"
+    }));
+    let parsed_literal = parse_verifier_scorecard(&literal_select, &named_keep_base).unwrap();
+    assert_eq!(parsed_literal.verdict, ArenaVerdictKind::SelectCandidate);
+    assert_eq!(parsed_literal.winner_id.as_deref(), Some("keep_base"));
 }
 
 #[tokio::test]

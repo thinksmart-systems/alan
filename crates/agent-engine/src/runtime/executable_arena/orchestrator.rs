@@ -847,7 +847,8 @@ pub fn parse_verifier_scorecard(
         .map(str::trim)
         .filter(|value| !value.is_empty());
     let verdict = if raw_card.verdict == ArenaVerdictKind::SelectCandidate
-        && raw_winner.is_some_and(|w| w.eq_ignore_ascii_case("keep_base"))
+        && raw_winner
+            .is_some_and(|w| w.eq_ignore_ascii_case("keep_base") && lookup_single(w).is_none())
     {
         ArenaVerdictKind::KeepBase
     } else {
