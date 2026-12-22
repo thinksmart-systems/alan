@@ -23,7 +23,6 @@ use crate::agent_machine::NormalizedToolCall;
 use crate::agent_machine::pending_resume::ResumeTarget;
 use crate::llm::ToolDefinition;
 
-#[cfg(test)]
 use super::async_workstreams::AsyncChildLaunchFn;
 use super::async_workstreams::default_async_child_launch_fn;
 use super::child_agents::{ChildLaunchRuntime, spawn_child_runtime_cancellable};
@@ -43,9 +42,10 @@ use super::project_workstreams::{
 use super::transition::NamespaceAgentFiles;
 use super::virtual_tool::VirtualToolOutcome;
 
+#[cfg(test)]
+use batch::execute_prepared_slot_with_async;
 pub(in crate::runtime) use batch::{
-    ExecutedChildSlot, ExecutedSlotOutcome, PrelaunchFailure, PreparedSubagent, SlotExecutionError,
-    commit_executed_slot, execute_prepared_slot_with_async, finalize_uncommitted_slot,
+    PrelaunchFailure, PreparedSubagent, SlotExecutionError, commit_executed_slot,
     prepare_subagent_slot,
 };
 pub(in crate::runtime) use commit::{allocate_running_subagent_action, finalize_action_record};
@@ -57,7 +57,7 @@ pub(super) const MAX_WORKSTREAM_NAME_CHARS: usize = 128;
 pub(super) const MAX_WORKSTREAM_SCOPE_CHARS: usize = 512;
 
 /// Spawn closure signature shared between `spawn_subagent`, `invoke_delegated_skill`,
-/// and concurrent subagent batch execution.
+/// and background workstream execution.
 pub(in crate::runtime) type SubagentSpawnFn = Arc<
     dyn Fn(
             ChildLaunchRuntime,
@@ -530,6 +530,38 @@ where
     reason = "Subagent dispatch takes explicit runtime, feature gate, call arguments, cancellation tokens, emitter, and spawn hook"
 )]
 pub(in crate::runtime) async fn handle_spawn_subagent_with_spawn<E, F>(
+    runtime: DelegatedSkillRuntime<'_>,
+    subagent_spawn_enabled: bool,
+    tool_call: &NormalizedToolCall,
+    tool_arguments: &Value,
+    cancel: &CancellationToken,
+    task_cancel: &CancellationToken,
+    emit: &mut E,
+    spawn_fn: SubagentSpawnFn,
+) -> Result<VirtualToolOutcome>
+where
+    E: FnMut(Event) -> F,
+    F: Future<Output = ()>,
+{
+    dispatch_subagent(
+        runtime,
+        subagent_spawn_enabled,
+        tool_call,
+        tool_arguments,
+        cancel,
+        task_cancel,
+        emit,
+        spawn_fn,
+        default_async_child_launch_fn(),
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "One dispatch path for foreground and background launchers"
+)]
+async fn dispatch_subagent<E, F>(
     mut runtime: DelegatedSkillRuntime<'_>,
     subagent_spawn_enabled: bool,
     tool_call: &NormalizedToolCall,
@@ -538,6 +570,7 @@ pub(in crate::runtime) async fn handle_spawn_subagent_with_spawn<E, F>(
     task_cancel: &CancellationToken,
     emit: &mut E,
     spawn_fn: SubagentSpawnFn,
+    async_launch_fn: AsyncChildLaunchFn,
 ) -> Result<VirtualToolOutcome>
 where
     E: FnMut(Event) -> F,
@@ -554,7 +587,6 @@ where
     let slot = prepare_subagent_slot(
         &mut runtime,
         subagent_spawn_enabled,
-        0,
         tool_call,
         tool_arguments,
     )
@@ -580,7 +612,7 @@ where
         runtime.child_run_registry().clone(),
         child_cancel.clone(),
         spawn_fn,
-        default_async_child_launch_fn(),
+        async_launch_fn,
     )
     .await;
     child_cancel.cancel();
@@ -595,7 +627,7 @@ where
     reason = "Test helper injects custom async child launcher alongside runtime, call arguments, cancellation tokens, and emitter"
 )]
 pub(in crate::runtime) async fn handle_spawn_subagent_with_async_launch<E, F>(
-    mut runtime: DelegatedSkillRuntime<'_>,
+    runtime: DelegatedSkillRuntime<'_>,
     subagent_spawn_enabled: bool,
     tool_call: &NormalizedToolCall,
     tool_arguments: &Value,
@@ -608,50 +640,18 @@ where
     E: FnMut(Event) -> F,
     F: Future<Output = ()>,
 {
-    emit(Event::ToolCallStarted {
-        title: None,
-        id: tool_call.id.clone(),
-        name: tool_call.name.clone(),
-        audit: None,
-    })
-    .await;
-
-    let slot = prepare_subagent_slot(
-        &mut runtime,
+    dispatch_subagent(
+        runtime,
         subagent_spawn_enabled,
-        0,
         tool_call,
         tool_arguments,
-    )
-    .await?;
-
-    let child_cancel = CancellationToken::new();
-    let cancel_parent = cancel.clone();
-    let cancel_task = task_cancel.clone();
-    let cancel_forward = child_cancel.clone();
-    let watcher = tokio::spawn(async move {
-        tokio::select! {
-            _ = cancel_parent.cancelled() => cancel_forward.cancel(),
-            _ = cancel_task.cancelled() => cancel_forward.cancel(),
-            _ = cancel_forward.cancelled() => {}
-        }
-    });
-
-    let executed = batch::execute_prepared_slot_with_async(
-        slot,
-        runtime.agent_files.clone(),
-        runtime.async_workstreams().clone(),
-        runtime.rollouts_dir().map(Path::to_path_buf),
-        runtime.child_run_registry().clone(),
-        child_cancel.clone(),
+        cancel,
+        task_cancel,
+        emit,
         default_subagent_spawn_fn(),
         async_launch_fn,
     )
-    .await;
-    child_cancel.cancel();
-    let _ = watcher.await;
-
-    commit_executed_slot(&mut runtime, executed, cancel, task_cancel, emit).await
+    .await
 }
 
 #[cfg(test)]

@@ -15,7 +15,6 @@ mod namespace_environment;
 pub(crate) use namespace_environment::read_action_evidence;
 mod new_agent;
 pub(crate) mod owner_work;
-mod parallel_subagents;
 mod promote_agent;
 #[cfg(test)]
 mod read_batch_tests;
@@ -753,43 +752,6 @@ where
 
     let mut idx = 0;
     while idx < tool_calls.len() {
-        if let Some(step) = Box::pin(parallel_subagents::try_run_parallel_subagent_prefix(
-            loop_guard, state, tool_calls, idx, inputs, emit,
-        ))
-        .await?
-        {
-            match step {
-                parallel_subagents::ParallelSubagentBatchOutcome::Continue {
-                    next_idx,
-                    refresh_context: batch_refresh,
-                } => {
-                    idx = next_idx;
-                    refresh_context |= batch_refresh;
-                    if handle_queued_steering_inputs(
-                        &mut state.machine,
-                        &state.environment,
-                        writer,
-                        inputs.cancel,
-                        &tool_calls[idx..],
-                        inputs.steering_broker,
-                        emit,
-                    )
-                    .await?
-                    {
-                        return Ok(ToolBatchOrchestratorOutcome::ContinueTurnLoop {
-                            refresh_context: true,
-                        });
-                    }
-                    continue;
-                }
-                parallel_subagents::ParallelSubagentBatchOutcome::EndTurn => {
-                    return Ok(ToolBatchOrchestratorOutcome::EndTurn {
-                        surfaces_refreshed: false,
-                    });
-                }
-            }
-        }
-
         let tool_call = &tool_calls[idx];
         let allow_approved_unknown_effect_execution =
             approved_unknown_effect_call_index.is_some_and(|approved_index| approved_index == idx);
