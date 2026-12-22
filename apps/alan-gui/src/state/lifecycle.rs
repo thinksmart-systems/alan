@@ -133,7 +133,24 @@ impl Store {
                             return Err(err);
                         }
                     };
-                    Ok((owned_host, candidate, opened.agent_path, resolved_chips))
+                    let actual_chips: Vec<MountChip> = resolved_chips
+                        .into_iter()
+                        .map(|chip| {
+                            if let Some(grant) = opened
+                                .grants
+                                .iter()
+                                .find(|g| same_dir(&g.host_path, &chip.path))
+                            {
+                                MountChip::new(chip.path, chip.read_write).with_grant(
+                                    grant.grant_id.clone(),
+                                    grant.namespace_path.clone(),
+                                )
+                            } else {
+                                chip
+                            }
+                        })
+                        .collect();
+                    Ok((owned_host, candidate, opened.agent_path, actual_chips))
                 },
             )
             .await;
@@ -201,25 +218,29 @@ impl Store {
                     }
                     if !inputs.is_empty() {
                         for (body, steer, extra) in inputs {
-                            // Startup chips were already mounted onto `agent_path` by `open_session_sync`;
-                            // deliver via `FirstInput` so delivery succeeds even if the user switched
-                            // foreground views (`focus == false`) before session creation finished.
-                            let effective_body = if extra.is_empty() && resolved_chips.is_empty() {
-                                body
+                            let chips = if !extra.is_empty() {
+                                extra
+                                    .into_iter()
+                                    .map(|chip| {
+                                        if let Some(actual) = resolved_chips
+                                            .iter()
+                                            .find(|r| same_dir(&r.path, &chip.path))
+                                        {
+                                            actual.clone()
+                                        } else {
+                                            chip
+                                        }
+                                    })
+                                    .collect()
                             } else {
-                                let chips = if !extra.is_empty() {
-                                    &extra
-                                } else {
-                                    &resolved_chips
-                                };
-                                crate::worker::prepare_submission_payload(&body, steer, chips)
-                                    .map(|(_, _, rendered)| rendered)
-                                    .unwrap_or(body)
+                                resolved_chips.clone()
                             };
                             store.send(Intent::SubmitScoped {
                                 key: boot_id.clone(),
                                 agent: agent_path.clone(),
-                                body: effective_body,
+                                body,
+                                steer,
+                                mounts: chips,
                             });
                         }
                     }
@@ -524,6 +545,7 @@ impl Store {
     pub(super) fn choose_project_boot(&self, dir: &Path) {
         if let Some((boot, agent)) = self.scoped_workstream_for_dir(dir) {
             self.focus_agent(&boot, agent);
+            self.bind_instance(&boot);
         } else if let Some(inst) = self.project_boot(dir) {
             self.select_instance(inst.key());
         } else {

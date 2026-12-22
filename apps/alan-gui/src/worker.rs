@@ -70,6 +70,8 @@ pub enum Intent {
         key: Key,
         agent: String,
         body: String,
+        steer: bool,
+        mounts: Vec<MountChip>,
     },
     Keep {
         key: Key,
@@ -257,29 +259,28 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
 fn reject_write(intent: Intent, updates: &mpsc::UnboundedSender<Update>) {
     let message = "Agent unavailable. Operation withheld.".to_string();
     let update = match intent {
-        Intent::FirstInput { key, agent, body } | Intent::SubmitScoped { key, agent, body } => {
-            Update::SubmitFailed {
-                key,
-                agent,
-                body,
-                mounts: vec![],
-                message,
-            }
-        }
-        Intent::NewAgent { request, .. } => Update::CreationFailed { request, message },
-        Intent::Submit {
+        Intent::FirstInput { key, agent, body } => Update::SubmitFailed {
+            key,
+            agent,
+            body,
+            mounts: vec![],
+            message,
+        },
+        Intent::SubmitScoped {
             key,
             agent,
             body,
             mounts,
             ..
-        } => Update::SubmitFailed {
+        }
+        | Intent::Submit {
             key,
             agent,
             body,
             mounts,
-            message,
-        },
+            ..
+        } => submit_failed(key, agent, body, mounts, message),
+        Intent::NewAgent { request, .. } => Update::CreationFailed { request, message },
         Intent::Resume { key, .. }
         | Intent::Keep { key, .. }
         | Intent::Control { key, .. }
@@ -647,6 +648,22 @@ pub(crate) fn prepare_submission_payload(
     Ok((intent, mode, effective_body))
 }
 
+fn submit_failed(
+    key: Key,
+    agent: String,
+    body: String,
+    mounts: Vec<MountChip>,
+    message: impl Into<String>,
+) -> Update {
+    Update::SubmitFailed {
+        agent,
+        key,
+        body,
+        mounts,
+        message: message.into(),
+    }
+}
+
 async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
     let command = match command {
         Intent::FirstInput {
@@ -655,13 +672,7 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
             body,
         } => {
             if session.root_agent().await.ok().as_deref() != Some(target.as_str()) {
-                return Update::SubmitFailed {
-                    key,
-                    agent: target,
-                    body,
-                    mounts: vec![],
-                    message: "Root changed before delivery".into(),
-                };
+                return submit_failed(key, target, body, vec![], "Root changed before delivery");
             }
             Intent::Submit {
                 key,
@@ -675,54 +686,36 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
             key,
             agent: target,
             body,
+            steer,
+            mounts,
         } => {
             if key != session.boot_id {
-                return Update::SubmitFailed {
-                    key,
-                    agent: target,
-                    body,
-                    mounts: vec![],
-                    message: "Host changed before delivery".into(),
-                };
+                return submit_failed(key, target, body, mounts, "Host changed before delivery");
             }
             let valid_target = target == "/agent/root"
                 || target
                     .strip_prefix("/agent/")
                     .is_some_and(|pid| pid.parse::<u64>().is_ok());
             if !valid_target || session.shell.stat(&target).await.is_err() {
-                return Update::SubmitFailed {
+                return submit_failed(
                     key,
-                    agent: target,
+                    target,
                     body,
-                    mounts: vec![],
-                    message: "Target agent unavailable before delivery".into(),
-                };
+                    mounts,
+                    "Target agent unavailable before delivery",
+                );
             }
-            let (intent, mode, effective_body) = match prepare_submission_payload(&body, false, &[])
-            {
-                Ok(payload) => payload,
-                Err(msg) => {
-                    return Update::SubmitFailed {
-                        agent: target,
-                        key,
-                        body,
-                        mounts: vec![],
-                        message: msg.into(),
-                    };
-                }
-            };
+            let (intent, mode, effective_body) =
+                match prepare_submission_payload(&body, steer, &mounts) {
+                    Ok(payload) => payload,
+                    Err(msg) => return submit_failed(key, target, body, mounts, msg),
+                };
             return match session.submit(&target, intent, &effective_body, mode).await {
                 Ok(mut write) => {
                     write.preview = crate::state::preview(&body, 80);
                     Update::InputWritten { key, write }
                 }
-                Err(err) => Update::SubmitFailed {
-                    agent: target,
-                    key,
-                    body,
-                    mounts: vec![],
-                    message: format!("{err:#}"),
-                },
+                Err(err) => submit_failed(key, target, body, mounts, format!("{err:#}")),
             };
         }
         other => other,
@@ -760,22 +753,10 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
             mounts,
         } => {
             if key != session.boot_id || target != agent {
-                return Update::SubmitFailed {
-                    key,
-                    agent: target,
-                    body,
-                    mounts,
-                    message: "Agent changed before delivery".into(),
-                };
+                return submit_failed(key, target, body, mounts, "Agent changed before delivery");
             }
             if let Err(msg) = parse_submission_intent(&body) {
-                return Update::SubmitFailed {
-                    agent: target,
-                    key,
-                    body,
-                    mounts,
-                    message: msg.into(),
-                };
+                return submit_failed(key, target, body, mounts, msg);
             }
             let resolved_root = if !mounts.is_empty() {
                 session.root_agent().await.ok()
@@ -784,13 +765,7 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
             };
             let effective_root = resolved_root.as_deref();
             if let Some(message) = validate_mount_target(agent, effective_root, &mounts) {
-                return Update::SubmitFailed {
-                    agent: target,
-                    key,
-                    body,
-                    mounts,
-                    message,
-                };
+                return submit_failed(key, target, body, mounts, message);
             }
             let mut resolved_mounts = Vec::with_capacity(mounts.len());
             for chip in &mounts {
@@ -806,13 +781,13 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
                     continue;
                 }
                 if effective_root != Some(agent) {
-                    return Update::SubmitFailed {
-                        agent: target,
+                    return submit_failed(
                         key,
+                        target,
                         body,
                         mounts,
-                        message: "Adding new host mounts to an already-open scoped Workstream is not yet supported; attach mounts when opening the Workstream".to_string(),
-                    };
+                        "Adding new host mounts to an already-open scoped Workstream is not yet supported; attach mounts when opening the Workstream",
+                    );
                 }
                 match session.mount_host_path(&chip.path, chip.read_write).await {
                     Ok(grant_ref) => resolved_mounts.push(
@@ -820,41 +795,27 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
                             .with_grant(grant_ref.grant_id, grant_ref.namespace_path),
                     ),
                     Err(err) => {
-                        return Update::SubmitFailed {
-                            agent: target,
+                        return submit_failed(
                             key,
+                            target,
                             body,
                             mounts,
-                            message: format!("Host mount failed: {err:#}"),
-                        };
+                            format!("Host mount failed: {err:#}"),
+                        );
                     }
                 }
             }
             let (intent, mode, effective_body) =
                 match prepare_submission_payload(&body, steer, &resolved_mounts) {
                     Ok(payload) => payload,
-                    Err(msg) => {
-                        return Update::SubmitFailed {
-                            agent: target,
-                            key,
-                            body,
-                            mounts,
-                            message: msg.into(),
-                        };
-                    }
+                    Err(msg) => return submit_failed(key, target, body, mounts, msg),
                 };
             match session.submit(agent, intent, &effective_body, mode).await {
                 Ok(mut write) => {
                     write.preview = crate::state::preview(&body, 80);
                     Update::InputWritten { key, write }
                 }
-                Err(err) => Update::SubmitFailed {
-                    agent: target,
-                    key,
-                    body,
-                    mounts,
-                    message: format!("{err:#}"),
-                },
+                Err(err) => submit_failed(key, target, body, mounts, format!("{err:#}")),
             }
         }
         Intent::Respond {

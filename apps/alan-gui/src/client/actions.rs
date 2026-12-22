@@ -2,12 +2,33 @@ use super::*;
 use crate::host_runner::{LaunchMode, Posture};
 use crate::model::MountChip;
 
+/// One Host mount grant returned by `open_session`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenedSessionGrant {
+    pub grant_id: String,
+    pub namespace_path: String,
+    pub host_path: PathBuf,
+}
+
 /// Result of opening an isolated scoped Agent Process inside the canonical host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenedSession {
     pub boot_id: String,
     pub pid: u64,
     pub agent_path: String,
+    pub grants: Vec<OpenedSessionGrant>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenedGrantRecordDto {
+    id: String,
+    namespace_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenedProjectMountDto {
+    grant: OpenedGrantRecordDto,
+    host_path: PathBuf,
 }
 
 #[derive(Debug, Deserialize)]
@@ -15,6 +36,8 @@ struct OpenedSessionDto {
     boot_id: String,
     pid: u64,
     agent_path: String,
+    #[serde(default)]
+    grants: Vec<OpenedProjectMountDto>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -86,10 +109,14 @@ pub fn open_session_sync(
     })];
     for chip in extra_mounts {
         if !crate::state::same_dir(&chip.path, project_dir) {
-            host_mounts.push(serde_json::json!({
+            let mut spec = serde_json::json!({
                 "host_path": chip.path,
                 "access": if chip.read_write { "read_write" } else { "read_only" },
-            }));
+            });
+            if let Some(grant_id) = chip.grant_id.as_deref() {
+                spec["saved_grant_id"] = serde_json::json!(grant_id);
+            }
+            host_mounts.push(spec);
         }
     }
     let req = serde_json::json!({
@@ -138,10 +165,20 @@ pub fn open_session_sync(
     } else {
         session.agent_path
     };
+    let grants = session
+        .grants
+        .into_iter()
+        .map(|entry| OpenedSessionGrant {
+            grant_id: entry.grant.id,
+            namespace_path: entry.grant.namespace_path,
+            host_path: entry.host_path,
+        })
+        .collect();
     Ok(OpenedSession {
         boot_id: session.boot_id,
         pid: session.pid,
         agent_path,
+        grants,
     })
 }
 
