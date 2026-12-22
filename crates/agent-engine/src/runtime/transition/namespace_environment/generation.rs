@@ -619,21 +619,59 @@ pub(super) async fn start_generation_controlled(
     }
     cleanup.check_admission()?;
     cause::check_request_size(request)?;
-    let mut operation = cleanup.lease(client.clone(), b"abort")?;
     let clone_path = format!("{base}/clone");
-    let mut retained = None;
-    let allocation = wait_generation_step(
-        client.clone_via_open_retained(&clone_path, &mut retained),
-        timeout_secs,
-        cancel,
-    )
-    .await
-    .context("llmfs clone returned generation id");
-    if let Some(id) = &retained {
-        operation.capture(format!("{base}/{id}/ctl"))?;
-    }
-    operation.retire_on_error(allocation).await?;
-    let generation_id = retained.context("successful allocation did not retain its ID")?;
+    let mut waits = 0;
+    let (generation_id, mut operation) = loop {
+        let mut lease = cleanup.lease(client.clone(), b"abort")?;
+        let mut retained = None;
+        let allocation = wait_generation_step(
+            client.clone_via_open_retained(&clone_path, &mut retained),
+            timeout_secs,
+            cancel,
+        )
+        .await
+        .context("llmfs clone returned generation id");
+        if let Some(id) = &retained {
+            lease.capture(format!("{base}/{id}/ctl"))?;
+        }
+        match lease.retire_on_error(allocation).await {
+            Ok(()) => {
+                break (
+                    retained.context("successful allocation did not retain its ID")?,
+                    lease,
+                );
+            }
+            Err(error)
+                if error.is::<super::client::CloneNotOpened>()
+                    && error.downcast_ref::<alan_ap::ErrorCode>()
+                        == Some(&alan_ap::ErrorCode::NoAccess)
+                    && waits < crate::retry::DEFAULT_MAX_RETRIES =>
+            {
+                // Cooldown is shared between Processes. Wait only on explicit
+                // temporary admission evidence, with no live lease and no
+                // model dispatch. Re-open through normal authorization.
+                let wait = async {
+                    let Some(seconds) = retry_after(client, base).await else {
+                        return Err(error);
+                    };
+                    tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+                    Ok(())
+                };
+                wait_generation_step(
+                    wait,
+                    if timeout_secs == 0 {
+                        65
+                    } else {
+                        timeout_secs.min(65)
+                    },
+                    cancel,
+                )
+                .await?;
+                waits += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    };
     let commit = cause::commit_generation(client, base, &generation_id, request);
     let result =
         run_generation_step_with_controls(commit, timeout_secs, cancel, &mut operation).await;
@@ -641,6 +679,13 @@ pub(super) async fn start_generation_controlled(
         Ok(()) => Ok((generation_id, operation)),
         Err(err) => Err(err),
     }
+}
+
+async fn retry_after(client: &NamespaceClient, base: &str) -> Option<u64> {
+    let bytes = client.read_file(&format!("{base}/meter")).await.ok()?;
+    let doc: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let seconds = doc.get("retry_after_secs")?.as_u64()?;
+    (doc["version"] == 1 && (1..=61).contains(&seconds)).then_some(seconds)
 }
 
 async fn run_generation_step_with_controls<T, Fut>(

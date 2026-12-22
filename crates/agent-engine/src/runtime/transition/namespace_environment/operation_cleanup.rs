@@ -107,18 +107,7 @@ impl CleanupAttempt {
                             == Some(&alan_ap::ErrorCode::BadRequest) =>
                 {
                     // An already-terminal model operation refuses another abort.
-                    let status = client
-                        .read_file(&format!("{}/status", path.trim_end_matches("/ctl")))
-                        .await?;
-                    let status: serde_json::Value = serde_json::from_slice(&status)?;
-                    ensure!(
-                        matches!(
-                            status["status"].as_str(),
-                            Some("done" | "error" | "rejected" | "aborted")
-                        ),
-                        "model operation is not terminal"
-                    );
-                    Ok(())
+                    confirm_terminal(&client, &path).await
                 }
                 Err(error) => Err(error),
             }
@@ -131,6 +120,31 @@ impl CleanupAttempt {
             Err(NamespaceOperationUncertainty)
         }
     }
+}
+
+async fn confirm_terminal(client: &NamespaceClient, path: &str) -> Result<()> {
+    let Some(base) = path.strip_suffix("/ctl") else {
+        anyhow::bail!("missing model control path");
+    };
+    let id = base.rsplit('/').next().unwrap_or_default();
+    let bytes = client.read_file(&format!("{base}/status")).await?;
+    let doc: serde_json::Value = serde_json::from_slice(&bytes)?;
+    ensure!(
+        terminal_generation(&doc, id),
+        "unconfirmed model generation"
+    );
+    Ok(())
+}
+
+fn terminal_generation(doc: &serde_json::Value, id: &str) -> bool {
+    !id.is_empty()
+        && doc["version"] == 1
+        && doc["generation"] == id
+        && doc["progress"]["terminal"] == true
+        && matches!(
+            doc["status"].as_str(),
+            Some("done" | "error" | "rejected" | "aborted")
+        )
 }
 
 impl Drop for CleanupAttempt {
@@ -169,17 +183,30 @@ impl OperationLease {
     }
 
     pub(super) async fn retire_on_error<T>(&mut self, result: Result<T>) -> Result<T> {
-        match result {
-            Err(error) if self.path.is_none() && error.is::<super::client::CloneNotOpened>() => {
-                self.settled();
-                Err(error)
-            }
-            Err(error) => Err(match self.retire().await {
-                Ok(()) => error,
-                Err(cleanup) => error.context(cleanup),
-            }),
-            result => result,
+        let Err(error) = result else {
+            return result;
+        };
+        if self.path.is_none() && error.is::<super::client::CloneNotOpened>() {
+            self.settled();
+            return Err(error);
         }
+        // Only a classified provider failure can use terminal evidence
+        // before abort. Cancellation, ambiguous allocation and dropped
+        // futures still require the bounded control acknowledgement.
+        if self.command == b"abort"
+            && error.is::<crate::retry::GenerationCause>()
+            && let Some(path) = self.path.as_deref()
+            && tokio::time::timeout(Duration::from_secs(5), confirm_terminal(&self.client, path))
+                .await
+                .is_ok_and(|result| result.is_ok())
+        {
+            self.settled();
+            return Err(error);
+        }
+        Err(match self.retire().await {
+            Ok(()) => error,
+            Err(cleanup) => error.context(cleanup),
+        })
     }
 
     pub(super) async fn retire(&mut self) -> Result<(), NamespaceOperationUncertainty> {

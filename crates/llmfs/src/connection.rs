@@ -117,10 +117,11 @@ impl Connection {
         self.meter.reserve(kind, self.limits)
     }
 
-    pub(crate) fn meter_doc(&self, connection: &str) -> String {
+    pub(crate) fn meter_doc(&self, connection: &str, retry_after_secs: Option<u64>) -> String {
         render_json_doc(serde_json::json!({
             "version": 1,
             "connection": connection,
+            "retry_after_secs": retry_after_secs,
             "limits": {
                 "max_generations": self.limits.max_generations,
                 "max_evaluations": self.limits.max_evaluations,
