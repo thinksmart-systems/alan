@@ -213,13 +213,13 @@ impl IrohRemoteServer {
             .filter(|s| !s.is_empty())
             .unwrap_or(&self.host_label)
             .to_string();
-        let one_time_secret = self.pairing.issue(ttl, label);
+        let pairing_nonce = self.pairing.issue(ttl, label);
         let addr = self.endpoint_addr();
         let relay_hint = addr.relay_urls().next().map(ToString::to_string);
         let direct_addrs = addr.ip_addrs().map(ToString::to_string).collect();
         PairingToken {
             host_node_id: self.endpoint.id().to_string(),
-            one_time_secret,
+            pairing_nonce,
             relay_hint,
             direct_addrs,
         }
@@ -554,7 +554,7 @@ impl IrohRemoteClient {
 
             let local_addr = endpoint.addr();
             let request = PairRequest {
-                secret: token.one_time_secret.clone(),
+                secret: token.pairing_nonce.clone(),
                 device_label: device_label.trim().to_string(),
                 relay_url: local_addr.relay_urls().next().map(ToString::to_string),
                 direct_addrs: local_addr.ip_addrs().map(ToString::to_string).collect(),

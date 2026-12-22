@@ -192,7 +192,7 @@ fn pairing_token_round_trip_and_qr_render() {
     let key = iroh::SecretKey::generate();
     let token = PairingToken {
         host_node_id: key.public().to_string(),
-        one_time_secret: "0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+        pairing_nonce: "0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
         relay_hint: Some("https://relay.example.com/".to_string()),
         direct_addrs: vec!["127.0.0.1:4433".to_string()],
     };

@@ -18,8 +18,9 @@ use super::PAIR_TOKEN_PREFIX;
 pub struct PairingToken {
     /// Destination host's Ed25519 `NodeId` (`iroh::EndpointId`).
     pub host_node_id: String,
-    /// One-time hex-encoded pairing secret (never persisted).
-    pub one_time_secret: String,
+    /// One-time hex-encoded pairing nonce (never persisted).
+    #[serde(alias = "one_time_secret")]
+    pub pairing_nonce: String,
     /// Optional relay URL hint (URL-encoded in the wire token string).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_hint: Option<String>,
@@ -29,7 +30,7 @@ pub struct PairingToken {
 }
 
 impl PairingToken {
-    /// Encode as `alan-pair-v1:<host_node_id>:<one_time_secret>:<relay_hint>` (with optional
+    /// Encode as `alan-pair-v1:<host_node_id>:<pairing_nonce>:<relay_hint>` (with optional
     /// comma-separated direct address hints appended as a 4th field when present).
     pub fn encode(&self) -> String {
         let relay = self
@@ -40,7 +41,7 @@ impl PairingToken {
         if self.direct_addrs.is_empty() {
             format!(
                 "{PAIR_TOKEN_PREFIX}{}:{}:{}",
-                self.host_node_id, self.one_time_secret, relay
+                self.host_node_id, self.pairing_nonce, relay
             )
         } else {
             let addrs = self
@@ -51,7 +52,7 @@ impl PairingToken {
                 .join(",");
             format!(
                 "{PAIR_TOKEN_PREFIX}{}:{}:{}:{}",
-                self.host_node_id, self.one_time_secret, relay, addrs
+                self.host_node_id, self.pairing_nonce, relay, addrs
             )
         }
     }
@@ -71,10 +72,10 @@ impl PairingToken {
         let _: EndpointId = host_node_id
             .parse()
             .with_context(|| format!("invalid host NodeId `{host_node_id}` in pairing token"))?;
-        let one_time_secret = parts[1].trim();
+        let pairing_nonce = parts[1].trim();
         ensure!(
-            one_time_secret.len() >= 32 && one_time_secret.chars().all(|c| c.is_ascii_hexdigit()),
-            "pairing token secret must be at least 32 hex characters"
+            pairing_nonce.len() >= 32 && pairing_nonce.chars().all(|c| c.is_ascii_hexdigit()),
+            "pairing token nonce must be at least 32 hex characters"
         );
         let relay_hint = if parts[2].trim().is_empty() {
             None
@@ -99,7 +100,7 @@ impl PairingToken {
         }
         Ok(Self {
             host_node_id: host_node_id.to_string(),
-            one_time_secret: one_time_secret.to_string(),
+            pairing_nonce: pairing_nonce.to_string(),
             relay_hint,
             direct_addrs,
         })
