@@ -1,10 +1,10 @@
 ## ADDED Requirements
 
 ### Requirement: Skill package validation rejects dangling bundled script references
-`alan skills validate` (`validate_skill_package`) SHALL inspect `SKILL.md` for relative `scripts/<file>` helper references and report a validation diagnostic when a referenced helper does not exist inside the skill package's `scripts/` directory or escapes the package root.
+`alan skills validate` (`validate_skill_package`) SHALL inspect `SKILL.md` for package-local `scripts/<file>` helper references (declared in `capabilities.disclosure.level3.scripts`, linked as relative Markdown paths, or referenced by a package that ships a `scripts/` directory) and path-escaping `scripts/` references, and report a validation diagnostic when a referenced helper does not exist inside the skill package's `scripts/` directory or resolves outside the package root.
 
 #### Scenario: Skill referencing a missing helper script fails validation
-- **WHEN** an operator or reflection apply validates a skill package whose `SKILL.md` invokes `scripts/check_totals.py` without shipping `scripts/check_totals.py` inside the package
+- **WHEN** an operator or reflection apply validates a skill package whose `SKILL.md` declares or links a package-local `scripts/check_totals.py` (or references it while shipping a `scripts/` directory) without bundling `scripts/check_totals.py` inside the package
 - **THEN** `validate_skill_package` emits a deterministic error diagnostic naming the missing script
 - **AND** strict validation exits non-zero without silently accepting the package
 

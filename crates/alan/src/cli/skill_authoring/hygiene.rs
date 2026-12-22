@@ -140,7 +140,7 @@ fn validate_bundled_script_references(
     package_root: &Path,
     diagnostics: &mut Vec<SkillPackageDiagnostic>,
 ) {
-    let mut script_refs = extract_relative_script_references(&skill.content);
+    let mut package_local_refs = BTreeSet::new();
     for declared in &skill.frontmatter.capabilities.disclosure.level3.scripts {
         let trimmed = declared.trim();
         if trimmed.is_empty() {
@@ -148,18 +148,36 @@ fn validate_bundled_script_references(
         }
         let normalized = trimmed.strip_prefix("./").unwrap_or(trimmed);
         if normalized.starts_with("scripts/") {
-            script_refs.insert(normalized.to_string());
+            package_local_refs.insert(normalized.to_string());
         } else {
-            script_refs.insert(format!("scripts/{normalized}"));
+            package_local_refs.insert(format!("scripts/{normalized}"));
         }
     }
 
-    for script_ref in script_refs {
+    let has_scripts_dir = package_root.join("scripts").symlink_metadata().is_ok();
+    for script_ref in extract_relative_script_references(&skill.content) {
+        if script_ref.is_package_local || has_scripts_dir || has_escape_component(&script_ref.path)
+        {
+            package_local_refs.insert(script_ref.path);
+        }
+    }
+
+    for script_ref in package_local_refs {
         validate_single_script_reference(&script_ref, skill_path, package_root, diagnostics);
     }
 }
 
-pub(crate) fn extract_relative_script_references(content: &str) -> BTreeSet<String> {
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ExtractedScriptReference {
+    pub(crate) path: String,
+    /// True when the reference syntax itself marks the path as relative to `SKILL.md`
+    /// (for example, a Markdown link target `[label](scripts/...)` or `[label](./scripts/...)`).
+    pub(crate) is_package_local: bool,
+}
+
+pub(crate) fn extract_relative_script_references(
+    content: &str,
+) -> BTreeSet<ExtractedScriptReference> {
     let mut refs = BTreeSet::new();
     let bytes = content.as_bytes();
     let needle = "scripts/";
@@ -195,10 +213,32 @@ pub(crate) fn extract_relative_script_references(content: &str) -> BTreeSet<Stri
             continue;
         }
 
-        refs.insert(format!("scripts/{rest}"));
+        let is_package_local = is_markdown_link_target(content, token_start, rest_end);
+        refs.insert(ExtractedScriptReference {
+            path: format!("scripts/{rest}"),
+            is_package_local,
+        });
     }
 
     refs
+}
+
+fn is_markdown_link_target(content: &str, token_start: usize, rest_end: usize) -> bool {
+    let prefix = content[..token_start].trim_end_matches([' ', '\t', '<']);
+    if !prefix.ends_with("](") {
+        return false;
+    }
+    let suffix = content[rest_end..].trim_start_matches([' ', '\t', '>']);
+    suffix.starts_with(')')
+}
+
+fn has_escape_component(script_ref: &str) -> bool {
+    Path::new(script_ref).components().any(|component| {
+        matches!(
+            component,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    })
 }
 
 fn is_script_ref_boundary(ch: char) -> bool {
@@ -244,13 +284,7 @@ fn validate_single_script_reference(
     diagnostics: &mut Vec<SkillPackageDiagnostic>,
 ) {
     let rel_path = Path::new(script_ref);
-    let has_escape_component = rel_path.components().any(|component| {
-        matches!(
-            component,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_)
-        )
-    });
-    if has_escape_component {
+    if has_escape_component(script_ref) {
         push_diagnostic(
             diagnostics,
             SkillDiagnosticSeverity::Error,
@@ -277,6 +311,16 @@ fn validate_single_script_reference(
         return;
     }
 
+    let Ok(canonical_package_root) = fs::canonicalize(package_root) else {
+        push_diagnostic(
+            diagnostics,
+            SkillDiagnosticSeverity::Error,
+            "missing_script_reference",
+            format!("Referenced helper script `{script_ref}` cannot be resolved inside package"),
+            Some(target_path),
+        );
+        return;
+    };
     let Ok(canonical_scripts_dir) = fs::canonicalize(&scripts_dir) else {
         push_diagnostic(
             diagnostics,
@@ -287,6 +331,18 @@ fn validate_single_script_reference(
         );
         return;
     };
+    if !canonical_scripts_dir.starts_with(&canonical_package_root) {
+        push_diagnostic(
+            diagnostics,
+            SkillDiagnosticSeverity::Error,
+            "escaping_script_reference",
+            format!(
+                "Package scripts/ directory resolves outside the package root for `{script_ref}`"
+            ),
+            Some(scripts_dir),
+        );
+        return;
+    }
     let Ok(canonical_target) = fs::canonicalize(&target_path) else {
         push_diagnostic(
             diagnostics,

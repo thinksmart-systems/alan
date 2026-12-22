@@ -86,9 +86,14 @@ name: Ledger Audit
 description: Verify ledger totals before reporting results.
 metadata:
   short-description: Verify ledger totals
+capabilities:
+  disclosure:
+    level3:
+      scripts:
+        - check_totals.py
 ---
 
-Run `python3 scripts/check_totals.py` and `./scripts/verify.sh` before finishing.
+Run `python3 scripts/check_totals.py` and [verify](./scripts/verify.sh) before finishing.
 Also mention `scripts/` as a directory and `https://example.com/scripts/ignored.py`.
 "#,
     );
@@ -115,6 +120,67 @@ Also mention `scripts/` as a directory and `https://example.com/scripts/ignored.
             .contains("scripts/check_totals.py")
     );
     assert!(missing_errors[1].message.contains("scripts/verify.sh"));
+}
+
+#[test]
+fn validate_package_allows_workspace_script_commands_when_not_package_local() {
+    let temp = TempDir::new().unwrap();
+    let package_root = temp.path().join("repo-workflow");
+    write_skill(
+        &package_root,
+        r#"---
+name: Repo Workflow
+description: Run repository verification gates in the active worktree.
+metadata:
+  short-description: Run repo verification gates
+---
+
+Run the target repository gates inside the isolated worktree:
+```sh
+./scripts/check-rust-source-size.sh
+python3 scripts/verify_workspace.py
+```
+"#,
+    );
+
+    let report = validate_skill_package(&package_root);
+
+    assert_eq!(
+        report.status(),
+        SkillValidationStatus::Valid,
+        "{:?}",
+        report.diagnostics
+    );
+    assert!(report.passes(false));
+    assert!(report.passes(true));
+}
+
+#[test]
+fn validate_package_rejects_missing_script_when_package_ships_scripts_dir() {
+    let temp = TempDir::new().unwrap();
+    let package_root = temp.path().join("ledger-audit");
+    fs::create_dir_all(package_root.join("scripts")).unwrap();
+    write_skill(
+        &package_root,
+        r#"---
+name: Ledger Audit
+description: Verify ledger totals before reporting results.
+metadata:
+  short-description: Verify ledger totals
+---
+
+Run `python3 scripts/check_totals.py` before finishing.
+"#,
+    );
+
+    let report = validate_skill_package(&package_root);
+
+    assert_eq!(report.status(), SkillValidationStatus::Invalid);
+    assert!(report.diagnostics.iter().any(|diag| {
+        diag.severity == SkillDiagnosticSeverity::Error
+            && diag.code == "missing_script_reference"
+            && diag.message.contains("scripts/check_totals.py")
+    }));
 }
 
 #[test]
@@ -193,6 +259,42 @@ Run `python3 scripts/escape.py`.
         diag.severity == SkillDiagnosticSeverity::Error
             && diag.code == "escaping_script_reference"
             && diag.message.contains("scripts/escape.py")
+    }));
+}
+
+#[cfg(unix)]
+#[test]
+fn validate_package_rejects_symlinked_scripts_directory_outside_package() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDir::new().unwrap();
+    let external_scripts = temp.path().join("external-scripts");
+    fs::create_dir_all(&external_scripts).unwrap();
+    fs::write(external_scripts.join("check.py"), "print('external')\n").unwrap();
+
+    let package_root = temp.path().join("symlink-scripts-dir");
+    fs::create_dir_all(&package_root).unwrap();
+    symlink(&external_scripts, package_root.join("scripts")).unwrap();
+    write_skill(
+        &package_root,
+        r#"---
+name: Symlink Scripts Dir
+description: Validate that a symlinked scripts/ directory cannot escape the package root.
+metadata:
+  short-description: Symlink scripts dir check
+---
+
+Run `python3 scripts/check.py`.
+"#,
+    );
+
+    let report = validate_skill_package(&package_root);
+
+    assert_eq!(report.status(), SkillValidationStatus::Invalid);
+    assert!(report.diagnostics.iter().any(|diag| {
+        diag.severity == SkillDiagnosticSeverity::Error
+            && diag.code == "escaping_script_reference"
+            && diag.message.contains("scripts/check.py")
     }));
 }
 
