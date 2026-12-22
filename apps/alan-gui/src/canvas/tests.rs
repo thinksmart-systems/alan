@@ -450,3 +450,33 @@ fn identical_inputs_keep_their_own_authors_even_after_control_changes() {
     assert_eq!(messages[2].role, Role::Command);
     assert_ne!(content_hash(&messages[0]), content_hash(&messages[1]));
 }
+
+#[test]
+fn exact_basename_beats_substring_matches_and_nested_dir_kind() {
+    let unique = format!(
+        "alan9_mention_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let root = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(root.join("nested/needle")).unwrap();
+    for i in 0..7 {
+        std::fs::write(root.join(format!("a_needle_{i}.txt")), b"x").unwrap();
+    }
+    std::fs::write(root.join("needle"), b"x").unwrap();
+
+    std::fs::create_dir_all(root.join("nested/target")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("nested"), root.join("alias")).unwrap();
+    let find = |query| project_mention_candidates(Some(&root), &[], &[], query);
+    let res = find("NEEDLE");
+    assert_eq!(res.len(), 6);
+    assert_eq!(res[0], ("needle".into(), "file"));
+    assert_eq!(res[1], ("nested/needle/".into(), "dir"));
+    assert!(find("target").is_empty());
+    assert!(find("alias/").is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}

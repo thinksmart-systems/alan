@@ -233,11 +233,25 @@ pub(super) fn project_mention_candidates(
     let q = query.trim().to_ascii_lowercase();
     let mut out = Vec::new();
     let mut push = |label: String, kind: &'static str| {
-        if (q.is_empty() || label.to_ascii_lowercase().contains(&q))
-            && !out.iter().any(|(existing, _)| existing == &label)
-        {
-            out.push((label, kind));
+        let lower = label.to_ascii_lowercase();
+        if !lower.contains(&q) || out.iter().any(|(_, existing, _)| existing == &label) {
+            return;
         }
+        let basename = lower
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or_default();
+        let rank = if q.is_empty() || lower == q {
+            0
+        } else if basename == q {
+            1
+        } else if basename.starts_with(&q) || lower.starts_with(&q) {
+            2
+        } else {
+            3
+        };
+        out.push((rank, label, kind));
     };
 
     for chip in chips {
@@ -246,38 +260,47 @@ pub(super) fn project_mention_candidates(
     for s in streams {
         push(s.name.clone(), "stream");
     }
+    let visible = |entry: std::io::Result<std::fs::DirEntry>| {
+        let entry = entry.ok()?;
+        let name = entry.file_name().into_string().ok()?;
+        let ty = entry.file_type().ok()?;
+        if name.starts_with('.')
+            || matches!(name.as_str(), "target" | "node_modules")
+            || ty.is_symlink()
+        {
+            return None;
+        }
+        let (label, kind) = if ty.is_dir() {
+            (format!("{name}/"), "dir")
+        } else {
+            (name, "file")
+        };
+        Some((entry, label, kind))
+    };
     if let Some(dir) = root
         && let Ok(entries) = std::fs::read_dir(dir)
     {
         let mut paths = Vec::new();
-        for entry in entries.filter_map(Result::ok).take(48) {
-            let p = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || name == "target" || name == "node_modules" {
-                continue;
-            }
-            if p.is_dir() {
-                paths.push((format!("{name}/"), "dir"));
-                if let Ok(sub_entries) = std::fs::read_dir(&p) {
-                    for sub in sub_entries.filter_map(Result::ok).take(16) {
-                        let sub_name = sub.file_name().to_string_lossy().into_owned();
-                        if !sub_name.starts_with('.') {
-                            let suffix = if sub.path().is_dir() { "/" } else { "" };
-                            paths.push((format!("{name}/{sub_name}{suffix}"), "file"));
-                        }
-                    }
+        for (entry, label, kind) in entries.take(48).filter_map(visible) {
+            if kind == "dir"
+                && let Ok(children) = std::fs::read_dir(entry.path())
+            {
+                for (_, child, child_kind) in children.take(16).filter_map(visible) {
+                    paths.push((format!("{label}{child}"), child_kind));
                 }
-            } else {
-                paths.push((name, "file"));
             }
+            paths.push((label, kind));
         }
-        paths.sort_by(|a, b| a.0.cmp(&b.0));
+        paths.sort();
         for (rel, kind) in paths {
             push(rel, kind);
         }
     }
-    out.truncate(6);
-    out
+    out.sort_by_key(|(rank, _, _)| *rank);
+    out.into_iter()
+        .take(6)
+        .map(|(_, label, kind)| (label, kind))
+        .collect()
 }
 
 pub(super) fn modal_or_substage_active(store: Store) -> bool {
@@ -484,6 +507,8 @@ pub(super) fn composer(store: Store) -> View {
         ))
     });
 
+    let selected = signal(0usize);
+    let editing = signal(false);
     let at_mentions_cache: Signal<Vec<(String, &'static str)>> = signal(Vec::new());
     let mention_scan_gen = std::rc::Rc::new(std::cell::Cell::new(0u64));
     let last_mention_key = std::rc::Rc::new(std::cell::RefCell::new(
@@ -497,6 +522,7 @@ pub(super) fn composer(store: Store) -> View {
                 .then(|| active_at_mention(&draft).map(str::to_string))
                 .flatten()
             else {
+                mention_scan_gen.set(mention_scan_gen.get().wrapping_add(1));
                 *last_mention_key.borrow_mut() = None;
                 let _ = at_mentions_cache.try_set(Vec::new());
                 return;
@@ -525,6 +551,7 @@ pub(super) fn composer(store: Store) -> View {
             *last_mention_key.borrow_mut() = Some(scan_key);
             let next_gen = mention_scan_gen.get().wrapping_add(1);
             mention_scan_gen.set(next_gen);
+            selected.set(0);
             let _ = at_mentions_cache.try_set(Vec::new());
             let (tx, rx) = tokio::sync::oneshot::channel();
             std::thread::spawn(move || {
@@ -541,33 +568,78 @@ pub(super) fn composer(store: Store) -> View {
             });
         });
     }
-    let at_mentions = move || {
-        let draft = store.draft.get();
-        if mention_dismissed_for.with(|d| d.as_deref() == Some(draft.as_str()))
-            || active_at_mention(&draft).is_none()
-        {
-            return Vec::new();
-        }
-        at_mentions_cache.get()
-    };
-    let mention_open = move || !at_mentions().is_empty();
+    let mention_open = move || !at_mentions_cache.with(Vec::is_empty);
     let mention_popover = when(mention_open, move || {
+        let insert = move |index: usize| {
+            let Some((label, _)) =
+                at_mentions_cache.with_untracked(|items| items.get(index).cloned())
+            else {
+                return;
+            };
+            store
+                .draft
+                .update(|d| *d = replace_active_at_mention(d, &label));
+            input_ref.focus();
+        };
+        effect(move || {
+            if !editing.get() {
+                return;
+            }
+            for key in ["ArrowUp", "ArrowDown", "Tab"] {
+                on_key_with(
+                    key,
+                    KeyOptions {
+                        when: When::Always,
+                        over_focused: OverFocused::Always,
+                        ..Default::default()
+                    },
+                    move |_| {
+                        if modal_or_substage_active(store) {
+                            return;
+                        }
+                        let current = selected.get_untracked();
+                        if key == "Tab" {
+                            insert(current);
+                        } else if let Some(next) = crate::palette::move_highlight_index(
+                            current,
+                            at_mentions_cache.with_untracked(Vec::len),
+                            key,
+                        ) {
+                            selected.set(next);
+                        }
+                    },
+                );
+            }
+        });
         popover_card(each(
-            at_mentions,
-            |(rel, kind): &(String, &'static str)| (rel.clone(), *kind),
-            move |item, _| {
+            move || at_mentions_cache.get(),
+            Clone::clone,
+            move |item, index| {
                 let (rel, kind) = item.get();
-                let insert_rel = rel.clone();
+                let source = match kind {
+                    "dir" => "Folder",
+                    "file" => "File",
+                    "stream" => "Workstream",
+                    "RO" => "Mount · Read only",
+                    _ => "Mount · Read/write",
+                };
+                let active = move || selected.get() == index.get();
                 popover_item_row()
-                    .on_press(move || {
-                        store.draft.update(|d| {
-                            *d = replace_active_at_mention(d, &insert_rel);
-                        });
-                        input_ref.focus();
+                    .bg(move || {
+                        if active() {
+                            ink::accent_wash()
+                        } else {
+                            ink::clear()
+                        }
                     })
-                    .child(mono(format!("@{rel}")))
-                    .child(view().flex_1())
-                    .child(caption(kind))
+                    .on_press(move || insert(index.get_untracked()))
+                    .child(mono(rel).truncate().flex_1())
+                    .child(caption(source))
+                    .child(
+                        view()
+                            .w(px(36.))
+                            .child(when(move || active() && editing.get(), move || kbd("Tab"))),
+                    )
             },
         ))
     });
@@ -600,6 +672,8 @@ pub(super) fn composer(store: Store) -> View {
     let submit_action = move || submit_composer_or_slash(store);
     let draft_input = {
         let inp = input()
+            .on_focus(move || editing.set(true))
+            .on_blur(move || editing.set(false))
             .auto_focus(true)
             .multiline(true)
             .submit_behavior(SubmitBehavior::Submit)

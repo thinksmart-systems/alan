@@ -94,3 +94,13 @@ The Composer SHALL distinguish Idle and Running keyboard semantics (`Enter`, `!`
 - **WHEN** the user selects a directory via `⌘⇧M` or `/mount` fuzzy picker, or drags a folder onto the Composer
 - **THEN** a Mount Chip appears immediately above the input with `RO` selected by default and zero second confirmation modal
 - **AND** clicking the permission badge toggles `RO` and `RW` before the Host Mount Service issues a grant. Pressing `Tab` leaves the mode unchanged
+
+#### Scenario: Find a file among similar project names
+- **WHEN** the user types an `@` query at the end of a draft
+- **THEN** rank exact paths and basenames before prefix and substring matches within the bounded scan, before limiting the list to six
+- **AND** distinguish files, folders, workstreams and mount access, without traversing directory symlinks
+
+#### Scenario: Complete a reference without sending
+- **WHEN** the Composer has focus and mention suggestions are visible
+- **THEN** Up and Down change the highlighted result, Tab or a click inserts the chosen reference, and Escape dismisses without changing the draft
+- **AND** completion preserves preceding text, never submits, grants access or changes a mount, and leaves Enter and Steer semantics intact
