@@ -15,6 +15,8 @@ use super::{HostCommandPlane, HostProjectMount, LocalRequest, LocalResponse};
 pub struct SessionMountSpec {
     pub host_path: PathBuf,
     pub access: HostMountAccess,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_grant_id: Option<String>,
 }
 
 /// Request to open an isolated Workstream / Project Agent Process inside a running `alan9` Host.
@@ -154,32 +156,45 @@ async fn open_session_inner(
         options = options.with_process(process);
     }
 
-    // Validate all requested host mount directories before spawning the Process.
+    // Validate all requested host mount directories (and saved grant records) before spawning.
     let mut canonical_mounts = Vec::with_capacity(request.host_mounts.len());
     for spec in request.host_mounts {
-        let canonical = crate::host_mounts::canonical_host_path(&spec.host_path)?;
-        ensure!(
-            canonical.is_dir(),
-            "selected session mount path is not a directory: {}",
-            canonical.display()
-        );
-        canonical_mounts.push((canonical, spec.access));
+        if let Some(grant_id) = spec.saved_grant_id {
+            let record = crate::SavedProjectGrantStore::system()?.revalidate_grant(&grant_id)?;
+            canonical_mounts.push((record.canonical_path, record.access, Some(grant_id)));
+        } else {
+            let canonical = crate::host_mounts::canonical_host_path(&spec.host_path)?;
+            ensure!(
+                canonical.is_dir(),
+                "selected session mount path is not a directory: {}",
+                canonical.display()
+            );
+            canonical_mounts.push((canonical, spec.access, None));
+        }
     }
 
     let session = service_manager.open_session(options).await?;
     let host_mount = service_manager.host_mount();
     let mut grants = Vec::with_capacity(canonical_mounts.len());
 
-    for (canonical, access) in canonical_mounts {
+    for (canonical, access, saved_grant_id) in canonical_mounts {
         let grant_result = (|| -> Result<HostProjectMount> {
-            let request_id = host_mount.request_project_mount(session.pid, access)?;
-            let grant = crate::host_mounts::approve_host_mount(
-                &host_mount,
-                &request_id,
-                &canonical,
-                "scoped-session",
-                "local-user",
-            )?;
+            let grant = if let Some(grant_id) = saved_grant_id {
+                crate::SavedProjectGrantStore::system()?.activate_grant_for_process(
+                    &grant_id,
+                    &host_mount,
+                    session.pid,
+                )?
+            } else {
+                let request_id = host_mount.request_project_mount(session.pid, access)?;
+                crate::host_mounts::approve_host_mount(
+                    &host_mount,
+                    &request_id,
+                    &canonical,
+                    "scoped-session",
+                    "local-user",
+                )?
+            };
             Ok(HostProjectMount {
                 grant,
                 host_path: canonical,

@@ -317,6 +317,7 @@ async fn start_scoped_canonical_session(
                 host_mounts.push(SessionMountSpec {
                     host_path: record.canonical_path,
                     access: record.access,
+                    saved_grant_id: Some(record.id),
                 });
             }
         }
