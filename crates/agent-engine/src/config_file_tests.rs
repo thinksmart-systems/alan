@@ -360,6 +360,15 @@ fn test_memory_config_default() {
     assert!(memory.enabled);
     assert!(memory.strict_store);
     assert!(memory.store_dir.is_none());
+    assert_eq!(memory.routing_mode, MemoryRoutingMode::Off);
+    assert_eq!(memory.routing_timeout_ms, DEFAULT_MEMORY_ROUTING_TIMEOUT_MS);
+    assert_eq!(memory.effective_routing_timeout_ms(), 1_200);
+    assert_eq!(
+        memory.max_routing_candidates,
+        DEFAULT_MEMORY_ROUTING_MAX_CANDIDATES
+    );
+    assert_eq!(memory.effective_max_routing_candidates(), 48);
+    assert!(!memory.allow_uncalibrated_routing);
 }
 
 #[test]
@@ -400,6 +409,98 @@ store_dir = "/custom/path"
     assert!(!memory.enabled);
     assert!(!memory.strict_store);
     assert_eq!(memory.store_dir, Some(PathBuf::from("/custom/path")));
+    assert_eq!(memory.routing_mode, MemoryRoutingMode::Off);
+    assert_eq!(memory.routing_timeout_ms, DEFAULT_MEMORY_ROUTING_TIMEOUT_MS);
+    assert_eq!(
+        memory.max_routing_candidates,
+        DEFAULT_MEMORY_ROUTING_MAX_CANDIDATES
+    );
+    assert!(!memory.allow_uncalibrated_routing);
+}
+
+#[test]
+fn test_memory_routing_config_serde_defaults_roundtrip_and_clamping() {
+    // Partial [memory] table keeps backward-compatible defaults for omitted fields.
+    let partial_toml = r#"
+[memory]
+routing_mode = "shadow"
+"#;
+    let partial_cfg: Config = toml::from_str(partial_toml).unwrap();
+    assert!(partial_cfg.memory.enabled);
+    assert!(partial_cfg.memory.strict_store);
+    assert_eq!(partial_cfg.memory.routing_mode, MemoryRoutingMode::Shadow);
+    assert_eq!(
+        partial_cfg.memory.routing_timeout_ms,
+        DEFAULT_MEMORY_ROUTING_TIMEOUT_MS
+    );
+    assert_eq!(
+        partial_cfg.memory.max_routing_candidates,
+        DEFAULT_MEMORY_ROUTING_MAX_CANDIDATES
+    );
+    assert!(!partial_cfg.memory.allow_uncalibrated_routing);
+
+    // Explicit routing fields round-trip cleanly through TOML and JSON.
+    for (mode, expected_str) in [
+        (MemoryRoutingMode::Off, "off"),
+        (MemoryRoutingMode::Shadow, "shadow"),
+        (MemoryRoutingMode::Active, "active"),
+    ] {
+        let json_encoded = serde_json::to_string(&mode).unwrap();
+        assert_eq!(json_encoded, format!("\"{expected_str}\""));
+        let json_decoded: MemoryRoutingMode = serde_json::from_str(&json_encoded).unwrap();
+        assert_eq!(json_decoded, mode);
+
+        let memory = MemoryConfig {
+            routing_mode: mode,
+            routing_timeout_ms: 2_500,
+            max_routing_candidates: 32,
+            allow_uncalibrated_routing: true,
+            ..MemoryConfig::default()
+        };
+        let toml_encoded = toml::to_string(&memory).unwrap();
+        assert!(toml_encoded.contains(&format!("routing_mode = \"{expected_str}\"")));
+        let toml_decoded: MemoryConfig = toml::from_str(&toml_encoded).unwrap();
+        assert_eq!(toml_decoded.routing_mode, mode);
+        assert_eq!(toml_decoded.routing_timeout_ms, 2_500);
+        assert_eq!(toml_decoded.max_routing_candidates, 32);
+        assert!(toml_decoded.allow_uncalibrated_routing);
+    }
+
+    // Timeout and candidate-cap clamping bounds.
+    let low = MemoryConfig {
+        routing_timeout_ms: 10,
+        max_routing_candidates: 0,
+        ..MemoryConfig::default()
+    };
+    assert_eq!(
+        low.effective_routing_timeout_ms(),
+        MIN_MEMORY_ROUTING_TIMEOUT_MS
+    );
+    assert_eq!(
+        low.effective_max_routing_candidates(),
+        MIN_MEMORY_ROUTING_MAX_CANDIDATES
+    );
+    let high = MemoryConfig {
+        routing_timeout_ms: 99_999,
+        max_routing_candidates: 999,
+        ..MemoryConfig::default()
+    };
+    assert_eq!(
+        high.effective_routing_timeout_ms(),
+        MAX_MEMORY_ROUTING_TIMEOUT_MS
+    );
+    assert_eq!(
+        high.effective_max_routing_candidates(),
+        MAX_MEMORY_ROUTING_MAX_CANDIDATES
+    );
+    assert_eq!(MAX_MEMORY_ROUTING_MAX_CANDIDATES, 64);
+
+    // Unknown routing mode is rejected.
+    let invalid = r#"
+[memory]
+routing_mode = "always"
+"#;
+    assert!(toml::from_str::<Config>(invalid).is_err());
 }
 
 #[test]

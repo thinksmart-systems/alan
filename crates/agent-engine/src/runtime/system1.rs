@@ -1,4 +1,4 @@
-//! Bounded, no-tools System 1 decision on the namespace-bound role.
+//! Bounded, no-tools System 1 decision runner on a namespace-bound role.
 
 use alan_llm::{
     DecisionRequest, DecisionResponse, build_fallback_generation_request,

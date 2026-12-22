@@ -18,12 +18,14 @@ use crate::redact_secret_tokens;
 use crate::tape::{ContentPart, parts_to_text};
 
 use super::memory_domains::{DomainRecallScope, resolve_domain_store_dir};
+pub(crate) mod candidates;
+pub(crate) mod system1_routing;
 mod tokenizer;
 use tokenizer::{aggregate_query_terms, excerpt_around_match, tokenize_with_weights};
 
 const MAX_FILE_RECALL_CHARS: usize = 1_200;
-const MAX_RECALL_FILES: usize = 4;
-const MAX_CANDIDATE_SCAN_FILES: usize = 64;
+pub(super) const MAX_RECALL_FILES: usize = 4;
+pub(super) const MAX_CANDIDATE_SCAN_FILES: usize = 64;
 const BM25_K1: f64 = 1.5;
 const BM25_B: f64 = 0.75;
 const SCORE_TIE_EPSILON: f64 = 1e-9;
@@ -44,19 +46,19 @@ pub struct MemorySearchHit {
 }
 
 #[derive(Debug, Clone)]
-struct ScannedDoc {
+pub(super) struct ScannedDoc {
     domain: String,
-    path: PathBuf,
-    relative_path: String,
-    scrubbed_content: String,
-    recency: u64,
+    pub(super) path: PathBuf,
+    pub(super) relative_path: String,
+    pub(super) scrubbed_content: String,
+    pub(super) recency: u64,
     tf: HashMap<String, f64>,
     length: f64,
 }
 
 #[derive(Debug, Clone)]
-struct ScoredDoc {
-    doc: ScannedDoc,
+pub(super) struct ScoredDoc {
+    pub(super) doc: ScannedDoc,
     score: f64,
 }
 
@@ -95,167 +97,32 @@ pub(crate) fn build_turn_recall_bundle_for_turn(
     memory_bootstrap_section: Option<&str>,
 ) -> Option<String> {
     let memory_dir = memory_dir?;
-    if !memory_dir.exists() {
-        return None;
-    }
-    let canonical_memory_root = fs::canonicalize(memory_dir).ok()?;
-
-    let query = user_input
-        .map(parts_to_text)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if query.is_empty() {
-        return None;
-    }
-
-    let query_lower = query.to_lowercase();
-    let query_terms = aggregate_query_terms(&query);
-    let identity_query = is_identity_query(&query_lower);
-    let continuity_query = is_continuity_query(&query_lower);
-    let domain_query = is_domain_query(&query_lower);
-    let recent_query = is_recent_query(&query_lower);
-
-    if !identity_query
-        && !continuity_query
-        && !domain_query
-        && !recent_query
-        && query_terms.is_empty()
-    {
-        return None;
-    }
-
-    let user_md_path = memory_dir.join("USER.md");
-    let memory_md_path = memory_dir.join("MEMORY.md");
-    let latest_handoff_path = memory_dir.join("handoffs").join("LATEST.md");
-    let user_bootstrapped =
-        is_bootstrapped_verbatim(memory_bootstrap_section, &user_md_path, "USER.md");
-    let memory_bootstrapped =
-        is_bootstrapped_verbatim(memory_bootstrap_section, &memory_md_path, "MEMORY.md");
-    let latest_handoff_bootstrapped = is_bootstrapped_verbatim(
+    let selection = candidates::collect_baseline_recall_paths(
+        Some(memory_dir),
+        user_input,
+        project_cwd,
         memory_bootstrap_section,
-        &latest_handoff_path,
-        "handoffs/LATEST.md",
-    );
-
-    let mut selected_paths = Vec::new();
-    if identity_query && !user_bootstrapped && is_non_stub_markdown(&user_md_path, "# User Memory")
-    {
-        selected_paths.push(user_md_path);
-    }
-    if domain_query && !memory_bootstrapped && is_non_stub_markdown(&memory_md_path, "# Memory") {
-        selected_paths.push(memory_md_path);
-    }
-    if continuity_query {
-        if !latest_handoff_bootstrapped
-            && is_non_stub_markdown(&latest_handoff_path, "# Latest Handoff")
-        {
-            selected_paths.push(latest_handoff_path);
-        }
-        if let Some(summary_md) =
-            super::memory_surfaces::project_summary::active_summary_markdown_path(
-                memory_dir,
-                project_cwd,
-            )
-        {
-            selected_paths.push(summary_md);
-        }
-    }
-
-    let episodic_paths = collect_markdown_files_recursive(
-        &memory_dir.join("episodic"),
-        &canonical_memory_root,
-        MAX_CANDIDATE_SCAN_FILES,
-    );
-    let daily_paths = collect_markdown_files(
-        &memory_dir.join("daily"),
-        &canonical_memory_root,
-        MAX_CANDIDATE_SCAN_FILES,
-    );
-
-    let has_non_temporal_query_token = query_terms.keys().any(|term| !is_temporal_only_token(term));
-    let allow_topics = domain_query || !recent_query || has_non_temporal_query_token;
-
-    let mut candidate_paths = Vec::new();
-    candidate_paths.extend(episodic_paths.iter().cloned());
-    candidate_paths.extend(daily_paths.iter().cloned());
-
-    if allow_topics {
-        let topics = collect_markdown_files(
-            &memory_dir.join("topics"),
-            &canonical_memory_root,
-            MAX_CANDIDATE_SCAN_FILES,
-        )
-        .into_iter()
-        .filter(|path| {
-            super::memory_surfaces::project_summary::should_include_topic_markdown(
-                memory_dir,
-                path,
-                project_cwd,
-            )
-        });
-        candidate_paths.extend(topics);
-    }
-
-    // Include root-level authored markdown (USER.md, MEMORY.md, custom *.md) and handoffs when non-stub
-    // and not already injected verbatim into `## Memory Store Bootstrap`.
-    for path in collect_markdown_files(memory_dir, &canonical_memory_root, MAX_CANDIDATE_SCAN_FILES)
-    {
-        let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if (file_name == "USER.md"
-            && (user_bootstrapped || !is_non_stub_markdown(&path, "# User Memory")))
-            || (file_name == "MEMORY.md"
-                && (memory_bootstrapped || !is_non_stub_markdown(&path, "# Memory")))
-        {
-            continue;
-        }
-        candidate_paths.push(path);
-    }
-    let latest_handoff = memory_dir.join("handoffs").join("LATEST.md");
-    if !latest_handoff_bootstrapped
-        && is_non_stub_markdown(&latest_handoff, "# Latest Handoff")
-        && path_is_safe_recall_file(&latest_handoff, &canonical_memory_root)
-    {
-        candidate_paths.push(latest_handoff);
-    }
-
-    let docs = load_scanned_docs(
+    )?;
+    render_recall_bundle_for_paths(
         memory_dir,
-        "active",
-        &canonical_memory_root,
-        candidate_paths,
-        true,
-    );
-    let ranked = score_docs_bm25(docs, &query_terms);
+        &selection.canonical_memory_root,
+        selection.selected_paths,
+        &selection.query,
+    )
+}
 
-    let mut selected_candidate_paths = Vec::new();
-    let mut seen_candidate_paths = BTreeSet::new();
-    for scored in ranked {
-        if selected_candidate_paths.len() >= MAX_RECALL_FILES {
-            break;
-        }
-        if seen_candidate_paths.insert(scored.doc.path.clone()) {
-            selected_candidate_paths.push(scored.doc.path);
-        }
-    }
-
-    if recent_query && selected_candidate_paths.len() < MAX_RECALL_FILES {
-        for path in interleave_recent_fallback_paths(&daily_paths, &episodic_paths) {
-            if selected_candidate_paths.len() >= MAX_RECALL_FILES {
-                break;
-            }
-            if seen_candidate_paths.insert(path.clone()) {
-                selected_candidate_paths.push(path);
-            }
-        }
-    }
-    selected_paths.extend(selected_candidate_paths);
-
+/// Render `## Runtime Recall Bundle` for an ordered list of validated memory file paths.
+pub(crate) fn render_recall_bundle_for_paths(
+    memory_dir: &Path,
+    canonical_memory_root: &Path,
+    selected_paths: Vec<PathBuf>,
+    query: &str,
+) -> Option<String> {
     let mut seen = BTreeSet::new();
     let sections: Vec<String> = selected_paths
         .into_iter()
         .filter(|path| seen.insert(path.clone()))
-        .filter(|path| path_is_safe_recall_file(path, &canonical_memory_root))
+        .filter(|path| path_is_safe_recall_file(path, canonical_memory_root))
         .filter_map(|path| {
             let content = read_memory_for_prompt(&path).ok()?;
             let scrubbed = redact_secret_tokens(&content);
@@ -264,7 +131,7 @@ pub(crate) fn build_turn_recall_bundle_for_turn(
                 return None;
             }
             let relative_path = format_relative_memory_path(memory_dir, &path);
-            let snippet = excerpt_around_match(trimmed, &query, MAX_FILE_RECALL_CHARS);
+            let snippet = excerpt_around_match(trimmed, query, MAX_FILE_RECALL_CHARS);
             Some(format!("### {relative_path}\n{snippet}\n"))
         })
         .collect();
@@ -430,7 +297,7 @@ pub fn search_memory_domains(
         .collect())
 }
 
-fn load_scanned_docs(
+pub(super) fn load_scanned_docs(
     memory_dir: &Path,
     domain: &str,
     canonical_memory_root: &Path,
@@ -485,7 +352,10 @@ fn load_scanned_docs(
     docs
 }
 
-fn score_docs_bm25(docs: Vec<ScannedDoc>, query_terms: &BTreeMap<String, f64>) -> Vec<ScoredDoc> {
+pub(super) fn score_docs_bm25(
+    docs: Vec<ScannedDoc>,
+    query_terms: &BTreeMap<String, f64>,
+) -> Vec<ScoredDoc> {
     if docs.is_empty() || query_terms.is_empty() {
         return Vec::new();
     }
@@ -622,7 +492,7 @@ fn collect_store_files_recursive(
     }
 }
 
-fn is_non_stub_markdown(path: &Path, stub_header: &str) -> bool {
+pub(super) fn is_non_stub_markdown(path: &Path, stub_header: &str) -> bool {
     let Ok(content) = fs::read_to_string(path) else {
         return false;
     };
@@ -630,7 +500,7 @@ fn is_non_stub_markdown(path: &Path, stub_header: &str) -> bool {
     !trimmed.is_empty() && trimmed != stub_header
 }
 
-fn is_bootstrapped_verbatim(
+pub(super) fn is_bootstrapped_verbatim(
     memory_bootstrap_section: Option<&str>,
     path: &Path,
     label: &str,
@@ -660,7 +530,7 @@ fn is_bootstrapped_verbatim(
     body.contains(trimmed) && !body.contains("[...truncated,")
 }
 
-fn compute_file_recency(path: &Path, relative_path: &str) -> u64 {
+pub(super) fn compute_file_recency(path: &Path, relative_path: &str) -> u64 {
     let date_key = extract_yyyymmdd_from_path(relative_path).unwrap_or(0);
     let mtime_secs = fs::metadata(path)
         .and_then(|meta| meta.modified())
@@ -713,7 +583,7 @@ fn path_is_within_canonical_root(path: &Path, canonical_memory_root: &Path) -> b
         .is_some_and(|canonical_path| canonical_path.starts_with(canonical_memory_root))
 }
 
-fn path_is_safe_recall_file(path: &Path, canonical_memory_root: &Path) -> bool {
+pub(super) fn path_is_safe_recall_file(path: &Path, canonical_memory_root: &Path) -> bool {
     path_is_safe_text_file(path, canonical_memory_root)
         && path
             .extension()
@@ -727,7 +597,7 @@ fn path_is_safe_text_file(path: &Path, canonical_memory_root: &Path) -> bool {
         && path_is_within_canonical_root(path, canonical_memory_root)
 }
 
-fn interleave_recent_fallback_paths(
+pub(super) fn interleave_recent_fallback_paths(
     daily_paths: &[PathBuf],
     episodic_paths: &[PathBuf],
 ) -> Vec<PathBuf> {
@@ -744,7 +614,7 @@ fn interleave_recent_fallback_paths(
     interleaved
 }
 
-fn is_identity_query(query: &str) -> bool {
+pub(super) fn is_identity_query(query: &str) -> bool {
     [
         "who am i",
         "my name",
@@ -765,7 +635,7 @@ fn is_identity_query(query: &str) -> bool {
     .any(|needle| query.contains(needle))
 }
 
-fn is_continuity_query(query: &str) -> bool {
+pub(super) fn is_continuity_query(query: &str) -> bool {
     [
         "continue",
         "resume",
@@ -786,7 +656,7 @@ fn is_continuity_query(query: &str) -> bool {
     .any(|needle| query.contains(needle))
 }
 
-fn is_domain_query(query: &str) -> bool {
+pub(super) fn is_domain_query(query: &str) -> bool {
     [
         "architecture",
         "decision",
@@ -805,7 +675,7 @@ fn is_domain_query(query: &str) -> bool {
     .any(|needle| query.contains(needle))
 }
 
-fn is_recent_query(query: &str) -> bool {
+pub(super) fn is_recent_query(query: &str) -> bool {
     [
         "today",
         "yesterday",
@@ -822,7 +692,7 @@ fn is_recent_query(query: &str) -> bool {
     .any(|needle| query.contains(needle))
 }
 
-fn is_temporal_only_token(term: &str) -> bool {
+pub(super) fn is_temporal_only_token(term: &str) -> bool {
     matches!(
         term,
         "today"
@@ -838,7 +708,7 @@ fn is_temporal_only_token(term: &str) -> bool {
     )
 }
 
-fn collect_markdown_files(
+pub(super) fn collect_markdown_files(
     dir: &Path,
     canonical_memory_root: &Path,
     max_files: usize,
@@ -865,7 +735,7 @@ fn collect_markdown_files(
     files
 }
 
-fn collect_markdown_files_recursive(
+pub(super) fn collect_markdown_files_recursive(
     dir: &Path,
     canonical_memory_root: &Path,
     max_files: usize,
@@ -923,3 +793,6 @@ fn collect_markdown_files_recursive_inner(
 #[cfg(test)]
 #[path = "memory_recall_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod eval_tests;

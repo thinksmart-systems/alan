@@ -534,3 +534,262 @@ async fn test_maybe_compact_mid_turn_accounts_for_runtime_prompt_overhead() {
     assert!(state.machine.estimated_prompt_tokens() < base_prompt_tokens);
     assert_eq!(state.machine.compactions_this_turn(), 1);
 }
+
+type TurnSystem1ScoreFn = Arc<dyn Fn(usize, &str) -> f64 + Send + Sync>;
+
+#[derive(Clone)]
+struct TurnSystem1RecallMock {
+    decide_calls: Arc<AtomicUsize>,
+    score_for_path: TurnSystem1ScoreFn,
+}
+
+#[async_trait]
+impl LlmProvider for TurnSystem1RecallMock {
+    async fn generate(
+        &mut self,
+        _request: GenerationRequest,
+    ) -> anyhow::Result<GenerationResponse> {
+        anyhow::bail!("unexpected generate on calibrated system1 mock")
+    }
+
+    async fn chat(&mut self, _system: Option<&str>, _user: &str) -> anyhow::Result<String> {
+        anyhow::bail!("unused")
+    }
+
+    async fn generate_stream(
+        &mut self,
+        _request: GenerationRequest,
+    ) -> anyhow::Result<tokio::sync::mpsc::Receiver<StreamChunk>> {
+        anyhow::bail!("unused")
+    }
+
+    async fn decide(
+        &mut self,
+        request: alan_llm::DecisionRequest,
+    ) -> anyhow::Result<alan_llm::DecisionResponse> {
+        let call_index = self.decide_calls.fetch_add(1, Ordering::SeqCst);
+        let mut path_by_id = std::collections::BTreeMap::new();
+        if let Some(cards) = request.state.get("candidates").and_then(|v| v.as_array()) {
+            for card in cards {
+                if let (Some(id), Some(path)) = (
+                    card.get("id").and_then(|v| v.as_str()),
+                    card.get("path").and_then(|v| v.as_str()),
+                ) {
+                    path_by_id.insert(id.to_string(), path.to_string());
+                }
+            }
+        }
+        let mut answers = std::collections::BTreeMap::new();
+        for qid in request.questions.keys() {
+            let path = path_by_id.get(qid).map(String::as_str).unwrap_or("");
+            let score = (self.score_for_path)(call_index, path).clamp(0.0, 1.0);
+            let (p_irr, p_help, p_ess) = if score <= 0.5 {
+                let p_help = 2.0 * score;
+                (1.0 - p_help, p_help, 0.0)
+            } else {
+                let p_ess = 2.0 * (score - 0.5);
+                (0.0, 1.0 - p_ess, p_ess)
+            };
+            answers.insert(
+                qid.clone(),
+                alan_llm::DecisionAnswer::Score {
+                    expected_score: score,
+                    probabilities: std::collections::BTreeMap::from([
+                        ("irrelevant".to_string(), p_irr),
+                        ("helpful".to_string(), p_help),
+                        ("essential".to_string(), p_ess),
+                    ]),
+                    confidence: 0.9,
+                },
+            );
+        }
+        Ok(alan_llm::DecisionResponse {
+            model: "system1-router-v1".to_string(),
+            provider: "typesafe".to_string(),
+            calibration: alan_llm::CalibrationKind::Calibrated,
+            answers,
+            usage: None,
+        })
+    }
+
+    fn supports_decisions(&self) -> bool {
+        true
+    }
+
+    fn decision_calibration(&self) -> Option<alan_llm::CalibrationKind> {
+        Some(alan_llm::CalibrationKind::Calibrated)
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "typesafe"
+    }
+}
+
+#[tokio::test]
+async fn test_run_turn_system1_memory_routing_preserves_kv_cache_prefix_and_records_rollout() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let definition_root = temp.path().join("repo");
+    let memory_dir = definition_root.join("memory-store");
+    let rollout_dir = temp.path().join("rollouts");
+    std::fs::create_dir_all(&rollout_dir).unwrap();
+    crate::prompts::ensure_memory_store_layout_at(&memory_dir).unwrap();
+    let sentinel_body = "SEMANTIC_VERTEX_BACKOFF_SENTINEL";
+    std::fs::write(
+        memory_dir.join("topics/vertex-oauth.md"),
+        format!("# Vertex OAuth\n{sentinel_body}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        memory_dir.join("topics/generic-config.md"),
+        "# Config\nGeneric unrelated config note.\n",
+    )
+    .unwrap();
+
+    let seen_system_prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let main_provider =
+        RecordingToolCallProvider::new(Vec::new(), "Acknowledged.", seen_system_prompts.clone())
+            .with_seen_requests(seen_requests.clone());
+
+    let decide_calls = Arc::new(AtomicUsize::new(0));
+    let s1_provider = TurnSystem1RecallMock {
+        decide_calls: decide_calls.clone(),
+        // Turn 1 (call 0): select semantic topic; Turn 2 (call 1): abstain on all candidates.
+        score_for_path: Arc::new(|call_idx, path| {
+            if call_idx == 0 && path == "topics/vertex-oauth.md" {
+                0.92
+            } else {
+                0.10
+            }
+        }),
+    };
+
+    let (mut config, _machine, _tools, mut namespace, procfs) =
+        turn_test_fixture_parts(main_provider, ToolRegistry::new());
+    let s1_llmfs = Arc::new(alan_llmfs::LlmFs::new());
+    s1_llmfs.register_connection_profile(
+        "s1",
+        alan_llmfs::ConnectionProfile::new("typesafe", "system1-router-v1", "cred-s1"),
+        Box::new(s1_provider),
+    );
+    let s1_subtree = alan_ap::InProcessTransport::new(Arc::new(alan_llmfs::SubtreeFs::new(
+        Arc::new(s1_llmfs.operation_view()),
+        "connections/s1",
+    )));
+    namespace.mount(
+        "/mnt/llm/system1",
+        s1_subtree,
+        alan_kernel::Access::ReadWrite,
+    );
+    let spawn_namespace = namespace.clone();
+    namespace.mount(
+        "/proc",
+        alan_ap::InProcessTransport::new(Arc::new(procfs.for_spawner(
+            None,
+            spawn_namespace,
+            alan_kernel::Credentials::user("root-agent"),
+        ))),
+        alan_kernel::Access::ReadWrite,
+    );
+
+    config.memory.enabled = true;
+    config.memory.store_dir = Some(memory_dir);
+    config.memory.routing_mode = crate::config::MemoryRoutingMode::Active;
+
+    let machine = AgentMachine::new_with_recorder_in_dir("/proc/1", "mock-model", &rollout_dir)
+        .await
+        .unwrap();
+    let rollout_path = machine.rollout_path().unwrap().to_path_buf();
+
+    let mut state = finish_turn_test_fixture(config, machine, namespace).0;
+    state.prompt_cache = prompt_cache_for_definition_root(&definition_root, Vec::new());
+
+    let cancel = CancellationToken::new();
+    let mut emit = |_event: Event| async {};
+
+    // Turn 1: semantic match selected by System 1 -> injected into trailing context only.
+    run_turn_with_cancel(
+        &mut state,
+        TurnRunKind::NewTurn,
+        Some(vec![ContentPart::text(
+            "Follow the rule we agreed on for that login failure.",
+        )]),
+        &mut emit,
+        &cancel,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Turn 2: System 1 abstains -> no Runtime Recall Bundle injected, system prompt unchanged.
+    run_turn_with_cancel(
+        &mut state,
+        TurnRunKind::NewTurn,
+        Some(vec![ContentPart::text("Fix the generic config typo.")]),
+        &mut emit,
+        &cancel,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(decide_calls.load(Ordering::SeqCst), 2);
+    let requests = seen_requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+
+    // KV-cache prefix stability: system_prompt never contains dynamic recall and stays identical.
+    let sp0 = requests[0].system_prompt.as_deref().unwrap_or_default();
+    let sp1 = requests[1].system_prompt.as_deref().unwrap_or_default();
+    assert!(!sp0.contains("## Runtime Recall Bundle"));
+    assert_eq!(sp0, sp1, "system prompt prefix must remain KV-cache stable");
+
+    // Turn 1 trailing context contains the System 1-selected semantic topic.
+    let turn1_ctx = requests[0]
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == alan_llm::MessageRole::Context)
+        .expect("turn 1 trailing recall context");
+    assert!(turn1_ctx.content.contains("## Runtime Recall Bundle"));
+    assert!(turn1_ctx.content.contains("/memory/topics/vertex-oauth.md"));
+    assert!(turn1_ctx.content.contains(sentinel_body));
+
+    // Turn 2 abstained: no Runtime Recall Bundle in trailing context.
+    assert!(!requests[1].messages.iter().any(|m| {
+        m.role == alan_llm::MessageRole::Context && m.content.contains("## Runtime Recall Bundle")
+    }));
+
+    // Verify redacted rollout events.
+    state.machine.flush_recorder().await.unwrap();
+    let items = RolloutRecorder::load_history(&rollout_path).await.unwrap();
+    let recall_events: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            RolloutItem::Event(ev)
+                if ev.event_type
+                    == crate::runtime::memory_recall::system1_routing::MEMORY_RECALL_DECISION_ROLLOUT_EVENT =>
+            {
+                Some(&ev.payload)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(recall_events.len(), 2);
+    assert_eq!(recall_events[0]["mode"], "active");
+    assert_eq!(recall_events[0]["applied"], true);
+    assert_eq!(recall_events[0]["abstained"], false);
+    assert_eq!(
+        recall_events[0]["selected_paths"],
+        json!(["topics/vertex-oauth.md"])
+    );
+    assert_eq!(recall_events[1]["applied"], true);
+    assert_eq!(recall_events[1]["abstained"], true);
+    assert_eq!(recall_events[1]["selected_paths"], json!([]));
+    for payload in recall_events {
+        let serialized = serde_json::to_string(payload).unwrap();
+        assert!(
+            !serialized.contains(sentinel_body),
+            "rollout event must never log raw memory excerpts"
+        );
+    }
+}

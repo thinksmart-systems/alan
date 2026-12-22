@@ -10,40 +10,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 mod guardian;
+mod memory;
 mod provider;
 
 pub use guardian::GuardianConfig;
-
-/// Memory configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MemoryConfig {
-    pub enabled: bool,
-    pub store_dir: Option<PathBuf>,
-    pub strict_store: bool,
-    /// Local-timezone morning alignment brief time (`"HH:MM"`, default `"09:00"`, or `"off"`).
-    #[serde(default = "default_memory_brief_time")]
-    pub brief_time: String,
-    /// Opt-in single-model blind A/B LLM judge for Dream reflection proposal gating
-    /// (default `false` so daily dreaming stays zero-extra-cost deterministic).
-    #[serde(default)]
-    pub dream_llm_eval_judge: bool,
-}
-
-fn default_memory_brief_time() -> String {
-    crate::runtime::DEFAULT_DREAM_BRIEF_TIME.to_string()
-}
-
-impl Default for MemoryConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            store_dir: None,
-            strict_store: true,
-            brief_time: default_memory_brief_time(),
-            dream_llm_eval_judge: false,
-        }
-    }
-}
+#[cfg(test)]
+pub use memory::{
+    DEFAULT_MEMORY_ROUTING_MAX_CANDIDATES, MAX_MEMORY_ROUTING_TIMEOUT_MS,
+    MIN_MEMORY_ROUTING_TIMEOUT_MS,
+};
+pub use memory::{
+    DEFAULT_MEMORY_ROUTING_TIMEOUT_MS, MAX_MEMORY_ROUTING_MAX_CANDIDATES,
+    MIN_MEMORY_ROUTING_MAX_CANDIDATES, MemoryConfig, MemoryRoutingMode,
+};
 
 /// AgentMachine durability configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
