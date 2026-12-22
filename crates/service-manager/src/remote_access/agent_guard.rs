@@ -82,9 +82,9 @@ fn ensure_tracked_input_payload(raw: &[u8]) -> Result<(Vec<u8>, Option<String>),
     if let Some(json_bytes) = raw.strip_prefix(INPUT_V1_MAGIC)
         && let Ok(val) = serde_json::from_slice::<serde_json::Value>(json_bytes)
         && let Some(id) = val.get("submission_id").and_then(|v| v.as_str())
-        && uuid::Uuid::parse_str(id).is_ok()
+        && let Ok(parsed) = uuid::Uuid::parse_str(id)
     {
-        return Ok((raw.to_vec(), Some(id.to_string())));
+        return Ok((raw.to_vec(), Some(parsed.to_string())));
     }
     let text = std::str::from_utf8(raw).map_err(|_| ErrorCode::BadRequest)?;
     if text.trim().is_empty() {
@@ -123,7 +123,7 @@ fn extract_machine_ctl_submission_id(raw: &[u8]) -> Result<Option<String>, Error
         let id = val
             .get("id")
             .and_then(|v| v.as_str())
-            .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+            .and_then(|raw_id| uuid::Uuid::parse_str(raw_id).ok())
             .ok_or(ErrorCode::BadRequest)?;
         return Ok(Some(id.to_string()));
     }
