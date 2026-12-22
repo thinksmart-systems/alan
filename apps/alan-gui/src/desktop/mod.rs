@@ -18,7 +18,7 @@ use nsh_core::prelude::*;
 use nsh_ui_sdk::AgentChoice;
 use std::collections::{HashMap, VecDeque};
 pub(crate) use surface::{bar, render};
-pub(crate) use welcome::{fetch as fetch_catalog, picker as model_picker};
+pub(crate) use welcome::fetch as fetch_catalog;
 
 #[derive(Default, Clone, PartialEq)]
 struct Draft {
@@ -45,6 +45,10 @@ pub(crate) struct Desktop {
 }
 
 impl Desktop {
+    pub(crate) fn active_id(&self) -> Option<Id> {
+        self.board.with(|b| b.active)
+    }
+
     fn measure_tag(self, id: Id, side: usize, width: f32) {
         let width = width.ceil();
         if width > 0.
