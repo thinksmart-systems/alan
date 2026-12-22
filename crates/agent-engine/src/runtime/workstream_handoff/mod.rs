@@ -1,30 +1,13 @@
-//! Cross-workstream handoff coordination over `/mnt/route` (`alan-routefs`).
-//!
-//! Communicates exclusively via the aP protocol (`InProcessTransport`) against
-//! `/mnt/route/send`, `/mnt/route/rules/*`, `/mnt/route/ports/root`,
-//! `/mnt/route/ports/dead-letter`, and `/mnt/route/log`.
-//!
-//! Enforces:
-//! - Typed [`RouteHandoffMessage`] contracts (`reroute_request`,
-//!   `cross_stream_dependency`, `handoff_result`).
-//! - Loop protection (`MAX_HANDOFF_HOPS = 2`, escalating exceeded hops via
-//!   `dead-letter` to Root).
-//! - Zero authority widening or implicit mount inheritance across streams.
+//! Typed client for the routefs handoff ports and audit log.
+//! Delivery records are data. Task dispatch and grant checks belong to the caller.
 
 mod ap_client;
-mod coordinator;
-#[cfg(test)]
-mod tests;
 
 use serde::{Deserialize, Serialize};
 
 pub use ap_client::{
     RouteStreamCursor, ensure_workstream_route_rules, ensure_workstream_route_rules_at,
     read_route_audit_log, read_route_audit_log_at, send_handoff_message, send_handoff_message_at,
-};
-pub use coordinator::{
-    HandoffDispatchPlan, HandoffDisposition, RoutingReceipt, RoutingReceiptKind,
-    WorkstreamAuthorityProfile, WorkstreamHandoffCoordinator, validate_isolated_handoff_mounts,
 };
 
 /// Canonical mount path for `alan-routefs`.
