@@ -10,9 +10,9 @@ use alan_agent_protocol::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ArenaMode, ArenaWorkspaceBackingKind, DEFAULT_ARENA_SUBAGENT_TIMEOUT_SECS,
-    DEFAULT_MAX_EXECUTABLE_ARENA_CONTENDERS, ExecutableArenaError, validate_no_raw_host_path,
-    validate_opaque_workspace_ref,
+    ArenaMode, ArenaProbeDimension, ArenaProbeProfile, ArenaWorkspaceBackingKind,
+    DEFAULT_ARENA_SUBAGENT_TIMEOUT_SECS, DEFAULT_MAX_EXECUTABLE_ARENA_CONTENDERS,
+    ExecutableArenaError, validate_no_raw_host_path, validate_opaque_workspace_ref,
 };
 
 /// Single contender specification inside an `alan-arena` bakeoff request.
@@ -25,6 +25,8 @@ pub struct ArenaContenderRequest {
     pub task: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimension: Option<ArenaProbeDimension>,
 }
 
 /// Independent Verifier specification inside an `alan-arena` bakeoff request.
@@ -68,6 +70,9 @@ pub struct ExecutableArenaRequest {
     pub network_denied: bool,
     #[serde(default = "default_max_contenders")]
     pub max_contenders: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_profile: Option<ArenaProbeProfile>,
+    #[serde(default)]
     pub contenders: Vec<ArenaContenderRequest>,
     #[serde(default)]
     pub verifier: ArenaVerifierRequest,
@@ -88,6 +93,22 @@ const fn default_max_contenders() -> usize {
 }
 
 impl ExecutableArenaRequest {
+    /// Return explicit contenders or materialize default `k = 1` (`inv` vs `dom`)
+    /// contenders when `probe_profile` is set and `contenders` is empty.
+    pub fn effective_contenders(&self) -> Vec<ArenaContenderRequest> {
+        if !self.contenders.is_empty() {
+            return self.contenders.clone();
+        }
+        if let Some(profile) = &self.probe_profile {
+            return profile.build_default_contenders(
+                &self.base_branch_id,
+                &self.problem_statement,
+                &self.acceptance_criteria,
+            );
+        }
+        Vec::new()
+    }
+
     /// Validate request-level bounds before provisioning CoW workspaces or launching contenders.
     pub fn validate(&self) -> Result<(), ExecutableArenaError> {
         if self.problem_statement.trim().is_empty() {
@@ -120,21 +141,25 @@ impl ExecutableArenaRequest {
                 "max_contenders must be between 1 and {DEFAULT_MAX_EXECUTABLE_ARENA_CONTENDERS}"
             )));
         }
-        if self.contenders.len() < 2 {
+        if let Some(profile) = &self.probe_profile {
+            profile.validate(self.max_contenders)?;
+        }
+        let contenders = self.effective_contenders();
+        if contenders.len() < 2 {
             return Err(ExecutableArenaError::InvalidConfiguration(
                 "alan-arena requires at least 2 contenders".to_string(),
             ));
         }
-        if self.contenders.len() > self.max_contenders {
+        if contenders.len() > self.max_contenders {
             return Err(ExecutableArenaError::InvalidConfiguration(format!(
                 "contender count {} exceeds max_contenders {}",
-                self.contenders.len(),
+                contenders.len(),
                 self.max_contenders
             )));
         }
 
         let mut seen_ids = HashSet::new();
-        for contender in &self.contenders {
+        for contender in &contenders {
             validate_branch_slug("candidate_id", &contender.candidate_id)?;
             if !seen_ids.insert(contender.candidate_id.as_str()) {
                 return Err(ExecutableArenaError::InvalidConfiguration(format!(
@@ -397,12 +422,16 @@ pub fn build_verifier_spawn_spec(
     let task = format!(
         "Independent read-only alan-arena verifier (`read_only: true`).\n\
          Inspect candidate diffs, check outcomes, and read-only views, score every candidate \
-         against the acceptance criteria, and return a JSON scorecard with `scores` \
-         (array of {{`candidate`, `score`, `summary`}}), `winner`, and `rationale`.\n\n\
+         against the acceptance criteria relative to base branch `{}`, and return a JSON scorecard \
+         with `scores` (array of {{`candidate`, `score`, `summary`}}), `verdict` \
+         (`select_candidate`, `keep_base`, or `compose_guidance`), `winner` (candidate label/id or \
+         null when `verdict` is `keep_base`), and `rationale`. Return `verdict: \"keep_base\"` \
+         with `winner: null` when no contender improves on the baseline or all contenders fail \
+         deterministic checks.\n\n\
          Problem Statement:\n{}\n\n\
          Acceptance Criteria:\n{}\n\n\
          Candidates:\n{dossier}",
-        request.problem_statement, request.acceptance_criteria
+        request.base_branch_id, request.problem_statement, request.acceptance_criteria
     );
 
     let cwd = verifier_mounts

@@ -13,6 +13,9 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use alan_agent_engine::runtime::executable_arena::{
+    ArenaContrastRecord, ArenaProbeDimension, ArenaProbeProfile, ArenaVerdictKind,
+};
 use alan_agent_engine::tools::SandboxBackendKind;
 use alan_agent_engine::{
     ArenaContenderRequest, ArenaMode, ArenaSpawnFn, ArenaSubagentOutput, ArenaVerifierRequest,
@@ -137,6 +140,7 @@ async fn cow_manager_binds_branchfs_and_executable_arena_end_to_end() {
         why: Some("Verify executable alan-arena end-to-end CoW lifecycle".to_string()),
         network_denied: true,
         max_contenders: 4,
+        probe_profile: None,
         contenders: vec![
             ArenaContenderRequest {
                 candidate_id: "cand-alpha".to_string(),
@@ -144,6 +148,7 @@ async fn cow_manager_binds_branchfs_and_executable_arena_end_to_end() {
                 model: Some("model-a".to_string()),
                 task: "Set val() to 42 in src/lib.rs".to_string(),
                 timeout_secs: Some(60),
+                dimension: None,
             },
             ArenaContenderRequest {
                 candidate_id: "cand-beta".to_string(),
@@ -151,6 +156,7 @@ async fn cow_manager_binds_branchfs_and_executable_arena_end_to_end() {
                 model: Some("model-b".to_string()),
                 task: "Set val() to 99 in src/lib.rs".to_string(),
                 timeout_secs: Some(60),
+                dimension: None,
             },
         ],
         verifier: ArenaVerifierRequest::default(),
@@ -318,7 +324,9 @@ async fn cow_manager_binds_branchfs_and_executable_arena_end_to_end() {
         .unwrap();
 
     assert_eq!(result.mode, ArenaMode::Executable);
-    assert_eq!(result.selected_candidate_id, "cand-alpha");
+    assert_eq!(result.verdict, ArenaVerdictKind::SelectCandidate);
+    assert!(!result.kept_base);
+    assert_eq!(result.selected_candidate_id.as_deref(), Some("cand-alpha"));
     let winner_ws_ref = result.selected_workspace_ref.clone().unwrap();
     assert_eq!(result.purged_losers, vec!["cand-beta".to_string()]);
     assert_eq!(cow_manager.active_count(), 1);
@@ -380,6 +388,79 @@ async fn cow_manager_binds_branchfs_and_executable_arena_end_to_end() {
         "{patch_text}"
     );
     assert!(patch_text.contains("+    42"), "{patch_text}");
+
+    // 4. Contrastive k=1 (INV vs DOM) probe returning KEEP_BASE purges all clones & writes zero patches.
+    let probe_request = ExecutableArenaRequest {
+        mode: ArenaMode::Executable,
+        problem_statement: "Keep base when contenders regress val()".to_string(),
+        acceptance_criteria: "Must improve on baseline without breaking checks".to_string(),
+        source_grant: Some(source_grant.id.clone()),
+        base_branch_id: "base".to_string(),
+        workstream: Some("probe-keep-base".to_string()),
+        rollout_ref: Some("rollout-e2e-keep-base".to_string()),
+        why: Some("Verify KEEP_BASE purges all CoW clones".to_string()),
+        network_denied: true,
+        max_contenders: 4,
+        probe_profile: Some(
+            ArenaProbeProfile::default_k1().with_baseline_summary("Baseline val() returns 1"),
+        ),
+        contenders: Vec::new(),
+        verifier: ArenaVerifierRequest::default(),
+        read_only_mounts: Vec::new(),
+    };
+    let keep_base_spawn: ArenaSpawnFn = Arc::new(|spec, _cancel| {
+        Box::pin(async move {
+            let role = match &spec.target {
+                alan_agent_protocol::SpawnTarget::AdHocSubagent { role } => role.as_str(),
+                _ => "",
+            };
+            if role == "arena-verifier" {
+                Ok(
+                    ArenaSubagentOutput::completed("keep_base").with_structured_output(json!({
+                        "scores": [
+                            {"candidate": "Contender A", "score": 0.2, "summary": "regressed"},
+                            {"candidate": "Contender B", "score": 0.3, "summary": "incomplete"}
+                        ],
+                        "verdict": "keep_base",
+                        "winner": null,
+                        "rationale": "Neither INV nor DOM beat base; keep base."
+                    })),
+                )
+            } else {
+                Ok(ArenaSubagentOutput::completed(format!(
+                    "probe output from {role}"
+                )))
+            }
+        })
+    });
+    let probe_res = coordinator
+        .run_bakeoff(&probe_request, keep_base_spawn, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(probe_res.verdict, ArenaVerdictKind::KeepBase);
+    assert!(probe_res.kept_base);
+    assert!(probe_res.selected_candidate_id.is_none());
+    assert_eq!(probe_res.purged_losers, vec!["probe-inv", "probe-dom"]);
+    assert_eq!(cow_manager.active_count(), 0);
+    assert_eq!(coordinator.exit_registry().pending_count(), 0);
+    assert!(branch_client.read_branch("probe-inv").await.is_err());
+    assert!(branch_client.read_branch("probe-dom").await.is_err());
+    let contrast = probe_res.contrast_record.as_ref().unwrap();
+    assert_eq!(
+        contrast.contenders[0].dimension,
+        Some(ArenaProbeDimension::Inv)
+    );
+    assert_eq!(
+        contrast.contenders[1].dimension,
+        Some(ArenaProbeDimension::Dom)
+    );
+    let evidence_text = contrast.to_rollout_evidence_text().unwrap();
+    assert!(!contains_raw_host_path(&evidence_text));
+    assert!(!evidence_text.contains(&repo_str));
+    assert_eq!(
+        ArenaContrastRecord::extract_from_rollout_text(&evidence_text),
+        vec![contrast.clone()]
+    );
 }
 
 #[tokio::test]
