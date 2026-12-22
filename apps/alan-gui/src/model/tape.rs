@@ -33,7 +33,41 @@ pub struct ActionReceipt {
     pub status: String,
     pub title: String,
     pub command: Option<String>,
+    pub diff_stats: Option<(usize, usize)>,
     pub in_current_turn: bool,
+}
+
+fn parse_action_diff_stats(parsed: &Value) -> Option<(usize, usize)> {
+    use alan_agent_protocol::{DiffLine, ToolResultPresentation};
+    if let Some(pres) = parsed.get("presentation")
+        && let Ok(ToolResultPresentation::Diff { hunks, .. }) =
+            serde_json::from_value::<ToolResultPresentation>(pres.clone())
+    {
+        let (mut a, mut r) = (0usize, 0usize);
+        for hunk in hunks {
+            for line in hunk.lines {
+                match line {
+                    DiffLine::Added { .. } => a += 1,
+                    DiffLine::Removed { .. } => r += 1,
+                    DiffLine::Context { .. } => {}
+                }
+            }
+        }
+        return (a > 0 || r > 0).then_some((a, r));
+    }
+    let diff = parsed
+        .get("diff")
+        .or_else(|| parsed.get("patch"))
+        .and_then(Value::as_str)?;
+    let (mut a, mut r) = (0usize, 0usize);
+    for line in diff.lines() {
+        if line.starts_with('+') && !line.starts_with("+++") {
+            a += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            r += 1;
+        }
+    }
+    (a > 0 || r > 0).then_some((a, r))
 }
 
 impl ActionReceipt {
@@ -78,12 +112,14 @@ impl ActionReceipt {
         } else {
             status
         };
+        let diff_stats = parsed.as_ref().and_then(parse_action_diff_stats);
         Self {
             id: id.to_string(),
             name: trimmed_name,
             status: status.to_string(),
             title,
             command,
+            diff_stats,
             in_current_turn: true,
         }
     }
@@ -98,6 +134,13 @@ impl ActionReceipt {
 
     pub fn running(&self) -> bool {
         self.status == "running"
+    }
+
+    pub fn failed(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "failed" | "error" | "denied" | "rejected"
+        )
     }
 
     pub fn glyph(&self) -> &'static str {

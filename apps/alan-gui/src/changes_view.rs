@@ -6,7 +6,7 @@ use crate::components::*;
 use crate::model::{
     BranchInfo, ChangedFile, IsolationBacking, content_hash, is_passing_branch_check,
 };
-use crate::state::{Link, Store};
+use crate::state::{Link, Store, compact_path};
 use nsh_core::prelude::*;
 
 pub fn backing_display(backing: Option<IsolationBacking>) -> (&'static str, bool) {
@@ -205,7 +205,12 @@ fn branch_card(store: Store, id: u64, branch: BranchInfo) -> View {
         head_row = head_row.child(caption(format!("base: {base}")));
     }
     if let Some(ws_ref) = branch.workspace_ref.clone() {
-        head_row = head_row.child(path(ws_ref));
+        let display_ref = compact_path(&ws_ref, 40);
+        let mut ref_view = path(display_ref);
+        if ws_ref.chars().count() > 40 {
+            ref_view = ref_view.tooltip(crate::desktop::hint(ws_ref));
+        }
+        head_row = head_row.child(ref_view);
     }
     head_row = head_row.child(view().flex_1());
 
@@ -267,7 +272,10 @@ fn branch_card(store: Store, id: u64, branch: BranchInfo) -> View {
                     .gap(px(8.0))
                     .pb(px(4.0))
                     .child(caption(move || {
-                        format!("Focused file: {}", store.diff_file(id).unwrap_or_default())
+                        format!(
+                            "Focused file: {}",
+                            compact_path(&store.diff_file(id).unwrap_or_default(), 48)
+                        )
                     }))
                     .child(view().flex_1())
                     .child(button_sized(
@@ -313,6 +321,13 @@ fn changed_file_row(store: Store, id: u64, file: ChangedFile) -> View {
     let file_path = file.path.clone();
     let match_path = file.path.clone();
     let click_path = file.path.clone();
+    let full_path = file.path.clone();
+    let display_path = compact_path(&file.path, 56);
+    let truncated = display_path != file.path;
+    let mut path_text = mono(display_path).min_w(px(0.)).truncate();
+    if truncated {
+        path_text = path_text.tooltip(crate::desktop::hint(full_path));
+    }
     row()
         .gap(px(8.0))
         .px(px(6.0))
@@ -346,7 +361,7 @@ fn changed_file_row(store: Store, id: u64, file: ChangedFile) -> View {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(badge_color),
         )
-        .child(mono(file.path))
+        .child(path_text)
 }
 
 fn diff_line_row(line: String) -> View {

@@ -488,19 +488,30 @@ async fn read_text_or_json(client: &RootAgentClient, rel: &str) -> Value {
 }
 
 async fn handle_get_state(ctx: &RpcContext, payload: Value) -> Result<Value> {
-    let params: TargetOnlyParams = serde_json::from_value(payload)?;
+    let params: GetStateParams = serde_json::from_value(payload)?;
     let client = ctx.client(params.target.as_deref())?;
     let status = String::from_utf8(client.read_file("machine/status").await?)
         .context("machine/status is not valid UTF-8")?
         .trim()
         .to_string();
+    let mut models = read_text_or_json(&client, "machine/ui/models").await;
+    if !params.include_catalog
+        && let Some(obj) = models.as_object_mut()
+        && let Some(catalog) = obj.remove("catalog")
+    {
+        let catalog_count = catalog
+            .get("models")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        obj.insert("catalog_count".to_string(), json!(catalog_count));
+    }
     Ok(json!({
         "target": client.agent_path(),
         "status": status,
         "activity": read_text_or_json(&client, "machine/ui/activity").await,
         "queue": read_text_or_json(&client, "machine/ui/queue").await,
         "usage": read_text_or_json(&client, "machine/ui/usage").await,
-        "models": read_text_or_json(&client, "machine/ui/models").await,
+        "models": models,
         "plan": read_text_or_json(&client, "machine/ui/plan").await,
         "budget": read_text_or_json(&client, "machine/ui/budget").await,
     }))

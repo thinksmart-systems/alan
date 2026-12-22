@@ -79,6 +79,37 @@ impl RuntimeSubmissionQueues {
         Ok(disposition)
     }
 
+    /// Handle an incoming submission while a deferred housekeeping action is running.
+    /// Returns `(requeue_deferred, invalidate_settlement)`.
+    pub(super) async fn handle_during_deferred(
+        &mut self,
+        incoming: Submission,
+        files: &NamespaceAgentFiles,
+        cancel: &CancellationToken,
+    ) -> (bool, bool) {
+        use alan_agent_protocol::Op;
+        if matches!(
+            incoming.op,
+            Op::SelectProjectDirectory { .. }
+                | Op::ResetSession
+                | Op::SetTrustPosture { .. }
+                | Op::ContinueQueue
+                | Op::DiscardQueue
+        ) {
+            // Early AgentSettled is already published; preempt deferred housekeeping
+            // instead of rejecting settled-only controls.
+            let requeue = !matches!(incoming.op, Op::ResetSession);
+            cancel.cancel();
+            self.push_outer_submission(incoming);
+            return (requeue, true);
+        }
+        if self.handle_control(&incoming, files, Some(cancel)).await {
+            return (false, true);
+        }
+        let requeue = self.admit_during_deferred(incoming, cancel).await;
+        (requeue, true)
+    }
+
     /// Fresh deferred-observer intake must be admitted before it becomes queued work.
     /// Duplicate delivery neither preempts promotion nor changes the original capture.
     pub(super) async fn admit_during_deferred(

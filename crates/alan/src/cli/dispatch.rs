@@ -171,6 +171,12 @@ pub enum BareRunMode {
 pub enum HostAction {
     /// Run a headless foreground Alan OS Host until stdin EOF or termination signal
     Serve(host_serve::HostServeArgs),
+    /// List live attachable Alan instances on this machine
+    List {
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Report the instance selected by ALAN_INSTANCE_RUNTIME_DIR
     Status {
         /// Emit structured JSON
@@ -690,6 +696,7 @@ pub async fn dispatch_subcommand(command: Commands) -> Result<Option<LegacyState
 async fn dispatch_host(action: HostAction) -> Result<Option<LegacyStateAction>> {
     match action {
         HostAction::Serve(args) => host_serve::run(args).await?,
+        HostAction::List { json } => host::list_live_instances(json)?,
         HostAction::Status { json } => {
             let paths = host::explicit_instance_paths()?;
             let status = paths

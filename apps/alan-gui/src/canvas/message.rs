@@ -10,7 +10,15 @@ fn author(label: &'static str, color: fn() -> Hsla) -> Text {
 pub(super) fn reply(content: impl Fn() -> String + 'static, streaming: bool) -> View {
     column().gap(px(2.)).px(px(13.)).child(
         text_view()
-            .markdown(move || Some(SharedString::from(content())))
+            .markdown(move || {
+                let raw = content();
+                let rendered = if streaming {
+                    sanitize_streaming_markdown(&raw)
+                } else {
+                    raw
+                };
+                Some(SharedString::from(rendered))
+            })
             .text_size(px(ts::READING))
             .line_height(px(21.))
             .options(MarkdownOptions {
@@ -19,6 +27,183 @@ pub(super) fn reply(content: impl Fn() -> String + 'static, streaming: bool) -> 
             })
             .selectable(true),
     )
+}
+
+/// Strips incomplete trailing markdown markers so streaming output does not
+/// flash raw syntax tokens (`**`, `` ` ``, `~~`, unclosed code fences) mid-token.
+pub(crate) fn sanitize_streaming_markdown(raw: &str) -> String {
+    let mut out = raw.to_string();
+    let fence_count = out
+        .lines()
+        .filter(|line| line.trim_start().starts_with("```"))
+        .count();
+    if fence_count % 2 == 1 {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("```");
+        return out;
+    }
+
+    // Trim dangling trailing inline delimiter prefixes at the very end of the stream.
+    let trimmed_end = out.trim_end_matches([' ', '\t']);
+    for marker in ["***", "**", "~~", "__", "`", "*", "_"] {
+        if let Some(prefix) = trimmed_end.strip_suffix(marker) {
+            let prev = prefix.chars().last();
+            if prev.is_none() || prev.is_some_and(char::is_whitespace) {
+                return prefix.to_string();
+            }
+        }
+    }
+    out
+}
+
+fn phase_mark(phase: crate::activity::AgentPhase) -> View {
+    use crate::activity::AgentPhase;
+    let color = move || match phase {
+        AgentPhase::Error => ink::danger(),
+        AgentPhase::Waiting => ink::muted(),
+        _ => ink::text(),
+    };
+    // Monochrome geometric mark aligned with reading text (Kubai 031).
+    let path = match phase {
+        AgentPhase::Thinking => "M12 4a8 8 0 1 0 8 8",
+        AgentPhase::Working => {
+            "M12 3v4M12 17v4M4.2 7.5l3.5 2M16.3 14.5l3.5 2M19.8 7.5l-3.5 2M7.7 14.5l-3.5 2"
+        }
+        AgentPhase::Waiting => "M9 6v12M15 6v12",
+        AgentPhase::Done => "M5 13l4 4L19 7",
+        AgentPhase::Error => "M6 6l12 12M18 6l-12 12",
+    };
+    view().flex_shrink_0().child(
+        canvas(move || {
+            Painter::new()
+                .scale(0.58, 0.58)
+                .stroke_color(color())
+                .line_width(1.9)
+                .stroke_svg(path)
+        })
+        .w(px(14.))
+        .h(px(14.)),
+    )
+}
+
+/// Single minimal live status row at the bottom of the active turn (Kubai 031).
+pub(super) fn turn_status_line(store: Store) -> View {
+    use crate::activity::AgentPhase;
+    let status = computed(move || {
+        let has_live = store.focused_has_live();
+        store
+            .with_focused(|i| {
+                let phase = i.agent_phase(has_live)?;
+                if !phase.is_active() && phase != AgentPhase::Error {
+                    return None;
+                }
+                let snap = &i.snap;
+                let running_actions: Vec<&ActionReceipt> =
+                    snap.actions.iter().filter(|a| a.running()).collect();
+                let detail = match phase {
+                    AgentPhase::Working => {
+                        if running_actions.len() > 1 {
+                            Some(format!("Running {} tools", running_actions.len()))
+                        } else {
+                            running_actions.first().map(|a| preview(&a.title, 48))
+                        }
+                    }
+                    AgentPhase::Thinking => {
+                        if i.link != Link::Live || !i.snap_current() {
+                            Some("Connecting…".into())
+                        } else if has_live {
+                            Some("Responding…".into())
+                        } else {
+                            None
+                        }
+                    }
+                    AgentPhase::Waiting => {
+                        if !snap.requests.is_empty() {
+                            Some("Waiting for your decision".into())
+                        } else if snap.queue.paused {
+                            Some("Queue paused".into())
+                        } else {
+                            Some("Paused".into())
+                        }
+                    }
+                    AgentPhase::Error => snap
+                        .notice
+                        .as_ref()
+                        .filter(|n| n.is_error)
+                        .map(|n| preview(&n.message, 56))
+                        .or_else(|| {
+                            snap.actions
+                                .iter()
+                                .rev()
+                                .find(|a| a.in_current_turn && a.failed())
+                                .map(|a| format!("{} failed", preview(&a.title, 44)))
+                        })
+                        .or_else(|| match &i.link {
+                            Link::Lost(_) => Some("Disconnected".into()),
+                            _ => None,
+                        }),
+                    AgentPhase::Done => None,
+                };
+                Some((phase, detail, snap.telemetry.elapsed_ms))
+            })
+            .flatten()
+    });
+    view().child(when(
+        move || status.with(Option::is_some),
+        move || {
+            let phase = move || {
+                status
+                    .with(|s| s.as_ref().map(|(phase, _, _)| *phase))
+                    .unwrap_or(AgentPhase::Thinking)
+            };
+            let is_error = move || phase() == AgentPhase::Error;
+            let text_label = move || {
+                status
+                    .with(|s| {
+                        s.as_ref().map(|(phase, detail, _)| match detail {
+                            Some(detail) if !detail.is_empty() => {
+                                format!("{} · {detail}", phase.label())
+                            }
+                            _ => phase.label().to_string(),
+                        })
+                    })
+                    .unwrap_or_default()
+            };
+            let elapsed = move || {
+                status
+                    .with(|s| s.as_ref().and_then(|(_, _, ms)| *ms).map(compact_ms))
+                    .unwrap_or_default()
+            };
+            row()
+                .px(px(13.))
+                .py(px(4.))
+                .gap(px(8.))
+                .items_center()
+                .child(each(
+                    move || vec![phase()],
+                    |p: &AgentPhase| *p,
+                    |p, _| phase_mark(p.get()),
+                ))
+                .child(
+                    small(text_label)
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_color(move || {
+                            if is_error() {
+                                ink::danger()
+                            } else {
+                                ink::muted()
+                            }
+                        }),
+                )
+                .child(when(
+                    move || !elapsed().is_empty(),
+                    move || mono_small(elapsed).text_color(ink::faint),
+                ))
+        },
+    ))
 }
 
 fn prompt(text: String, command: bool) -> Text {
@@ -238,6 +423,25 @@ mod tests {
         assert_eq!(
             result_location("/home/mnt/a.rs:1 /mnt/./a:1 /mnt/a:1:abc"),
             None
+        );
+    }
+
+    #[test]
+    fn sanitize_streaming_markdown_hides_dangling_markers_and_closes_open_fences() {
+        assert_eq!(sanitize_streaming_markdown("Checking **"), "Checking ");
+        assert_eq!(sanitize_streaming_markdown("Use `"), "Use ");
+        assert_eq!(sanitize_streaming_markdown("Strike ~~"), "Strike ");
+        assert_eq!(
+            sanitize_streaming_markdown("Complete **bold** text."),
+            "Complete **bold** text."
+        );
+        assert_eq!(
+            sanitize_streaming_markdown("```rust\nlet x = 1;"),
+            "```rust\nlet x = 1;\n```"
+        );
+        assert_eq!(
+            sanitize_streaming_markdown("```rust\nlet x = 1;\n```"),
+            "```rust\nlet x = 1;\n```"
         );
     }
 }

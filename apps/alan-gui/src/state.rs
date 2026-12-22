@@ -737,7 +737,7 @@ mod actions;
 mod helpers;
 mod lifecycle;
 use helpers::*;
-pub use helpers::{collect_attention, preview, primary_instance_for_dir, same_dir};
+pub use helpers::{collect_attention, compact_path, preview, primary_instance_for_dir, same_dir};
 
 #[cfg(test)]
 mod tests;

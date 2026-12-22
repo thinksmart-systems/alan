@@ -1,4 +1,4 @@
-//! Concurrent execution of contiguous `spawn_subagent` and `invoke_delegated_skill` calls.
+//! Concurrent execution of contiguous `spawn_subagent` calls.
 //!
 //! Launches all prepared child Agent Processes concurrently through [`tokio::task::JoinSet`] while
 //! publishing AgentFS `actions/<id>` records, `Event` emissions, and Machine tape results strictly
@@ -17,8 +17,7 @@ use crate::runtime::async_workstreams::default_async_child_launch_fn;
 use crate::runtime::subagent_tool::{
     ExecutedChildSlot, ExecutedSlotOutcome, SlotExecutionError, SubagentSpawnFn,
     commit_executed_slot, default_subagent_spawn_fn, execute_prepared_slot_with_async,
-    finalize_action_record, finalize_uncommitted_slot, prepare_delegated_skill_slot,
-    prepare_subagent_slot,
+    finalize_action_record, finalize_uncommitted_slot, prepare_subagent_slot,
 };
 use crate::runtime::virtual_tool::VirtualToolOutcome;
 
@@ -32,10 +31,10 @@ pub(super) enum ParallelSubagentBatchOutcome {
 }
 
 fn is_parallel_subagent_tool_name(name: &str) -> bool {
-    matches!(name, "spawn_subagent" | "invoke_delegated_skill")
+    name == "spawn_subagent"
 }
 
-/// Execute a contiguous run of 2+ `spawn_subagent` / `invoke_delegated_skill` calls concurrently.
+/// Execute a contiguous run of 2+ `spawn_subagent` calls concurrently.
 pub(super) async fn try_run_parallel_subagent_prefix<E, F>(
     loop_guard: &mut ToolLoopGuard,
     state: &mut RuntimeLoopState,
@@ -139,23 +138,14 @@ where
                 audit: None,
             })
             .await;
-            let slot = match call.name.as_str() {
-                "spawn_subagent" => {
-                    prepare_subagent_slot(
-                        &mut runtime,
-                        subagent_enabled,
-                        slot_idx,
-                        call,
-                        &call.arguments,
-                    )
-                    .await?
-                }
-                "invoke_delegated_skill" => {
-                    prepare_delegated_skill_slot(&mut runtime, slot_idx, call, &call.arguments)
-                        .await?
-                }
-                other => unreachable!("unexpected parallel subagent tool name: {other}"),
-            };
+            let slot = prepare_subagent_slot(
+                &mut runtime,
+                subagent_enabled,
+                slot_idx,
+                call,
+                &call.arguments,
+            )
+            .await?;
             prepared.push(slot);
         }
     }
@@ -286,7 +276,7 @@ mod tests {
             delegated_child_run::{ChildRuntimeResult, ChildRuntimeStatus},
             prompt_cache::PromptAssemblyCache,
         },
-        skills::{ResolvedCapabilityView, ScopedPackageDir, SkillHostCapabilities, SkillScope},
+        skills::SkillHostCapabilities,
         tools::ToolRegistry,
     };
     use alan_agent_protocol::SpawnTarget;
@@ -300,7 +290,7 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
     use std::time::Duration;
-    use tempfile::TempDir;
+
     use tokio::sync::Barrier;
 
     fn test_state_with_capabilities(delegated: bool) -> (RuntimeLoopState, InProcessTransport) {
@@ -533,95 +523,6 @@ mod tests {
             String::from_utf8(shell.cat("/agent/1/actions/a0/result").await.unwrap()).unwrap();
         assert!(result_1.contains("researcher · pid "));
         assert!(result_1.contains("completed"));
-    }
-
-    #[tokio::test]
-    async fn parallel_mixed_subagent_and_delegated_skill_runs_concurrently() {
-        let temp = TempDir::new().unwrap();
-        let pkg_store = temp.path().join("packages");
-        let skill_dir = pkg_store.join("repo-review");
-        let target_dir = skill_dir.join("agents/reviewer");
-        std::fs::create_dir_all(&target_dir).unwrap();
-        std::fs::write(
-            skill_dir.join("SKILL.md"),
-            "---\nname: Repo Review\ndescription: Review repository changes\n---\n\n# Instructions\nUse this skill when asked.\n",
-        )
-        .unwrap();
-        std::fs::write(
-            target_dir.join("agent.toml"),
-            "openai_responses_model = \"gpt-5.4\"\n",
-        )
-        .unwrap();
-
-        let view = ResolvedCapabilityView::from_package_dirs(vec![ScopedPackageDir {
-            path: pkg_store,
-            scope: SkillScope::Installed,
-        }]);
-        let (mut state, _) = test_state_with_capabilities(true);
-        state.prompt_cache = PromptAssemblyCache::with_fixed_capability_view(
-            view,
-            Vec::new(),
-            SkillHostCapabilities::default()
-                .with_runtime_defaults()
-                .with_delegated_skill_invocation(),
-        );
-
-        let barrier = Arc::new(Barrier::new(2));
-        let spawn_fn: SubagentSpawnFn = Arc::new({
-            let barrier = barrier.clone();
-            move |_runtime, spec, _cancel, _resume, _tracker| {
-                let barrier = barrier.clone();
-                Box::pin(async move {
-                    tokio::time::timeout(Duration::from_secs(2), barrier.wait())
-                        .await
-                        .expect("mixed batch must reach barrier concurrently");
-                    let label = match spec.target {
-                        SpawnTarget::AdHocSubagent { role } => role,
-                        SpawnTarget::PackageChildAgent { export_name, .. } => export_name,
-                        other => format!("{other:?}"),
-                    };
-                    Ok(completed_mock_child(20, &label, "ok"))
-                })
-            }
-        });
-
-        let tool_calls = vec![
-            NormalizedToolCall {
-                id: "mixed-0".to_string(),
-                name: "spawn_subagent".to_string(),
-                arguments: json!({"role": "scout", "task": "Scan deps"}),
-            },
-            NormalizedToolCall {
-                id: "mixed-1".to_string(),
-                name: "invoke_delegated_skill".to_string(),
-                arguments: json!({"skill_id": "repo-review", "target": "reviewer", "task": "Review changes"}),
-            },
-        ];
-
-        let cancel = CancellationToken::new();
-        let mut loop_guard = ToolLoopGuard::new(Some(4), 16);
-        let outcome = try_run_parallel_subagent_prefix_with_spawn(
-            &mut loop_guard,
-            &mut state,
-            &tool_calls,
-            0,
-            ToolOrchestratorInputs {
-                explicit_command: false,
-                cancel: &cancel,
-                steering_broker: None,
-            },
-            &mut |_| async {},
-            spawn_fn,
-        )
-        .await
-        .unwrap();
-
-        assert!(matches!(
-            outcome,
-            Some(ParallelSubagentBatchOutcome::Continue { next_idx: 2, .. })
-        ));
-        assert!(state.machine.tool_payload_by_call_id("mixed-0").is_some());
-        assert!(state.machine.tool_payload_by_call_id("mixed-1").is_some());
     }
 
     #[tokio::test]

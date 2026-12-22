@@ -694,6 +694,15 @@ pub(crate) struct SetTrustPostureParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct GetStateParams {
+    #[serde(default)]
+    pub(crate) target: Option<String>,
+    #[serde(default)]
+    pub(crate) include_catalog: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct GetTapeParams {
     #[serde(default)]
     pub(crate) since_offset: Option<u64>,

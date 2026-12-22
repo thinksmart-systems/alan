@@ -162,12 +162,13 @@ impl RuntimeSubmissionQueues {
     pub(super) async fn read_ready_namespace_submissions(
         &mut self,
         namespace_control: &NamespaceAgentFiles,
-    ) -> Vec<anyhow::Result<Submission>> {
+    ) -> (Vec<anyhow::Result<Submission>>, bool) {
         let ready = match namespace_control.read_ready_runtime_events().await {
             Ok(ready) => ready,
-            Err(error) => return vec![Err(error)],
+            Err(error) => return (vec![Err(error)], false),
         };
         let mut out = Vec::with_capacity(ready.len());
+        let mut published_immediate_failure = false;
         for event in ready {
             match event {
                 Ok(RuntimeControlEvent::Submission(incoming, corr)) => {
@@ -178,11 +179,12 @@ impl RuntimeSubmissionQueues {
                 }
                 Ok(RuntimeControlEvent::ImmediateControlFailure(ui_event)) => {
                     emit_immediate_control_failure(namespace_control, ui_event).await;
+                    published_immediate_failure = true;
                 }
                 Err(err) => out.push(Err(err)),
             }
         }
-        out
+        (out, published_immediate_failure)
     }
     pub(super) fn register_ctl_correlation(
         &mut self,
@@ -287,17 +289,16 @@ pub(super) fn is_runtime_quiescent(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     !queue.paused
-        && queue.pending.is_empty()
+        && !queue
+            .pending
+            .iter()
+            .any(|item| !matches!(item, QueuedRuntimeItem::Deferred(_)))
         && queue.active_submission_ids.is_empty()
         && queue.inband.is_empty()
         && queue.buffered_inband_submissions.is_empty()
         && queue.queued_next_turn_inputs.is_empty()
         && queue.pending_binding_rejections.is_empty()
         && queue.queue_uncertain_ids.is_empty()
-        && !queue
-            .pending
-            .iter()
-            .any(|item| matches!(item, QueuedRuntimeItem::Deferred(_)))
 }
 
 /// Before the first turn, a posture change alone must not complete a child.

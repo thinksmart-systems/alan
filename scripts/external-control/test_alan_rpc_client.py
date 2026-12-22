@@ -135,6 +135,49 @@ class AlanRpcClientTest(unittest.TestCase):
             self.assertEqual(code, 0)
             proc.stdin.close.assert_called_once()
 
+    def test_start_posture_and_trust_flags(self) -> None:
+        cases = [
+            ({}, ["echo", "rpc"]),
+            ({"posture": "governed"}, ["echo", "rpc"]),
+            ({"smart": True}, ["echo", "rpc", "--smart"]),
+            ({"posture": "confined-smart"}, ["echo", "rpc", "--smart"]),
+            ({"posture": "confined-smart", "smart": True}, ["echo", "rpc", "--smart"]),
+            ({"trust": True}, ["echo", "rpc", "--trust"]),
+            ({"posture": "confined-trusted"}, ["echo", "rpc", "--trust"]),
+            ({"posture": "confined-trusted", "trust": True}, ["echo", "rpc", "--trust"]),
+        ]
+        for start_kwargs, expected_cmd in cases:
+            with self.subTest(start_kwargs=start_kwargs):
+                client = AlanRpcClient(alan_bin="echo")
+                with unittest.mock.patch("subprocess.Popen") as popen_mock:
+                    proc = unittest.mock.MagicMock()
+                    proc.stdout.read.return_value = b""
+                    proc.stderr.read.return_value = b""
+                    proc.stdin.closed = False
+                    proc.wait.return_value = 0
+                    popen_mock.return_value = proc
+
+                    client.start(**start_kwargs)
+                    args, _ = popen_mock.call_args
+                    self.assertEqual(args[0], expected_cmd)
+                    client.close()
+
+    def test_start_rejects_conflicting_or_invalid_posture(self) -> None:
+        bad_cases = [
+            {"smart": True, "trust": True},
+            {"posture": "governed", "smart": True},
+            {"posture": "governed", "trust": True},
+            {"posture": "confined-smart", "trust": True},
+            {"posture": "confined-trusted", "smart": True},
+            {"posture": "unsafe-host-account"},
+            {"posture": "unknown"},
+        ]
+        for start_kwargs in bad_cases:
+            with self.subTest(start_kwargs=start_kwargs):
+                client = AlanRpcClient(alan_bin="echo")
+                with self.assertRaises(ValueError):
+                    client.start(**start_kwargs)
+
     def test_large_stderr_output_does_not_deadlock(self) -> None:
         with self._mock_client().start() as client:
             resp = client.request("noisy_stderr", timeout=5.0)

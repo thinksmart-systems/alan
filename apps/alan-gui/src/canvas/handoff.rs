@@ -134,23 +134,38 @@ pub(super) fn actions(store: Store) -> View {
                             });
                         })))
                         .child(when(is_open, move || {
-                            let mut inner = column().gap(px(4.0));
+                            let mut inner = column().gap(px(3.0)).pl(px(13.)).py(px(2.));
                             for a in &items_for_list {
-                                let glyph = a.glyph();
-                                inner = inner.child(
-                                    row()
-                                        .gap(px(8.0))
-                                        .child(
-                                            mono_small(format!("{glyph} {}", a.title)).truncate(),
-                                        )
-                                        .child(view().flex_1())
-                                        .child(caption(a.status.clone())),
+                                let failed = a.failed();
+                                let mut step = row().gap(px(8.0)).items_center().child(
+                                    small(a.title.clone())
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .text_color(if failed { ink::danger } else { ink::muted }),
                                 );
+                                if let Some((added, removed)) = a.diff_stats {
+                                    if added > 0 {
+                                        step = step.child(
+                                            mono_small(format!("+{added}")).text_color(ink::run),
+                                        );
+                                    }
+                                    if removed > 0 {
+                                        step = step.child(
+                                            mono_small(format!("−{removed}"))
+                                                .text_color(ink::danger),
+                                        );
+                                    }
+                                }
+                                step = step.child(view().flex_1()).child(
+                                    caption(a.status.clone()).text_color(if failed {
+                                        ink::danger
+                                    } else {
+                                        ink::faint
+                                    }),
+                                );
+                                inner = inner.child(step);
                             }
-                            let box_view = card()
-                                .p(px(10.0))
-                                .child(tactile::stagger_content(inner, 60.0, 120.0));
-                            tactile::reveal(box_view, 0.0, -6.0, None, tactile::EXPAND_MS, true)
+                            tactile::reveal(inner, 0.0, -4.0, None, tactile::EXPAND_MS, true)
                         }))
                 },
             ))
@@ -346,10 +361,15 @@ pub(super) fn handoff_receipt(store: Store) -> View {
                 } = item.get();
                 let commands_open = signal(false);
 
-                let (status_led_color, status_label) = match activity {
-                    Activity::Paused => (ink::wait(), "Paused"),
-                    _ => (ink::run(), "Turn idle"),
+                let phase = match activity {
+                    Activity::Paused => crate::activity::AgentPhase::Waiting,
+                    _ => crate::activity::AgentPhase::Done,
                 };
+                let status_led_color = match phase {
+                    crate::activity::AgentPhase::Waiting => ink::wait(),
+                    _ => ink::run(),
+                };
+                let status_label = phase.label();
 
                 let summary = branch.as_ref().map_or("No confirmed delivery", |b| {
                     b.summary.as_deref().unwrap_or("Selected changes")

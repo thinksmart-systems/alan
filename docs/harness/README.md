@@ -148,6 +148,31 @@ to guarantee uniqueness. The cache counterexample remains a model risk.
 
 ## Local compaction experiments
 
+- [Endurance](../../scripts/harness/endurance.py) extends the engineering
+  runner below. Use `python3 -B scripts/harness/endurance.py BINARY OUT --arm
+  native` for thirteen turns, two user corrections, a reload of the Agent
+  Machine from its rollout after turn seven and a final delivery file. The
+  three Python targets use independent historical snapshots. Native mode adds
+  distinct historical reads up to 73% of the estimated million-token window.
+  Adjacent slices of a single file become text reads up to 12,000 characters
+  each. The runtime sanitizes these before summarization. The paired arms
+  `full`, `compact`, `prefix` all replay the same 40 structured excerpts
+  per boundary and the same `--seed`. These arms run without a reload to keep
+  the full baseline free of durable tool-output truncation. The latter two
+  lower only the elective trigger to 2.5%, with prefix reuse enabled for
+  `prefix`. Keep native results
+  separate. Live runs require a key on stdin and explicit per-run
+  `--live --limits CALLS INPUT OUTPUT`. Include the catalog lookup and reserve
+  the entire allocation for an interrupted process without a complete trace.
+  Use [endurance_grade.py](../../scripts/harness/endurance_grade.py) with one
+  directory or a complete paired set. Offline replies only test the harness.
+  Strict compressed trials require eleven consecutive installed and re-read
+  checkpoints before delivery. The grader checks file scope, the ticket and
+  current lane, independent milestone tests and the final manifest.
+  Provider-reported USD is separate from the estimate based on the
+  [Command Code rates](https://commandcode.ai/docs/resources/pricing-limits).
+  Neither measures subscription cash flow.
+
 - [Engineering replay](../../scripts/harness/engineering.py) exercises four
   turns on a pinned pre-fix Alan file. Build with `cargo test --locked -p
   alan-agent-engine --lib --no-run`. Run `python3 -B scripts/harness/engineering.py

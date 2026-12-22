@@ -121,7 +121,26 @@ impl RuntimeSubmissionQueues {
             .outer_queue
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if queue.paused || !self.pending_directory_actions.is_empty() {
+        if queue.paused {
+            // Boundary recovery controls queued during deferred housekeeping must
+            // still execute even while ordinary work is paused.
+            let idx = queue.pending.iter().position(|item| {
+                matches!(
+                    item,
+                    QueuedRuntimeItem::Submission(sub)
+                        if matches!(
+                            sub.op,
+                            alan_agent_protocol::Op::ContinueQueue
+                                | alan_agent_protocol::Op::DiscardQueue
+                                | alan_agent_protocol::Op::ResetSession
+                                | alan_agent_protocol::Op::SelectProjectDirectory { .. }
+                                | alan_agent_protocol::Op::SetTrustPosture { .. }
+                        )
+                )
+            })?;
+            return queue.pending.remove(idx);
+        }
+        if !self.pending_directory_actions.is_empty() {
             None
         } else {
             queue.pending.pop_front()
@@ -761,7 +780,8 @@ fn spawn_with_prepared_runtime_environment(
                                     }
                                 }
                                 _ = tokio::time::sleep(NAMESPACE_PENDING_RESPONSE_POLL_INTERVAL) => {
-                                    for event in queues.read_ready_namespace_submissions(&namespace_control).await {
+                                    let (events, _) = queues.read_ready_namespace_submissions(&namespace_control).await;
+                                    for event in events {
                                         match event {
                                             Ok(incoming) => {
                                                 // A machine/ctl interrupt must cancel the
@@ -859,9 +879,17 @@ fn spawn_with_prepared_runtime_environment(
                         );
                 }
                 QueuedRuntimeItem::Deferred(action) => {
+                    control_plane::maybe_emit_agent_settled(
+                        &state,
+                        &queues,
+                        namespace_ready.is_empty(),
+                        &mut settlement,
+                    )
+                    .await;
                     queues.deferred_model_started().await;
                     let action_for_requeue = action.clone();
                     let mut requeue_if_cancelled = false;
+                    let mut invalidate_settlement = false;
                     let cancel = CancellationToken::new();
                     let namespace_control = state.agent_files();
                     let action_fut = Box::pin(run_deferred_runtime_action_with_cancel(
@@ -878,11 +906,11 @@ fn spawn_with_prepared_runtime_environment(
                                 incoming = sub_rx.recv(), if !submissions_closed => {
                                     match incoming {
                                         Some(incoming) => {
-                                            if queues.handle_control(&incoming, &namespace_control, Some(&cancel)).await {
-                                                continue;
-                                            } else {
-                                                requeue_if_cancelled |= queues.admit_during_deferred(incoming, &cancel).await;
-                                            }
+                                            let (requeue, invalidate) = queues
+                                                .handle_during_deferred(incoming, &namespace_control, &cancel)
+                                                .await;
+                                            requeue_if_cancelled |= requeue;
+                                            invalidate_settlement |= invalidate;
                                         }
                                         None => {
                                             submissions_closed = true;
@@ -890,18 +918,16 @@ fn spawn_with_prepared_runtime_environment(
                                     }
                                 }
                                 _ = tokio::time::sleep(NAMESPACE_PENDING_RESPONSE_POLL_INTERVAL) => {
-                                    for event in queues.read_ready_namespace_submissions(&namespace_control).await {
+                                    let (events, published_failure) = queues.read_ready_namespace_submissions(&namespace_control).await;
+                                    invalidate_settlement |= published_failure;
+                                    for event in events {
                                         match event {
                                             Ok(incoming) => {
-                                                // Mirror the sub_rx arm: a machine/ctl
-                                                // interrupt just cancels the deferred
-                                                // action; other control ops preempt and
-                                                // requeue it.
-                                                if queues.handle_control(&incoming, &namespace_control, Some(&cancel)).await {
-                                                    continue;
-                                                } else {
-                                                    requeue_if_cancelled |= queues.admit_during_deferred(incoming, &cancel).await;
-                                                }
+                                                let (requeue, invalidate) = queues
+                                                    .handle_during_deferred(incoming, &namespace_control, &cancel)
+                                                    .await;
+                                                requeue_if_cancelled |= requeue;
+                                                invalidate_settlement |= invalidate;
                                             }
                                             Err(err) => {
                                                 error!(
@@ -926,7 +952,9 @@ fn spawn_with_prepared_runtime_environment(
                     if should_requeue_deferred_action(requeue_if_cancelled, exit) {
                         queues.push_outer_deferred(action_for_requeue);
                     }
-                    settlement = Settlement::Pending;
+                    if invalidate_settlement || !matches!(settlement, Settlement::Published) {
+                        settlement = Settlement::Pending;
+                    }
                     namespace_batch_admitted = false;
                 }
             }

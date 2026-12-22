@@ -483,12 +483,48 @@ pub fn render(store: Store) -> View {
             },
         )));
 
+    let tape_scroll = element_ref();
+    let scrolled_up = signal(false);
+    let jump_to_latest = when(
+        move || scrolled_up.get() && !frames.with(Vec::is_empty),
+        move || {
+            view()
+                .absolute()
+                .right(px(20.0))
+                .bottom(px(12.0))
+                .shadow(floating())
+                .child(button_sized(
+                    "Jump to latest ↓",
+                    Tone::Plain,
+                    BtnSize::Xs,
+                    move || {
+                        scrolled_up.set(false);
+                        tape_scroll.scroll_to_end(true);
+                    },
+                ))
+        },
+    );
+
     view()
+        .relative()
         .flex()
         .flex_col()
         .flex_1()
         .min_h(px(0.0))
-        .child(scroll().flex_1().min_h(px(0.0)).child(reading(body_col)))
+        .child(
+            scroll()
+                .element_ref(&tape_scroll)
+                .flex_1()
+                .min_h(px(0.0))
+                .on_scroll(move |ev: &nsh_core::element::ScrollEvent| {
+                    let scrollable = ev.content_size.height.0 > ev.size.height.0 + 48.0;
+                    let near_bottom =
+                        ev.offset.y.0 + ev.size.height.0 + 48.0 >= ev.content_size.height.0;
+                    scrolled_up.set(scrollable && !near_bottom);
+                })
+                .child(reading(body_col)),
+        )
+        .child(jump_to_latest)
 }
 
 fn frame_row(
