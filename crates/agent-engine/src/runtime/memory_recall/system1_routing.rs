@@ -603,7 +603,11 @@ fn classify_attempt_failure(
     let lower = reason.to_lowercase();
     if cancel.is_cancelled() || lower.contains("cancel") {
         "cancelled"
-    } else if lower.contains("timed out") || lower.contains("timeout") || latency_ms >= timeout_ms {
+    } else if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("deadline")
+        || latency_ms >= timeout_ms
+    {
         "timeout"
     } else if lower.contains("malformed") {
         "malformed_response"
