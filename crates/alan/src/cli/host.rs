@@ -547,13 +547,13 @@ mod tests {
     fn write_mock_instance(
         root: &Path,
         dir_name: &str,
-        dir_mode: u32,
-        file_mode: u32,
+        modes: (u32, u32),
         boot_id: &str,
         pid: u32,
         readiness: &str,
         protocol: u16,
     ) -> PathBuf {
+        let (dir_mode, file_mode) = modes;
         let runtime_dir = root.join(dir_name);
         let host_dir = runtime_dir.join(HOST_DIR);
         std::fs::create_dir_all(&host_dir).unwrap();
@@ -582,8 +582,7 @@ mod tests {
         let live_dir = write_mock_instance(
             root.path(),
             "alan-live",
-            0o700,
-            0o600,
+            (0o700, 0o600),
             live_boot,
             live_pid,
             "ready",
@@ -593,8 +592,7 @@ mod tests {
         write_mock_instance(
             root.path(),
             "alan-dead",
-            0o700,
-            0o600,
+            (0o700, 0o600),
             "11111111-0000-4000-8000-000000000002",
             0,
             "ready",
@@ -604,8 +602,7 @@ mod tests {
         write_mock_instance(
             root.path(),
             "alan-permissive-dir",
-            0o755,
-            0o600,
+            (0o755, 0o600),
             "22222222-0000-4000-8000-000000000003",
             live_pid,
             "ready",
@@ -615,8 +612,7 @@ mod tests {
         write_mock_instance(
             root.path(),
             "alan-permissive-file",
-            0o700,
-            0o644,
+            (0o700, 0o644),
             "33333333-0000-4000-8000-000000000004",
             live_pid,
             "ready",
@@ -626,8 +622,7 @@ mod tests {
         write_mock_instance(
             root.path(),
             "alan-stopping",
-            0o700,
-            0o600,
+            (0o700, 0o600),
             "44444444-0000-4000-8000-000000000005",
             live_pid,
             "stopping",
@@ -637,8 +632,7 @@ mod tests {
         write_mock_instance(
             root.path(),
             "alan-legacy",
-            0o700,
-            0o600,
+            (0o700, 0o600),
             "55555555-0000-4000-8000-000000000006",
             live_pid,
             "ready",
@@ -648,8 +642,7 @@ mod tests {
         write_mock_instance(
             root.path(),
             "other-live",
-            0o700,
-            0o600,
+            (0o700, 0o600),
             "66666666-0000-4000-8000-000000000007",
             live_pid,
             "ready",
