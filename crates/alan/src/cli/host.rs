@@ -603,7 +603,8 @@ mod tests {
 
     #[test]
     fn discover_live_instances_filters_dead_permissive_stopping_and_legacy() {
-        let root = tempfile::tempdir().unwrap();
+        // Use `/tmp` so mock runtime paths stay well under macOS's 104-byte Unix socket limit.
+        let root = tempfile::tempdir_in("/tmp").unwrap();
         let live_pid = std::process::id();
         let live_boot = "0b6c1d2e-0000-4000-8000-000000000001";
         let live_dir = write_mock_instance(
@@ -619,7 +620,7 @@ mod tests {
         // Stale ready status whose PID belongs to a live unrelated process (no active Host lock).
         let stale_dir = write_mock_instance(
             root.path(),
-            "alan-stale-reused-pid",
+            "alan-stale",
             (0o700, 0o600),
             "77777777-0000-4000-8000-000000000008",
             live_pid,
