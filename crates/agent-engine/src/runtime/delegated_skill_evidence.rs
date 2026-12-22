@@ -86,9 +86,10 @@ pub(super) async fn persist_delegated_child_evidence(
     running: Option<&str>,
 ) -> Option<DelegatedSkillOutputRef> {
     let redacted = redact_durable_evidence_text(&result.output_text);
-    let retain = !result.output_text.trim().is_empty()
-        && result.requires_output_reference(redacted.text.chars().count());
-    if running.is_none() && !retain {
+    let has_output = !result.output_text.trim().is_empty();
+    let needs_reference =
+        has_output && result.requires_output_reference(redacted.text.chars().count());
+    if running.is_none() && !needs_reference {
         return None;
     }
     let mut result_doc = json!({
@@ -110,12 +111,12 @@ pub(super) async fn persist_delegated_child_evidence(
     )
     .with_result(result_doc.to_string())
     .with_approval("not_required");
-    if retain {
+    if has_output {
         record = record.with_output(redacted.text);
     }
     let action_id = if let Some(id) = running {
         agent_files.finish_action(id, record).await.ok()?;
-        if !retain {
+        if !needs_reference {
             return None;
         }
         id.to_owned()
