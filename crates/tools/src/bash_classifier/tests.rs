@@ -492,8 +492,35 @@ fn test_classify_bash_command_sed_print_is_read() {
 
 #[test]
 fn test_classify_bash_command_sed_substitute_is_read() {
-    let cap = classify_bash_command("sed 's#^./##' test_requests.py");
-    assert_eq!(cap, alan_agent_protocol::ToolCapability::Read);
+    use alan_agent_protocol::ToolCapability;
+    for cmd in [
+        "sed 's#^./##' test_requests.py",
+        "sed 's/a/b/g' input.txt",
+        "sed 's/a/b/gi' input.txt",
+        "sed 's/a/b/2p' input.txt",
+    ] {
+        assert_eq!(
+            classify_bash_command(cmd),
+            ToolCapability::Read,
+            "expected Read for `{cmd}`"
+        );
+    }
+}
+
+#[test]
+fn test_classify_bash_command_sed_substitute_unsafe_tails_are_not_read() {
+    use alan_agent_protocol::ToolCapability;
+    for cmd in [
+        "sed 's/a/b/;Wout.txt' input.txt",
+        "sed 's/a/b/W out.txt' input.txt",
+        "sed 's/a/b/;e id' input.txt",
+    ] {
+        assert_ne!(
+            classify_bash_command(cmd),
+            ToolCapability::Read,
+            "expected non-Read for `{cmd}`"
+        );
+    }
 }
 
 #[test]
@@ -508,6 +535,45 @@ fn test_classify_bash_command_read_only_find_sed_pipeline_is_read() {
 fn test_classify_bash_command_sed_write_script_is_unknown() {
     let cap = classify_bash_command("sed -n '1,80w /tmp/out' test_requests.py");
     assert_eq!(cap, alan_agent_protocol::ToolCapability::Unknown);
+}
+
+#[test]
+fn test_classify_bash_command_sed_regex_address_print_is_read() {
+    use alan_agent_protocol::ToolCapability;
+    for cmd in [
+        r#"sed -n '/\[workspace.lints/,/^$/p' Cargo.toml"#,
+        "sed -n '/^foo/p' file.txt",
+        "sed -n '/^foo\\/bar/Ip' file.txt",
+        "sed -n '1,/end/p' file.txt",
+        "sed -n '/start/,$p' file.txt",
+        r#"grep -n "reqwest" Cargo.toml; echo ---; sed -n '/\[workspace.lints/,/^$/p' Cargo.toml; echo ---; grep -rn "no_proxy\|reqwest::Client" a.rs b.rs | head"#,
+    ] {
+        assert_eq!(
+            classify_bash_command(cmd),
+            ToolCapability::Read,
+            "expected Read for `{cmd}`"
+        );
+    }
+}
+
+#[test]
+fn test_classify_bash_command_sed_regex_unsafe_scripts_are_not_read() {
+    use alan_agent_protocol::ToolCapability;
+    for cmd in [
+        "sed -n '/foo/w out.txt' file",
+        "sed -n '/foo/e id' file",
+        "sed -n '/foo/p; w out.txt' file",
+        "sed -n '/foo/p;w/tmp/p' file",
+        "sed -n '//p' file",
+        "sed -n '/unclosed/p",
+        "sed -i 's/a/b/' file",
+    ] {
+        assert_ne!(
+            classify_bash_command(cmd),
+            ToolCapability::Read,
+            "expected non-Read for `{cmd}`"
+        );
+    }
 }
 
 #[test]

@@ -56,7 +56,7 @@ pub(super) fn is_safe_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool
     }
 
     if head == "sed" {
-        return is_sed_safe_read_command(tokens);
+        return is_sed_safe_read_command(raw_tokens);
     }
 
     if is_python_query_command(raw_tokens) {
@@ -551,23 +551,79 @@ fn is_sed_safe_read_command(tokens: &[&str]) -> bool {
 }
 
 fn is_sed_safe_script(token: &str) -> bool {
-    is_sed_line_range_print_script(token) || is_sed_substitute_script(token)
+    is_sed_address_print_script(token) || is_sed_substitute_script(token)
 }
 
-fn is_sed_line_range_print_script(token: &str) -> bool {
-    let script = token.trim_matches(|ch| ch == '\'' || ch == '"');
-    let Some(address) = script.strip_suffix('p') else {
+fn strip_matching_outer_quotes(token: &str) -> &str {
+    token
+        .strip_prefix('\'')
+        .and_then(|inner| inner.strip_suffix('\''))
+        .or_else(|| {
+            token
+                .strip_prefix('"')
+                .and_then(|inner| inner.strip_suffix('"'))
+        })
+        .unwrap_or(token)
+}
+
+fn parse_sed_address(input: &str) -> Option<&str> {
+    if let Some(rest) = input.strip_prefix('$') {
+        return Some(rest);
+    }
+    if input.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        let end = input
+            .bytes()
+            .position(|b| !b.is_ascii_digit())
+            .unwrap_or(input.len());
+        return Some(&input[end..]);
+    }
+    let rest = input.strip_prefix('/')?;
+    let mut escaped = false;
+    let mut has_content = false;
+    for (idx, ch) in rest.char_indices() {
+        if matches!(ch, '\n' | '\r') {
+            return None;
+        }
+        if escaped {
+            escaped = false;
+            has_content = true;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            has_content = true;
+            continue;
+        }
+        if ch == '/' {
+            if !has_content {
+                return None;
+            }
+            let after_slash = &rest[idx + 1..];
+            return Some(after_slash.strip_prefix('I').unwrap_or(after_slash));
+        }
+        has_content = true;
+    }
+    None
+}
+
+fn is_sed_address_print_script(token: &str) -> bool {
+    let script = strip_matching_outer_quotes(token);
+    let Some(rest) = parse_sed_address(script) else {
         return false;
     };
-    !address.is_empty()
-        && address
-            .chars()
-            .all(|ch| ch.is_ascii_digit() || matches!(ch, ',' | '$'))
-        && address.chars().any(|ch| ch.is_ascii_digit() || ch == '$')
+    let rest = if let Some(after_comma) = rest.strip_prefix(',') {
+        let Some(after_second) = parse_sed_address(after_comma) else {
+            return false;
+        };
+        after_second
+    } else {
+        rest
+    };
+    rest.trim_start_matches([' ', '\t']) == "p"
 }
 
 fn is_sed_substitute_script(token: &str) -> bool {
-    let script = token.trim_matches(|ch| ch == '\'' || ch == '"');
+    let script = strip_matching_outer_quotes(token);
     let mut chars = script.chars();
     if chars.next() != Some('s') {
         return false;
@@ -583,6 +639,9 @@ fn is_sed_substitute_script(token: &str) -> bool {
     let mut tail_start = None;
 
     for (idx, ch) in body.char_indices() {
+        if matches!(ch, '\n' | '\r') {
+            return false;
+        }
         if escaped {
             escaped = false;
             continue;
@@ -603,6 +662,7 @@ fn is_sed_substitute_script(token: &str) -> bool {
     let Some(tail_index) = tail_start else {
         return false;
     };
-    let tail = body[tail_index..].trim();
-    !tail.contains('w') && !tail.contains('e')
+    let tail = &body[tail_index..];
+    tail.chars()
+        .all(|ch| matches!(ch, 'g' | 'i' | 'I' | 'p' | 'm' | 'M') || ch.is_ascii_digit())
 }

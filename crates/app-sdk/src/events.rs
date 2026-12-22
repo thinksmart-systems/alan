@@ -767,20 +767,30 @@ fn parse_request_options_envelope(raw: Option<&str>) -> ParsedRequestOptions {
                 .and_then(|v| v.as_array())
                 .filter(|arr| !arr.is_empty())
                 .cloned();
-            let get_str = |key: &str| {
-                obj.get(key)
+            let get_str = |map: &serde_json::Map<String, serde_json::Value>, key: &str| {
+                map.get(key)
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string)
             };
+            let details = obj.get("details").and_then(|v| v.as_object());
+            let smart_approval = details
+                .and_then(|d| d.get("smart_approval"))
+                .and_then(|v| v.as_object());
+            let capability = get_str(obj, "capability")
+                .or_else(|| details.and_then(|d| get_str(d, "capability")));
+            let reason = get_str(obj, "reason")
+                .or_else(|| smart_approval.and_then(|s| get_str(s, "reason")))
+                .or_else(|| details.and_then(|d| get_str(d, "reason")))
+                .or_else(|| details.and_then(|d| get_str(d, "policy_reason")));
             return ParsedRequestOptions {
                 options,
-                default_option: get_str("default_option"),
+                default_option: get_str(obj, "default_option"),
                 questions,
-                title: get_str("title"),
-                capability: get_str("capability"),
-                reason: get_str("reason"),
+                title: get_str(obj, "title"),
+                capability,
+                reason,
             };
         }
         if let Some(arr) = value.as_array() {
