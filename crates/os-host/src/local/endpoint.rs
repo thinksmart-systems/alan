@@ -21,6 +21,7 @@ pub(super) const SOCKET_FILE: &str = "namespace.ap.sock";
 pub(super) const STATUS_FILE: &str = "host.json";
 pub(super) const LOCK_FILE: &str = "host.lock";
 const LEGACY_HOST_SUBDIR: &str = "Alan OS";
+#[cfg(target_os = "macos")]
 const PRODUCT_DIR: &str = "Alan";
 const CANONICAL_RUN_DIR: &str = "run";
 
