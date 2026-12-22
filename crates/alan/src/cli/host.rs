@@ -3,7 +3,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use alan_os_host::{
-    HostReadiness, HostStatus, SavedGitPushRule, SavedProjectGrantRecord, SavedProjectGrantStore,
+    HostEndpointPaths, HostReadiness, HostStatus, SavedGitPushRule, SavedProjectGrantRecord,
+    SavedProjectGrantStore,
 };
 use alan_service_manager::HostMountAccess;
 use anyhow::{Context, Result};
@@ -110,6 +111,10 @@ fn inspect_live_instance(
         || status.pid == 0
         || !alive(status.pid)
     {
+        return None;
+    }
+    let endpoint_paths = HostEndpointPaths::from_runtime_dir(runtime_dir).ok()?;
+    if !endpoint_paths.has_active_host_lock().ok()? {
         return None;
     }
     let boot_id = status.boot_id.to_string();
@@ -574,6 +579,28 @@ mod tests {
         runtime_dir
     }
 
+    #[allow(
+        unsafe_code,
+        reason = "POSIX flock syscall for Host singleton lock test fixture"
+    )]
+    fn acquire_mock_host_lock(runtime_dir: &Path) -> std::fs::File {
+        use std::os::fd::AsRawFd;
+        let paths = HostEndpointPaths::from_runtime_dir(runtime_dir).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&paths.lock)
+            .unwrap();
+        std::fs::set_permissions(&paths.lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // SAFETY: file owns a valid descriptor for the lifetime of the test fixture.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(rc, 0, "failed to acquire mock Host lock");
+        file
+    }
+
     #[test]
     fn discover_live_instances_filters_dead_permissive_stopping_and_legacy() {
         let root = tempfile::tempdir().unwrap();
@@ -588,8 +615,25 @@ mod tests {
             "ready",
             4,
         );
+        let _live_lock = acquire_mock_host_lock(&live_dir);
+        // Stale ready status whose PID belongs to a live unrelated process (no active Host lock).
+        let stale_dir = write_mock_instance(
+            root.path(),
+            "alan-stale-reused-pid",
+            (0o700, 0o600),
+            "77777777-0000-4000-8000-000000000008",
+            live_pid,
+            "ready",
+            4,
+        );
+        // Create an unlocked lock file to simulate a crashed Host whose lock was released by the OS.
+        let stale_lock_path = HostEndpointPaths::from_runtime_dir(&stale_dir)
+            .unwrap()
+            .lock;
+        std::fs::write(&stale_lock_path, b"").unwrap();
+        std::fs::set_permissions(&stale_lock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         // Dead PID (99999999 is not alive in the injectable probe, or u32::MAX / 0).
-        write_mock_instance(
+        let dead_dir = write_mock_instance(
             root.path(),
             "alan-dead",
             (0o700, 0o600),
@@ -598,6 +642,7 @@ mod tests {
             "ready",
             4,
         );
+        let _dead_lock = acquire_mock_host_lock(&dead_dir);
         // Permissive runtime directory mode (0755 instead of 0700).
         write_mock_instance(
             root.path(),
@@ -609,7 +654,7 @@ mod tests {
             4,
         );
         // Permissive host.json mode (0644 instead of 0600).
-        write_mock_instance(
+        let perm_file_dir = write_mock_instance(
             root.path(),
             "alan-permissive-file",
             (0o700, 0o644),
@@ -618,8 +663,9 @@ mod tests {
             "ready",
             4,
         );
+        let _perm_file_lock = acquire_mock_host_lock(&perm_file_dir);
         // Stopping readiness.
-        write_mock_instance(
+        let stopping_dir = write_mock_instance(
             root.path(),
             "alan-stopping",
             (0o700, 0o600),
@@ -628,8 +674,9 @@ mod tests {
             "stopping",
             4,
         );
+        let _stopping_lock = acquire_mock_host_lock(&stopping_dir);
         // Legacy attachment protocol version (1).
-        write_mock_instance(
+        let legacy_dir = write_mock_instance(
             root.path(),
             "alan-legacy",
             (0o700, 0o600),
@@ -638,8 +685,9 @@ mod tests {
             "ready",
             1,
         );
+        let _legacy_lock = acquire_mock_host_lock(&legacy_dir);
         // Unrelated directory name (does not start with `alan-`).
-        write_mock_instance(
+        let other_dir = write_mock_instance(
             root.path(),
             "other-live",
             (0o700, 0o600),
@@ -648,6 +696,7 @@ mod tests {
             "ready",
             4,
         );
+        let _other_lock = acquire_mock_host_lock(&other_dir);
 
         let found = discover_live_instances(&[root.path().to_path_buf()]);
         assert_eq!(found.len(), 1);
