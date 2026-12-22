@@ -114,14 +114,10 @@ async fn compaction_generation_uses_namespace_llmfs() {
     };
 
     let runtime = crate::runtime::transition::compaction_runtime(&mut state);
-    let outcome = maybe_compact_context_with_cancel(
-        runtime,
-        &mut emit,
-        &CompactionRequest::manual(None),
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
+    let outcome =
+        maybe_compact_context_for_request(runtime, &mut emit, CompactionRequest::manual(None))
+            .await
+            .unwrap();
 
     assert!(matches!(outcome, CompactionOutcome::Applied { .. }));
     assert_eq!(
@@ -239,11 +235,10 @@ async fn empty_summary_retries_preserving_all_messages_and_directive() {
 
     let mut emit = |_event: Event| async {};
     let runtime = crate::runtime::transition::compaction_runtime(&mut state);
-    let outcome = maybe_compact_context_with_cancel(
+    let outcome = maybe_compact_context_for_request(
         runtime,
         &mut emit,
-        &CompactionRequest::manual(Some("preserve call_1".to_string())),
-        &CancellationToken::new(),
+        CompactionRequest::manual(Some("preserve call_1".to_string())),
     )
     .await
     .unwrap();
@@ -310,14 +305,10 @@ async fn persistent_empty_summary_exhausts_retries_without_mutating_tape_below_h
         async {}
     };
     let runtime = crate::runtime::transition::compaction_runtime(&mut state);
-    let outcome = maybe_compact_context_with_cancel(
-        runtime,
-        &mut emit,
-        &CompactionRequest::manual(None),
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
+    let outcome =
+        maybe_compact_context_for_request(runtime, &mut emit, CompactionRequest::manual(None))
+            .await
+            .unwrap();
 
     match outcome {
         CompactionOutcome::Failed(failed) => {
@@ -425,14 +416,10 @@ async fn transient_error_retries_without_dropping_earliest_user_constraint() {
 
     let mut emit = |_event: Event| async {};
     let runtime = crate::runtime::transition::compaction_runtime(&mut state);
-    let outcome = maybe_compact_context_with_cancel(
-        runtime,
-        &mut emit,
-        &CompactionRequest::manual(None),
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
+    let outcome =
+        maybe_compact_context_for_request(runtime, &mut emit, CompactionRequest::manual(None))
+            .await
+            .unwrap();
 
     match outcome {
         CompactionOutcome::Applied(applied) => {
@@ -470,14 +457,10 @@ async fn fatal_auth_error_stops_immediately_without_wasted_retries_or_tape_mutat
 
     let mut emit = |_event: Event| async {};
     let runtime = crate::runtime::transition::compaction_runtime(&mut state);
-    let outcome = maybe_compact_context_with_cancel(
-        runtime,
-        &mut emit,
-        &CompactionRequest::manual(None),
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
+    let outcome =
+        maybe_compact_context_for_request(runtime, &mut emit, CompactionRequest::manual(None))
+            .await
+            .unwrap();
 
     match outcome {
         CompactionOutcome::Failed(failed) => {
@@ -522,14 +505,10 @@ async fn context_window_exceeded_rolls_summary_across_interaction_chunks_preserv
 
     let mut emit = |_event: Event| async {};
     let runtime = crate::runtime::transition::compaction_runtime(&mut state);
-    let outcome = maybe_compact_context_with_cancel(
-        runtime,
-        &mut emit,
-        &CompactionRequest::manual(None),
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
+    let outcome =
+        maybe_compact_context_for_request(runtime, &mut emit, CompactionRequest::manual(None))
+            .await
+            .unwrap();
 
     match outcome {
         CompactionOutcome::Applied(applied) => {
@@ -621,14 +600,10 @@ async fn compaction_appends_missing_namespace_evidence_index_deterministically()
 
     let mut emit = |_event: Event| async {};
     let runtime = crate::runtime::transition::compaction_runtime(&mut state);
-    let outcome = maybe_compact_context_with_cancel(
-        runtime,
-        &mut emit,
-        &CompactionRequest::manual(None),
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
+    let outcome =
+        maybe_compact_context_for_request(runtime, &mut emit, CompactionRequest::manual(None))
+            .await
+            .unwrap();
 
     assert!(matches!(outcome, CompactionOutcome::Applied(_)));
     let summary = state.machine.tape_summary().expect("compacted summary");
@@ -695,11 +670,10 @@ async fn proactive_rolling_compaction_splits_before_sending_when_downgraded_to_s
 
     let mut emit = |_event: Event| async {};
     let runtime = crate::runtime::transition::compaction_runtime(&mut state);
-    let outcome = maybe_compact_context_with_cancel(
+    let outcome = maybe_compact_context_for_request(
         runtime,
         &mut emit,
-        &CompactionRequest::automatic_pre_turn(),
-        &CancellationToken::new(),
+        CompactionRequest::automatic_pre_turn(),
     )
     .await
     .unwrap();
@@ -762,10 +736,9 @@ async fn prefix_preserving_compaction_reuses_system_prompt_and_tools_and_falls_b
 
     let mut emit = |_event: Event| async {};
     let runtime = crate::runtime::transition::compaction_runtime(&mut state);
-    let outcome =
-        maybe_compact_context_with_cancel(runtime, &mut emit, &request, &CancellationToken::new())
-            .await
-            .unwrap();
+    let outcome = maybe_compact_context_for_request(runtime, &mut emit, request)
+        .await
+        .unwrap();
 
     match outcome {
         CompactionOutcome::Applied(applied) => {
@@ -844,11 +817,10 @@ async fn bounded_handoffs_shorten_on_truncation_and_never_apply_partial_text() {
         state.machine.add_user_message("Next");
         let original = state.machine.messages().to_vec();
         let runtime = crate::runtime::transition::compaction_runtime(&mut state);
-        let outcome = maybe_compact_context_with_cancel(
+        let outcome = maybe_compact_context_for_request(
             runtime,
             &mut |_: Event| async {},
-            &CompactionRequest::manual(None),
-            &CancellationToken::new(),
+            CompactionRequest::manual(None),
         )
         .await
         .unwrap();

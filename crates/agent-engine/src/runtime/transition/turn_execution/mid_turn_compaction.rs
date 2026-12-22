@@ -94,7 +94,7 @@ where
     E: FnMut(Event) -> F,
     F: std::future::Future<Output = ()>,
 {
-    let compaction_cancel = CancellationToken::new();
+    let compaction_cancel = parent_cancel.child_token();
     // Large checkpoints can require the same prefill as a normal generation.
     // Honor the configured request deadline (zero disables it) and always
     // propagate explicit cancellation to the in-flight namespace request.
@@ -102,7 +102,13 @@ where
     let timeout = tokio::time::sleep(std::time::Duration::from_secs(seconds));
     tokio::pin!(timeout);
     let runtime = compaction_runtime(state);
-    let compaction = maybe_compact_context_with_cancel(runtime, emit, request, &compaction_cancel);
+    let compaction = maybe_compact_context_with_cancel(
+        runtime,
+        emit,
+        request,
+        &compaction_cancel,
+        parent_cancel,
+    );
     tokio::pin!(compaction);
 
     tokio::select! {
@@ -185,7 +191,7 @@ where
         }
     }
     if compaction.timed_out {
-        warn!("Mid-turn context compaction timeout - continuing without compaction");
+        warn!("Mid-turn context compaction reached the request deadline");
     }
 
     Ok(())

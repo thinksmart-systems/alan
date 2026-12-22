@@ -349,7 +349,7 @@ where
             }
         }
         if compaction.timed_out {
-            warn!("Context compaction timeout - continuing without compaction");
+            warn!("Context compaction reached the request deadline");
         }
     }
     if check_turn_cancelled(

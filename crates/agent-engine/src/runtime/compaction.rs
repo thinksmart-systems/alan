@@ -62,11 +62,17 @@ enum CompactionGenerationOutcome {
         usage: CompactionUsageSummary,
         prefix_request_used: bool,
     },
-    Cancelled,
     Failed {
         retry_count: usize,
         error_message: String,
     },
+}
+
+fn deadline_failure(retry_count: usize) -> CompactionGenerationOutcome {
+    CompactionGenerationOutcome::Failed {
+        retry_count,
+        error_message: "compaction deadline exceeded".into(),
+    }
 }
 
 #[allow(
@@ -149,7 +155,6 @@ async fn roll_compaction_chunks(
                 retry_count: prior_retries + first_retries + retry_count,
                 error_message,
             },
-            CompactionGenerationOutcome::Cancelled => CompactionGenerationOutcome::Cancelled,
         },
     )
 }
@@ -258,7 +263,7 @@ fn generate_compaction_summary_transactional<'a>(
                     let text = resp.content.trim().to_string();
                     if context::is_truncated(resp.finish_reason.as_deref()) {
                         if cancel.is_cancelled() {
-                            return Ok(CompactionGenerationOutcome::Cancelled);
+                            return Ok(deadline_failure(total_retries));
                         }
                         if truncations + empty_retries >= MAX_INVALID_SUMMARY_RETRIES {
                             return Ok(CompactionGenerationOutcome::Failed {
@@ -294,7 +299,7 @@ fn generate_compaction_summary_transactional<'a>(
                 }
             };
             if cancel.is_cancelled() {
-                return Ok(CompactionGenerationOutcome::Cancelled);
+                return Ok(deadline_failure(total_retries));
             }
 
             match classify_compaction_error(&step_error, is_empty) {
@@ -312,7 +317,7 @@ fn generate_compaction_summary_transactional<'a>(
                         std::time::Duration::from_millis(50u64 << (transient_retries - 1));
                     warn!(error = %step_error, transient_retries, "Compaction hit transient error; backing off with full input intact");
                     tokio::select! {
-                        _ = cancel.cancelled() => return Ok(CompactionGenerationOutcome::Cancelled),
+                        _ = cancel.cancelled() => return Ok(deadline_failure(total_retries)),
                         _ = tokio::time::sleep(backoff) => {}
                     }
                 }
@@ -723,7 +728,7 @@ where
     F: std::future::Future<Output = ()>,
 {
     let cancel = CancellationToken::new();
-    maybe_compact_context_with_cancel(runtime, emit, &request, &cancel).await
+    maybe_compact_context_with_cancel(runtime, emit, &request, &cancel, &cancel).await
 }
 
 pub(crate) async fn maybe_compact_context_with_cancel<E, F>(
@@ -731,6 +736,7 @@ pub(crate) async fn maybe_compact_context_with_cancel<E, F>(
     emit: &mut E,
     request: &CompactionRequest,
     cancel: &CancellationToken,
+    parent_cancel: &CancellationToken,
 ) -> Result<CompactionOutcome>
 where
     E: FnMut(Event) -> F,
@@ -813,14 +819,6 @@ where
     )
     .await;
 
-    if cancel.is_cancelled() {
-        return Ok(skipped_outcome(
-            request,
-            estimated_prompt_tokens,
-            CompactionSkipReason::Cancelled,
-        ));
-    }
-
     info!(
         total_messages = message_count,
         estimated_prompt_tokens,
@@ -851,8 +849,10 @@ where
         runtime.machine.messages().get(retention_start),
     );
 
-    let (summary, retry_count, compaction_usage, prefix_request_used) =
-        match generate_compaction_summary_transactional(
+    let outcome = if cancel.is_cancelled() {
+        deadline_failure(0)
+    } else {
+        generate_compaction_summary_transactional(
             &mut runtime.generation,
             preamble,
             focus.as_deref(),
@@ -863,46 +863,47 @@ where
             0,
         )
         .await?
-        {
-            CompactionGenerationOutcome::Summary {
-                summary,
-                retry_count,
-                usage,
-                prefix_request_used,
-            } => (summary, retry_count, usage, prefix_request_used),
-            CompactionGenerationOutcome::Cancelled => {
-                return Ok(skipped_outcome(
-                    request,
-                    estimated_prompt_tokens,
-                    CompactionSkipReason::Cancelled,
-                ));
-            }
-            CompactionGenerationOutcome::Failed {
-                retry_count,
-                error_message,
-            } => {
-                return handle_compaction_generation_failure(
-                    &mut *runtime.machine,
-                    &runtime.agent_files,
-                    emit,
-                    CompactionFailureContext {
-                        request,
-                        sanitized_to_summarize: &sanitized_to_summarize,
-                        evidence_pointers: &evidence_pointers,
-                        keep_last,
-                        input_prompt_tokens: estimated_prompt_tokens,
-                        pressure_level: compaction_pressure_level,
-                        memory_flush_attempt_id: memory_flush_attempt_id.clone(),
-                        allow_degraded_fallback,
-                        retry_count: retry_count as u32,
-                        error_message,
-                        started_at,
-                    },
-                )
-                .await;
-            }
-        };
+    };
+    if parent_cancel.is_cancelled() {
+        return Ok(skipped_outcome(
+            request,
+            estimated_prompt_tokens,
+            CompactionSkipReason::Cancelled,
+        ));
+    }
 
+    let (summary, retry_count, compaction_usage, prefix_request_used) = match outcome {
+        CompactionGenerationOutcome::Summary {
+            summary,
+            retry_count,
+            usage,
+            prefix_request_used,
+        } => (summary, retry_count, usage, prefix_request_used),
+        CompactionGenerationOutcome::Failed {
+            retry_count,
+            error_message,
+        } => {
+            return handle_compaction_generation_failure(
+                &mut *runtime.machine,
+                &runtime.agent_files,
+                emit,
+                CompactionFailureContext {
+                    request,
+                    sanitized_to_summarize: &sanitized_to_summarize,
+                    evidence_pointers: &evidence_pointers,
+                    keep_last,
+                    input_prompt_tokens: estimated_prompt_tokens,
+                    pressure_level: compaction_pressure_level,
+                    memory_flush_attempt_id: memory_flush_attempt_id.clone(),
+                    allow_degraded_fallback,
+                    retry_count: retry_count as u32,
+                    error_message,
+                    started_at,
+                },
+            )
+            .await;
+        }
+    };
     let summary = append_evidence_index_if_missing(summary, &evidence_pointers);
     let input_prompt_tokens = estimated_prompt_tokens;
     let success_result = compaction_success_result(retry_count);
