@@ -373,6 +373,9 @@ mod tests {
             summary: "Run cargo fmt --check before pushing".to_string(),
             evidence_rollouts: vec!["r1".to_string(), "r2".to_string()],
             unified_diff: Some("+Run cargo fmt --check before pushing".to_string()),
+            dimension: None,
+            experience: None,
+            companion_scripts: Vec::new(),
             eval_delta_summary: None,
             created_at: "2026-12-19T00:00:00Z".to_string(),
         }

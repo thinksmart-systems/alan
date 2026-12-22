@@ -157,18 +157,29 @@ fn run_reflect_list(stores_root: &Path, domain_arg: Option<&str>, json: bool) ->
     }
     let mut out = String::new();
     for proposal in &report.proposals {
+        let dim_note = proposal
+            .dimension
+            .map(|d| format!(" [{d}]"))
+            .unwrap_or_default();
+        let scripts_note = if proposal.companion_scripts.is_empty() {
+            String::new()
+        } else {
+            format!(" (+{} script(s))", proposal.companion_scripts.len())
+        };
         let eval_note = proposal
             .eval_delta_summary
             .as_deref()
             .map(|s| format!(" [{s}]"))
             .unwrap_or_default();
         out.push_str(&format!(
-            "[{}] {} ({:?} -> {}, {} rollouts){}: {}\n",
+            "[{}] {} ({:?} -> {}, {} rollouts){}{}{}: {}\n",
             report.domain,
             proposal.id,
             proposal.target_kind,
             proposal.target_path,
             proposal.evidence_rollouts.len(),
+            dim_note,
+            scripts_note,
             eval_note,
             proposal.summary
         ));
@@ -211,6 +222,20 @@ fn run_reflect_show(
         p.created_at,
         p.evidence_rollouts.join(", ")
     );
+    if let Some(dim) = p.dimension {
+        out.push_str(&format!("dimension: {dim}\n"));
+    }
+    if let Some(exp) = &p.experience {
+        if !exp.cue.is_empty() {
+            out.push_str(&format!("experience.cue: {}\n", exp.cue));
+        }
+        if !exp.lesson.is_empty() {
+            out.push_str(&format!("experience.lesson: {}\n", exp.lesson));
+        }
+        if !exp.evidence.is_empty() {
+            out.push_str(&format!("experience.evidence: {}\n", exp.evidence));
+        }
+    }
     if let Some(eval) = &p.eval_delta_summary {
         out.push_str(&format!("eval_delta: {eval}\n"));
     }
@@ -219,6 +244,18 @@ fn run_reflect_show(
         out.push_str("---\n");
         out.push_str(diff);
         if !diff.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    for script in &p.companion_scripts {
+        out.push_str(&format!(
+            "--- companion script: {} ---\n",
+            script.relative_path
+        ));
+        out.push_str(&format!("+++ {}\n", script.relative_path));
+        for line in script.content.lines() {
+            out.push('+');
+            out.push_str(line);
             out.push('\n');
         }
     }
@@ -251,11 +288,20 @@ fn run_reflect_apply(
         .as_ref()
         .map(|p| format!(" (snapshot: {})", p.display()))
         .unwrap_or_default();
+    let scripts_note = if report.outcome.companion_scripts.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " (+{} companion script(s))",
+            report.outcome.companion_scripts.len()
+        )
+    };
     Ok(format!(
-        "applied [{}] {} -> {}{}\n",
+        "applied [{}] {} -> {}{}{}\n",
         report.domain,
         report.outcome.proposal_id,
         report.outcome.target_path.display(),
+        scripts_note,
         snap_note
     ))
 }

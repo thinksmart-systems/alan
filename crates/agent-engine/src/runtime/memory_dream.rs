@@ -25,15 +25,18 @@ mod engine;
 pub mod hygiene;
 pub mod reflection;
 pub mod reflection_judge;
+mod reflection_scripts;
 pub(super) use engine::run_deferred_dream_action;
 pub use engine::{MEMORY_INDEX_FILENAME, run_memory_dream_with_client, validate_organize_plan};
 pub(crate) use engine::{MemoryDreamJob, build_opportunistic_memory_dream_job};
 pub use hygiene::{MemoryHygienePolicy, MemoryHygieneReport, run_memory_store_hygiene};
 pub use reflection::{
-    AppliedReflectionOutcome, DEFAULT_REFLECTION_MIN_ROLLOUTS, DecisionPointEvalDelta,
-    DreamAnalyzedReflection, DreamReflectionProposal, MAX_BRIEF_REFLECTIONS,
-    REFLECTION_PROPOSALS_DIR, ReflectionTargetKind, aggregate_recurring_reflections,
+    AppliedCompanionScriptOutcome, AppliedReflectionOutcome, DEFAULT_REFLECTION_MIN_ROLLOUTS,
+    DecisionPointEvalDelta, DreamAnalyzedReflection, DreamReflectionProposal,
+    MAX_BRIEF_REFLECTIONS, ProposedSkillScript, REFLECTION_PROPOSALS_DIR, ReflectionDimension,
+    ReflectionTargetKind, TransferableExperience, aggregate_recurring_reflections,
     apply_reflection_proposal, deterministic_decision_point_evaluator, dismiss_reflection_proposal,
+    extract_arena_contrast_signals, extract_arena_contrast_signals_from_text,
     extract_deterministic_failure_signals, filter_proposals_by_decision_point_eval,
     load_reflection_proposal, load_reflection_proposals, load_rollout_items_for_proposals,
     persist_reflection_proposals, revert_applied_reflection,
@@ -757,6 +760,14 @@ fn render_message_block(record: &MessageRecord) -> Option<String> {
             let name = record.tool_name.as_deref().unwrap_or("tool");
             format!("TOOL RESULT ({name}):")
         }
+        RolloutMessageRole::System
+            if record.tool_name.as_deref() == Some("alan_arena")
+                || record.content.as_deref().is_some_and(|text| {
+                    text.contains(crate::runtime::executable_arena::ARENA_CONTRAST_RECORD_BEGIN)
+                }) =>
+        {
+            "ARENA CONTRAST EVIDENCE:".to_string()
+        }
         RolloutMessageRole::System | RolloutMessageRole::Context | RolloutMessageRole::Other(_) => {
             return None;
         }
@@ -774,6 +785,18 @@ fn render_message_block(record: &MessageRecord) -> Option<String> {
 
     let scrubbed = redact_secret_tokens(trimmed);
     Some(format!("{label}\n{}", escape_reserved_lines(&scrubbed)))
+}
+
+pub(super) async fn collect_rollout_contrast_reflections(
+    rollouts: &[ExportedRollout],
+) -> Vec<DreamAnalyzedReflection> {
+    let mut signals = Vec::new();
+    for rollout in rollouts {
+        if let Ok(items) = crate::rollout::RolloutRecorder::load_history(&rollout.path).await {
+            signals.extend(extract_arena_contrast_signals(&rollout.rollout_id, &items));
+        }
+    }
+    signals
 }
 
 fn render_tool_call_block(record: &ToolCallRecord) -> String {

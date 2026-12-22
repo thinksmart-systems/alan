@@ -312,12 +312,12 @@ where
         }
     }
 
-    // Aggregate recurring multi-rollout reflection candidates and run the Phase 3
-    // decision-point eval gate read-only before committing state.
-    let all_reflections: Vec<_> = patches
+    // Aggregate recurring multi-rollout reflections (LLM + persisted arena contrasts) and eval-gate.
+    let mut all_reflections: Vec<_> = patches
         .iter()
-        .flat_map(|patch| patch.reflections.iter().cloned())
+        .flat_map(|p| p.reflections.iter().cloned())
         .collect();
+    all_reflections.extend(super::collect_rollout_contrast_reflections(&rollouts).await);
     let raw_proposals = super::aggregate_recurring_reflections(
         &all_reflections,
         super::DEFAULT_REFLECTION_MIN_ROLLOUTS,
