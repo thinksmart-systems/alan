@@ -38,7 +38,7 @@ use tokio::time::Instant;
 
 use crate::{process_runner::SystemProcessRunner, process_spawn::spawn_process};
 
-use agent_guard::{LeaseTrackedAgentView, cancel_touched_agents};
+use agent_guard::{LeaseTrackedAgentView, cancel_submitted_work};
 use context_fs::{RemoteContextFs, RemoteContextSnapshot};
 use file_server::RemoteBootstrapFileServer;
 
@@ -90,7 +90,8 @@ pub(crate) struct LeaseEntry {
     pub(crate) expires_at_utc: DateTime<Utc>,
     pub(crate) namespace: LiveNamespace,
     pub(crate) context_fs: Arc<RemoteContextFs>,
-    pub(crate) touched_agents: Arc<StdMutex<BTreeSet<String>>>,
+    pub(crate) submitted_work: Arc<StdMutex<BTreeSet<(String, String)>>>,
+    pub(crate) attachment_gen: u64,
     pub(crate) revoked_tx: watch::Sender<bool>,
 }
 
@@ -230,6 +231,8 @@ impl RemoteAccessService {
             return Err(ErrorCode::NoAccess);
         }
         lease.status = RemoteLeaseStatus::Active;
+        lease.attachment_gen = lease.attachment_gen.saturating_add(1);
+        let attachment_gen = lease.attachment_gen;
         lease.device_label = peer.device_label.clone();
         lease.transport_path = peer.transport_path.clone();
         lease.expires_at_instant = now + lease.ttl;
@@ -244,17 +247,23 @@ impl RemoteAccessService {
             entry_pid: lease.entry_pid,
             namespace: Arc::new(MountFs::from_live_namespace(lease.namespace.clone())),
             revoked: RemoteRevocationSignal::new(lease.revoked_tx.subscribe()),
+            attachment_gen,
         })
     }
 
     /// Mark an active lease as detached after transport loss.
     /// The Remote Entry Process remains alive for its bounded TTL survival window.
     pub async fn mark_lease_detached(&self, lease_id: &str) {
+        self.mark_lease_detached_if_gen(lease_id, None).await;
+    }
+
+    async fn mark_lease_detached_if_gen(&self, lease_id: &str, expected_gen: Option<u64>) {
         let now = Instant::now();
         let now_utc = Utc::now();
         let mut state = self.state.lock().await;
         if let Some(lease) = state.leases.get_mut(lease_id)
             && lease.status == RemoteLeaseStatus::Active
+            && expected_gen.is_none_or(|expected| lease.attachment_gen == expected)
         {
             lease.status = RemoteLeaseStatus::Detached;
             lease.expires_at_instant = now + lease.ttl;
@@ -268,12 +277,13 @@ impl RemoteAccessService {
         }
     }
 
-    async fn renew_active_lease(&self, lease_id: &str) {
+    async fn renew_active_lease(&self, lease_id: &str, expected_gen: u64) {
         let now = Instant::now();
         let now_utc = Utc::now();
         let mut state = self.state.lock().await;
         if let Some(lease) = state.leases.get_mut(lease_id)
             && lease.status == RemoteLeaseStatus::Active
+            && lease.attachment_gen == expected_gen
         {
             lease.expires_at_instant = now + lease.ttl;
             lease.expires_at_utc =
@@ -300,7 +310,7 @@ impl RemoteAccessService {
     /// [`RemoteRevocationSignal::cancelled`].
     ///
     /// Automatically marks the lease detached if the byte stream closes without
-    /// revocation.
+    /// revocation and no newer replacement stream has already attached.
     pub async fn serve_attached_namespace<R, W>(
         &self,
         mut attachment: RemoteNamespaceAttachment,
@@ -312,6 +322,7 @@ impl RemoteAccessService {
         W: AsyncWrite + Unpin,
     {
         let lease_id = attachment.lease_id.clone();
+        let attachment_gen = attachment.attachment_gen;
         let renew_interval = self
             .lease_ttl(&lease_id)
             .await
@@ -330,12 +341,13 @@ impl RemoteAccessService {
                 }
                 result = &mut export_fut => {
                     if !attachment.revoked.is_cancelled() {
-                        self.mark_lease_detached(&lease_id).await;
+                        self.mark_lease_detached_if_gen(&lease_id, Some(attachment_gen))
+                            .await;
                     }
                     return result;
                 }
                 _ = renew_ticker.tick() => {
-                    self.renew_active_lease(&lease_id).await;
+                    self.renew_active_lease(&lease_id, attachment_gen).await;
                 }
             }
         }
@@ -345,12 +357,12 @@ impl RemoteAccessService {
     /// leases, signal active streams, invoke the transport revocation hook,
     /// and terminate every Remote Entry Process lineage (root + descendants).
     pub async fn revoke_peer(&self, peer_id: &str) -> RevocationReport {
-        let (cancelled_bootstraps, revoked_leases, pids_to_kill, touched_agents, hook) = {
+        let (cancelled_bootstraps, revoked_leases, pids_to_kill, submitted_work, hook) = {
             let mut state = self.state.lock().await;
             let mut cancelled_bootstraps = Vec::new();
             let mut revoked_leases = Vec::new();
             let mut pids_to_kill = Vec::new();
-            let mut touched_agents = BTreeSet::new();
+            let mut submitted_work = BTreeSet::new();
 
             for (id, bootstrap) in &mut state.bootstraps {
                 if bootstrap.peer.peer_id == peer_id
@@ -374,9 +386,9 @@ impl RemoteAccessService {
                     let _ = lease.revoked_tx.send_replace(true);
                     revoked_leases.push(lease_id.clone());
                     pids_to_kill.push(lease.entry_pid);
-                    touched_agents.extend(
+                    submitted_work.extend(
                         lease
-                            .touched_agents
+                            .submitted_work
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .iter()
@@ -389,12 +401,12 @@ impl RemoteAccessService {
                 cancelled_bootstraps,
                 revoked_leases,
                 pids_to_kill,
-                touched_agents.into_iter().collect::<Vec<_>>(),
+                submitted_work.into_iter().collect::<Vec<_>>(),
                 state.revocation_hook.clone(),
             )
         };
 
-        cancel_touched_agents(self.agent_root.as_ref(), touched_agents).await;
+        cancel_submitted_work(self.agent_root.as_ref(), submitted_work).await;
 
         let mut terminated_pids = Vec::new();
         for pid in pids_to_kill {
@@ -423,7 +435,7 @@ impl RemoteAccessService {
         lease_id: &str,
         caller_peer_id: Option<&str>,
     ) -> Result<RevocationReport, ErrorCode> {
-        let (peer_id, entry_pid, touched_agents) = {
+        let (peer_id, entry_pid, submitted_work) = {
             let mut state = self.state.lock().await;
             let lease = state.leases.get_mut(lease_id).ok_or(ErrorCode::NotFound)?;
             if let Some(expected_peer) = caller_peer_id
@@ -436,17 +448,17 @@ impl RemoteAccessService {
             }
             lease.status = RemoteLeaseStatus::Revoked;
             let _ = lease.revoked_tx.send_replace(true);
-            let targets: Vec<String> = lease
-                .touched_agents
+            let submissions: Vec<(String, String)> = lease
+                .submitted_work
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .iter()
                 .cloned()
                 .collect();
-            (lease.peer_id.clone(), lease.entry_pid, targets)
+            (lease.peer_id.clone(), lease.entry_pid, submissions)
         };
 
-        cancel_touched_agents(self.agent_root.as_ref(), touched_agents).await;
+        cancel_submitted_work(self.agent_root.as_ref(), submitted_work).await;
 
         let terminated_pids = self
             .procfs
@@ -467,15 +479,15 @@ impl RemoteAccessService {
     /// Expire all leases whose deadline has elapsed and terminate their lineages.
     pub async fn expire_due_leases(&self) -> Vec<RevocationReport> {
         let now = Instant::now();
-        let expired: Vec<(String, String, Pid, Vec<String>)> = {
+        let expired = {
             let mut state = self.state.lock().await;
             let mut due = Vec::new();
             for (lease_id, lease) in &mut state.leases {
                 if lease.is_expired_at(now) {
                     lease.status = RemoteLeaseStatus::Expired;
                     let _ = lease.revoked_tx.send_replace(true);
-                    let targets: Vec<String> = lease
-                        .touched_agents
+                    let submissions: Vec<(String, String)> = lease
+                        .submitted_work
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .iter()
@@ -485,7 +497,7 @@ impl RemoteAccessService {
                         lease.peer_id.clone(),
                         lease_id.clone(),
                         lease.entry_pid,
-                        targets,
+                        submissions,
                     ));
                 }
             }
@@ -493,8 +505,8 @@ impl RemoteAccessService {
         };
 
         let mut reports = Vec::new();
-        for (peer_id, lease_id, entry_pid, touched_agents) in expired {
-            cancel_touched_agents(self.agent_root.as_ref(), touched_agents).await;
+        for (peer_id, lease_id, entry_pid, submitted_work) in expired {
+            cancel_submitted_work(self.agent_root.as_ref(), submitted_work).await;
             let terminated_pids = self
                 .procfs
                 .terminate_lineage(entry_pid)
@@ -618,11 +630,11 @@ impl RemoteAccessService {
         });
 
         let (revoked_tx, revoked_rx) = watch::channel(false);
-        let touched_agents = Arc::new(StdMutex::new(BTreeSet::new()));
+        let submitted_work = Arc::new(StdMutex::new(BTreeSet::new()));
         let namespace = LiveNamespace::new(self.login_namespace.snapshot().child());
         if let Some(agent_root) = &self.agent_root {
             let tracked =
-                LeaseTrackedAgentView::new(agent_root, Arc::clone(&touched_agents), revoked_rx);
+                LeaseTrackedAgentView::new(agent_root, Arc::clone(&submitted_work), revoked_rx);
             namespace.replace_mount(
                 "/agent",
                 InProcessTransport::new(tracked),
@@ -707,7 +719,8 @@ impl RemoteAccessService {
                             expires_at_utc,
                             namespace,
                             context_fs,
-                            touched_agents,
+                            submitted_work,
+                            attachment_gen: 0,
                             revoked_tx,
                         },
                     );

@@ -121,6 +121,7 @@ pub struct RemoteNamespaceAttachment {
     pub entry_pid: Pid,
     pub namespace: Arc<MountFs>,
     pub revoked: RemoteRevocationSignal,
+    pub(crate) attachment_gen: u64,
 }
 
 mod pid_vec_serde {

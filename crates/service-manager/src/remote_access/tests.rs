@@ -714,3 +714,76 @@ async fn active_attached_lease_renews_past_ttl_and_expires_after_disconnect() {
         Some((Status::Exited, Some(130)))
     );
 }
+
+#[tokio::test]
+async fn overlapping_reattach_keeps_lease_active_when_older_stream_closes() {
+    let config = RemoteAccessConfig {
+        default_lease_ttl: Duration::from_millis(80),
+        min_lease_ttl: Duration::from_millis(40),
+        max_lease_ttl: Duration::from_secs(60),
+        default_user: "alan".to_string(),
+    };
+    let (procfs, _, service, _) = setup_fixture(config).await;
+    let peer_a = peer("node-overlap", "MacBook", "iroh-direct");
+    let transport = InProcessTransport::new(service.bootstrap_server_for_peer(peer_a.clone()));
+    let shell = Shell::new(transport.clone());
+
+    let boot_id = clone_bootstrap(&transport).await;
+    shell
+        .write(&format!("/new/{boot_id}/request"), b"{}")
+        .await
+        .expect("request");
+    let receipt: RemoteHandoffReceipt = serde_json::from_slice(
+        &shell
+            .cat(&format!("/new/{boot_id}/handoff"))
+            .await
+            .expect("handoff"),
+    )
+    .expect("receipt");
+
+    // Stream 1 attaches.
+    let att1 = service
+        .attach_lease(&peer_a, &receipt.lease_id)
+        .await
+        .expect("attach 1");
+    let (client1, server1) = duplex(16 * 1024);
+    let (r1, w1) = tokio::io::split(server1);
+    let svc1 = Arc::clone(&service);
+    let task1 = tokio::spawn(async move {
+        svc1.serve_attached_namespace(att1, BufReader::new(r1), w1)
+            .await
+    });
+
+    // Stream 2 reattaches BEFORE stream 1 closes.
+    let att2 = service
+        .attach_lease(&peer_a, &receipt.lease_id)
+        .await
+        .expect("attach 2");
+    let (client2, server2) = duplex(16 * 1024);
+    let (r2, w2) = tokio::io::split(server2);
+    let svc2 = Arc::clone(&service);
+    let task2 = tokio::spawn(async move {
+        svc2.serve_attached_namespace(att2, BufReader::new(r2), w2)
+            .await
+    });
+
+    // Dropping stream 1 must NOT detach stream 2; stream 2 must keep renewing past TTL.
+    drop(client1);
+    let _ = task1.await;
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        assert!(
+            service.expire_due_leases().await.is_empty(),
+            "closing stale stream 1 must not detach or expire active replacement stream 2"
+        );
+    }
+    let leases = service.list_leases().await;
+    assert_eq!(leases[0].status, RemoteLeaseStatus::Active);
+    assert_eq!(
+        procfs.try_observe_process_lifecycle(Pid::new(receipt.entry_pid)),
+        Some((Status::Running, None))
+    );
+
+    drop(client2);
+    let _ = task2.await;
+}
