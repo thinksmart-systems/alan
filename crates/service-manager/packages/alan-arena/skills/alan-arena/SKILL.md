@@ -82,7 +82,7 @@ Instruct the verifier to:
 1. Verify factual file/symbol claims, diffs, and check outcomes read-only against the codebase/namespace relative to `base_branch_id`.
 2. Score each contender explicitly against every acceptance criterion.
 3. Flag ungrounded claims, hidden coupling, security/boundary risks, or missing edge cases.
-4. Emit an explicit verdict: `select_candidate` (adopt the strongest single contender), `keep_base` (`KEEP_BASE` with `winner: null` when no contender beats the baseline or all contenders fail deterministic checks), or `compose_guidance` (synthesize cross-contender guidance with clear rationale).
+4. Emit an explicit verdict: `select_candidate` (adopt the strongest single contender), `keep_base` (`KEEP_BASE` with `winner: null` when no contender beats the baseline or all contenders fail deterministic checks), or `compose_guidance` (`winner: null`; synthesize cross-contender guidance with clear rationale without promoting a single contender patch).
 
 ### 4. Publish Verdict, Purge Losers & Deliver Scorecard
 

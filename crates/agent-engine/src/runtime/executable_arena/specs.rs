@@ -424,10 +424,10 @@ pub fn build_verifier_spawn_spec(
          Inspect candidate diffs, check outcomes, and read-only views, score every candidate \
          against the acceptance criteria relative to base branch `{}`, and return a JSON scorecard \
          with `scores` (array of {{`candidate`, `score`, `summary`}}), `verdict` \
-         (`select_candidate`, `keep_base`, or `compose_guidance`), `winner` (candidate label/id or \
-         null when `verdict` is `keep_base`), and `rationale`. Return `verdict: \"keep_base\"` \
-         with `winner: null` when no contender improves on the baseline or all contenders fail \
-         deterministic checks.\n\n\
+         (`select_candidate`, `keep_base`, or `compose_guidance`), `winner` (candidate label/id \
+         for `select_candidate`, or null when `verdict` is `keep_base` or `compose_guidance`), \
+         and `rationale`. Return `verdict: \"keep_base\"` with `winner: null` when no contender \
+         improves on the baseline or all contenders fail deterministic checks.\n\n\
          Problem Statement:\n{}\n\n\
          Acceptance Criteria:\n{}\n\n\
          Candidates:\n{dossier}",

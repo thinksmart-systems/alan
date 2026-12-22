@@ -290,6 +290,98 @@ fn parse_verifier_scorecard_supports_keep_base_shorthand_and_rejects_contradicto
         "winner": null
     }));
     assert!(parse_verifier_scorecard(&unknown_alias, &contenders).is_err());
+
+    // compose_guidance must not select a single executable winner.
+    let compose_with_winner =
+        ArenaSubagentOutput::completed("compose-bad").with_structured_output(json!({
+            "scores": [{"candidate": "Contender A", "score": 0.8}],
+            "verdict": "compose_guidance",
+            "winner": "Contender A",
+            "rationale": "combine both"
+        }));
+    assert!(parse_verifier_scorecard(&compose_with_winner, &contenders).is_err());
+
+    let compose_null_winner =
+        ArenaSubagentOutput::completed("compose-ok").with_structured_output(json!({
+            "scores": [{"candidate": "Contender A", "score": 0.8}],
+            "verdict": "compose_guidance",
+            "winner": null,
+            "rationale": "combine INV verification with DOM contract"
+        }));
+    let parsed_compose = parse_verifier_scorecard(&compose_null_winner, &contenders).unwrap();
+    assert_eq!(parsed_compose.verdict, ArenaVerdictKind::ComposeGuidance);
+    assert!(parsed_compose.winner_id.is_none());
+}
+
+#[tokio::test]
+async fn rollout_recorder_persists_contrast_record_from_completed_bakeoff() {
+    use crate::rollout::{RolloutItem, RolloutRecorder};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let recorder = Arc::new(
+        RolloutRecorder::new_in_dir("arena-contrast-e2e", "mock-model", tmp.path())
+            .await
+            .unwrap(),
+    );
+    let rollout_path = recorder.path().to_path_buf();
+
+    let port = Arc::new(ContrastMockPort::default());
+    let exit_registry = ArenaExitFlushRegistry::new();
+    let coordinator = ExecutableArenaCoordinator::new(exit_registry.clone())
+        .with_sandbox_backend(SandboxBackendKind::Seatbelt)
+        .with_workspace_port(port)
+        .with_rollout_recorder(recorder);
+
+    let mut request = default_probe_request(ArenaMode::Executable);
+    request.workstream = Some("retry-fix".to_string());
+
+    let spawn_fn: ArenaSpawnFn = Arc::new(|spec, _cancel| {
+        Box::pin(async move {
+            let is_verifier = matches!(
+                &spec.target,
+                alan_agent_protocol::SpawnTarget::AdHocSubagent { role }
+                if role == "arena-verifier"
+            );
+            if is_verifier {
+                Ok(
+                    ArenaSubagentOutput::completed("compose").with_structured_output(json!({
+                        "scores": [
+                            {"candidate": "Contender A", "score": 0.72, "summary": "inv check"},
+                            {"candidate": "Contender B", "score": 0.75, "summary": "dom fix"}
+                        ],
+                        "verdict": "compose_guidance",
+                        "winner": null,
+                        "rationale": "Combine INV test discipline with DOM contract fix"
+                    })),
+                )
+            } else {
+                Ok(ArenaSubagentOutput::completed("contender done"))
+            }
+        })
+    });
+
+    let result = coordinator
+        .run_bakeoff(&request, spawn_fn, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(result.verdict, ArenaVerdictKind::ComposeGuidance);
+    assert!(result.selected_candidate_id.is_none());
+    assert!(result.selected_workspace_ref.is_none());
+    assert_eq!(exit_registry.pending_count(), 0);
+
+    let history = RolloutRecorder::load_history(&rollout_path).await.unwrap();
+    let persisted: Vec<ArenaContrastRecord> = history
+        .iter()
+        .filter_map(|item| match item {
+            RolloutItem::Message(msg) => msg.content.as_deref(),
+            _ => None,
+        })
+        .flat_map(ArenaContrastRecord::extract_from_rollout_text)
+        .collect();
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].verdict, ArenaVerdictKind::ComposeGuidance);
+    assert!(persisted[0].selected_candidate_id.is_none());
+    assert_eq!(persisted[0].workstream.as_deref(), Some("retry-fix"));
 }
 
 #[test]

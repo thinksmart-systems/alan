@@ -22,6 +22,7 @@ use super::{
     ArenaWorkspacePort, ExecutableArenaError, ExecutableArenaRequest,
     ensure_executable_arena_sandbox, validate_no_raw_host_path, validate_opaque_workspace_ref,
 };
+use crate::rollout::RolloutRecorder;
 use crate::runtime::delegated_child_run::ChildRuntimeStatus;
 use crate::tools::{SandboxBackendKind, detect_backend};
 
@@ -158,6 +159,7 @@ pub struct ExecutableArenaCoordinator {
     sandbox_backend: SandboxBackendKind,
     workspace_port: Option<Arc<dyn ArenaWorkspacePort>>,
     branch_client: Option<BranchFsApClient>,
+    rollout_recorder: Option<Arc<RolloutRecorder>>,
     exit_registry: ArenaExitFlushRegistry,
 }
 
@@ -168,6 +170,7 @@ impl ExecutableArenaCoordinator {
             sandbox_backend: detect_backend(),
             workspace_port: None,
             branch_client: None,
+            rollout_recorder: None,
             exit_registry,
         }
     }
@@ -187,6 +190,13 @@ impl ExecutableArenaCoordinator {
     /// Attach `/mnt/branch` `aP` client for branch lifecycle coordination.
     pub fn with_branch_client(mut self, client: BranchFsApClient) -> Self {
         self.branch_client = Some(client);
+        self
+    }
+
+    /// Attach a [`RolloutRecorder`] so completed contrastive bakeoffs persist their
+    /// scrubbed [`ArenaContrastRecord`] into standard Rollout evidence.
+    pub fn with_rollout_recorder(mut self, recorder: Arc<RolloutRecorder>) -> Self {
+        self.rollout_recorder = Some(recorder);
         self
     }
 
@@ -292,6 +302,9 @@ impl ExecutableArenaCoordinator {
                 )
             })
             .transpose()?;
+        if let (Some(recorder), Some(record)) = (&self.rollout_recorder, &contrast_record) {
+            record.persist_to_rollout(recorder).await?;
+        }
 
         Ok(ArenaBakeoffResult {
             mode: ArenaMode::ReadOnly,
@@ -660,6 +673,9 @@ impl ExecutableArenaCoordinator {
             scorecard.rationale.as_deref(),
             &outcomes,
         )?;
+        if let Some(recorder) = &self.rollout_recorder {
+            contrast_record.persist_to_rollout(recorder).await?;
+        }
 
         Ok(ArenaBakeoffResult {
             mode: ArenaMode::Executable,
@@ -856,10 +872,16 @@ pub fn parse_verifier_scorecard(
             })?;
             Some(resolve_id(token)?)
         }
-        ArenaVerdictKind::ComposeGuidance => match raw_winner {
-            Some(token) if !token.eq_ignore_ascii_case("keep_base") => Some(resolve_id(token)?),
-            _ => None,
-        },
+        ArenaVerdictKind::ComposeGuidance => {
+            if let Some(token) = raw_winner
+                && !token.eq_ignore_ascii_case("keep_base")
+            {
+                return Err(ExecutableArenaError::ExecutionFailed(format!(
+                    "compose_guidance verdict cannot also select winner `{token}`"
+                )));
+            }
+            None
+        }
     };
     if let Some(rationale) = raw_card.rationale.as_deref() {
         validate_no_raw_host_path(rationale)?;

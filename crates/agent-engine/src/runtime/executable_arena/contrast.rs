@@ -11,6 +11,7 @@ use super::{
     validate_no_raw_host_path,
 };
 use crate::evidence::redact_secret_tokens;
+use crate::rollout::{RolloutMessageRole, RolloutRecorder};
 
 /// Current schema version for [`ArenaContrastRecord`].
 pub const ARENA_CONTRAST_RECORD_VERSION: u8 = 1;
@@ -325,6 +326,27 @@ impl ArenaContrastRecord {
         Ok(format!(
             "{ARENA_CONTRAST_RECORD_BEGIN}\n{payload}\n{ARENA_CONTRAST_RECORD_END}"
         ))
+    }
+
+    /// Persist this scrubbed contrast record into a [`RolloutRecorder`] as a system
+    /// evidence message so offline `Memory Dream` consolidation can ingest it read-only.
+    pub async fn persist_to_rollout(
+        &self,
+        recorder: &RolloutRecorder,
+    ) -> Result<(), ExecutableArenaError> {
+        let evidence_text = self.to_rollout_evidence_text()?;
+        recorder
+            .record_message(
+                RolloutMessageRole::System,
+                Some(evidence_text.as_str()),
+                Some("alan_arena"),
+            )
+            .await
+            .map_err(|err| {
+                ExecutableArenaError::ExecutionFailed(format!(
+                    "failed to persist ArenaContrastRecord to rollout evidence: {err}"
+                ))
+            })
     }
 
     /// Strictly parse a single delimited [`ArenaContrastRecord`] block from rollout text.
