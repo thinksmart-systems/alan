@@ -140,6 +140,7 @@ impl AlanOsHost {
             boot_id: service_manager.boot_id(),
             pid: std::process::id(),
             owner_kind,
+            root_trust_posture: Some(base_process_config.trust_posture.as_str().to_string()),
             readiness: HostReadiness::Ready,
             socket: paths.socket.clone(),
         };
@@ -674,6 +675,7 @@ mod tests {
             boot_id: Uuid::new_v4(),
             pid: 0,
             owner_kind: HostOwnerKind::Cli,
+            root_trust_posture: None,
             readiness: HostReadiness::Ready,
             socket: paths.socket.clone(),
         };

@@ -246,6 +246,8 @@ pub struct HostStatus {
     pub pid: u32,
     #[serde(default)]
     pub owner_kind: HostOwnerKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_trust_posture: Option<String>,
     pub readiness: HostReadiness,
     pub socket: PathBuf,
 }

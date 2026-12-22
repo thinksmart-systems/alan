@@ -450,6 +450,7 @@ fn host_status_reports_stopping_without_attaching() {
         boot_id: uuid::Uuid::new_v4(),
         pid: std::process::id(),
         owner_kind: alan_os_host::HostOwnerKind::Cli,
+        root_trust_posture: None,
         readiness: HostReadiness::Stopping,
         socket: paths.socket,
     };

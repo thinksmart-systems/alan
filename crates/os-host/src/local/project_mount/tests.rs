@@ -13,6 +13,7 @@ async fn project_reply_requires_boot_operation_and_valid_error_shape() {
         boot_id: boot,
         pid: std::process::id(),
         owner_kind: HostOwnerKind::Isolated,
+        root_trust_posture: None,
         readiness: HostReadiness::Ready,
         socket: paths.socket.clone(),
     };

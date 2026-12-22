@@ -1,7 +1,7 @@
 //! Coarse-grained MCP tools and `alan://` resource reader.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -9,9 +9,9 @@ use alan_agent_engine::TrustPosture;
 use alan_agent_protocol::{ContentPart, InputIntent, InputMode, ReasoningEffort};
 use alan_ap::FileKind;
 use alan_os_host::{
-    EmbedEvent, EmbedEventStream, HostCommandPlane, HostEndpointPaths, LocalAttachment,
-    OpenSessionRequest, ReifiedMountHandle, RootAgentClient, SavedProjectGrantStore,
-    SessionMountSpec,
+    EmbedEvent, EmbedEventStream, HostCommandPlane, HostEndpointPaths, HostProjectMount,
+    LocalAttachment, OpenSessionRequest, ReifiedMountHandle, RootAgentClient,
+    SavedProjectGrantStore, SessionMountSpec,
 };
 use alan_service_manager::{RootBindingMode, RootPackageBinding, validate_package_id};
 use alan_shell::Shell;
@@ -268,6 +268,30 @@ async fn tool_start(registry: &McpRegistry, args: Value) -> Result<Value> {
     Ok(out)
 }
 
+pub(super) fn translate_cwd_to_session_mount(
+    host_cwd: &Path,
+    mounts: &[HostProjectMount],
+) -> Result<String> {
+    let matched = mounts
+        .iter()
+        .filter(|mount| host_cwd.starts_with(&mount.host_path))
+        .max_by_key(|mount| mount.host_path.components().count())
+        .with_context(|| {
+            format!(
+                "requested working directory `{}` is not covered by any mount opened for this session",
+                host_cwd.display()
+            )
+        })?;
+    let suffix = host_cwd
+        .strip_prefix(&matched.host_path)
+        .context("strip matched session mount prefix")?;
+    let mut ns_path = PathBuf::from(&matched.grant.namespace_path);
+    for component in suffix.components() {
+        ns_path.push(component.as_os_str());
+    }
+    Ok(ns_path.to_string_lossy().into_owned())
+}
+
 async fn start_scoped_canonical_session(
     registry: &McpRegistry,
     instance_id: String,
@@ -275,6 +299,11 @@ async fn start_scoped_canonical_session(
     posture: TrustPosture,
     reify_ro: Option<PathBuf>,
 ) -> Result<Value> {
+    ensure!(
+        args.packages.is_empty() && args.fileservers.is_empty() && args.resume_rollout_id.is_none(),
+        "`packages`, `fileservers`, and `resume_rollout_id` are not supported when attaching to the canonical Alan host; launch `alan mcp-serve --isolated` to boot an isolated host with those options"
+    );
+
     let explicit_cwd = args.cwd.map(PathBuf::from);
     let mut host_mounts = Vec::new();
     let granted_cwd = if !args.grants.is_empty() || explicit_cwd.is_some() {
@@ -305,9 +334,7 @@ async fn start_scoped_canonical_session(
 
     let opened = HostCommandPlane::new(paths.clone())
         .open_session(OpenSessionRequest {
-            cwd: granted_cwd
-                .as_ref()
-                .map(|r| r.namespace_path.display().to_string()),
+            cwd: None,
             trust_posture: Some(posture),
             llm_connection: None,
             ephemeral_rollout: Some(args.ephemeral),
@@ -315,22 +342,47 @@ async fn start_scoped_canonical_session(
         })
         .await?;
 
-    let target = validate_agent_target(&opened.agent_path)?;
-    let attachment = LocalAttachment::new(paths.clone())
-        .connect_automation(&target)
-        .await?;
-    let shell = Shell::new(attachment.root.clone());
-    let stream = EmbedEventStream::open(shell.clone(), target.clone()).await?;
-    let collector = EventCollector::start(stream);
-    let reified_mount = match reify_ro {
-        Some(dir) => Some(
-            ReifiedMountHandle::mount_at(
-                dir,
-                Arc::new(TransportFileServer(attachment.root.clone())),
-            )
-            .await?,
-        ),
-        None => None,
+    let setup = async {
+        let target = validate_agent_target(&opened.agent_path)?;
+        let attachment = LocalAttachment::new(paths.clone())
+            .connect_automation(&target)
+            .await?;
+        let shell = Shell::new(attachment.root.clone());
+        if let Some(resolved) = &granted_cwd {
+            let session_cwd = translate_cwd_to_session_mount(&resolved.host_path, &opened.grants)?;
+            let cmd = format!(
+                "project-cwd-v1 {}",
+                json!({ "id": Uuid::new_v4().to_string(), "path": session_cwd })
+            );
+            shell
+                .write(&format!("{target}/machine/ctl"), cmd.as_bytes())
+                .await
+                .map_err(|err| anyhow::anyhow!("set initial project-cwd-v1 failed: {err:?}"))?;
+        }
+        let stream = EmbedEventStream::open(shell.clone(), target.clone()).await?;
+        let collector = EventCollector::start(stream);
+        let reified_mount = match reify_ro {
+            Some(dir) => Some(
+                ReifiedMountHandle::mount_at(
+                    dir,
+                    Arc::new(TransportFileServer(attachment.root.clone())),
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        Ok::<_, anyhow::Error>((target, shell, collector, reified_mount))
+    }
+    .await;
+
+    let (target, shell, collector, reified_mount) = match setup {
+        Ok(parts) => parts,
+        Err(err) => {
+            let _ = HostCommandPlane::new(paths.clone())
+                .close_session(opened.pid)
+                .await;
+            return Err(err);
+        }
     };
     let reified_str = reified_mount
         .as_ref()

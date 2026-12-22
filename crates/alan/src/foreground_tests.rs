@@ -646,3 +646,40 @@ async fn foreground_workstream_adapter_loads_overview_and_handles_controls() {
         WorkstreamState::Archived
     );
 }
+
+#[test]
+fn validate_attached_root_posture_rejects_mismatched_and_missing_postures() {
+    let paths = HostEndpointPaths::from_endpoint_dir(Path::new("/tmp/alan-posture-test")).unwrap();
+    let status = |posture: Option<&str>| alan_os_host::HostStatus {
+        version: 2,
+        local_attachment_protocol_version: 4,
+        boot_id: uuid::Uuid::new_v4(),
+        pid: 42,
+        owner_kind: alan_os_host::HostOwnerKind::Cli,
+        root_trust_posture: posture.map(str::to_string),
+        readiness: alan_os_host::HostReadiness::Ready,
+        socket: paths.socket.clone(),
+    };
+
+    assert_eq!(
+        validate_attached_root_posture(
+            &status(Some("governed")),
+            alan_agent_engine::TrustPosture::Governed
+        )
+        .unwrap(),
+        alan_agent_engine::TrustPosture::Governed
+    );
+
+    let err = validate_attached_root_posture(
+        &status(Some("host_account_trusted")),
+        alan_agent_engine::TrustPosture::Governed,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("host_account_trusted"));
+    assert!(err.to_string().contains("--isolated"));
+
+    let missing =
+        validate_attached_root_posture(&status(None), alan_agent_engine::TrustPosture::Governed)
+            .unwrap_err();
+    assert!(missing.to_string().contains("root_trust_posture"));
+}

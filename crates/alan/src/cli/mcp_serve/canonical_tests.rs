@@ -120,3 +120,71 @@ async fn concurrent_external_mcp_clients_share_canonical_host_with_distinct_scop
     let _ = stop_tx.send(());
     server_task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn canonical_alan_start_rejects_unsupported_isolated_only_options() {
+    let offline_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let registry = McpRegistry::with_options(false, Some(offline_dir.path().to_path_buf()));
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+
+    for (label, args) in [
+        ("packages", json!({ "packages": ["sample-pkg"] })),
+        ("fileservers", json!({ "fileservers": ["sample=ro"] })),
+        (
+            "resume_rollout_id",
+            json!({ "resume_rollout_id": "rollout-123" }),
+        ),
+    ] {
+        let res = dispatch_tool_call(&registry, "alan_start", args, rx.clone()).await;
+        let (payload, is_error) = parse_tool_result(&res);
+        assert!(is_error, "{label} should fail closed: {payload}");
+        let msg = payload["error"].as_str().unwrap_or_default();
+        assert!(
+            msg.contains("--isolated"),
+            "{label} error should guide caller to --isolated: {payload}"
+        );
+    }
+}
+
+#[test]
+fn translate_cwd_to_session_mount_maps_root_and_nested_subpaths() {
+    use alan_os_host::HostProjectMount;
+    use alan_service_manager::{HostMountAccess, HostMountGrantRecord};
+    use std::path::{Path, PathBuf};
+
+    let mount = HostProjectMount {
+        grant: HostMountGrantRecord {
+            id: "req-1".to_string(),
+            label: "example-repo".to_string(),
+            namespace_path: "/mnt/project-req-1".to_string(),
+            access: HostMountAccess::ReadWrite,
+            provenance: "scoped-session".to_string(),
+            active: true,
+        },
+        host_path: PathBuf::from("/tmp/example-repo"),
+    };
+
+    assert_eq!(
+        super::tools::translate_cwd_to_session_mount(
+            Path::new("/tmp/example-repo"),
+            std::slice::from_ref(&mount)
+        )
+        .unwrap(),
+        "/mnt/project-req-1"
+    );
+    assert_eq!(
+        super::tools::translate_cwd_to_session_mount(
+            Path::new("/tmp/example-repo/crates/alan"),
+            std::slice::from_ref(&mount)
+        )
+        .unwrap(),
+        "/mnt/project-req-1/crates/alan"
+    );
+    assert!(
+        super::tools::translate_cwd_to_session_mount(
+            Path::new("/tmp/other-repo"),
+            std::slice::from_ref(&mount)
+        )
+        .is_err()
+    );
+}

@@ -163,8 +163,23 @@ pub(super) async fn run_bare_in_foreground_instance(
         .or(explicit_cwd)
         .or(ambient_cwd);
 
-    // Attach-first: if a canonical instance is already live, attach as a non-owning client.
-    if attach_first && paths.probe_live_host()?.is_some() {
+    // Attach-first: if a canonical instance is already live, validate its posture before attaching.
+    if attach_first && let Some(live_status) = paths.probe_live_host()? {
+        let verified_posture = match validate_attached_root_posture(&live_status, trust_posture) {
+            Ok(posture) => posture,
+            Err(error) => {
+                if is_json_mode {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "type": "error",
+                            "message": format!("{error:#}"),
+                        })
+                    );
+                }
+                return Err(error);
+            }
+        };
         return run_bare_attached_client(
             paths,
             mode,
@@ -173,7 +188,7 @@ pub(super) async fn run_bare_in_foreground_instance(
             candidate_cwd,
             oneshot_grant_cwd,
             no_auto_mount,
-            trust_posture,
+            verified_posture,
             alan_agent_engine::MemoryDomain::Default,
             &mut interrupt,
             &mut terminate,
@@ -220,6 +235,25 @@ pub(super) async fn run_bare_in_foreground_instance(
                     .downcast_ref::<alan_os_host::HostAlreadyRunning>()
                     .is_some() =>
         {
+            let live_status = paths
+                .probe_live_host()?
+                .context("canonical Alan host reported running but status is unavailable")?;
+            let verified_posture = match validate_attached_root_posture(&live_status, trust_posture)
+            {
+                Ok(posture) => posture,
+                Err(error) => {
+                    if is_json_mode {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "type": "error",
+                                "message": format!("{error:#}"),
+                            })
+                        );
+                    }
+                    return Err(error);
+                }
+            };
             return run_bare_attached_client(
                 paths,
                 mode,
@@ -228,7 +262,7 @@ pub(super) async fn run_bare_in_foreground_instance(
                 candidate_cwd,
                 oneshot_grant_cwd,
                 no_auto_mount,
-                trust_posture,
+                verified_posture,
                 active_memory_domain,
                 &mut interrupt,
                 &mut terminate,
@@ -689,4 +723,29 @@ async fn auto_mount_initial_project(
         },
         mounted.host_path,
     ))
+}
+
+pub(crate) fn validate_attached_root_posture(
+    status: &alan_os_host::HostStatus,
+    requested: alan_agent_engine::TrustPosture,
+) -> Result<alan_agent_engine::TrustPosture> {
+    let Some(raw) = status.root_trust_posture.as_deref() else {
+        anyhow::bail!(
+            "cannot verify trust posture of running Alan host at {} (missing `root_trust_posture` in host.json); restart the host or pass `--isolated`",
+            status.socket.display()
+        );
+    };
+    let actual = alan_agent_engine::TrustPosture::from_internal_token(raw).map_err(|err| {
+        anyhow::anyhow!(
+            "running Alan host at {} reported unrecognized `root_trust_posture` `{raw}`: {err}",
+            status.socket.display()
+        )
+    })?;
+    anyhow::ensure!(
+        actual == requested,
+        "cannot attach bare `alan` with requested posture `{}` to running canonical host whose `/agent/root` runs with `{}` (pass `--isolated` for an independent instance, or restart the canonical host with the desired posture)",
+        requested.as_str(),
+        actual.as_str()
+    );
+    Ok(actual)
 }
