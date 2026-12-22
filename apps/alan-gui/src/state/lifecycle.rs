@@ -230,10 +230,10 @@ impl Store {
                     };
                     if let Some(host) = owned_host {
                         store.attach_canonical_owned(host, focus);
-                    } else if !store
-                        .instances
-                        .with_untracked(|list| list.iter().any(|i| i.key() == boot_id))
-                    {
+                    } else if !store.instances.with_untracked(|list| {
+                        list.iter()
+                            .any(|i| i.key() == boot_id && !matches!(i.link, Link::Lost(_)))
+                    }) {
                         store.attach(candidate);
                     }
                     if mode == LaunchMode::Ephemeral {

@@ -481,9 +481,15 @@ async fn rollback_hint(session: &Session, agent: &str, cursor: &mut Option<u64>)
 // boot_setup::mount_standard_namespace_roots installs empty directory servers
 // here. Seeing /mnt alone does not mean a Process has e.g. /mnt/work.
 fn covers_path(mounts: &str, path: &str) -> bool {
+    covers_path_access(mounts, path, false)
+}
+
+fn covers_path_access(mounts: &str, path: &str, require_rw: bool) -> bool {
     mounts.lines().any(|line| {
-        matches!(line.rsplit_once(' '), Some((base, "ro" | "rw"))
-            if !matches!(base, "/mnt" | "/lib" | "/bin") && base.starts_with('/')
+        matches!(line.rsplit_once(' '), Some((base, mode @ ("ro" | "rw")))
+            if (!require_rw || mode == "rw")
+                && !matches!(base, "/mnt" | "/lib" | "/bin")
+                && base.starts_with('/')
                 && std::path::Path::new(path).starts_with(base))
     })
 }
@@ -768,12 +774,36 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
             if let Some(message) = validate_mount_target(agent, effective_root, &mounts) {
                 return submit_failed(key, target, body, mounts, message);
             }
+            let agent_namespace = if mounts
+                .iter()
+                .any(|c| c.grant_id.is_some() && c.namespace_path.is_some())
+            {
+                if let Some(pid) = agent
+                    .strip_prefix("/agent/")
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    let ns_file = format!("/proc/{pid}/namespace");
+                    session
+                        .shell
+                        .read_range_bounded(&ns_file, 0, None, 64 * 1024, Duration::from_secs(1))
+                        .await
+                        .ok()
+                        .and_then(|bytes| String::from_utf8(bytes).ok())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let mut resolved_mounts = Vec::with_capacity(mounts.len());
             for chip in &mounts {
                 if let (Some(grant_id), Some(ns_path)) = (&chip.grant_id, &chip.namespace_path)
                     && session
                         .has_active_grant(grant_id, ns_path, chip.read_write)
                         .await
+                    && agent_namespace
+                        .as_deref()
+                        .is_some_and(|ns| covers_path_access(ns, ns_path, chip.read_write))
                 {
                     resolved_mounts.push(
                         MountChip::new(chip.path.clone(), chip.read_write)
