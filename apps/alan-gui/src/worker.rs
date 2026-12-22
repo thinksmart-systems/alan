@@ -579,7 +579,8 @@ async fn refresh_loop(
                             continue;
                         };
                         let steer = match &other {
-                            Intent::Submit { body, steer: true, .. } => Some(body.clone()),
+                            Intent::Submit { body, steer: true, .. }
+                            | Intent::SubmitScoped { body, steer: true, .. } => Some(body.clone()),
                             _ => None,
                         };
                         let update = execute(session, agent, other).await;

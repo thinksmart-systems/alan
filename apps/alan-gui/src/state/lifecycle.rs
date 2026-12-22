@@ -206,17 +206,17 @@ impl Store {
                         let Some((body, focus)) =
                             store.finish_blank(id, Some(&boot_id), Some(&agent_path))
                         else {
-                            if owned_host.is_some() {
-                                store.drain_resources(vec![], owned_host);
-                                store.finish_shutdown();
-                            } else {
-                                spawn_detached(async move {
-                                    let _ = blocking(move || {
-                                        crate::client::close_session_sync(&candidate, opened_pid)
-                                    })
-                                    .await;
-                                });
+                            // Preserve ownership of the shared canonical host in case another
+                            // concurrent launch already attached to it; close only `opened_pid`.
+                            if let Some(host) = owned_host {
+                                store.attach_canonical_owned(host, false);
                             }
+                            spawn_detached(async move {
+                                let _ = blocking(move || {
+                                    crate::client::close_session_sync(&candidate, opened_pid)
+                                })
+                                .await;
+                            });
                             return;
                         };
                         (vec![(body, false, vec![])], focus)
