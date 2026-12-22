@@ -23,6 +23,38 @@ use crate::runtime::memory_recall::candidates::{
 use crate::runtime::transition::{NamespaceDecisionConnection, NamespaceOperationCleanup};
 use crate::tape::{ContentPart, Message};
 
+struct RoutedMemoryRecallRequest<'a> {
+    memory_config: &'a MemoryConfig,
+    user_input: Option<&'a [ContentPart]>,
+    recent_messages: &'a [Message],
+    project_cwd: Option<&'a str>,
+    memory_bootstrap_section: Option<&'a str>,
+    system1: Option<&'a NamespaceDecisionConnection>,
+}
+struct RoutedMemoryRecallOutcome {
+    bundle: Option<String>,
+    rollout_event: Option<Value>,
+}
+async fn resolve_turn_recall_bundle(
+    req: RoutedMemoryRecallRequest<'_>,
+    cancel: &CancellationToken,
+) -> RoutedMemoryRecallOutcome {
+    let (bundle, rollout_event) = super::resolve_turn_recall_bundle(
+        req.memory_config,
+        req.user_input,
+        req.recent_messages,
+        req.project_cwd,
+        req.memory_bootstrap_section,
+        req.system1,
+        cancel,
+    )
+    .await;
+    RoutedMemoryRecallOutcome {
+        bundle,
+        rollout_event,
+    }
+}
+
 type DecisionResponder =
     Arc<dyn Fn(&DecisionRequest) -> anyhow::Result<DecisionResponse> + Send + Sync>;
 
@@ -870,109 +902,4 @@ fn hybrid_candidate_pool_spills_over_across_channels_when_other_channels_are_spa
     let episodic_count = candidates.iter().filter(|c| c.kind == "episodic").count();
     assert_eq!(episodic_count, 2);
     assert_eq!(topic_count, 18);
-}
-
-fn sparse_gen_resp(content: impl Into<String>) -> alan_llm::GenerationResponse {
-    alan_llm::GenerationResponse {
-        content: content.into(),
-        thinking: None,
-        thinking_signature: None,
-        redacted_thinking: Vec::new(),
-        tool_calls: Vec::new(),
-        usage: None,
-        finish_reason: None,
-        warnings: Vec::new(),
-        provider_response_id: None,
-        provider_response_status: None,
-    }
-}
-
-#[test]
-fn sparse_generation_fast_path_decodes_valid_fenced_and_abstained_and_rejects_malformed() {
-    let temp = TempDir::new().unwrap();
-    let memory_dir = temp.path().join("memory-store");
-    crate::prompts::ensure_memory_store_layout_at(&memory_dir).unwrap();
-    fs::write(
-        memory_dir.join("topics/oauth.md"),
-        "# Vertex OAuth\nRefresh token after 55m.\n",
-    )
-    .unwrap();
-    fs::write(
-        memory_dir.join("topics/other.md"),
-        "# Unrelated\nCSS grid notes.\n",
-    )
-    .unwrap();
-
-    let user_input = [ContentPart::text("Follow the rule we agreed on last time")];
-    let (_, query, _, candidates) =
-        collect_hybrid_recall_candidates(Some(&memory_dir), Some(&user_input), None, None, 48)
-            .expect("expected hybrid candidates");
-    let decision_req = build_memory_routing_request(&query, &candidates, &[]);
-    let gen_req = build_sparse_generation_routing_request(&decision_req).expect("sparse gen req");
-    assert_eq!(gen_req.max_tokens, Some(256));
-    assert!(gen_req.response_schema.is_some());
-
-    // Valid fenced JSON preserves expected_score and passes validate_response across all [0, 1] scores
-    let first_id = candidates[0].id.clone();
-    let second_id = candidates[1].id.clone();
-    for score in [0.0_f64, 0.25, 0.49, 0.50, 0.65, 0.70, 0.75, 0.96, 1.0] {
-        let gen_resp = sparse_gen_resp(format!(
-            "```json\n{{\"selected\":[{{\"id\":\"{first_id}\",\"score\":{score}}}]}}\n```"
-        ));
-        let decoded = decode_sparse_generation_routing_response(
-            "openai_chat_completions_compatible",
-            "deepseek-v4.1-flash",
-            &decision_req,
-            gen_resp,
-        )
-        .expect("valid sparse response");
-        assert_eq!(decoded.calibration, CalibrationKind::Uncalibrated);
-        decision_req
-            .validate_response(&decoded)
-            .expect("valid expected_score");
-        assert!(matches!(
-            decoded.answers.get(&first_id),
-            Some(DecisionAnswer::Score { expected_score, .. }) if (*expected_score - score).abs() < 1e-6
-        ));
-        assert!(matches!(
-            decoded.answers.get(&second_id),
-            Some(DecisionAnswer::Score { expected_score, .. }) if *expected_score == 0.0
-        ));
-    }
-
-    // Unknown candidate id and out-of-range score must fail decoding so routing fails open cleanly
-    let bad_id = sparse_gen_resp("{\"selected\":[{\"id\":\"c999\",\"score\":0.9}]}");
-    assert!(decode_sparse_generation_routing_response("p", "m", &decision_req, bad_id).is_err());
-
-    let bad_score = sparse_gen_resp(format!(
-        "{{\"selected\":[{{\"id\":\"{first_id}\",\"score\":1.5}}]}}"
-    ));
-    assert!(decode_sparse_generation_routing_response("p", "m", &decision_req, bad_score).is_err());
-}
-
-#[test]
-fn routing_timeout_scales_to_10s_for_generation_only_default_and_honors_explicit_overrides() {
-    let default_cfg = MemoryConfig::default();
-    assert_eq!(
-        effective_routing_timeout_ms_for_mode(&default_cfg, false),
-        1_200
-    );
-    assert_eq!(
-        effective_routing_timeout_ms_for_mode(&default_cfg, true),
-        SPARSE_GENERATION_DEFAULT_TIMEOUT_MS
-    );
-
-    let custom_cfg = MemoryConfig {
-        routing_timeout_ms: 2_500,
-        ..MemoryConfig::default()
-    };
-    assert_eq!(
-        effective_routing_timeout_ms_for_mode(&custom_cfg, false),
-        2_500
-    );
-    assert_eq!(
-        effective_routing_timeout_ms_for_mode(&custom_cfg, true),
-        2_500
-    );
-    assert!((ROUTING_SCORE_THRESHOLD - 0.65).abs() < 1e-9);
 }

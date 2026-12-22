@@ -103,11 +103,14 @@ async fn eval_live_system1_memory_routing() {
         .parent()
         .expect("connections dir")
         .to_path_buf();
-    let (connections, _) =
+    let (mut connections, _) =
         ConnectionsFile::load_from_path(&bindings.metadata_path).expect("load ConnectionsFile");
 
     let (profile, role_model) =
         resolve_system1_profile_and_model(&connections_dir).expect("resolve system1 role");
+    if let (Some(model), Some(entry)) = (&role_model, connections.profiles.get_mut(&profile)) {
+        entry.settings.insert("model".into(), model.clone());
+    }
     let factory =
         ProductLlmClientFactory::new(host_store.credentials, Some(host_store.managed_auth));
     let mut client = factory
