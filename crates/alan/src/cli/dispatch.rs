@@ -33,10 +33,10 @@ pub struct Cli {
     /// Initial project directory candidate offered to bare `alan`.
     #[arg(long, value_name = "PATH")]
     pub cwd: Option<PathBuf>,
-    /// Do not automatically mount the launch project directory into `/mnt`.
+    /// Skip auto-mounting the launch project into `/mnt`.
     #[arg(long)]
     pub no_auto_mount: bool,
-    /// Boot an independent isolated foreground instance instead of targeting the canonical runtime directory.
+    /// Boot an isolated instance instead of the canonical host.
     #[arg(long)]
     pub isolated: bool,
     /// Record typed input advice using this evaluator profile; never auto-run advice.
