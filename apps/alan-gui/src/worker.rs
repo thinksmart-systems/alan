@@ -66,6 +66,11 @@ pub enum Intent {
         agent: String,
         body: String,
     },
+    SubmitScoped {
+        key: Key,
+        agent: String,
+        body: String,
+    },
     Keep {
         key: Key,
         request: Box<alan_agent_protocol::PromoteAgentRequest>,
@@ -224,6 +229,7 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
                     Intent::Namespace { key, .. }
                     | Intent::ReferenceTargets { key, .. }
                     | Intent::FirstInput { key, .. }
+                    | Intent::SubmitScoped { key, .. }
                     | Intent::Resume { key, .. }
                     | Intent::Keep { key, .. }
                     | Intent::NewAgent { key, .. }
@@ -251,13 +257,15 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
 fn reject_write(intent: Intent, updates: &mpsc::UnboundedSender<Update>) {
     let message = "Agent unavailable. Operation withheld.".to_string();
     let update = match intent {
-        Intent::FirstInput { key, agent, body } => Update::SubmitFailed {
-            key,
-            agent,
-            body,
-            mounts: vec![],
-            message,
-        },
+        Intent::FirstInput { key, agent, body } | Intent::SubmitScoped { key, agent, body } => {
+            Update::SubmitFailed {
+                key,
+                agent,
+                body,
+                mounts: vec![],
+                message,
+            }
+        }
         Intent::NewAgent { request, .. } => Update::CreationFailed { request, message },
         Intent::Submit {
             key,
@@ -601,7 +609,11 @@ pub(crate) fn validate_mount_target(
     root_agent: Option<&str>,
     mounts: &[MountChip],
 ) -> Option<String> {
-    if mounts.is_empty() {
+    if mounts.is_empty()
+        || mounts
+            .iter()
+            .all(|chip| chip.grant_id.is_some() && chip.namespace_path.is_some())
+    {
         return None;
     }
     let Some(root) = root_agent.filter(|r| !r.is_empty()) else {
@@ -658,6 +670,60 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
                 steer: false,
                 mounts: vec![],
             }
+        }
+        Intent::SubmitScoped {
+            key,
+            agent: target,
+            body,
+        } => {
+            if key != session.boot_id {
+                return Update::SubmitFailed {
+                    key,
+                    agent: target,
+                    body,
+                    mounts: vec![],
+                    message: "Host changed before delivery".into(),
+                };
+            }
+            let valid_target = target == "/agent/root"
+                || target
+                    .strip_prefix("/agent/")
+                    .is_some_and(|pid| pid.parse::<u64>().is_ok());
+            if !valid_target || session.shell.stat(&target).await.is_err() {
+                return Update::SubmitFailed {
+                    key,
+                    agent: target,
+                    body,
+                    mounts: vec![],
+                    message: "Target agent unavailable before delivery".into(),
+                };
+            }
+            let (intent, mode, effective_body) = match prepare_submission_payload(&body, false, &[])
+            {
+                Ok(payload) => payload,
+                Err(msg) => {
+                    return Update::SubmitFailed {
+                        agent: target,
+                        key,
+                        body,
+                        mounts: vec![],
+                        message: msg.into(),
+                    };
+                }
+            };
+            return match session.submit(&target, intent, &effective_body, mode).await {
+                Ok(mut write) => {
+                    write.preview = crate::state::preview(&body, 80);
+                    Update::InputWritten { key, write }
+                }
+                Err(err) => Update::SubmitFailed {
+                    agent: target,
+                    key,
+                    body,
+                    mounts: vec![],
+                    message: format!("{err:#}"),
+                },
+            };
         }
         other => other,
     };
@@ -739,7 +805,7 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
                     );
                     continue;
                 }
-                if agent != "/agent/root" {
+                if effective_root != Some(agent) {
                     return Update::SubmitFailed {
                         agent: target,
                         key,
@@ -846,9 +912,10 @@ async fn apply_control(
     target: &str,
     operation: Control,
 ) -> anyhow::Result<String> {
+    let is_peer_delegation = matches!(operation, Control::Delegation(_, _));
     anyhow::ensure!(
         boot == session.boot_id
-            && target == active
+            && (is_peer_delegation || target == active)
             && target
                 .strip_prefix("/agent/")
                 .is_some_and(|pid| pid.parse::<u64>().is_ok()),

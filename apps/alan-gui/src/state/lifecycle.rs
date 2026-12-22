@@ -201,12 +201,25 @@ impl Store {
                     }
                     if !inputs.is_empty() {
                         for (body, steer, extra) in inputs {
-                            store.send(Intent::Submit {
+                            // Startup chips were already mounted onto `agent_path` by `open_session_sync`;
+                            // deliver via `FirstInput` so delivery succeeds even if the user switched
+                            // foreground views (`focus == false`) before session creation finished.
+                            let effective_body = if extra.is_empty() && resolved_chips.is_empty() {
+                                body
+                            } else {
+                                let chips = if !extra.is_empty() {
+                                    &extra
+                                } else {
+                                    &resolved_chips
+                                };
+                                crate::worker::prepare_submission_payload(&body, steer, chips)
+                                    .map(|(_, _, rendered)| rendered)
+                                    .unwrap_or(body)
+                            };
+                            store.send(Intent::SubmitScoped {
                                 key: boot_id.clone(),
                                 agent: agent_path.clone(),
-                                body,
-                                steer,
-                                mounts: extra,
+                                body: effective_body,
                             });
                         }
                     }
@@ -448,7 +461,19 @@ impl Store {
         {
             return Some(p);
         }
-        let dir = self.with_focused(|i| i.project_dir.clone()).flatten()?;
+        let dir = self
+            .with_focused(|i| {
+                i.project_dir.clone().or_else(|| {
+                    let boot = i.key().to_string();
+                    let agent = i.agent_path();
+                    self.scoped_workstreams.with(|list| {
+                        list.iter()
+                            .find(|(b, a, _, _)| b == &boot && a == &agent)
+                            .map(|(_, _, dir, _)| dir.clone())
+                    })
+                })
+            })
+            .flatten()?;
         self.projects.with(|list| {
             list.iter()
                 .find(|p| same_dir(&p.canonical_root_path, &dir))
@@ -456,19 +481,40 @@ impl Store {
         })
     }
 
+    fn scoped_workstream_for_dir(&self, dir: &Path) -> Option<(Key, String)> {
+        let live_boots: Vec<Key> = self
+            .instances
+            .with(|list| list.iter().map(|i| i.key().to_string()).collect());
+        self.scoped_workstreams.with(|list| {
+            list.iter()
+                .rev()
+                .find(|(boot, _, ws_dir, _)| {
+                    live_boots.iter().any(|b| b == boot) && same_dir(ws_dir, dir)
+                })
+                .map(|(boot, agent, _, _)| (boot.clone(), agent.clone()))
+        })
+    }
+
     pub(crate) fn has_project_boot(&self, dir: &Path) -> bool {
         self.instances
             .with(|list| list.iter().any(|i| i.belongs_to(dir)))
+            || self.scoped_workstream_for_dir(dir).is_some()
     }
 
     pub(super) fn project_boot(&self, dir: &Path) -> Option<Instance> {
         let focus = self.focus.get();
-        self.instances.with(|list| {
+        let direct = self.instances.with(|list| {
             list.iter()
                 .find(|i| Some(i.key()) == focus.as_deref() && i.belongs_to(dir))
                 .or_else(|| primary_instance_for_dir(list, dir))
                 .cloned()
-        })
+        });
+        if direct.is_some() {
+            return direct;
+        }
+        let (boot, _) = self.scoped_workstream_for_dir(dir)?;
+        self.instances
+            .with(|list| list.iter().find(|i| i.key() == boot).cloned())
     }
 
     pub fn instance_for_project(&self, project: &ProjectRecordDto) -> Option<Instance> {
@@ -476,7 +522,9 @@ impl Store {
     }
 
     pub(super) fn choose_project_boot(&self, dir: &Path) {
-        if let Some(inst) = self.project_boot(dir) {
+        if let Some((boot, agent)) = self.scoped_workstream_for_dir(dir) {
+            self.focus_agent(&boot, agent);
+        } else if let Some(inst) = self.project_boot(dir) {
             self.select_instance(inst.key());
         } else {
             self.choosing_boot.set(Some(dir.to_owned()));
@@ -510,10 +558,27 @@ impl Store {
         &self,
         key: &str,
     ) -> Option<crate::cli_bridge::ProjectRecordDto> {
-        self.instances.with_untracked(|list| {
+        let direct = self.instances.with_untracked(|list| {
             self.projects.with_untracked(|projects| {
                 matched_project_for_instance_in(list, projects, key).cloned()
             })
+        });
+        if direct.is_some() {
+            return direct;
+        }
+        let focused_agent = self
+            .instances
+            .with_untracked(|list| list.iter().find(|i| i.key() == key).map(|i| i.agent_path()))?;
+        let ws_dir = self.scoped_workstreams.with(|list| {
+            list.iter()
+                .find(|(b, a, _, _)| b == key && a == &focused_agent)
+                .map(|(_, _, dir, _)| dir.clone())
+        })?;
+        self.projects.with_untracked(|projects| {
+            projects
+                .iter()
+                .find(|p| same_dir(&p.canonical_root_path, &ws_dir))
+                .cloned()
         })
     }
 
