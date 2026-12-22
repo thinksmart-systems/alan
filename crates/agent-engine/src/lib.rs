@@ -80,7 +80,6 @@ pub use rollout::{
     AgentMachineMeta, CheckpointRecord, EffectRecord, EffectStatus, EventRecord, MessageRecord,
     RolloutItem, RolloutMessageRole, RolloutRecorder, ToolCallRecord, process_storage_key,
 };
-pub use runtime::GitWorktreeIsolationPort;
 pub use runtime::{
     AgentConfig, AgentProcessConfig, AppliedReflectionOutcome, ArenaBakeoffResult,
     ArenaCandidateOutcome, ArenaContenderRequest, ArenaContenderWorkspace, ArenaExitFlushRegistry,

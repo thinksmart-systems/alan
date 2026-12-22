@@ -171,9 +171,9 @@ pub use workstream_handoff::{
     send_handoff_message, send_handoff_message_at, validate_isolated_handoff_mounts,
 };
 pub use write_isolation::{
-    GitWorktreeIsolationPort, IsolatedWorkspaceAllocation, IsolatedWorkspaceBacking,
-    IsolatedWorkspaceRequest, SharedWriteGuard, SharedWriteQueueRegistry, WorkspaceIsolationPort,
-    WorkspaceMergeHandoff, WorkspaceSyncConflict, WorkspaceSyncStatus,
+    IsolatedWorkspaceAllocation, IsolatedWorkspaceBacking, IsolatedWorkspaceRequest,
+    SharedWriteGuard, SharedWriteQueueRegistry, WorkspaceIsolationPort, WorkspaceMergeHandoff,
+    WorkspaceSyncConflict, WorkspaceSyncStatus,
 };
 
 // Re-export the memory-promotion job for internal runtime modules.
