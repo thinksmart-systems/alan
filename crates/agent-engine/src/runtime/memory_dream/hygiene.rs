@@ -16,6 +16,7 @@ const MEMORY_EPISODIC_DIRNAME: &str = "episodic";
 const MEMORY_WORKING_DIRNAME: &str = "working";
 const PROJECT_SUMMARY_PREFIX: &str = "project-summary-";
 const ROOT_PROJECT_SUMMARY_STEM: &str = "project-summary-root";
+const WORKSPACE_NOTE_PREFIX: &str = "workspace-";
 
 /// Retention policy for deterministic Memory Store hygiene.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +51,8 @@ pub struct MemoryHygieneReport {
     pub episodic_removed: usize,
     pub daily_removed: usize,
     pub project_summaries_removed: usize,
+    #[serde(default)]
+    pub workspace_notes_removed: usize,
     pub empty_dirs_removed: usize,
     pub bytes_reclaimed: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -64,15 +67,18 @@ impl MemoryHygieneReport {
             + self.episodic_removed
             + self.daily_removed
             + self.project_summaries_removed
+            + self.workspace_notes_removed
     }
 }
 
 /// Run deterministic TTL hygiene over a single domain Memory Store directory.
 ///
 /// Never follows symlinks and never touches `MEMORY.md`, `USER.md`, `_index.md`,
-/// `handoffs/`, `.revisions/`, `.reflections/`, `.dream-state.json`, pending
-/// `status: observed` inbox entries, user-edited `project-summary-*` files, or
-/// curated knowledge topics under `topics/`.
+/// `handoffs/`, `.revisions/`, `.reflections/`, `proposals/reflections/`,
+/// `.dream-state.json`, pending `status: observed` inbox entries, user-edited
+/// `project-summary-*` files, or curated transferable topics under `topics/`.
+/// Workspace-anchored transient topic notes (`topics/workspace-*.md` or frontmatter
+/// `retention: transient`) expire after `project_summary_ttl_days`.
 pub fn run_memory_store_hygiene(
     memory_dir: &Path,
     policy: MemoryHygienePolicy,
@@ -116,6 +122,7 @@ pub fn run_memory_store_hygiene(
         |r| &mut r.daily_removed,
     )?;
     clean_stale_project_summaries(memory_dir, summary_cutoff, dry_run, &mut report)?;
+    clean_stale_workspace_notes(memory_dir, summary_cutoff, dry_run, &mut report)?;
 
     report.removed_paths.sort();
     Ok(report)
@@ -263,6 +270,57 @@ fn clean_stale_project_summaries(
     }
 
     Ok(())
+}
+
+fn clean_stale_workspace_notes(
+    memory_dir: &Path,
+    cutoff: DateTime<Utc>,
+    dry_run: bool,
+    report: &mut MemoryHygieneReport,
+) -> Result<()> {
+    let topics_dir = memory_dir.join(MEMORY_TOPICS_DIRNAME);
+    if !is_real_dir(&topics_dir) {
+        return Ok(());
+    }
+    for path in collect_real_files_with_ext(&topics_dir, "md", false) {
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if stem.starts_with(PROJECT_SUMMARY_PREFIX) {
+            continue;
+        }
+        if !is_older_than(&path, cutoff) {
+            continue;
+        }
+        let is_workspace_note = stem.starts_with(WORKSPACE_NOTE_PREFIX)
+            || fs::read_to_string(&path)
+                .ok()
+                .is_some_and(|raw| has_transient_workspace_frontmatter(&raw));
+        if !is_workspace_note {
+            continue;
+        }
+        reclaim_file(memory_dir, &path, dry_run, report, |r| {
+            &mut r.workspace_notes_removed
+        })?;
+    }
+    Ok(())
+}
+
+fn has_transient_workspace_frontmatter(raw: &str) -> bool {
+    let mut lines = raw.lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return false;
+    }
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "---" {
+            break;
+        }
+        if trimmed.eq_ignore_ascii_case("retention: transient") {
+            return true;
+        }
+    }
+    false
 }
 
 fn reclaim_file<F>(
@@ -468,5 +526,63 @@ mod tests {
         assert!(dir.join("inbox/2026/09/30/inbox-pending.md").exists());
         assert!(dir.join("working/process-fresh.md").exists());
         assert!(dir.join("daily/2026-12-19.md").exists());
+    }
+
+    #[test]
+    fn hygiene_expires_workspace_transient_notes_while_preserving_curated_topics_and_proposals() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        ensure_memory_store_layout_at(dir).unwrap();
+
+        // Curated transferable domain procedure topic (aged 90 days) must never be expired.
+        write_file_with_age(
+            &dir.join("topics/cargo-verification-procedure.md"),
+            "---\nname: cargo-verification-procedure\ndescription: Durable verification procedure\n---\n\nAlways run `cargo fmt --check`.\n",
+            90,
+        );
+        // Pending reflection proposal (aged 90 days) must never be expired.
+        write_file_with_age(
+            &dir.join("proposals/reflections/refl-keep00000001.json"),
+            r#"{"id":"refl-keep00000001"}"#,
+            90,
+        );
+        // Fresh workspace-anchored transient note within TTL must be preserved.
+        write_file_with_age(
+            &dir.join("topics/workspace-fresh-branch.md"),
+            "---\nname: workspace-fresh-branch\nscope: workspace\nretention: transient\n---\n\nIn this workspace branch is active.\n",
+            2,
+        );
+
+        // Stale workspace-anchored transient notes beyond TTL must expire cleanly.
+        write_file_with_age(
+            &dir.join("topics/workspace-old-mapping.md"),
+            "---\nname: workspace-old-mapping\nscope: workspace\nretention: transient\n---\n\nIn this workspace file X maps to Y.\n",
+            30,
+        );
+        write_file_with_age(
+            &dir.join("topics/ephemeral-env-quirk.md"),
+            "---\nname: ephemeral-env-quirk\nscope: workspace\nretention: transient\n---\n\nIn this workspace port 4321 was busy.\n",
+            30,
+        );
+
+        let dry = run_memory_store_hygiene(dir, MemoryHygienePolicy::default(), Utc::now(), true)
+            .unwrap();
+        assert_eq!(dry.workspace_notes_removed, 2);
+        assert!(dir.join("topics/workspace-old-mapping.md").exists());
+        assert!(dir.join("topics/ephemeral-env-quirk.md").exists());
+
+        let live = run_memory_store_hygiene(dir, MemoryHygienePolicy::default(), Utc::now(), false)
+            .unwrap();
+        assert_eq!(live.workspace_notes_removed, 2);
+        assert!(!dir.join("topics/workspace-old-mapping.md").exists());
+        assert!(!dir.join("topics/ephemeral-env-quirk.md").exists());
+
+        // Curated transferable topic, pending reflection proposal, and fresh workspace note survive.
+        assert!(dir.join("topics/cargo-verification-procedure.md").exists());
+        assert!(
+            dir.join("proposals/reflections/refl-keep00000001.json")
+                .exists()
+        );
+        assert!(dir.join("topics/workspace-fresh-branch.md").exists());
     }
 }

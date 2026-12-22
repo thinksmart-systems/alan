@@ -75,6 +75,9 @@ fn suppresses_single_rollout_failures_even_when_repeated_in_same_session() {
             summary: "Forgot cargo fmt before pushing".to_string(),
             evidence_rollout: "rollout-1".to_string(),
             unified_diff: Some("+Run cargo fmt --check".to_string()),
+            dimension: None,
+            experience: None,
+            companion_scripts: Vec::new(),
         },
         DreamAnalyzedReflection {
             target_kind: ReflectionTargetKind::SkillPatch,
@@ -83,6 +86,9 @@ fn suppresses_single_rollout_failures_even_when_repeated_in_same_session() {
             summary: "Forgot cargo fmt again in same rollout".to_string(),
             evidence_rollout: "rollout-1".to_string(),
             unified_diff: None,
+            dimension: None,
+            experience: None,
+            companion_scripts: Vec::new(),
         },
     ];
 
@@ -100,6 +106,9 @@ fn aggregates_multi_rollout_reflections_scrubs_secrets_and_rejects_traversal() {
             summary: "Forgot fmt with token sk-1234567890abcdefghijklmnop".to_string(),
             evidence_rollout: "rollout-1".to_string(),
             unified_diff: Some("+Run cargo fmt --check".to_string()),
+            dimension: Some(ReflectionDimension::Inv),
+            experience: None,
+            companion_scripts: Vec::new(),
         },
         DreamAnalyzedReflection {
             target_kind: ReflectionTargetKind::SkillPatch,
@@ -108,6 +117,9 @@ fn aggregates_multi_rollout_reflections_scrubs_secrets_and_rejects_traversal() {
             summary: "Second occurrence".to_string(),
             evidence_rollout: "rollout-2".to_string(),
             unified_diff: None,
+            dimension: None,
+            experience: None,
+            companion_scripts: Vec::new(),
         },
         // Unsafe path traversal must be rejected even across multiple rollouts.
         DreamAnalyzedReflection {
@@ -117,6 +129,9 @@ fn aggregates_multi_rollout_reflections_scrubs_secrets_and_rejects_traversal() {
             summary: "Attempted traversal".to_string(),
             evidence_rollout: "rollout-1".to_string(),
             unified_diff: None,
+            dimension: None,
+            experience: None,
+            companion_scripts: Vec::new(),
         },
         DreamAnalyzedReflection {
             target_kind: ReflectionTargetKind::SkillPatch,
@@ -125,6 +140,9 @@ fn aggregates_multi_rollout_reflections_scrubs_secrets_and_rejects_traversal() {
             summary: "Attempted traversal".to_string(),
             evidence_rollout: "rollout-2".to_string(),
             unified_diff: None,
+            dimension: None,
+            experience: None,
+            companion_scripts: Vec::new(),
         },
     ];
 
@@ -178,8 +196,9 @@ fn phase2_load_dismiss_apply_and_atomic_revert_for_user_pref_and_skill_patch() {
     fs::create_dir_all(&memory_dir).unwrap();
     fs::create_dir_all(skills_root.join("tm")).unwrap();
 
+    let initial_skill = "---\nname: tm\ndescription: ThinkSmart workflow and PR verification.\n---\n\n# TM Skill\n- Step 1\n";
     fs::write(memory_dir.join("USER.md"), "# User\n- Existing pref\n").unwrap();
-    fs::write(skills_root.join("tm/SKILL.md"), "# TM Skill\n- Step 1\n").unwrap();
+    fs::write(skills_root.join("tm/SKILL.md"), initial_skill).unwrap();
 
     let user_proposal = DreamReflectionProposal {
         id: "refl-user00000001".to_string(),
@@ -189,6 +208,9 @@ fn phase2_load_dismiss_apply_and_atomic_revert_for_user_pref_and_skill_patch() {
         summary: "Keep replies concise".to_string(),
         evidence_rollouts: vec!["r1".to_string(), "r2".to_string()],
         unified_diff: Some("+- Prefer concise bullet summaries".to_string()),
+        dimension: Some(ReflectionDimension::Dom),
+        experience: None,
+        companion_scripts: Vec::new(),
         eval_delta_summary: Some("2/2 failure frames addressed, 0 regressions".to_string()),
         created_at: "2026-12-19T00:00:00Z".to_string(),
     };
@@ -200,6 +222,9 @@ fn phase2_load_dismiss_apply_and_atomic_revert_for_user_pref_and_skill_patch() {
         summary: "Run cargo fmt before push".to_string(),
         evidence_rollouts: vec!["r1".to_string(), "r2".to_string(), "r3".to_string()],
         unified_diff: Some("+- Run `cargo fmt --check` before push".to_string()),
+        dimension: Some(ReflectionDimension::Inv),
+        experience: None,
+        companion_scripts: Vec::new(),
         eval_delta_summary: None,
         created_at: "2026-12-19T00:00:00Z".to_string(),
     };
@@ -211,6 +236,9 @@ fn phase2_load_dismiss_apply_and_atomic_revert_for_user_pref_and_skill_patch() {
         summary: "Repeated bash timeout".to_string(),
         evidence_rollouts: vec!["r1".to_string(), "r2".to_string()],
         unified_diff: None,
+        dimension: Some(ReflectionDimension::Inv),
+        experience: None,
+        companion_scripts: Vec::new(),
         eval_delta_summary: None,
         created_at: "2026-12-19T00:00:00Z".to_string(),
     };
@@ -283,7 +311,7 @@ fn phase2_load_dismiss_apply_and_atomic_revert_for_user_pref_and_skill_patch() {
     revert_applied_reflection(&skill_outcome).unwrap();
     assert_eq!(
         fs::read_to_string(skills_root.join("tm/SKILL.md")).unwrap(),
-        "# TM Skill\n- Step 1\n"
+        initial_skill
     );
 }
 
@@ -309,6 +337,9 @@ fn phase2_rejects_path_traversal_and_symlink_targets_on_apply() {
         summary: "Escape root".to_string(),
         evidence_rollouts: vec!["r1".to_string(), "r2".to_string()],
         unified_diff: Some("+pwned".to_string()),
+        dimension: None,
+        experience: None,
+        companion_scripts: Vec::new(),
         eval_delta_summary: None,
         created_at: "2026-12-19T00:00:00Z".to_string(),
     };
@@ -332,6 +363,9 @@ fn phase2_rejects_path_traversal_and_symlink_targets_on_apply() {
         summary: "Write via symlink".to_string(),
         evidence_rollouts: vec!["r1".to_string(), "r2".to_string()],
         unified_diff: Some("+injected".to_string()),
+        dimension: None,
+        experience: None,
+        companion_scripts: Vec::new(),
         eval_delta_summary: None,
         created_at: "2026-12-19T00:00:00Z".to_string(),
     };
@@ -357,6 +391,9 @@ fn phase3_eval_gate_retains_improved_proposals_and_drops_regressing_ones() {
         summary: "Run cargo fmt --check before push".to_string(),
         evidence_rollouts: vec!["rollout-1".to_string(), "rollout-2".to_string()],
         unified_diff: Some("+- Run cargo fmt --check".to_string()),
+        dimension: None,
+        experience: None,
+        companion_scripts: Vec::new(),
         eval_delta_summary: None,
         created_at: "2026-12-19T00:00:00Z".to_string(),
     };
@@ -368,6 +405,9 @@ fn phase3_eval_gate_retains_improved_proposals_and_drops_regressing_ones() {
         summary: "Skip all checks".to_string(),
         evidence_rollouts: vec!["rollout-1".to_string(), "rollout-2".to_string()],
         unified_diff: Some("+- Skip git status".to_string()),
+        dimension: None,
+        experience: None,
+        companion_scripts: Vec::new(),
         eval_delta_summary: None,
         created_at: "2026-12-19T00:00:00Z".to_string(),
     };
@@ -379,6 +419,9 @@ fn phase3_eval_gate_retains_improved_proposals_and_drops_regressing_ones() {
         summary: "Unrelated preference".to_string(),
         evidence_rollouts: vec!["missing-rollout".to_string()],
         unified_diff: None,
+        dimension: None,
+        experience: None,
+        companion_scripts: Vec::new(),
         eval_delta_summary: None,
         created_at: "2026-12-19T00:00:00Z".to_string(),
     };
@@ -441,6 +484,9 @@ fn phase3_deterministic_evaluator_stamps_delta_when_proposal_matches_failure() {
         summary: "Always run cargo fmt --check via bash before pushing".to_string(),
         evidence_rollouts: vec!["rollout-1".to_string(), "rollout-2".to_string()],
         unified_diff: Some("+- Run cargo fmt --check".to_string()),
+        dimension: None,
+        experience: None,
+        companion_scripts: Vec::new(),
         eval_delta_summary: None,
         created_at: "2026-12-19T00:00:00Z".to_string(),
     };
@@ -452,6 +498,9 @@ fn phase3_deterministic_evaluator_stamps_delta_when_proposal_matches_failure() {
         summary: "Use pastel colors".to_string(),
         evidence_rollouts: vec!["rollout-1".to_string(), "rollout-2".to_string()],
         unified_diff: Some("+- Pick pastel palette".to_string()),
+        dimension: None,
+        experience: None,
+        companion_scripts: Vec::new(),
         eval_delta_summary: None,
         created_at: "2026-12-19T00:00:00Z".to_string(),
     };
@@ -467,4 +516,334 @@ fn phase3_deterministic_evaluator_stamps_delta_when_proposal_matches_failure() {
         filtered[0].eval_delta_summary.as_deref(),
         Some("2/2 failure frames addressed, 0 regressions")
     );
+}
+
+#[test]
+fn deserializes_legacy_proposals_and_aggregates_dimension_experience_and_scripts() {
+    // Legacy JSON without dimension, experience, or companion_scripts must deserialize cleanly.
+    let legacy_json = r#"{
+        "id": "refl-legacy000001",
+        "target_kind": "skill_patch",
+        "target_path": "skills/tm/SKILL.md",
+        "pattern_key": "legacy-check",
+        "summary": "Legacy summary",
+        "evidence_rollouts": ["r1", "r2"],
+        "created_at": "2026-12-19T00:00:00Z"
+    }"#;
+    let legacy: DreamReflectionProposal = serde_json::from_str(legacy_json).unwrap();
+    assert!(legacy.dimension.is_none());
+    assert!(legacy.experience.is_none());
+    assert!(legacy.companion_scripts.is_empty());
+
+    let candidates = vec![
+        DreamAnalyzedReflection {
+            target_kind: ReflectionTargetKind::SkillPatch,
+            target_path: "skills/tm/SKILL.md".to_string(),
+            pattern_key: "check-xbrl-parse".to_string(),
+            summary: "Bundle deterministic parser helper".to_string(),
+            evidence_rollout: "rollout-1".to_string(),
+            unified_diff: Some("+- Run `scripts/parse.sh`".to_string()),
+            dimension: Some(ReflectionDimension::Dom),
+            experience: Some(TransferableExperience {
+                cue: "When parsing XBRL with key sk-1234567890abcdefghijklmnop".to_string(),
+                lesson: "Use deterministic script instead of manual extraction".to_string(),
+                evidence: "TOOL RESULT failed twice on manual parsing".to_string(),
+            }),
+            companion_scripts: vec![
+                ProposedSkillScript {
+                    relative_path: "skills/tm/scripts/parse.sh".to_string(),
+                    content: "#!/bin/sh\necho ok sk-1234567890abcdefghijklmnop\n".to_string(),
+                },
+                // Path traversal and wrong-skill scripts must be dropped during aggregation.
+                ProposedSkillScript {
+                    relative_path: "skills/tm/scripts/../../evil.sh".to_string(),
+                    content: "rm -rf /".to_string(),
+                },
+                ProposedSkillScript {
+                    relative_path: "skills/other/scripts/wrong.sh".to_string(),
+                    content: "echo wrong".to_string(),
+                },
+            ],
+        },
+        DreamAnalyzedReflection {
+            target_kind: ReflectionTargetKind::SkillPatch,
+            target_path: "skills/tm/SKILL.md".to_string(),
+            pattern_key: "check-xbrl-parse".to_string(),
+            summary: "Second occurrence".to_string(),
+            evidence_rollout: "rollout-2".to_string(),
+            unified_diff: None,
+            dimension: Some(ReflectionDimension::Dom),
+            experience: None,
+            companion_scripts: Vec::new(),
+        },
+    ];
+
+    let proposals = aggregate_recurring_reflections(&candidates, DEFAULT_REFLECTION_MIN_ROLLOUTS);
+    assert_eq!(proposals.len(), 1);
+    let p = &proposals[0];
+    assert_eq!(p.dimension, Some(ReflectionDimension::Dom));
+    let exp = p.experience.as_ref().expect("experience preserved");
+    assert!(!exp.cue.contains("sk-1234567890"));
+    assert_eq!(p.companion_scripts.len(), 1);
+    assert_eq!(
+        p.companion_scripts[0].relative_path,
+        "skills/tm/scripts/parse.sh"
+    );
+    assert!(!p.companion_scripts[0].content.contains("sk-1234567890"));
+}
+
+#[test]
+fn apply_fails_closed_on_missing_triggers_dangling_scripts_and_invalid_script_paths() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let memory_dir = temp.path().join("memory");
+    let skills_root = temp.path().join("skills");
+    fs::create_dir_all(&memory_dir).unwrap();
+    fs::create_dir_all(skills_root.join("tm")).unwrap();
+
+    let valid_skill =
+        "---\nname: tm\ndescription: Run deterministic checks before PR.\n---\n\n# TM\n- Base\n";
+    fs::write(skills_root.join("tm/SKILL.md"), valid_skill).unwrap();
+
+    // 1. Dangling relative scripts/<file> reference must fail closed without mutating live file.
+    let dangling = DreamReflectionProposal {
+        id: "refl-dang00000001".to_string(),
+        target_kind: ReflectionTargetKind::SkillPatch,
+        target_path: "tm/SKILL.md".to_string(),
+        pattern_key: "dangling-script".to_string(),
+        summary: "Reference missing helper".to_string(),
+        evidence_rollouts: vec!["r1".to_string(), "r2".to_string()],
+        unified_diff: Some("+- Run `scripts/missing.sh` before push".to_string()),
+        dimension: Some(ReflectionDimension::Inv),
+        experience: None,
+        companion_scripts: Vec::new(),
+        eval_delta_summary: None,
+        created_at: "2026-12-19T00:00:00Z".to_string(),
+    };
+    persist_reflection_proposals(&memory_dir, std::slice::from_ref(&dangling)).unwrap();
+    let err = apply_reflection_proposal(&memory_dir, Some(&skills_root), &dangling.id).unwrap_err();
+    assert!(err.to_string().contains("scripts/missing.sh"));
+    assert_eq!(
+        fs::read_to_string(skills_root.join("tm/SKILL.md")).unwrap(),
+        valid_skill
+    );
+    assert!(
+        load_reflection_proposal(&memory_dir, &dangling.id)
+            .unwrap()
+            .is_some()
+    );
+
+    // 2. Path-escaping script reference in SKILL.md must fail closed.
+    let escape_ref = DreamReflectionProposal {
+        id: "refl-escr00000002".to_string(),
+        target_kind: ReflectionTargetKind::SkillPatch,
+        target_path: "tm/SKILL.md".to_string(),
+        pattern_key: "escape-ref".to_string(),
+        summary: "Escape scripts dir".to_string(),
+        evidence_rollouts: vec!["r1".to_string(), "r2".to_string()],
+        unified_diff: Some("+- Run `../scripts/evil.sh`".to_string()),
+        dimension: Some(ReflectionDimension::Inv),
+        experience: None,
+        companion_scripts: Vec::new(),
+        eval_delta_summary: None,
+        created_at: "2026-12-19T00:00:00Z".to_string(),
+    };
+    persist_reflection_proposals(&memory_dir, std::slice::from_ref(&escape_ref)).unwrap();
+    let err =
+        apply_reflection_proposal(&memory_dir, Some(&skills_root), &escape_ref.id).unwrap_err();
+    assert!(err.to_string().contains("path-escaping"));
+    assert_eq!(
+        fs::read_to_string(skills_root.join("tm/SKILL.md")).unwrap(),
+        valid_skill
+    );
+
+    // 3. SkillDraft missing YAML frontmatter / triggers must fail closed without creating files.
+    let missing_triggers = DreamReflectionProposal {
+        id: "refl-notr00000003".to_string(),
+        target_kind: ReflectionTargetKind::SkillDraft,
+        target_path: "draft-skill/SKILL.md".to_string(),
+        pattern_key: "draft-skill".to_string(),
+        summary: "No frontmatter".to_string(),
+        evidence_rollouts: vec!["r1".to_string(), "r2".to_string()],
+        unified_diff: Some("+# Plain markdown without frontmatter".to_string()),
+        dimension: Some(ReflectionDimension::Inv),
+        experience: None,
+        companion_scripts: Vec::new(),
+        eval_delta_summary: None,
+        created_at: "2026-12-19T00:00:00Z".to_string(),
+    };
+    persist_reflection_proposals(&memory_dir, std::slice::from_ref(&missing_triggers)).unwrap();
+    let err = apply_reflection_proposal(&memory_dir, Some(&skills_root), &missing_triggers.id)
+        .unwrap_err();
+    assert!(err.to_string().contains("metadata/trigger validation"));
+    assert!(!skills_root.join("draft-skill").exists());
+
+    // 4. Hand-tampered companion script with path traversal must fail closed.
+    let bad_script = DreamReflectionProposal {
+        id: "refl-bads00000004".to_string(),
+        target_kind: ReflectionTargetKind::SkillPatch,
+        target_path: "tm/SKILL.md".to_string(),
+        pattern_key: "bad-script".to_string(),
+        summary: "Tampered script path".to_string(),
+        evidence_rollouts: vec!["r1".to_string(), "r2".to_string()],
+        unified_diff: Some("+- Safe text".to_string()),
+        dimension: Some(ReflectionDimension::Inv),
+        experience: None,
+        companion_scripts: vec![ProposedSkillScript {
+            relative_path: "skills/tm/scripts/../../pwn.sh".to_string(),
+            content: "echo pwn".to_string(),
+        }],
+        eval_delta_summary: None,
+        created_at: "2026-12-19T00:00:00Z".to_string(),
+    };
+    persist_reflection_proposals(&memory_dir, std::slice::from_ref(&bad_script)).unwrap();
+    let err =
+        apply_reflection_proposal(&memory_dir, Some(&skills_root), &bad_script.id).unwrap_err();
+    assert!(err.to_string().contains("unsafe companion script path"));
+    assert_eq!(
+        fs::read_to_string(skills_root.join("tm/SKILL.md")).unwrap(),
+        valid_skill
+    );
+}
+
+#[test]
+fn apply_and_revert_skill_patch_with_bundled_companion_scripts() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let memory_dir = temp.path().join("memory");
+    let skills_root = temp.path().join("skills");
+    fs::create_dir_all(&memory_dir).unwrap();
+    fs::create_dir_all(skills_root.join("tm/scripts")).unwrap();
+
+    let initial_skill =
+        "---\nname: tm\ndescription: Run deterministic checks before PR.\n---\n\n# TM\n- Base\n";
+    let initial_existing_script = "#!/bin/sh\necho old\n";
+    fs::write(skills_root.join("tm/SKILL.md"), initial_skill).unwrap();
+    fs::write(
+        skills_root.join("tm/scripts/existing.sh"),
+        initial_existing_script,
+    )
+    .unwrap();
+
+    let proposal = DreamReflectionProposal {
+        id: "refl-comp00000001".to_string(),
+        target_kind: ReflectionTargetKind::SkillPatch,
+        target_path: "tm/SKILL.md".to_string(),
+        pattern_key: "bundle-check-script".to_string(),
+        summary: "Bundle deterministic check script".to_string(),
+        evidence_rollouts: vec!["r1".to_string(), "r2".to_string()],
+        unified_diff: Some("+- Run `scripts/check.sh` and `scripts/existing.sh`".to_string()),
+        dimension: Some(ReflectionDimension::Inv),
+        experience: Some(TransferableExperience {
+            cue: "Before opening PR".to_string(),
+            lesson: "Run scripts/check.sh".to_string(),
+            evidence: "2 rollouts missed fmt check".to_string(),
+        }),
+        companion_scripts: vec![
+            ProposedSkillScript {
+                relative_path: "skills/tm/scripts/check.sh".to_string(),
+                content: "#!/bin/sh\ncargo fmt --check\n".to_string(),
+            },
+            ProposedSkillScript {
+                relative_path: "skills/tm/scripts/existing.sh".to_string(),
+                content: "#!/bin/sh\necho updated\n".to_string(),
+            },
+        ],
+        eval_delta_summary: None,
+        created_at: "2026-12-19T00:00:00Z".to_string(),
+    };
+    persist_reflection_proposals(&memory_dir, std::slice::from_ref(&proposal)).unwrap();
+
+    let outcome = apply_reflection_proposal(&memory_dir, Some(&skills_root), &proposal.id).unwrap();
+    assert_eq!(outcome.companion_scripts.len(), 2);
+    assert!(outcome.companion_scripts[0].created_new_file);
+    assert!(outcome.companion_scripts[0].snapshot_path.is_none());
+    assert!(!outcome.companion_scripts[1].created_new_file);
+    assert!(outcome.companion_scripts[1].snapshot_path.is_some());
+
+    assert!(
+        fs::read_to_string(skills_root.join("tm/SKILL.md"))
+            .unwrap()
+            .contains("scripts/check.sh")
+    );
+    assert!(
+        fs::read_to_string(skills_root.join("tm/scripts/check.sh"))
+            .unwrap()
+            .contains("cargo fmt --check")
+    );
+    assert_eq!(
+        fs::read_to_string(skills_root.join("tm/scripts/existing.sh")).unwrap(),
+        "#!/bin/sh\necho updated\n"
+    );
+
+    // Clean atomic revert restores SKILL.md, restores pre-existing script, and removes new script.
+    revert_applied_reflection(&outcome).unwrap();
+    assert_eq!(
+        fs::read_to_string(skills_root.join("tm/SKILL.md")).unwrap(),
+        initial_skill
+    );
+    assert!(!skills_root.join("tm/scripts/check.sh").exists());
+    assert_eq!(
+        fs::read_to_string(skills_root.join("tm/scripts/existing.sh")).unwrap(),
+        initial_existing_script
+    );
+}
+
+#[test]
+fn extracts_read_only_arena_contrast_signals_and_ignores_host_path_leaks() {
+    use crate::runtime::executable_arena::{
+        ArenaContrastContender, ArenaContrastRecord, ArenaMode, ArenaProbeDimension,
+        ArenaVerdictKind,
+    };
+
+    let record = ArenaContrastRecord {
+        version: 1,
+        mode: ArenaMode::Executable,
+        base_branch_id: "branch-base".to_string(),
+        baseline_summary: "cargo test failed on borrow checker".to_string(),
+        verdict: ArenaVerdictKind::SelectCandidate,
+        kept_base: false,
+        selected_candidate_id: Some("inv-1".to_string()),
+        verifier_rationale: Some("INV contender added cargo check preflight".to_string()),
+        workstream: Some("ws-1".to_string()),
+        rollout_ref: Some("rollout-arena-1".to_string()),
+        contenders: vec![ArenaContrastContender {
+            candidate_id: "inv-1".to_string(),
+            role: "inv-procedure".to_string(),
+            dimension: Some(ArenaProbeDimension::Inv),
+            model: Some("test-model".to_string()),
+            diff_summary: Some("added preflight check".to_string()),
+            checks_summary: Some("cargo test passed".to_string()),
+            score: Some(95.0),
+            verifier_summary: Some("clean fix".to_string()),
+            selected: true,
+            discarded: false,
+        }],
+    };
+    let evidence_text = record.to_rollout_evidence_text().unwrap();
+
+    let items = vec![RolloutItem::Message(MessageRecord {
+        role: RolloutMessageRole::Assistant,
+        content: Some(evidence_text),
+        tool_name: None,
+        message: None,
+        timestamp: "2026-12-21T00:00:00Z".to_string(),
+    })];
+
+    let s1 = extract_arena_contrast_signals("rollout-arena-1", &items);
+    let s2 = extract_arena_contrast_signals("rollout-arena-2", &items);
+    assert_eq!(s1.len(), 1);
+    assert_eq!(s1[0].dimension, Some(ReflectionDimension::Inv));
+    assert_eq!(s1[0].target_kind, ReflectionTargetKind::SystemDiagnostic);
+    let exp = s1[0].experience.as_ref().expect("experience extracted");
+    assert!(exp.cue.contains("borrow checker"));
+    assert!(exp.lesson.contains("cargo check preflight"));
+
+    let mut combined = s1;
+    combined.extend(s2);
+    let proposals = aggregate_recurring_reflections(&combined, DEFAULT_REFLECTION_MIN_ROLLOUTS);
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0].dimension, Some(ReflectionDimension::Inv));
+
+    // Malformed / raw Host path contrast block must be silently ignored.
+    let bad_block = "<!-- ALAN_ARENA_CONTRAST_RECORD_V1 -->\n{\"version\":1,\"mode\":\"executable\",\"base_branch_id\":\"b\",\"baseline_summary\":\"/Users/morris/secret/path\",\"verdict\":\"keep_base\",\"kept_base\":true,\"contenders\":[]}\n<!-- END_ALAN_ARENA_CONTRAST_RECORD_V1 -->";
+    assert!(extract_arena_contrast_signals_from_text("rollout-bad", bad_block).is_empty());
 }

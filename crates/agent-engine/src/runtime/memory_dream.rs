@@ -25,15 +25,18 @@ mod engine;
 pub mod hygiene;
 pub mod reflection;
 pub mod reflection_judge;
+mod reflection_scripts;
 pub(super) use engine::run_deferred_dream_action;
 pub use engine::{MEMORY_INDEX_FILENAME, run_memory_dream_with_client, validate_organize_plan};
 pub(crate) use engine::{MemoryDreamJob, build_opportunistic_memory_dream_job};
 pub use hygiene::{MemoryHygienePolicy, MemoryHygieneReport, run_memory_store_hygiene};
 pub use reflection::{
-    AppliedReflectionOutcome, DEFAULT_REFLECTION_MIN_ROLLOUTS, DecisionPointEvalDelta,
-    DreamAnalyzedReflection, DreamReflectionProposal, MAX_BRIEF_REFLECTIONS,
-    REFLECTION_PROPOSALS_DIR, ReflectionTargetKind, aggregate_recurring_reflections,
+    AppliedCompanionScriptOutcome, AppliedReflectionOutcome, DEFAULT_REFLECTION_MIN_ROLLOUTS,
+    DecisionPointEvalDelta, DreamAnalyzedReflection, DreamReflectionProposal,
+    MAX_BRIEF_REFLECTIONS, ProposedSkillScript, REFLECTION_PROPOSALS_DIR, ReflectionDimension,
+    ReflectionTargetKind, TransferableExperience, aggregate_recurring_reflections,
     apply_reflection_proposal, deterministic_decision_point_evaluator, dismiss_reflection_proposal,
+    extract_arena_contrast_signals, extract_arena_contrast_signals_from_text,
     extract_deterministic_failure_signals, filter_proposals_by_decision_point_eval,
     load_reflection_proposal, load_reflection_proposals, load_rollout_items_for_proposals,
     persist_reflection_proposals, revert_applied_reflection,

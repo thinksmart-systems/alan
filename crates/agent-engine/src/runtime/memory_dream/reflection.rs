@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::Utc;
@@ -30,6 +30,18 @@ use crate::rollout::decision_point_eval::{
     DecisionPoint, DecisionPointKind, extract_decision_points,
 };
 use crate::rollout::{RolloutItem, RolloutRecorder};
+
+pub use super::reflection_scripts::{
+    AppliedCompanionScriptOutcome, ProposedSkillScript, ReflectionDimension,
+    TransferableExperience, extract_arena_contrast_signals,
+    extract_arena_contrast_signals_from_text,
+};
+use super::reflection_scripts::{
+    commit_staged_companion_scripts, materialize_confined_parent_dirs, normalize_pattern_key,
+    preflight_companion_scripts, preflight_confined_target, render_applied_content,
+    revert_companion_scripts, sanitize_bounded_text, sanitize_companion_scripts_for_aggregation,
+    sanitize_experience, validate_reflection_target_path, validate_staged_skill_package,
+};
 
 /// Minimum number of distinct finished rollouts required before a recurring
 /// behavioral friction pattern emits a reflection proposal.
@@ -74,6 +86,12 @@ pub struct DreamAnalyzedReflection {
     pub evidence_rollout: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unified_diff: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimension: Option<ReflectionDimension>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experience: Option<TransferableExperience>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub companion_scripts: Vec<ProposedSkillScript>,
 }
 
 /// Aggregated, secret-scrubbed, proposal-only reflection persisted under
@@ -89,6 +107,12 @@ pub struct DreamReflectionProposal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unified_diff: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimension: Option<ReflectionDimension>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experience: Option<TransferableExperience>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub companion_scripts: Vec<ProposedSkillScript>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval_delta_summary: Option<String>,
     pub created_at: String,
 }
@@ -103,6 +127,8 @@ pub struct AppliedReflectionOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_path: Option<PathBuf>,
     pub created_new_file: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub companion_scripts: Vec<AppliedCompanionScriptOutcome>,
 }
 
 /// Offline decision-point comparison between baseline and a proposed reflection.
@@ -127,6 +153,9 @@ pub fn aggregate_recurring_reflections(
         rollouts: BTreeSet<String>,
         summary: String,
         unified_diff: Option<String>,
+        dimension: Option<ReflectionDimension>,
+        experience: Option<TransferableExperience>,
+        companion_scripts: Vec<ProposedSkillScript>,
     }
 
     let mut buckets: BTreeMap<(ReflectionTargetKind, String, String), Bucket> = BTreeMap::new();
@@ -144,12 +173,25 @@ pub fn aggregate_recurring_reflections(
             continue;
         };
 
+        let sanitized_scripts = sanitize_companion_scripts_for_aggregation(
+            candidate.target_kind,
+            &target_path,
+            &candidate.companion_scripts,
+        );
         let entry = buckets
             .entry((candidate.target_kind, target_path, pattern_key))
             .or_default();
         entry.rollouts.insert(rollout_id.to_string());
         if entry.summary.is_empty() {
             entry.summary = summary;
+        }
+        if entry.dimension.is_none() {
+            entry.dimension = candidate.dimension;
+        }
+        if entry.experience.is_none()
+            && let Some(raw_exp) = candidate.experience.as_ref()
+        {
+            entry.experience = sanitize_experience(raw_exp);
         }
         if entry.unified_diff.is_none()
             && candidate.target_kind != ReflectionTargetKind::SystemDiagnostic
@@ -158,6 +200,15 @@ pub fn aggregate_recurring_reflections(
             let cleaned = sanitize_bounded_text(raw_diff, MAX_REFLECTION_DIFF_CHARS);
             if !cleaned.is_empty() {
                 entry.unified_diff = Some(cleaned);
+            }
+        }
+        for script in sanitized_scripts {
+            if !entry
+                .companion_scripts
+                .iter()
+                .any(|existing| existing.relative_path == script.relative_path)
+            {
+                entry.companion_scripts.push(script);
             }
         }
     }
@@ -177,6 +228,9 @@ pub fn aggregate_recurring_reflections(
             summary: bucket.summary,
             evidence_rollouts: bucket.rollouts.into_iter().collect(),
             unified_diff: bucket.unified_diff,
+            dimension: bucket.dimension,
+            experience: bucket.experience,
+            companion_scripts: bucket.companion_scripts,
             eval_delta_summary: None,
             created_at: created_at.clone(),
         });
@@ -232,6 +286,9 @@ pub fn extract_deterministic_failure_signals(
             summary,
             evidence_rollout: rollout_id.to_string(),
             unified_diff: None,
+            dimension: Some(ReflectionDimension::Inv),
+            experience: None,
+            companion_scripts: Vec::new(),
         });
     }
     signals
@@ -384,7 +441,16 @@ pub fn apply_reflection_proposal(
         ReflectionTargetKind::SystemDiagnostic => unreachable!("handled above"),
     };
 
-    let (target_path, existed) = resolve_confined_writable_target(allowed_root, &rel_target)?;
+    let is_skill_target = matches!(
+        proposal.target_kind,
+        ReflectionTargetKind::SkillPatch | ReflectionTargetKind::SkillDraft
+    );
+    ensure!(
+        is_skill_target || proposal.companion_scripts.is_empty(),
+        "companion scripts are only permitted for `skill_patch` or `skill_draft` proposals"
+    );
+
+    let (target_path, existed) = preflight_confined_target(allowed_root, &rel_target)?;
     let prior_bytes = if existed {
         Some(
             fs::read(&target_path)
@@ -394,6 +460,28 @@ pub fn apply_reflection_proposal(
         None
     };
 
+    let (staged_scripts, staged_script_subpaths) = if is_skill_target {
+        preflight_companion_scripts(allowed_root, &rel_target, &proposal.companion_scripts)?
+    } else {
+        (Vec::new(), BTreeSet::new())
+    };
+
+    let prior_text = prior_bytes
+        .as_deref()
+        .map(|b| String::from_utf8_lossy(b).into_owned());
+    let updated = render_applied_content(prior_text.as_deref(), &proposal);
+    let scrubbed = redact_secret_tokens(&updated);
+
+    if is_skill_target {
+        validate_staged_skill_package(
+            &scrubbed,
+            allowed_root,
+            &rel_target,
+            &staged_script_subpaths,
+        )?;
+    }
+
+    materialize_confined_parent_dirs(allowed_root, &rel_target)?;
     let snapshot_path = if let Some(prior) = &prior_bytes {
         Some(record_reflection_pre_image(
             memory_dir,
@@ -404,12 +492,26 @@ pub fn apply_reflection_proposal(
         None
     };
 
-    let prior_text = prior_bytes
-        .as_deref()
-        .map(|b| String::from_utf8_lossy(b).into_owned());
-    let updated = render_applied_content(prior_text.as_deref(), &proposal);
-    let scrubbed = redact_secret_tokens(&updated);
     write_atomic_synced(&target_path, scrubbed.as_bytes())?;
+
+    let applied_scripts = match commit_staged_companion_scripts(
+        memory_dir,
+        allowed_root,
+        &proposal.id,
+        staged_scripts,
+    ) {
+        Ok(scripts) => scripts,
+        Err(err) => {
+            if let Some(snap_path) = &snapshot_path
+                && let Ok(prior) = fs::read(snap_path)
+            {
+                let _ = write_atomic_synced(&target_path, &prior);
+            } else if !existed {
+                let _ = fs::remove_file(&target_path);
+            }
+            return Err(err);
+        }
+    };
 
     fs::remove_file(&proposal_path).with_context(|| {
         format!(
@@ -425,12 +527,15 @@ pub fn apply_reflection_proposal(
         relative_target: rel_target,
         snapshot_path,
         created_new_file: !existed,
+        companion_scripts: applied_scripts,
     })
 }
 
 /// Atomically revert a previously applied reflection using its recorded pre-image
 /// snapshot (or removing the newly created file when none existed before apply).
 pub fn revert_applied_reflection(outcome: &AppliedReflectionOutcome) -> Result<()> {
+    revert_companion_scripts(&outcome.companion_scripts)?;
+
     if let Ok(meta) = fs::symlink_metadata(&outcome.target_path) {
         ensure!(
             !meta.file_type().is_symlink(),
@@ -563,6 +668,20 @@ pub fn deterministic_decision_point_evaluator(
     if let Some(diff) = &proposal.unified_diff {
         corpus.push('\n');
         corpus.push_str(&diff.to_ascii_lowercase());
+    }
+    if let Some(exp) = &proposal.experience {
+        corpus.push('\n');
+        corpus.push_str(&exp.cue.to_ascii_lowercase());
+        corpus.push('\n');
+        corpus.push_str(&exp.lesson.to_ascii_lowercase());
+        corpus.push('\n');
+        corpus.push_str(&exp.evidence.to_ascii_lowercase());
+    }
+    for script in &proposal.companion_scripts {
+        corpus.push('\n');
+        corpus.push_str(&script.relative_path.to_ascii_lowercase());
+        corpus.push('\n');
+        corpus.push_str(&script.content.to_ascii_lowercase());
     }
 
     match point.kind {
@@ -716,73 +835,7 @@ fn existing_proposal_file(memory_dir: &Path, id: &str) -> Result<Option<PathBuf>
     }
 }
 
-fn ensure_real_directory(dir: &Path) -> Result<PathBuf> {
-    let meta = fs::symlink_metadata(dir)
-        .with_context(|| format!("allowed root directory not found: {}", dir.display()))?;
-    ensure!(
-        meta.is_dir() && !meta.file_type().is_symlink(),
-        "allowed root directory must not be a symlink: {}",
-        dir.display()
-    );
-    fs::canonicalize(dir).with_context(|| format!("canonicalize {}", dir.display()))
-}
-
-fn resolve_confined_writable_target(root: &Path, rel_target: &str) -> Result<(PathBuf, bool)> {
-    let canonical_root = ensure_real_directory(root)?;
-    let mut cursor = root.to_path_buf();
-    let parts: Vec<&str> = rel_target.split('/').collect();
-    let mut existed = false;
-
-    for (idx, part) in parts.iter().enumerate() {
-        cursor.push(part);
-        let is_last = idx + 1 == parts.len();
-        match fs::symlink_metadata(&cursor) {
-            Ok(meta) => {
-                ensure!(
-                    !meta.file_type().is_symlink(),
-                    "refusing symlink in reflection target path `{rel_target}`"
-                );
-                if is_last {
-                    ensure!(
-                        meta.is_file(),
-                        "reflection target `{rel_target}` exists and is not a regular file"
-                    );
-                    existed = true;
-                } else {
-                    ensure!(
-                        meta.is_dir(),
-                        "reflection parent `{part}` in `{rel_target}` is not a directory"
-                    );
-                }
-                let canonical_cursor = fs::canonicalize(&cursor)?;
-                ensure!(
-                    canonical_cursor.starts_with(&canonical_root),
-                    "reflection target `{rel_target}` escapes allowed root"
-                );
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                if !is_last {
-                    fs::create_dir(&cursor).with_context(|| {
-                        format!("create reflection target subdirectory {}", cursor.display())
-                    })?;
-                    let canonical_cursor = fs::canonicalize(&cursor)?;
-                    ensure!(
-                        canonical_cursor.starts_with(&canonical_root),
-                        "reflection subdirectory escapes allowed root"
-                    );
-                }
-            }
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("inspect reflection target `{rel_target}`"));
-            }
-        }
-    }
-
-    Ok((cursor, existed))
-}
-
-fn record_reflection_pre_image(
+pub(super) fn record_reflection_pre_image(
     memory_dir: &Path,
     proposal_id: &str,
     prior_bytes: &[u8],
@@ -811,50 +864,7 @@ fn record_reflection_pre_image(
     Ok(snap_path)
 }
 
-fn render_applied_content(prior: Option<&str>, proposal: &DreamReflectionProposal) -> String {
-    let addition = extract_diff_addition(proposal);
-    let mut base = prior.unwrap_or_default().to_string();
-    if !base.is_empty() && !base.ends_with('\n') {
-        base.push('\n');
-    }
-    if base.is_empty() {
-        let heading = match proposal.target_kind {
-            ReflectionTargetKind::UserPreference => "# User Preferences\n\n".to_string(),
-            ReflectionTargetKind::SkillPatch | ReflectionTargetKind::SkillDraft => {
-                format!("# {}\n\n", proposal.pattern_key)
-            }
-            ReflectionTargetKind::SystemDiagnostic => String::new(),
-        };
-        format!("{heading}{addition}\n")
-    } else {
-        format!("{base}\n{addition}\n")
-    }
-}
-
-fn extract_diff_addition(proposal: &DreamReflectionProposal) -> String {
-    if let Some(diff) = proposal.unified_diff.as_deref() {
-        let added: Vec<&str> = diff
-            .lines()
-            .filter_map(|line| {
-                if line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("@@ ") {
-                    None
-                } else {
-                    line.strip_prefix('+')
-                }
-            })
-            .collect();
-        if !added.is_empty() {
-            return added.join("\n").trim().to_string();
-        }
-        let trimmed = diff.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    format!("- {}", proposal.summary.trim())
-}
-
-fn write_atomic_synced(target: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn write_atomic_synced(target: &Path, bytes: &[u8]) -> Result<()> {
     let parent = target
         .parent()
         .ok_or_else(|| anyhow!("missing parent directory for {}", target.display()))?;
@@ -869,73 +879,6 @@ fn write_atomic_synced(target: &Path, bytes: &[u8]) -> Result<()> {
         .map_err(|err| err.error)
         .with_context(|| format!("persist {}", target.display()))?;
     Ok(())
-}
-
-fn validate_reflection_target_path(kind: ReflectionTargetKind, raw_path: &str) -> Option<String> {
-    let trimmed = raw_path.trim().replace('\\', "/");
-    if kind == ReflectionTargetKind::SystemDiagnostic {
-        return Some(if trimmed.is_empty() {
-            "system/diagnostic".to_string()
-        } else {
-            sanitize_bounded_text(&trimmed, 160)
-        });
-    }
-    if trimmed.is_empty() || trimmed.starts_with('/') {
-        return None;
-    }
-    let path = Path::new(&trimmed);
-    let mut normalized = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(part) => {
-                let s = part.to_str()?;
-                if s.is_empty() {
-                    return None;
-                }
-                normalized.push(s);
-            }
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
-    if normalized.is_empty() {
-        return None;
-    }
-    let clean = normalized.join("/");
-    match kind {
-        ReflectionTargetKind::UserPreference => (clean == "USER.md").then_some(clean),
-        ReflectionTargetKind::SkillPatch | ReflectionTargetKind::SkillDraft => {
-            (clean.ends_with("SKILL.md") && !clean.starts_with('.')).then_some(clean)
-        }
-        ReflectionTargetKind::SystemDiagnostic => Some(clean),
-    }
-}
-
-fn normalize_pattern_key(raw: &str) -> String {
-    let mut out = String::new();
-    let mut prev_dash = false;
-    for ch in raw.trim().chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
-        }
-        if out.len() >= 64 {
-            break;
-        }
-    }
-    out.trim_matches('-').to_string()
-}
-
-fn sanitize_bounded_text(raw: &str, max_chars: usize) -> String {
-    let scrubbed = redact_secret_tokens(raw.trim());
-    if scrubbed.chars().count() <= max_chars {
-        scrubbed
-    } else {
-        scrubbed.chars().take(max_chars).collect()
-    }
 }
 
 fn deterministic_proposal_id(

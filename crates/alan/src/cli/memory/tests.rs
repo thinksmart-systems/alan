@@ -376,7 +376,8 @@ fn memory_reflect_cli_list_show_apply_dismiss_and_brief_surfacing() {
         MemoryReflectListReport,
     };
     use alan_agent_engine::{
-        DreamReflectionProposal, DreamState, ReflectionTargetKind, persist_reflection_proposals,
+        DreamReflectionProposal, DreamState, ProposedSkillScript, ReflectionDimension,
+        ReflectionTargetKind, TransferableExperience, persist_reflection_proposals,
         revert_applied_reflection, save_dream_state_atomic,
     };
 
@@ -386,8 +387,10 @@ fn memory_reflect_cli_list_show_apply_dismiss_and_brief_surfacing() {
     let skills_root = tmp.path().join("skills");
     std::fs::create_dir_all(&default_store).unwrap();
     std::fs::create_dir_all(skills_root.join("tm")).unwrap();
+    let initial_tm_skill =
+        "---\nname: tm\ndescription: ThinkSmart workflow and PR checks.\n---\n\n# TM\n- Base\n";
     std::fs::write(default_store.join("USER.md"), "# User\n- Base\n").unwrap();
-    std::fs::write(skills_root.join("tm/SKILL.md"), "# TM\n- Base\n").unwrap();
+    std::fs::write(skills_root.join("tm/SKILL.md"), initial_tm_skill).unwrap();
 
     let user_prop = DreamReflectionProposal {
         id: "refl-cliuser00001".to_string(),
@@ -397,6 +400,9 @@ fn memory_reflect_cli_list_show_apply_dismiss_and_brief_surfacing() {
         summary: "Prefer concise bullet answers".to_string(),
         evidence_rollouts: vec!["r1".to_string(), "r2".to_string()],
         unified_diff: Some("+- Prefer concise bullet answers".to_string()),
+        dimension: Some(ReflectionDimension::Dom),
+        experience: None,
+        companion_scripts: Vec::new(),
         eval_delta_summary: Some("2/2 failure frames addressed, 0 regressions".to_string()),
         created_at: "2026-12-19T00:00:00Z".to_string(),
     };
@@ -407,7 +413,17 @@ fn memory_reflect_cli_list_show_apply_dismiss_and_brief_surfacing() {
         pattern_key: "fmt-check".to_string(),
         summary: "Run cargo fmt before push".to_string(),
         evidence_rollouts: vec!["r1".to_string(), "r2".to_string()],
-        unified_diff: Some("+- Run cargo fmt --check".to_string()),
+        unified_diff: Some("+- Run `scripts/check_fmt.sh` (cargo fmt --check)".to_string()),
+        dimension: Some(ReflectionDimension::Inv),
+        experience: Some(TransferableExperience {
+            cue: "Before pushing Rust changes".to_string(),
+            lesson: "Run scripts/check_fmt.sh".to_string(),
+            evidence: "CI failed twice on formatting".to_string(),
+        }),
+        companion_scripts: vec![ProposedSkillScript {
+            relative_path: "skills/tm/scripts/check_fmt.sh".to_string(),
+            content: "#!/bin/sh\ncargo fmt --check\n".to_string(),
+        }],
         eval_delta_summary: Some("2/2 failure frames addressed, 0 regressions".to_string()),
         created_at: "2026-12-19T00:00:00Z".to_string(),
     };
@@ -419,6 +435,9 @@ fn memory_reflect_cli_list_show_apply_dismiss_and_brief_surfacing() {
         summary: "Repeated bash timeout".to_string(),
         evidence_rollouts: vec!["r1".to_string(), "r2".to_string()],
         unified_diff: None,
+        dimension: Some(ReflectionDimension::Inv),
+        experience: None,
+        companion_scripts: Vec::new(),
         eval_delta_summary: None,
         created_at: "2026-12-19T00:00:00Z".to_string(),
     };
@@ -490,6 +509,26 @@ fn memory_reflect_cli_list_show_apply_dismiss_and_brief_surfacing() {
     assert!(show_text.contains("Prefer concise bullet answers"));
     assert!(show_text.contains("2/2 failure frames addressed, 0 regressions"));
 
+    // `reflect show` for a skill proposal displays dimension, experience, and companion script diff.
+    let skill_show_text = run_with_stores_root(
+        &stores,
+        MemoryArgs {
+            action: MemoryAction::Reflect(MemoryReflectArgs {
+                action: MemoryReflectAction::Show {
+                    id: skill_prop.id.clone(),
+                    domain: None,
+                    json: false,
+                },
+            }),
+        },
+        None,
+    )
+    .unwrap();
+    assert!(skill_show_text.contains("dimension: inv"));
+    assert!(skill_show_text.contains("experience.cue: Before pushing Rust changes"));
+    assert!(skill_show_text.contains("--- companion script: skills/tm/scripts/check_fmt.sh ---"));
+    assert!(skill_show_text.contains("+cargo fmt --check"));
+
     // `reflect apply` refuses SystemDiagnostic.
     let diag_err = run_with_stores_root(
         &stores,
@@ -545,14 +584,17 @@ fn memory_reflect_cli_list_show_apply_dismiss_and_brief_surfacing() {
     let apply_report: MemoryReflectApplyReport = serde_json::from_str(&apply_json).unwrap();
     assert_eq!(apply_report.outcome.relative_target, "tm/SKILL.md");
     assert!(apply_report.outcome.snapshot_path.is_some());
+    assert_eq!(apply_report.outcome.companion_scripts.len(), 1);
     assert!(
         std::fs::read_to_string(skills_root.join("tm/SKILL.md"))
             .unwrap()
-            .contains("Run cargo fmt --check")
+            .contains("cargo fmt --check")
     );
+    assert!(skills_root.join("tm/scripts/check_fmt.sh").exists());
     revert_applied_reflection(&apply_report.outcome).unwrap();
     assert_eq!(
         std::fs::read_to_string(skills_root.join("tm/SKILL.md")).unwrap(),
-        "# TM\n- Base\n"
+        initial_tm_skill
     );
+    assert!(!skills_root.join("tm/scripts/check_fmt.sh").exists());
 }
