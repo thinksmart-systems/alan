@@ -967,6 +967,7 @@ use support::*;
 mod process_fixture;
 use process_fixture::spawn_turn_test_parent;
 
+mod deadline;
 mod evidence_roundtrip;
 mod host_mount_evidence;
 mod namespace_generation;

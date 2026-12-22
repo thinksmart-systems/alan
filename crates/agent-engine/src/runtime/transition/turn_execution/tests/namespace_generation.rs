@@ -870,60 +870,6 @@ async fn test_namespace_turn_does_not_use_provider_managed_compaction() {
 }
 
 #[tokio::test]
-async fn compaction_aborts_namespace_generation_on_deadline_or_explicit_cancellation() {
-    check_compaction_abort(1).await;
-    check_compaction_abort(0).await;
-}
-
-async fn check_compaction_abort(seconds: u64) {
-    let started = Arc::new(tokio::sync::Notify::new());
-    let (mut state, shell) = create_test_state_with_provider_and_tools_and_shell(
-        BlockingStreamProvider {
-            started: Arc::clone(&started),
-        },
-        ToolRegistry::new(),
-    )
-    .await;
-    state.runtime_config.compaction_trigger_messages = 0;
-    state.runtime_config.context_window_tokens = 16_384;
-    state.runtime_config.compaction_soft_trigger_ratio = 0.0;
-    state.runtime_config.compaction_hard_trigger_ratio = 0.0;
-    state.runtime_config.compaction_keep_last = 1;
-    state.machine.add_user_message("Earlier input");
-    let earlier_output = "Earlier output".repeat(20);
-    state.machine.add_assistant_message(&earlier_output, None);
-
-    let cancel = CancellationToken::new();
-    let mut emit = |_event: Event| async {};
-    let request = CompactionRequest::automatic_pre_turn();
-    state.runtime_config.llm_request_timeout_secs = seconds;
-    if seconds == 0 {
-        let parent = cancel.clone();
-        tokio::spawn(async move {
-            started.notified().await;
-            parent.cancel();
-        });
-    }
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        maybe_compact_context_with_turn_timeout(&mut state, &mut emit, &request, &cancel),
-    )
-    .await
-    .expect("stuck compaction");
-    assert_eq!(result.timed_out, seconds != 0);
-    assert!(matches!(result.result, Ok(CompactionOutcome::Skipped(_))));
-    let status = String::from_utf8(
-        shell
-            .cat("/mnt/llm/connections/default/g0/status")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
-    assert_eq!(status["status"], "aborted");
-}
-
-#[tokio::test]
 async fn test_namespace_chatgpt_request_omits_provider_local_projection_fields() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let provider = CapturingResponsesProvider {
