@@ -4,7 +4,7 @@ use crate::client::Session;
 use crate::components::*;
 use crate::host_runner::{ManagedHost, Posture};
 use crate::model::{FsEntry, FsPreview};
-use crate::state::{DrawerTab, Link, StageTab, Store, preview};
+use crate::state::{DrawerTab, Link, StageTab, Store, compact_path, preview};
 use crate::worker::Intent;
 use alan_agent_protocol::HistoryCoverage;
 use nsh_core::{element::input, prelude::*};
@@ -531,14 +531,18 @@ pub(super) fn render(store: Store, id: u64, key: String) -> View {
                 .child(button("↑", Tone::Quiet, move || {
                     store.browse_from(Some(id), back.clone(), up.clone())
                 }))
-                .child(
-                    view().flex_1().child(
-                        mono(p.path.clone())
-                            .text_size(px(ts::PATH))
-                            .text_color(ink::accent)
-                            .truncate(),
-                    ),
-                )
+                .child(view().flex_1().min_w(px(0.)).child({
+                    let shown = compact_path(&p.path, 64);
+                    let truncated = shown != p.path;
+                    let mut label = mono(shown)
+                        .text_size(px(ts::PATH))
+                        .text_color(ink::accent)
+                        .truncate();
+                    if truncated {
+                        label = label.tooltip(crate::desktop::hint(p.path.clone()));
+                    }
+                    label
+                }))
                 .child(button("Refresh", Tone::Quiet, move || {
                     store.browse_from(Some(id), refresh.clone(), path.clone())
                 }));

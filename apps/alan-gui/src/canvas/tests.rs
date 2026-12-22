@@ -21,6 +21,7 @@ fn groups_adjacent_read_only_actions_into_action_summary() {
         status: status.into(),
         title: name.into(),
         command: None,
+        diff_stats: None,
         in_current_turn: true,
     };
     let grouped = group_actions(vec![
@@ -479,4 +480,37 @@ fn exact_basename_beats_substring_matches_and_nested_dir_kind() {
     assert!(find("target").is_empty());
     assert!(find("alias/").is_empty());
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn action_receipt_extracts_diff_line_counts_from_protocol_presentation_and_patch() {
+    use alan_agent_protocol::{DiffHunk, DiffLine, ToolResultPresentation};
+    let envelope = serde_json::json!({
+        "title": "Edit src/lib.rs",
+        "presentation": ToolResultPresentation::Diff {
+            path: "src/lib.rs".into(),
+            hunks: vec![DiffHunk {
+                header: Some("@@ -1,2 +1,3 @@".into()),
+                lines: vec![
+                    DiffLine::Context { text: "fn main() {".into() },
+                    DiffLine::Removed { text: "    old();".into() },
+                    DiffLine::Added { text: "    new_one();".into() },
+                    DiffLine::Added { text: "    new_two();".into() },
+                ],
+            }],
+        }
+    });
+    let from_protocol =
+        ActionReceipt::from_files("a1", "edit_file", "completed", &envelope.to_string());
+    assert_eq!(from_protocol.diff_stats, Some((2, 1)));
+    assert!(!from_protocol.failed());
+
+    let from_diff = ActionReceipt::from_files(
+        "a2",
+        "edit_file",
+        "failed",
+        r#"{"title":"Edit src/main.rs","diff":"--- a/src/main.rs\n+++ b/src/main.rs\n-old\n+new1\n+new2\n"}"#,
+    );
+    assert_eq!(from_diff.diff_stats, Some((2, 1)));
+    assert!(from_diff.failed());
 }

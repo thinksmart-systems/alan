@@ -367,11 +367,11 @@ pub(super) fn popover_item_row() -> View {
 }
 
 pub(super) fn popover_card(child: impl IntoElement) -> View {
-    card()
-        .p(px(4.0))
-        .gap(px(2.0))
-        .shadow(floating())
-        .child(child)
+    card().p(px(4.0)).shadow(floating()).child(
+        scroll()
+            .max_h(px(220.0))
+            .child(column().gap(px(2.0)).child(child)),
+    )
 }
 
 pub(super) fn composer(store: Store) -> View {
