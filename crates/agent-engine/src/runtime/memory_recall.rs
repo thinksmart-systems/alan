@@ -97,18 +97,13 @@ pub(crate) fn build_turn_recall_bundle_for_turn(
     memory_bootstrap_section: Option<&str>,
 ) -> Option<String> {
     let memory_dir = memory_dir?;
-    let selection = candidates::collect_baseline_recall_paths(
+    let (canonical_memory_root, query, selected_paths) = candidates::collect_baseline_recall_paths(
         Some(memory_dir),
         user_input,
         project_cwd,
         memory_bootstrap_section,
     )?;
-    render_recall_bundle_for_paths(
-        memory_dir,
-        &selection.canonical_memory_root,
-        selection.selected_paths,
-        &selection.query,
-    )
+    render_recall_bundle_for_paths(memory_dir, &canonical_memory_root, selected_paths, &query)
 }
 
 /// Render `## Runtime Recall Bundle` for an ordered list of validated memory file paths.

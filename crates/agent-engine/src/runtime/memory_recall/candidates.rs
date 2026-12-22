@@ -78,13 +78,6 @@ impl RecallCandidate {
     }
 }
 
-/// Deterministic baseline selection used directly when System 1 routing is `off`.
-pub(crate) struct BaselineRecallSelection {
-    pub(crate) canonical_memory_root: PathBuf,
-    pub(crate) query: String,
-    pub(crate) selected_paths: Vec<PathBuf>,
-}
-
 struct StoreScanContext {
     canonical_memory_root: PathBuf,
     query: String,
@@ -105,13 +98,14 @@ struct StoreScanContext {
     active_summary_path: Option<PathBuf>,
 }
 
-/// Collect the deterministic baseline recall paths for a turn (exact legacy behavior).
+/// Collect the deterministic baseline recall paths for a turn (exact legacy behavior),
+/// returning `(canonical_memory_root, query, selected_paths)`.
 pub(crate) fn collect_baseline_recall_paths(
     memory_dir: Option<&Path>,
     user_input: Option<&[ContentPart]>,
     project_cwd: Option<&str>,
     memory_bootstrap_section: Option<&str>,
-) -> Option<BaselineRecallSelection> {
+) -> Option<(PathBuf, String, Vec<PathBuf>)> {
     let memory_dir = memory_dir?;
     let ctx = prepare_store_scan(
         memory_dir,
@@ -130,21 +124,16 @@ pub(crate) fn collect_baseline_recall_paths(
     }
 
     let (baseline_paths, _ranked) = compute_baseline_and_bm25(memory_dir, &ctx);
-    Some(BaselineRecallSelection {
-        canonical_memory_root: ctx.canonical_memory_root,
-        query: ctx.query,
-        selected_paths: baseline_paths,
-    })
+    Some((ctx.canonical_memory_root, ctx.query, baseline_paths))
 }
 
-/// Collect both the deterministic baseline paths and the bounded Stage 1 hybrid candidate pool.
+/// Collect deterministic Stage 1 hybrid candidates alongside the baseline BM25 selection,
+/// returning `(canonical_memory_root, query, baseline_paths, candidates)`.
 ///
 /// Allocates `max_candidates` (clamped to `1..=64`) proportionally across the three channels
 /// (35% BM25, 45% active `topics/` & project summary, 20% recent `episodic/` & `daily/`) with
 /// spillover into remaining slots when any channel has fewer files than its quota, deduplicated
 /// by canonical path.
-/// Collect deterministic Stage 1 hybrid candidates alongside the baseline BM25 selection,
-/// returning `(canonical_memory_root, query, baseline_paths, candidates)`.
 pub(crate) fn collect_hybrid_recall_candidates(
     memory_dir: Option<&Path>,
     user_input: Option<&[ContentPart]>,
