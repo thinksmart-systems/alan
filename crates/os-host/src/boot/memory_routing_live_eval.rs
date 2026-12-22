@@ -128,7 +128,12 @@ async fn eval_live_system1_memory_routing() {
         client.supports_decisions()
     );
 
-    type CaseScoreRow = (String, EvalCategory, Vec<String>, Vec<(String, f64)>);
+    type CaseScoreRow = (
+        EvalCategory,
+        Vec<String>,
+        Vec<String>,
+        Option<Vec<(String, f64)>>,
+    );
     let mut latencies_ms: Vec<u128> = Vec::new();
     let mut errors = 0usize;
     let mut per_case_scores: Vec<CaseScoreRow> = Vec::new();
@@ -241,11 +246,16 @@ async fn eval_live_system1_memory_routing() {
                     top_preview,
                     case.expected_paths
                 );
+                let bm25_fallback: Vec<String> = case
+                    .bm25_selected_paths
+                    .iter()
+                    .map(|s| normalize_path(s))
+                    .collect();
                 per_case_scores.push((
-                    case.id.clone(),
                     case.category,
                     case.expected_paths.clone(),
-                    scored,
+                    bm25_fallback,
+                    Some(scored),
                 ));
             }
             Ok(Err(err)) => {
@@ -254,11 +264,16 @@ async fn eval_live_system1_memory_routing() {
                     "[{:5}] ({:?}) {:4}ms | ERROR: {err:#}",
                     case.id, case.category, elapsed_ms
                 );
+                let bm25_fallback: Vec<String> = case
+                    .bm25_selected_paths
+                    .iter()
+                    .map(|s| normalize_path(s))
+                    .collect();
                 per_case_scores.push((
-                    case.id.clone(),
                     case.category,
                     case.expected_paths.clone(),
-                    Vec::new(),
+                    bm25_fallback,
+                    None,
                 ));
             }
             Err(_) => {
@@ -267,11 +282,16 @@ async fn eval_live_system1_memory_routing() {
                     "[{:5}] ({:?}) {:4}ms | TIMEOUT (>15s)",
                     case.id, case.category, elapsed_ms
                 );
+                let bm25_fallback: Vec<String> = case
+                    .bm25_selected_paths
+                    .iter()
+                    .map(|s| normalize_path(s))
+                    .collect();
                 per_case_scores.push((
-                    case.id.clone(),
                     case.category,
                     case.expected_paths.clone(),
-                    Vec::new(),
+                    bm25_fallback,
+                    None,
                 ));
             }
         }
@@ -344,14 +364,18 @@ async fn eval_live_system1_memory_routing() {
         let mut sem_h = 0usize;
         let mut mt_h = 0usize;
 
-        for (_, cat, exp_paths, scored) in &per_case_scores {
+        for (cat, exp_paths, bm25_fallback, scored) in &per_case_scores {
             let exp: BTreeSet<&str> = exp_paths.iter().map(String::as_str).collect();
-            let chosen: Vec<&str> = scored
-                .iter()
-                .filter(|(_, s)| *s >= threshold)
-                .take(4)
-                .map(|(p, _)| p.as_str())
-                .collect();
+            let chosen: Vec<&str> = match scored {
+                Some(entries) => entries
+                    .iter()
+                    .filter(|(_, s)| *s >= threshold)
+                    .take(4)
+                    .map(|(p, _)| p.as_str())
+                    .collect(),
+                // Match production fail-open behavior: evaluator errors/timeouts fall back to BM25.
+                None => bm25_fallback.iter().map(String::as_str).collect(),
+            };
             if exp.is_empty() {
                 neg_total += 1;
                 if chosen.is_empty() {
