@@ -172,14 +172,14 @@ pub(crate) async fn run_with_store(store: &RemoteHostStore, args: RemoteArgs) ->
                 .unwrap_or(peer.as_str());
 
             let paths = super::attach::resolve_runtime_paths(runtime_dir.as_deref())?;
-            let live_report = match HostCommandPlane::new(paths)
+            let (live_report, live_host_warning) = match HostCommandPlane::new(paths)
                 .revoke_remote_peer(target_id)
                 .await
             {
-                Ok(report) => report,
+                Ok(report) => (report, None),
                 Err(error) => {
-                    tracing::debug!(%error, peer = %target_id, "live host remote revoke skipped or host offline");
-                    None
+                    tracing::warn!(%error, peer = %target_id, "live host remote revoke could not contact host");
+                    (None, Some(error.to_string()))
                 }
             };
 
@@ -192,6 +192,7 @@ pub(crate) async fn run_with_store(store: &RemoteHostStore, args: RemoteArgs) ->
                 let payload = serde_json::json!({
                     "revoked_peer": removed,
                     "live_revocation": live_report,
+                    "live_host_warning": live_host_warning,
                 });
                 println!("{}", super::encode_cli_json(&payload)?);
             } else {
@@ -199,12 +200,16 @@ pub(crate) async fn run_with_store(store: &RemoteHostStore, args: RemoteArgs) ->
                     .as_ref()
                     .map(|r| format!("{} ({})", r.device_label, r.peer_id))
                     .unwrap_or_else(|| target_id.to_string());
-                println!("Revoked remote peer {label}.");
+                println!("Revoked remote peer {label} from Host Store allowlist.");
                 if let Some(report) = live_report {
                     println!(
                         "Terminated {} active lease(s) and {} remote process lineage(s).",
                         report.revoked_leases.len(),
                         report.terminated_pids.len()
+                    );
+                } else if let Some(warning) = live_host_warning {
+                    eprintln!(
+                        "Warning: could not contact live host to confirm immediate session termination ({warning}); pass `--runtime-dir` if targeting an `--isolated` host."
                     );
                 }
             }

@@ -287,12 +287,19 @@ async fn run_accept_loop(
     active: ActiveConnections,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let mut allowlist_recheck = tokio::time::interval(Duration::from_secs(2));
+    allowlist_recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    allowlist_recheck.tick().await;
     loop {
         let incoming = tokio::select! {
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     break;
                 }
+                continue;
+            }
+            _ = allowlist_recheck.tick() => {
+                reconcile_revoked_peers(&store, &service, &active).await;
                 continue;
             }
             incoming = endpoint.accept() => incoming,
@@ -321,6 +328,33 @@ async fn run_accept_loop(
                 conn.close(VarInt::from_u32(QUIC_CLOSE_BAD_ALPN), b"unsupported alpn");
             }
         });
+    }
+}
+
+/// Observe persisted Host Store deauthorization (e.g., from an external CLI
+/// `alan remote revoke` process) and immediately revoke active leases and drop
+/// QUIC connections for any peer no longer present in the allowlist.
+async fn reconcile_revoked_peers(
+    store: &RemoteHostStore,
+    service: &Arc<RemoteAccessService>,
+    active: &ActiveConnections,
+) {
+    let mut candidate_peers = active.connected_peer_ids();
+    for lease in service.list_leases().await {
+        if matches!(
+            lease.status,
+            alan_service_manager::RemoteLeaseStatus::Active
+                | alan_service_manager::RemoteLeaseStatus::Detached
+        ) && !candidate_peers.contains(&lease.peer_id)
+        {
+            candidate_peers.push(lease.peer_id);
+        }
+    }
+    for peer_id in candidate_peers {
+        if matches!(store.is_allowed(&peer_id), Ok(false)) {
+            let _ = service.revoke_peer(&peer_id).await;
+            active.close_peer(&peer_id, b"peer revoked");
+        }
     }
 }
 

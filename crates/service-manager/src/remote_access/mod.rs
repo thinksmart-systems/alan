@@ -889,7 +889,7 @@ impl RemoteAccessService {
         bootstrap_id: &str,
         caller_peer_id: Option<&str>,
     ) -> Result<(), ErrorCode> {
-        let pid_to_kill = {
+        let (pid_to_kill, lease_guard) = {
             let mut state = self.state.lock().await;
             let (lease_id, entry_pid) = {
                 let entry = state
@@ -914,13 +914,29 @@ impl RemoteAccessService {
                     }
                 }
             };
-            if let Some(lease_id) = lease_id
+            let lease_guard = if let Some(lease_id) = lease_id
                 && let Some(lease) = state.leases.remove(&lease_id)
             {
                 let _ = lease.revoked_tx.send_replace(true);
-            }
-            entry_pid
+                Some((lease.commit_gate, lease.submitted_work))
+            } else {
+                None
+            };
+            (entry_pid, lease_guard)
         };
+
+        if let Some((commit_gate, work_set)) = lease_guard {
+            let submitted_work = {
+                let _guard = commit_gate.lock().await;
+                work_set
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                    .cloned()
+                    .collect()
+            };
+            cancel_submitted_work(self.agent_root.as_ref(), submitted_work).await;
+        }
 
         if let Some(pid) = pid_to_kill {
             let _ = self.procfs.terminate_lineage(pid).await;
