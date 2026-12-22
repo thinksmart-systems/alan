@@ -679,7 +679,7 @@ where
                 operation,
             ) => match result {
                 Ok(result) => result,
-                Err(_) => Err(anyhow::anyhow!("LLM request timed out")),
+                Err(elapsed) => Err(anyhow::Error::new(elapsed).context("LLM request timed out")),
             },
         }
     }

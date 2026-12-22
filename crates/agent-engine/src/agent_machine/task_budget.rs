@@ -586,6 +586,24 @@ impl TaskBudget {
     }
 }
 
+impl EventRecord {
+    /// Events consumed by Machine budget recovery and the history projection.
+    pub fn is_budget_event(&self) -> bool {
+        matches!(
+            self.event_type.as_str(),
+            EVENT_TYPE | waiting::WAIT_EVENT | waiting::INHERITED_WAIT_EVENT
+        )
+    }
+
+    /// Project exactly the waits that would be restored on a fresh invocation.
+    pub fn has_pending_budget_wait(events: &[Self]) -> Result<bool> {
+        let snapshot = recover(events)?;
+        let local = waiting::recover(events, snapshot.as_ref())?;
+        let inherited = waiting::recover_inherited(events, snapshot.as_ref())?;
+        Ok(local.is_some() || inherited.is_some())
+    }
+}
+
 pub(crate) fn recover(events: &[EventRecord]) -> Result<Option<Snapshot>> {
     let mut tasks = std::collections::BTreeMap::<String, Snapshot>::new();
     let mut foreground = None;

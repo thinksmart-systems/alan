@@ -15,9 +15,10 @@ mod namespace_environment;
 pub(crate) use namespace_environment::read_action_evidence;
 mod new_agent;
 pub(crate) mod owner_work;
-mod parallel_read_tools;
 mod parallel_subagents;
 mod promote_agent;
+#[cfg(test)]
+mod read_batch_tests;
 mod turn_execution;
 mod virtual_dispatch;
 use turn_execution::finalize_replayed_tool_end_turn_best_effort;
@@ -752,19 +753,13 @@ where
 
     let mut idx = 0;
     while idx < tool_calls.len() {
-        if let Some(step) = Box::pin(parallel_subagents::try_run_parallel_prefix(
-            loop_guard,
-            state,
-            tool_calls,
-            idx,
-            approved_call_indices,
-            inputs,
-            emit,
+        if let Some(step) = Box::pin(parallel_subagents::try_run_parallel_subagent_prefix(
+            loop_guard, state, tool_calls, idx, inputs, emit,
         ))
         .await?
         {
             match step {
-                parallel_subagents::ParallelBatchStep::Advanced {
+                parallel_subagents::ParallelSubagentBatchOutcome::Continue {
                     next_idx,
                     refresh_context: batch_refresh,
                 } => {
@@ -787,7 +782,7 @@ where
                     }
                     continue;
                 }
-                parallel_subagents::ParallelBatchStep::EndTurn => {
+                parallel_subagents::ParallelSubagentBatchOutcome::EndTurn => {
                     return Ok(ToolBatchOrchestratorOutcome::EndTurn {
                         surfaces_refreshed: false,
                     });

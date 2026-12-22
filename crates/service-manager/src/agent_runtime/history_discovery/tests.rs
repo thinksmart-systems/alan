@@ -210,11 +210,36 @@ fn discovery_enforces_strict_cross_project_isolation_and_ignores_symlinks() {
     assert_eq!(eff_cat.entries.len(), 1);
     assert!(eff_cat.entries[0].has_unknown_effects);
     assert_eq!(eff_cat.entries[0].last_status, "attention");
-    let _ = EventRecord {
-        event_type: String::new(),
-        payload: serde_json::json!({}),
-        timestamp: String::new(),
+    let mut text = fs::read_to_string(&eff_file).unwrap();
+    let RolloutItem::Effect(mut effect) =
+        serde_json::from_str(text.lines().nth(1).unwrap()).unwrap()
+    else {
+        panic!("expected effect")
     };
+    effect.status = EffectStatus::Applied;
+    text.push_str(&serde_json::to_string(&RolloutItem::Effect(effect)).unwrap());
+    text.push('\n');
+    for event_type in ["child_failed", "turn_completed"] {
+        text.push_str(
+            &serde_json::to_string(&RolloutItem::Event(EventRecord {
+                event_type: event_type.into(),
+                payload: serde_json::json!({}),
+                timestamp: "2026-11-18T12:02:00Z".into(),
+            }))
+            .unwrap(),
+        );
+        text.push('\n');
+    }
+    fs::write(eff_file, text).unwrap();
+    let settled = discover_rollout_history(
+        &stores,
+        &HistoryProjectScope::from_cwd(Some("/mnt/other")),
+        None,
+        None,
+        10,
+    );
+    assert!(!settled.entries[0].has_unknown_effects);
+    assert_eq!(settled.entries[0].last_status, "completed");
 }
 
 // Exercise the AgentFS walk and Client actor projection, including the
@@ -623,4 +648,111 @@ fn another_boot_can_discover_but_cannot_resume_a_live_recorder() {
     assert_eq!(query(), Some(false));
     assert_eq!(select().unwrap().0, path);
     check_selected_scope(&stores, &path, &scope).unwrap();
+}
+
+#[test]
+fn budget_wait_tracks_recovery_even_without_an_ordinary_checkpoint() {
+    let temp = TempDir::new().unwrap();
+    let stores = test_stores(temp.path());
+    let file = stores.rollouts.join("budget.jsonl");
+    let timestamp = "2026-11-18T12:01:00Z";
+    let mut ledger = serde_json::json!({
+        "version":1,"task_id":"one","phase":"paused","limits":{"tool_calls":1},
+        "model_calls":0,"tool_calls":1,"elapsed_millis":100,"recovered_time_upper_bound":false
+    });
+    let line = |name: &str, payload| {
+        serde_json::to_string(&RolloutItem::Event(EventRecord {
+            event_type: name.into(),
+            payload,
+            timestamp: timestamp.into(),
+        }))
+        .unwrap()
+    };
+    let wait = serde_json::json!({"checkpoint":{
+        "checkpoint_id":"task_budget_one","checkpoint_type":"task_budget_extension",
+        "summary":"More tools","options":["reject","approve"],
+        "details":{"budget":ledger,"additional":{"execution_seconds":0,"tool_calls":1,"model_calls":0}}
+    }});
+    let mut lines = vec![
+        meta_line("budget", "/mnt/test", timestamp),
+        user_line("Read", timestamp),
+        line("agent_task_budget_v1", ledger.clone()),
+        line("agent_task_budget_wait_v1", wait),
+    ];
+    let read = |lines: &[String]| {
+        fs::write(&file, lines.join("\n") + "\n").unwrap();
+        discover_rollout_history(
+            &stores,
+            &HistoryProjectScope::from_cwd(Some("/mnt/test")),
+            None,
+            None,
+            10,
+        )
+        .entries
+        .remove(0)
+    };
+    let entry = read(&lines);
+    assert!(entry.has_pending_checkpoint);
+    assert_eq!(entry.last_status, "paused");
+    ledger["phase"] = serde_json::json!("completed");
+    lines.push(line("agent_task_budget_v1", ledger));
+    assert!(!read(&lines).has_pending_checkpoint);
+}
+
+#[test]
+fn explicit_commands_settle_only_on_their_own_structured_result() {
+    use RolloutMessageRole::{Assistant, Tool, User};
+    use alan_agent_engine::InputIntent;
+    use alan_agent_engine::tape::{Message, ToolRequest};
+
+    let temp = TempDir::new().unwrap();
+    let stores = test_stores(temp.path());
+    let file = stores.rollouts.join("command.jsonl");
+    let timestamp = "2026-12-22T00:00:00Z";
+    let line = |role, message| {
+        serde_json::to_string(&RolloutItem::Message(MessageRecord {
+            role,
+            content: None,
+            tool_name: None,
+            message: Some(message),
+            timestamp: timestamp.into(),
+        }))
+        .unwrap()
+    };
+    let status = |name: &str, intent, result: Option<(&str, bool)>| {
+        let user = Message::User {
+            parts: vec![],
+            input_intent: intent,
+            input_source: None,
+        };
+        let request = ToolRequest {
+            id: "one".into(),
+            name: name.into(),
+            arguments: serde_json::json!({}),
+        };
+        let mut lines = vec![
+            meta_line("command", "/mnt/test", timestamp),
+            line(User, user),
+            line(Assistant, Message::assistant_with_tools("", vec![request])),
+        ];
+        if let Some((id, success)) = result {
+            lines.push(line(
+                Tool,
+                Message::tool_structured(id, serde_json::json!({"success":success})),
+            ));
+        }
+        fs::write(&file, lines.join("\n") + "\n").unwrap();
+        parse_rollout_file("command.jsonl", &file, SystemTime::UNIX_EPOCH, None)
+            .entry
+            .unwrap()
+            .last_status
+    };
+    for name in ["bash", "cd"] {
+        let command = Some(InputIntent::Command);
+        assert_eq!(status(name, command, Some(("one", true))), "completed");
+        assert_eq!(status(name, command, Some(("one", false))), "attention");
+        assert_eq!(status(name, command, None), "partial");
+        assert_eq!(status(name, command, Some(("other", true))), "partial");
+        assert_eq!(status(name, None, Some(("one", true))), "partial");
+    }
 }

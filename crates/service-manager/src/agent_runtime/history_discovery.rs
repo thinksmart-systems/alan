@@ -15,8 +15,9 @@ use std::{
 };
 
 use alan_agent_engine::{
-    AgentMachineMeta, AgentRuntimeStoreBindings, EffectStatus, HistoryCoverage, MessageRecord,
-    RolloutItem, RolloutMessageRole, redact_secret_tokens,
+    AgentMachineMeta, AgentRuntimeStoreBindings, EffectStatus, HistoryCoverage, InputIntent,
+    MessageRecord, RolloutItem, RolloutMessageRole, redact_secret_tokens,
+    tape::{ContentPart, Message},
 };
 use alan_ap::ErrorCode;
 use anyhow::{Context, Result, bail, ensure};
@@ -403,11 +404,14 @@ fn parse_rollout_file(
     index_entry: Option<&RolloutProjectIndexEntry>,
 ) -> ParsedRolloutFile {
     let mut diagnostics = Vec::new();
-    let Ok(file) = ownership::open_regular(path) else {
+    let mut diagnose = |message| {
         diagnostics.push(HistoryDiscoveryDiagnostic {
             file_name: file_name.to_string(),
-            message: "unable to open rollout file".to_string(),
-        });
+            message,
+        })
+    };
+    let Ok(file) = ownership::open_regular(path) else {
+        diagnose("unable to open rollout file".to_string());
         return ParsedRolloutFile {
             entry: None,
             diagnostics,
@@ -424,7 +428,10 @@ fn parse_rollout_file(
     let mut turn_count = 0usize;
     let mut first_user_goal: Option<String> = None;
     let mut pending_checkpoints: HashSet<String> = HashSet::new();
-    let mut has_unknown_effects = false;
+    let mut unknown = HashSet::new();
+    let mut budgets = Vec::new();
+    let mut explicit_command = false;
+    let mut command_id = None;
     let mut saw_turn_completed = false;
     let mut saw_error_or_cancelled = false;
     let mut corrupt_lines = 0usize;
@@ -432,10 +439,7 @@ fn parse_rollout_file(
 
     loop {
         if line_index >= MAX_LINES_PER_FILE {
-            diagnostics.push(HistoryDiscoveryDiagnostic {
-                file_name: file_name.to_string(),
-                message: format!("stopped scanning after {MAX_LINES_PER_FILE} lines"),
-            });
+            diagnose(format!("stopped scanning after {MAX_LINES_PER_FILE} lines"));
             break;
         }
         let line_result = read_bounded_line(&mut reader, MAX_SCAN_LINE_BYTES);
@@ -444,31 +448,22 @@ fn parse_rollout_file(
             Ok(None) => break,
             Err(ReadLineError::Oversized) => {
                 corrupt_lines += 1;
-                diagnostics.push(HistoryDiscoveryDiagnostic {
-                    file_name: file_name.to_string(),
-                    message: format!(
-                        "line {} exceeded {MAX_SCAN_LINE_BYTES} byte cap",
-                        line_index + 1
-                    ),
-                });
+                diagnose(format!(
+                    "line {} exceeded {MAX_SCAN_LINE_BYTES} byte cap",
+                    line_index + 1
+                ));
                 line_index += 1;
                 continue;
             }
             Err(ReadLineError::Io(err)) => {
-                diagnostics.push(HistoryDiscoveryDiagnostic {
-                    file_name: file_name.to_string(),
-                    message: format!("read error at line {}: {err}", line_index + 1),
-                });
+                diagnose(format!("read error at line {}: {err}", line_index + 1));
                 break;
             }
         };
         line_index += 1;
         let Ok(text) = std::str::from_utf8(&bytes) else {
             corrupt_lines += 1;
-            diagnostics.push(HistoryDiscoveryDiagnostic {
-                file_name: file_name.to_string(),
-                message: format!("non-UTF8 bytes at line {line_index}"),
-            });
+            diagnose(format!("non-UTF8 bytes at line {line_index}"));
             continue;
         };
         let trimmed = text.trim();
@@ -477,10 +472,7 @@ fn parse_rollout_file(
         }
         let Ok(item) = serde_json::from_str::<RolloutItem>(trimmed) else {
             corrupt_lines += 1;
-            diagnostics.push(HistoryDiscoveryDiagnostic {
-                file_name: file_name.to_string(),
-                message: format!("corrupt or torn JSONL record at line {line_index}"),
-            });
+            diagnose(format!("corrupt or torn JSONL record at line {line_index}"));
             continue;
         };
 
@@ -494,7 +486,38 @@ fn parse_rollout_file(
             }
             RolloutItem::Message(msg) => {
                 updated_at = Some(msg.timestamp.clone());
+                if msg.role == RolloutMessageRole::Assistant {
+                    let requests = msg.message.as_ref().map_or(&[][..], Message::tool_requests);
+                    saw_turn_completed = requests.is_empty();
+                    command_id = match requests {
+                        [request] if explicit_command => Some(request.id.clone()),
+                        _ => None,
+                    };
+                }
+                // Explicit commands end at their own Tool result. An ordinary
+                // model turn still needs its final response.
+                if msg.role == RolloutMessageRole::Tool
+                    && let Some(id) = command_id.take()
+                    && let Some(Message::Tool { responses }) = &msg.message
+                    && let [response] = responses.as_slice()
+                    && response.id == id
+                    && let [ContentPart::Structured { data }] = response.content.as_slice()
+                    && let Some(success) = data.get("success").and_then(|v| v.as_bool())
+                {
+                    saw_turn_completed = success;
+                    saw_error_or_cancelled |= !success;
+                }
                 if msg.role == RolloutMessageRole::User {
+                    explicit_command = matches!(
+                        &msg.message,
+                        Some(Message::User {
+                            input_intent: Some(InputIntent::Command),
+                            ..
+                        })
+                    );
+                    command_id = None;
+                    saw_error_or_cancelled = false;
+                    saw_turn_completed = false;
                     turn_count += 1;
                     if first_user_goal.is_none()
                         && let Some(raw_text) = extract_user_message_text(&msg)
@@ -503,25 +526,17 @@ fn parse_rollout_file(
                     }
                 }
             }
-            RolloutItem::TurnContext(ctx) => {
-                updated_at = Some(ctx.timestamp);
-            }
-            RolloutItem::CompactionAttempt(attempt) => {
-                updated_at = Some(attempt.timestamp);
-            }
-            RolloutItem::MemoryFlushAttempt(attempt) => {
-                updated_at = Some(attempt.timestamp);
-            }
-            RolloutItem::Compacted(compacted) => {
-                updated_at = Some(compacted.timestamp);
-            }
-            RolloutItem::ToolCall(tc) => {
-                updated_at = Some(tc.timestamp);
-            }
+            RolloutItem::TurnContext(ctx) => updated_at = Some(ctx.timestamp),
+            RolloutItem::CompactionAttempt(attempt) => updated_at = Some(attempt.timestamp),
+            RolloutItem::MemoryFlushAttempt(attempt) => updated_at = Some(attempt.timestamp),
+            RolloutItem::Compacted(compacted) => updated_at = Some(compacted.timestamp),
+            RolloutItem::ToolCall(tc) => updated_at = Some(tc.timestamp),
             RolloutItem::Effect(effect) => {
                 updated_at = Some(effect.timestamp);
                 if effect.status == EffectStatus::Unknown {
-                    has_unknown_effects = true;
+                    unknown.insert(effect.idempotency_key);
+                } else {
+                    unknown.remove(&effect.idempotency_key);
                 }
             }
             RolloutItem::Checkpoint(cp) => {
@@ -533,23 +548,19 @@ fn parse_rollout_file(
                 }
             }
             RolloutItem::Event(ev) => {
-                updated_at = Some(ev.timestamp);
-                // A cd action changes execution state, never the project
-                // that owns this history (launch index or metadata).
-                if ev.event_type.contains("completed") || ev.event_type == "turn_completed" {
-                    saw_turn_completed = true;
-                } else if ev.event_type.contains("cancelled") || ev.event_type.contains("failed") {
-                    saw_error_or_cancelled = true;
+                updated_at = Some(ev.timestamp.clone());
+                match ev.event_type.as_str() {
+                    "turn_completed" => saw_turn_completed = true,
+                    "turn_failed" | "turn_cancelled" => saw_error_or_cancelled = true,
+                    _ if ev.is_budget_event() => budgets.push(ev),
+                    _ => {}
                 }
             }
         }
     }
 
     let Some(meta) = meta else {
-        diagnostics.push(HistoryDiscoveryDiagnostic {
-            file_name: file_name.to_string(),
-            message: "rollout missing AgentMachineMeta header".to_string(),
-        });
+        diagnose("rollout missing AgentMachineMeta header".to_string());
         return ParsedRolloutFile {
             entry: None,
             diagnostics,
@@ -559,13 +570,15 @@ fn parse_rollout_file(
     if project_label.is_none() {
         project_label = project_cwd.as_deref().and_then(derive_project_label);
     }
-    let has_pending_checkpoint = !pending_checkpoints.is_empty();
+    let has_unknown_effects = !unknown.is_empty();
+    let budget_wait = alan_agent_engine::EventRecord::has_pending_budget_wait(&budgets);
+    let has_pending_checkpoint = !pending_checkpoints.is_empty() || matches!(budget_wait, Ok(true));
     let last_status = if has_pending_checkpoint {
         "paused"
-    } else if has_unknown_effects || saw_error_or_cancelled {
+    } else if has_unknown_effects || saw_error_or_cancelled || budget_wait.is_err() {
         "attention"
     } else if saw_turn_completed || turn_count > 0 {
-        if corrupt_lines > 0 {
+        if corrupt_lines > 0 || !saw_turn_completed {
             "partial"
         } else {
             "completed"

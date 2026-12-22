@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use alan_agent_protocol::{Event, ToolCapability};
 use alan_agentfs::AgentFs;
@@ -11,7 +10,7 @@ use alan_kernel::{
 use alan_llm::MockLlmProvider;
 use alan_llmfs::LlmFs;
 use alan_shell::Shell;
-use tokio::sync::Barrier;
+
 use tokio_util::sync::CancellationToken;
 
 use crate::agent_machine::{AgentMachine, NormalizedToolCall};
@@ -25,12 +24,10 @@ use crate::runtime::{
     transition::{RuntimeLoopState, orchestrate_tool_batch_internal},
 };
 
-struct BarrierReadRunner {
-    barrier: Arc<Barrier>,
-}
+struct ReadRunner;
 
 #[async_trait::async_trait]
-impl ProcessRunner for BarrierReadRunner {
+impl ProcessRunner for ReadRunner {
     async fn run(&self, invocation: ProcessInvocation) -> ProcessOutcome {
         let arg = invocation
             .exec
@@ -42,23 +39,12 @@ impl ProcessRunner for BarrierReadRunner {
             .get("label")
             .and_then(|v| v.as_str())
             .unwrap_or("unknown");
-        if invocation.exec.executable == "/bin/read_probe" {
-            // Both read_probe calls must enter concurrently to pass the barrier.
-            tokio::time::timeout(Duration::from_secs(2), self.barrier.wait())
-                .await
-                .expect("read-only tools must execute concurrently");
-            // Intentionally finish the first call slower than the second to verify
-            // deterministic ordering on actions/ and tape.
-            if label == "first" {
-                tokio::time::sleep(Duration::from_millis(40)).await;
-            }
-        }
         let body = serde_json::json!({ "success": true, "label": label }).to_string();
         ProcessOutcome::exited(0, format!("{body}\n").into_bytes())
     }
 }
 
-async fn parallel_batch_state(runner: Arc<dyn ProcessRunner>) -> (RuntimeLoopState, Shell) {
+async fn batch_state(runner: Arc<dyn ProcessRunner>) -> (RuntimeLoopState, Shell) {
     let procfs = ProcFs::new();
     let agentfs = Arc::new(AgentFs::new());
     let llmfs = Arc::new(LlmFs::new());
@@ -186,9 +172,11 @@ async fn parallel_batch_state(runner: Arc<dyn ProcessRunner>) -> (RuntimeLoopSta
 }
 
 #[tokio::test]
-async fn pure_read_only_batch_runs_concurrently_with_deterministic_tape_and_actions_order() {
-    let barrier = Arc::new(Barrier::new(2));
-    let (mut state, shell) = parallel_batch_state(Arc::new(BarrierReadRunner { barrier })).await;
+async fn mixed_batch_charges_each_call_in_tape_and_action_order() {
+    let (mut state, shell) = batch_state(Arc::new(ReadRunner)).await;
+    crate::runtime::task_budget::begin(&mut state)
+        .await
+        .unwrap();
     let cancel = CancellationToken::new();
     let writer = state.agent_files().begin_tape_generation().await.unwrap();
     let mut loop_guard = ToolLoopGuard::new(None, 0);
@@ -238,8 +226,17 @@ async fn pure_read_only_batch_runs_concurrently_with_deterministic_tape_and_acti
         ToolBatchOrchestratorOutcome::ContinueTurnLoop { .. }
     ));
 
-    // Completed events must be strictly ordered call_0 -> call_1 -> call_2 even though
-    // call_1 finished 40ms before call_0.
+    assert_eq!(
+        state
+            .machine
+            .task_budget
+            .as_ref()
+            .unwrap()
+            .snapshot()
+            .await
+            .tool_calls,
+        3
+    );
     let completed_ids: Vec<&str> = events
         .iter()
         .filter_map(|event| match event {
