@@ -552,11 +552,14 @@ fn push_shell_word_token(
     });
 }
 
-/// Built-in review sees operations, including redirects and later commands.
-/// Only elide literal operands of data readers/printers. Never use this view
-/// for execution, scope checks, custom rules or delegation.
+/// Elide literal operands only for a complete list of simple data commands.
+/// A redirect, compound expression or other consumer can turn data into code.
+/// This view is never used for execution, scope checks, custom rules or delegation.
 pub(crate) fn review_command(command: &str) -> std::borrow::Cow<'_, str> {
-    if contains_shell_expansion(command) || command.contains("<<") || command.contains("\\\n") {
+    if contains_shell_expansion(command)
+        || contains_shell_globbing(command)
+        || command.contains("\\\n")
+    {
         return command.into();
     }
     let Ok(tokens) = shell_tokens_with_spans(command) else {
@@ -564,33 +567,40 @@ pub(crate) fn review_command(command: &str) -> std::borrow::Cow<'_, str> {
     };
     let mut view = std::borrow::Cow::Borrowed(command);
     let mut end = 0;
-    let mut data = false;
     let mut ripgrep = false;
-    let mut redirect = false;
     for token in tokens {
         let raw = &command[token.raw_start..token.raw_end];
         let gap = &command[end..token.raw_start];
-        let boundary = end == 0 || gap.contains([';', '&', '|', '(', ')', '{', '}', '\n']);
+        if raw.starts_with(['<', '>']) || gap.contains(['(', ')', '{', '}']) {
+            return command.into();
+        }
+        let boundary = end == 0 || gap.contains([';', '&', '|', '\n']);
         end = token.raw_end;
         if boundary {
-            data = false;
-            redirect = false;
-        }
-        if raw.starts_with(['<', '>']) {
-            redirect = true;
-        } else if redirect {
-            redirect = false;
-        } else if boundary {
-            let program = token.decoded.rsplit('/').next().unwrap_or_default();
+            let word = token.decoded.as_str();
+            let program = word
+                .strip_prefix("/usr/bin/")
+                .or_else(|| word.strip_prefix("/bin/"))
+                .unwrap_or(word);
             ripgrep = program == "rg";
-            data = ripgrep
-                || matches!(
-                    program,
-                    "grep" | "egrep" | "fgrep" | "cat" | "printf" | "echo" | "head" | "tail" | "wc"
-                );
-        } else if data {
-            // These options name an executable, even when the shell removes
-            // quotes or escapes from the option word.
+            if !matches!(
+                program,
+                "rg" | "grep"
+                    | "egrep"
+                    | "fgrep"
+                    | "cat"
+                    | "printf"
+                    | "echo"
+                    | "head"
+                    | "tail"
+                    | "wc"
+                    | "true"
+                    | "false"
+            ) {
+                return command.into();
+            }
+        } else {
+            // The shell decodes these option words before ripgrep launches a program.
             if ripgrep
                 && matches!(
                     token.decoded.split('=').next(),
@@ -599,14 +609,8 @@ pub(crate) fn review_command(command: &str) -> std::borrow::Cow<'_, str> {
             {
                 return command.into();
             }
-            // Preserve offsets without splitting UTF-8 characters.
             view.to_mut()
                 .replace_range(token.raw_start..end, &" ".repeat(raw.len()));
-        }
-        // A downstream program can execute its stdin. Keep the original
-        // pipeline unless the consumer is itself a known data operation.
-        if !data && gap.split("||").any(|part| part.contains('|')) {
-            return command.into();
         }
     }
     view
