@@ -682,4 +682,44 @@ fn validate_attached_root_posture_rejects_mismatched_and_missing_postures() {
         validate_attached_root_posture(&status(None), alan_agent_engine::TrustPosture::Governed)
             .unwrap_err();
     assert!(missing.to_string().contains("root_trust_posture"));
+
+    let default_trust = cli::trust::ResolvedBareTrustOptions::default();
+    assert_eq!(
+        validate_attached_bare_invocation(
+            &status(Some("governed")),
+            &default_trust,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap(),
+        alan_agent_engine::TrustPosture::Governed
+    );
+
+    let ephemeral_err = validate_attached_bare_invocation(
+        &status(Some("governed")),
+        &default_trust,
+        true,
+        false,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(ephemeral_err.to_string().contains("--ephemeral"));
+    assert!(ephemeral_err.to_string().contains("--isolated"));
+
+    let mut granted_trust = cli::trust::ResolvedBareTrustOptions::default();
+    granted_trust.grants.push("grant-1".to_string());
+    let grant_err = validate_attached_bare_invocation(
+        &status(Some("governed")),
+        &granted_trust,
+        false,
+        false,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(grant_err.to_string().contains("--grant"));
+    assert!(grant_err.to_string().contains("--isolated"));
 }

@@ -163,9 +163,16 @@ pub(super) async fn run_bare_in_foreground_instance(
         .or(explicit_cwd)
         .or(ambient_cwd);
 
-    // Attach-first: if a canonical instance is already live, validate its posture before attaching.
+    // Attach-first: if a canonical instance is already live, validate posture and boot-only options before attaching.
     if attach_first && let Some(live_status) = paths.probe_live_host()? {
-        let verified_posture = match validate_attached_root_posture(&live_status, trust_posture) {
+        let verified_posture = match validate_attached_bare_invocation(
+            &live_status,
+            &trust_options,
+            ephemeral,
+            resume_root,
+            resume_rollout_id.as_deref(),
+            shadow_evaluator.as_deref(),
+        ) {
             Ok(posture) => posture,
             Err(error) => {
                 if is_json_mode {
@@ -202,6 +209,9 @@ pub(super) async fn run_bare_in_foreground_instance(
     } else {
         alan_os_host::HostOwnerKind::Cli
     };
+    let attach_trust_options = trust_options.clone();
+    let attach_resume_rollout_id = resume_rollout_id.clone();
+    let attach_shadow_evaluator = shadow_evaluator.clone();
     let base_config = cli::trust::apply_boot_trust_options(
         HostBootConfig::product_with_root_resume(resume_root)?.with_owner_kind(owner_kind),
         trust_options,
@@ -238,8 +248,14 @@ pub(super) async fn run_bare_in_foreground_instance(
             let live_status = paths
                 .probe_live_host()?
                 .context("canonical Alan host reported running but status is unavailable")?;
-            let verified_posture = match validate_attached_root_posture(&live_status, trust_posture)
-            {
+            let verified_posture = match validate_attached_bare_invocation(
+                &live_status,
+                &attach_trust_options,
+                ephemeral,
+                resume_root,
+                attach_resume_rollout_id.as_deref(),
+                attach_shadow_evaluator.as_deref(),
+            ) {
                 Ok(posture) => posture,
                 Err(error) => {
                     if is_json_mode {
@@ -723,6 +739,34 @@ async fn auto_mount_initial_project(
         },
         mounted.host_path,
     ))
+}
+
+pub(crate) fn validate_attached_bare_invocation(
+    status: &alan_os_host::HostStatus,
+    trust_options: &cli::trust::ResolvedBareTrustOptions,
+    ephemeral: bool,
+    resume_root: bool,
+    resume_rollout_id: Option<&str>,
+    shadow_evaluator: Option<&str>,
+) -> Result<alan_agent_engine::TrustPosture> {
+    let posture = validate_attached_root_posture(status, trust_options.posture)?;
+    anyhow::ensure!(
+        !ephemeral,
+        "cannot attach `--ephemeral` to an already-running canonical Alan host; pass `--isolated` for an ephemeral instance"
+    );
+    anyhow::ensure!(
+        !resume_root && resume_rollout_id.is_none(),
+        "cannot apply `--resume` when attaching to an already-running canonical Alan host; pass `--isolated` or restart the canonical host"
+    );
+    anyhow::ensure!(
+        trust_options.grants.is_empty()
+            && trust_options.explicit_packages.is_empty()
+            && trust_options.guardian_profile.is_none()
+            && trust_options.smart_profile.is_none()
+            && shadow_evaluator.is_none(),
+        "cannot apply boot-time `--grant`, `--package`, `--fileserver`, `--guardian`, `--smart`, or `--shadow-evaluator` options when attaching to an already-running canonical Alan host; pass `--isolated` for an independent instance"
+    );
+    Ok(posture)
 }
 
 pub(crate) fn validate_attached_root_posture(
