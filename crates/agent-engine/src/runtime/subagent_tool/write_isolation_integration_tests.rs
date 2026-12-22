@@ -1,6 +1,5 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,7 +24,10 @@ use crate::runtime::project_startup::ProjectWorkstreamStoreRef;
 use crate::runtime::project_workstreams::bind_project_dir;
 use crate::runtime::prompt_cache::PromptAssemblyCache;
 use crate::runtime::transition::{NamespaceAgentFiles, NamespaceHostMountRequests};
-use crate::runtime::write_isolation::{GitWorktreeIsolationPort, WorkspaceIsolationPort};
+use crate::runtime::write_isolation::{
+    IsolatedWorkspaceAllocation, IsolatedWorkspaceBacking, IsolatedWorkspaceRequest,
+    WorkspaceIsolationPort, WorkspaceMergeHandoff, WorkspaceSyncStatus,
+};
 use crate::skills::SkillHostCapabilities;
 use crate::tools::{
     ToolExecutionAdapter, ToolExecutionAuthority, ToolExecutionBinding, ToolProcessRunner,
@@ -89,6 +91,63 @@ struct FullHarness {
     async_workstreams: AsyncWorkstreamRegistry,
     child_run_registry: ChildRunRegistry,
     root_transport: InProcessTransport,
+}
+
+/// This fixture checks grant projection and receipt forwarding. OS Host
+/// exercises Git fallback, conflict detection and sync in its own suite.
+#[derive(Debug)]
+struct FixtureWorkspace;
+
+#[async_trait::async_trait]
+impl WorkspaceIsolationPort for FixtureWorkspace {
+    async fn allocate_workspace(
+        &self,
+        req: IsolatedWorkspaceRequest,
+    ) -> anyhow::Result<IsolatedWorkspaceAllocation> {
+        assert_eq!(req.source_grant_id, "repo-rw");
+        Ok(IsolatedWorkspaceAllocation {
+            workspace_ref: "isolated".into(),
+            backing: IsolatedWorkspaceBacking::GitWorktree,
+            narrowed_grant: alan_agent_protocol::SpawnHostMount {
+                grant: "isolated".into(),
+                target: "/mnt/worktrees/isolated".into(),
+                access: SpawnMountAccess::ReadWrite,
+            },
+            branch_ref: None,
+        })
+    }
+    async fn collect_handoff(
+        &self,
+        allocation: &IsolatedWorkspaceAllocation,
+        name: &str,
+        rollout: Option<&str>,
+        why: &str,
+    ) -> anyhow::Result<WorkspaceMergeHandoff> {
+        Ok(WorkspaceMergeHandoff {
+            workspace_ref: allocation.workspace_ref.clone(),
+            backing: allocation.backing,
+            source_grant_id: "repo-rw".into(),
+            workstream_name: name.into(),
+            rollout_ref: rollout.map(str::to_owned),
+            why: why.into(),
+            branch_ref: None,
+            changed_files: vec!["README.md".into()],
+            diff_summary: "README change".into(),
+            patch_evidence_ref: Some("fixture.patch".into()),
+            sync_status: WorkspaceSyncStatus::PendingMerge,
+            conflicts: vec![],
+        })
+    }
+    async fn sync_back(
+        &self,
+        _: &IsolatedWorkspaceAllocation,
+        _: &WorkspaceMergeHandoff,
+    ) -> anyhow::Result<WorkspaceMergeHandoff> {
+        panic!("no implicit merge")
+    }
+    async fn discard_workspace(&self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 fn build_isolation_harness(
@@ -221,10 +280,7 @@ async fn parallel_read_only_runs_concurrently_while_shared_queue_serializes_in_f
         project_key: binding.project_key,
         grant_ref: Some("repo-rw".to_string()),
     };
-    let port: Arc<dyn WorkspaceIsolationPort> = Arc::new(GitWorktreeIsolationPort::new(
-        temp.path().join("wt"),
-        temp.path().join("evidence"),
-    ));
+    let port = Arc::new(FixtureWorkspace);
     let mut harness = build_isolation_harness(&repo_dir, store, temp.path().join("mem"), port);
 
     // 1. Two read_only slots overlap concurrently.
@@ -432,33 +488,7 @@ async fn worktree_isolation_narrows_mounts_emits_merge_handoff_and_commits_ro_ch
     let temp = TempDir::new().unwrap();
     let repo_dir = temp.path().join("repo");
     fs::create_dir_all(&repo_dir).unwrap();
-    Command::new("git")
-        .args(["init"])
-        .current_dir(&repo_dir)
-        .output()
-        .unwrap();
-    Command::new("git")
-        .args(["config", "user.email", "test@alan.dev"])
-        .current_dir(&repo_dir)
-        .output()
-        .unwrap();
-    Command::new("git")
-        .args(["config", "user.name", "Alan Test"])
-        .current_dir(&repo_dir)
-        .output()
-        .unwrap();
     fs::write(repo_dir.join("README.md"), "# Alan\n").unwrap();
-    Command::new("git")
-        .args(["add", "README.md"])
-        .current_dir(&repo_dir)
-        .output()
-        .unwrap();
-    Command::new("git")
-        .args(["commit", "-m", "init"])
-        .current_dir(&repo_dir)
-        .output()
-        .unwrap();
-
     let projects_root = temp.path().join("projects");
     let binding = bind_project_dir(&projects_root, &repo_dir, Some("repo-rw".to_string())).unwrap();
     let store = ProjectWorkstreamStoreRef {
@@ -467,18 +497,11 @@ async fn worktree_isolation_narrows_mounts_emits_merge_handoff_and_commits_ro_ch
         grant_ref: Some("repo-rw".to_string()),
     };
     let memory_dir = temp.path().join("memory-store");
-    let git_port = Arc::new(GitWorktreeIsolationPort::new(
-        temp.path().join("wt"),
-        temp.path().join("evidence"),
-    ));
-    git_port.register_grant("repo-rw", &repo_dir, "/mnt/project");
-    let port: Arc<dyn WorkspaceIsolationPort> = git_port.clone();
+    let port = Arc::new(FixtureWorkspace);
     let mut harness = build_isolation_harness(&repo_dir, store, memory_dir.clone(), port);
 
     let child_spawn: SubagentSpawnFn = {
-        let git_port = Arc::clone(&git_port);
         Arc::new(move |_runtime, spec, _resume, _cancel, _emit| {
-            let git_port = Arc::clone(&git_port);
             Box::pin(async move {
                 assert!(spec.has_handle(SpawnHandle::Memory));
                 assert_eq!(spec.host_mounts.len(), 1);
@@ -490,11 +513,7 @@ async fn worktree_isolation_narrows_mounts_emits_merge_handoff_and_commits_ro_ch
                 );
                 assert_eq!(spec.host_mounts[0].access, SpawnMountAccess::ReadWrite);
                 assert_eq!(spec.launch.cwd.as_deref(), Some(isolated_ns.as_path()));
-                let isolated_host = git_port
-                    .host_worktree_path(&spec.host_mounts[0].grant)
-                    .expect("registered host worktree path");
-                fs::write(isolated_host.join("README.md"), "# Alan\nworktree change\n").unwrap();
-
+                assert_eq!(spec.host_mounts[0].grant, "isolated");
                 Ok(ChildRuntimeResult {
                     status: ChildRuntimeStatus::Completed,
                     process_path: "/proc/92".to_string(),
@@ -505,7 +524,7 @@ async fn worktree_isolation_narrows_mounts_emits_merge_handoff_and_commits_ro_ch
                     structured_output: Some(json!({
                         "memory_proposals": [{
                             "kind": "convention",
-                            "summary": "Isolate long-running stream edits inside GitWorktreeIsolationPort",
+                            "summary": "Isolate long-running stream edits inside the isolated workspace",
                             "provenance_rollout": "rollout://wt-92"
                         }]
                     })),
@@ -584,7 +603,7 @@ async fn worktree_isolation_narrows_mounts_emits_merge_handoff_and_commits_ro_ch
         .unwrap()
         .expect("project-memory.md written via Root AP transport");
     let mem_text = String::from_utf8(mem_bytes).unwrap();
-    assert!(mem_text.contains("GitWorktreeIsolationPort"));
+    assert!(mem_text.contains("the isolated workspace"));
     assert!(mem_text.contains("rollout://wt-92"));
 
     let summary_view = inspect_project_summary(&memory_dir, Some("/mnt/project")).unwrap();
@@ -601,26 +620,6 @@ async fn precreated_idle_oneoff_honors_saved_worktree_mode_and_allows_explicit_o
     let temp = TempDir::new().unwrap();
     let repo_dir = temp.path().join("repo");
     fs::create_dir_all(&repo_dir).unwrap();
-    for args in [
-        &["init"][..],
-        &["config", "user.email", "test@alan.dev"],
-        &["config", "user.name", "Alan Test"],
-    ] {
-        Command::new("git")
-            .args(args)
-            .current_dir(&repo_dir)
-            .output()
-            .unwrap();
-    }
-    fs::write(repo_dir.join("README.md"), "# Alan\n").unwrap();
-    for args in [&["add", "README.md"][..], &["commit", "-m", "init"]] {
-        Command::new("git")
-            .args(args)
-            .current_dir(&repo_dir)
-            .output()
-            .unwrap();
-    }
-
     let projects_root = temp.path().join("projects");
     let binding = bind_project_dir(&projects_root, &repo_dir, Some("repo-rw".to_string())).unwrap();
     let store = ProjectWorkstreamStoreRef {
@@ -647,12 +646,7 @@ async fn precreated_idle_oneoff_honors_saved_worktree_mode_and_allows_explicit_o
     override_record.write_mode = WorkstreamWriteMode::Worktree;
     upsert_workstream(&projects_root, &binding.project_key, override_record).unwrap();
 
-    let git_port = Arc::new(GitWorktreeIsolationPort::new(
-        temp.path().join("wt"),
-        temp.path().join("evidence"),
-    ));
-    git_port.register_grant("repo-rw", &repo_dir, "/mnt/project");
-    let port: Arc<dyn WorkspaceIsolationPort> = git_port;
+    let port = Arc::new(FixtureWorkspace);
     let mut harness = build_isolation_harness(&repo_dir, store, temp.path().join("mem"), port);
 
     let child_spawn: SubagentSpawnFn = Arc::new(|_runtime, _spec, _resume, _cancel, _emit| {

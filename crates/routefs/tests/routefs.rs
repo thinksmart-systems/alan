@@ -528,6 +528,18 @@ async fn workstream_handoff_messages_route_to_root_port_and_audit_log() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(records.len(), 3);
+    // Suggested targets are data for Root. They do not select sibling ports.
+    for (record, target) in records.iter().zip(["stream-b", "stream-c", "root"]) {
+        assert_eq!(record.port, ROOT_PORT);
+        assert_eq!(
+            record
+                .handoff_message()
+                .unwrap()
+                .suggested_target
+                .as_deref(),
+            Some(target)
+        );
+    }
     assert_eq!(
         records[0].handoff_message().unwrap().kind,
         RouteHandoffKind::RerouteRequest
