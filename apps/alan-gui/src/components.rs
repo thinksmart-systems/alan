@@ -221,7 +221,11 @@ pub fn accent_glyph(path: &'static str) -> impl IntoElement {
     line_glyph(path, ink::accent, false)
 }
 
-fn line_glyph(path: &'static str, color: fn() -> Hsla, compact: bool) -> impl IntoElement {
+pub(crate) fn line_glyph(
+    path: &'static str,
+    color: fn() -> Hsla,
+    compact: bool,
+) -> impl IntoElement {
     let (size, scale, weight) = if compact {
         (ts::SMALL, 0.5, 2.)
     } else {

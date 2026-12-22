@@ -423,7 +423,7 @@ pub fn items(store: Store) -> Vec<Item> {
         ("Open settings", "⌘,", Command::OpenSettings),
         (
             "Models & Accounts",
-            "Connect Jev · Decision model",
+            "Jev · System 1 · System 2",
             Command::Models,
         ),
     ] {
@@ -489,7 +489,9 @@ pub fn filter(items: Vec<Item>, query: &str) -> Vec<Item> {
         .filter(|item| {
             let key = match &item.command {
                 Command::Work(work) => work.name.as_str(),
-                Command::Models => "login settings routing connections system1 system2",
+                Command::Models => {
+                    "login settings routing connections system1 system2 decision model deliberation"
+                }
                 _ => "",
             };
             let hay = format!("{} {} {}", item.label, item.hint, key).to_lowercase();

@@ -1,0 +1,3 @@
+- [x] Share the settings row and separate role changes from adding accounts.
+- [x] Verify role help and Jev assignment in a narrow native window with test credentials.
+- [x] Keep prior Quick Open terms and add a search regression test.

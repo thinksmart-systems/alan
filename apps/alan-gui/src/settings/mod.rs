@@ -494,6 +494,18 @@ pub(super) fn setting_row(
     subtitle: impl IntoReactive<SharedString>,
     control: View,
 ) -> View {
+    setting_line(
+        body(title).font_weight(FontWeight::MEDIUM),
+        subtitle,
+        control,
+    )
+}
+
+fn setting_line(
+    label: impl IntoElement,
+    subtitle: impl IntoReactive<SharedString>,
+    control: View,
+) -> View {
     row()
         .py(px(12.0))
         .gap(px(24.0))
@@ -502,7 +514,7 @@ pub(super) fn setting_row(
                 .flex_1()
                 .min_w(px(0.0))
                 .gap(px(2.0))
-                .child(body(title).font_weight(FontWeight::MEDIUM))
+                .child(label)
                 .child(small(subtitle)),
         )
         .child(control)
