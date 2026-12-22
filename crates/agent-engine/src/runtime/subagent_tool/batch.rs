@@ -25,7 +25,7 @@ use super::super::transition::NamespaceAgentFiles;
 use super::super::turn_support::{check_turn_cancelled, tool_result_preview};
 use super::super::virtual_tool::VirtualToolOutcome;
 use super::super::write_isolation::WorkspaceMergeHandoff;
-pub(in crate::runtime) use super::commit::finalize_action_record;
+use super::commit::finalize_action_record;
 use super::commit::{
     allocate_running_subagent_action, commit_background_dispatched_slot, record_slot_completion,
     subagent_arguments_json,
@@ -57,7 +57,6 @@ pub(in crate::runtime) struct PrelaunchFailure {
 
 /// One prepared subagent or delegated-skill item ready for concurrent execution.
 pub(in crate::runtime) struct PreparedChildSlot {
-    pub(in crate::runtime) index: usize,
     pub(in crate::runtime) tool_call: NormalizedToolCall,
     pub(in crate::runtime) kind: PreparedSubagent,
     pub(in crate::runtime) label: String,
@@ -83,7 +82,6 @@ pub(in crate::runtime) enum ExecutedSlotOutcome {
 
 /// Result of executing one prepared slot in `JoinSet` (pure data, no `&mut AgentMachine`).
 pub(in crate::runtime) struct ExecutedChildSlot {
-    pub(in crate::runtime) index: usize,
     pub(in crate::runtime) tool_call: NormalizedToolCall,
     pub(in crate::runtime) kind: PreparedSubagent,
     pub(in crate::runtime) label: String,
@@ -100,13 +98,11 @@ pub(in crate::runtime) enum SlotExecutionError {
 pub(in crate::runtime) async fn prepare_subagent_slot(
     runtime: &mut DelegatedSkillRuntime<'_>,
     subagent_spawn_enabled: bool,
-    index: usize,
     tool_call: &NormalizedToolCall,
     tool_arguments: &Value,
 ) -> Result<PreparedChildSlot> {
     let Some(mut request) = super::parse_subagent_spawn_request(tool_arguments) else {
         return Ok(PreparedChildSlot {
-            index,
             tool_call: tool_call.clone(),
             kind: PreparedSubagent {
                 request: SubagentSpawnRequest {
@@ -151,7 +147,6 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
     if !(subagent_spawn_enabled && runtime.prompt_cache.supports_delegated_skill_invocation()) {
         let persisted_arguments = subagent_arguments_json(&request);
         return Ok(PreparedChildSlot {
-            index,
             tool_call: tool_call.clone(),
             kind: PreparedSubagent {
                 request,
@@ -295,7 +290,6 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
 
     let persisted_arguments = subagent_arguments_json(&request);
     Ok(PreparedChildSlot {
-        index,
         tool_call: tool_call.clone(),
         kind: PreparedSubagent {
             request,
@@ -367,7 +361,6 @@ pub(in crate::runtime) async fn execute_prepared_slot_with_async(
                         Ok(guard) => Some(guard),
                         Err(err) => {
                             return ExecutedChildSlot {
-                                index: slot.index,
                                 tool_call: slot.tool_call,
                                 kind: slot.kind,
                                 label: slot.label,
@@ -409,7 +402,6 @@ pub(in crate::runtime) async fn execute_prepared_slot_with_async(
         }
     };
     ExecutedChildSlot {
-        index: slot.index,
         tool_call: slot.tool_call,
         kind: slot.kind,
         label: slot.label,
@@ -704,18 +696,4 @@ where
             })
         }
     }
-}
-
-pub(in crate::runtime) async fn finalize_uncommitted_slot(
-    slot: &ExecutedChildSlot,
-    rollouts_dir: Option<&std::path::Path>,
-    fallback_result: &ChildRuntimeResult,
-) {
-    let tracked = slot.kind.workstream.as_ref();
-    let result = match &slot.outcome {
-        Ok(ExecutedSlotOutcome::Completed { result, .. }) => result.as_ref(),
-        Ok(ExecutedSlotOutcome::BackgroundDispatched(_)) => return,
-        Err(_) => fallback_result,
-    };
-    let _ = finalize_tracked_workstream(tracked, rollouts_dir, result, None).await;
 }

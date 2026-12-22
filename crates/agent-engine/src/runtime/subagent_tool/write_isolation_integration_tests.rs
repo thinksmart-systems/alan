@@ -241,10 +241,10 @@ async fn parallel_read_only_runs_concurrently_while_shared_queue_serializes_in_f
         },
     ];
     let mut rt = runtime_of(&mut harness);
-    let slot1 = prepare_subagent_slot(&mut rt, true, 0, &ro_calls[0], &ro_calls[0].arguments)
+    let slot1 = prepare_subagent_slot(&mut rt, true, &ro_calls[0], &ro_calls[0].arguments)
         .await
         .unwrap();
-    let slot2 = prepare_subagent_slot(&mut rt, true, 1, &ro_calls[1], &ro_calls[1].arguments)
+    let slot2 = prepare_subagent_slot(&mut rt, true, &ro_calls[1], &ro_calls[1].arguments)
         .await
         .unwrap();
 
@@ -345,10 +345,10 @@ async fn parallel_read_only_runs_concurrently_while_shared_queue_serializes_in_f
         },
     ];
     let mut rt = runtime_of(&mut harness);
-    let sq1 = prepare_subagent_slot(&mut rt, true, 0, &sq_calls[0], &sq_calls[0].arguments)
+    let sq1 = prepare_subagent_slot(&mut rt, true, &sq_calls[0], &sq_calls[0].arguments)
         .await
         .unwrap();
-    let sq2 = prepare_subagent_slot(&mut rt, true, 1, &sq_calls[1], &sq_calls[1].arguments)
+    let sq2 = prepare_subagent_slot(&mut rt, true, &sq_calls[1], &sq_calls[1].arguments)
         .await
         .unwrap();
 
