@@ -176,6 +176,17 @@ async fn live_host_iroh_remote_access_full_lifecycle_and_transitive_revocation()
         .expect("ls /agent/root over remote namespace");
     assert!(!root_entries.is_empty());
 
+    // Remote entry /proc must preserve live AgentRuntimeService + ToolProcessRunner (not None, None).
+    let runner_probe = remote_shell
+        .run("/bin/alan-agent", &[])
+        .await
+        .expect("probe /bin/alan-agent runner in remote namespace");
+    let runner_probe_out = String::from_utf8_lossy(&runner_probe.output);
+    assert!(
+        !runner_probe_out.contains("Agent Runtime Service is unavailable"),
+        "remote entry namespace must preserve live AgentRuntimeService runner: {runner_probe_out}"
+    );
+
     // Local host attachment must NOT see remote lineage's /mnt/remote.
     let local_attach = LocalAttachment::new(paths.clone())
         .connect()

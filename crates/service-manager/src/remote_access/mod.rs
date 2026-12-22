@@ -20,7 +20,7 @@ use alan_ap::{
     ErrorCode, Fid, FileKind, FileServer, InProcessTransport, Offset, OpenMode, Qid, Stat,
     WireError, export_file_server,
 };
-use alan_kernel::{Access, Credentials, LiveNamespace, MountFs, Pid, ProcFs};
+use alan_kernel::{Access, Credentials, LiveNamespace, MountFs, Pid, ProcFs, ProcessRunner};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -267,6 +267,7 @@ pub struct RemoteAccessService {
     procfs: ProcFs,
     agent_root: Option<Arc<AgentRootFs>>,
     login_namespace: LiveNamespace,
+    command_runner: Arc<dyn ProcessRunner>,
     config: RemoteAccessConfig,
     pub(crate) state: Mutex<RemoteAccessState>,
     local_view: Mutex<Option<Arc<RemoteBootstrapFileServer>>>,
@@ -285,6 +286,22 @@ impl RemoteAccessService {
         agent_root: Option<Arc<AgentRootFs>>,
         config: RemoteAccessConfig,
     ) -> Arc<Self> {
+        Self::new_with_runner(
+            procfs,
+            login_namespace,
+            agent_root,
+            config,
+            Arc::new(SystemProcessRunner::new(None, None)),
+        )
+    }
+
+    pub(crate) fn new_with_runner(
+        procfs: ProcFs,
+        login_namespace: LiveNamespace,
+        agent_root: Option<Arc<AgentRootFs>>,
+        config: RemoteAccessConfig,
+        command_runner: Arc<dyn ProcessRunner>,
+    ) -> Arc<Self> {
         let login_namespace = LiveNamespace::new(login_namespace.snapshot().child());
         if let Some(agent_root) = &agent_root {
             login_namespace.replace_mount(
@@ -297,6 +314,7 @@ impl RemoteAccessService {
             procfs,
             agent_root,
             login_namespace,
+            command_runner,
             config,
             state: Mutex::new(RemoteAccessState {
                 service_pid: None,
@@ -698,7 +716,7 @@ impl RemoteAccessService {
         let command_procfs = self
             .procfs
             .clone()
-            .with_runner(Arc::new(SystemProcessRunner::new(None, None)));
+            .with_runner(Arc::clone(&self.command_runner));
         namespace.replace_mount(
             "/proc",
             InProcessTransport::new(Arc::new(command_procfs.for_live_spawner(

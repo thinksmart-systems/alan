@@ -14,6 +14,7 @@ use crate::HostStorePaths;
 
 const HOST_KEY_FILE: &str = "host_key";
 const PEERS_FILE: &str = "peers.json";
+const PEERS_LOCK_FILE: &str = "peers.lock";
 const CONFIG_FILE: &str = "config.json";
 
 /// Persisted allowlist record for one mutually paired peer.
@@ -37,7 +38,7 @@ pub struct PairedPeerRecord {
 }
 
 /// Optional Host Store configuration for remote reachability and relay URLs.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteHostConfig {
     /// Custom self-hosted `iroh-relay` URLs (empty means Iroh's public default relays).
     #[serde(default)]
@@ -45,6 +46,15 @@ pub struct RemoteHostConfig {
     /// Acquire a macOS AC sleep-prevention assertion while Remote Reachability is active.
     #[serde(default = "default_true")]
     pub prevent_idle_sleep_on_ac: bool,
+}
+
+impl Default for RemoteHostConfig {
+    fn default() -> Self {
+        Self {
+            relay_urls: Vec::new(),
+            prevent_idle_sleep_on_ac: true,
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -95,6 +105,7 @@ impl RemoteHostStore {
 
     /// Load the persistent Ed25519 `SecretKey`, generating and saving a fresh one if absent.
     pub fn load_or_create_secret_key(&self) -> Result<SecretKey> {
+        let _lock = self.lock_store()?;
         let key_path = self.root.join(HOST_KEY_FILE);
         if key_path.exists() {
             let raw = std::fs::read_to_string(&key_path)
@@ -174,6 +185,7 @@ impl RemoteHostStore {
             .peer_id
             .parse()
             .with_context(|| format!("invalid peer NodeId `{}`", record.peer_id))?;
+        let _lock = self.lock_store()?;
         let mut file = self.read_peers_file()?;
         file.peers.insert(record.peer_id.clone(), record);
         self.write_peers_file(&file)
@@ -181,6 +193,7 @@ impl RemoteHostStore {
 
     /// Update `last_seen_at` for an already-allowed peer.
     pub fn touch_peer(&self, peer_id: &str, timestamp: String) -> Result<()> {
+        let _lock = self.lock_store()?;
         let mut file = self.read_peers_file()?;
         if let Some(entry) = file.peers.get_mut(peer_id) {
             entry.last_seen_at = Some(timestamp);
@@ -191,13 +204,53 @@ impl RemoteHostStore {
 
     /// Remove a peer by `peer_id` or unique `device_label`, returning the removed record.
     pub fn remove_peer(&self, selector: &str) -> Result<Option<PairedPeerRecord>> {
-        let Some(found) = self.find_peer(selector)? else {
+        let _lock = self.lock_store()?;
+        let trimmed = selector.trim();
+        if trimmed.is_empty() {
             return Ok(None);
-        };
+        }
         let mut file = self.read_peers_file()?;
-        let removed = file.peers.remove(&found.peer_id);
+        let peer_id = if file.peers.contains_key(trimmed) {
+            trimmed.to_string()
+        } else {
+            let matches: Vec<String> = file
+                .peers
+                .values()
+                .filter(|record| record.device_label.eq_ignore_ascii_case(trimmed))
+                .map(|record| record.peer_id.clone())
+                .collect();
+            match matches.as_slice() {
+                [] => return Ok(None),
+                [single] => single.clone(),
+                _ => anyhow::bail!(
+                    "multiple paired peers match label `{trimmed}`; specify the full peer NodeId"
+                ),
+            }
+        };
+        let removed = file.peers.remove(&peer_id);
         self.write_peers_file(&file)?;
         Ok(removed)
+    }
+
+    fn lock_store(&self) -> Result<std::fs::File> {
+        std::fs::create_dir_all(&self.root)
+            .with_context(|| format!("create remote Host Store dir {}", self.root.display()))?;
+        std::fs::set_permissions(&self.root, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod 0700 {}", self.root.display()))?;
+        let lock_path = self.root.join(PEERS_LOCK_FILE);
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("open remote Host Store lock {}", lock_path.display()))?;
+        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod 0600 {}", lock_path.display()))?;
+        lock_file
+            .lock()
+            .with_context(|| format!("lock remote Host Store {}", lock_path.display()))?;
+        Ok(lock_file)
     }
 
     fn read_peers_file(&self) -> Result<PeersFile> {

@@ -231,6 +231,50 @@ fn sleep_assertion_disabled_returns_disabled_status() {
     assert_eq!(guard.status(), SleepAssertionStatus::Disabled);
 }
 
+#[test]
+fn remote_host_config_defaults_to_sleep_prevention_enabled_when_file_absent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = RemoteHostStore::from_root(dir.path().join("remote")).expect("store");
+    let cfg = store.load_config().expect("load default config");
+    assert!(cfg.prevent_idle_sleep_on_ac);
+    assert!(cfg.relay_urls.is_empty());
+}
+
+#[test]
+fn peer_store_serializes_concurrent_revoke_and_touch_without_restoring_revoked_peer() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = RemoteHostStore::from_root(dir.path().join("remote")).expect("store");
+    let peer_id = iroh::SecretKey::generate().public().to_string();
+    store
+        .upsert_peer(super::PairedPeerRecord {
+            peer_id: peer_id.clone(),
+            device_label: "air".to_string(),
+            relay_url: None,
+            direct_addrs: Vec::new(),
+            paired_at: "2026-12-22T00:00:00Z".to_string(),
+            last_seen_at: None,
+        })
+        .expect("upsert peer");
+
+    let store_touch = store.clone();
+    let touch_peer_id = peer_id.clone();
+    let touch_thread = std::thread::spawn(move || {
+        for idx in 0..50 {
+            store_touch
+                .touch_peer(&touch_peer_id, format!("2026-12-22T00:00:{idx:02}Z"))
+                .expect("touch peer");
+        }
+    });
+
+    let removed = store.remove_peer("air").expect("remove peer");
+    assert!(removed.is_some());
+    touch_thread.join().expect("join touch thread");
+    assert!(
+        !store.is_allowed(&peer_id).expect("is_allowed"),
+        "revoked peer must never be restored by a concurrent touch_peer"
+    );
+}
+
 #[tokio::test]
 async fn unpaired_node_id_is_rejected_fail_closed_before_remote_access() {
     let host_dir = tempfile::tempdir().expect("host tempdir");

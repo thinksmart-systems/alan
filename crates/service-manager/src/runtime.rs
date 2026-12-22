@@ -344,11 +344,12 @@ impl ServiceManager {
         )
         .await
         .context("spawn Remote Access Service Process")?;
-        let service = crate::RemoteAccessService::new(
+        let service = crate::RemoteAccessService::new_with_runner(
             self.procfs.clone(),
             self.local_entry.login_namespace(),
             self.local_entry.agent_root(),
             crate::RemoteAccessConfig::default(),
+            self.agent_runtime.process_runner(),
         );
         service.set_service_pid(pid).await;
         service.init_local_view().await;
