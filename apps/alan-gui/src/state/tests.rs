@@ -969,9 +969,11 @@ fn open_session_wire_protocol_reuses_single_canonical_socket_for_multiple_projec
     let reqs = server.join().unwrap();
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[0]["op"], "open_session");
-    assert_eq!(reqs[0]["cwd"], "/tmp/project-alpha");
+    assert!(reqs[0].get("cwd").is_none());
+    assert_eq!(reqs[0]["host_mounts"][0]["host_path"], "/tmp/project-alpha");
     assert_eq!(reqs[0]["trust_posture"], "governed");
-    assert_eq!(reqs[1]["cwd"], "/tmp/project-beta");
+    assert!(reqs[1].get("cwd").is_none());
+    assert_eq!(reqs[1]["host_mounts"][0]["host_path"], "/tmp/project-beta");
     assert_eq!(reqs[1]["trust_posture"], "confined_smart");
     std::fs::remove_dir_all(dir).unwrap();
 }

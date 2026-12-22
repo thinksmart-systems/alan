@@ -119,9 +119,11 @@ pub fn open_session_sync(
             host_mounts.push(spec);
         }
     }
+    // Leave `cwd` unset so `open_session` starts at the valid Process namespace
+    // root (`/`) before installing `host_mounts`; host filesystem paths are not
+    // valid Process namespace working directories.
     let req = serde_json::json!({
         "op": "open_session",
-        "cwd": project_dir.display().to_string(),
         "trust_posture": trust_posture_wire(posture),
         "ephemeral_rollout": mode == LaunchMode::Ephemeral,
         "host_mounts": host_mounts,
