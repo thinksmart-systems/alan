@@ -361,10 +361,15 @@ pub(super) fn handoff_receipt(store: Store) -> View {
                 } = item.get();
                 let commands_open = signal(false);
 
-                let (status_led_color, status_label) = match activity {
-                    Activity::Paused => (ink::wait(), "Paused"),
-                    _ => (ink::run(), "Turn idle"),
+                let phase = match activity {
+                    Activity::Paused => crate::activity::AgentPhase::Waiting,
+                    _ => crate::activity::AgentPhase::Done,
                 };
+                let status_led_color = match phase {
+                    crate::activity::AgentPhase::Waiting => ink::wait(),
+                    _ => ink::run(),
+                };
+                let status_label = phase.label();
 
                 let summary = branch.as_ref().map_or("No confirmed delivery", |b| {
                     b.summary.as_deref().unwrap_or("Selected changes")

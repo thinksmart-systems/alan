@@ -483,15 +483,27 @@ fn exact_basename_beats_substring_matches_and_nested_dir_kind() {
 }
 
 #[test]
-fn action_receipt_extracts_diff_line_counts_from_fields_or_patch() {
-    let from_counts = ActionReceipt::from_files(
-        "a1",
-        "edit_file",
-        "completed",
-        r#"{"title":"Edit src/lib.rs","lines_added":12,"lines_removed":3}"#,
-    );
-    assert_eq!(from_counts.diff_stats, Some((12, 3)));
-    assert!(!from_counts.failed());
+fn action_receipt_extracts_diff_line_counts_from_protocol_presentation_and_patch() {
+    use alan_agent_protocol::{DiffHunk, DiffLine, ToolResultPresentation};
+    let envelope = serde_json::json!({
+        "title": "Edit src/lib.rs",
+        "presentation": ToolResultPresentation::Diff {
+            path: "src/lib.rs".into(),
+            hunks: vec![DiffHunk {
+                header: Some("@@ -1,2 +1,3 @@".into()),
+                lines: vec![
+                    DiffLine::Context { text: "fn main() {".into() },
+                    DiffLine::Removed { text: "    old();".into() },
+                    DiffLine::Added { text: "    new_one();".into() },
+                    DiffLine::Added { text: "    new_two();".into() },
+                ],
+            }],
+        }
+    });
+    let from_protocol =
+        ActionReceipt::from_files("a1", "edit_file", "completed", &envelope.to_string());
+    assert_eq!(from_protocol.diff_stats, Some((2, 1)));
+    assert!(!from_protocol.failed());
 
     let from_diff = ActionReceipt::from_files(
         "a2",

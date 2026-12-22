@@ -38,35 +38,26 @@ pub struct ActionReceipt {
 }
 
 fn parse_action_diff_stats(parsed: &Value) -> Option<(usize, usize)> {
-    let added = parsed
-        .get("lines_added")
-        .or_else(|| parsed.get("added"))
-        .or_else(|| {
-            parsed
-                .get("presentation")
-                .and_then(|p| p.get("lines_added"))
-        })
-        .and_then(Value::as_u64);
-    let removed = parsed
-        .get("lines_removed")
-        .or_else(|| parsed.get("removed"))
-        .or_else(|| {
-            parsed
-                .get("presentation")
-                .and_then(|p| p.get("lines_removed"))
-        })
-        .and_then(Value::as_u64);
-    if added.is_some() || removed.is_some() {
-        let a = added.unwrap_or(0) as usize;
-        let r = removed.unwrap_or(0) as usize;
-        if a > 0 || r > 0 {
-            return Some((a, r));
+    use alan_agent_protocol::{DiffLine, ToolResultPresentation};
+    if let Some(pres) = parsed.get("presentation")
+        && let Ok(ToolResultPresentation::Diff { hunks, .. }) =
+            serde_json::from_value::<ToolResultPresentation>(pres.clone())
+    {
+        let (mut a, mut r) = (0usize, 0usize);
+        for hunk in hunks {
+            for line in hunk.lines {
+                match line {
+                    DiffLine::Added { .. } => a += 1,
+                    DiffLine::Removed { .. } => r += 1,
+                    DiffLine::Context { .. } => {}
+                }
+            }
         }
+        return (a > 0 || r > 0).then_some((a, r));
     }
     let diff = parsed
         .get("diff")
         .or_else(|| parsed.get("patch"))
-        .or_else(|| parsed.get("presentation").and_then(|p| p.get("diff")))
         .and_then(Value::as_str)?;
     let (mut a, mut r) = (0usize, 0usize);
     for line in diff.lines() {

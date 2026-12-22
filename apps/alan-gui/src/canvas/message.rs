@@ -90,37 +90,90 @@ fn phase_mark(phase: crate::activity::AgentPhase) -> View {
 
 /// Single minimal live status row at the bottom of the active turn (Kubai 031).
 pub(super) fn turn_status_line(store: Store) -> View {
+    use crate::activity::AgentPhase;
     let status = computed(move || {
         let has_live = store.focused_has_live();
         store
-            .with_focused(|i| i.turn_status(has_live))
+            .with_focused(|i| {
+                let phase = i.agent_phase(has_live)?;
+                if !phase.is_active() && phase != AgentPhase::Error {
+                    return None;
+                }
+                let snap = &i.snap;
+                let running_actions: Vec<&ActionReceipt> =
+                    snap.actions.iter().filter(|a| a.running()).collect();
+                let detail = match phase {
+                    AgentPhase::Working => {
+                        if running_actions.len() > 1 {
+                            Some(format!("Running {} tools", running_actions.len()))
+                        } else {
+                            running_actions.first().map(|a| preview(&a.title, 48))
+                        }
+                    }
+                    AgentPhase::Thinking => {
+                        if i.link != Link::Live || !i.snap_current() {
+                            Some("Connecting…".into())
+                        } else if has_live {
+                            Some("Responding…".into())
+                        } else {
+                            None
+                        }
+                    }
+                    AgentPhase::Waiting => {
+                        if !snap.requests.is_empty() {
+                            Some("Waiting for your decision".into())
+                        } else if snap.queue.paused {
+                            Some("Queue paused".into())
+                        } else {
+                            Some("Paused".into())
+                        }
+                    }
+                    AgentPhase::Error => snap
+                        .notice
+                        .as_ref()
+                        .filter(|n| n.is_error)
+                        .map(|n| preview(&n.message, 56))
+                        .or_else(|| {
+                            snap.actions
+                                .iter()
+                                .rev()
+                                .find(|a| a.in_current_turn && a.failed())
+                                .map(|a| format!("{} failed", preview(&a.title, 44)))
+                        })
+                        .or_else(|| match &i.link {
+                            Link::Lost(_) => Some("Disconnected".into()),
+                            _ => None,
+                        }),
+                    AgentPhase::Done => None,
+                };
+                Some((phase, detail, snap.telemetry.elapsed_ms))
+            })
             .flatten()
-            .filter(|s| s.phase.is_active() || s.phase == crate::activity::AgentPhase::Error)
     });
     view().child(when(
         move || status.with(Option::is_some),
         move || {
             let phase = move || {
                 status
-                    .with(|s| s.as_ref().map(|t| t.phase))
-                    .unwrap_or(crate::activity::AgentPhase::Thinking)
+                    .with(|s| s.as_ref().map(|(phase, _, _)| *phase))
+                    .unwrap_or(AgentPhase::Thinking)
             };
-            let is_error = move || phase() == crate::activity::AgentPhase::Error;
+            let is_error = move || phase() == AgentPhase::Error;
             let text_label = move || {
                 status
                     .with(|s| {
-                        s.as_ref().map(|t| match &t.detail {
+                        s.as_ref().map(|(phase, detail, _)| match detail {
                             Some(detail) if !detail.is_empty() => {
-                                format!("{} · {detail}", t.phase.label())
+                                format!("{} · {detail}", phase.label())
                             }
-                            _ => t.phase.label().to_string(),
+                            _ => phase.label().to_string(),
                         })
                     })
                     .unwrap_or_default()
             };
             let elapsed = move || {
                 status
-                    .with(|s| s.as_ref().and_then(|t| t.elapsed_ms).map(compact_ms))
+                    .with(|s| s.as_ref().and_then(|(_, _, ms)| *ms).map(compact_ms))
                     .unwrap_or_default()
             };
             row()
@@ -130,7 +183,7 @@ pub(super) fn turn_status_line(store: Store) -> View {
                 .items_center()
                 .child(each(
                     move || vec![phase()],
-                    |p: &crate::activity::AgentPhase| *p,
+                    |p: &AgentPhase| *p,
                     |p, _| phase_mark(p.get()),
                 ))
                 .child(

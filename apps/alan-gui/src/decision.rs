@@ -10,14 +10,6 @@ use nsh_core::element::input;
 use nsh_core::prelude::*;
 use nsh_ui_sdk::{InputParts, use_part};
 
-/// Plain-language presentation of a pending request, keeping raw payloads secondary.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct RequestSummary {
-    headline: String,
-    scope: Option<String>,
-    raw_detail: Option<String>,
-}
-
 fn humanize_capability(cap: &str) -> String {
     match cap.trim().to_ascii_lowercase().as_str() {
         "fs.write" | "file.write" | "write_file" | "edit_file" => "Modify project files".into(),
@@ -39,9 +31,12 @@ fn looks_like_raw_payload(text: &str) -> bool {
         || trimmed.contains("```")
 }
 
-fn summarize_request_intent(request: &PendingRequest) -> RequestSummary {
-    let headline = if !request.title.trim().is_empty() && !looks_like_raw_payload(&request.title) {
-        request.title.trim().to_string()
+/// Splits a pending request into `(headline, plain_language_scope, retained_raw_detail)`,
+/// preserving any truncated/replaced title or raw payload under "Details".
+fn format_request_copy(request: &PendingRequest) -> (String, Option<String>, Option<String>) {
+    let original_title = request.title.trim();
+    let headline = if !original_title.is_empty() && !looks_like_raw_payload(original_title) {
+        original_title.to_string()
     } else if let Some(cap) = request
         .capability
         .as_deref()
@@ -49,7 +44,7 @@ fn summarize_request_intent(request: &PendingRequest) -> RequestSummary {
     {
         humanize_capability(cap)
     } else {
-        preview(&request.title, 96)
+        preview(original_title, 96)
     };
 
     let mut scope_parts = Vec::new();
@@ -75,37 +70,35 @@ fn summarize_request_intent(request: &PendingRequest) -> RequestSummary {
         scope_parts.push(preview(reason, 140));
     }
 
-    let raw_detail = request
+    let mut retained_parts = Vec::new();
+    if !original_title.is_empty() && headline != original_title {
+        retained_parts.push(original_title.to_string());
+    }
+    if let Some(detail) = request
         .detail
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let deferred_raw = if let Some(detail) = raw_detail {
+        .filter(|s| !s.is_empty())
+    {
         if looks_like_raw_payload(detail) {
-            Some(detail.to_string())
-        } else {
-            if detail != headline && !scope_parts.iter().any(|p| p == detail) {
-                scope_parts.push(detail.to_string());
+            if !retained_parts.iter().any(|p| p == detail) {
+                retained_parts.push(detail.to_string());
             }
-            None
+        } else if detail != headline && !scope_parts.iter().any(|p| p == detail) {
+            scope_parts.push(detail.to_string());
         }
-    } else {
-        None
-    };
+    }
 
     let scope = (!scope_parts.is_empty()).then(|| scope_parts.join(" · "));
-    RequestSummary {
-        headline,
-        scope,
-        raw_detail: deferred_raw,
-    }
+    let retained_raw = (!retained_parts.is_empty()).then(|| retained_parts.join("\n\n"));
+    (headline, scope, retained_raw)
 }
 
 /// A decision: natural-language intent and choices up front; raw details,
 /// capability, kind, and namespace source behind "Details".
 pub(crate) fn render(store: Store, attention: Attention) -> View {
     let request = attention.request.clone();
-    let summary = summarize_request_intent(&request);
+    let (headline, scope, raw_detail) = format_request_copy(&request);
     let id = attention.identity();
     let details_id = id.clone();
     let toggle_id = id.clone();
@@ -118,8 +111,8 @@ pub(crate) fn render(store: Store, attention: Attention) -> View {
                     .text_color(ink::wait),
             ),
         )
-        .child(title(summary.headline));
-    if let Some(scope) = &summary.scope {
+        .child(title(headline));
+    if let Some(scope) = &scope {
         head = head.child(body(scope.clone()).text_color(ink::muted));
     }
     if let Some(q) = &request.question
@@ -131,7 +124,6 @@ pub(crate) fn render(store: Store, attention: Attention) -> View {
 
     let reason = request.reason.clone();
     let capability = request.capability.clone();
-    let raw_detail = summary.raw_detail;
     let source = attention.source.clone();
     let raw_kind = request.raw_kind;
     let details = when(
@@ -309,7 +301,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn summarize_request_intent_leads_with_plain_language_and_defers_raw_payloads() {
+    fn format_request_copy_leads_with_plain_language_and_preserves_replaced_title_and_raw_detail() {
         let req = PendingRequest::from_files(
             "r1",
             "confirmation",
@@ -322,13 +314,13 @@ mod tests {
                 }
             }"#,
         );
-        let summary = summarize_request_intent(&req);
-        assert_eq!(summary.headline, "Run workspace tests");
+        let (headline, scope, raw_detail) = format_request_copy(&req);
+        assert_eq!(headline, "Run workspace tests");
         assert_eq!(
-            summary.scope.as_deref(),
+            scope.as_deref(),
             Some("Run a shell command · Verify the patch before finishing")
         );
-        assert_eq!(summary.raw_detail, None);
+        assert_eq!(raw_detail, None);
 
         let mut raw_req = PendingRequest::from_files(
             "r2",
@@ -337,9 +329,22 @@ mod tests {
             r#"{"title":"Apply patch","details":"diff --git a/src/a.rs b/src/a.rs\n+let x = 1;\n+let y = 2;"}"#,
         );
         raw_req.capability = Some("fs.write".into());
-        let raw_summary = summarize_request_intent(&raw_req);
-        assert_eq!(raw_summary.headline, "Apply patch");
-        assert_eq!(raw_summary.scope.as_deref(), Some("Modify project files"));
-        assert!(raw_summary.raw_detail.is_some());
+        let (raw_headline, raw_scope, deferred) = format_request_copy(&raw_req);
+        assert_eq!(raw_headline, "Apply patch");
+        assert_eq!(raw_scope.as_deref(), Some("Modify project files"));
+        assert!(deferred.is_some());
+
+        // Long/multi-line title replaced by capability label must still be preserved under Details.
+        let long_title = "line1: deploy service\nline2: target=prod\nline3: flags=--force";
+        let mut long_req = PendingRequest::from_files(
+            "r3",
+            "confirmation",
+            long_title,
+            r#"{"details":{"capability":"shell.exec"}}"#,
+        );
+        long_req.title = long_title.into();
+        let (long_headline, _, preserved) = format_request_copy(&long_req);
+        assert_eq!(long_headline, "Run a shell command");
+        assert_eq!(preserved.as_deref(), Some(long_title));
     }
 }
