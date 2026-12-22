@@ -635,17 +635,6 @@ pub fn project_tool(
         .child(body(name).min_w(px(0.)).truncate())
 }
 
-pub(crate) fn draft_model(
-    roles: &[String],
-) -> Option<(String, Option<alan_agent_protocol::ReasoningEffort>)> {
-    let (target, effort) = crate::cli_bridge::binding(roles, "default")?;
-    let (_, model) = target.strip_prefix("accounts/")?.split_once("/call/")?;
-    Some((
-        model.replace("%2F", "/").replace("%25", "%"),
-        effort.and_then(|e| e.parse().ok()),
-    ))
-}
-
 pub(crate) fn model_name(model: &str) -> String {
     let slug = model.rsplit('/').next().unwrap_or_default();
     if slug == "deepseek-v4.1-flash" {
@@ -679,7 +668,11 @@ pub fn model_tool(
             let m = i.snap.next_model?;
             Some((m.model, m.reasoning.effort))
         } else {
-            store.routing.with(|r| draft_model(&r.as_ref()?.roles))
+            store.routing.with(|r| {
+                let choice =
+                    crate::settings::routing::Selection::from_role(r.as_ref()?, "default")?;
+                Some((choice.labels().0, choice.effort))
+            })
         }
     });
     let label = move || match selection.get() {
@@ -980,20 +973,4 @@ mod tests {
             assert_eq!(ink::window(), light_win);
         });
     }
-}
-
-#[test]
-fn composer_identifies_the_default_model_without_inventing_pool_or_effort() {
-    let roles = [
-        "system1: accounts/other/call/unused".into(),
-        "default: accounts/private/call/openai%2Fgpt-6.3-astra (effort=high)".into(),
-    ];
-    let (model, effort) = draft_model(&roles).expect("configured model");
-    assert_eq!(model_name(&model), "GPT-6.3 Astra");
-    assert_eq!(effort, Some(alan_agent_protocol::ReasoningEffort::High));
-    assert_eq!(
-        draft_model(&["default: accounts/a/call/model-v1".into()]),
-        Some(("model-v1".into(), None))
-    );
-    assert_eq!(draft_model(&["default: pools/auto".into()]), None);
 }

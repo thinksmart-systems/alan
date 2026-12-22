@@ -10,6 +10,12 @@ use nsh_core::prelude::*;
 
 use alan_agent_protocol::{UiEvent, UiInputStatus};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub target: String,
+    pub effort: Option<alan_agent_protocol::ReasoningEffort>,
+}
+
 #[derive(Clone, PartialEq)]
 pub(crate) struct ChildReceipt {
     pub boot: String,

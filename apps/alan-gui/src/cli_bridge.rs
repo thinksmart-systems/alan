@@ -90,22 +90,14 @@ pub struct MemoryShowReport {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoutingOverview {
-    pub accounts: Vec<String>,
+    pub accounts: Vec<Value>,
     pub pools: Vec<Value>,
-    pub roles: Vec<String>,
-    pub connections: Vec<String>,
+    pub roles: Vec<Value>,
 }
 
-pub(crate) fn binding<'a>(lines: &'a [String], role: &str) -> Option<(&'a str, Option<&'a str>)> {
-    let rest = lines.iter().find_map(|l| {
-        let (name, rest) = l.trim().split_once(':')?;
-        (name.trim() == role).then_some(rest.trim())
-    })?;
-    let (target, effort) = match rest.rsplit_once(" (effort=") {
-        Some((t, e)) => (t.trim(), e.strip_suffix(')').map(str::trim)),
-        None => (rest, None),
-    };
-    (target != "(unbound)").then_some((target, effort))
+pub(crate) fn binding<'a>(rows: &'a [Value], role: &str) -> Option<(&'a str, Option<&'a str>)> {
+    let row = rows.iter().find(|r| r["role"] == role)?;
+    Some((row["target"].as_str()?, row["reasoning_effort"].as_str()))
 }
 
 fn finish_alan_output(args: &[&str], out: Output) -> Result<String> {
@@ -231,9 +223,9 @@ pub(crate) fn save_role_sync(
             .and_then(|v| v.split_once("/call/"))
     {
         anyhow::ensure!(
-            r.connections
+            r.accounts
                 .iter()
-                .any(|l| l.strip_prefix("default_profile: ") == Some(id)),
+                .any(|row| row["id"] == id && row["is_default"] == true),
             "default not confirmed"
         );
     }
@@ -241,25 +233,15 @@ pub(crate) fn save_role_sync(
 }
 
 pub fn load_routing_sync() -> Result<RoutingOverview> {
-    let lines = |args: &[&str]| -> Vec<String> {
-        run_alan_sync(args)
-            .map(|s| {
-                s.lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default()
+    let list = |kind: &str| -> Result<Vec<Value>> {
+        Ok(serde_json::from_str(&run_alan_sync(&[
+            kind, "list", "--json",
+        ])?)?)
     };
     Ok(RoutingOverview {
-        connections: lines(&["connection", "list"]),
-        accounts: lines(&["account", "list"]),
-        pools: run_alan_sync(&["pool", "list", "--json"])
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default(),
-        roles: lines(&["role", "list"]),
+        accounts: list("account")?,
+        pools: list("pool")?,
+        roles: list("role")?,
     })
 }
 

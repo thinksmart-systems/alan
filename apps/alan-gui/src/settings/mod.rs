@@ -6,7 +6,7 @@ mod general;
 mod integrations;
 mod mcp;
 pub(crate) mod memory;
-mod routing;
+pub(crate) mod routing;
 mod skills;
 
 use nsh_core::prelude::*;

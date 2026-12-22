@@ -42,9 +42,11 @@ impl Store {
     pub(crate) fn default_profile(&self) -> Option<String> {
         self.routing.with(|r| {
             r.as_ref()?
-                .connections
+                .accounts
                 .iter()
-                .find_map(|s| s.strip_prefix("default_profile: ").map(str::to_owned))
+                .find(|r| r["is_default"] == true)?["id"]
+                .as_str()
+                .map(str::to_owned)
         })
     }
 
@@ -350,8 +352,6 @@ pub(crate) fn empty_conversation() -> View {
 }
 
 pub(super) fn render(store: Store, id: Id) -> View {
-    use crate::state::SettingsTab;
-
     let d = store.desktop;
     let starting = d
         .board
@@ -375,17 +375,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
             .unwrap_or_else(|| "default".to_string()),
         Environment::Home => "default".to_string(),
     };
-    let model_settings = move || {
-        if store
-            .default_profile()
-            .is_none_or(|k| super::welcome::supports(store, &k))
-            && !store.default_pool()
-        {
-            store.open_tile(Target::Welcome, false)
-        } else {
-            store.open_settings_tab(SettingsTab::Routing)
-        }
-    };
+    let model_settings = move || store.open_tile(Target::Welcome, false);
     let connect = move || {
         !draft().trim_start().starts_with('!')
             && store.default_profile().is_none()
