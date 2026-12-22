@@ -27,6 +27,12 @@ pub struct AttachArgs {
     /// Require this Host boot and a concrete `--agent /agent/<pid>` for a copied handoff.
     #[arg(long, value_name = "UUID")]
     pub boot_id: Option<uuid::Uuid>,
+    /// List live attachable Alan instances instead of attaching.
+    #[arg(long)]
+    pub list: bool,
+    /// Emit structured JSON (used with `--list`).
+    #[arg(long, requires = "list")]
+    pub json: bool,
 }
 
 /// Validate and normalize an in-namespace `--agent` target path.
@@ -119,6 +125,9 @@ pub(crate) async fn connect_for_attach(
 
 /// Execute `alan attach`.
 pub async fn run(args: AttachArgs) -> Result<()> {
+    if args.list {
+        return super::host::list_live_instances(args.json);
+    }
     #[cfg(not(feature = "tui"))]
     {
         let _ = args;
@@ -267,5 +276,27 @@ mod tests {
 
         let _ = shutdown_tx.send(());
         server.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn attach_list_flags_parse_and_require_list_for_json() {
+        use crate::cli::dispatch::{Cli, Commands};
+        use clap::Parser;
+
+        let parsed = Cli::try_parse_from(["alan", "attach", "--list", "--json"]).unwrap();
+        let Some(Commands::Attach(args)) = parsed.command else {
+            panic!("expected attach subcommand");
+        };
+        assert!(args.list);
+        assert!(args.json);
+
+        let plain = Cli::try_parse_from(["alan", "attach", "--list"]).unwrap();
+        let Some(Commands::Attach(args)) = plain.command else {
+            panic!("expected attach subcommand");
+        };
+        assert!(args.list);
+        assert!(!args.json);
+
+        assert!(Cli::try_parse_from(["alan", "attach", "--json"]).is_err());
     }
 }

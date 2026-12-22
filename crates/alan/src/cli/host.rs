@@ -1,12 +1,195 @@
-use std::path::PathBuf;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 
-use alan_os_host::{SavedGitPushRule, SavedProjectGrantRecord, SavedProjectGrantStore};
+use alan_os_host::{
+    HostReadiness, HostStatus, SavedGitPushRule, SavedProjectGrantRecord, SavedProjectGrantStore,
+};
 use alan_service_manager::HostMountAccess;
 use anyhow::{Context, Result};
 use clap::{Subcommand, ValueEnum};
+use serde::Serialize;
 
 /// Explicit runtime directory of a live Alan instance selected by its native caller.
 pub const INSTANCE_RUNTIME_DIR_ENV: &str = "ALAN_INSTANCE_RUNTIME_DIR";
+
+const HOST_DIR: &str = "Alan OS";
+const STATUS_FILE: &str = "host.json";
+const SUPPORTED_HOST_STATUS_VERSION: u16 = 2;
+
+/// One live, attachable Alan instance discovered under `$TMPDIR` or `/tmp`.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct LiveInstance {
+    pub boot_id: String,
+    pub short_id: String,
+    pub pid: u32,
+    pub runtime_dir: PathBuf,
+    pub socket: PathBuf,
+    pub attach_cmd: String,
+}
+
+/// Discover live attachable Alan instances under `$TMPDIR` and `/tmp` and print them.
+pub fn list_live_instances(json: bool) -> Result<()> {
+    let instances = discover_live_instances(&discovery_roots());
+    println!("{}", format_live_instances(&instances, json)?);
+    Ok(())
+}
+
+fn discovery_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(tmp) = std::env::var_os("TMPDIR").filter(|value| !value.is_empty()) {
+        roots.push(PathBuf::from(tmp));
+    }
+    roots.push(PathBuf::from("/tmp"));
+    roots.dedup();
+    roots
+}
+
+/// Discover live attachable Alan instances under the given root directories, sorted by PID descending.
+pub(crate) fn discover_live_instances(roots: &[PathBuf]) -> Vec<LiveInstance> {
+    discover_live_instances_with(roots, current_uid(), process_alive)
+}
+
+fn discover_live_instances_with(
+    roots: &[PathBuf],
+    uid: u32,
+    alive: impl Fn(u32) -> bool,
+) -> Vec<LiveInstance> {
+    let mut found = Vec::new();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !name.starts_with("alan-") {
+                continue;
+            }
+            if let Some(instance) = inspect_live_instance(&entry.path(), uid, &alive)
+                && !found
+                    .iter()
+                    .any(|existing: &LiveInstance| existing.boot_id == instance.boot_id)
+            {
+                found.push(instance);
+            }
+        }
+    }
+    found.sort_by_key(|instance| std::cmp::Reverse(instance.pid));
+    found
+}
+
+fn inspect_live_instance(
+    runtime_dir: &Path,
+    uid: u32,
+    alive: impl Fn(u32) -> bool,
+) -> Option<LiveInstance> {
+    if !is_owned_private_dir(runtime_dir, uid) {
+        return None;
+    }
+    let host_dir = runtime_dir.join(HOST_DIR);
+    if !is_owned_private_dir(&host_dir, uid) {
+        return None;
+    }
+    let status_path = host_dir.join(STATUS_FILE);
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(status_path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.uid() != uid || (meta.permissions().mode() & 0o7777) != 0o600 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let status: HostStatus = serde_json::from_slice(&bytes).ok()?;
+    if status.version != SUPPORTED_HOST_STATUS_VERSION
+        || status.readiness != HostReadiness::Ready
+        || !status.supports_processless_attachment()
+        || status.pid == 0
+        || !alive(status.pid)
+    {
+        return None;
+    }
+    let boot_id = status.boot_id.to_string();
+    let short_id: String = boot_id.chars().take(8).collect();
+    let attach_cmd = format_attach_cmd(runtime_dir);
+    Some(LiveInstance {
+        boot_id,
+        short_id,
+        pid: status.pid,
+        runtime_dir: runtime_dir.to_path_buf(),
+        socket: status.socket,
+        attach_cmd,
+    })
+}
+
+fn is_owned_private_dir(path: &Path, uid: u32) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    !meta.file_type().is_symlink()
+        && meta.is_dir()
+        && meta.uid() == uid
+        && (meta.permissions().mode() & 0o7777) == 0o700
+}
+
+#[allow(unsafe_code, reason = "POSIX geteuid syscall for owner check")]
+fn current_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+#[allow(unsafe_code, reason = "POSIX kill(pid, 0) liveness probe")]
+fn process_alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 performs only an existence/permission check.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+fn format_attach_cmd(runtime_dir: &Path) -> String {
+    let dir = runtime_dir.display().to_string();
+    format!(
+        "{INSTANCE_RUNTIME_DIR_ENV}={} alan attach",
+        shell_quote(&dir)
+    )
+}
+
+fn shell_quote(arg: &str) -> String {
+    let safe = !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./=:@".contains(c));
+    if safe {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', r"'\''"))
+    }
+}
+
+pub(crate) fn format_live_instances(instances: &[LiveInstance], json: bool) -> Result<String> {
+    if json {
+        return Ok(serde_json::to_string_pretty(instances)?);
+    }
+    if instances.is_empty() {
+        return Ok("No live Alan instances found.".to_string());
+    }
+    let mut lines = Vec::with_capacity(instances.len() * 2);
+    for instance in instances {
+        lines.push(format!(
+            "{}  pid={}  dir={}  socket={}",
+            instance.short_id,
+            instance.pid,
+            instance.runtime_dir.display(),
+            instance.socket.display()
+        ));
+        lines.push(format!("  attach: {}", instance.attach_cmd));
+    }
+    Ok(lines.join("\n"))
+}
 
 pub fn explicit_instance_paths() -> Result<alan_os_host::HostEndpointPaths> {
     let runtime = std::env::var_os(INSTANCE_RUNTIME_DIR_ENV)
@@ -56,6 +239,9 @@ pub enum HostGrantAction {
     },
     /// List saved System Store project delegation grants
     List {
+        /// Include revoked grants in the listing
+        #[arg(long)]
+        all: bool,
         /// Emit structured JSON
         #[arg(long)]
         json: bool,
@@ -110,28 +296,9 @@ pub(crate) async fn run_host_grant_action_with_store(
             )?;
             print_grant_record(&record, "saved", json)?;
         }
-        HostGrantAction::List { json } => {
+        HostGrantAction::List { all, json } => {
             let grants = store.list_grants()?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&grants)?);
-            } else if grants.is_empty() {
-                println!("No saved project grants.");
-            } else {
-                for grant in &grants {
-                    let status = if grant.revoked { "revoked" } else { "active" };
-                    println!(
-                        "{} [{}] rev={} {} -> {} ({:?}, dev={}, ino={})",
-                        grant.id,
-                        status,
-                        grant.revision,
-                        grant.namespace_path,
-                        grant.canonical_path.display(),
-                        grant.access,
-                        grant.dev,
-                        grant.ino
-                    );
-                }
-            }
+            println!("{}", format_grant_list(&grants, all, json)?);
         }
         HostGrantAction::Revoke { id, json } => {
             let record = store.revoke_grant(&id)?;
@@ -149,6 +316,42 @@ pub(crate) async fn run_host_grant_action_with_store(
         }
     }
     Ok(())
+}
+
+fn format_grant_list(grants: &[SavedProjectGrantRecord], all: bool, json: bool) -> Result<String> {
+    let revoked_count = grants.iter().filter(|grant| grant.revoked).count();
+    let visible: Vec<&SavedProjectGrantRecord> = if all {
+        grants.iter().collect()
+    } else {
+        grants.iter().filter(|grant| !grant.revoked).collect()
+    };
+    if json {
+        return Ok(serde_json::to_string_pretty(&visible)?);
+    }
+    if visible.is_empty() {
+        if !all && revoked_count > 0 {
+            return Ok(format!(
+                "No active project grants ({revoked_count} revoked; pass --all to show)."
+            ));
+        }
+        return Ok("No saved project grants.".to_string());
+    }
+    let mut lines = Vec::with_capacity(visible.len());
+    for grant in visible {
+        let status = if grant.revoked { "revoked" } else { "active" };
+        lines.push(format!(
+            "{} [{}] rev={} {} -> {} ({:?}, dev={}, ino={})",
+            grant.id,
+            status,
+            grant.revision,
+            grant.namespace_path,
+            grant.canonical_path.display(),
+            grant.access,
+            grant.dev,
+            grant.ino
+        ));
+    }
+    Ok(lines.join("\n"))
 }
 
 fn print_grant_record(record: &SavedProjectGrantRecord, verb: &str, json: bool) -> Result<()> {
@@ -253,9 +456,16 @@ mod tests {
         assert!(!listed[0].revoked);
         assert_eq!(listed[0].git_push_rules.len(), 1);
 
-        run_host_grant_action_with_store(&store, HostGrantAction::List { json: true }, None)
-            .await
-            .unwrap();
+        run_host_grant_action_with_store(
+            &store,
+            HostGrantAction::List {
+                all: false,
+                json: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
 
         run_host_grant_action_with_store(
             &store,
@@ -270,5 +480,213 @@ mod tests {
 
         assert!(store.get_grant("my-repo").unwrap().revoked);
         assert!(store.revalidate_grant("my-repo").is_err());
+
+        // Default list hides revoked grants and reports the revoked count.
+        let after_revoke = store.list_grants().unwrap();
+        let active_text = format_grant_list(&after_revoke, false, false).unwrap();
+        assert_eq!(
+            active_text,
+            "No active project grants (1 revoked; pass --all to show)."
+        );
+        let active_json: serde_json::Value =
+            serde_json::from_str(&format_grant_list(&after_revoke, false, true).unwrap()).unwrap();
+        assert_eq!(active_json, serde_json::json!([]));
+
+        // `--all` includes revoked grants in both text and JSON output.
+        let all_text = format_grant_list(&after_revoke, true, false).unwrap();
+        assert!(all_text.contains("my-repo [revoked]"), "{all_text}");
+        let all_json: serde_json::Value =
+            serde_json::from_str(&format_grant_list(&after_revoke, true, true).unwrap()).unwrap();
+        assert_eq!(all_json.as_array().unwrap().len(), 1);
+        assert_eq!(all_json[0]["id"], "my-repo");
+        assert_eq!(all_json[0]["revoked"], true);
+    }
+
+    #[tokio::test]
+    async fn host_grant_list_filters_revoked_when_active_grants_exist() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = SavedProjectGrantStore::from_path(store_dir.path().join("grants.json"));
+        let active_dir = tempfile::tempdir().unwrap();
+        let revoked_dir = tempfile::tempdir().unwrap();
+
+        store
+            .save_grant(
+                "active-repo",
+                active_dir.path(),
+                HostMountAccess::ReadWrite,
+                None,
+                vec![],
+            )
+            .unwrap();
+        store
+            .save_grant(
+                "old-repo",
+                revoked_dir.path(),
+                HostMountAccess::ReadOnly,
+                None,
+                vec![],
+            )
+            .unwrap();
+        store.revoke_grant("old-repo").unwrap();
+
+        let grants = store.list_grants().unwrap();
+        let default_text = format_grant_list(&grants, false, false).unwrap();
+        assert!(default_text.contains("active-repo [active]"));
+        assert!(!default_text.contains("old-repo"));
+
+        let default_json: Vec<serde_json::Value> =
+            serde_json::from_str(&format_grant_list(&grants, false, true).unwrap()).unwrap();
+        assert_eq!(default_json.len(), 1);
+        assert_eq!(default_json[0]["id"], "active-repo");
+
+        let all_text = format_grant_list(&grants, true, false).unwrap();
+        assert!(all_text.contains("active-repo [active]"));
+        assert!(all_text.contains("old-repo [revoked]"));
+    }
+
+    fn write_mock_instance(
+        root: &Path,
+        dir_name: &str,
+        dir_mode: u32,
+        file_mode: u32,
+        boot_id: &str,
+        pid: u32,
+        readiness: &str,
+        protocol: u16,
+    ) -> PathBuf {
+        let runtime_dir = root.join(dir_name);
+        let host_dir = runtime_dir.join(HOST_DIR);
+        std::fs::create_dir_all(&host_dir).unwrap();
+        let socket = host_dir.join("namespace.ap.sock");
+        let body = serde_json::json!({
+            "version": 2,
+            "local_attachment_protocol_version": protocol,
+            "boot_id": boot_id,
+            "pid": pid,
+            "readiness": readiness,
+            "socket": socket,
+        });
+        let status_path = host_dir.join(STATUS_FILE);
+        std::fs::write(&status_path, serde_json::to_vec(&body).unwrap()).unwrap();
+        std::fs::set_permissions(&status_path, std::fs::Permissions::from_mode(file_mode)).unwrap();
+        std::fs::set_permissions(&host_dir, std::fs::Permissions::from_mode(dir_mode)).unwrap();
+        std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(dir_mode)).unwrap();
+        runtime_dir
+    }
+
+    #[test]
+    fn discover_live_instances_filters_dead_permissive_stopping_and_legacy() {
+        let root = tempfile::tempdir().unwrap();
+        let live_pid = std::process::id();
+        let live_boot = "0b6c1d2e-0000-4000-8000-000000000001";
+        let live_dir = write_mock_instance(
+            root.path(),
+            "alan-live",
+            0o700,
+            0o600,
+            live_boot,
+            live_pid,
+            "ready",
+            4,
+        );
+        // Dead PID (99999999 is not alive in the injectable probe, or u32::MAX / 0).
+        write_mock_instance(
+            root.path(),
+            "alan-dead",
+            0o700,
+            0o600,
+            "11111111-0000-4000-8000-000000000002",
+            0,
+            "ready",
+            4,
+        );
+        // Permissive runtime directory mode (0755 instead of 0700).
+        write_mock_instance(
+            root.path(),
+            "alan-permissive-dir",
+            0o755,
+            0o600,
+            "22222222-0000-4000-8000-000000000003",
+            live_pid,
+            "ready",
+            4,
+        );
+        // Permissive host.json mode (0644 instead of 0600).
+        write_mock_instance(
+            root.path(),
+            "alan-permissive-file",
+            0o700,
+            0o644,
+            "33333333-0000-4000-8000-000000000004",
+            live_pid,
+            "ready",
+            4,
+        );
+        // Stopping readiness.
+        write_mock_instance(
+            root.path(),
+            "alan-stopping",
+            0o700,
+            0o600,
+            "44444444-0000-4000-8000-000000000005",
+            live_pid,
+            "stopping",
+            4,
+        );
+        // Legacy attachment protocol version (1).
+        write_mock_instance(
+            root.path(),
+            "alan-legacy",
+            0o700,
+            0o600,
+            "55555555-0000-4000-8000-000000000006",
+            live_pid,
+            "ready",
+            1,
+        );
+        // Unrelated directory name (does not start with `alan-`).
+        write_mock_instance(
+            root.path(),
+            "other-live",
+            0o700,
+            0o600,
+            "66666666-0000-4000-8000-000000000007",
+            live_pid,
+            "ready",
+            4,
+        );
+
+        let found = discover_live_instances(&[root.path().to_path_buf()]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].boot_id, live_boot);
+        assert_eq!(found[0].short_id, "0b6c1d2e");
+        assert_eq!(found[0].pid, live_pid);
+        assert_eq!(found[0].runtime_dir, live_dir);
+        assert_eq!(
+            found[0].attach_cmd,
+            format!(
+                "ALAN_INSTANCE_RUNTIME_DIR={} alan attach",
+                live_dir.display()
+            )
+        );
+
+        let text = format_live_instances(&found, false).unwrap();
+        assert!(text.contains("0b6c1d2e"), "{text}");
+        assert!(text.contains(&format!("pid={live_pid}")), "{text}");
+        assert!(text.contains(&found[0].attach_cmd), "{text}");
+
+        let json: serde_json::Value =
+            serde_json::from_str(&format_live_instances(&found, true).unwrap()).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), 1);
+        assert_eq!(json[0]["boot_id"], live_boot);
+        assert_eq!(json[0]["short_id"], "0b6c1d2e");
+        assert_eq!(json[0]["pid"], live_pid);
+        assert_eq!(json[0]["attach_cmd"], found[0].attach_cmd);
+
+        assert_eq!(
+            format_live_instances(&[], false).unwrap(),
+            "No live Alan instances found."
+        );
+        assert_eq!(format_live_instances(&[], true).unwrap(), "[]");
     }
 }
