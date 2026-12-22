@@ -60,7 +60,9 @@ impl Store {
             .unwrap_or_else(|| current(*self));
         match source {
             Target::Agent(k, agent) => {
-                if instance(*self, &k).is_some_and(|i| i.is_scratchpad()) {
+                if instance(*self, &k).is_some_and(|i| i.is_scratchpad())
+                    || self.is_ephemeral_scoped_agent(&k, &agent)
+                {
                     Environment::Home
                 } else if let Some(project_key) = self.project_key_for_scoped_agent(&k, &agent) {
                     Environment::Project(project_key)
@@ -69,9 +71,12 @@ impl Store {
                 }
             }
             Target::Namespace(k) | Target::Diff(k) => {
+                let is_ephemeral = instance(*self, &k).is_some_and(|i| {
+                    i.is_scratchpad() || self.is_ephemeral_scoped_agent(&k, &i.agent_path())
+                });
                 let scoped_key = instance(*self, &k)
                     .and_then(|i| self.project_key_for_scoped_agent(&k, &i.agent_path()));
-                if instance(*self, &k).is_some_and(|i| i.is_scratchpad()) {
+                if is_ephemeral {
                     Environment::Home
                 } else if let Some(project_key) = scoped_key {
                     Environment::Project(project_key)
@@ -908,6 +913,13 @@ mod tests {
                 store.focus_view()["environment"],
                 json!({"project_key": "proj-a"})
             );
+            // Ephemeral scoped Agents preserve unbound Home identity on Command-N.
+            store
+                .ephemeral_scoped_agents
+                .with(|list| list.push(("canonical".into(), "/agent/4".into())));
+            store.open_tile(Target::Agent("canonical".into(), "/agent/4".into()), true);
+            store.new_view();
+            assert_eq!(store.focus_view()["environment"], Value::Null);
         });
     }
 }

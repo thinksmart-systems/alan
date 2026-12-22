@@ -404,6 +404,7 @@ pub struct Store {
     bridge: Stored<Option<Bridge>>,
     pub(crate) canonical_host: Stored<Option<ManagedHost>>,
     pub(crate) scoped_workstreams: Stored<Vec<(Key, String, PathBuf, String)>>,
+    pub(crate) ephemeral_scoped_agents: Stored<Vec<(Key, String)>>,
     pub(crate) reified_mounts: Stored<HashMap<Key, ReifiedMount>>,
     // Only the callback owning this launch can promote its prompts to a boot.
     pending_start_prompts: Stored<HashMap<PathBuf, Vec<PendingStartPrompt>>>,
@@ -496,6 +497,7 @@ impl Store {
             bridge: stored(None),
             canonical_host: stored(None),
             scoped_workstreams: stored(Vec::new()),
+            ephemeral_scoped_agents: stored(Vec::new()),
             reified_mounts: stored(HashMap::new()),
             pending_start_prompts: stored(HashMap::new()),
             awaiting_root: stored(HashMap::new()),

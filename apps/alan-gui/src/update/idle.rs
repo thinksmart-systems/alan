@@ -35,10 +35,15 @@ fn active_child_count(inst: &Instance) -> usize {
     if inst.snap.root_agent.is_empty() {
         return 0;
     }
+    // Count only delegated child processes (`parent_pid.is_some()`). Independent
+    // top-level scoped sessions (`parent_pid.is_none()`) remain alive while idle
+    // and have their running/waiting state tracked separately by `inst.work()`.
     inst.snap
         .processes
         .iter()
-        .filter(|p| p.agent_path != inst.snap.root_agent && p.status != "exited")
+        .filter(|p| {
+            p.agent_path != inst.snap.root_agent && p.status != "exited" && p.parent_pid.is_some()
+        })
         .count()
 }
 

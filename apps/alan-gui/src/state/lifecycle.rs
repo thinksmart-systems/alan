@@ -236,7 +236,13 @@ impl Store {
                     {
                         store.attach(candidate);
                     }
-                    if mode != LaunchMode::Ephemeral {
+                    if mode == LaunchMode::Ephemeral {
+                        store.ephemeral_scoped_agents.with(|list| {
+                            if !list.iter().any(|(b, a)| b == &boot_id && a == &agent_path) {
+                                list.push((boot_id.clone(), agent_path.clone()));
+                            }
+                        });
+                    } else {
                         store.scoped_workstreams.with(|list| {
                             if !list
                                 .iter()
@@ -612,6 +618,11 @@ impl Store {
         self.focus.set(None);
         self.refresh_project_inbox(project.canonical_root_path);
         self.persist_prefs();
+    }
+
+    pub(crate) fn is_ephemeral_scoped_agent(&self, boot: &str, agent: &str) -> bool {
+        self.ephemeral_scoped_agents
+            .with(|list| list.iter().any(|(b, a)| b == boot && a == agent))
     }
 
     pub(crate) fn project_key_for_scoped_agent(&self, boot: &str, agent: &str) -> Option<String> {
