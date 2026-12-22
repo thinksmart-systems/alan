@@ -1,3 +1,20 @@
+## MODIFIED Requirements
+
+### Requirement: Desktop discloses client scope and attention
+The desktop SHALL automatically host or attach to the user's canonical `alan9`
+instance on launch, while exposing explicit selection for any `--isolated` or
+other live instances, pending decisions, and source-backed evidence without
+requiring a permanent inspector. Quick Open SHALL preserve all approval gates.
+
+#### Scenario: Live companion lists instances but attaches only on explicit selection
+- **WHEN** `Alan.app` scans for running instances beyond the user's canonical `alan9` instance
+- **THEN** it automatically attaches to the canonical instance when live and ready, while listing `--isolated` or other runtime directories whose `host.json` is owned by the user, private (`0600`), `ready`, protocol ≥ 4, and backed by a live pid without attaching to them until the user selects one (or passes `--attach <runtime-dir>`)
+- **AND** an attached view keeps `alan9` X-Ray collapsed by default, cites namespace source paths (never host backing paths), and treats `alan attach…` as a copyable command without spawning a host or terminal
+
+#### Scenario: Needs You separates human decisions from Inbox and keeps unavailable panels distinct
+- **WHEN** `Alan.app` renders pending `requests/*`, `inbox/*` digests, and disconnected or unbacked projections
+- **THEN** human approval requests stay separated from passive `Inbox` digests, disconnected projects or missing owner contracts render explicit unavailable/read-only state rather than synthetic zeroes or fake write actions, and credential secrets are never displayed or logged
+
 ## ADDED Requirements
 
 ### Requirement: Alan.app hosts or attaches to the canonical single instance and surfaces external work live
