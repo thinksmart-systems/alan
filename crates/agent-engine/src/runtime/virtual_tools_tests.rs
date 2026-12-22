@@ -241,7 +241,7 @@ where
         cancel,
         cancel,
         emit,
-        spawn_child,
+        move |runtime, spec, cancel, resume, _, _| spawn_child(runtime, spec, cancel, resume),
     )
     .await
 }

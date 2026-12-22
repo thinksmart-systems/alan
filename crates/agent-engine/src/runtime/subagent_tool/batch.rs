@@ -1,4 +1,4 @@
-//! Preparation, concurrent execution, and deterministic commit helpers for subagent/delegated calls.
+//! Preparation, execution and completion of subagent calls.
 
 use std::future::Future;
 
@@ -19,10 +19,7 @@ use super::super::async_workstreams::{
 use super::super::child_agents::ChildLaunchRuntime;
 use super::super::child_runs::ChildRunRegistry;
 use super::super::delegated_child_run::ChildRuntimeResult;
-use super::super::delegated_skill_tool::{
-    DelegatedSkillInvocationRequest, DelegatedSkillRuntime,
-    parse_delegated_skill_invocation_request, resolve_delegated_skill_invocation,
-};
+use super::super::delegated_skill_tool::DelegatedSkillRuntime;
 use super::super::project_workstreams::WorkstreamWriteMode;
 use super::super::transition::NamespaceAgentFiles;
 use super::super::turn_support::{check_turn_cancelled, tool_result_preview};
@@ -41,18 +38,12 @@ use super::{
     ActionProgressTracker, SubagentSpawnFn, SubagentSpawnRequest, resolve_subagent_spawn_spec,
 };
 
-/// Either an ad-hoc subagent launch or a skill-delegated child launch in a batch.
 #[derive(Debug, Clone)]
-pub(in crate::runtime) enum PreparedChildKind {
-    AdHocSubagent {
-        request: SubagentSpawnRequest,
-        persisted_arguments: Value,
-        workstream: Option<TrackedWorkstream>,
-        write_isolation: Option<Box<PreparedWriteIsolation>>,
-    },
-    DelegatedSkill {
-        request: DelegatedSkillInvocationRequest,
-    },
+pub(in crate::runtime) struct PreparedSubagent {
+    pub(in crate::runtime) request: SubagentSpawnRequest,
+    pub(in crate::runtime) persisted_arguments: Value,
+    pub(in crate::runtime) workstream: Option<TrackedWorkstream>,
+    pub(in crate::runtime) write_isolation: Option<Box<PreparedWriteIsolation>>,
 }
 
 /// Immediate validation/resolution failure before spawning a child Process.
@@ -68,7 +59,7 @@ pub(in crate::runtime) struct PrelaunchFailure {
 pub(in crate::runtime) struct PreparedChildSlot {
     pub(in crate::runtime) index: usize,
     pub(in crate::runtime) tool_call: NormalizedToolCall,
-    pub(in crate::runtime) kind: PreparedChildKind,
+    pub(in crate::runtime) kind: PreparedSubagent,
     pub(in crate::runtime) label: String,
     pub(in crate::runtime) action_id: Option<String>,
     pub(in crate::runtime) launch: std::result::Result<
@@ -94,7 +85,7 @@ pub(in crate::runtime) enum ExecutedSlotOutcome {
 pub(in crate::runtime) struct ExecutedChildSlot {
     pub(in crate::runtime) index: usize,
     pub(in crate::runtime) tool_call: NormalizedToolCall,
-    pub(in crate::runtime) kind: PreparedChildKind,
+    pub(in crate::runtime) kind: PreparedSubagent,
     pub(in crate::runtime) label: String,
     pub(in crate::runtime) action_id: Option<String>,
     pub(in crate::runtime) outcome: std::result::Result<ExecutedSlotOutcome, SlotExecutionError>,
@@ -117,7 +108,7 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
         return Ok(PreparedChildSlot {
             index,
             tool_call: tool_call.clone(),
-            kind: PreparedChildKind::AdHocSubagent {
+            kind: PreparedSubagent {
                 request: SubagentSpawnRequest {
                     role: "invalid".to_string(),
                     task: String::new(),
@@ -162,7 +153,7 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
         return Ok(PreparedChildSlot {
             index,
             tool_call: tool_call.clone(),
-            kind: PreparedChildKind::AdHocSubagent {
+            kind: PreparedSubagent {
                 request,
                 persisted_arguments,
                 workstream: None,
@@ -306,108 +297,11 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
     Ok(PreparedChildSlot {
         index,
         tool_call: tool_call.clone(),
-        kind: PreparedChildKind::AdHocSubagent {
+        kind: PreparedSubagent {
             request,
             persisted_arguments,
             workstream: tracked_workstream,
             write_isolation: prepared_write_isolation,
-        },
-        label,
-        action_id,
-        launch,
-    })
-}
-
-pub(in crate::runtime) async fn prepare_delegated_skill_slot(
-    runtime: &mut DelegatedSkillRuntime<'_>,
-    index: usize,
-    tool_call: &NormalizedToolCall,
-    tool_arguments: &Value,
-) -> Result<PreparedChildSlot> {
-    let Some(request) = parse_delegated_skill_invocation_request(tool_arguments) else {
-        return Ok(PreparedChildSlot {
-            index,
-            tool_call: tool_call.clone(),
-            kind: PreparedChildKind::DelegatedSkill {
-                request: DelegatedSkillInvocationRequest {
-                    skill_id: String::new(),
-                    target: String::new(),
-                    task: String::new(),
-                    cwd: None,
-                    host_mounts: Vec::new(),
-                    timeout_secs: None,
-                },
-            },
-            label: "delegate".to_string(),
-            action_id: None,
-            launch: Err(PrelaunchFailure {
-                status: "invalid_request".to_string(),
-                error_kind: "invalid_request".to_string(),
-                message: "Invalid delegated skill invocation payload.".to_string(),
-                delegated_result: None,
-            }),
-        });
-    };
-
-    let label = request.skill_id.clone();
-    if !runtime.prompt_cache.supports_delegated_skill_invocation() {
-        return Ok(PreparedChildSlot {
-            index,
-            tool_call: tool_call.clone(),
-            kind: PreparedChildKind::DelegatedSkill { request },
-            label,
-            action_id: None,
-            launch: Err(PrelaunchFailure {
-                status: "delegated_invocation_unavailable".to_string(),
-                error_kind: "delegated_invocation_unavailable".to_string(),
-                message: "Delegated skill invocation is not available in this runtime.".to_string(),
-                delegated_result: None,
-            }),
-        });
-    }
-
-    let resolution = resolve_delegated_skill_invocation(runtime, &request);
-    runtime.publish_ensured_skills().await;
-    let action_id = allocate_running_subagent_action(
-        &runtime.agent_files,
-        &format!("delegate:{}", request.skill_id),
-        &label,
-        None,
-        None,
-        false,
-    )
-    .await?;
-
-    let (updated_request, launch) = match resolution {
-        Ok(spec) => {
-            let updated_request = request
-                .with_effective_launch_inputs(spec.launch.cwd.clone(), spec.launch.timeout_secs);
-            let child_runtime = runtime.child_launch_runtime(&spec);
-            let resume = crate::agent_machine::pending_resume::resume_target_for(
-                &runtime.machine.pending_delegated_resumes,
-                &tool_call.id,
-            );
-            (updated_request, Ok((child_runtime, spec, resume)))
-        }
-        Err(result) => (
-            request,
-            Err(PrelaunchFailure {
-                status: "failed".to_string(),
-                error_kind: result
-                    .error_kind
-                    .clone()
-                    .unwrap_or_else(|| "skill_resolution_failed".to_string()),
-                message: result.summary.clone(),
-                delegated_result: Some(*result),
-            }),
-        ),
-    };
-
-    Ok(PreparedChildSlot {
-        index,
-        tool_call: tool_call.clone(),
-        kind: PreparedChildKind::DelegatedSkill {
-            request: updated_request,
         },
         label,
         action_id,
@@ -429,14 +323,11 @@ pub(in crate::runtime) async fn execute_prepared_slot_with_async(
     spawn_fn: SubagentSpawnFn,
     async_launch_fn: AsyncChildLaunchFn,
 ) -> ExecutedChildSlot {
-    let is_background = matches!(
-        &slot.kind,
-        PreparedChildKind::AdHocSubagent { request, .. } if request.background
-    );
+    let is_background = slot.kind.request.background;
     let outcome = match slot.launch {
         Err(prelaunch) => Err(SlotExecutionError::Prelaunch(Box::new(prelaunch))),
         Ok((child_runtime, spec, resume)) if is_background => {
-            let tracked = tracked_workstream(&slot.kind).cloned();
+            let tracked = slot.kind.workstream.clone();
             launch_background_workstream_slot(
                 &async_workstreams,
                 rollouts_dir,
@@ -462,25 +353,15 @@ pub(in crate::runtime) async fn execute_prepared_slot_with_async(
                     merge_handoff: None,
                 })
             } else {
-                let write_isolation = match &slot.kind {
-                    PreparedChildKind::AdHocSubagent {
-                        write_isolation, ..
-                    } => write_isolation.clone(),
-                    PreparedChildKind::DelegatedSkill { .. } => None,
-                };
-                let owner_label = match &slot.kind {
-                    PreparedChildKind::AdHocSubagent { request, .. } => request
-                        .stream_name
-                        .clone()
-                        .unwrap_or_else(|| request.role.clone()),
-                    PreparedChildKind::DelegatedSkill { request } => request.skill_id.clone(),
-                };
-                let _write_guard = if let Some(iso) = write_isolation.as_ref()
+                let write_isolation = slot.kind.write_isolation.as_ref();
+                let request = &slot.kind.request;
+                let owner_label = request.stream_name.as_deref().unwrap_or(&request.role);
+                let _write_guard = if let Some(iso) = write_isolation
                     && !iso.shared_write_grants.is_empty()
                 {
                     match iso
                         .queue
-                        .acquire_grants_fifo(&iso.shared_write_grants, &owner_label, &cancel)
+                        .acquire_grants_fifo(&iso.shared_write_grants, owner_label, &cancel)
                         .await
                     {
                         Ok(guard) => Some(guard),
@@ -499,22 +380,16 @@ pub(in crate::runtime) async fn execute_prepared_slot_with_async(
                     None
                 };
                 let tracker = slot.action_id.clone().map(|action_id| {
-                    let (stream_name, persistence) = match &slot.kind {
-                        PreparedChildKind::AdHocSubagent { request, .. } => (
-                            request.stream_name.clone(),
-                            request
-                                .stream_name
-                                .as_ref()
-                                .map(|_| request.effective_persistence()),
-                        ),
-                        PreparedChildKind::DelegatedSkill { .. } => (None, None),
-                    };
+                    let stream_name = request.stream_name.clone();
+                    let persistence = stream_name
+                        .as_ref()
+                        .map(|_| request.effective_persistence());
                     ActionProgressTracker::new(agent_files, action_id, slot.label.clone())
                         .with_workstream_metadata(stream_name, persistence, false)
                 });
                 match spawn_fn(child_runtime, spec, cancel, resume, tracker).await {
                     Ok(res) => {
-                        let merge_handoff = if let Some(iso) = write_isolation.as_ref()
+                        let merge_handoff = if let Some(iso) = write_isolation
                             && let Some(ctx) = iso.isolated_workspace.as_ref()
                         {
                             let rollout_ref =
@@ -564,7 +439,7 @@ where
             merge_handoff,
         }) => {
             let mut child_result = *boxed_result;
-            let tracked = tracked_workstream(&slot.kind);
+            let tracked = slot.kind.workstream.as_ref();
             if let Some(pause) = child_result.pause.as_ref()
                 && let Some(inherited) = pause.inherited.clone()
             {
@@ -689,7 +564,7 @@ where
             })
         }
         Err(SlotExecutionError::SpawnOrJoin(err)) => {
-            let tracked = tracked_workstream(&slot.kind);
+            let tracked = slot.kind.workstream.as_ref();
             if task_cancel.is_cancelled()
                 && check_turn_cancelled(
                     &mut *runtime.machine,
@@ -715,15 +590,10 @@ where
             } else {
                 "child_launch_failed"
             };
-            let summary = match &slot.kind {
-                PreparedChildKind::AdHocSubagent { request, .. } => {
-                    format!("Failed to launch subagent '{}': {err:#}", request.role)
-                }
-                PreparedChildKind::DelegatedSkill { request } => format!(
-                    "Failed to launch delegated runtime for skill '{}': {err:#}",
-                    request.skill_id
-                ),
-            };
+            let summary = format!(
+                "Failed to launch subagent '{}': {err:#}",
+                slot.kind.request.role
+            );
             let mut failed_child = ChildRuntimeResult::cancelled_before_launch();
             failed_child.status = super::super::delegated_child_run::ChildRuntimeStatus::Failed;
             failed_child.error_message = Some(summary.clone());
@@ -808,13 +678,7 @@ where
                     audit: None,
                 })
                 .await;
-                let persisted_args = match &slot.kind {
-                    PreparedChildKind::AdHocSubagent {
-                        persisted_arguments,
-                        ..
-                    } => persisted_arguments.clone(),
-                    PreparedChildKind::DelegatedSkill { .. } => slot.tool_call.arguments.clone(),
-                };
+                let persisted_args = slot.kind.persisted_arguments.clone();
                 runtime.machine.record_tool_call(
                     &slot.tool_call.name,
                     persisted_args,
@@ -842,19 +706,12 @@ where
     }
 }
 
-fn tracked_workstream(kind: &PreparedChildKind) -> Option<&TrackedWorkstream> {
-    match kind {
-        PreparedChildKind::AdHocSubagent { workstream, .. } => workstream.as_ref(),
-        PreparedChildKind::DelegatedSkill { .. } => None,
-    }
-}
-
 pub(in crate::runtime) async fn finalize_uncommitted_slot(
     slot: &ExecutedChildSlot,
     rollouts_dir: Option<&std::path::Path>,
     fallback_result: &ChildRuntimeResult,
 ) {
-    let tracked = tracked_workstream(&slot.kind);
+    let tracked = slot.kind.workstream.as_ref();
     let result = match &slot.outcome {
         Ok(ExecutedSlotOutcome::Completed { result, .. }) => result.as_ref(),
         Ok(ExecutedSlotOutcome::BackgroundDispatched(_)) => return,
