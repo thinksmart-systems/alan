@@ -7,7 +7,6 @@
 //! revocation or lease expiry.
 
 mod agent_guard;
-mod context_fs;
 mod file_server;
 #[cfg(test)]
 mod tests;
@@ -37,7 +36,6 @@ use crate::{process_runner::SystemProcessRunner, process_spawn::spawn_process};
 use agent_guard::{
     LeaseScopedProcFs, LeaseTrackedAgentView, SubmittedWorkSet, cancel_submitted_work,
 };
-use context_fs::{RemoteContextFs, RemoteContextSnapshot};
 use file_server::RemoteBootstrapFileServer;
 
 /// Executable path for the Service-Manager-started Remote Access Service.
@@ -88,7 +86,6 @@ pub(crate) struct LeaseEntry {
     pub(crate) expires_at_instant: Instant,
     pub(crate) expires_at_utc: DateTime<Utc>,
     pub(crate) namespace: LiveNamespace,
-    pub(crate) context_fs: Arc<RemoteContextFs>,
     pub(crate) submitted_work: SubmittedWorkSet,
     pub(crate) commit_gate: Arc<Mutex<()>>,
     pub(crate) attachment_gen: u64,
@@ -267,11 +264,6 @@ impl RemoteAccessService {
         lease.transport_path = peer.transport_path.clone();
         lease.expires_at_instant = now + lease.ttl;
         lease.expires_at_utc = now_utc + chrono::Duration::from_std(lease.ttl).unwrap_or_default();
-        lease.context_fs.update(
-            lease.device_label.clone(),
-            lease.transport_path.clone(),
-            lease.expires_at_utc.to_rfc3339(),
-        );
         Ok(RemoteNamespaceAttachment {
             lease_id: lease.lease_id.clone(),
             entry_pid: lease.entry_pid,
@@ -299,11 +291,6 @@ impl RemoteAccessService {
             lease.expires_at_instant = now + lease.ttl;
             lease.expires_at_utc =
                 now_utc + chrono::Duration::from_std(lease.ttl).unwrap_or_default();
-            lease.context_fs.update(
-                lease.device_label.clone(),
-                lease.transport_path.clone(),
-                lease.expires_at_utc.to_rfc3339(),
-            );
         }
     }
 
@@ -318,11 +305,6 @@ impl RemoteAccessService {
             lease.expires_at_instant = now + lease.ttl;
             lease.expires_at_utc =
                 now_utc + chrono::Duration::from_std(lease.ttl).unwrap_or_default();
-            lease.context_fs.update(
-                lease.device_label.clone(),
-                lease.transport_path.clone(),
-                lease.expires_at_utc.to_rfc3339(),
-            );
         }
     }
 
@@ -643,7 +625,7 @@ impl RemoteAccessService {
     }
 
     pub(crate) async fn submit_bootstrap_request(
-        &self,
+        self: &Arc<Self>,
         bootstrap_id: &str,
         caller_peer_id: Option<&str>,
         request: RemoteBootstrapRequest,
@@ -701,14 +683,6 @@ impl RemoteAccessService {
         let expires_at_utc = now_utc + chrono::Duration::from_std(ttl).unwrap_or_default();
         let expires_at_str = expires_at_utc.to_rfc3339();
 
-        let context_fs = RemoteContextFs::new(RemoteContextSnapshot {
-            lease_id: lease_id.clone(),
-            peer_id: peer.peer_id.clone(),
-            device_label: peer.device_label.clone(),
-            transport_path: peer.transport_path.clone(),
-            lease_expires_at: expires_at_str.clone(),
-        });
-
         let (revoked_tx, revoked_rx) = watch::channel(false);
         let submitted_work = Arc::new(StdMutex::new(BTreeSet::new()));
         let commit_gate = Arc::new(Mutex::new(()));
@@ -728,7 +702,10 @@ impl RemoteAccessService {
         }
         namespace.replace_mount(
             Self::CONTEXT_MOUNT_PATH,
-            InProcessTransport::new(context_fs.clone()),
+            InProcessTransport::new(RemoteBootstrapFileServer::for_lease_context(
+                Arc::clone(self),
+                lease_id.clone(),
+            )),
             Access::ReadOnly,
         );
 
@@ -814,7 +791,6 @@ impl RemoteAccessService {
                             expires_at_instant,
                             expires_at_utc,
                             namespace,
-                            context_fs,
                             submitted_work,
                             commit_gate,
                             attachment_gen: 0,

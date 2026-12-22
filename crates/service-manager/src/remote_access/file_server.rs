@@ -26,6 +26,8 @@ enum Node {
     BootstrapCtl(String),
     LeasesDir,
     LeaseDir(String),
+    LeaseContextRoot,
+    LeaseId(String),
     LeaseStatus(String),
     LeasePid(String),
     LeasePeerId(String),
@@ -43,12 +45,22 @@ struct FidState {
     write_buf: Vec<u8>,
 }
 
+enum RootMode {
+    Bootstrap {
+        peer: Option<RemotePeerProvenance>,
+        admission_gen: u64,
+    },
+    LeaseContext {
+        lease_id: String,
+    },
+}
+
 /// Peer-scoped (or local-inspection when `peer` is `None`) `FileServer` view of
-/// `/srv/remote-access`.
+/// `/srv/remote-access`, or a read-only `/mnt/remote` provenance projection for
+/// one lease.
 pub(crate) struct RemoteBootstrapFileServer {
     service: Arc<RemoteAccessService>,
-    peer: Option<RemotePeerProvenance>,
-    admission_gen: u64,
+    mode: RootMode,
     fids: Mutex<HashMap<Fid, FidState>>,
 }
 
@@ -60,15 +72,38 @@ impl RemoteBootstrapFileServer {
     ) -> Self {
         Self {
             service,
-            peer,
-            admission_gen,
+            mode: RootMode::Bootstrap {
+                peer,
+                admission_gen,
+            },
             fids: Mutex::new(HashMap::new()),
         }
     }
 
+    pub(crate) fn for_lease_context(
+        service: Arc<RemoteAccessService>,
+        lease_id: String,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            service,
+            mode: RootMode::LeaseContext { lease_id },
+            fids: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn root_node(&self) -> Node {
+        match &self.mode {
+            RootMode::Bootstrap { .. } => Node::Root,
+            RootMode::LeaseContext { .. } => Node::LeaseContextRoot,
+        }
+    }
+
     fn ensure_admitted(&self) -> Result<(), ErrorCode> {
-        if let Some(peer) = &self.peer
-            && self.service.peer_revocation_gen(&peer.peer_id) != self.admission_gen
+        if let RootMode::Bootstrap {
+            peer: Some(peer),
+            admission_gen,
+        } = &self.mode
+            && self.service.peer_revocation_gen(&peer.peer_id) != *admission_gen
         {
             return Err(ErrorCode::NoAccess);
         }
@@ -76,20 +111,35 @@ impl RemoteBootstrapFileServer {
     }
 
     fn caller_peer_id(&self) -> Option<&str> {
-        self.peer.as_ref().map(|peer| peer.peer_id.as_str())
+        match &self.mode {
+            RootMode::Bootstrap { peer, .. } => peer.as_ref().map(|p| p.peer_id.as_str()),
+            RootMode::LeaseContext { .. } => None,
+        }
+    }
+
+    fn admission_gen(&self) -> u64 {
+        match &self.mode {
+            RootMode::Bootstrap { admission_gen, .. } => *admission_gen,
+            RootMode::LeaseContext { .. } => 0,
+        }
     }
 
     fn effective_peer(&self) -> RemotePeerProvenance {
-        self.peer.clone().unwrap_or_else(|| RemotePeerProvenance {
-            peer_id: "local-inspection".to_string(),
-            device_label: "local".to_string(),
-            transport_path: "in-process".to_string(),
-        })
+        match &self.mode {
+            RootMode::Bootstrap {
+                peer: Some(peer), ..
+            } => peer.clone(),
+            _ => RemotePeerProvenance {
+                peer_id: "local-inspection".to_string(),
+                device_label: "local".to_string(),
+                transport_path: "in-process".to_string(),
+            },
+        }
     }
 
     async fn node_of(&self, fid: Fid) -> Result<Node, ErrorCode> {
         if fid == Fid::ROOT {
-            return Ok(Node::Root);
+            return Ok(self.root_node());
         }
         self.fids
             .lock()
@@ -101,6 +151,19 @@ impl RemoteBootstrapFileServer {
 
     async fn child(&self, node: &Node, name: &str) -> Result<Node, ErrorCode> {
         match node {
+            Node::LeaseContextRoot => {
+                let RootMode::LeaseContext { lease_id } = &self.mode else {
+                    return Err(ErrorCode::NotFound);
+                };
+                match name {
+                    "lease_id" => Ok(Node::LeaseId(lease_id.clone())),
+                    "peer_id" => Ok(Node::LeasePeerId(lease_id.clone())),
+                    "device_label" => Ok(Node::LeaseDeviceLabel(lease_id.clone())),
+                    "transport_path" => Ok(Node::LeaseTransportPath(lease_id.clone())),
+                    "lease_expires_at" => Ok(Node::LeaseExpiresAt(lease_id.clone())),
+                    _ => Err(ErrorCode::NotFound),
+                }
+            }
             Node::Root => match name {
                 "new" => Ok(Node::NewDir),
                 "leases" => Ok(Node::LeasesDir),
@@ -161,6 +224,7 @@ impl RemoteBootstrapFileServer {
             node,
             Node::LeasesDir
                 | Node::LeaseDir(_)
+                | Node::LeaseId(_)
                 | Node::LeaseStatus(_)
                 | Node::LeasePid(_)
                 | Node::LeasePeerId(_)
@@ -175,6 +239,9 @@ impl RemoteBootstrapFileServer {
         let caller_peer = self.caller_peer_id();
         let bytes = match node {
             Node::Root => b"new\nleases\nctl".to_vec(),
+            Node::LeaseContextRoot => {
+                b"lease_id\npeer_id\ndevice_label\ntransport_path\nlease_expires_at".to_vec()
+            }
             Node::RootCtl => b"revoke <peer_id>\n".to_vec(),
             Node::NewDir => std::iter::once("clone".to_string())
                 .chain(
@@ -208,6 +275,10 @@ impl RemoteBootstrapFileServer {
                 .into_bytes(),
             Node::LeaseDir(_) => {
                 b"status\npid\npeer_id\ndevice_label\ntransport_path\nexpires_at\nctl".to_vec()
+            }
+            Node::LeaseId(id) => {
+                let lease = state.leases.get(id).ok_or(ErrorCode::NotFound)?;
+                format!("{}\n", lease.lease_id).into_bytes()
             }
             Node::LeaseStatus(id) => {
                 let lease = state.leases.get(id).ok_or(ErrorCode::NotFound)?;
@@ -279,7 +350,7 @@ impl RemoteBootstrapFileServer {
             },
             Node::RootCtl => {
                 // Only local operator inspection (unscoped view) may revoke arbitrary peers via `/ctl`.
-                if self.peer.is_some() {
+                if !matches!(self.mode, RootMode::Bootstrap { peer: None, .. }) {
                     return Err(ErrorCode::NoAccess);
                 }
                 let Some(peer_id) = text.strip_prefix("revoke ") else {
@@ -310,6 +381,7 @@ fn qid_for(node: &Node) -> Qid {
     Qid {
         kind: match node {
             Node::Root
+            | Node::LeaseContextRoot
             | Node::NewDir
             | Node::BootstrapDir(_)
             | Node::LeasesDir
@@ -332,7 +404,7 @@ impl FileServer for RemoteBootstrapFileServer {
                 return Err(ErrorCode::BadRequest);
             }
             if fid == Fid::ROOT {
-                Node::Root
+                self.root_node()
             } else {
                 fids.get(&fid)
                     .map(|state| state.node.clone())
@@ -377,7 +449,7 @@ impl FileServer for RemoteBootstrapFileServer {
         let clone_name = if node == Node::NewClone {
             Some(
                 self.service
-                    .allocate_bootstrap(self.effective_peer(), self.admission_gen)
+                    .allocate_bootstrap(self.effective_peer(), self.admission_gen())
                     .await?,
             )
         } else {
@@ -399,7 +471,7 @@ impl FileServer for RemoteBootstrapFileServer {
     async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
         self.ensure_admitted()?;
         let (node, clone_name, cached_handoff) = if fid == Fid::ROOT {
-            (Node::Root, None, None)
+            (self.root_node(), None, None)
         } else {
             let fids = self.fids.lock().await;
             let state = fids.get(&fid).ok_or(ErrorCode::NotFound)?;
