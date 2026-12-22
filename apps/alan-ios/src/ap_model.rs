@@ -1,0 +1,639 @@
+//! Disposable UI-free `aP` projections and owner-contract writes for `alan-ios`.
+//!
+//! Reads go strictly through `alan_shell::Shell` over the attached `aP`
+//! namespace (`/agent/<pid>`, `requests/*`, `machine/status`, `machine/delegation`,
+//! `io/output`, `/mnt/work/catalog`). Writes are strictly bounded to the
+//! client-allowed owner contracts (`requests/<id>/response`, `io/input`,
+//! `machine/ctl`).
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use alan_agent_protocol::{
+    InputIntent, InputMode, InputSource, UserInputRecord, parse_input_prefix,
+};
+use alan_shell::Shell;
+use anyhow::{Result, anyhow, ensure};
+use serde_json::Value;
+
+const ROOT_PID_PATH: &str = "/mnt/service-manager/units/root-agent/pid";
+const MAX_DIFF_PREVIEW_BYTES: usize = 8 * 1024;
+const MAX_STREAM_CHUNK_BYTES: u64 = 32 * 1024;
+const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// High-level execution activity parsed from `{agent}/machine/status`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WorkstreamActivity {
+    #[default]
+    Unknown,
+    Idle,
+    Running,
+    Paused,
+}
+
+impl WorkstreamActivity {
+    pub fn parse(bytes: &[u8]) -> Self {
+        let state = serde_json::from_slice::<Value>(bytes)
+            .ok()
+            .and_then(|v| v.get("state").and_then(Value::as_str).map(str::to_string));
+        match state.as_deref() {
+            Some("idle") => Self::Idle,
+            Some("running") => Self::Running,
+            Some("paused") => Self::Paused,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Idle => "idle",
+            Self::Running => "working",
+            Self::Paused => "paused",
+        }
+    }
+}
+
+/// ADR-0071 delegation state parsed from `{agent}/machine/delegation`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DelegationControl {
+    /// Action verb (`"takeover"`, `"handback"`, `"grant"`).
+    pub action: &'static str,
+    /// Monotonic revision guarding against stale delegation control writes.
+    pub revision: u64,
+}
+
+impl DelegationControl {
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        let (status, rev) = std::str::from_utf8(bytes).ok()?.trim().split_once(' ')?;
+        let action = match status {
+            "active" => "takeover",
+            "waiting" => "grant",
+            "held" => "handback",
+            _ => return None,
+        };
+        Some(Self {
+            action,
+            revision: rev.parse().ok()?,
+        })
+    }
+}
+
+/// Classification of a pending Yield request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum YieldKind {
+    /// Explicit confirmation choice (answered as `{"choice":"<option>"}`).
+    Confirmation,
+    /// Structured or free-text input prompt.
+    Input,
+}
+
+/// A single-field structured question attached to an Input Yield.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct YieldQuestion {
+    pub id: String,
+    pub prompt: String,
+    pub kind: String,
+    pub options: Vec<(String, String)>,
+}
+
+/// One pending Yield triage card projected from `{agent}/requests/<id>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct YieldCard {
+    pub id: String,
+    pub agent_path: String,
+    pub raw_kind: String,
+    pub kind: YieldKind,
+    /// Whether resolving this Yield requires local FaceID/TouchID Owner Human confirmation.
+    pub requires_biometric: bool,
+    pub title: String,
+    pub detail: Option<String>,
+    /// Optional bounded diff or evidence preview loaded end-to-end over `aP`.
+    pub diff_preview: Option<String>,
+    pub reason: Option<String>,
+    pub capability: Option<String>,
+    pub options: Vec<String>,
+    pub default_option: Option<String>,
+    pub question: Option<YieldQuestion>,
+}
+
+impl YieldCard {
+    /// Construct a `YieldCard` from owner files (`kind`, `prompt`, `options`, optional `diff`).
+    pub fn from_files(
+        agent_path: &str,
+        id: &str,
+        raw_kind: &str,
+        prompt: &str,
+        options_json: &str,
+        diff_preview: Option<String>,
+    ) -> Self {
+        let payload = serde_json::from_str::<Value>(options_json).unwrap_or(Value::Null);
+        let raw_kind = raw_kind.trim().to_string();
+        let kind = match raw_kind.as_str() {
+            "confirmation" | "task_budget_extension" | "host_mount" | "host_mount_grant" => {
+                YieldKind::Confirmation
+            }
+            other if other.ends_with("_confirmation") || other.ends_with("_grant") => {
+                YieldKind::Confirmation
+            }
+            _ => YieldKind::Input,
+        };
+        let requires_biometric = kind == YieldKind::Confirmation
+            || payload
+                .get("human_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            || raw_kind.contains("mount")
+            || raw_kind.contains("approval")
+            || raw_kind.contains("grant");
+
+        let field = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_string);
+        let details = payload.get("details");
+        let detail = match kind {
+            YieldKind::Confirmation => field(details.filter(|d| d.is_string()))
+                .or_else(|| Some(prompt.trim().to_string()).filter(|p| !p.is_empty())),
+            YieldKind::Input => Some(prompt.trim().to_string()).filter(|p| !p.is_empty()),
+        };
+        let embedded_diff = field(payload.get("diff"))
+            .or_else(|| field(details.and_then(|d| d.get("diff"))))
+            .or_else(|| field(details.and_then(|d| d.get("evidence"))));
+        let diff_preview = diff_preview
+            .or(embedded_diff)
+            .map(|text| truncate_preview(&text, MAX_DIFF_PREVIEW_BYTES));
+
+        let options = payload
+            .get("options")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+
+        Self {
+            id: id.to_string(),
+            agent_path: agent_path.to_string(),
+            raw_kind,
+            kind,
+            requires_biometric,
+            title: field(payload.get("title")).unwrap_or_else(|| prompt.trim().to_string()),
+            detail,
+            diff_preview,
+            reason: field(
+                details
+                    .and_then(|d| d.get("policy"))
+                    .and_then(|p| p.get("reason")),
+            ),
+            capability: field(details.and_then(|d| d.get("capability"))),
+            options,
+            default_option: field(payload.get("default_option")),
+            question: parse_single_question(&payload),
+        }
+    }
+
+    /// Choices presented on the Yield card, defaulting to `approve` / `reject` for confirmations.
+    pub fn choices(&self) -> Vec<String> {
+        if self.kind == YieldKind::Confirmation && self.options.is_empty() {
+            return vec!["approve".into(), "reject".into()];
+        }
+        self.options.clone()
+    }
+
+    /// Whether a specific answer option is a rejection/denial (which never expands authority).
+    pub fn is_reject_choice(option: &str) -> bool {
+        matches!(
+            option.trim().to_ascii_lowercase().as_str(),
+            "reject" | "deny" | "cancel"
+        )
+    }
+
+    /// Encode the response bytes for `{agent}/requests/<id>/response`, matching Alan's TUI/GUI.
+    pub fn encode_response(&self, answer: &str) -> Vec<u8> {
+        match self.kind {
+            YieldKind::Confirmation => serde_json::json!({ "choice": answer })
+                .to_string()
+                .into_bytes(),
+            YieldKind::Input => match &self.question {
+                Some(q) => {
+                    let value = match (q.kind.as_str(), answer.trim()) {
+                        ("boolean", "true") => Value::Bool(true),
+                        ("boolean", "false") => Value::Bool(false),
+                        (_, trimmed) => Value::String(trimmed.to_string()),
+                    };
+                    let mut map = serde_json::Map::new();
+                    map.insert(q.id.clone(), value);
+                    Value::Object(map).to_string().into_bytes()
+                }
+                None => answer.as_bytes().to_vec(),
+            },
+        }
+    }
+}
+
+fn parse_single_question(payload: &Value) -> Option<YieldQuestion> {
+    let questions = payload.get("questions")?.as_array()?;
+    let [q] = questions.as_slice() else {
+        return None;
+    };
+    let kind = q
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("text")
+        .to_string();
+    if !matches!(kind.as_str(), "text" | "single_select" | "boolean") {
+        return None;
+    }
+    let field = |k: &str| q.get(k).and_then(Value::as_str).map(str::to_string);
+    let mut options: Vec<(String, String)> = q
+        .get("options")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|o| {
+            let value = o.get("value")?.as_str()?.to_string();
+            let label = o
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or(&value)
+                .to_string();
+            Some((value, label))
+        })
+        .collect();
+    if kind == "boolean" && options.is_empty() {
+        options = vec![("true".into(), "Yes".into()), ("false".into(), "No".into())];
+    }
+    Some(YieldQuestion {
+        id: field("id")?,
+        prompt: field("prompt")
+            .or_else(|| field("label"))
+            .unwrap_or_default(),
+        kind,
+        options,
+    })
+}
+
+/// One live Workstream projected over `aP`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkstreamSummary {
+    pub pid: u64,
+    pub agent_path: String,
+    pub title: String,
+    pub is_personal: bool,
+    pub activity: WorkstreamActivity,
+    pub delegation: Option<DelegationControl>,
+    pub pending_yield_count: usize,
+    /// Incremental stream output appended since the previous caller-held offset.
+    pub new_output_delta: String,
+    /// Current caller-held `io/output` byte offset.
+    pub stream_offset: u64,
+}
+
+/// Authorized dispatch destination for Quick Capture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureTarget {
+    pub agent_path: String,
+    pub label: String,
+    pub is_personal: bool,
+}
+
+/// Complete disposable read-only snapshot projected from the remote `aP` namespace.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MobileSnapshot {
+    pub root_agent: Option<String>,
+    pub yields: Vec<YieldCard>,
+    pub workstreams: Vec<WorkstreamSummary>,
+    pub capture_targets: Vec<CaptureTarget>,
+}
+
+/// Pure `aP` client executing reads and client-bounded writes against an attached `Shell`.
+#[derive(Clone)]
+pub struct MobileApClient {
+    shell: Shell,
+}
+
+impl MobileApClient {
+    pub fn new(shell: Shell) -> Self {
+        Self { shell }
+    }
+
+    /// Read all live Workstreams, pending Yield triage cards, and Quick Capture targets.
+    ///
+    /// Reads each agent's `io/output` strictly from `offsets[agent_path]` onward and
+    /// advances the caller-held offset so foreground lease recovery never replays prior output.
+    pub async fn refresh_snapshot(
+        &self,
+        offsets: &mut HashMap<String, u64>,
+    ) -> Result<MobileSnapshot> {
+        let root_agent = self.resolve_root_agent().await.ok();
+        let catalog_titles = self.read_work_catalog_titles().await;
+
+        let mut pids = self.discover_agent_pids(&root_agent).await;
+        pids.sort_unstable();
+        pids.dedup();
+
+        let mut yields = Vec::new();
+        let mut workstreams = Vec::new();
+        let mut capture_targets = Vec::new();
+
+        for pid in pids {
+            let agent_path = format!("/agent/{pid}");
+            let is_personal = root_agent.as_deref() == Some(agent_path.as_str());
+            let title = catalog_titles.get(&pid).cloned().unwrap_or_else(|| {
+                if is_personal {
+                    "Personal".to_string()
+                } else {
+                    format!("Workstream #{pid}")
+                }
+            });
+
+            let status_bytes = self
+                .shell
+                .cat(&format!("{agent_path}/machine/status"))
+                .await
+                .unwrap_or_default();
+            let activity = WorkstreamActivity::parse(&status_bytes);
+
+            let delegation = self
+                .shell
+                .cat(&format!("{agent_path}/machine/delegation"))
+                .await
+                .ok()
+                .and_then(|bytes| DelegationControl::parse(&bytes));
+
+            let agent_yields = self.read_pending_yields(&agent_path).await;
+            let pending_yield_count = agent_yields.len();
+            yields.extend(agent_yields);
+
+            let prev_offset = offsets.get(&agent_path).copied().unwrap_or(0);
+            let (new_output_delta, next_offset) =
+                self.read_stream_delta(&agent_path, prev_offset).await;
+            offsets.insert(agent_path.clone(), next_offset);
+
+            workstreams.push(WorkstreamSummary {
+                pid,
+                agent_path: agent_path.clone(),
+                title: title.clone(),
+                is_personal,
+                activity,
+                delegation,
+                pending_yield_count,
+                new_output_delta,
+                stream_offset: next_offset,
+            });
+            capture_targets.push(CaptureTarget {
+                agent_path,
+                label: title,
+                is_personal,
+            });
+        }
+
+        Ok(MobileSnapshot {
+            root_agent,
+            yields,
+            workstreams,
+            capture_targets,
+        })
+    }
+
+    /// Commit a Yield response to `{agent}/requests/{request_id}/response`.
+    pub async fn respond_yield(
+        &self,
+        agent_path: &str,
+        request_id: &str,
+        bytes: &[u8],
+    ) -> Result<()> {
+        ensure!(
+            is_valid_request_id(request_id),
+            "invalid Yield request id `{request_id}`"
+        );
+        let path = format!("{agent_path}/requests/{request_id}/response");
+        self.shell
+            .write(&path, bytes)
+            .await
+            .map_err(|code| anyhow!("write {path}: {code:?}"))
+    }
+
+    /// Send brief Guidance into a running Workstream via `InputMode::Steer`.
+    pub async fn send_guidance(&self, agent_path: &str, guidance: &str) -> Result<String> {
+        let trimmed = guidance.trim();
+        ensure!(!trimmed.is_empty(), "guidance text cannot be empty");
+        let mut record = UserInputRecord::new(InputIntent::Agent, InputMode::Steer, trimmed);
+        record.input_source = Some(InputSource::Desktop);
+        let payload = record.encode_payload()?;
+        let path = format!("{agent_path}/io/input");
+        self.shell
+            .write(&path, &payload)
+            .await
+            .map_err(|code| anyhow!("write {path}: {code:?}"))?;
+        Ok(record.submission_id)
+    }
+
+    /// Interrupt an active Workstream via `{agent}/machine/ctl`.
+    pub async fn interrupt_workstream(&self, agent_path: &str) -> Result<()> {
+        let path = format!("{agent_path}/machine/ctl");
+        self.shell
+            .write(&path, b"interrupt")
+            .await
+            .map_err(|code| anyhow!("write {path}: {code:?}"))
+    }
+
+    /// Exercise ADR-0071 Takeover on an externally delegated Workstream.
+    pub async fn takeover_workstream(&self, agent_path: &str, revision: u64) -> Result<()> {
+        let path = format!("{agent_path}/machine/ctl");
+        let cmd = format!("delegation takeover {revision}");
+        self.shell
+            .write(&path, cmd.as_bytes())
+            .await
+            .map_err(|code| anyhow!("write {path}: {code:?}"))
+    }
+
+    /// Dispatch a voice or text Quick Capture task into an authorized Workstream's `io/input`.
+    pub async fn dispatch_quick_capture(
+        &self,
+        target: &CaptureTarget,
+        raw_text: &str,
+    ) -> Result<String> {
+        let trimmed = raw_text.trim();
+        ensure!(!trimmed.is_empty(), "capture input cannot be empty");
+        let (intent, body) = parse_input_prefix(trimmed);
+        ensure!(!body.trim().is_empty(), "capture body cannot be empty");
+        let mut record = UserInputRecord::new(intent, InputMode::FollowUp, body.trim());
+        record.input_source = Some(InputSource::Desktop);
+        let payload = record.encode_payload()?;
+        let path = format!("{}/io/input", target.agent_path);
+        self.shell
+            .write(&path, &payload)
+            .await
+            .map_err(|code| anyhow!("write {path}: {code:?}"))?;
+        Ok(record.submission_id)
+    }
+
+    async fn resolve_root_agent(&self) -> Result<String> {
+        let bytes = self
+            .shell
+            .cat(ROOT_PID_PATH)
+            .await
+            .map_err(|code| anyhow!("read {ROOT_PID_PATH}: {code:?}"))?;
+        let pid = String::from_utf8_lossy(&bytes).trim().to_string();
+        ensure!(
+            !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit()),
+            "root agent pid unavailable"
+        );
+        Ok(format!("/agent/{pid}"))
+    }
+
+    async fn discover_agent_pids(&self, root_agent: &Option<String>) -> Vec<u64> {
+        let mut pids = Vec::new();
+        if let Ok(entries) = self.shell.ls("/agent").await {
+            for entry in entries {
+                if let Ok(pid) = entry.parse::<u64>() {
+                    pids.push(pid);
+                }
+            }
+        }
+        if let Some(root) = root_agent
+            && let Some(pid) = root
+                .strip_prefix("/agent/")
+                .and_then(|s| s.parse::<u64>().ok())
+            && !pids.contains(&pid)
+        {
+            pids.push(pid);
+        }
+        pids
+    }
+
+    async fn read_work_catalog_titles(&self) -> HashMap<u64, String> {
+        let mut titles = HashMap::new();
+        let Ok(bytes) = self.shell.cat("/mnt/work/catalog").await else {
+            return titles;
+        };
+        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+            return titles;
+        };
+        if let Some(active) = val.get("active").and_then(Value::as_array) {
+            for child in active {
+                if child.get("running").and_then(Value::as_bool) != Some(true) {
+                    continue;
+                }
+                let Some(pid) = child.get("child_pid").and_then(Value::as_u64) else {
+                    continue;
+                };
+                let label = child
+                    .get("stream_name")
+                    .and_then(Value::as_str)
+                    .or_else(|| child.get("role").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(label) = label {
+                    titles.insert(pid, label.to_string());
+                }
+            }
+        }
+        titles
+    }
+
+    async fn read_pending_yields(&self, agent_path: &str) -> Vec<YieldCard> {
+        let req_dir = format!("{agent_path}/requests");
+        let Ok(entries) = self.shell.ls(&req_dir).await else {
+            return Vec::new();
+        };
+        let mut ids: Vec<String> = entries
+            .into_iter()
+            .filter(|name| is_valid_request_id(name))
+            .collect();
+        ids.sort();
+
+        let mut out = Vec::new();
+        for id in ids {
+            let base = format!("{req_dir}/{id}");
+            // Skip already-resolved requests if the owner reports a terminal status.
+            if let Ok(status_bytes) = self.shell.cat(&format!("{base}/status")).await {
+                let status = String::from_utf8_lossy(&status_bytes).trim().to_string();
+                if matches!(
+                    status.as_str(),
+                    "resolved" | "completed" | "cancelled" | "rejected"
+                ) {
+                    continue;
+                }
+            }
+            let kind = self
+                .shell
+                .cat(&format!("{base}/kind"))
+                .await
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
+            let prompt = self
+                .shell
+                .cat(&format!("{base}/prompt"))
+                .await
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
+            let options = self
+                .shell
+                .cat(&format!("{base}/options"))
+                .await
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
+            let diff = self
+                .shell
+                .cat(&format!("{base}/diff"))
+                .await
+                .ok()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .filter(|s| !s.trim().is_empty());
+
+            out.push(YieldCard::from_files(
+                agent_path, &id, &kind, &prompt, &options, diff,
+            ));
+        }
+        out
+    }
+
+    async fn read_stream_delta(&self, agent_path: &str, offset: u64) -> (String, u64) {
+        let path = format!("{agent_path}/io/output");
+        let Ok(stat) = self.shell.stat(&path).await else {
+            return (String::new(), offset);
+        };
+        if stat.length <= offset {
+            return (String::new(), offset);
+        }
+        let to_read = (stat.length - offset).min(MAX_STREAM_CHUNK_BYTES);
+        match self
+            .shell
+            .read_range_bounded(
+                &path,
+                offset,
+                Some(to_read),
+                MAX_STREAM_CHUNK_BYTES,
+                STREAM_READ_TIMEOUT,
+            )
+            .await
+        {
+            Ok(bytes) => {
+                let next = offset.saturating_add(bytes.len() as u64);
+                (String::from_utf8_lossy(&bytes).into_owned(), next)
+            }
+            Err(_) => (String::new(), offset),
+        }
+    }
+}
+
+fn is_valid_request_id(request_id: &str) -> bool {
+    !request_id.is_empty()
+        && !request_id.contains('/')
+        && !request_id.contains("..")
+        && request_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn truncate_preview(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) && end > 0 {
+        end -= 1;
+    }
+    format!("{}\n… [truncated]", &text[..end])
+}

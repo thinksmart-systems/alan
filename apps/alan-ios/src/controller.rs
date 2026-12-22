@@ -1,0 +1,421 @@
+//! UI-agnostic mobile HITE controller for `apps/alan-ios`.
+//!
+//! Coordinates `PlatformIos`, `RemoteNamespaceConnector`, and `MobileApClient`
+//! so every mobile workflow (QR pairing, APNs wake deep-linking, foreground/
+//! background lease recovery without replay, biometric-gated Yield triage,
+//! Workstream steering/interrupt/takeover, and Quick Capture) is testable
+//! headlessly without UI coupling.
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+
+use crate::ap_model::{CaptureTarget, MobileApClient, MobileSnapshot, YieldCard};
+use crate::platform_ios::{
+    AppLifecycleEvent, BiometricDecision, BiometricPrompt, PlatformIos, WakeDeepLink,
+    parse_apns_user_info,
+};
+use crate::remote_client::{
+    LeaseSessionState, MobilePairRequest, PairedHost, PairingToken, RemoteAttachment,
+    RemoteNamespaceConnector, TransportState,
+};
+
+/// Active top-level mobile HITE tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MobileTab {
+    #[default]
+    Yields,
+    Workstreams,
+    Capture,
+}
+
+/// Outcome of attempting to resolve a pending Yield card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum YieldCommitOutcome {
+    /// Response bytes were written to `{agent}/requests/{id}/response` over `aP`.
+    Committed { request_id: String, answer: String },
+    /// FaceID/TouchID was cancelled or unavailable; ZERO writes were sent and Yield stays pending.
+    BlockedByBiometric { request_id: String, reason: String },
+}
+
+/// Stateful UI-agnostic controller driving `apps/alan-ios`.
+pub struct AlanIosController {
+    platform: Arc<dyn PlatformIos>,
+    connector: Arc<dyn RemoteNamespaceConnector>,
+    device_label: String,
+    wake_bridge_url: Option<String>,
+    paired_host: Option<PairedHost>,
+    attachment: Option<RemoteAttachment>,
+    session: LeaseSessionState,
+    snapshot: MobileSnapshot,
+    active_tab: MobileTab,
+    focused_yield_id: Option<String>,
+    capture_draft: String,
+    selected_capture_agent: Option<String>,
+    last_status: Option<String>,
+}
+
+impl AlanIosController {
+    /// Construct a new controller bound to the provided platform adapter and remote connector.
+    pub fn new(
+        platform: Arc<dyn PlatformIos>,
+        connector: Arc<dyn RemoteNamespaceConnector>,
+        device_label: impl Into<String>,
+        wake_bridge_url: Option<String>,
+    ) -> Self {
+        Self {
+            platform,
+            connector,
+            device_label: device_label.into(),
+            wake_bridge_url,
+            paired_host: None,
+            attachment: None,
+            session: LeaseSessionState::default(),
+            snapshot: MobileSnapshot::default(),
+            active_tab: MobileTab::Yields,
+            focused_yield_id: None,
+            capture_draft: String::new(),
+            selected_capture_agent: None,
+            last_status: None,
+        }
+    }
+
+    /// Configure an already-paired Mac host (for startup restore or tests).
+    pub fn set_paired_host(&mut self, host: PairedHost) {
+        self.session.peer_id = Some(host.peer_id.clone());
+        self.paired_host = Some(host);
+    }
+
+    pub fn paired_host(&self) -> Option<&PairedHost> {
+        self.paired_host.as_ref()
+    }
+
+    pub fn session(&self) -> &LeaseSessionState {
+        &self.session
+    }
+
+    pub fn snapshot(&self) -> &MobileSnapshot {
+        &self.snapshot
+    }
+
+    pub fn active_tab(&self) -> MobileTab {
+        self.active_tab
+    }
+
+    pub fn set_active_tab(&mut self, tab: MobileTab) {
+        self.active_tab = tab;
+    }
+
+    pub fn focused_yield_id(&self) -> Option<&str> {
+        self.focused_yield_id.as_deref()
+    }
+
+    pub fn capture_draft(&self) -> &str {
+        &self.capture_draft
+    }
+
+    pub fn set_capture_draft(&mut self, draft: impl Into<String>) {
+        self.capture_draft = draft.into();
+    }
+
+    pub fn selected_capture_agent(&self) -> Option<&str> {
+        self.selected_capture_agent.as_deref()
+    }
+
+    pub fn set_selected_capture_agent(&mut self, agent_path: Option<String>) {
+        self.selected_capture_agent = agent_path;
+    }
+
+    pub fn last_status(&self) -> Option<&str> {
+        self.last_status.as_deref()
+    }
+
+    /// Scan an `alan-pair-v1:...` QR code via `platform_ios`, attach APNs token + random
+    /// `wake_secret`, and pair as `owner_mobile` over `alan/pair/1`.
+    pub async fn pair_via_qr(&mut self) -> Result<PairedHost> {
+        let raw_qr = self
+            .platform
+            .scan_pairing_qr()?
+            .context("QR scan cancelled")?;
+        self.pair_with_raw_token(&raw_qr).await
+    }
+
+    /// Pair directly using a scanned or pasted `alan-pair-v1:...` token string.
+    pub async fn pair_with_raw_token(&mut self, raw_token: &str) -> Result<PairedHost> {
+        let token = PairingToken::parse(raw_token)?;
+        let device_key = self.platform.load_or_create_device_key()?;
+        let apns_token = self.platform.register_apns_token()?;
+        let request = MobilePairRequest::for_owner_mobile(
+            token.one_time_secret.clone(),
+            self.device_label.clone(),
+            apns_token,
+            self.wake_bridge_url.clone(),
+        )?;
+        let paired = self.connector.pair(device_key, &token, request).await?;
+        self.session.peer_id = Some(paired.peer_id.clone());
+        self.paired_host = Some(paired.clone());
+        self.last_status = Some(format!("Paired with {}", paired.host_label));
+        Ok(paired)
+    }
+
+    /// Connect (or reattach an existing `lease_id`) to the paired Mac host over Iroh `aP`.
+    pub async fn connect_or_reattach(&mut self) -> Result<&MobileSnapshot> {
+        let host = self
+            .paired_host
+            .clone()
+            .context("no paired Mac host configured")?;
+        let device_key = self.platform.load_or_create_device_key()?;
+        let existing_lease = self.session.lease_id.clone();
+        self.session.transport_state = TransportState::Connecting;
+
+        match self
+            .connector
+            .attach(device_key, &host, existing_lease.as_deref())
+            .await
+        {
+            Ok(attached) => {
+                self.session.peer_id = Some(attached.peer_id.clone());
+                self.session.lease_id = Some(attached.lease_id.clone());
+                self.session.entry_pid = Some(attached.entry_pid);
+                self.session.transport_state = TransportState::Connected {
+                    transport_path: attached.transport_path.clone(),
+                };
+                self.attachment = Some(attached);
+                self.refresh().await?;
+                Ok(&self.snapshot)
+            }
+            Err(err) => {
+                self.session.transport_state = TransportState::Offline {
+                    reason: err.to_string(),
+                };
+                self.last_status = Some(format!("Host offline: {err}"));
+                Err(err)
+            }
+        }
+    }
+
+    /// Refresh the live `aP` snapshot using caller-held stream offsets (zero replay).
+    pub async fn refresh(&mut self) -> Result<&MobileSnapshot> {
+        let client = self.ap_client()?;
+        let snap = client
+            .refresh_snapshot(&mut self.session.stream_offsets)
+            .await?;
+        if self.selected_capture_agent.is_none() {
+            self.selected_capture_agent = snap
+                .capture_targets
+                .first()
+                .map(|target| target.agent_path.clone());
+        }
+        self.snapshot = snap;
+        Ok(&self.snapshot)
+    }
+
+    /// Handle iOS foreground/background lifecycle transitions cleanly.
+    ///
+    /// - Background suspends Iroh transport without revoking the lease and preserves
+    ///   `lease_id` + caller-held `stream_offsets`.
+    /// - Foreground reconnects and reattaches `leases/` without replaying prior turns.
+    pub async fn handle_lifecycle(&mut self, event: AppLifecycleEvent) -> Result<()> {
+        match event {
+            AppLifecycleEvent::WillResignActive | AppLifecycleEvent::DidEnterBackground => {
+                if let Some(attached) = self.attachment.take() {
+                    let lease_id = attached.lease_id.clone();
+                    attached.suspend();
+                    self.session.transport_state = TransportState::Suspended { lease_id };
+                    self.last_status = Some("Transport suspended in background".to_string());
+                }
+                Ok(())
+            }
+            AppLifecycleEvent::WillEnterForeground | AppLifecycleEvent::DidBecomeActive => {
+                if self.attachment.is_none() && self.paired_host.is_some() {
+                    self.connect_or_reattach().await?;
+                    self.last_status = Some("Reattached live lease".to_string());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Handle an APNs wake notification tap (`userInfo` JSON), reconnecting to the
+    /// target host over Iroh `aP`, loading full evidence, and focusing the Yield card.
+    pub async fn handle_wake_notification(
+        &mut self,
+        raw_user_info_json: &str,
+    ) -> Result<WakeDeepLink> {
+        let link = parse_apns_user_info(raw_user_info_json)?;
+        let paired = self
+            .paired_host
+            .as_ref()
+            .context("cannot route wake notification without a paired host")?;
+        ensure!(
+            paired.peer_id == link.peer_id,
+            "wake notification peer_id `{}` does not match paired host `{}`",
+            link.peer_id,
+            paired.peer_id
+        );
+
+        if self.attachment.is_none() {
+            self.connect_or_reattach().await?;
+        } else {
+            self.refresh().await?;
+        }
+        self.active_tab = MobileTab::Yields;
+        self.focused_yield_id = Some(link.request_id.clone());
+        self.last_status = Some(format!("Opened Yield {}", link.request_id));
+        Ok(link)
+    }
+
+    /// Return the currently focused Yield card (if present in the latest `aP` snapshot).
+    pub fn focused_yield(&self) -> Option<&YieldCard> {
+        let target_id = self.focused_yield_id.as_deref()?;
+        self.snapshot.yields.iter().find(|y| y.id == target_id)
+    }
+
+    /// Resolve a pending Yield card over `aP`, gating human-only approvals / Host Mount
+    /// grants behind FaceID/TouchID confirmation.
+    ///
+    /// Cancelling biometrics sends ZERO writes to the host and keeps the Yield pending.
+    pub async fn submit_yield_decision(
+        &mut self,
+        agent_path: &str,
+        request_id: &str,
+        answer: &str,
+    ) -> Result<YieldCommitOutcome> {
+        let card = self
+            .snapshot
+            .yields
+            .iter()
+            .find(|y| y.agent_path == agent_path && y.id == request_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("Yield `{request_id}` not found on `{agent_path}`"))?;
+
+        let needs_gate = card.requires_biometric && !YieldCard::is_reject_choice(answer);
+        if needs_gate {
+            let prompt = BiometricPrompt {
+                reason: format!("Confirm '{}' for {}", answer, card.title),
+                request_id: card.id.clone(),
+                action: answer.to_string(),
+            };
+            match self.platform.confirm_biometric(&prompt)? {
+                BiometricDecision::Confirmed { .. } => {}
+                BiometricDecision::Cancelled => {
+                    self.last_status =
+                        Some("Biometric confirmation cancelled; Yield remains pending".to_string());
+                    return Ok(YieldCommitOutcome::BlockedByBiometric {
+                        request_id: card.id,
+                        reason: "cancelled".to_string(),
+                    });
+                }
+                BiometricDecision::Unavailable(reason) => {
+                    self.last_status = Some(format!("Biometrics unavailable: {reason}"));
+                    return Ok(YieldCommitOutcome::BlockedByBiometric {
+                        request_id: card.id,
+                        reason,
+                    });
+                }
+            }
+        }
+
+        let payload = card.encode_response(answer);
+        let client = self.ap_client()?;
+        client
+            .respond_yield(&card.agent_path, &card.id, &payload)
+            .await?;
+        self.last_status = Some(format!("Submitted '{}' for {}", answer, card.id));
+        Ok(YieldCommitOutcome::Committed {
+            request_id: card.id,
+            answer: answer.to_string(),
+        })
+    }
+
+    /// Submit brief Guidance into a live Workstream (`InputMode::Steer` to `io/input`).
+    pub async fn send_workstream_guidance(
+        &mut self,
+        agent_path: &str,
+        guidance: &str,
+    ) -> Result<String> {
+        let client = self.ap_client()?;
+        let sub_id = client.send_guidance(agent_path, guidance).await?;
+        self.last_status = Some(format!("Sent guidance to {agent_path}"));
+        Ok(sub_id)
+    }
+
+    /// Interrupt a running Workstream via `machine/ctl`.
+    pub async fn interrupt_workstream(&mut self, agent_path: &str) -> Result<()> {
+        let client = self.ap_client()?;
+        client.interrupt_workstream(agent_path).await?;
+        self.last_status = Some(format!("Interrupted {agent_path}"));
+        Ok(())
+    }
+
+    /// Take over an externally delegated Workstream under ADR-0071 using its current revision.
+    pub async fn takeover_workstream(&mut self, agent_path: &str) -> Result<()> {
+        let ws = self
+            .snapshot
+            .workstreams
+            .iter()
+            .find(|w| w.agent_path == agent_path)
+            .ok_or_else(|| anyhow!("Workstream `{agent_path}` not found"))?;
+        let delegation = ws
+            .delegation
+            .ok_or_else(|| anyhow!("Workstream `{agent_path}` has no active delegation"))?;
+        ensure!(
+            delegation.action == "takeover",
+            "Workstream `{agent_path}` is not currently delegated for takeover"
+        );
+        let client = self.ap_client()?;
+        client
+            .takeover_workstream(agent_path, delegation.revision)
+            .await?;
+        self.last_status = Some(format!("Took over {agent_path}"));
+        Ok(())
+    }
+
+    /// Capture voice dictation via `platform_ios` into the Quick Capture composer draft.
+    pub fn dictate_quick_capture(&mut self) -> Result<Option<String>> {
+        let transcript = self.platform.capture_voice_transcript()?;
+        if let Some(ref text) = transcript {
+            if self.capture_draft.trim().is_empty() {
+                self.capture_draft = text.clone();
+            } else {
+                self.capture_draft.push(' ');
+                self.capture_draft.push_str(text);
+            }
+            self.active_tab = MobileTab::Capture;
+        }
+        Ok(transcript)
+    }
+
+    /// Dispatch Quick Capture text (typed or dictated) to Personal or an authorized
+    /// project Workstream over `aP`, never broadening existing mounts or grants.
+    pub async fn submit_quick_capture(
+        &mut self,
+        target_agent_path: &str,
+        text: &str,
+    ) -> Result<String> {
+        let target = self
+            .snapshot
+            .capture_targets
+            .iter()
+            .find(|t| t.agent_path == target_agent_path)
+            .cloned();
+        let Some(target): Option<CaptureTarget> = target else {
+            bail!(
+                "capture target `{target_agent_path}` is not an authorized Personal or project Workstream"
+            );
+        };
+        let client = self.ap_client()?;
+        let sub_id = client.dispatch_quick_capture(&target, text).await?;
+        self.capture_draft.clear();
+        self.last_status = Some(format!("Dispatched to {}", target.label));
+        Ok(sub_id)
+    }
+
+    fn ap_client(&self) -> Result<MobileApClient> {
+        let attached = self
+            .attachment
+            .as_ref()
+            .context("not connected to remote Alan host")?;
+        Ok(MobileApClient::new(attached.shell.clone()))
+    }
+}
