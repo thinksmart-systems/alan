@@ -76,6 +76,7 @@ enum LocalRequest {
         grant_id: String,
     },
     ReloadConnections,
+    RootTrustPosture,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -88,6 +89,8 @@ struct LocalResponse {
     host_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session: Option<sessions::OpenedSession>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_trust_posture: Option<String>,
     error: Option<String>,
 }
 
@@ -224,6 +227,7 @@ impl AlanOsHost {
                             grant: None,
                             host_path: None,
                             session: None,
+                            root_trust_posture: None,
                             error: result.err().map(|error| error.to_string()),
                         };
                         match read_local_request(&mut read).await? {
@@ -276,6 +280,7 @@ impl AlanOsHost {
                                         grant: result.as_ref().ok().cloned(),
                                         host_path: None,
                                         session: None,
+                                        root_trust_posture: None,
                                         error: result.err().map(|error| error.to_string()),
                                     },
                                 )
@@ -344,6 +349,24 @@ impl AlanOsHost {
                                 write_local_response(
                                     &mut write,
                                     completion(connection.reload_connections().await),
+                                )
+                                .await
+                            }
+                            LocalRequest::RootTrustPosture => {
+                                let posture = service_manager
+                                    .root_trust_posture()
+                                    .unwrap_or(base_process_config.trust_posture);
+                                write_local_response(
+                                    &mut write,
+                                    LocalResponse {
+                                        operation_id: None,
+                                        boot_id,
+                                        grant: None,
+                                        host_path: None,
+                                        session: None,
+                                        root_trust_posture: Some(posture.as_str().to_string()),
+                                        error: None,
+                                    },
                                 )
                                 .await
                             }
@@ -509,6 +532,17 @@ impl HostCommandPlane {
 
     pub fn detect() -> Result<Self> {
         Ok(Self::new(HostEndpointPaths::detect()?))
+    }
+
+    /// Query the live trust posture of the running Root Agent Process.
+    pub async fn root_trust_posture(&self) -> Result<alan_agent_engine::TrustPosture> {
+        let raw = self
+            .call(LocalRequest::RootTrustPosture)
+            .await?
+            .root_trust_posture
+            .context("Host returned no live root_trust_posture")?;
+        alan_agent_engine::TrustPosture::from_internal_token(&raw)
+            .map_err(|err| anyhow::anyhow!("unrecognized live root_trust_posture `{raw}`: {err}"))
     }
 
     async fn call(&self, request: LocalRequest) -> Result<LocalResponse> {

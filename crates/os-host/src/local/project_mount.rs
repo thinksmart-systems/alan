@@ -235,6 +235,7 @@ impl ProjectOperations {
                 grant: result.as_ref().ok().map(|m| m.grant.clone()),
                 host_path: result.as_ref().ok().map(|m| m.host_path.clone()),
                 session: None,
+                root_trust_posture: None,
                 error: result.err().map(|e: anyhow::Error| e.to_string()),
             },
         )

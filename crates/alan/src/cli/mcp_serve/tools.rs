@@ -250,6 +250,7 @@ async fn tool_start(registry: &McpRegistry, args: Value) -> Result<Value> {
         host_shutdown: StdMutex::new(owned.shutdown_tx),
         host_task: StdMutex::new(owned.server_task),
         temp_runtime_dir: StdMutex::new(Some(runtime_dir.clone())),
+        scoped_session: StdMutex::new(None),
         collectors: StdMutex::new(HashMap::from([("/agent/root".to_string(), collector)])),
     });
     let attach_cmd = inst.attach_cmd();
@@ -406,6 +407,7 @@ async fn start_scoped_canonical_session(
         host_shutdown: StdMutex::new(None),
         host_task: StdMutex::new(None),
         temp_runtime_dir: StdMutex::new(None),
+        scoped_session: StdMutex::new(Some((paths.clone(), opened.pid))),
         collectors: StdMutex::new(HashMap::from([(target.clone(), collector)])),
     });
     let attach_cmd = inst.attach_cmd();

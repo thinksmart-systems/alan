@@ -95,8 +95,24 @@ async fn concurrent_external_mcp_clients_share_canonical_host_with_distinct_scop
     assert!(!stop_err, "codex alan_stop failed: {codex_stop}");
     assert_eq!(codex_stop["stopped"], true);
 
-    // Canonical host is still live and Antigravity can still inspect its namespace.
+    // Canonical host is still live, Codex's scoped Process was closed, and Antigravity can still inspect its namespace.
     assert!(paths.probe_live_host().unwrap().is_some());
+    let (closed_check, closed_err) = parse_tool_result(
+        &dispatch_tool_call(
+            &antigravity_registry,
+            "alan_inspect",
+            json!({
+                "instance_id": agy_start["instance_id"],
+                "path": codex_start["target"],
+            }),
+            rx.clone(),
+        )
+        .await,
+    );
+    assert!(
+        closed_err,
+        "stopped Codex scoped process should be closed: {closed_check}"
+    );
     let (inspect_res, inspect_err) = parse_tool_result(
         &dispatch_tool_call(
             &antigravity_registry,

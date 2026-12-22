@@ -64,6 +64,7 @@ pub(crate) struct McpInstance {
     pub(crate) host_shutdown: StdMutex<Option<oneshot::Sender<()>>>,
     pub(crate) host_task: StdMutex<Option<JoinHandle<Result<()>>>>,
     pub(crate) temp_runtime_dir: StdMutex<Option<PathBuf>>,
+    pub(crate) scoped_session: StdMutex<Option<(HostEndpointPaths, u64)>>,
     pub(crate) collectors: StdMutex<HashMap<String, Arc<EventCollector>>>,
 }
 
@@ -261,6 +262,7 @@ impl McpRegistry {
             host_shutdown: StdMutex::new(None),
             host_task: StdMutex::new(None),
             temp_runtime_dir: StdMutex::new(None),
+            scoped_session: StdMutex::new(None),
             collectors: StdMutex::new(HashMap::from([(target, collector)])),
         });
         let attach_cmd = inst.attach_cmd();
@@ -336,6 +338,7 @@ impl McpRegistry {
                 host_shutdown: StdMutex::new(None),
                 host_task: StdMutex::new(None),
                 temp_runtime_dir: StdMutex::new(None),
+                scoped_session: StdMutex::new(None),
                 collectors: StdMutex::new(HashMap::from([(target, collector)])),
             }),
         );
@@ -386,6 +389,16 @@ pub(crate) async fn stop_instance_arc(inst: Arc<McpInstance>) -> Result<()> {
         .take();
     if let Some(handle) = reified {
         handle.unmount().await?;
+    }
+    let scoped = inst
+        .scoped_session
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some((paths, pid)) = scoped {
+        let _ = alan_os_host::HostCommandPlane::new(paths)
+            .close_session(pid)
+            .await;
     }
     if inst.owned {
         let tx = inst
