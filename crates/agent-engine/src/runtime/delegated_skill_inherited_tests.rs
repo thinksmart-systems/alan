@@ -226,7 +226,7 @@ async fn extension_replays_the_delegated_call_exactly_once_with_the_resume_reque
     activate_test_delegated_skill(&mut state, "repo-review", "reviewer");
     // One model call of allowance, so reserving it really exhausts the owner.
     let limits = crate::TaskBudgetLimits {
-        execution_seconds: std::num::NonZeroU64::new(1800).unwrap(),
+        execution_seconds: Some(std::num::NonZeroU64::new(1800).unwrap()),
         tool_calls: std::num::NonZeroU64::new(16).unwrap(),
         model_calls: std::num::NonZeroU64::new(1).unwrap(),
     };

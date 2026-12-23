@@ -2,7 +2,7 @@ use super::*;
 
 fn limits(tools: u64, models: u64) -> TaskBudgetLimits {
     TaskBudgetLimits {
-        execution_seconds: NonZeroU64::new(10).unwrap(),
+        execution_seconds: Some(NonZeroU64::new(10).unwrap()),
         tool_calls: NonZeroU64::new(tools).unwrap(),
         model_calls: NonZeroU64::new(models).unwrap(),
     }
@@ -98,7 +98,7 @@ async fn paused_wait_does_not_spend_execution_time_and_extension_never_refunds()
     assert_eq!(snapshot.limits.model_calls.get(), 4);
     assert_eq!(
         budget.remaining_time().await.unwrap(),
-        Duration::from_secs(16)
+        Some(Duration::from_secs(16))
     );
 }
 
@@ -392,7 +392,7 @@ fn config_and_recovery_reject_zero_overflow_or_invalid_evidence() {
     assert!(TaskBudget::restore(snapshot.clone(), None).is_err());
     let mut overflow = snapshot;
     overflow.tool_calls = 0;
-    overflow.limits.execution_seconds = NonZeroU64::new(u64::MAX).unwrap();
+    overflow.limits.execution_seconds = Some(NonZeroU64::new(u64::MAX).unwrap());
     assert!(TaskBudget::restore(overflow.clone(), None).is_err());
     assert!(recover(&[record(&overflow)]).is_err());
 }
@@ -447,4 +447,23 @@ async fn deadline_preserves_uncertain_cleanup_in_the_error_chain() {
         .unwrap_err();
     assert!(error.is::<Exhausted>());
     assert!(error.is::<CleanupUncertain>());
+}
+
+#[tokio::test(start_paused = true)]
+async fn default_budget_has_no_execution_time_cap_for_long_tasks() {
+    let limits = TaskBudgetLimits::default();
+    assert_eq!(limits.execution_seconds, None);
+    let budget = TaskBudget::start("long-running".into(), limits, None)
+        .await
+        .unwrap();
+    assert_eq!(budget.remaining_time().await.unwrap(), None);
+    budget
+        .run(&CancellationToken::new(), |_| async {
+            tokio::time::sleep(Duration::from_secs(7200)).await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(budget.snapshot().await.elapsed_millis >= 7_200_000);
+    budget.reserve(Admission::Model).await.unwrap();
 }

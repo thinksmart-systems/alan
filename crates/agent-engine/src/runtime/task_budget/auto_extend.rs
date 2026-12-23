@@ -125,7 +125,7 @@ pub(crate) fn build_progress_rubric_request(
         "exhausted_dimension": exhausted.dimension.to_string(),
         "budget_usage": {
             "elapsed_secs": snapshot.elapsed_millis / 1000,
-            "max_secs": snapshot.limits.execution_seconds.get(),
+            "max_secs": snapshot.limits.execution_seconds.map_or(0, std::num::NonZeroU64::get),
             "tool_calls": snapshot.tool_calls,
             "max_tool_calls": snapshot.limits.tool_calls.get(),
             "model_calls": snapshot.model_calls,

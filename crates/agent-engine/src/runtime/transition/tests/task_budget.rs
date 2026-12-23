@@ -47,7 +47,7 @@ async fn retry_budget_deadline(streaming: bool) {
     });
     state.core_config.memory.enabled = false;
     state.core_config.openai_responses_model = "budget-mock".into();
-    state.core_config.task_budget.execution_seconds = NonZeroU64::new(1).unwrap();
+    state.core_config.task_budget.execution_seconds = Some(NonZeroU64::new(1).unwrap());
     state.machine.accept_submission("retry-deadline");
     crate::runtime::task_budget::begin(&mut state)
         .await

@@ -125,7 +125,7 @@ async fn task_budget_deadline_aborts_and_settles_paid_typed_evaluation_before_re
     let (mut state, _directory, input, _, generation) =
         dispatch_failure_fixture(Some(InputMode::FollowUp)).await;
     let (calls, observations) = attach_with_hold(&mut state, false, None, false, true);
-    state.core_config.task_budget.execution_seconds = std::num::NonZeroU64::new(1).unwrap();
+    state.core_config.task_budget.execution_seconds = Some(std::num::NonZeroU64::new(1).unwrap());
     crate::runtime::task_budget::begin(&mut state)
         .await
         .unwrap();
@@ -175,12 +175,13 @@ async fn shadow_budget_exhaustion_retains_input_and_extension_resumes_only_gener
         state.core_config.memory.enabled = false;
         state.core_config.openai_responses_model = "budget-mock".into();
         if held {
-            state.core_config.task_budget.execution_seconds = std::num::NonZeroU64::new(1).unwrap();
+            state.core_config.task_budget.execution_seconds =
+                Some(std::num::NonZeroU64::new(1).unwrap());
             crate::runtime::task_budget::begin(&mut state)
                 .await
                 .unwrap();
             state.core_config.task_budget.execution_seconds =
-                std::num::NonZeroU64::new(10).unwrap();
+                Some(std::num::NonZeroU64::new(10).unwrap());
         } else {
             state.core_config.task_budget.model_calls = std::num::NonZeroU64::new(1).unwrap();
             crate::runtime::task_budget::begin(&mut state)

@@ -131,7 +131,7 @@ fn allocation_fixture(
 
 async fn allocation_budget(seconds: u64) -> crate::agent_machine::task_budget::TaskBudget {
     let limits = crate::TaskBudgetLimits {
-        execution_seconds: std::num::NonZeroU64::new(seconds).unwrap(),
+        execution_seconds: Some(std::num::NonZeroU64::new(seconds).unwrap()),
         ..Default::default()
     };
     crate::agent_machine::task_budget::TaskBudget::start("allocation".into(), limits, None)

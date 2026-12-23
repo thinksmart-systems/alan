@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 fn limits(seconds: u64, tools: u64, models: u64) -> TaskBudgetLimits {
     TaskBudgetLimits {
-        execution_seconds: NonZeroU64::new(seconds).unwrap(),
+        execution_seconds: Some(NonZeroU64::new(seconds).unwrap()),
         tool_calls: NonZeroU64::new(tools).unwrap(),
         model_calls: NonZeroU64::new(models).unwrap(),
     }

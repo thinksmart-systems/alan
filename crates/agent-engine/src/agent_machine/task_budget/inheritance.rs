@@ -276,15 +276,15 @@ impl TaskBudget {
             return Ok(match dimension {
                 super::Dimension::ModelCalls => snapshot.model_calls < limits.model_calls.get(),
                 super::Dimension::ToolCalls => snapshot.tool_calls < limits.tool_calls.get(),
-                super::Dimension::Time => {
-                    snapshot.elapsed_millis < limits.execution_seconds.get() * 1_000
-                }
+                super::Dimension::Time => limits
+                    .execution_seconds
+                    .is_none_or(|s| snapshot.elapsed_millis < s.get().saturating_mul(1_000)),
             });
         }
         Ok(false)
     }
 
-    pub(crate) async fn remaining_time(&self) -> Result<std::time::Duration> {
+    pub(crate) async fn remaining_time(&self) -> Result<Option<std::time::Duration>> {
         self.validate_ancestry().await?;
         let mut remaining = self.remaining_time_local(false).await?;
         for ancestor in &self.ancestors {
@@ -292,7 +292,10 @@ impl TaskBudget {
                 Ok(remaining) => remaining,
                 Err(error) => return Err(ancestor.inherited_error(error).await),
             };
-            remaining = remaining.min(ancestor_remaining);
+            remaining = match (remaining, ancestor_remaining) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
         }
         Ok(remaining)
     }

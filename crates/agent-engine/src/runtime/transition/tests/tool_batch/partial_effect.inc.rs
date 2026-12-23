@@ -163,7 +163,7 @@ async fn budget_deadline_cleans_up_real_tool_and_budget_approval_never_authorize
     let mut tools = ToolRegistry::new();
     tools.register(BlockedCountedEffect {count:count.clone(),started:Arc::new(tokio::sync::Notify::new())});
     let mut state = create_test_state_with_machine_and_tools(machine, tools).await;
-    state.core_config.task_budget.execution_seconds = std::num::NonZeroU64::new(1).unwrap();
+    state.core_config.task_budget.execution_seconds = Some(std::num::NonZeroU64::new(1).unwrap());
     crate::runtime::task_budget::begin(&mut state).await.unwrap();
     let call = NormalizedToolCall {id:"budget-deadline".into(),name:"blocked_effect".into(),arguments:json!({})};
     let cancel = CancellationToken::new();
