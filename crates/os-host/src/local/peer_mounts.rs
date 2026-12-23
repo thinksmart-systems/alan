@@ -1,0 +1,357 @@
+//! Directional `/mnt/peer/<alias>` peer mounting for [`super::AlanOsHost`] and
+//! [`super::HostCommandPlane`] (ADR-0028 D12 & ADR-0072 M4).
+//!
+//! Importing a paired peer's exported `aP` tree opens only an outbound
+//! `alan/ap/1` attachment and mounts it at `/mnt/peer/<alias>` inside either
+//! the canonical host namespace or a targeted local Process's `LiveNamespace`.
+//! It never exposes the importing host's local namespace back to the peer.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use alan_kernel::{Access, LiveNamespace, Pid};
+use alan_service_manager::{ServiceManager, validate_export_name};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+use crate::remote_iroh::{
+    IrohRelayConfig, IrohRemoteClient, RemoteAttachedNamespace, RemoteHostStore,
+};
+
+use super::{HostCommandPlane, LocalRequest, LocalResponse};
+
+/// Canonical namespace mount root for directional peer imports (ADR-0028 D12).
+pub const PEER_MOUNT_PREFIX: &str = "/mnt/peer";
+
+const PEER_MOUNT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Request to directionally mount a paired peer's `aP` tree at `/mnt/peer/<alias>`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountPeerRequest {
+    /// Paired peer selector (device label or Ed25519 `NodeId`).
+    pub peer: String,
+    /// Optional mount alias under `/mnt/peer/<alias>` (defaults to sanitized peer label).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    /// Optional local Process PID whose `LiveNamespace` receives the mount.
+    /// When omitted, mounts into the canonical host namespace (Login Namespace + Root Agent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_pid: Option<u64>,
+    /// Optional custom `iroh-relay` URLs overriding the Host Store default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<String>,
+}
+
+/// Observable summary of an active directional `/mnt/peer/<alias>` mount.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerMountRecord {
+    pub alias: String,
+    pub mount_path: String,
+    pub peer_id: String,
+    pub device_label: String,
+    pub lease_id: String,
+    pub entry_pid: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_pid: Option<u64>,
+    pub transport_path: String,
+    pub mounted_at: String,
+}
+
+struct ActivePeerMount {
+    record: PeerMountRecord,
+    attached: RemoteAttachedNamespace,
+    target_namespaces: Vec<LiveNamespace>,
+}
+
+/// Host-owned registry of active directional `/mnt/peer/<alias>` mounts.
+pub(super) struct PeerMountManager {
+    mounts: Mutex<BTreeMap<(Option<u64>, String), ActivePeerMount>>,
+    store_override: Option<RemoteHostStore>,
+    relay_override: Option<IrohRelayConfig>,
+}
+
+impl PeerMountManager {
+    pub(super) fn new(
+        store_override: Option<RemoteHostStore>,
+        relay_override: Option<IrohRelayConfig>,
+    ) -> Self {
+        Self {
+            mounts: Mutex::new(BTreeMap::new()),
+            store_override,
+            relay_override,
+        }
+    }
+
+    fn resolve_store(&self) -> Result<RemoteHostStore> {
+        match &self.store_override {
+            Some(store) => Ok(store.clone()),
+            None => RemoteHostStore::detect(),
+        }
+    }
+
+    fn resolve_relay(
+        &self,
+        store: &RemoteHostStore,
+        cli_relays: &[String],
+    ) -> Result<IrohRelayConfig> {
+        if !cli_relays.is_empty() {
+            return Ok(IrohRelayConfig::from_urls(cli_relays.to_vec()));
+        }
+        if let Some(override_cfg) = &self.relay_override {
+            return Ok(override_cfg.clone());
+        }
+        let cfg = store.load_config()?;
+        Ok(IrohRelayConfig::from_urls(cfg.relay_urls))
+    }
+
+    pub(super) async fn mount_peer(
+        &self,
+        service_manager: &ServiceManager,
+        request: MountPeerRequest,
+    ) -> Result<PeerMountRecord> {
+        let store = self.resolve_store()?;
+        let peer_record = store
+            .find_peer(&request.peer)?
+            .with_context(|| {
+                format!(
+                    "paired peer `{}` not found in Host Store; run `alan remote pair --join <TOKEN>` first",
+                    request.peer
+                )
+            })?;
+
+        let alias = match request.alias.as_deref() {
+            Some(explicit) => validate_export_name(explicit)
+                .map_err(|_| anyhow::anyhow!("invalid peer mount alias `{explicit}`"))?,
+            None => sanitize_default_alias(&peer_record.device_label, &peer_record.peer_id),
+        };
+        let mount_path = format!("{PEER_MOUNT_PREFIX}/{alias}");
+        let key = (request.target_pid, alias.clone());
+
+        {
+            let guard = self.mounts.lock().await;
+            ensure!(
+                !guard.contains_key(&key),
+                "peer mount `{mount_path}` is already active for target {:?}",
+                request.target_pid
+            );
+        }
+
+        let target_namespaces =
+            resolve_target_namespaces(service_manager, request.target_pid).await?;
+        let relay = self.resolve_relay(&store, &request.relays)?;
+
+        let attached = IrohRemoteClient::connect_peer(
+            &store,
+            &peer_record.peer_id,
+            relay,
+            None,
+            PEER_MOUNT_CONNECT_TIMEOUT,
+        )
+        .await?;
+
+        let record = PeerMountRecord {
+            alias: alias.clone(),
+            mount_path: mount_path.clone(),
+            peer_id: attached.peer_id.clone(),
+            device_label: attached.device_label.clone(),
+            lease_id: attached.lease_id.clone(),
+            entry_pid: attached.entry_pid,
+            target_pid: request.target_pid,
+            transport_path: attached.transport_path.clone(),
+            mounted_at: crate::remote_iroh::store::now_unix_rfc3339(),
+        };
+
+        let mut guard = self.mounts.lock().await;
+        if guard.contains_key(&key) {
+            drop(guard);
+            attached.disconnect().await;
+            bail!(
+                "peer mount `{mount_path}` was concurrently mounted for target {:?}",
+                request.target_pid
+            );
+        }
+
+        for ns in &target_namespaces {
+            ns.replace_mount(&mount_path, attached.root.clone(), Access::ReadWrite);
+        }
+
+        guard.insert(
+            key,
+            ActivePeerMount {
+                record: record.clone(),
+                attached,
+                target_namespaces,
+            },
+        );
+        Ok(record)
+    }
+
+    pub(super) async fn unmount_peer(
+        &self,
+        alias: &str,
+        target_pid: Option<u64>,
+    ) -> Result<PeerMountRecord> {
+        let clean_alias = validate_export_name(alias)
+            .map_err(|_| anyhow::anyhow!("invalid peer mount alias `{alias}`"))?;
+        let removed = {
+            let mut guard = self.mounts.lock().await;
+            guard.remove(&(target_pid, clean_alias.clone()))
+        };
+        let Some(active) = removed else {
+            bail!(
+                "peer mount `{PEER_MOUNT_PREFIX}/{clean_alias}` is not active for target {target_pid:?}"
+            );
+        };
+        for ns in &active.target_namespaces {
+            ns.unmount(&active.record.mount_path);
+        }
+        active.attached.disconnect().await;
+        Ok(active.record)
+    }
+
+    pub(super) async fn list_peer_mounts(&self) -> Vec<PeerMountRecord> {
+        self.mounts
+            .lock()
+            .await
+            .values()
+            .map(|entry| entry.record.clone())
+            .collect()
+    }
+
+    pub(super) async fn unmount_all(&self) {
+        let entries: Vec<ActivePeerMount> = {
+            let mut guard = self.mounts.lock().await;
+            let keys: Vec<_> = guard.keys().cloned().collect();
+            keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+        };
+        for active in entries {
+            for ns in &active.target_namespaces {
+                ns.unmount(&active.record.mount_path);
+            }
+            active.attached.disconnect().await;
+        }
+    }
+}
+
+async fn resolve_target_namespaces(
+    service_manager: &ServiceManager,
+    target_pid: Option<u64>,
+) -> Result<Vec<LiveNamespace>> {
+    if let Some(pid_raw) = target_pid {
+        let ns = service_manager
+            .live_namespace_for_pid(Pid::new(pid_raw))
+            .await
+            .with_context(|| {
+                format!("target Process PID {pid_raw} does not exist or has no live namespace")
+            })?;
+        return Ok(vec![ns]);
+    }
+    let mut targets = vec![service_manager.local_entry().login_namespace()];
+    if let Some(root_ns) = service_manager
+        .live_namespace_for_pid(service_manager.root_pid())
+        .await
+    {
+        targets.push(root_ns);
+    }
+    Ok(targets)
+}
+
+fn sanitize_default_alias(device_label: &str, peer_id: &str) -> String {
+    let cleaned: String = device_label
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '-' || c == '.');
+    if !trimmed.is_empty() && validate_export_name(trimmed).is_ok() {
+        return trimmed.to_string();
+    }
+    peer_id.chars().take(16).collect()
+}
+
+impl HostCommandPlane {
+    /// Directionally mount a paired peer's exported `aP` tree at `/mnt/peer/<alias>`.
+    pub async fn mount_peer(&self, request: MountPeerRequest) -> Result<PeerMountRecord> {
+        let response = self.call(LocalRequest::MountPeer(request)).await?;
+        response
+            .peer_mount
+            .context("Host response did not include peer mount record")
+    }
+
+    /// Unmount an active `/mnt/peer/<alias>` mount and close its Iroh transport.
+    pub async fn unmount_peer(
+        &self,
+        alias: &str,
+        target_pid: Option<u64>,
+    ) -> Result<PeerMountRecord> {
+        let response = self
+            .call(LocalRequest::UnmountPeer {
+                alias: alias.to_string(),
+                target_pid,
+            })
+            .await?;
+        response
+            .peer_mount
+            .context("Host response did not include unmounted peer mount record")
+    }
+
+    /// List all active directional `/mnt/peer/<alias>` mounts on the running host.
+    pub async fn list_peer_mounts(&self) -> Result<Vec<PeerMountRecord>> {
+        let response = self.call(LocalRequest::ListPeerMounts).await?;
+        Ok(response.peer_mounts.unwrap_or_default())
+    }
+}
+
+pub(super) async fn handle_mount_peer(
+    manager: &PeerMountManager,
+    service_manager: &ServiceManager,
+    boot_id: Uuid,
+    request: MountPeerRequest,
+) -> LocalResponse {
+    match manager.mount_peer(service_manager, request).await {
+        Ok(record) => LocalResponse {
+            peer_mount: Some(record),
+            ..LocalResponse::empty(boot_id)
+        },
+        Err(error) => LocalResponse {
+            error: Some(error.to_string()),
+            ..LocalResponse::empty(boot_id)
+        },
+    }
+}
+
+pub(super) async fn handle_unmount_peer(
+    manager: &PeerMountManager,
+    boot_id: Uuid,
+    alias: &str,
+    target_pid: Option<u64>,
+) -> LocalResponse {
+    match manager.unmount_peer(alias, target_pid).await {
+        Ok(record) => LocalResponse {
+            peer_mount: Some(record),
+            ..LocalResponse::empty(boot_id)
+        },
+        Err(error) => LocalResponse {
+            error: Some(error.to_string()),
+            ..LocalResponse::empty(boot_id)
+        },
+    }
+}
+
+pub(super) async fn handle_list_peer_mounts(
+    manager: &PeerMountManager,
+    boot_id: Uuid,
+) -> LocalResponse {
+    LocalResponse {
+        peer_mounts: Some(manager.list_peer_mounts().await),
+        ..LocalResponse::empty(boot_id)
+    }
+}

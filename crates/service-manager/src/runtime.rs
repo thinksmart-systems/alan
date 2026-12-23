@@ -406,6 +406,11 @@ impl ServiceManager {
             .clone()
     }
 
+    /// Look up the bound [`LiveNamespace`] for a running Process PID, if present.
+    pub async fn live_namespace_for_pid(&self, pid: Pid) -> Option<LiveNamespace> {
+        self.procfs.live_namespace(pid).await
+    }
+
     /// Native adapter entry to the Host Mount authority.
     pub fn host_mount(&self) -> Arc<HostMountService> {
         self.host_mount.clone()

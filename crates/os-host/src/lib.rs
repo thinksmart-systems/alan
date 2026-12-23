@@ -42,9 +42,9 @@ pub use legacy_connections::{
 pub use local::{
     AlanOsHost, AttachedNamespace, HostAlreadyRunning, HostCommandPlane, HostEndpointPaths,
     HostOwnerKind, HostProcessReference, HostProjectMount, HostReadiness, HostStatus,
-    LocalAttachment, OpenSessionRequest, OpenedSession, ProjectMountRejected,
-    RemoteReachabilityInfo, SessionMountSpec, UnsupportedProcesslessAttachment, request_host_stop,
-    run_host_process,
+    LocalAttachment, MountPeerRequest, OpenSessionRequest, OpenedSession, PEER_MOUNT_PREFIX,
+    PeerMountRecord, ProjectMountRejected, RemoteReachabilityInfo, SessionMountSpec,
+    UnsupportedProcesslessAttachment, request_host_stop, run_host_process,
 };
 pub use macos_nfs_reification::{
     NfsLoopbackServer, NfsServerConfig, NfsService, ReifiedMountGcReport, ReifiedMountHandle,

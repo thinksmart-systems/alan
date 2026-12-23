@@ -567,6 +567,12 @@ async fn handle_ap_stream(
             .await?;
         return Ok(());
     }
+    if let Some(args) = header.strip_prefix("export ") {
+        return super::reverse_export::handle_reverse_export_stream(
+            service, provenance, args, reader, send,
+        )
+        .await;
+    }
     let _ = send.write_all(b"err invalid_header\n").await;
     let _ = send.finish();
     Ok(())
@@ -593,6 +599,10 @@ pub struct RemoteAttachedNamespace {
 }
 
 impl RemoteAttachedNamespace {
+    pub(super) fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
     /// Close the underlying QUIC transport (simulating or performing disconnect without revoking the lease).
     pub async fn disconnect(self) {
         self.connection.close(VarInt::from_u32(0), b"detached");
@@ -975,7 +985,9 @@ async fn build_endpoint(
         .context("bind Iroh QUIC endpoint")
 }
 
-async fn read_stream_header<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Result<String> {
+pub(super) async fn read_stream_header<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+) -> Result<String> {
     let mut line = String::new();
     let mut limited = reader.take(MAX_STREAM_HEADER_BYTES as u64);
     let read = limited

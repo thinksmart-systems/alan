@@ -5,6 +5,7 @@
 //! `alan-kernel` and `alan-ap` completely free of `iroh` dependencies.
 
 pub mod pairing;
+pub mod reverse_export;
 pub mod sleep_guard;
 pub mod store;
 pub mod transport;
@@ -114,13 +115,15 @@ pub fn default_device_label() -> String {
 }
 
 pub use alan_service_manager::{
-    RemoteAccessService, RemoteBootstrapRequest, RemoteHandoffReceipt, RemoteLeaseMetadata,
-    RemoteLeaseStatus, RemoteNamespaceAttachment, RemotePeerProvenance, RemoteRevocationSignal,
-    RemoteTransportRevocationHook, RevocationReport,
+    REVERSE_EXPORT_MOUNT_PREFIX, RemoteAccessService, RemoteBootstrapRequest, RemoteHandoffReceipt,
+    RemoteLeaseMetadata, RemoteLeaseStatus, RemoteNamespaceAttachment, RemotePeerProvenance,
+    RemoteRevocationSignal, RemoteTransportRevocationHook, ReverseExportAccess, ReverseExportMount,
+    RevocationReport, validate_export_name,
 };
 pub use pairing::{
     MobilePairingCredentials, PairRequest, PairResponse, PairingToken, PendingPairingRegistry,
 };
+pub use reverse_export::ReverseExportHandle;
 pub use sleep_guard::{SleepAssertionGuard, SleepAssertionStatus};
 pub use store::{PairedPeerRecord, PeerRole, RemoteHostConfig, RemoteHostStore};
 pub use transport::{

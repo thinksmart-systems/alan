@@ -8,10 +8,14 @@
 
 mod agent_guard;
 mod file_server;
+mod reverse_export;
 #[cfg(test)]
 mod tests;
 mod types;
 
+pub use reverse_export::{
+    REVERSE_EXPORT_MOUNT_PREFIX, ReverseExportAccess, ReverseExportMount, validate_export_name,
+};
 pub use types::{
     PeerRole, RemoteAccessConfig, RemoteBootstrapRequest, RemoteHandoffReceipt,
     RemoteLeaseMetadata, RemoteLeaseStatus, RemoteNamespaceAttachment, RemotePeerProvenance,
@@ -89,6 +93,7 @@ pub(crate) struct LeaseEntry {
     pub(crate) commit_gate: Arc<Mutex<()>>,
     pub(crate) attachment_gen: u64,
     pub(crate) revoked_tx: watch::Sender<bool>,
+    pub(crate) reverse_exports: BTreeMap<String, reverse_export::ActiveReverseExport>,
 }
 
 impl LeaseEntry {
@@ -114,6 +119,7 @@ pub(crate) struct RemoteAccessState {
     pub(crate) service_pid: Option<Pid>,
     pub(crate) next_bootstrap_id: u64,
     pub(crate) next_lease_id: u64,
+    pub(crate) next_reverse_export_gen: u64,
     pub(crate) bootstraps: BTreeMap<String, BootstrapEntry>,
     pub(crate) leases: BTreeMap<String, LeaseEntry>,
     pub(crate) revocation_hook: Option<Arc<dyn RemoteTransportRevocationHook>>,
@@ -183,6 +189,7 @@ impl RemoteAccessService {
                 service_pid: None,
                 next_bootstrap_id: 1,
                 next_lease_id: 1,
+                next_reverse_export_gen: 0,
                 bootstraps: BTreeMap::new(),
                 leases: BTreeMap::new(),
                 revocation_hook: None,
@@ -292,6 +299,7 @@ impl RemoteAccessService {
             lease.expires_at_instant = now + lease.ttl;
             lease.expires_at_utc =
                 now_utc + chrono::Duration::from_std(lease.ttl).unwrap_or_default();
+            reverse_export::clear_lease_reverse_exports(lease);
         }
     }
 
@@ -410,6 +418,7 @@ impl RemoteAccessService {
                 if lease.peer_id == peer_id && lease.status.is_reattachable() {
                     lease.status = RemoteLeaseStatus::Revoked;
                     let _ = lease.revoked_tx.send_replace(true);
+                    reverse_export::clear_lease_reverse_exports(lease);
                     revoked_leases.push(lease_id.clone());
                     pids_to_kill.push(lease.entry_pid);
                     lease_guards.push((
@@ -485,6 +494,7 @@ impl RemoteAccessService {
             }
             lease.status = RemoteLeaseStatus::Revoked;
             let _ = lease.revoked_tx.send_replace(true);
+            reverse_export::clear_lease_reverse_exports(lease);
             (
                 lease.peer_id.clone(),
                 lease.entry_pid,
@@ -530,6 +540,7 @@ impl RemoteAccessService {
                 if lease.is_expired_at(now) {
                     lease.status = RemoteLeaseStatus::Expired;
                     let _ = lease.revoked_tx.send_replace(true);
+                    reverse_export::clear_lease_reverse_exports(lease);
                     due.push((
                         lease.peer_id.clone(),
                         lease_id.clone(),
@@ -799,6 +810,7 @@ impl RemoteAccessService {
                             commit_gate,
                             attachment_gen: 0,
                             revoked_tx,
+                            reverse_exports: BTreeMap::new(),
                         },
                     );
                     false
@@ -899,9 +911,10 @@ impl RemoteAccessService {
                 }
             };
             let lease_guard = if let Some(lease_id) = lease_id
-                && let Some(lease) = state.leases.remove(&lease_id)
+                && let Some(mut lease) = state.leases.remove(&lease_id)
             {
                 let _ = lease.revoked_tx.send_replace(true);
+                reverse_export::clear_lease_reverse_exports(&mut lease);
                 Some((lease.commit_gate, lease.submitted_work))
             } else {
                 None

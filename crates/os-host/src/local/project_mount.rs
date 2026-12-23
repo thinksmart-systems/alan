@@ -193,14 +193,10 @@ impl ProjectOperations {
         })();
         LocalResponse {
             operation_id: Some(operation_id),
-            boot_id: boot,
             grant: result.as_ref().ok().map(|m| m.grant.clone()),
             host_path: result.as_ref().ok().map(|m| m.host_path.clone()),
-            session: None,
-            root_trust_posture: None,
-            pair_token: None,
-            revocation: None,
             error: result.err().map(|e: anyhow::Error| e.to_string()),
+            ..LocalResponse::empty(boot)
         }
     }
 }

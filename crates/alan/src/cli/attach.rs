@@ -8,12 +8,49 @@
 use std::path::{Path, PathBuf};
 
 use alan_os_host::HostEndpointPaths;
+use alan_os_host::remote_iroh::{ReverseExportAccess, validate_export_name};
 #[cfg(any(feature = "tui", test))]
 use alan_os_host::{AttachedNamespace, LocalAttachment};
 #[cfg(any(feature = "tui", test))]
 use alan_shell::Shell;
 use anyhow::{Context, Result};
 use clap::Args;
+
+/// Parsed `--export <name>=<local-dir>[:ro|:rw]` specification for `alan attach --remote`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReverseExportSpec {
+    pub name: String,
+    pub local_dir: PathBuf,
+    pub access: ReverseExportAccess,
+}
+
+/// Parse one `--export <name>=<local-dir>[:ro|:rw]` argument.
+///
+/// Defaults to fail-closed read-only (`:ro`) when no access suffix is specified.
+pub fn parse_reverse_export_spec(raw: &str) -> Result<ReverseExportSpec> {
+    let (raw_name, raw_target) = raw.split_once('=').with_context(|| {
+        format!("invalid `--export` value `{raw}`: expected `<name>=<local-dir>[:ro|:rw]`")
+    })?;
+    let name = validate_export_name(raw_name)
+        .map_err(|_| anyhow::anyhow!("invalid `--export` mount name `{raw_name}` in `{raw}`"))?;
+    let (raw_path, access) = if let Some(path) = raw_target.strip_suffix(":ro") {
+        (path, ReverseExportAccess::ReadOnly)
+    } else if let Some(path) = raw_target.strip_suffix(":rw") {
+        (path, ReverseExportAccess::ReadWrite)
+    } else {
+        (raw_target, ReverseExportAccess::ReadOnly)
+    };
+    let trimmed_path = raw_path.trim();
+    anyhow::ensure!(
+        !trimmed_path.is_empty(),
+        "invalid `--export` value `{raw}`: local directory path must not be empty"
+    );
+    Ok(ReverseExportSpec {
+        name,
+        local_dir: PathBuf::from(trimmed_path),
+        access,
+    })
+}
 
 /// Arguments for `alan attach`.
 #[derive(Args, Debug, Clone)]
@@ -42,6 +79,9 @@ pub struct AttachArgs {
     /// Custom self-hosted `iroh-relay` URLs for `--remote` (repeatable).
     #[arg(long = "relay", value_name = "URL", requires = "remote")]
     pub relays: Vec<String>,
+    /// Explicitly reverse-export a local directory into `/mnt/term/<name>` on the remote lease (`<name>=<dir>[:ro|:rw]`, repeatable).
+    #[arg(long = "export", value_name = "NAME=DIR[:ro|:rw]", requires = "remote")]
+    pub exports: Vec<String>,
 }
 
 /// Validate and normalize an in-namespace `--agent` target path.
@@ -143,6 +183,19 @@ pub async fn run(args: AttachArgs) -> Result<()> {
     {
         let agent_path = validate_agent_path(&args.agent)?;
         if let Some(peer) = args.remote.as_deref() {
+            let export_specs: Vec<ReverseExportSpec> = args
+                .exports
+                .iter()
+                .map(|raw| parse_reverse_export_spec(raw))
+                .collect::<Result<Vec<_>>>()?;
+            for spec in &export_specs {
+                anyhow::ensure!(
+                    spec.local_dir.is_dir(),
+                    "`--export {}={}` path is not an existing directory",
+                    spec.name,
+                    spec.local_dir.display()
+                );
+            }
             let store = alan_os_host::remote_iroh::RemoteHostStore::detect()?;
             let relay_cfg = super::remote::resolve_relay_config(&store, args.relays)?;
             let attached = alan_os_host::remote_iroh::IrohRemoteClient::connect_peer(
@@ -153,15 +206,38 @@ pub async fn run(args: AttachArgs) -> Result<()> {
                 std::time::Duration::from_secs(15),
             )
             .await?;
+            let mut export_handles = Vec::with_capacity(export_specs.len());
+            for spec in &export_specs {
+                match attached
+                    .export_dir(&spec.name, &spec.local_dir, spec.access)
+                    .await
+                {
+                    Ok(handle) => export_handles.push(handle),
+                    Err(error) => {
+                        for handle in export_handles {
+                            handle.close().await;
+                        }
+                        attached.disconnect().await;
+                        return Err(error);
+                    }
+                }
+            }
             let shell = Shell::new(attached.root.clone());
-            shell.ls(&agent_path).await.map_err(|code| {
-                anyhow::anyhow!(
-                    "target remote agent `{agent_path}` on `{}` is unavailable: {code:?}",
-                    attached.device_label
-                )
-            })?;
+            if let Err(code) = shell.ls(&agent_path).await {
+                let device_label = attached.device_label.clone();
+                for handle in export_handles {
+                    handle.close().await;
+                }
+                attached.disconnect().await;
+                anyhow::bail!(
+                    "target remote agent `{agent_path}` on `{device_label}` is unavailable: {code:?}"
+                );
+            }
             let config = alan_tui::FileBackedRunConfig::new(attached.root.clone(), agent_path);
             let run_result = alan_tui::run_file_backed(config).await;
+            for handle in export_handles {
+                handle.close().await;
+            }
             attached.disconnect().await;
             return run_result;
         }
@@ -328,5 +404,63 @@ mod tests {
         assert!(!args.json);
 
         assert!(Cli::try_parse_from(["alan", "attach", "--json"]).is_err());
+    }
+
+    #[test]
+    fn parse_reverse_export_spec_defaults_to_ro_and_validates_syntax() {
+        let ro_default = parse_reverse_export_spec("docs=/tmp/docs").unwrap();
+        assert_eq!(ro_default.name, "docs");
+        assert_eq!(ro_default.local_dir, PathBuf::from("/tmp/docs"));
+        assert_eq!(ro_default.access, ReverseExportAccess::ReadOnly);
+
+        let ro_explicit = parse_reverse_export_spec("docs=/tmp/docs:ro").unwrap();
+        assert_eq!(ro_explicit.access, ReverseExportAccess::ReadOnly);
+        assert_eq!(ro_explicit.local_dir, PathBuf::from("/tmp/docs"));
+
+        let rw_explicit = parse_reverse_export_spec("scratch=/tmp/scratch:rw").unwrap();
+        assert_eq!(rw_explicit.access, ReverseExportAccess::ReadWrite);
+        assert_eq!(rw_explicit.local_dir, PathBuf::from("/tmp/scratch"));
+
+        for invalid in [
+            "missing-equals",
+            "=/tmp/x",
+            "../escape=/tmp/x",
+            "a/b=/tmp/x",
+            "docs=",
+            "docs=:ro",
+        ] {
+            assert!(
+                parse_reverse_export_spec(invalid).is_err(),
+                "expected `{invalid}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn attach_remote_export_flags_require_remote_and_are_repeatable() {
+        use crate::cli::dispatch::{Cli, Commands};
+        use clap::Parser;
+
+        assert!(Cli::try_parse_from(["alan", "attach", "--export", "docs=/tmp"]).is_err());
+
+        let parsed = Cli::try_parse_from([
+            "alan",
+            "attach",
+            "--remote",
+            "studio",
+            "--export",
+            "docs=/tmp/docs:ro",
+            "--export",
+            "scratch=/tmp/scratch:rw",
+        ])
+        .unwrap();
+        let Some(Commands::Attach(args)) = parsed.command else {
+            panic!("expected attach subcommand");
+        };
+        assert_eq!(args.remote.as_deref(), Some("studio"));
+        assert_eq!(
+            args.exports,
+            vec!["docs=/tmp/docs:ro", "scratch=/tmp/scratch:rw"]
+        );
     }
 }

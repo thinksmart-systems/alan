@@ -15,7 +15,7 @@ use std::task::Poll;
 
 use async_trait::async_trait;
 use tokio::io::{AsyncBufRead, AsyncWrite};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::wire::{
@@ -43,6 +43,7 @@ impl Drop for PendingResponseGuard {
 
 struct ConnectionWriteGuard {
     closed: Arc<AtomicBool>,
+    closed_tx: Arc<watch::Sender<bool>>,
     pending: PendingResponses,
     completed: bool,
 }
@@ -50,13 +51,18 @@ struct ConnectionWriteGuard {
 impl Drop for ConnectionWriteGuard {
     fn drop(&mut self) {
         if !self.completed {
-            close_imported_connection(&self.closed, &self.pending);
+            close_imported_connection(&self.closed, &self.closed_tx, &self.pending);
         }
     }
 }
 
-fn close_imported_connection(closed: &AtomicBool, pending: &PendingResponses) {
+fn close_imported_connection(
+    closed: &AtomicBool,
+    closed_tx: &watch::Sender<bool>,
+    pending: &PendingResponses,
+) {
     closed.store(true, Ordering::Release);
+    let _ = closed_tx.send_replace(true);
     for (_, waiter) in pending
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -456,6 +462,7 @@ pub struct ImportedFileServer<R, W> {
     pending: PendingResponses,
     next_tag: AtomicU64,
     closed: Arc<AtomicBool>,
+    closed_tx: Arc<watch::Sender<bool>>,
     reader_task: JoinHandle<()>,
     reader: PhantomData<fn() -> R>,
 }
@@ -468,19 +475,41 @@ where
     pub fn new(reader: R, writer: W) -> Self {
         let pending = Arc::new(StdMutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
+        let (closed_tx, _closed_rx) = watch::channel(false);
+        let closed_tx = Arc::new(closed_tx);
         let reader_task = tokio::spawn(route_imported_responses(
             reader,
             Arc::clone(&pending),
             Arc::clone(&closed),
+            Arc::clone(&closed_tx),
         ));
         Self {
             writer: Mutex::new(writer),
             pending,
             next_tag: AtomicU64::new(1),
             closed,
+            closed_tx,
             reader_task,
             reader: PhantomData,
         }
+    }
+
+    /// Resolves as soon as the underlying imported `aP` stream closes.
+    pub async fn closed(&self) {
+        let mut rx = self.closed_tx.subscribe();
+        if *rx.borrow() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() {
+                return;
+            }
+        }
+    }
+
+    /// Returns `true` if the underlying imported `aP` stream has closed.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
     async fn remote_call(&self, request: Request) -> Result<Response, ErrorCode> {
@@ -506,6 +535,7 @@ where
             } else {
                 let mut guard = ConnectionWriteGuard {
                     closed: Arc::clone(&self.closed),
+                    closed_tx: Arc::clone(&self.closed_tx),
                     pending: Arc::clone(&self.pending),
                     completed: false,
                 };
@@ -531,6 +561,7 @@ async fn route_imported_responses<R>(
     mut reader: R,
     pending: PendingResponses,
     closed: Arc<AtomicBool>,
+    closed_tx: Arc<watch::Sender<bool>>,
 ) where
     R: AsyncBufRead + Unpin,
 {
@@ -544,7 +575,7 @@ async fn route_imported_responses<R>(
         }
     }
 
-    close_imported_connection(&closed, &pending);
+    close_imported_connection(&closed, &closed_tx, &pending);
 }
 
 #[async_trait]
