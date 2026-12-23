@@ -388,7 +388,7 @@ async fn optional_host_projection_enforces_two_layer_secret_guard_and_read_only_
     assert!(repo_entries.contains(&"private.key".to_string()));
     assert!(repo_entries.contains(&"gcp-credentials.json".to_string()));
 
-    for (fid_id, secret_name) in [
+    for (fid_id, filename) in [
         (20, ".env"),
         (21, "private.key"),
         (22, "gcp-credentials.json"),
@@ -402,7 +402,7 @@ async fn optional_host_projection_enforces_two_layer_secret_guard_and_read_only_
                     "mnt".into(),
                     "workstation".into(),
                     "repo".into(),
-                    secret_name.into(),
+                    filename.into(),
                 ],
             })
             .await
@@ -415,7 +415,7 @@ async fn optional_host_projection_enforces_two_layer_secret_guard_and_read_only_
                 })
                 .await,
             Err(ErrorCode::SecretRedacted),
-            "Layer 2 file `{secret_name}` must fail with SecretRedacted across VM aP boundary"
+            "Layer 2 file `{filename}` must fail with SecretRedacted across VM aP boundary"
         );
         vm_ap.call(Request::Clunk { fid }).await.unwrap();
     }
