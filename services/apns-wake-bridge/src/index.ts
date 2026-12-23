@@ -36,6 +36,8 @@ export interface WakeBridgeEnv {
   APNS_BUNDLE_ID: string;
   /** Bridge-owned HMAC-SHA256 secret binding each `wake_secret` capability token to a specific `apns_token`. */
   WAKE_BRIDGE_HMAC_SECRET: string;
+  /** App-registration bearer secret required by `POST /v1/register` to mint a device-bound `wake_secret`. */
+  WAKE_BRIDGE_REGISTER_SECRET?: string;
   WAKE_RATE_LIMIT_MAX_PER_WINDOW?: string;
   WAKE_RATE_LIMIT_WINDOW_SECS?: string;
 }
@@ -254,6 +256,21 @@ function jsonResponse(body: Record<string, unknown>, status: number, extraHeader
   });
 }
 
+async function timingSafeEqualStrings(a: string, b: string): Promise<boolean> {
+  const enc = new TextEncoder();
+  const [da, db] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(a)),
+    crypto.subtle.digest("SHA-256", enc.encode(b)),
+  ]);
+  const ba = new Uint8Array(da);
+  const bb = new Uint8Array(db);
+  let diff = 0;
+  for (let i = 0; i < ba.length; i += 1) {
+    diff |= ba[i] ^ bb[i];
+  }
+  return diff === 0;
+}
+
 export function createWorker(deps: WorkerDeps = {}) {
   const fetchImpl = deps.fetchImpl ?? fetch;
   const now = deps.now ?? (() => Date.now());
@@ -265,6 +282,58 @@ export function createWorker(deps: WorkerDeps = {}) {
 
       if (request.method === "GET" && url.pathname === "/healthz") {
         return jsonResponse({ ok: true, stateless: true }, 200);
+      }
+
+      if (request.method === "POST" && url.pathname === "/v1/register") {
+        if (
+          !env.WAKE_BRIDGE_HMAC_SECRET ||
+          env.WAKE_BRIDGE_HMAC_SECRET.length < 32 ||
+          !env.WAKE_BRIDGE_REGISTER_SECRET ||
+          env.WAKE_BRIDGE_REGISTER_SECRET.length < 32
+        ) {
+          return jsonResponse({ error: "bridge_misconfigured" }, 500);
+        }
+        const supplied = extractWakeSecret(request);
+        if (!supplied || !(await timingSafeEqualStrings(supplied, env.WAKE_BRIDGE_REGISTER_SECRET))) {
+          return jsonResponse({ error: "unauthorized" }, 401);
+        }
+        const rawBytes = new Uint8Array(await request.arrayBuffer());
+        if (rawBytes.byteLength === 0 || rawBytes.byteLength > MAX_REQUEST_BYTES) {
+          return jsonResponse({ error: "payload_too_large_or_empty" }, 413);
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(new TextDecoder().decode(rawBytes));
+        } catch {
+          return jsonResponse({ error: "invalid_json" }, 400);
+        }
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+          return jsonResponse({ error: "request body must be a JSON object" }, 400);
+        }
+        const obj = parsed as Record<string, unknown>;
+        const keys = Object.keys(obj);
+        if (keys.length !== 1 || keys[0] !== "apns_token") {
+          return jsonResponse({ error: "register accepts only { apns_token }" }, 400);
+        }
+        const apnsToken = obj.apns_token;
+        if (typeof apnsToken !== "string" || !APNS_TOKEN_RE.test(apnsToken)) {
+          return jsonResponse({ error: "invalid apns_token" }, 400);
+        }
+        const limit = await rateLimiter.check(
+          `reg:${apnsToken.toLowerCase()}`,
+          DEFAULT_RATE_LIMIT_MAX,
+          DEFAULT_RATE_LIMIT_WINDOW_SECS * 1000,
+          now(),
+        );
+        if (!limit.allowed) {
+          return jsonResponse(
+            { error: "rate_limited" },
+            429,
+            { "retry-after": String(limit.retryAfterSecs) },
+          );
+        }
+        const wakeSecret = await mintWakeCapabilityToken(apnsToken, env.WAKE_BRIDGE_HMAC_SECRET);
+        return jsonResponse({ wake_secret: wakeSecret }, 200);
       }
 
       if (request.method !== "POST" || url.pathname !== "/v1/wake") {

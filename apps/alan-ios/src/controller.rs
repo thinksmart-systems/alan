@@ -42,6 +42,7 @@ pub enum UiAction {
         agent_path: String,
     },
     SelectCaptureTarget(String),
+    UpdateCaptureDraft(String),
     CaptureVoice,
     SubmitCapture,
 }
@@ -171,10 +172,25 @@ impl AlanIosController {
         let token = PairingToken::parse(raw_token)?;
         let device_key = self.platform.load_or_create_device_key()?;
         let apns_token = self.platform.register_apns_token()?;
+        let wake_secret = match apns_token.as_deref() {
+            Some(apns) => {
+                let bridge_url = self
+                    .wake_bridge_url
+                    .as_deref()
+                    .unwrap_or("https://wake.alan.thinksmart.systems/v1/wake");
+                Some(
+                    self.connector
+                        .provision_wake_secret(apns, bridge_url)
+                        .await?,
+                )
+            }
+            None => None,
+        };
         let request = MobilePairRequest::for_owner_mobile(
             token.one_time_secret.clone(),
             self.device_label.clone(),
             apns_token,
+            wake_secret,
             self.wake_bridge_url.clone(),
         )?;
         let paired = self.connector.pair(device_key, &token, request).await?;
@@ -504,6 +520,10 @@ impl AlanIosController {
             }
             UiAction::SelectCaptureTarget(agent_path) => {
                 self.set_selected_capture_agent(Some(agent_path));
+                Ok(())
+            }
+            UiAction::UpdateCaptureDraft(draft) => {
+                self.set_capture_draft(draft);
                 Ok(())
             }
             UiAction::CaptureVoice => self.dictate_quick_capture().map(|_| ()),

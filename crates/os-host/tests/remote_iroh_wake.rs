@@ -525,6 +525,9 @@ async fn host_wake_observer_dispatches_blocking_yield_and_proposal_from_agent_na
         .expect("write proposal status");
 
     let transport = Arc::new(MockWakeTransport::default());
+    // Use a non-zero peer_cooldown (80ms) so the second event discovered in the
+    // same poll is initially suppressed by cooldown and must be retried on a
+    // subsequent poll once the cooldown elapses.
     let dispatcher = Arc::new(HostWakeDispatcher::with_transport(
         host_node_id,
         store,
@@ -532,7 +535,7 @@ async fn host_wake_observer_dispatches_blocking_yield_and_proposal_from_agent_na
             enabled: true,
             default_bridge_url: "https://wake.example.com/v1/wake".to_string(),
             debounce_window: Duration::from_secs(30),
-            peer_cooldown: Duration::from_millis(0),
+            peer_cooldown: Duration::from_millis(80),
             request_timeout: Duration::from_secs(5),
             apns_environment: None,
         },

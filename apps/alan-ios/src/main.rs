@@ -38,7 +38,21 @@ fn main() -> std::process::ExitCode {
     )
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "ios")]
+fn main() -> std::process::ExitCode {
+    use nsh_platform_ios as platform;
+
+    init_tracing();
+    tracing::info!(app_id = alan_ios::APP_ID, "launching alan-ios on iOS UIKit");
+    platform::run_app(
+        platform::AppSource::Rust(
+            platform::Root::of::<alan_ios::AlanIosApp>().app_id(alan_ios::APP_ID),
+        ),
+        platform::AppOptions::default(),
+    )
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 fn main() -> std::process::ExitCode {
     init_tracing();
     tracing::info!(app_id = alan_ios::APP_ID, "alan-ios runtime initialized");

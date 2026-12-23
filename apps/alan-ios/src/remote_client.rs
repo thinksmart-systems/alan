@@ -16,7 +16,6 @@ use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use iroh::endpoint::{Connection, VarInt, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr};
-use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -95,21 +94,34 @@ impl fmt::Debug for MobilePairRequest {
 }
 
 impl MobilePairRequest {
-    /// Build a validated `owner_mobile` pairing request with a fresh random `wake_secret`.
+    /// Build a validated `owner_mobile` pairing request carrying a bridge-provisioned
+    /// device-bound `wake_secret` capability (`wk1.<nonce>.<hmac>`).
     pub fn for_owner_mobile(
         secret: String,
         device_label: String,
         apns_token: Option<String>,
+        wake_secret: Option<String>,
         wake_bridge_url: Option<String>,
     ) -> Result<Self> {
         let validated_token = match apns_token {
             Some(token) => Some(validate_apns_token(&token)?),
             None => None,
         };
-        let wake_secret = if validated_token.is_some() {
-            Some(generate_wake_secret())
-        } else {
-            None
+        let validated_secret = match (validated_token.is_some(), wake_secret) {
+            (true, Some(secret)) => {
+                let trimmed = secret.trim();
+                ensure!(
+                    trimmed.starts_with("wk1.") && trimmed.len() >= 32,
+                    "wake_secret must be a bridge-provisioned wk1 capability token"
+                );
+                Some(trimmed.to_string())
+            }
+            (true, None) => {
+                anyhow::bail!(
+                    "owner_mobile pairing with apns_token requires a bridge-provisioned wake_secret"
+                );
+            }
+            (false, _) => None,
         };
         Ok(Self {
             secret,
@@ -118,17 +130,10 @@ impl MobilePairRequest {
             direct_addrs: Vec::new(),
             role: PeerRole::OwnerMobile,
             apns_token: validated_token,
-            wake_secret,
+            wake_secret: validated_secret,
             wake_bridge_url,
         })
     }
-}
-
-/// Generate a cryptographically random 64-character hex per-pair wake secret.
-pub fn generate_wake_secret() -> String {
-    let mut bytes = [0u8; 32];
-    rand::rng().fill(&mut bytes);
-    hex::encode(bytes)
 }
 
 /// Wire response returned by the Mac host on `alan/pair/1`.
@@ -332,6 +337,14 @@ pub trait RemoteNamespaceConnector: Send + Sync {
         request: MobilePairRequest,
     ) -> Result<PairedHost>;
 
+    /// Provision a device-bound `wk1.<nonce>.<hmac>` wake capability token from the
+    /// stateless APNs wake bridge (`POST /v1/register`) for `apns_token`.
+    async fn provision_wake_secret(
+        &self,
+        apns_token: &str,
+        wake_bridge_url: &str,
+    ) -> Result<String>;
+
     /// Connect to a paired host over `alan/ap/1`, either bootstrapping a fresh lease
     /// or reattaching an existing `lease_id` via `/leases/<id>/pid`.
     async fn attach(
@@ -372,6 +385,50 @@ struct HandoffReceiptPayload {
 
 #[async_trait]
 impl RemoteNamespaceConnector for IrohApConnector {
+    async fn provision_wake_secret(
+        &self,
+        apns_token: &str,
+        wake_bridge_url: &str,
+    ) -> Result<String> {
+        #[derive(Deserialize)]
+        struct RegisterResponse {
+            wake_secret: String,
+        }
+
+        let register_secret = std::env::var("ALAN_WAKE_REGISTER_SECRET")
+            .context("ALAN_WAKE_REGISTER_SECRET is required to register an APNs wake capability")?;
+        let register_url = if let Some(base) = wake_bridge_url.strip_suffix("/v1/wake") {
+            format!("{base}/v1/register")
+        } else {
+            format!("{}/v1/register", wake_bridge_url.trim_end_matches('/'))
+        };
+        let client = reqwest::Client::builder()
+            .timeout(self.timeout)
+            .build()
+            .context("build HTTP client for wake bridge registration")?;
+        let resp = client
+            .post(&register_url)
+            .bearer_auth(register_secret.trim())
+            .json(&serde_json::json!({ "apns_token": apns_token }))
+            .send()
+            .await
+            .context("contact stateless APNs wake bridge /v1/register")?;
+        ensure!(
+            resp.status().is_success(),
+            "wake bridge /v1/register rejected registration with HTTP {}",
+            resp.status().as_u16()
+        );
+        let body: RegisterResponse = resp
+            .json()
+            .await
+            .context("parse wake bridge /v1/register JSON response")?;
+        ensure!(
+            body.wake_secret.starts_with("wk1.") && body.wake_secret.len() >= 32,
+            "wake bridge returned malformed wake_secret"
+        );
+        Ok(body.wake_secret)
+    }
+
     async fn pair(
         &self,
         device_key_seed: [u8; 32],

@@ -188,6 +188,14 @@ impl InMemoryRemoteFixture {
 
 #[async_trait]
 impl RemoteNamespaceConnector for InMemoryRemoteFixture {
+    async fn provision_wake_secret(
+        &self,
+        _apns_token: &str,
+        _wake_bridge_url: &str,
+    ) -> Result<String> {
+        Ok("wk1.fixturenonce123456.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string())
+    }
+
     async fn pair(
         &self,
         _device_key_seed: [u8; 32],
@@ -635,12 +643,22 @@ async fn controller_ui_action_dispatch_drives_pairing_yields_and_capture() {
     assert_eq!(paired_state.snapshot.yields.len(), 1);
     assert!(!paired_state.snapshot.workstreams.is_empty());
 
-    // Quick capture voice + submit through UiAction updates draft and dispatches.
+    // Editable draft via UiAction::UpdateCaptureDraft + voice + submit works end-to-end.
+    let typed_state = controller
+        .handle_action(crate::controller::UiAction::UpdateCaptureDraft(
+            "Typed task: ".to_string(),
+        ))
+        .await;
+    assert_eq!(typed_state.capture_draft, "Typed task: ");
+
     let voice_state = controller
         .handle_action(crate::controller::UiAction::CaptureVoice)
         .await;
     assert_eq!(voice_state.active_tab, MobileTab::Capture);
-    assert_eq!(voice_state.capture_draft, "Check mobile wake bridge");
+    assert_eq!(
+        voice_state.capture_draft,
+        "Typed task:  Check mobile wake bridge"
+    );
 
     let submitted_state = controller
         .handle_action(crate::controller::UiAction::SubmitCapture)

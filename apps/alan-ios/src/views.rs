@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use nsh_core::element::input;
 use nsh_core::prelude::*;
 
 use crate::ap_model::{CaptureTarget, MobileSnapshot, WorkstreamSummary, YieldCard};
@@ -289,6 +290,7 @@ pub fn capture_view(
         );
     }
 
+    let draft_cb = Arc::clone(on_action);
     let voice_cb = Arc::clone(on_action);
     let submit_cb = Arc::clone(on_action);
 
@@ -299,19 +301,19 @@ pub fn capture_view(
         .child(text("Quick Capture").text_color(rgb(0xF8FAFC)))
         .child(target_row)
         .child(
-            vstack()
+            input()
+                .placeholder("Dictate or type a task…")
+                .value(draft.to_string())
+                .on_change(move |next: &str| {
+                    draft_cb(UiAction::UpdateCaptureDraft(next.to_owned()));
+                })
                 .w_full()
-                .p(px(12.0))
+                .h(px(44.0))
+                .px(px(12.0))
                 .bg(rgb(0x1B1F27))
-                .rounded(px(10.0))
-                .child(
-                    text(if draft.is_empty() {
-                        "Dictate or type a task…".to_string()
-                    } else {
-                        draft.to_string()
-                    })
-                    .text_color(rgb(0xE2E8F0)),
-                ),
+                .border_1()
+                .border_color(rgb(0x272B33))
+                .rounded(px(10.0)),
         )
         .child(
             hstack()

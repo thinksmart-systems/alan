@@ -315,4 +315,68 @@ describe("alan-apns-wake-bridge stateless Cloudflare Worker", () => {
     }
     assert.equal(upstreamCalls, 0);
   });
+
+  it("provisions device-bound wake_secret via POST /v1/register that is accepted by POST /v1/wake", async () => {
+    const { privateKeyPem } = await generateTestKeyPair();
+    const registerSecret = "reg_secret_0123456789abcdef0123456789abcdef";
+    const worker = createWorker({
+      fetchImpl: async () => new Response(null, { status: 200 }),
+    });
+    const env: WakeBridgeEnv = {
+      APNS_TEAM_ID: "TEAM123456",
+      APNS_KEY_ID: "KEY1234567",
+      APNS_PRIVATE_KEY_P8: privateKeyPem,
+      APNS_BUNDLE_ID: "systems.thinksmart.alan.ios",
+      WAKE_BRIDGE_HMAC_SECRET: BRIDGE_HMAC_SECRET,
+      WAKE_BRIDGE_REGISTER_SECRET: registerSecret,
+    };
+
+    // Unauthenticated register fails closed with 401.
+    const unauth = await worker.fetch(
+      new Request("https://wake.example.com/v1/register", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer wrong_register_secret_0123456789abcdef",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ apns_token: VALID_APNS_TOKEN }),
+      }),
+      env,
+    );
+    assert.equal(unauth.status, 401);
+
+    // Authorized register returns a wk1.<nonce>.<hmac> capability accepted by /v1/wake.
+    const regResp = await worker.fetch(
+      new Request("https://wake.example.com/v1/register", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${registerSecret}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ apns_token: VALID_APNS_TOKEN }),
+      }),
+      env,
+    );
+    assert.equal(regResp.status, 200);
+    const { wake_secret: wakeSecret } = (await regResp.json()) as { wake_secret: string };
+    assert.ok(wakeSecret.startsWith("wk1."));
+
+    const wakeResp = await worker.fetch(
+      new Request("https://wake.example.com/v1/wake", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${wakeSecret}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          apns_token: VALID_APNS_TOKEN,
+          peer_id: VALID_PEER_ID,
+          request_id: "req_reg_1",
+          kind: "yield",
+        }),
+      }),
+      env,
+    );
+    assert.equal(wakeResp.status, 202);
+  });
 });

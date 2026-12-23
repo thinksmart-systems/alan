@@ -529,18 +529,28 @@ async fn scan_agent_subdir(
         }
         let key = (agent_id.to_string(), kind, item_id.to_string());
         active_now.insert(key.clone());
-        if seen.insert(key) {
+        if !seen.contains(&key) {
             let res = match kind {
                 WakeTriggerKind::Yield => dispatcher.dispatch_blocking_yield(item_id).await,
                 WakeTriggerKind::Proposal => dispatcher.dispatch_proposal(item_id).await,
             };
-            if let Err(error) = res {
-                tracing::debug!(
-                    %error,
-                    agent_id = %agent_id,
-                    item_id = %item_id,
-                    "host wake observer skipped non-dispatchable event"
-                );
+            match res {
+                Ok(outcome) => {
+                    // Only mark as delivered when no target was suppressed by cooldown
+                    // or failed transiently; otherwise leave unseen so subsequent polls
+                    // retry once the cooldown expires or the bridge recovers.
+                    if outcome.debounced == 0 && outcome.failed == 0 {
+                        seen.insert(key);
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        %error,
+                        agent_id = %agent_id,
+                        item_id = %item_id,
+                        "host wake observer skipped non-dispatchable event"
+                    );
+                }
             }
         }
     }
