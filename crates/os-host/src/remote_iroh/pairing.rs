@@ -156,6 +156,34 @@ impl PairingToken {
         }
         Ok(out)
     }
+
+    /// Render the pairing token QR matrix as `(module_size, svg_path)` using
+    /// run-length encoded horizontal rectangles (`M{x} {y}h{run}v1h-{run}z`) in
+    /// unit module coordinates (`0..module_size`), suitable for vector canvas rendering.
+    pub fn render_qr_svg_path(&self) -> Result<(usize, String)> {
+        let encoded = self.encode();
+        let code = QrCode::new(encoded.as_bytes())
+            .map_err(|error| anyhow::anyhow!("encode pairing token as QR code: {error:?}"))?;
+        let width = code.width();
+        let colors = code.to_colors();
+        let mut svg = String::new();
+        for y in 0..width {
+            let mut x = 0;
+            while x < width {
+                if colors[y * width + x] == qrcode::Color::Dark {
+                    let start = x;
+                    while x < width && colors[y * width + x] == qrcode::Color::Dark {
+                        x += 1;
+                    }
+                    let run = x - start;
+                    svg.push_str(&format!("M{start} {y}h{run}v1h-{run}z"));
+                } else {
+                    x += 1;
+                }
+            }
+        }
+        Ok((width, svg))
+    }
 }
 
 /// Optional mobile pairing credentials sent by `alan-ios` over encrypted `alan/pair/1`.

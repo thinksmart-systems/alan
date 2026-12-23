@@ -17,6 +17,8 @@ pub enum SleepAssertionStatus {
     UnsupportedPlatform,
 }
 
+#[cfg(not(target_os = "macos"))]
+use std::sync::Mutex;
 #[cfg(target_os = "macos")]
 use std::sync::{Arc, Mutex};
 #[cfg(target_os = "macos")]
@@ -35,11 +37,11 @@ struct MacSleepState {
 /// transitions so plugging into AC acquires the assertion and unplugging releases it.
 pub struct SleepAssertionGuard {
     #[cfg(not(target_os = "macos"))]
-    status: SleepAssertionStatus,
+    status: Mutex<SleepAssertionStatus>,
     #[cfg(target_os = "macos")]
     state: Arc<Mutex<MacSleepState>>,
     #[cfg(target_os = "macos")]
-    watcher: Option<tokio::task::JoinHandle<()>>,
+    watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for SleepAssertionGuard {
@@ -59,14 +61,14 @@ impl SleepAssertionGuard {
         if !enabled {
             return Self {
                 #[cfg(not(target_os = "macos"))]
-                status: SleepAssertionStatus::Disabled,
+                status: Mutex::new(SleepAssertionStatus::Disabled),
                 #[cfg(target_os = "macos")]
                 state: Arc::new(Mutex::new(MacSleepState {
                     status: SleepAssertionStatus::Disabled,
                     assertion_id: None,
                 })),
                 #[cfg(target_os = "macos")]
-                watcher: None,
+                watcher: Mutex::new(None),
             };
         }
 
@@ -92,14 +94,17 @@ impl SleepAssertionGuard {
                 })
             });
 
-            Self { state, watcher }
+            Self {
+                state,
+                watcher: Mutex::new(watcher),
+            }
         }
 
         #[cfg(not(target_os = "macos"))]
         {
             let _ = reason;
             Self {
-                status: SleepAssertionStatus::UnsupportedPlatform,
+                status: Mutex::new(SleepAssertionStatus::UnsupportedPlatform),
             }
         }
     }
@@ -116,28 +121,41 @@ impl SleepAssertionGuard {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            self.status.clone()
+            self.status
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        }
+    }
+
+    /// Immediately release any held power assertion and stop background AC polling.
+    pub fn release(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(handle) = self
+                .watcher
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+            {
+                handle.abort();
+            }
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(id) = guard.assertion_id.take() {
+                macos_iokit::release_assertion(id);
+            }
+            guard.status = SleepAssertionStatus::Disabled;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            *self.status.lock().unwrap_or_else(|p| p.into_inner()) = SleepAssertionStatus::Disabled;
         }
     }
 }
 
 impl Drop for SleepAssertionGuard {
     fn drop(&mut self) {
-        #[cfg(target_os = "macos")]
-        {
-            if let Some(handle) = self.watcher.take() {
-                handle.abort();
-            }
-            if let Some(id) = self
-                .state
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .assertion_id
-                .take()
-            {
-                macos_iokit::release_assertion(id);
-            }
-        }
+        self.release();
     }
 }
 

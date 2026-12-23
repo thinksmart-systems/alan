@@ -767,30 +767,54 @@ fn process_receipts(store: Store) -> View {
 }
 
 fn lost_banner(store: Store) -> View {
-    let reason = move || match store.with_focused(|i| i.link.clone())? {
-        Link::Lost(reason) => Some(reason),
-        _ => None,
+    let lost = move || {
+        store.with_focused(|i| match &i.link {
+            Link::Lost(reason) => Some((i.key().to_string(), reason.clone())),
+            _ => None,
+        })?
     };
     view().child(when(
-        move || reason().is_some(),
+        move || lost().is_some(),
         move || {
+            let remote = move || lost().and_then(|(key, _)| store.remote_attachment_for_boot(&key));
             card()
                 .flex_row()
                 .items_center()
                 .gap(px(12.0))
                 .p(px(12.0))
                 .child(
-                    body("Disconnected")
-                        .flex_1()
-                        .min_w(px(0.))
-                        .truncate()
-                        .tooltip(crate::desktop::hint(move || reason().unwrap_or_default())),
+                    body(move || match remote() {
+                        Some(att) => match att.lease_id() {
+                            Some(lease) => format!(
+                                "Remote host `{}` offline · lease {lease}",
+                                att.device_label
+                            ),
+                            None => format!("Remote host `{}` offline", att.device_label),
+                        },
+                        None => "Disconnected".to_string(),
+                    })
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .tooltip(crate::desktop::hint(move || {
+                        lost().map(|(_, r)| r).unwrap_or_default()
+                    })),
                 )
-                .child(button("Reattach", Tone::Plain, move || {
-                    if let Some(key) = store.focus.get_untracked() {
-                        store.reattach(&key);
-                    }
-                }))
+                .child(button(
+                    move || {
+                        if remote().is_some() {
+                            "Reconnect"
+                        } else {
+                            "Reattach"
+                        }
+                    },
+                    Tone::Plain,
+                    move || {
+                        if let Some(key) = store.focus.get_untracked() {
+                            store.reattach(&key);
+                        }
+                    },
+                ))
         },
     ))
 }

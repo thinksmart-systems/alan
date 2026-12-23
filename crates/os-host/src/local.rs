@@ -37,7 +37,7 @@ pub use endpoint::{
 };
 pub use peer_mounts::{MountPeerRequest, PEER_MOUNT_PREFIX, PeerMountRecord};
 pub use project_mount::{HostProjectMount, ProjectMountRejected};
-pub use remote::RemoteReachabilityInfo;
+pub use remote::{RemoteReachabilityInfo, RemoteReachabilityStatus};
 pub use sessions::{OpenSessionRequest, OpenedSession, SessionMountSpec};
 
 use connections::{
@@ -88,6 +88,12 @@ enum LocalRequest {
     RevokeRemotePeer {
         selector: String,
     },
+    RemoteStatus,
+    SetRemoteReachability {
+        enabled: bool,
+        #[serde(default)]
+        relays: Vec<String>,
+    },
     MountPeer(peer_mounts::MountPeerRequest),
     UnmountPeer {
         alias: String,
@@ -113,6 +119,8 @@ struct LocalResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     revocation: Option<alan_service_manager::RevocationReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_status: Option<remote::RemoteReachabilityStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     peer_mount: Option<peer_mounts::PeerMountRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     peer_mounts: Option<Vec<peer_mounts::PeerMountRecord>>,
@@ -130,6 +138,7 @@ impl LocalResponse {
             root_trust_posture: None,
             pair_token: None,
             revocation: None,
+            remote_status: None,
             peer_mount: None,
             peer_mounts: None,
             error: None,
@@ -263,14 +272,17 @@ impl AlanOsHost {
         let project_operations = Arc::new(std::sync::Mutex::new(
             project_mount::ProjectOperations::default(),
         ));
+        let remote_store_override = self.remote_store_override.clone();
+        let remote_relay_override = self.remote_relay_override.clone();
         let peer_mounts = Arc::new(peer_mounts::PeerMountManager::new(
-            self.remote_store_override.clone(),
-            self.remote_relay_override.clone(),
+            remote_store_override.clone(),
+            remote_relay_override.clone(),
         ));
         if let Some(remote_server) = &self.remote_server {
             remote_server.add_revocation_listener(Arc::clone(&peer_mounts)
                 as Arc<dyn alan_service_manager::RemoteTransportRevocationHook>);
         }
+        let remote_server = Arc::new(tokio::sync::Mutex::new(self.remote_server.take()));
         loop {
             tokio::select! {
                 _ = &mut shutdown => break,
@@ -289,7 +301,9 @@ impl AlanOsHost {
                     let boot_id = self.status.boot_id;
                     let project_operations = project_operations.clone();
                     let cow_runtime = self.cow_runtime.clone();
-                    let remote_server = self.remote_server.clone();
+                    let remote_server = Arc::clone(&remote_server);
+                    let remote_store_override = remote_store_override.clone();
+                    let remote_relay_override = remote_relay_override.clone();
                     let peer_mounts = Arc::clone(&peer_mounts);
                     connections.spawn(async move {
                         let (mut read, mut write) = stream.into_split();
@@ -431,8 +445,9 @@ impl AlanOsHost {
                                 ttl_secs,
                                 host_label,
                             } => {
+                                let current = remote_server.lock().await.clone();
                                 let response = remote::handle_issue_pair_token(
-                                    remote_server.as_ref(),
+                                    current.as_ref(),
                                     boot_id,
                                     ttl_secs,
                                     host_label,
@@ -440,13 +455,16 @@ impl AlanOsHost {
                                 write_local_response(&mut write, response).await
                             }
                             LocalRequest::RevokeRemotePeer { selector } => {
+                                let current = remote_server.lock().await.clone();
                                 let response =
                                     match peer_mounts.unmount_for_peer(&selector).await {
                                         Ok(removed_peer_id) => {
                                             let effective_selector =
                                                 removed_peer_id.as_deref().unwrap_or(&selector);
                                             remote::handle_revoke_remote_peer(
-                                                remote_server.as_ref(),
+                                                current.as_ref(),
+                                                &service_manager,
+                                                remote_store_override.as_ref(),
                                                 boot_id,
                                                 effective_selector,
                                             )
@@ -457,6 +475,29 @@ impl AlanOsHost {
                                             ..LocalResponse::empty(boot_id)
                                         },
                                     };
+                                write_local_response(&mut write, response).await
+                            }
+                            LocalRequest::RemoteStatus => {
+                                let response = remote::handle_remote_status(
+                                    &remote_server,
+                                    remote_store_override.as_ref(),
+                                    boot_id,
+                                )
+                                .await;
+                                write_local_response(&mut write, response).await
+                            }
+                            LocalRequest::SetRemoteReachability { enabled, relays } => {
+                                let response = remote::handle_set_remote_reachability(
+                                    &remote_server,
+                                    &service_manager,
+                                    &peer_mounts,
+                                    remote_store_override.as_ref(),
+                                    remote_relay_override.as_ref(),
+                                    boot_id,
+                                    enabled,
+                                    relays,
+                                )
+                                .await;
                                 write_local_response(&mut write, response).await
                             }
                             LocalRequest::MountPeer(request) => {
@@ -509,10 +550,8 @@ impl AlanOsHost {
         connections.abort_all();
         while connections.join_next().await.is_some() {}
         peer_mounts.unmount_all().await;
-        if let Some(remote_server) = self.remote_server.take()
-            && let Ok(server) = Arc::try_unwrap(remote_server)
-        {
-            server.shutdown().await;
+        if let Some(server) = remote_server.lock().await.take() {
+            server.stop().await;
         }
         let host_mount = service_manager.host_mount();
         let shutdown = match Arc::try_unwrap(service_manager) {

@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use alan_os_host::remote_iroh::{
     DEFAULT_PAIR_TTL_SECS, DEFAULT_REMOTE_CONNECT_TIMEOUT, IrohRelayConfig, IrohRemoteClient,
-    PairingToken, RemoteHostStore, default_device_label,
+    PairingToken, RemoteHostStore, SleepAssertionStatus, default_device_label,
 };
-use alan_os_host::{HostCommandPlane, MountPeerRequest};
+use alan_os_host::{HostCommandPlane, MountPeerRequest, RemoteReachabilityStatus};
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 
@@ -102,6 +102,51 @@ pub enum RemoteAction {
         #[arg(long)]
         json: bool,
     },
+    /// Report live Remote Reachability, AC sleep-guard status, and paired-peer count
+    Status {
+        /// Runtime directory of the live Alan host (defaults to canonical host)
+        #[arg(long = "runtime-dir", value_name = "PATH")]
+        runtime_dir: Option<PathBuf>,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable opt-in Remote Reachability live on the running Alan host
+    Enable {
+        /// Custom self-hosted `iroh-relay` URLs (repeatable; defaults to public Iroh relays)
+        #[arg(long = "relay", value_name = "URL")]
+        relays: Vec<String>,
+        /// Runtime directory of the live Alan host (defaults to canonical host)
+        #[arg(long = "runtime-dir", value_name = "PATH")]
+        runtime_dir: Option<PathBuf>,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disable Remote Reachability live on the running Alan host and release AC sleep guard
+    Disable {
+        /// Runtime directory of the live Alan host (defaults to canonical host)
+        #[arg(long = "runtime-dir", value_name = "PATH")]
+        runtime_dir: Option<PathBuf>,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Bridge a paired remote peer's `aP` namespace over a private local Unix socket
+    #[command(hide = true)]
+    Proxy {
+        /// Paired peer device label or Ed25519 `NodeId`
+        peer: String,
+        /// Optional existing Remote Attachment Lease ID to reattach without re-driving execution
+        #[arg(long, value_name = "LEASE_ID")]
+        lease: Option<String>,
+        /// Custom self-hosted `iroh-relay` URLs (repeatable)
+        #[arg(long = "relay", value_name = "URL")]
+        relays: Vec<String>,
+        /// Connection timeout in seconds (3..=60)
+        #[arg(long, default_value_t = 15)]
+        timeout: u64,
+    },
     /// List active directional `/mnt/peer/<name>` mounts on the live Alan host
     Mounts {
         /// Runtime directory of the live Alan host (defaults to canonical host)
@@ -164,12 +209,17 @@ pub(crate) async fn run_with_store(store: &RemoteHostStore, args: RemoteArgs) ->
                 )?;
             let encoded = token.encode();
             if json {
+                let (qr_size, qr_svg_path) = token
+                    .render_qr_svg_path()
+                    .unwrap_or_else(|_| (0, String::new()));
                 let payload = serde_json::json!({
                     "token": encoded,
                     "host_node_id": token.host_node_id,
                     "relay_hint": token.relay_hint,
                     "direct_addrs": token.direct_addrs,
                     "ttl_secs": ttl.clamp(15, 3600),
+                    "qr_size": qr_size,
+                    "qr_svg_path": qr_svg_path,
                 });
                 println!("{}", super::encode_cli_json(&payload)?);
             } else {
@@ -333,6 +383,55 @@ pub(crate) async fn run_with_store(store: &RemoteHostStore, args: RemoteArgs) ->
             }
             Ok(())
         }
+        RemoteAction::Status { runtime_dir, json } => {
+            let paths = super::attach::resolve_runtime_paths(runtime_dir.as_deref())?;
+            let (host_running, status) = match HostCommandPlane::new(paths).remote_status().await {
+                Ok(status) => (true, status),
+                Err(_) => (
+                    false,
+                    RemoteReachabilityStatus {
+                        enabled: false,
+                        node_id: store.node_id().ok().map(|id| id.to_string()),
+                        sleep_assertion: SleepAssertionStatus::Disabled,
+                        connected_peers: Vec::new(),
+                        active_lease_count: 0,
+                        paired_peer_count: store.list_peers().map_or(0, |peers| peers.len()),
+                    },
+                ),
+            };
+            print_remote_status(host_running, &status, json)?;
+            Ok(())
+        }
+        RemoteAction::Enable {
+            relays,
+            runtime_dir,
+            json,
+        } => {
+            let paths = super::attach::resolve_runtime_paths(runtime_dir.as_deref())?;
+            let status = HostCommandPlane::new(paths)
+                .set_remote_reachability(true, relays)
+                .await
+                .context(
+                    "failed to enable Remote Reachability on live host (start Alan host first)",
+                )?;
+            print_remote_status(true, &status, json)?;
+            Ok(())
+        }
+        RemoteAction::Disable { runtime_dir, json } => {
+            let paths = super::attach::resolve_runtime_paths(runtime_dir.as_deref())?;
+            let status = HostCommandPlane::new(paths)
+                .set_remote_reachability(false, Vec::new())
+                .await
+                .context("failed to disable Remote Reachability on live host")?;
+            print_remote_status(true, &status, json)?;
+            Ok(())
+        }
+        RemoteAction::Proxy {
+            peer,
+            lease,
+            relays,
+            timeout,
+        } => super::remote_proxy::run_proxy(store, peer, lease, relays, timeout).await,
         RemoteAction::Mounts { runtime_dir, json } => {
             let paths = super::attach::resolve_runtime_paths(runtime_dir.as_deref())?;
             let mounts = HostCommandPlane::new(paths).list_peer_mounts().await?;
@@ -371,6 +470,43 @@ pub(crate) fn resolve_relay_config(
     }
     let cfg = store.load_config()?;
     Ok(IrohRelayConfig::from_urls(cfg.relay_urls))
+}
+
+fn print_remote_status(
+    host_running: bool,
+    status: &RemoteReachabilityStatus,
+    json: bool,
+) -> Result<()> {
+    if json {
+        let payload = serde_json::json!({
+            "host_running": host_running,
+            "enabled": status.enabled,
+            "node_id": status.node_id,
+            "sleep_assertion": status.sleep_assertion,
+            "connected_peers": status.connected_peers,
+            "active_lease_count": status.active_lease_count,
+            "paired_peer_count": status.paired_peer_count,
+        });
+        println!("{}", super::encode_cli_json(&payload)?);
+    } else {
+        println!(
+            "Remote Reachability: {} (host={}, sleep_guard={:?}, paired={}, connected={}, leases={})",
+            if status.enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            if host_running { "running" } else { "stopped" },
+            status.sleep_assertion,
+            status.paired_peer_count,
+            status.connected_peers.len(),
+            status.active_lease_count,
+        );
+        if let Some(node_id) = &status.node_id {
+            println!("Local NodeId: {node_id}");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -579,5 +715,173 @@ mod tests {
                 action: RemoteAction::Mounts { json: true, .. }
             }))
         ));
+    }
+
+    #[tokio::test]
+    async fn live_reachability_toggle_qr_svg_and_remote_proxy_attach_end_to_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let runtime = tempfile::tempdir_in("/tmp").expect("runtime tempdir");
+        let host_store_dir = tempfile::tempdir_in("/tmp").expect("host store tempdir");
+        let client_store_dir = tempfile::tempdir_in("/tmp").expect("client store tempdir");
+        let paths = HostEndpointPaths::from_runtime_dir(runtime.path()).expect("paths");
+        let host_store =
+            RemoteHostStore::from_root(host_store_dir.path().join("remote")).expect("host store");
+        let client_store = RemoteHostStore::from_root(client_store_dir.path().join("remote"))
+            .expect("client store");
+
+        let config = HostBootConfig::ephemeral(
+            AgentProcessConfig::default(),
+            LlmClient::new(MockLlmProvider::new()),
+            ToolRegistry::new(),
+        );
+        let mut host = AlanOsHost::boot(config, paths.clone())
+            .await
+            .expect("boot host");
+        host.set_remote_client_config(host_store.clone(), IrohRelayConfig::Disabled);
+        let expected_boot = host.status().boot_id.to_string();
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            host.serve_until(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+        });
+
+        let cp = HostCommandPlane::new(paths.clone());
+        let initial = cp.remote_status().await.expect("initial remote status");
+        assert!(!initial.enabled);
+        assert_eq!(initial.paired_peer_count, 0);
+
+        let enabled = cp
+            .set_remote_reachability(true, Vec::new())
+            .await
+            .expect("enable remote reachability live");
+        assert!(enabled.enabled);
+        let host_node_id = enabled.node_id.clone().expect("host node_id");
+
+        let token = cp
+            .issue_remote_pair_token(60, Some("studio-mac".to_string()))
+            .await
+            .expect("issue pairing token");
+        assert_eq!(token.host_node_id, host_node_id);
+        let (qr_size, qr_svg) = token.render_qr_svg_path().expect("render QR SVG");
+        assert!(qr_size >= 21);
+        assert!(qr_svg.starts_with('M'));
+
+        let paired = IrohRemoteClient::pair_with_token(
+            &client_store,
+            &token,
+            "travel-air",
+            IrohRelayConfig::Disabled,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("pair client");
+        assert_eq!(paired.device_label, "studio-mac");
+
+        let after_pair = cp.remote_status().await.expect("status after pair");
+        assert_eq!(after_pair.paired_peer_count, 1);
+
+        let attached = IrohRemoteClient::connect_peer(
+            &client_store,
+            "studio-mac",
+            IrohRelayConfig::Disabled,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("connect peer over Iroh");
+
+        let (proxy_eof_tx, proxy_eof_rx) = tokio::sync::oneshot::channel::<()>();
+        let (mut writer, mut reader) = tokio::io::duplex(4096);
+        let proxy_task = tokio::spawn(async move {
+            crate::cli::remote_proxy::serve_remote_proxy(attached, &mut writer, async move {
+                let _ = proxy_eof_rx.await;
+            })
+            .await
+        });
+
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 512];
+        loop {
+            let n = reader.read(&mut chunk).await.expect("read proxy readiness");
+            assert!(n > 0, "proxy closed before remote_ready");
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.contains(&b'\n') {
+                break;
+            }
+        }
+        let ready: serde_json::Value =
+            serde_json::from_slice(&buf).expect("parse remote_ready JSON");
+        assert_eq!(ready["type"], "remote_ready");
+        assert_eq!(ready["boot_id"], expected_boot);
+        assert_eq!(ready["device_label"], "studio-mac");
+        let sock_path = PathBuf::from(ready["socket"].as_str().expect("socket"));
+
+        let mut stream = tokio::net::UnixStream::connect(&sock_path)
+            .await
+            .expect("connect proxy unix socket");
+        let req = br#"{"op":"attach_client"}"#;
+        stream.write_u32(req.len() as u32).await.expect("write len");
+        stream.write_all(req).await.expect("write handshake");
+        let (r, w) = stream.into_split();
+        let imported = std::sync::Arc::new(alan_ap::ImportedFileServer::new(
+            tokio::io::BufReader::new(r),
+            w,
+        ));
+        let shell = Shell::new(alan_ap::InProcessTransport::new(imported));
+        let entries = shell
+            .ls("/agent/root")
+            .await
+            .expect("ls /agent/root via proxy");
+        assert!(!entries.is_empty());
+        let lease_from_ns = String::from_utf8(
+            shell
+                .cat("/mnt/remote/lease_id")
+                .await
+                .expect("cat /mnt/remote/lease_id via proxy"),
+        )
+        .expect("utf8");
+        let lease_id = ready["lease_id"].as_str().expect("lease_id").to_string();
+        let entry_pid = ready["entry_pid"].as_u64().expect("entry_pid");
+        assert_eq!(lease_from_ns.trim(), lease_id);
+
+        // Disabling Remote Reachability closes QUIC (detaching the lease), leaving the
+        // remote entry lineage alive until revoked or expired.
+        let disabled = cp
+            .set_remote_reachability(false, Vec::new())
+            .await
+            .expect("disable remote reachability live");
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.sleep_assertion, SleepAssertionStatus::Disabled);
+
+        // Revoking the peer while Remote Reachability is disabled MUST still immediately
+        // revoke the detached lease and terminate its remote Process lineage.
+        let report = cp
+            .revoke_remote_peer("travel-air")
+            .await
+            .expect("revoke remote peer while disabled")
+            .expect("live revocation report while reachability disabled");
+        assert!(
+            report.revoked_leases.contains(&lease_id),
+            "expected detached lease {lease_id} to be revoked, got {:?}",
+            report.revoked_leases
+        );
+        assert!(
+            report
+                .terminated_pids
+                .iter()
+                .any(|pid| pid.as_u64() == entry_pid),
+            "expected remote entry pid {entry_pid} to be terminated, got {:?}",
+            report.terminated_pids
+        );
+        assert!(host_store.list_peers().expect("list peers").is_empty());
+
+        let _ = proxy_eof_tx.send(());
+        proxy_task.await.expect("join proxy").expect("proxy exit");
+        let _ = shutdown_tx.send(());
+        server.await.expect("join host").expect("host shutdown");
     }
 }

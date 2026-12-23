@@ -12,11 +12,78 @@ pub mod store;
 pub mod transport;
 pub mod wake;
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
+use iroh::endpoint::{Connection, VarInt};
 use iroh::{RelayMode, RelayUrl};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
+pub(super) const QUIC_CLOSE_REVOKED: u32 = 410;
+
+/// Active connections registry shared between the Iroh accept loop, revocation hook, and stop path.
+#[derive(Clone, Default)]
+pub(super) struct ActiveConnections {
+    by_peer: Arc<Mutex<HashMap<String, Vec<Connection>>>>,
+}
+
+impl ActiveConnections {
+    pub(super) fn register(&self, peer_id: &str, conn: Connection) {
+        let mut guard = self
+            .by_peer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.entry(peer_id.to_string()).or_default().push(conn);
+    }
+
+    pub(super) fn unregister(&self, peer_id: &str, stable_id: usize) {
+        let mut guard = self
+            .by_peer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(list) = guard.get_mut(peer_id) {
+            list.retain(|conn| conn.stable_id() != stable_id);
+            if list.is_empty() {
+                guard.remove(peer_id);
+            }
+        }
+    }
+
+    pub(super) fn close_peer(&self, peer_id: &str, reason: &[u8]) {
+        let conns = {
+            let mut guard = self
+                .by_peer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(peer_id).unwrap_or_default()
+        };
+        for conn in conns {
+            conn.close(VarInt::from_u32(QUIC_CLOSE_REVOKED), reason);
+        }
+    }
+
+    pub(super) fn close_all(&self, reason: &[u8]) {
+        let all: Vec<Connection> = {
+            let mut guard = self
+                .by_peer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.drain().flat_map(|(_, conns)| conns).collect()
+        };
+        for conn in all {
+            conn.close(VarInt::from_u32(0), reason);
+        }
+    }
+
+    pub(super) fn connected_peer_ids(&self) -> Vec<String> {
+        let guard = self
+            .by_peer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.keys().cloned().collect()
+    }
+}
 
 #[derive(Clone, Default)]
 pub(super) struct RevocationListenerList(Arc<Mutex<Vec<Arc<dyn RemoteTransportRevocationHook>>>>);

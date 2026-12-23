@@ -183,9 +183,17 @@ fn is_executable(path: &Path) -> bool {
 
 /// Build CLI arguments for booting the single canonical `alan9` host.
 pub fn build_canonical_host_args(posture: Posture) -> Vec<String> {
+    build_canonical_host_args_with_remote(posture, false)
+}
+
+/// Build CLI arguments for booting the canonical `alan9` host, optionally with `--remote`.
+pub fn build_canonical_host_args_with_remote(posture: Posture, remote: bool) -> Vec<String> {
     let mut args = vec!["host".to_string(), "serve".to_string()];
     if let Some(flag) = posture.cli_flag() {
         args.push(flag.to_string());
+    }
+    if remote {
+        args.push("--remote".to_string());
     }
     args
 }
@@ -235,7 +243,12 @@ pub struct ManagedHost {
 impl ManagedHost {
     /// Spawn the single canonical `alan host serve` child and wait for `instance_ready`.
     pub fn spawn_canonical(posture: Posture) -> Result<Self> {
-        let args = build_canonical_host_args(posture);
+        Self::spawn_canonical_remote(posture, false)
+    }
+
+    /// Spawn the canonical `alan host serve` child, optionally opting into `--remote`.
+    pub fn spawn_canonical_remote(posture: Posture, remote: bool) -> Result<Self> {
+        let args = build_canonical_host_args_with_remote(posture, remote);
         Self::launch(args)
     }
 
@@ -374,7 +387,7 @@ pub(crate) fn shutdown_all(
     (failures, failed_boots)
 }
 
-fn await_exit(child: &mut Child, timeout: Duration) -> Result<()> {
+pub(crate) fn await_exit(child: &mut Child, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     let reason = loop {
         match child.try_wait() {

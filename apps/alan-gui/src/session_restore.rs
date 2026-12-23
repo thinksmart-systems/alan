@@ -367,6 +367,10 @@ impl Store {
             self.send(Intent::Detach(k));
         }
         let canonical_host = self.canonical_host.with(Option::take);
+        let proxies: Vec<crate::remote::RemoteProxy> = self
+            .remote_proxies
+            .with(|map| map.drain().map(|(_, p)| p).collect());
+        self.drain_remote_proxies(proxies);
         let mounts: Vec<ReifiedMount> = self
             .reified_mounts
             .with(|map| map.drain().map(|(_, m)| m).collect());

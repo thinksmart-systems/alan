@@ -59,6 +59,7 @@ impl_agent_choice!(DrawerTab {
 pub enum SettingsTab {
     #[default]
     General,
+    Remote,
     Routing,
     Accounts,
     Pools,
@@ -69,6 +70,7 @@ pub enum SettingsTab {
 }
 impl_agent_choice!(SettingsTab {
     General => "general", "General";
+    Remote => "remote", "Remote";
     Routing => "routing", "Models";
     Accounts => "accounts", "Accounts";
     Pools => "pools", "Pools";
