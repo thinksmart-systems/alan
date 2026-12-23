@@ -120,9 +120,17 @@ impl ActiveSecretRead {
         metadata.is_file() && HostFileIdentity::from_metadata(metadata) == self.identity
     }
 
-    pub(crate) fn bounded_read_count(self, offset: Offset, count: u32) -> u32 {
+    pub(crate) fn bounded_read_count(
+        self,
+        file_len: u64,
+        offset: Offset,
+        count: u32,
+    ) -> Result<u32, ErrorCode> {
+        if file_len > self.max_bytes {
+            return Err(ErrorCode::BadRequest);
+        }
         let remaining = self.max_bytes.saturating_sub(offset);
-        u32::try_from(remaining.min(u64::from(count))).unwrap_or(count)
+        Ok(u32::try_from(remaining.min(u64::from(count))).unwrap_or(count))
     }
 }
 
@@ -180,7 +188,7 @@ impl HostDirFs {
             return Err(ErrorCode::BadRequest);
         }
         let handle = self.existing_handle(rel)?;
-        if !handle.metadata.is_file() {
+        if !handle.metadata.is_file() || handle.metadata.len() > MAX_SINGLE_USE_SECRET_READ_BYTES {
             return Err(ErrorCode::BadRequest);
         }
         state.secret_reads.grant(
@@ -323,7 +331,7 @@ pub(crate) fn authorize_read_layer2(
         let permit = permit
             .filter(|permit| permit.matches_metadata(metadata))
             .ok_or(ErrorCode::SecretRedacted)?;
-        return Ok(permit.bounded_read_count(offset, count));
+        return permit.bounded_read_count(metadata.len(), offset, count);
     }
     Ok(count)
 }
@@ -775,5 +783,35 @@ mod tests {
             b"CARGO_ENV=secret\n"
         );
         caller_10.clunk(Fid::new(1)).await.unwrap();
+
+        // 3. Oversized (> 1 MiB) Layer 2 files fail closed instead of returning a truncated fake EOF.
+        let oversized = vec![b'x'; MAX_SINGLE_USE_SECRET_READ_BYTES as usize + 1];
+        std::fs::write(cargo_dir.join(".env.huge"), &oversized).unwrap();
+        assert_eq!(
+            fs.grant_single_use_secret_read_for_caller(10, &[".env.huge".into()]),
+            Err(ErrorCode::BadRequest)
+        );
+        let dummy_permit = ActiveSecretRead {
+            identity: HostFileIdentity::from_metadata(
+                &std::fs::metadata(cargo_dir.join(".env.huge")).unwrap(),
+            ),
+            max_bytes: MAX_SINGLE_USE_SECRET_READ_BYTES,
+        };
+        assert_eq!(
+            dummy_permit.bounded_read_count(
+                MAX_SINGLE_USE_SECRET_READ_BYTES + 1,
+                MAX_SINGLE_USE_SECRET_READ_BYTES,
+                64
+            ),
+            Err(ErrorCode::BadRequest)
+        );
+        assert_eq!(
+            dummy_permit.bounded_read_count(
+                MAX_SINGLE_USE_SECRET_READ_BYTES,
+                MAX_SINGLE_USE_SECRET_READ_BYTES,
+                64
+            ),
+            Ok(0)
+        );
     }
 }
