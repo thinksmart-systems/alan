@@ -358,6 +358,29 @@ async fn coordinate_clicks_enforce_target_window_bounds_and_allow_in_bounds_clic
         .await
         .unwrap();
     assert_eq!(platform.recorded_accessibility_actions().len(), 1);
+
+    // An overlapping non-sensitive unallowlisted floating window covering `(150, 180)` must
+    // also block coordinate clicks so global clicks cannot land on an unallowlisted app.
+    platform.seed_window(mk_window(
+        12,
+        "com.example.floating",
+        "FloatingHelper",
+        "Always On Top",
+        DesktopBounds {
+            x: 120,
+            y: 120,
+            width: 100,
+            height: 100,
+        },
+        false,
+    ));
+    assert_eq!(
+        write_and_clunk(&mount, "/mnt/desktop/apps/com.apple.TextEdit/act", &inside)
+            .await
+            .unwrap_err(),
+        ErrorCode::NoAccess
+    );
+    assert_eq!(platform.recorded_accessibility_actions().len(), 1);
 }
 
 #[tokio::test]
@@ -852,4 +875,105 @@ async fn window_id_cannot_bypass_sensitive_dialog_yield_gate() {
         DesktopYieldKind::SensitiveSurface
     );
     assert!(platform.recorded_accessibility_actions().is_empty());
+}
+
+#[tokio::test]
+async fn revoking_app_during_pre_dispatch_checks_aborts_action_before_backend() {
+    let platform = Arc::new(MemoryDesktopPlatform::new());
+    platform.seed_app(mk_app("com.apple.TextEdit", "TextEdit", 91));
+    platform.seed_window(mk_window(
+        201,
+        "com.apple.TextEdit",
+        "TextEdit",
+        "Doc.txt",
+        DesktopBounds {
+            x: 0,
+            y: 0,
+            width: 500,
+            height: 400,
+        },
+        true,
+    ));
+    platform.set_secure_input_probe_delay(Some(Duration::from_millis(80)));
+
+    let desktop = Arc::new(DesktopFs::new(
+        platform.clone(),
+        Arc::new(MemoryNshAgentBridge::new()),
+        DesktopFsConfig::new().with_allowlisted_apps(["com.apple.TextEdit"]),
+    ));
+    let mount = Arc::new(mount_rw(desktop.clone()));
+    let act_body = serde_json::to_vec(&json!({ "action": "focus" })).unwrap();
+    let mount_bg = mount.clone();
+    let act_task = tokio::spawn(async move {
+        write_and_clunk(
+            mount_bg.as_ref(),
+            "/mnt/desktop/apps/com.apple.TextEdit/act",
+            &act_body,
+        )
+        .await
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        platform.wait_for_secure_input_probe_start(),
+    )
+    .await
+    .expect("action entered pre-dispatch secure-input check");
+
+    // Revoke the app grant while the action is mid-check; revocation must abort before dispatch.
+    assert!(desktop.disallow_app("com.apple.TextEdit").await);
+    let act_err = act_task
+        .await
+        .expect("task joined")
+        .expect_err("revoked app action must fail closed");
+    assert_eq!(act_err, ErrorCode::NoAccess);
+    assert!(
+        platform.recorded_accessibility_actions().is_empty(),
+        "revoked app action must never reach backend dispatch"
+    );
+}
+
+#[tokio::test]
+async fn post_dispatch_transport_error_preserves_unknown_outcome_for_caller_inspection() {
+    let platform = Arc::new(MemoryDesktopPlatform::new());
+    platform.seed_app(mk_app("alan-gui", "Alan", 92));
+    let nsh = Arc::new(MemoryNshAgentBridge::new());
+    nsh.register_app("alan-gui", json!({ "elements": [] }));
+    nsh.set_act_error(
+        "alan-gui",
+        Some(DesktopBackendError::new(
+            ErrorCode::Io,
+            "nsh IPC read timed out after dispatch",
+        )),
+    );
+
+    let desktop = Arc::new(DesktopFs::new(
+        platform,
+        nsh,
+        DesktopFsConfig::new().with_allowlisted_apps(["alan-gui"]),
+    ));
+    let mount = mount_rw(desktop);
+    let act_body = serde_json::to_vec(&json!({
+        "action": "press",
+        "target_ref": "btn-submit"
+    }))
+    .unwrap();
+    assert_eq!(
+        write_and_clunk(&mount, "/mnt/desktop/apps/alan-gui/act", &act_body)
+            .await
+            .unwrap_err(),
+        ErrorCode::Io
+    );
+    let receipt: DesktopActionReceipt = serde_json::from_slice(
+        &read_path(&mount, "/mnt/desktop/apps/alan-gui/act")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt.outcome, DesktopActionOutcome::UnknownOutcome);
+    assert!(
+        receipt.message.contains("apps/alan-gui/snapshot"),
+        "unknown-outcome receipt must direct caller to inspect snapshot before retrying: {}",
+        receipt.message
+    );
 }

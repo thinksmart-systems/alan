@@ -358,6 +358,9 @@ pub enum DesktopActionOutcome {
     CancelledByTakeover,
     SuspendedSecureInput,
     Denied,
+    /// Post-dispatch transport/timeout failure where the external UI action may have
+    /// already taken effect; caller must inspect `apps/<id>/snapshot` before retrying.
+    UnknownOutcome,
 }
 
 /// Receipt readable from `apps/<id>/act` after an attempted action.

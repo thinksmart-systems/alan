@@ -166,6 +166,7 @@ struct MemoryPlatformState {
     accessibility_actions: Vec<RecordedAccessibilityAction>,
     accessibility_snapshot_calls: usize,
     action_delay: Option<Duration>,
+    secure_input_probe_delay: Option<Duration>,
 }
 
 /// Deterministic in-memory [`DesktopPlatform`] for cross-platform automated tests.
@@ -175,6 +176,7 @@ pub struct MemoryDesktopPlatform {
     secure_input_active: Arc<AtomicBool>,
     cancel_calls: Arc<AtomicUsize>,
     in_flight_started: Arc<tokio::sync::Notify>,
+    secure_input_probe_started: Arc<tokio::sync::Notify>,
 }
 
 impl Default for MemoryDesktopPlatform {
@@ -202,6 +204,7 @@ impl MemoryDesktopPlatform {
             secure_input_active: Arc::new(AtomicBool::new(false)),
             cancel_calls: Arc::new(AtomicUsize::new(0)),
             in_flight_started: Arc::new(tokio::sync::Notify::new()),
+            secure_input_probe_started: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -260,9 +263,21 @@ impl MemoryDesktopPlatform {
         }
     }
 
+    /// Set an artificial delay on `is_secure_input_active` to test concurrent revocation races.
+    pub fn set_secure_input_probe_delay(&self, delay: Option<Duration>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.secure_input_probe_delay = delay;
+        }
+    }
+
     /// Wait until an in-flight `accessibility_act` call has entered execution.
     pub async fn wait_for_action_start(&self) {
         self.in_flight_started.notified().await;
+    }
+
+    /// Wait until `is_secure_input_active` has entered its probe wait.
+    pub async fn wait_for_secure_input_probe_start(&self) {
+        self.secure_input_probe_started.notified().await;
     }
 
     /// Recorded Accessibility actions that completed without cancellation.
@@ -419,6 +434,15 @@ impl DesktopPlatform for MemoryDesktopPlatform {
     }
 
     async fn is_secure_input_active(&self) -> Result<bool, DesktopBackendError> {
+        let delay = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|g| g.secure_input_probe_delay);
+        if let Some(delay) = delay {
+            self.secure_input_probe_started.notify_waiters();
+            tokio::time::sleep(delay).await;
+        }
         Ok(self.secure_input_active.load(Ordering::SeqCst))
     }
 

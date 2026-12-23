@@ -137,14 +137,16 @@ async fn prefers_nsh_agent_semantic_bridge_over_accessibility_and_enforces_confi
         "TextEdit",
         202,
     ));
-    platform.seed_window(sample_window(
+    let mut textedit_win = sample_window(
         20,
         "com.apple.TextEdit",
         Some("com.apple.TextEdit"),
         "TextEdit",
         "Notes.txt",
         false,
-    ));
+    );
+    textedit_win.bounds.x = 1000;
+    platform.seed_window(textedit_win);
     platform.seed_accessibility_elements(
         "com.apple.TextEdit",
         vec![DesktopUiElement {
@@ -223,7 +225,7 @@ async fn prefers_nsh_agent_semantic_bridge_over_accessibility_and_enforces_confi
 
     let ax_act = serde_json::to_vec(&json!({
         "action": "click",
-        "point": { "x": 150, "y": 240 }
+        "point": { "x": 1150, "y": 240 }
     }))
     .unwrap();
     write_and_clunk(&mount, "/mnt/desktop/apps/com.apple.TextEdit/act", &ax_act)

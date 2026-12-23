@@ -3,15 +3,93 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use alan_ap::{ErrorCode, Fid, FileKind, Offset, OpenMode, Qid, VersionTable};
 use chrono::Utc;
+use tokio::sync::{Mutex, watch};
 
+use super::DesktopFs;
+use super::platform::DesktopPlatform;
 use super::policy::{AppAllowlist, normalize_app_key};
 use super::types::{
     DesktopActionReceipt, DesktopFsConfig, DesktopPoint, DesktopStatusSnapshot, DesktopYieldKind,
-    DesktopYieldRequirement, MAX_ACT_BYTES, MAX_CTL_BYTES, OverlayState, TakeoverState,
+    DesktopYieldRequirement, MAX_ACT_BYTES, MAX_CTL_BYTES, OverlayState, TakeoverController,
+    TakeoverState,
 };
+
+/// Drop-safe RAII guard ensuring `active_actuations` and click-through `overlay.visible`
+/// never leak even if an actuation future is dropped or timed out mid-await.
+pub(super) struct ActuationOverlayGuard {
+    state: Arc<Mutex<FsState>>,
+    platform: Arc<dyn DesktopPlatform>,
+    overlay_tx: watch::Sender<OverlayState>,
+    takeover: TakeoverController,
+    active: bool,
+}
+
+impl ActuationOverlayGuard {
+    pub(super) fn arm(fs: &DesktopFs) -> Self {
+        Self {
+            state: Arc::clone(&fs.state),
+            platform: Arc::clone(&fs.platform),
+            overlay_tx: fs.overlay_tx.clone(),
+            takeover: fs.takeover.clone(),
+            active: true,
+        }
+    }
+
+    pub(super) async fn finish(mut self) {
+        self.active = false;
+        let ended = self
+            .state
+            .lock()
+            .await
+            .end_actuation_overlay(self.takeover.is_active());
+        self.overlay_tx.send_replace(ended.clone());
+        let _ = self.platform.sync_overlay(&ended).await;
+    }
+}
+
+impl Drop for ActuationOverlayGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if let Ok(mut guard) = self.state.try_lock() {
+            let ended = guard.end_actuation_overlay(true);
+            self.overlay_tx.send_replace(ended.clone());
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let platform = Arc::clone(&self.platform);
+                handle.spawn(async move {
+                    let _ = platform.sync_overlay(&ended).await;
+                });
+            }
+            return;
+        }
+        // Fallback if state mutex was contended at drop time: immediately hide overlay on the
+        // watch channel and finish state decrement asynchronously on the active runtime.
+        let mut hidden = self.overlay_tx.borrow().clone();
+        hidden.visible = false;
+        hidden.click_through = true;
+        hidden.active_app_id = None;
+        hidden.active_action = None;
+        hidden.cursor_target = None;
+        hidden.generation = hidden.generation.saturating_add(1);
+        self.overlay_tx.send_replace(hidden);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let state = Arc::clone(&self.state);
+            let platform = Arc::clone(&self.platform);
+            let overlay_tx = self.overlay_tx.clone();
+            handle.spawn(async move {
+                let ended = state.lock().await.end_actuation_overlay(true);
+                overlay_tx.send_replace(ended.clone());
+                let _ = platform.sync_overlay(&ended).await;
+            });
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum Node {

@@ -665,6 +665,7 @@ struct MemoryNshState {
     endpoints: BTreeMap<String, NshBridgeEndpoint>,
     snapshots: BTreeMap<String, Value>,
     act_responses: BTreeMap<String, Value>,
+    act_errors: BTreeMap<String, DesktopBackendError>,
     confirm_tokens: BTreeMap<String, String>,
     recorded_actions: Vec<RecordedNshAction>,
     snapshot_calls: usize,
@@ -715,6 +716,18 @@ impl MemoryNshAgentBridge {
             guard
                 .act_responses
                 .insert(normalize_app_key(app_id), response);
+        }
+    }
+
+    /// Inject a simulated backend error returned by `act` (for example a post-dispatch I/O timeout).
+    pub fn set_act_error(&self, app_id: &str, err: Option<DesktopBackendError>) {
+        if let Ok(mut guard) = self.state.lock() {
+            let key = normalize_app_key(app_id);
+            if let Some(error) = err {
+                guard.act_errors.insert(key, error);
+            } else {
+                guard.act_errors.remove(&key);
+            }
         }
     }
 
@@ -777,6 +790,9 @@ impl NshAgentBridge for MemoryNshAgentBridge {
             .state
             .lock()
             .map_err(|_| DesktopBackendError::new(ErrorCode::Io, "memory bridge poisoned"))?;
+        if let Some(err) = guard.act_errors.get(&key).cloned() {
+            return Err(err);
+        }
         if let Some(required_token) = guard.confirm_tokens.get(&key).cloned() {
             let steps = params
                 .get("steps")

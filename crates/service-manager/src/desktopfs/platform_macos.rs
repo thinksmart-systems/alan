@@ -242,10 +242,40 @@ function run(argv) {
     return JSON.stringify({ ok: true, action: req.action, target_ref: req.target_ref });
   }
   if ((req.action === 'click' || req.action === 'press') && req.point) {
+    ObjC.import('CoreGraphics');
     proc.frontmost = true;
     const wins = proc.windows();
     if (!wins || wins.length === 0) {
       throw new Error('target application has no visible window');
+    }
+    // Live front-to-back hit test immediately before clicking so an always-on-top
+    // unallowlisted floating window cannot intercept clicks addressed to `req.pid`.
+    const cfArr = $.CGWindowListCopyWindowInfo(1 | 16, 0);
+    const rawWins = cfArr ? (ObjC.deepUnwrap(ObjC.castRefToObject(cfArr)) || []) : [];
+    let topmostPid = null;
+    for (const w of rawWins) {
+      if (Number(w.kCGWindowLayer || 0) < 0) continue;
+      if (w.kCGWindowIsOnscreen === false) continue;
+      const b = w.kCGWindowBounds || {};
+      const x = Number(b.X || 0);
+      const y = Number(b.Y || 0);
+      const width = Number(b.Width || 0);
+      const height = Number(b.Height || 0);
+      if (width <= 0 || height <= 0) continue;
+      if (
+        req.point.x >= x &&
+        req.point.x < x + width &&
+        req.point.y >= y &&
+        req.point.y < y + height
+      ) {
+        topmostPid = Number(w.kCGWindowOwnerPID || 0);
+        break;
+      }
+    }
+    if (topmostPid !== req.pid) {
+      throw new Error(
+        'coordinate click blocked: topmost onscreen window at point belongs to another process'
+      );
     }
     se.click({ at: [req.point.x, req.point.y] });
     return JSON.stringify({ ok: true, action: req.action });
@@ -624,5 +654,7 @@ mod tests {
         assert!(JXA_AX_ACT.contains("/^ax-win-(\\d+)-el-(\\d+)$/"));
         assert!(JXA_AX_ACT.contains("AXPress"));
         assert!(JXA_AX_ACT.contains("AXRaise"));
+        assert!(JXA_AX_ACT.contains("CGWindowListCopyWindowInfo"));
+        assert!(JXA_AX_ACT.contains("kCGWindowOwnerPID"));
     }
 }

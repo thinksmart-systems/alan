@@ -2,104 +2,32 @@
 //! for [`super::DesktopFs`].
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use alan_ap::ErrorCode;
 use base64::Engine;
 use chrono::Utc;
 use serde_json::Value;
-use tokio::sync::{Mutex, watch};
 
 use super::DesktopFs;
 use super::nsh_bridge::{
     NshActEvaluation, NshBridgeEndpoint, build_nsh_act_params, evaluate_nsh_act_result,
     extract_ui_elements_from_nsh_snapshot, redact_nsh_confirm_tokens,
 };
-use super::platform::DesktopPlatform;
 use super::policy::{
     AppCtlCommand, SensitiveSurfaceMatch, TopCtlCommand, action_fingerprint,
     classify_sensitive_app, classify_sensitive_window, normalize_app_key, parse_app_ctl,
     parse_top_ctl, snapshot_fingerprint, valid_app_id,
 };
-use super::tree::{FsState, Node, PendingYieldDraft, encode_pretty_json};
+use super::tree::{ActuationOverlayGuard, Node, PendingYieldDraft, encode_pretty_json};
 use super::types::{
     DesktopActionOutcome, DesktopActionReceipt, DesktopActionRequest, DesktopAppDriver,
     DesktopAppRecord, DesktopBackendError, DesktopPoint, DesktopScreenPayload, DesktopSnapshot,
-    DesktopWindowInfo, DesktopYieldKind, MAX_SCREEN_CAPTURE_BYTES, OverlayState,
-    TakeoverController,
+    DesktopWindowInfo, DesktopYieldKind, MAX_SCREEN_CAPTURE_BYTES,
 };
 
-/// Drop-safe RAII guard ensuring `active_actuations` and click-through `overlay.visible`
-/// never leak even if an actuation future is dropped or timed out mid-await.
-struct ActuationOverlayGuard {
-    state: Arc<Mutex<FsState>>,
-    platform: Arc<dyn DesktopPlatform>,
-    overlay_tx: watch::Sender<OverlayState>,
-    takeover: TakeoverController,
-    active: bool,
-}
-
-impl ActuationOverlayGuard {
-    fn arm(fs: &DesktopFs) -> Self {
-        Self {
-            state: Arc::clone(&fs.state),
-            platform: Arc::clone(&fs.platform),
-            overlay_tx: fs.overlay_tx.clone(),
-            takeover: fs.takeover.clone(),
-            active: true,
-        }
-    }
-
-    async fn finish(mut self) {
-        self.active = false;
-        let ended = self
-            .state
-            .lock()
-            .await
-            .end_actuation_overlay(self.takeover.is_active());
-        self.overlay_tx.send_replace(ended.clone());
-        let _ = self.platform.sync_overlay(&ended).await;
-    }
-}
-
-impl Drop for ActuationOverlayGuard {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        self.active = false;
-        if let Ok(mut guard) = self.state.try_lock() {
-            let ended = guard.end_actuation_overlay(true);
-            self.overlay_tx.send_replace(ended.clone());
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let platform = Arc::clone(&self.platform);
-                handle.spawn(async move {
-                    let _ = platform.sync_overlay(&ended).await;
-                });
-            }
-            return;
-        }
-        // Fallback if state mutex was contended at drop time: immediately hide overlay on the
-        // watch channel and finish state decrement asynchronously on the active runtime.
-        let mut hidden = self.overlay_tx.borrow().clone();
-        hidden.visible = false;
-        hidden.click_through = true;
-        hidden.active_app_id = None;
-        hidden.active_action = None;
-        hidden.cursor_target = None;
-        hidden.generation = hidden.generation.saturating_add(1);
-        self.overlay_tx.send_replace(hidden);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let state = Arc::clone(&self.state);
-            let platform = Arc::clone(&self.platform);
-            let overlay_tx = self.overlay_tx.clone();
-            handle.spawn(async move {
-                let ended = state.lock().await.end_actuation_overlay(true);
-                overlay_tx.send_replace(ended.clone());
-                let _ = platform.sync_overlay(&ended).await;
-            });
-        }
-    }
+enum ActionPrepErr {
+    Terminal(DesktopActionOutcome, String),
+    Yield(DesktopYieldKind),
 }
 
 fn window_belongs_to_app(win: &DesktopWindowInfo, app: &DesktopAppRecord) -> bool {
@@ -551,15 +479,14 @@ impl DesktopFs {
             if !win.bounds.contains(point) {
                 continue;
             }
-            if !window_belongs_to_app(win, app)
-                && (classify_sensitive_app(&win.app_id, win.bundle_id.as_deref(), &win.app_name)
-                    .is_some()
-                    || classify_sensitive_window(&win.title).is_some())
-            {
+            // Reject clicks when ANY other application's visible window overlaps `point`
+            // (including non-sensitive floating/always-on-top windows), because global screen
+            // coordinate clicks could otherwise land on an unallowlisted app.
+            if !window_belongs_to_app(win, app) {
                 return Err((
                     ErrorCode::NoAccess,
                     format!(
-                        "coordinate ({}, {}) intersects sensitive window `{}` owned by `{}`",
+                        "coordinate ({}, {}) intersects another application's visible window `{}` owned by `{}`",
                         point.x, point.y, win.title, win.app_id
                     ),
                 ));
@@ -589,6 +516,10 @@ impl DesktopFs {
         request: DesktopActionRequest,
     ) -> Result<(), ErrorCode> {
         request.validate()?;
+        // Capture the cancellation baseline BEFORE resolving app authority or awaiting
+        // async probes so any concurrent `disallow_app` / `ctl disallow` / Takeover cannot
+        // be missed across awaits.
+        let initial_signal = self.takeover.begin_signal();
         let (app, bridge) = self.resolve_allowlisted_app(app_id).await?;
         let route_via_nsh = bridge.is_some()
             && !(request.action == "focus"
@@ -604,18 +535,21 @@ impl DesktopFs {
         let fingerprint = action_fingerprint(&app.id, &request);
 
         // 1. Takeover gate (fail closed immediately).
-        if self.takeover.is_active() {
-            self.record_terminal_receipt(
-                req_id,
-                &app.id,
-                driver,
-                DesktopActionOutcome::CancelledByTakeover,
-                None,
-                "actuation rejected: Takeover halt is active".to_string(),
-            )
-            .await;
-            return Err(ErrorCode::NoAccess);
-        }
+        let mut cancel_signal = match initial_signal {
+            Ok(sig) if !self.takeover.is_active() => sig,
+            _ => {
+                self.record_terminal_receipt(
+                    req_id,
+                    &app.id,
+                    driver,
+                    DesktopActionOutcome::CancelledByTakeover,
+                    None,
+                    "actuation rejected: Takeover halt is active".to_string(),
+                )
+                .await;
+                return Err(ErrorCode::NoAccess);
+            }
+        };
 
         // 2. Secure-input detection (auto-suspend overlay + fail closed; never overridable).
         if self.refresh_secure_input().await? {
@@ -672,31 +606,65 @@ impl DesktopFs {
             }
         }
 
-        // 5. Sensitive surface, context_tainted, and nsh-agent/0.3 confirmToken Yield gates.
-        //    Evaluated atomically so follow-up `ConfirmTokenRequired` grants compose cleanly
-        //    with earlier `SensitiveSurface` / `TaintedContext` approvals without endless loops.
-        let is_tainted = self.state.lock().await.context_tainted;
-        let required_prior = if sensitive_match.is_some() {
-            Some(DesktopYieldKind::SensitiveSurface)
-        } else if is_tainted {
-            Some(DesktopYieldKind::TaintedContext)
-        } else {
-            None
-        };
+        // 5 & 6. Atomically revalidate live authority (Takeover, in-flight cancellation,
+        //        allowlist membership, read-only, secure input), claim single-use Yield
+        //        approvals, and arm the click-through presence overlay in ONE critical section
+        //        so concurrent `disallow_app` / Takeover revocation cannot race past dispatch.
         let approval_ids = request.approval_ids();
-        let claim_result = {
+        let prep_result = {
             let mut state = self.state.lock().await;
-            state.claim_action_approvals(
-                &approval_ids,
-                &app.id,
-                &fingerprint,
-                required_prior,
-                route_via_nsh,
-            )
+            if self.takeover.is_active() {
+                Err(ActionPrepErr::Terminal(
+                    DesktopActionOutcome::CancelledByTakeover,
+                    "actuation rejected: Takeover halt is active".to_string(),
+                ))
+            } else if cancel_signal.is_cancelled()
+                || !state.allowlist.allows(&app.id, app.bundle_id.as_deref())
+            {
+                Err(ActionPrepErr::Terminal(
+                    DesktopActionOutcome::Denied,
+                    format!(
+                        "actuation cancelled before dispatch: allowlist grant for `{}` was revoked",
+                        app.id
+                    ),
+                ))
+            } else if state.read_only {
+                Err(ActionPrepErr::Terminal(
+                    DesktopActionOutcome::Denied,
+                    "actuation rejected: desktopfs is mounted read-only".to_string(),
+                ))
+            } else if state.secure_input_active {
+                Err(ActionPrepErr::Terminal(
+                    DesktopActionOutcome::SuspendedSecureInput,
+                    "actuation suspended: OS secure input is active".to_string(),
+                ))
+            } else {
+                let required_prior = if sensitive_match.is_some() {
+                    Some(DesktopYieldKind::SensitiveSurface)
+                } else if state.context_tainted {
+                    Some(DesktopYieldKind::TaintedContext)
+                } else {
+                    None
+                };
+                match state.claim_action_approvals(
+                    &approval_ids,
+                    &app.id,
+                    &fingerprint,
+                    required_prior,
+                    route_via_nsh,
+                ) {
+                    Ok(claimed) => {
+                        let active_overlay =
+                            state.begin_actuation_overlay(&app.id, &action_summary, request.point);
+                        Ok((claimed, active_overlay))
+                    }
+                    Err(missing_kind) => Err(ActionPrepErr::Yield(missing_kind)),
+                }
+            }
         };
-        let claimed = match claim_result {
-            Ok(claimed) => claimed,
-            Err(missing_kind) => {
+        let (claimed, active_overlay) = match prep_result {
+            Ok(pair) => pair,
+            Err(ActionPrepErr::Yield(missing_kind)) => {
                 let reason = match missing_kind {
                     DesktopYieldKind::SensitiveSurface => sensitive_match
                         .map(|m| m.reason)
@@ -727,16 +695,15 @@ impl DesktopFs {
                     )
                     .await);
             }
+            Err(ActionPrepErr::Terminal(outcome, reason)) => {
+                self.record_terminal_receipt(req_id, &app.id, driver, outcome, None, reason)
+                    .await;
+                return Err(ErrorCode::NoAccess);
+            }
         };
         let injected_confirm_token = claimed.confirm_token;
 
-        // 7. Acquire Takeover cancellation signal and display drop-safe click-through overlay.
-        let mut cancel_signal = self.takeover.begin_signal()?;
-        let active_overlay = self.state.lock().await.begin_actuation_overlay(
-            &app.id,
-            &action_summary,
-            request.point,
-        );
+        // 7. Arm drop-safe click-through overlay guard and broadcast active overlay state.
         let overlay_guard = ActuationOverlayGuard::arm(self);
         self.publish_overlay(active_overlay).await;
 
@@ -846,15 +813,21 @@ impl DesktopFs {
                 Ok(())
             }
             Err(err) => {
-                self.record_terminal_receipt(
-                    req_id,
-                    &app.id,
-                    driver,
-                    DesktopActionOutcome::Denied,
-                    None,
-                    err.message,
-                )
-                .await;
+                // Preserve unknown outcomes on post-dispatch transport/timeout I/O failures so
+                // callers inspect live app state instead of blindly duplicating non-idempotent UI actions.
+                let (outcome, message) = if err.code == ErrorCode::Io {
+                    (
+                        DesktopActionOutcome::UnknownOutcome,
+                        format!(
+                            "unknown outcome after dispatch ({}): external UI state may have changed; inspect apps/{}/snapshot before retrying",
+                            err.message, app.id
+                        ),
+                    )
+                } else {
+                    (DesktopActionOutcome::Denied, err.message)
+                };
+                self.record_terminal_receipt(req_id, &app.id, driver, outcome, None, message)
+                    .await;
                 Err(err.code)
             }
         }
