@@ -47,6 +47,32 @@ class DeliverySupportTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "unsafe projection"):
                     project_request(raw)
 
+    @patch("joint_provider.chat")
+    def test_unknown_usage_remains_reserved_across_retries(self, upstream):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        import joint_provider as provider
+
+        request = dict(model=provider.MODEL, messages=[dict(role="user", content="hello")])
+        tokens = provider.MAX_INPUT + provider.MAX_OUTPUT
+        spend = provider.cost(provider.MAX_INPUT, provider.MAX_OUTPUT)
+        success = provider.frame(request, "ok", dict(role="assistant", content="done"))
+        for field, limit in (("tokens", tokens), ("micro_usd", spend)):
+            with self.subTest(field=field), TemporaryDirectory() as tmp:
+                observer = provider.Observer(Path(tmp), None, None, "test-credential")
+                actual = 7 if field == "tokens" else provider.cost(5, 2)
+                observer.limits = dict(provider.LIMITS, **{field: limit + actual})
+                upstream.reset_mock()
+                upstream.side_effect = [success, TransientUpstream(504)]
+                observer.generate(request.copy())
+                with self.assertRaises(TransientUpstream):
+                    observer.generate(request.copy())
+                with self.assertRaisesRegex(ValueError, "insufficient reservation"):
+                    observer.generate(request.copy())
+                self.assertEqual(upstream.call_count, 2)
+                self.assertEqual((observer.tokens, observer.spend), (7, provider.cost(5, 2)))
+                self.assertEqual(observer.unsettled, 1)
+
     @patch("joint_provider.http.client.HTTPSConnection")
     def test_transient_transport_is_not_an_auth_error(self, connection):
         for reason, expected in ((TimeoutError(), 504), (ConnectionResetError(), 502)):

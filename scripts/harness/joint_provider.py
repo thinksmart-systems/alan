@@ -114,7 +114,7 @@ class Observer:
         self.directory, self.project, self.task, self.key = directory, project, task, key
         self.started = time.monotonic()
         self.until = self.started + self.limits["seconds"]
-        self.calls = self.tokens = self.spend = 0
+        self.calls = self.tokens = self.spend = self.unsettled = 0
         self.phase, self.summary, self.error = "start", "", None
         self.post_compaction = set()
         self.memory_drops = 0
@@ -183,11 +183,16 @@ class Observer:
         if len(body) > 800_000:
             raise ValueError("unsafe projection")
         self.check_context(phase, compact, tools, messages)
-        if (self.calls >= self.limits["calls"] or self.tokens + MAX_INPUT + MAX_OUTPUT > self.limits["tokens"]
-                or self.spend + cost(MAX_INPUT, MAX_OUTPUT) > self.limits["micro_usd"]):
+        # A lost reply may still be billed. Keep unknown calls reserved separately
+        # from measured usage, even when the client retries a transient failure.
+        reserved = self.unsettled + 1
+        if (self.calls >= self.limits["calls"]
+                or self.tokens + reserved * (MAX_INPUT + MAX_OUTPUT) > self.limits["tokens"]
+                or self.spend + reserved * cost(MAX_INPUT, MAX_OUTPUT) > self.limits["micro_usd"]):
             raise ValueError("insufficient reservation")
         left = self.remaining()
         self.calls += 1
+        self.unsettled += 1
         self.log("reserved", phase=phase, call=self.calls, compact=compact, tools=tools, digest=sha(body),
                  size=len(body), memory=memory_plan(data),
                  hold=HOLD in messages, trace=TRACE in messages,
@@ -206,6 +211,7 @@ class Observer:
             raise ValueError("usage mismatch")
         self.spend += cost(inputs, outputs)
         self.tokens += inputs + outputs
+        self.unsettled -= 1
         content = "".join(c.get("delta" if stream else "message", {}).get("content") or ""
                           for f in frames for c in f.get("choices", [])).strip()
         calls = [t["function"]["name"] for f in frames for c in f.get("choices", [])
