@@ -360,7 +360,7 @@ fn test_memory_config_default() {
     assert!(memory.enabled);
     assert!(memory.strict_store);
     assert!(memory.store_dir.is_none());
-    assert_eq!(memory.routing_mode, MemoryRoutingMode::Off);
+    assert_eq!(memory.routing_mode, MemoryRoutingMode::Active);
     assert_eq!(memory.routing_timeout_ms, DEFAULT_MEMORY_ROUTING_TIMEOUT_MS);
     assert_eq!(memory.effective_routing_timeout_ms(), 1_200);
     assert_eq!(
@@ -368,7 +368,6 @@ fn test_memory_config_default() {
         DEFAULT_MEMORY_ROUTING_MAX_CANDIDATES
     );
     assert_eq!(memory.effective_max_routing_candidates(), 48);
-    assert!(!memory.allow_uncalibrated_routing);
 }
 
 #[test]
@@ -409,13 +408,12 @@ store_dir = "/custom/path"
     assert!(!memory.enabled);
     assert!(!memory.strict_store);
     assert_eq!(memory.store_dir, Some(PathBuf::from("/custom/path")));
-    assert_eq!(memory.routing_mode, MemoryRoutingMode::Off);
+    assert_eq!(memory.routing_mode, MemoryRoutingMode::Active);
     assert_eq!(memory.routing_timeout_ms, DEFAULT_MEMORY_ROUTING_TIMEOUT_MS);
     assert_eq!(
         memory.max_routing_candidates,
         DEFAULT_MEMORY_ROUTING_MAX_CANDIDATES
     );
-    assert!(!memory.allow_uncalibrated_routing);
 }
 
 #[test]
@@ -437,7 +435,6 @@ routing_mode = "shadow"
         partial_cfg.memory.max_routing_candidates,
         DEFAULT_MEMORY_ROUTING_MAX_CANDIDATES
     );
-    assert!(!partial_cfg.memory.allow_uncalibrated_routing);
 
     // Explicit routing fields round-trip cleanly through TOML and JSON.
     for (mode, expected_str) in [
@@ -454,7 +451,6 @@ routing_mode = "shadow"
             routing_mode: mode,
             routing_timeout_ms: 2_500,
             max_routing_candidates: 32,
-            allow_uncalibrated_routing: true,
             ..MemoryConfig::default()
         };
         let toml_encoded = toml::to_string(&memory).unwrap();
@@ -463,7 +459,6 @@ routing_mode = "shadow"
         assert_eq!(toml_decoded.routing_mode, mode);
         assert_eq!(toml_decoded.routing_timeout_ms, 2_500);
         assert_eq!(toml_decoded.max_routing_candidates, 32);
-        assert!(toml_decoded.allow_uncalibrated_routing);
     }
 
     // Timeout and candidate-cap clamping bounds.

@@ -636,7 +636,7 @@ async fn deterministic_short_circuit_spends_zero_system1_calls() {
 }
 
 #[tokio::test]
-async fn uncalibrated_evaluator_is_gated_by_default_and_applied_only_when_opted_in() {
+async fn uncalibrated_evaluator_adaptively_applies_selection_in_active_mode() {
     let temp = TempDir::new().unwrap();
     let memory_dir = temp.path().join("memory-store");
     crate::prompts::ensure_memory_store_layout_at(&memory_dir).unwrap();
@@ -665,11 +665,10 @@ async fn uncalibrated_evaluator_is_gated_by_default_and_applied_only_when_opted_
     let conn = bound_system1_connection(provider);
     let user_input = [ContentPart::text("Review staging deployment checklist")];
 
-    // Default: allow_uncalibrated_routing = false -> omits unvetted dynamic recall in active mode
-    let cfg_default = memory_config(&memory_dir, MemoryRoutingMode::Active);
-    let out_default = resolve_turn_recall_bundle(
+    let cfg = memory_config(&memory_dir, MemoryRoutingMode::Active);
+    let out = resolve_turn_recall_bundle(
         RoutedMemoryRecallRequest {
-            memory_config: &cfg_default,
+            memory_config: &cfg,
             user_input: Some(&user_input),
             recent_messages: &[],
             project_cwd: None,
@@ -679,36 +678,15 @@ async fn uncalibrated_evaluator_is_gated_by_default_and_applied_only_when_opted_
         &CancellationToken::new(),
     )
     .await;
-    assert!(
-        out_default.bundle.is_none(),
-        "active mode must omit dynamic recall when evaluator is uncalibrated without opt-in"
-    );
-    let event_default = out_default.rollout_event.unwrap();
-    assert_eq!(event_default["applied"], false);
-    assert_eq!(event_default["calibration"], "uncalibrated");
-    assert_eq!(event_default["fallback_reason"], "uncalibrated_evaluator");
-
-    // Opt-in: allow_uncalibrated_routing = true -> applies uncalibrated selection
-    let mut cfg_opt_in = memory_config(&memory_dir, MemoryRoutingMode::Active);
-    cfg_opt_in.allow_uncalibrated_routing = true;
-    let out_opt_in = resolve_turn_recall_bundle(
-        RoutedMemoryRecallRequest {
-            memory_config: &cfg_opt_in,
-            user_input: Some(&user_input),
-            recent_messages: &[],
-            project_cwd: None,
-            memory_bootstrap_section: None,
-            system1: Some(&conn),
-        },
-        &CancellationToken::new(),
-    )
-    .await;
-    let bundle_opt_in = out_opt_in.bundle.expect("expected opted-in routed bundle");
-    assert!(bundle_opt_in.contains("/memory/topics/semantic.md"));
-    assert!(!bundle_opt_in.contains("/memory/topics/lexical.md"));
-    let event_opt_in = out_opt_in.rollout_event.unwrap();
-    assert_eq!(event_opt_in["applied"], true);
-    assert!(event_opt_in["fallback_reason"].is_null());
+    let bundle = out
+        .bundle
+        .expect("expected active mode to adaptively apply uncalibrated evaluator selection");
+    assert!(bundle.contains("/memory/topics/semantic.md"));
+    assert!(!bundle.contains("/memory/topics/lexical.md"));
+    let event = out.rollout_event.unwrap();
+    assert_eq!(event["applied"], true);
+    assert_eq!(event["calibration"], "uncalibrated");
+    assert!(event["fallback_reason"].is_null());
 }
 
 #[tokio::test]

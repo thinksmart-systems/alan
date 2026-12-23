@@ -129,13 +129,13 @@ left at the calibrated default (`1_200` ms).
   response, never block or fail the turn: in `active` mode, omit `## Runtime Recall Bundle`
   (prefer empty over unvetted BM25 noise while keeping static `## Memory Store Bootstrap`
   intact); in `shadow` mode, keep deterministic BM25 unchanged.
-- **Calibration awareness:** Native calibrated evaluators
+- **Adaptive calibrated / generation-only dispatch:** Native calibrated evaluators
   (`CalibrationKind::Calibrated`, e.g. TypeSafe `/v1/systemone`) incur zero
-  output tokens and provide calibrated probabilities. Generation-only fallback
-  (`CalibrationKind::Uncalibrated`) adds generation latency and output tokens,
-  so `active` mode requires either a calibrated evaluator or an explicit
-  `allow_uncalibrated_routing = true` opt-in; otherwise `active` mode omits
-  dynamic recall (`fallback_reason = "uncalibrated_evaluator"`).
+  output tokens and use Tier-2 calibrated scoring (`1200` ms default timeout).
+  Generation-only bindings (`CalibrationKind::Uncalibrated`) automatically take
+  the sparse generation fast path (`10000` ms default timeout) without requiring
+  a separate opt-in knob; both paths record `calibration` provenance in rollout
+  telemetry.
 
 #### Stage 3: Tail Injection & Redacted Telemetry
 
@@ -158,10 +158,9 @@ left at the calibrated default (`1_200` ms).
 Extend `MemoryConfig` in `crates/agent-engine/src/config.rs` with backward-compatible
 serde defaults:
 
-- `routing_mode: MemoryRoutingMode` (`off` [default], `shadow`, `active`)
+- `routing_mode: MemoryRoutingMode` (`active` [default], `shadow`, `off`)
 - `routing_timeout_ms: u64` (default `1200`, clamped to bounded range `100..=10000`)
 - `max_routing_candidates: usize` (default `48`, clamped to `1..=64`)
-- `allow_uncalibrated_routing: bool` (default `false`)
 
 ## Security, Privacy & Authority Invariants
 
@@ -180,6 +179,3 @@ serde defaults:
 - Modifying `## Memory Store Bootstrap` static prefix caching.
 - Reactivating `qualify-agent-input-routing` or `compose-intelligence-capabilities`
   work-routing evaluation.
-- Switching `routing_mode` to `active` by default before shadow qualification
-  evidence demonstrates lower noise and higher recall accuracy within TTFT
-  budget.
