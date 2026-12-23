@@ -44,6 +44,9 @@ These are accepted plans, not claims of shipped trust modes or daily-use qualifi
 - [ADR-0064 · File-native desktop](adr/0064-file-tree-native-alan-gui-direction.md)
 - [ADR-0066 · External control](adr/0066-file-native-external-control-plane.md)
 - [ADR-0067 · File services, execution arenas and Live Apps](adr/0067-plan9-fileserver-containers-and-nsh-live-apps.md)
+- [ADR-0071 · Revocable Agent delegation and human control](adr/0071-revocable-agent-delegation.md)
+- [ADR-0072 · Single-instance `alan9` Host and Alan Anywhere](adr/0072-single-instance-host-and-alan-anywhere.md)
+- [ADR-0073 · Workstation Host, high-reach Personal Root and reverse terminal companion](adr/0073-workstation-host-personal-root-and-reverse-terminal.md)
 
 ## Current Behavior And Guides
 

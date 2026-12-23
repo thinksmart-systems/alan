@@ -126,6 +126,17 @@ user/channel (with attach-first external control) and delivering zero-account
 remote `aP` access over Iroh and an `nsh` iOS companion (M1–M3). Each milestone
 requires its own OpenSpec change and verification evidence.
 
+### Workstation Host, Personal Root and reverse terminal companion
+
+[ADR-0073](0073-workstation-host-personal-root-and-reverse-terminal.md) extends
+[ADR-0072](0072-single-instance-host-and-alan-anywhere.md) with a unified
+`Workstation Host` abstraction (local Host-native, local persistent VM, or
+dedicated remote hardware), a high-reach `Personal` Root paired with a
+Host-enforced Two-Layer Secret Guard, zero-prompt JIT read-only lease
+derivation into Sandboxed Workstreams, V0 context-taint egress gating, and
+Plan 9-style human-present reverse `/mnt/term` companion projection (Phases
+A–C). Each phase requires its own OpenSpec change and verification evidence.
+
 ### Deferred work
 
 These proposals describe possible future scope. None is a prerequisite for
