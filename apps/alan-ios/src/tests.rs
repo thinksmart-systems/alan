@@ -715,7 +715,19 @@ fn yield_card_exposes_structured_question_options_and_free_text_flag() {
         None,
     );
     assert!(free_text.quick_answers().is_empty());
+    assert!(free_text.answerable_here());
     assert!(free_text.accepts_free_text());
+
+    let unsupported_form = crate::ap_model::YieldCard::from_files(
+        "/agent/200",
+        "q3",
+        "input",
+        "Multi-question form",
+        r#"{"title":"Setup","questions":[{"id":"a","prompt":"A?","kind":"text"},{"id":"b","prompt":"B?","kind":"text"}]}"#,
+        None,
+    );
+    assert!(!unsupported_form.answerable_here());
+    assert!(!unsupported_form.accepts_free_text());
 }
 
 #[tokio::test]

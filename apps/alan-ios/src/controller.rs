@@ -414,6 +414,10 @@ impl AlanIosController {
             .find(|y| y.agent_path == agent_path && y.id == request_id)
             .cloned()
             .ok_or_else(|| anyhow!("Yield `{request_id}` not found on `{agent_path}`"))?;
+        ensure!(
+            card.answerable_here(),
+            "Yield `{request_id}` is a structured form not supported on mobile; answer it on the paired Mac"
+        );
 
         let needs_gate = card.requires_biometric && !YieldCard::is_reject_choice(answer);
         if needs_gate {

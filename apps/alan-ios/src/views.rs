@@ -223,7 +223,12 @@ pub fn yields_view(
             }
             container = container.child(actions);
         }
-        if card.accepts_free_text() {
+        if !card.answerable_here() {
+            container = container.child(
+                text("Multi-field structured form — answer on your paired Mac.")
+                    .text_color(rgb(0x94A3B8)),
+            );
+        } else if card.accepts_free_text() {
             let draft_key = (card.agent_path.clone(), card.id.clone());
             let current_draft = yield_drafts.get(&draft_key).cloned().unwrap_or_default();
             let draft_cb = Arc::clone(on_action);

@@ -446,10 +446,12 @@ async fn poll_agent_namespace_for_wakes(
     };
     let mut active_now = std::collections::HashSet::new();
 
+    // Scan only canonical numeric agent PID entries (excluding `root` alias and `history`)
+    // so the root agent's pending Yields are never double-dispatched.
     for agent_id in agents_raw
         .into_iter()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && s != "history")
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
     {
         scan_agent_subdir(
             shell,

@@ -120,6 +120,7 @@ pub struct YieldCard {
     pub options: Vec<String>,
     pub default_option: Option<String>,
     pub question: Option<YieldQuestion>,
+    pub has_structured_questions: bool,
 }
 
 impl YieldCard {
@@ -193,6 +194,10 @@ impl YieldCard {
             options,
             default_option: field(payload.get("default_option")),
             question: parse_single_question(&payload),
+            has_structured_questions: payload
+                .get("questions")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty()),
         }
     }
 
@@ -222,9 +227,18 @@ impl YieldCard {
         Vec::new()
     }
 
+    /// Whether this Yield can be answered completely and safely from the mobile view
+    /// (mirrors `apps/alan-gui`'s `PendingRequest::answerable_here()`).
+    pub fn answerable_here(&self) -> bool {
+        match self.kind {
+            YieldKind::Confirmation => true,
+            YieldKind::Input => !self.has_structured_questions || self.question.is_some(),
+        }
+    }
+
     /// Whether this Yield card accepts free-text user input.
     pub fn accepts_free_text(&self) -> bool {
-        self.kind == YieldKind::Input && self.quick_answers().is_empty()
+        self.kind == YieldKind::Input && self.answerable_here() && self.quick_answers().is_empty()
     }
 
     /// Whether a specific answer option is a rejection/denial (which never expands authority).
