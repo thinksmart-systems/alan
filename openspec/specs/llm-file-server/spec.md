@@ -5,7 +5,9 @@ Defines `alan-llmfs` provider, Connection, and Generation file trees, including
 clone-via-open lifecycle, clunk-committed current-version requests, rejection of
 unversioned or unsupported request documents, typed event streams, metering,
 and phase-specific errors.
+
 ## Requirements
+
 ### Requirement: llmfs posts a handle in `/srv` and serves its tree under `/mnt/llm`
 alan9 SHALL provide `alan-llmfs`, a file server speaking aP that posts `/srv/llm`
 and serves `drivers`, `accounts`, `pools`, `events`, and `ctl` canonically at
@@ -371,3 +373,14 @@ files on `/mnt/llm/ctl`, `/mnt/llm/accounts/<account>/ctl`, and
   `/mnt/llm/ctl`
 - **THEN** `alan-llmfs` applies the control update, reflects health and ordering
   in `status`/`quota`/`cooldown`, and emits events on `/mnt/llm/events`
+
+### Requirement: Callable meters distinguish transient Generation cooldowns
+The version 1 callable meter MAY include a nullable `retry_after_secs` duration.
+A positive hint SHALL describe an enabled account in a rate-limit or upstream
+availability cooldown. A pool with a routable candidate SHALL withhold the hint.
+The hint SHALL NOT authorize a Generation or expose additional account identity.
+
+#### Scenario: Shared account is temporarily unavailable
+- **WHEN** a clone open is definitively refused before allocation and the callable reports a short transient delay
+- **THEN** the client may wait within its retry budget, honoring cancellation, before requesting a new authorized open
+- **AND** an ambiguous allocation, visible output or an authentication failure alone cannot use this path
