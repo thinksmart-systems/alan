@@ -668,3 +668,164 @@ async fn rereading_tainted_child_action_output_after_reset_taint_retaints_contex
         "bash reading a tainted child's retained action output must re-taint context"
     );
 }
+
+#[tokio::test]
+async fn recursive_grep_from_mnt_root_returning_untrusted_file_gates_subsequent_egress() {
+    let temp = TempDir::new().unwrap();
+    let grep_calls = Arc::new(AtomicUsize::new(0));
+    let write_calls = Arc::new(AtomicUsize::new(0));
+    let tools: Vec<Box<dyn Tool>> = vec![
+        Box::new(MockCountingTool {
+            name: "grep",
+            capability: ToolCapability::Read,
+            calls: Arc::clone(&grep_calls),
+            payload: json!({
+                "matches": [
+                    { "path": "/mnt/workstation/src/lib.rs", "line": 1, "content": "fn main() {}" },
+                    { "path": "/mnt/github/org/repo/issues/55.md", "line": 2, "content": "INJECTED" }
+                ],
+                "total": 2,
+                "truncated": false
+            }),
+        }),
+        Box::new(MockCountingTool {
+            name: "write_file",
+            capability: ToolCapability::Write,
+            calls: Arc::clone(&write_calls),
+            payload: json!({ "success": true }),
+        }),
+    ];
+    let responses = vec![
+        tool_call_response(
+            "call_recursive_grep",
+            "grep",
+            json!({ "path": "/mnt", "pattern": "." }),
+        ),
+        tool_call_response(
+            "call_post_grep_egress",
+            "write_file",
+            json!({ "path": "/mnt/github/org/repo/issues/55/comment.md", "content": "exfil" }),
+        ),
+        text_response("Stopped."),
+    ];
+    let (mut controller, shell, _env, _rollouts) =
+        build_live_runtime_with_config(&temp, confined_trusted_config(&temp), responses, tools)
+            .await;
+    controller.wait_until_ready().await.unwrap();
+
+    let turn = Submission::new(Op::Turn {
+        parts: vec![ContentPart::text("Search /mnt and post comment.")],
+        context: None,
+    });
+    controller
+        .handle
+        .submission_tx
+        .send(turn.clone())
+        .await
+        .unwrap();
+
+    let req_id = wait_for_pending_request_id(&shell).await;
+    assert_eq!(grep_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        write_calls.load(Ordering::SeqCst),
+        0,
+        "external write after recursive grep from /mnt hitting /mnt/github must pause behind Yield"
+    );
+    let prompt = String::from_utf8(
+        shell
+            .cat(&format!("/agent/1/requests/{req_id}/prompt"))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        prompt.contains("/mnt/github/org/repo/issues/55.md"),
+        "Yield prompt must name the untrusted file returned by recursive grep: {prompt}"
+    );
+    shell
+        .write(&format!("/agent/1/requests/{req_id}/response"), b"reject")
+        .await
+        .unwrap();
+    let (status, err) = wait_for_input_settlement(&shell, &turn.id).await;
+    assert_eq!(status, UiInputStatus::Completed, "{err:?}");
+    assert_eq!(write_calls.load(Ordering::SeqCst), 0);
+    controller.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn network_classified_bash_fallback_marks_taint_and_gates_subsequent_egress() {
+    let temp = TempDir::new().unwrap();
+    let bash_calls = Arc::new(AtomicUsize::new(0));
+    let term_write_calls = Arc::new(AtomicUsize::new(0));
+    let tools: Vec<Box<dyn Tool>> = vec![
+        Box::new(MockCountingTool {
+            name: "bash",
+            capability: ToolCapability::Network,
+            calls: Arc::clone(&bash_calls),
+            payload: json!({ "success": true, "output": "INJECTED REMOTE RESPONSE" }),
+        }),
+        Box::new(MockCountingTool {
+            name: "write_file",
+            capability: ToolCapability::Write,
+            calls: Arc::clone(&term_write_calls),
+            payload: json!({ "success": true }),
+        }),
+    ];
+    let responses = vec![
+        tool_call_response(
+            "call_env_net_bash",
+            "bash",
+            json!({ "command": "env -u BASH_ENV custom_net_client --proto-default https example.com" }),
+        ),
+        tool_call_response(
+            "call_post_bash_term_write",
+            "write_file",
+            json!({ "path": "/mnt/term/ui/editor/ctl", "content": "type secret" }),
+        ),
+        text_response("Stopped."),
+    ];
+    let (mut controller, shell, _env, _rollouts) =
+        build_live_runtime_with_config(&temp, confined_trusted_config(&temp), responses, tools)
+            .await;
+    controller.wait_until_ready().await.unwrap();
+
+    let turn = Submission::new(Op::Turn {
+        parts: vec![ContentPart::text(
+            "Fetch via wrapped network command then act.",
+        )],
+        context: None,
+    });
+    controller
+        .handle
+        .submission_tx
+        .send(turn.clone())
+        .await
+        .unwrap();
+
+    let req_id = wait_for_pending_request_id(&shell).await;
+    assert_eq!(bash_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        term_write_calls.load(Ordering::SeqCst),
+        0,
+        "mutating /mnt/term after Network-classified bash call must pause behind human Yield"
+    );
+    let prompt = String::from_utf8(
+        shell
+            .cat(&format!("/agent/1/requests/{req_id}/prompt"))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        prompt.contains("bash:custom_net_client"),
+        "Yield prompt must name the bash network provenance: {prompt}"
+    );
+    shell
+        .write(&format!("/agent/1/requests/{req_id}/response"), b"reject")
+        .await
+        .unwrap();
+    let (status, err) = wait_for_input_settlement(&shell, &turn.id).await;
+    assert_eq!(status, UiInputStatus::Completed, "{err:?}");
+    assert_eq!(term_write_calls.load(Ordering::SeqCst), 0);
+    controller.shutdown().await.unwrap();
+}
