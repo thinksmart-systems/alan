@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "alan-agent-protocol"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "chrono",
  "serde",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "alan-ap"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "async-trait",
  "serde",
@@ -98,7 +98,7 @@ dependencies = [
 
 [[package]]
 name = "alan-shell"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "alan-ap",
  "serde_json",
