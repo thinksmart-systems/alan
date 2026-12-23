@@ -144,6 +144,28 @@ fn active(store: Store, id: Id) -> bool {
     store.desktop.board.with(|b| b.active == Some(id))
 }
 
+/// True when this tile owns the live `canvas::render` surface.
+/// Stays true when focus moves to a non-Agent tile (Settings, Diff, Namespace,
+/// Welcome) so opening utility tiles never alters or unmounts the chat view.
+pub(super) fn owns_canvas(store: Store, id: Id) -> bool {
+    if active(store, id) {
+        return true;
+    }
+    let t = target(store, id);
+    matches!(t, Target::Agent(..) | Target::Project(_))
+        && store.desktop.owner.with(|o| *o == t)
+        && store.desktop.board.with(|b| {
+            let active_same = b
+                .active
+                .and_then(|aid| b.tile(aid))
+                .is_some_and(|at| at.target == t);
+            !active_same
+                && b.visible()
+                    .find(|tile| tile.target == t)
+                    .is_some_and(|first| first.id == id)
+        })
+}
+
 pub(crate) fn bar(store: Store) -> View {
     let d = store.desktop;
 
@@ -310,7 +332,7 @@ fn tag(store: Store, id: Id) -> View {
                 let second = if ns {
                     path(store, &target(store, id)) == namespace::HISTORY
                 } else {
-                    active(store, id) && store.stage_tab.get() == StageTab::Tape
+                    owns_canvas(store, id) && store.stage_tab.get() == StageTab::Tape
                 };
                 second == secondary
             };
@@ -432,65 +454,6 @@ fn tag(store: Store, id: Id) -> View {
         .child(view().flex_1())
         .child(trailing)
 }
-fn passive(store: Store, id: Id) -> View {
-    let messages = move || agent_messages(store, &target(store, id));
-    let status = move || {
-        target(store, id)
-            .boot()
-            .and_then(|k| instance(store, k))
-            .map_or_else(|| "Open project".into(), |i| i.state_text())
-    };
-    let draft = move || {
-        store.desktop.drafts.with(|m| {
-            m.get(&target(store, id))
-                .map(|d| preview(&d.text, 80))
-                .unwrap_or_default()
-        })
-    };
-    column()
-        .flex_1()
-        .min_h(px(0.))
-        .cursor_pointer()
-        .on_press(move || store.activate(id))
-        .child(
-            scroll().flex_1().min_h(px(0.)).child(
-                column()
-                    .p(px(22.))
-                    .gap(px(18.))
-                    .child(when(
-                        move || messages().is_empty() && status() == "idle",
-                        super::blank::empty_conversation,
-                    ))
-                    .child(when(
-                        move || messages().is_empty() && status() != "idle",
-                        move || small(status),
-                    ))
-                    .child(each(
-                        move || {
-                            let all = messages();
-                            let start = all.len().saturating_sub(6);
-                            all.into_iter().skip(start).enumerate().collect::<Vec<_>>()
-                        },
-                        |(n, m): &(usize, crate::model::Message)| {
-                            (*n, crate::model::content_hash(m))
-                        },
-                        |m, _| canvas::message_row(m.get().1, None),
-                    ))
-                    .child(body(move || {
-                        if let Target::Agent(k, p) = target(store, id)
-                            && store.instances.with(|list| {
-                                list.iter().any(|i| i.key() == k && i.agent_path() == p)
-                            })
-                        {
-                            return store.live_for(&k);
-                        }
-                        String::new()
-                    })),
-            ),
-        )
-        .child(super::blank::draft_preview(draft))
-}
-
 fn tile(store: Store, id: Id) -> View {
     let d = store.desktop;
     let mut content = column()
@@ -544,7 +507,7 @@ fn tile(store: Store, id: Id) -> View {
             content = content.child(crate::session_restore::render_restore_notice(store, boot));
         }
         let switching = move || {
-            active(store, id)
+            owns_canvas(store, id)
                 && store
                     .focused()
                     .is_some_and(|i| i.link == Link::Live && !i.snap_current())
@@ -552,7 +515,7 @@ fn tile(store: Store, id: Id) -> View {
         let issue = move || {
             store
                 .focused()
-                .filter(|i| i.link == Link::Live && i.snap_current() && active(store, id))
+                .filter(|i| i.link == Link::Live && i.snap_current() && owns_canvas(store, id))
                 .and_then(|i| i.snap.child_issue)
         };
         // A one-off Agent may have exited. Its canvas and event file can
@@ -562,8 +525,13 @@ fn tile(store: Store, id: Id) -> View {
             _ => Vec::new(),
         };
         content = content
+            .on_press(move || {
+                if !active(store, id) {
+                    store.activate(id);
+                }
+            })
             .child(when(
-                move || active(store, id) && !results().is_empty(),
+                move || owns_canvas(store, id) && !results().is_empty(),
                 move || {
                     scroll()
                         .h(move || px((results().len().min(2) * 21 + 6) as f32))
@@ -571,7 +539,7 @@ fn tile(store: Store, id: Id) -> View {
                 },
             ))
             .child(when(
-                move || active(store, id) && !switching() && issue().is_none(),
+                move || owns_canvas(store, id) && !switching() && issue().is_none(),
                 move || canvas::render(store),
             ))
             .child(when(
@@ -596,7 +564,40 @@ fn tile(store: Store, id: Id) -> View {
             .child(when(switching, move || {
                 column().p(px(20.)).child(small("Reading Agent…"))
             }))
-            .child(when(move || !active(store, id), move || passive(store, id)));
+            .child(when(
+                move || !owns_canvas(store, id),
+                move || {
+                    let tile_target = move || target(store, id);
+                    canvas::sibling_view(
+                        store,
+                        move || agent_messages(store, &tile_target()),
+                        move || {
+                            tile_target()
+                                .boot()
+                                .and_then(|k| instance(store, k))
+                                .map_or_else(|| "Open project".into(), |i| i.state_text())
+                        },
+                        move || {
+                            store.desktop.drafts.with(|m| {
+                                m.get(&tile_target())
+                                    .map(|d| d.text.clone())
+                                    .unwrap_or_default()
+                            })
+                        },
+                        move || match tile_target() {
+                            Target::Agent(k, p)
+                                if store.instances.with(|l| {
+                                    l.iter().any(|i| i.key() == k && i.agent_path() == p)
+                                }) =>
+                            {
+                                store.live_for(&k)
+                            }
+                            _ => String::new(),
+                        },
+                        move || store.activate(id),
+                    )
+                },
+            ));
     }
     column()
         .relative()

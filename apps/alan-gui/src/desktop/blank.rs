@@ -313,28 +313,6 @@ pub(super) fn engraving(tint: fn() -> Hsla) -> View {
     }
 }
 
-pub(super) fn draft_preview(draft: impl Fn() -> String + Copy + 'static) -> View {
-    view().child(when(
-        move || !draft().is_empty(),
-        move || {
-            column()
-                .mx(px(24.))
-                .mb(px(31.))
-                .gap(px(9.))
-                .child(divider_h())
-                .child(
-                    row()
-                        .child(small("Draft").font_weight(FontWeight::MEDIUM))
-                        .child(
-                            body(draft)
-                                .font_family(move || draft_font(&draft()))
-                                .truncate(),
-                        ),
-                )
-        },
-    ))
-}
-
 pub(crate) fn empty_conversation() -> View {
     column()
         .pt(px(82.))

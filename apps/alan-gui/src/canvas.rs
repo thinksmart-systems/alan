@@ -289,6 +289,79 @@ pub fn render(store: Store) -> View {
         .child(when(show_dock, move || dock(store)))
 }
 
+/// Read-only projection for a second Agent tile when another Agent tile owns
+/// the live composer; preserves full messages and composer geometry on blur.
+pub(crate) fn sibling_view(
+    _store: Store,
+    messages: impl Fn() -> Vec<Message> + Copy + 'static,
+    status: impl Fn() -> String + Copy + 'static,
+    draft: impl Fn() -> String + Copy + 'static,
+    live: impl Fn() -> String + Copy + 'static,
+    activate: impl Fn() + Copy + 'static,
+) -> View {
+    let empty_draft = move || draft().trim().is_empty();
+    let composer_mirror = reading(
+        column().gap(px(4.)).pb(px(4.)).child(
+            composer_frame()
+                .child(
+                    composer_text().child(
+                        view().h(px(40.)).overflow_hidden().child(
+                            text(move || {
+                                let v = draft();
+                                if v.is_empty() {
+                                    "Ask Alan, or type / for actions…".into()
+                                } else {
+                                    v
+                                }
+                            })
+                            .text_size(px(ts::READING))
+                            .text_color(move || {
+                                if empty_draft() {
+                                    ink::muted()
+                                } else {
+                                    ink::text()
+                                }
+                            }),
+                        ),
+                    ),
+                )
+                .child(
+                    composer_tools()
+                        .child(project_tool(|| "Mount".into(), "Click to focus", activate))
+                        .child(view().flex_1())
+                        .child(send_control(empty_draft, "Click to focus")),
+                ),
+        ),
+    );
+    column()
+        .flex_1()
+        .min_h(px(0.))
+        .gap(px(0.))
+        .on_press(activate)
+        .child(
+            scroll().flex_1().min_h(px(0.)).child(reading(
+                column()
+                    .py(px(12.))
+                    .gap(px(12.))
+                    .child(when(
+                        move || messages().is_empty() && status() == "idle",
+                        crate::desktop::empty_conversation,
+                    ))
+                    .child(when(
+                        move || messages().is_empty() && status() != "idle",
+                        move || small(status),
+                    ))
+                    .child(each(
+                        move || messages().into_iter().enumerate().collect::<Vec<_>>(),
+                        |(n, m): &(usize, Message)| (*n, content_hash(m)),
+                        |m, _| message_row(m.get().1, None),
+                    ))
+                    .child(body(live)),
+            )),
+        )
+        .child(composer_mirror)
+}
+
 /// Centered reading column (`max_w 776px`).
 pub fn reading(child: impl IntoElement) -> View {
     view()
