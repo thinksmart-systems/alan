@@ -740,3 +740,151 @@ async fn child_workstream_mount_allowlist_enforces_least_privilege_end_to_end() 
         manager.shutdown().await.unwrap();
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn explicit_package_projects_only_active_scripts_and_rejects_symlink_escape() {
+    use std::sync::Mutex;
+
+    #[derive(Debug, Default)]
+    struct CapturingAdapter {
+        seen_scripts: Mutex<Vec<Vec<std::path::PathBuf>>>,
+    }
+
+    impl crate::HostMountExportAdapter for CapturingAdapter {
+        fn tool_execution_adapter(
+            &self,
+            _projections: &[crate::HostMountToolProjection],
+            _requested_namespace_cwd: &std::path::Path,
+        ) -> anyhow::Result<Arc<dyn alan_agent_engine::tools::ToolExecutionAdapter>> {
+            anyhow::bail!("unexpected direct call")
+        }
+
+        fn tool_execution_adapter_with_package_scripts(
+            &self,
+            _projections: &[crate::HostMountToolProjection],
+            package_scripts: &[crate::PackageScriptProjection],
+            _requested_namespace_cwd: &std::path::Path,
+        ) -> anyhow::Result<Arc<dyn alan_agent_engine::tools::ToolExecutionAdapter>> {
+            self.seen_scripts.lock().unwrap().push(
+                package_scripts
+                    .iter()
+                    .map(|p| p.namespace_path.clone())
+                    .collect(),
+            );
+            anyhow::bail!("captured")
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let pkg_store = temp.path().join("packages");
+    let packages = PackageService::open(pkg_store.clone()).unwrap();
+    for (pkg_id, skill_id, script_name) in [
+        ("active-pack", "audit-skill", "verify.py"),
+        ("catalog-only-pack", "dormant-skill", "dormant.py"),
+    ] {
+        let installed = packages
+            .execute(PackageCommand::Install {
+                request_id: format!("install-{pkg_id}"),
+                package_id: pkg_id.to_string(),
+                snapshot: PackageSnapshot {
+                    source_name: skill_id.to_string(),
+                    entries: vec![
+                        PackageSnapshotEntry {
+                            path: "SKILL.md".to_string(),
+                            bytes: format!(
+                                "---\nname: {skill_id}\ndescription: Skill {skill_id}.\n---\nRun scripts/{script_name}.\n"
+                            )
+                            .into_bytes(),
+                            executable: false,
+                        },
+                        PackageSnapshotEntry {
+                            path: format!("scripts/{script_name}"),
+                            bytes: b"#!/usr/bin/env python3\nprint('ok')\n".to_vec(),
+                            executable: true,
+                        },
+                    ],
+                },
+            })
+            .unwrap();
+        assert!(installed.success, "{}", installed.message);
+    }
+
+    let adapter = Arc::new(CapturingAdapter::default());
+    let mut cfg = ServiceManagerConfig::ephemeral(
+        AgentProcessConfig::default(),
+        ProcessLaunchContext::root(),
+        LlmClient::new(MockLlmProvider::new()),
+        ToolRegistry::new(),
+    )
+    .with_explicit_root_package_bindings(vec![RootPackageBinding {
+        package_id: "active-pack".to_string(),
+        mode: RootBindingMode::SkillsOnly,
+        fileserver: None,
+        updated_at: chrono::Utc::now(),
+    }]);
+    cfg.include_builtin_skills = false;
+    cfg.package_store = Some(pkg_store.clone());
+    cfg.host_mount_adapter = adapter.clone();
+
+    let manager = ServiceManager::boot(cfg).await.unwrap();
+    let root_pid = manager.root_pid();
+    let host_mount = manager.host_mount();
+
+    #[derive(Debug)]
+    struct DummyExport;
+    impl crate::HostMountExport for DummyExport {
+        fn file_tree(&self) -> alan_ap::InProcessTransport {
+            alan_ap::InProcessTransport::new(Arc::new(alan_ap::reference::MemFs::empty()))
+        }
+        fn revoke(&self) {}
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+    host_mount
+        .grant_direct_with_scopes(
+            root_pid,
+            "proj-1".to_string(),
+            "project".to_string(),
+            "/mnt/project".to_string(),
+            crate::HostMountAccess::ReadWrite,
+            Arc::new(DummyExport),
+            "test",
+            Vec::new(),
+        )
+        .unwrap();
+    let _ = alan_agent_engine::tools::ToolExecutionAuthority::reconcile(
+        host_mount.as_ref(),
+        root_pid.as_u64(),
+        alan_agent_engine::tools::ToolExecutionBinding::awaiting_host_projection(
+            std::path::PathBuf::from("/mnt/project"),
+            temp.path().to_path_buf(),
+        ),
+    );
+    let captured = adapter.seen_scripts.lock().unwrap().clone();
+    assert_eq!(
+        captured,
+        vec![vec![std::path::PathBuf::from(
+            "/lib/pkg/active-pack/skills/audit-skill/scripts"
+        )]],
+        "only active --package scripts/ should be projected; catalog-only-pack must be excluded"
+    );
+    manager.shutdown().await.unwrap();
+
+    // Tampering with an installed package's `scripts/` via an escaping symlink must fail closed.
+    let outside = temp.path().join("outside.py");
+    std::fs::write(&outside, "print('escape')\n").unwrap();
+    let lease = packages.acquire("active-pack").unwrap();
+    let scripts_dir = lease.content_root().join("skills/audit-skill/scripts");
+    std::os::unix::fs::symlink(&outside, scripts_dir.join("escape.py")).unwrap();
+    let mut ctx = ProcessLaunchContext::root();
+    let err =
+        crate::runtime::packages::project_package_skills_only(&packages, &mut ctx, "active-pack")
+            .unwrap_err()
+            .to_string();
+    assert!(
+        err.contains("symlink") || err.contains("escapes package root"),
+        "{err}"
+    );
+}

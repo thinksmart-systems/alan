@@ -1,20 +1,77 @@
 //! `ToolExecutionAuthority` projection and direct delegated-grant activation for `HostMountService`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use alan_agent_engine::GitPushDelegationScope;
-use alan_agent_engine::tools::{ToolExecutionAuthority, ToolExecutionBinding};
+use alan_agent_engine::tools::{
+    ToolExecutionAdapter, ToolExecutionAuthority, ToolExecutionBinding,
+};
 use alan_kernel::Pid;
 use anyhow::{Context, Result, ensure};
 
 use super::{
-    Grant, HostMountAccess, HostMountExport, HostMountGrantRecord, HostMountService,
-    HostMountToolProjection, Projection, audit, namespace_paths_strictly_overlap,
+    Grant, HostMountAccess, HostMountExport, HostMountExportAdapter, HostMountGrantRecord,
+    HostMountService, HostMountToolProjection, Projection, audit, namespace_paths_strictly_overlap,
     validate_mount_namespace_path,
 };
 
+#[derive(Debug, Default)]
+pub struct UnavailableHostMountExportAdapter;
+
+impl HostMountExportAdapter for UnavailableHostMountExportAdapter {
+    fn tool_execution_adapter(
+        &self,
+        _projections: &[HostMountToolProjection],
+        _requested_namespace_cwd: &Path,
+    ) -> Result<Arc<dyn ToolExecutionAdapter>> {
+        anyhow::bail!("Host Mount Tool adapter is unavailable")
+    }
+}
+
+/// Read-only native `scripts/` directory belonging to an active package on a Process.
+///
+/// Kept separate from `/mnt` Host Mount grants so it never appears in `/mnt/host-mount`
+/// grant records, audit logs, prompts, or events, and can never widen write authority.
+#[derive(Clone)]
+pub struct PackageScriptProjection {
+    pub namespace_path: PathBuf,
+    host_path: PathBuf,
+}
+
+impl std::fmt::Debug for PackageScriptProjection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PackageScriptProjection")
+            .field("namespace_path", &self.namespace_path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PackageScriptProjection {
+    pub fn new(namespace_path: PathBuf, host_path: PathBuf) -> Self {
+        Self {
+            namespace_path,
+            host_path,
+        }
+    }
+
+    pub fn host_path(&self) -> &Path {
+        &self.host_path
+    }
+}
+
 impl HostMountService {
+    /// Bind active package `scripts/` directories for read-only shell sandbox projection on `pid`.
+    /// Never registers a `/mnt` Host Mount grant or audit entry.
+    pub fn set_process_package_scripts(&self, pid: Pid, scripts: Vec<PackageScriptProjection>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if scripts.is_empty() {
+            state.package_scripts.remove(&pid);
+        } else {
+            state.package_scripts.insert(pid, scripts);
+        }
+    }
     /// Activate a pre-authorized native Host Mount directly onto `pid` with narrow
     /// standing `git push` scopes (for Host-validated saved project delegations).
     #[allow(
@@ -229,14 +286,16 @@ impl ToolExecutionAuthority for HostMountService {
                     })
             })
             .collect::<Vec<_>>();
+        let package_scripts = state.package_scripts.get(&pid).cloned().unwrap_or_default();
         drop(state);
 
         binding.clear_adapter();
         if !projections.is_empty() {
-            binding.set_adapter(
-                self.adapter
-                    .tool_execution_adapter(&projections, &requested_namespace_cwd)?,
-            );
+            binding.set_adapter(self.adapter.tool_execution_adapter_with_package_scripts(
+                &projections,
+                &package_scripts,
+                &requested_namespace_cwd,
+            )?);
         }
         let selected_grant = cwd_grants
             .iter()

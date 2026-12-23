@@ -275,6 +275,125 @@ fn collect_skill_references(
         .collect()
 }
 
+fn collect_package_script_projections(
+    lease: &PackageReferenceLease,
+    namespace_root: &str,
+) -> Result<Vec<crate::PackageScriptProjection>> {
+    let Ok(canonical_content) = lease.disk_content_root() else {
+        return Ok(Vec::new());
+    };
+    let record = lease.record();
+    let mut candidates = Vec::new();
+    for export in &record.exports {
+        let trimmed = export.root.trim_matches('/');
+        if !trimmed.is_empty() {
+            candidates.push(format!("{trimmed}/scripts"));
+        }
+    }
+    candidates.push("scripts".to_string());
+    let mut projected = Vec::new();
+    let mut seen_host = BTreeSet::new();
+    for relative in candidates {
+        let rel_path = Path::new(&relative);
+        ensure!(
+            !rel_path.is_absolute()
+                && rel_path
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_))),
+            "invalid package scripts relative path `{relative}` in `{}`",
+            record.id
+        );
+        let candidate = canonical_content.join(rel_path);
+        if let Err(err) = std::fs::symlink_metadata(&candidate) {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                continue;
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "inspect package scripts directory `{relative}` in `{}`",
+                    record.id
+                )
+            });
+        }
+        let canonical_scripts = std::fs::canonicalize(&candidate).with_context(|| {
+            format!(
+                "package scripts directory `{relative}` in `{}` cannot be resolved",
+                record.id
+            )
+        })?;
+        ensure!(
+            canonical_scripts.starts_with(&canonical_content),
+            "package scripts directory `{relative}` in `{}` escapes immutable revision",
+            record.id
+        );
+        ensure!(
+            canonical_scripts.is_dir(),
+            "package scripts path `{relative}` in `{}` is not a directory",
+            record.id
+        );
+        validate_no_escaping_symlinks(&canonical_scripts, &canonical_content, &record.id)?;
+        if seen_host.insert(canonical_scripts.clone()) {
+            projected.push(crate::PackageScriptProjection::new(
+                PathBuf::from(format!("{namespace_root}/{relative}")),
+                canonical_scripts,
+            ));
+        }
+    }
+    Ok(projected)
+}
+
+fn validate_no_escaping_symlinks(dir: &Path, root: &Path, package_id: &str) -> Result<()> {
+    let mut visited = std::collections::HashSet::new();
+    let mut active = std::collections::HashSet::new();
+    let mut stack = vec![(dir.to_path_buf(), false)];
+    while let Some((current, exiting)) = stack.pop() {
+        if exiting {
+            active.remove(&current);
+            visited.insert(current);
+            continue;
+        }
+        if visited.contains(&current) {
+            continue;
+        }
+        ensure!(
+            active.insert(current.clone()),
+            "cyclic symlink in package `{package_id}` scripts directory"
+        );
+        stack.push((current.clone(), true));
+        for entry in std::fs::read_dir(&current)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                let target = std::fs::canonicalize(&path).with_context(|| {
+                    format!(
+                        "symlink in package `{package_id}` scripts directory cannot be resolved"
+                    )
+                })?;
+                ensure!(
+                    target.starts_with(root),
+                    "symlink in package `{package_id}` scripts directory escapes package root"
+                );
+                if target.is_dir() {
+                    ensure!(
+                        !active.contains(&target),
+                        "cyclic symlink in package `{package_id}` scripts directory"
+                    );
+                    if !visited.contains(&target) {
+                        stack.push((target, false));
+                    }
+                }
+            } else if meta.is_dir() {
+                let canonical_child = std::fs::canonicalize(&path)?;
+                if !visited.contains(&canonical_child) {
+                    stack.push((canonical_child, false));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn project_package_sync_inner(
     package_service: &Arc<PackageService>,
     launch_context: &mut ProcessLaunchContext,
@@ -293,6 +412,10 @@ fn project_package_sync_inner(
         crate::PackageKind::Installed => ProcessPackageKind::Installed,
     };
     let skills = collect_skill_references(&record, &lease)?;
+    launch_context.add_package_script_projections(collect_package_script_projections(
+        &lease,
+        &namespace_root,
+    )?);
 
     let mcp_exports = match (mode, record.export_kind) {
         (PackageProjectionMode::SkillsOnly, _) => Vec::new(),

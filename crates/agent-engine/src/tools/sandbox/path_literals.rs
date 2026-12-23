@@ -541,6 +541,8 @@ fn absolute_path_match_has_path_prefix(text: &str, start: usize) -> bool {
         || prev == b'*'
         || prev == b'?'
         || prev == b']'
+        || (prev == b'}' && text[..start].contains("${"))
+        || (prev == b')' && text[..start].contains("$("))
         || prev.is_ascii_alphanumeric()
 }
 

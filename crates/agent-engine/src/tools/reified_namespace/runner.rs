@@ -228,6 +228,7 @@ done
 
 cwd="$1"; shift
 command_path="$1"; shift
+package_scripts="$1"; shift
 private_env="$1"; shift
 private_output="$1"; shift
 mkdir -m 700 "${root}${private_env}" || fail "create private environment"
@@ -247,13 +248,14 @@ while [ "$runtime_count" -gt 0 ]; do
   ln -s "$target" "${root}${private_env}/rustup/toolchains/${name}" || fail "link private Rustup runtime"
   runtime_count=$((runtime_count - 1))
 done
-exec "$chroot_bin" "$root" "$namespace_shell" -c "$command_script" alan-reified-command "$cwd" "$command_path" "$private_env" "$private_output" "$toolchain_override" "$namespace_setpriv" "$namespace_shell" "$@" 3>"$setup_marker"
+exec "$chroot_bin" "$root" "$namespace_shell" -c "$command_script" alan-reified-command "$cwd" "$command_path" "$package_scripts" "$private_env" "$private_output" "$toolchain_override" "$namespace_setpriv" "$namespace_shell" "$@" 3>"$setup_marker"
 "#;
 
 #[cfg(target_os = "linux")]
 pub(super) const LINUX_REIFIED_COMMAND_SCRIPT: &str = r#"
 cd "$1" || exit 126; shift
 PATH="$1"; shift
+package_scripts="$1"; shift
 private_env="$1"; shift
 private_output="$1"; shift
 HOME="${private_env}/home"
@@ -263,6 +265,10 @@ TMPDIR="${private_env}/tmp"
 XDG_CACHE_HOME="${private_env}/cache"
 RUSTUP_AUTO_INSTALL=0
 export PATH HOME CARGO_HOME RUSTUP_HOME TMPDIR XDG_CACHE_HOME RUSTUP_AUTO_INSTALL
+if [ -n "$package_scripts" ]; then
+  ALAN_PACKAGE_SCRIPTS="$package_scripts"
+  export ALAN_PACKAGE_SCRIPTS
+fi
 if [ "$private_output" = 1 ]; then
   CARGO_TARGET_DIR="${private_env}/target"
   export CARGO_TARGET_DIR
