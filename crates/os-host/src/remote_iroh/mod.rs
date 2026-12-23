@@ -11,9 +11,31 @@ pub mod store;
 pub mod transport;
 pub mod wake;
 
+use std::sync::{Arc, Mutex};
+
 use anyhow::{Context, Result, ensure};
 use iroh::{RelayMode, RelayUrl};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
+#[derive(Clone, Default)]
+pub(super) struct RevocationListenerList(Arc<Mutex<Vec<Arc<dyn RemoteTransportRevocationHook>>>>);
+
+impl RevocationListenerList {
+    pub(super) fn push(&self, listener: Arc<dyn RemoteTransportRevocationHook>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(listener);
+    }
+
+    pub(super) async fn notify(&self, peer_id: &str) -> Result<(), alan_ap::ErrorCode> {
+        let listeners = self.0.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        for listener in listeners {
+            listener.on_peer_revoked(peer_id).await?;
+        }
+        Ok(())
+    }
+}
 
 const MAX_STREAM_HEADER_BYTES: usize = 512;
 

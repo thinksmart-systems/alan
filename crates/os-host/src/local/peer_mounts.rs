@@ -10,8 +10,9 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use alan_kernel::{Access, LiveNamespace, Pid};
-use alan_service_manager::{ServiceManager, validate_export_name};
+use alan_service_manager::{RemoteTransportRevocationHook, ServiceManager, validate_export_name};
 use anyhow::{Context, Result, bail, ensure};
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -68,7 +69,7 @@ struct ActivePeerMount {
 #[derive(Default)]
 struct PeerMountState {
     mounts: BTreeMap<(Option<u64>, String), ActivePeerMount>,
-    revocation_gen: u64,
+    revocation_gens: BTreeMap<String, u64>,
 }
 
 /// Host-owned registry of active directional `/mnt/peer/<alias>` mounts.
@@ -143,7 +144,11 @@ impl PeerMountManager {
                 "peer mount `{mount_path}` is already active for an overlapping namespace target (requested {:?})",
                 request.target_pid
             );
-            guard.revocation_gen
+            guard
+                .revocation_gens
+                .get(&peer_record.peer_id)
+                .copied()
+                .unwrap_or(0)
         };
 
         let target_namespaces =
@@ -172,7 +177,12 @@ impl PeerMountManager {
         };
 
         let mut guard = self.state.lock().await;
-        if guard.revocation_gen != start_revocation_gen
+        let current_revocation_gen = guard
+            .revocation_gens
+            .get(&peer_record.peer_id)
+            .copied()
+            .unwrap_or(0);
+        if current_revocation_gen != start_revocation_gen
             || store.find_peer(&peer_record.peer_id)?.is_none()
         {
             drop(guard);
@@ -244,13 +254,22 @@ impl PeerMountManager {
         let removed = self.resolve_store()?.remove_peer(trimmed)?;
         let removed_peer_id = removed.as_ref().map(|r| r.peer_id.clone());
         let match_peer_id = removed_peer_id.as_deref().unwrap_or(trimmed);
+        self.unmount_for_peer_id(match_peer_id).await;
+        Ok(removed_peer_id)
+    }
+
+    pub(super) async fn unmount_for_peer_id(&self, peer_id: &str) {
         let entries: Vec<ActivePeerMount> = {
             let mut guard = self.state.lock().await;
-            guard.revocation_gen = guard.revocation_gen.saturating_add(1);
+            let gen_entry = guard
+                .revocation_gens
+                .entry(peer_id.to_string())
+                .or_insert(0);
+            *gen_entry = gen_entry.saturating_add(1);
             let keys: Vec<_> = guard
                 .mounts
                 .iter()
-                .filter(|(_, entry)| entry.record.peer_id == match_peer_id)
+                .filter(|(_, entry)| entry.record.peer_id == peer_id)
                 .map(|(k, _)| k.clone())
                 .collect();
             let entries: Vec<_> = keys
@@ -267,7 +286,6 @@ impl PeerMountManager {
         for active in entries {
             active.attached.disconnect().await;
         }
-        Ok(removed_peer_id)
     }
 
     pub(super) async fn unmount_all(&self) {
@@ -288,6 +306,14 @@ impl PeerMountManager {
         for active in entries {
             active.attached.disconnect().await;
         }
+    }
+}
+
+#[async_trait]
+impl RemoteTransportRevocationHook for PeerMountManager {
+    async fn on_peer_revoked(&self, peer_id: &str) -> Result<(), alan_ap::ErrorCode> {
+        self.unmount_for_peer_id(peer_id).await;
+        Ok(())
     }
 }
 

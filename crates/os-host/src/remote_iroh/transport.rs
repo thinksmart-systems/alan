@@ -29,7 +29,10 @@ use super::store::{
     normalize_dialable_socket, now_unix_rfc3339, peer_record_to_endpoint_addr,
 };
 use super::wake::{HostWakeDispatcher, WakeDispatchConfig};
-use super::{ALPN_AP_V1, ALPN_PAIR_V1, IrohRelayConfig, IrohTransportConfig, read_stream_header};
+use super::{
+    ALPN_AP_V1, ALPN_PAIR_V1, IrohRelayConfig, IrohTransportConfig, RevocationListenerList,
+    read_stream_header,
+};
 
 const QUIC_CLOSE_UNAUTHORIZED: u32 = 403;
 const QUIC_CLOSE_REVOKED: u32 = 410;
@@ -108,6 +111,7 @@ impl ActiveConnections {
 struct IrohRevocationHook {
     store: RemoteHostStore,
     active: ActiveConnections,
+    listeners: RevocationListenerList,
 }
 
 #[async_trait]
@@ -122,7 +126,7 @@ impl RemoteTransportRevocationHook for IrohRevocationHook {
             alan_ap::ErrorCode::Io
         })?;
         self.active.close_peer(peer_id, b"peer revoked");
-        Ok(())
+        self.listeners.notify(peer_id).await
     }
 }
 
@@ -133,6 +137,7 @@ pub struct IrohRemoteServer {
     service: Arc<RemoteAccessService>,
     pairing: Arc<PendingPairingRegistry>,
     active: ActiveConnections,
+    revocation_listeners: RevocationListenerList,
     host_label: String,
     sleep_guard: SleepAssertionGuard,
     shutdown_tx: watch::Sender<bool>,
@@ -158,10 +163,12 @@ impl IrohRemoteServer {
         .await?;
 
         let active = ActiveConnections::default();
+        let revocation_listeners = RevocationListenerList::default();
         service
             .set_revocation_hook(Arc::new(IrohRevocationHook {
                 store: store.clone(),
                 active: active.clone(),
+                listeners: revocation_listeners.clone(),
             }))
             .await;
 
@@ -188,6 +195,7 @@ impl IrohRemoteServer {
             service,
             pairing,
             active,
+            revocation_listeners,
             host_label: config.host_label,
             sleep_guard,
             shutdown_tx,
@@ -259,6 +267,11 @@ impl IrohRemoteServer {
         let report = self.service.revoke_peer(&peer_id).await;
         self.active.close_peer(&peer_id, b"peer revoked");
         Ok(Some(report))
+    }
+
+    /// Register a listener notified whenever a peer is revoked via any revocation path.
+    pub fn add_revocation_listener(&self, listener: Arc<dyn RemoteTransportRevocationHook>) {
+        self.revocation_listeners.push(listener);
     }
 
     /// Currently connected remote peer IDs.

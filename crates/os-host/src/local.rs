@@ -267,6 +267,10 @@ impl AlanOsHost {
             self.remote_store_override.clone(),
             self.remote_relay_override.clone(),
         ));
+        if let Some(remote_server) = &self.remote_server {
+            remote_server.add_revocation_listener(Arc::clone(&peer_mounts)
+                as Arc<dyn alan_service_manager::RemoteTransportRevocationHook>);
+        }
         loop {
             tokio::select! {
                 _ = &mut shutdown => break,
