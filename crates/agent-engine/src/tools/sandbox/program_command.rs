@@ -88,6 +88,7 @@ impl Sandbox {
             let mut command = tokio::process::Command::new(program);
             command.args(args);
             command.current_dir(cwd);
+            self.apply_package_script_env(&mut command);
             return Ok(command);
         }
 
@@ -173,6 +174,7 @@ impl Sandbox {
         command.current_dir(cwd);
         self.maybe_apply_gh_config_dir_override(&mut command, cwd, backend);
         self.maybe_sanitize_cargo_target_dir(&mut command, cwd, backend);
+        self.apply_package_script_env(&mut command);
         Ok(command)
     }
 
@@ -309,6 +311,28 @@ impl Sandbox {
             }
         }
         false
+    }
+
+    pub(super) fn apply_package_script_env(&self, command: &mut tokio::process::Command) {
+        if self.package_script_roots.is_empty() {
+            return;
+        }
+        // Append active package `scripts/` directories to PATH so system binaries always take
+        // precedence while executable package helpers can be invoked directly by filename.
+        let mut path_entries: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|raw| std::env::split_paths(&raw).collect())
+            .unwrap_or_default();
+        for root in &self.package_script_roots {
+            if !path_entries.iter().any(|existing| existing == root) {
+                path_entries.push(root.clone());
+            }
+        }
+        if let Ok(joined) = std::env::join_paths(&path_entries) {
+            command.env("PATH", joined);
+        }
+        if let Ok(joined) = std::env::join_paths(&self.package_script_roots) {
+            command.env("ALAN_PACKAGE_SCRIPTS", joined);
+        }
     }
 }
 

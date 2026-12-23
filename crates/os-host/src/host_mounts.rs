@@ -10,7 +10,7 @@ mod shell_sandbox;
 #[path = "host_mounts/text_projection.rs"]
 mod text_projection;
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use alan_agent_engine::tools::{PROTECTED_SUBPATHS, Sandbox, SandboxSpec, ToolExecutionAdapter};
@@ -18,9 +18,10 @@ use alan_ap::InProcessTransport;
 use alan_hostfs::{HostDirAccess, HostDirFs, HostDirPolicy};
 use alan_service_manager::{
     HostMountAccess, HostMountExport, HostMountExportAdapter, HostMountGrantRecord,
-    HostMountService, HostMountToolProjection,
+    HostMountService, HostMountToolProjection, PackageScriptProjection,
 };
 use anyhow::{Context, Result};
+use shell_sandbox::{longest_host_mount, longest_namespace_mount, normalize_tool_namespace_path};
 
 /// Native Host adapter. This is the only component that turns a raw Host path
 /// into a hostfs tree and native Tool sandbox authority.
@@ -73,6 +74,8 @@ struct NativeToolMount {
 #[derive(Debug)]
 struct NativeToolExecutionAdapter {
     mounts: Vec<NativeToolMount>,
+    package_script_mounts: Vec<NativeToolMount>,
+    projection_mounts: Vec<NativeToolMount>,
     namespace_cwd: PathBuf,
     cwd: Option<PathBuf>,
     sandbox: Sandbox,
@@ -183,7 +186,7 @@ impl ToolExecutionAdapter for NativeToolExecutionAdapter {
     fn visible_path(&self, host_path: &Path) -> PathBuf {
         let host_path = dunce::canonicalize(host_path)
             .unwrap_or_else(|_| dunce::simplified(host_path).to_path_buf());
-        self.mounts
+        self.projection_mounts
             .iter()
             .filter_map(|mount| {
                 host_path.strip_prefix(&mount.host_path).ok().map(|suffix| {
@@ -198,7 +201,7 @@ impl ToolExecutionAdapter for NativeToolExecutionAdapter {
     }
 
     fn project_text(&self, text: &str) -> String {
-        text_projection::project_text(text, &self.mounts)
+        text_projection::project_text(text, &self.projection_mounts)
     }
 
     fn sandbox(&self) -> Result<Sandbox> {
@@ -211,7 +214,11 @@ impl ToolExecutionAdapter for NativeToolExecutionAdapter {
 
     fn shell_execution_at(&self, namespace_cwd: &Path, path: &Path) -> Result<(PathBuf, Sandbox)> {
         let resolved_ns = self.resolve_directory(namespace_cwd, path)?;
-        shell_sandbox::resolve_shell_execution_for_directory(&self.mounts, &resolved_ns)
+        shell_sandbox::resolve_shell_execution_for_directory(
+            &self.mounts,
+            &self.package_script_mounts,
+            &resolved_ns,
+        )
     }
 }
 
@@ -219,6 +226,15 @@ impl HostMountExportAdapter for NativeHostMountExportAdapter {
     fn tool_execution_adapter(
         &self,
         projections: &[HostMountToolProjection],
+        requested_namespace_cwd: &Path,
+    ) -> Result<Arc<dyn ToolExecutionAdapter>> {
+        self.tool_execution_adapter_with_package_scripts(projections, &[], requested_namespace_cwd)
+    }
+
+    fn tool_execution_adapter_with_package_scripts(
+        &self,
+        projections: &[HostMountToolProjection],
+        package_scripts: &[PackageScriptProjection],
         requested_namespace_cwd: &Path,
     ) -> Result<Arc<dyn ToolExecutionAdapter>> {
         let mounts = projections
@@ -277,10 +293,17 @@ impl HostMountExportAdapter for NativeHostMountExportAdapter {
             .strip_prefix(&selected.namespace_path)
             .ok()
             .map(|suffix| selected.host_path.join(suffix));
+        let package_script_mounts =
+            shell_sandbox::validate_package_script_projections(package_scripts)?;
+        let mut projection_mounts = mounts.clone();
+        projection_mounts.extend(package_script_mounts.iter().cloned());
         let sandbox_mounts = shell_sandbox::sandbox_host_mounts(&mounts);
-        let shell_sandbox = shell_sandbox::build_shell_sandbox_for_mount(&mounts, selected);
+        let shell_sandbox =
+            shell_sandbox::build_shell_sandbox_for_mount(&mounts, &package_script_mounts, selected);
         Ok(Arc::new(NativeToolExecutionAdapter {
             mounts,
+            package_script_mounts,
+            projection_mounts,
             namespace_cwd,
             cwd,
             sandbox: Sandbox::from_spec(SandboxSpec::from_host_mounts(&sandbox_mounts)),
@@ -367,43 +390,6 @@ pub(crate) fn native_export_host_path(export: &dyn HostMountExport) -> Option<Pa
         .downcast_ref::<NativeHostMountExport>()
         .filter(|native| native.root_is_current())
         .map(|native| native.host_path.clone())
-}
-
-fn normalize_tool_namespace_path(path: PathBuf) -> Result<PathBuf> {
-    anyhow::ensure!(path.is_absolute(), "Tool namespace path must be absolute");
-    let mut normalized = PathBuf::from("/");
-    for component in path.components() {
-        match component {
-            Component::RootDir => {}
-            Component::CurDir => {}
-            Component::Normal(part) => normalized.push(part),
-            Component::ParentDir => {
-                anyhow::ensure!(normalized.pop(), "Tool namespace path escapes root");
-            }
-            Component::Prefix(_) => anyhow::bail!("Tool namespace path contains a Host prefix"),
-        }
-    }
-    Ok(normalized)
-}
-
-fn longest_namespace_mount<'a>(
-    mounts: &'a [NativeToolMount],
-    path: &Path,
-) -> Option<&'a NativeToolMount> {
-    mounts
-        .iter()
-        .filter(|mount| path.starts_with(&mount.namespace_path))
-        .max_by_key(|mount| mount.namespace_path.components().count())
-}
-
-fn longest_host_mount<'a>(
-    mounts: &'a [NativeToolMount],
-    path: &Path,
-) -> Option<&'a NativeToolMount> {
-    mounts
-        .iter()
-        .filter(|mount| path.starts_with(&mount.host_path))
-        .max_by_key(|mount| mount.host_path.components().count())
 }
 
 fn validate_native_tool_mounts(mounts: &[NativeToolMount]) -> Result<()> {

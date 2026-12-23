@@ -379,3 +379,248 @@ async fn shell_execution_at_resolves_subdirectory_or_sibling_mount_with_single_g
             .is_err()
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn active_package_scripts_execute_read_only_in_seatbelt_without_workspace_copy() {
+    use alan_agent_engine::Config;
+    use alan_agent_engine::tools::{Tool, ToolContext};
+    use alan_service_manager::PackageScriptProjection;
+    use alan_tools::BashTool;
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let project = fixture.path().join("project");
+    let active_scripts = fixture
+        .path()
+        .join("pkg-store/active-audit/skills/audit/scripts");
+    let dormant_scripts = fixture
+        .path()
+        .join("pkg-store/catalog-only/skills/dormant/scripts");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&active_scripts).unwrap();
+    std::fs::create_dir_all(&dormant_scripts).unwrap();
+    std::fs::write(project.join("data.txt"), "reconciled-42\n").unwrap();
+
+    let exec_script = active_scripts.join("check_out.py");
+    std::fs::write(
+        &exec_script,
+        "#!/usr/bin/env python3\nimport pathlib, sys\nprint('OK:' + pathlib.Path(sys.argv[1]).read_text().strip())\nprint('FILE:' + __file__)\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&exec_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let helper_script = active_scripts.join("helper.py");
+    std::fs::write(&helper_script, "print('HELPER_OK')\n").unwrap();
+    std::fs::set_permissions(&helper_script, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let dormant_script = dormant_scripts.join("dormant_tool.py");
+    std::fs::write(
+        &dormant_script,
+        "#!/usr/bin/env python3\nprint('DORMANT')\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&dormant_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let canonical_active_scripts = std::fs::canonicalize(&active_scripts).unwrap();
+    let canonical_dormant_scripts = std::fs::canonicalize(&dormant_scripts).unwrap();
+
+    let service = service();
+    service.register_process(Pid::new(7), LiveNamespace::new(Namespace::new()));
+    approve(
+        &service,
+        7,
+        "/mnt/project",
+        HostMountAccess::ReadWrite,
+        &project,
+    )
+    .await;
+    // Project ONLY the active package's `scripts/`; catalog-only package stays unprojected.
+    service.set_process_package_scripts(
+        Pid::new(7),
+        vec![PackageScriptProjection::new(
+            PathBuf::from("/lib/pkg/active-audit/skills/audit/scripts"),
+            canonical_active_scripts.clone(),
+        )],
+    );
+
+    let current = service.reconcile(7, binding("/mnt/project")).unwrap();
+    let adapter = current.adapter().unwrap();
+    let shell = adapter.shell_sandbox().unwrap();
+    assert!(shell.is_readable(&canonical_active_scripts));
+    assert!(!shell.is_writable(&canonical_active_scripts));
+    assert!(!shell.is_readable(&canonical_dormant_scripts));
+    assert!(!shell.is_writable(&canonical_dormant_scripts));
+
+    // Active package scripts MUST NOT appear in `/mnt/host-mount` grant records or presentation scope.
+    assert_eq!(
+        service.project_knowledge_roots(7),
+        vec![PathBuf::from("/mnt/project")]
+    );
+    let scope = service.presentation_scope(7).unwrap();
+    assert!(!scope.contains("active-audit"), "{scope}");
+    assert!(
+        !scope.contains(canonical_active_scripts.to_str().unwrap()),
+        "{scope}"
+    );
+
+    let config = Arc::new(Config::default());
+    let context = ToolContext::from_binding(current, config);
+
+    // 1. Executable package script runs directly from `/mnt/project` without copying into workspace.
+    let run = BashTool::new()
+        .execute(
+            serde_json::json!({ "command": "check_out.py data.txt" }),
+            &context,
+        )
+        .await
+        .unwrap();
+    assert_eq!(run["exit_code"], 0, "{run}");
+    if cfg!(target_os = "macos") {
+        assert_eq!(run["execution"]["actual"], "seatbelt", "{run}");
+    }
+    let stdout = run["stdout"].as_str().unwrap();
+    assert!(stdout.contains("OK:reconciled-42"), "{stdout}");
+    assert!(
+        stdout.contains("FILE:/lib/pkg/active-audit/skills/audit/scripts/check_out.py"),
+        "expected projected namespace path, got: {stdout}"
+    );
+    assert!(
+        !stdout.contains(canonical_active_scripts.to_str().unwrap()),
+        "raw host backing path leaked into stdout: {stdout}"
+    );
+    assert!(
+        !project.join("check_out.py").exists(),
+        "script must execute without copying into workspace"
+    );
+
+    // 2. Non-executable helper script runs via `$ALAN_PACKAGE_SCRIPTS`.
+    let helper_run = BashTool::new()
+        .execute(
+            serde_json::json!({
+                "command": "python3 \"${ALAN_PACKAGE_SCRIPTS%%:*}/helper.py\""
+            }),
+            &context,
+        )
+        .await
+        .unwrap();
+    assert_eq!(helper_run["exit_code"], 0, "{helper_run}");
+    assert!(
+        helper_run["stdout"].as_str().unwrap().contains("HELPER_OK"),
+        "{helper_run}"
+    );
+
+    // 3. Writing into projected `scripts/` is denied by the OS sandbox.
+    let mutate = BashTool::new()
+        .execute(
+            serde_json::json!({
+                "command": "python3 -c 'import os; open(os.path.join(os.environ[\"ALAN_PACKAGE_SCRIPTS\"].split(\":\")[0], \"mutated.txt\"), \"w\").write(\"x\")'"
+            }),
+            &context,
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        mutate["exit_code"], 0,
+        "writing to projected scripts/ must fail: {mutate}"
+    );
+    assert!(
+        !canonical_active_scripts.join("mutated.txt").exists(),
+        "projected scripts/ directory must remain strictly read-only"
+    );
+
+    // 4. Unactivated catalog package script is NOT on PATH.
+    let dormant = BashTool::new()
+        .execute(
+            serde_json::json!({ "command": "command -v dormant_tool.py" }),
+            &context,
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        dormant["exit_code"], 0,
+        "unactivated catalog package script must not be projected: {dormant}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn package_scripts_reject_symlink_escapes_and_path_traversal() {
+    use alan_service_manager::PackageScriptProjection;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let project = fixture.path().join("project");
+    let outside = fixture.path().join("outside-secret");
+    let pkg_scripts = fixture.path().join("pkg/skills/audit/scripts");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(&pkg_scripts).unwrap();
+    std::fs::write(outside.join("secret.py"), "print('SECRET')\n").unwrap();
+
+    let service = service();
+    service.register_process(Pid::new(7), LiveNamespace::new(Namespace::new()));
+    approve(
+        &service,
+        7,
+        "/mnt/project",
+        HostMountAccess::ReadWrite,
+        &project,
+    )
+    .await;
+
+    // 1. Symlinked file inside `scripts/` escaping outside the package scripts root is rejected.
+    let escaping_file = pkg_scripts.join("escape.py");
+    std::os::unix::fs::symlink(outside.join("secret.py"), &escaping_file).unwrap();
+    service.set_process_package_scripts(
+        Pid::new(7),
+        vec![PackageScriptProjection::new(
+            PathBuf::from("/lib/pkg/evil/skills/audit/scripts"),
+            std::fs::canonicalize(&pkg_scripts).unwrap(),
+        )],
+    );
+    let err = service
+        .reconcile(7, binding("/mnt/project"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("escapes package root"), "{err}");
+    std::fs::remove_file(&escaping_file).unwrap();
+
+    // 2. Symlinked `scripts` directory pointing outside the package root is rejected.
+    let symlinked_scripts_dir = fixture.path().join("pkg/skills/symlinked/scripts");
+    std::fs::create_dir_all(symlinked_scripts_dir.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&outside, &symlinked_scripts_dir).unwrap();
+    service.set_process_package_scripts(
+        Pid::new(7),
+        vec![PackageScriptProjection::new(
+            PathBuf::from("/lib/pkg/evil/skills/symlinked/scripts"),
+            symlinked_scripts_dir,
+        )],
+    );
+    let err = service
+        .reconcile(7, binding("/mnt/project"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("resolved outside its pinned backing root"),
+        "{err}"
+    );
+
+    // 3. Namespace path traversal and non-`/lib/pkg/.../scripts` targets are rejected.
+    for bad_ns in [
+        "/lib/pkg/evil/../other/scripts",
+        "/mnt/project/scripts",
+        "/lib/pkg/evil/skills/audit",
+    ] {
+        service.set_process_package_scripts(
+            Pid::new(7),
+            vec![PackageScriptProjection::new(
+                PathBuf::from(bad_ns),
+                std::fs::canonicalize(&pkg_scripts).unwrap(),
+            )],
+        );
+        assert!(
+            service.reconcile(7, binding("/mnt/project")).is_err(),
+            "expected invalid namespace `{bad_ns}` to be rejected"
+        );
+    }
+}

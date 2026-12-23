@@ -436,6 +436,14 @@ impl AgentRuntimeService {
             self.host_mount
                 .register_process(pid, launch.namespace.clone());
         }
+        self.host_mount.set_process_package_scripts(
+            pid,
+            launch
+                .template
+                .launch_context
+                .package_script_projections
+                .clone(),
+        );
         validate_process_cwd(&launch.namespace, &launch.template.launch_context.cwd)?;
         self.tool_runner
             .register_process_authority(pid.as_u64(), self.host_mount.clone());

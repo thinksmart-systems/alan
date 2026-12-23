@@ -268,7 +268,9 @@ impl Sandbox {
             let validation_path = candidate;
             let read_only_command =
                 matches!(capability, Some(alan_agent_protocol::ToolCapability::Read));
-            let path_is_authorized = if read_only_command {
+            let os_projected_script = self.active_backend().is_os_enforced()
+                && self.is_in_package_script_roots(&validation_path);
+            let path_is_authorized = if read_only_command || os_projected_script {
                 self.is_readable(&validation_path)
             } else {
                 self.is_writable(&validation_path)
@@ -381,7 +383,10 @@ impl Sandbox {
         if is_allowed_absolute_command_path(literal_path) {
             return true;
         }
-        if matches!(capability, Some(alan_agent_protocol::ToolCapability::Read)) {
+        if matches!(capability, Some(alan_agent_protocol::ToolCapability::Read))
+            || (self.active_backend().is_os_enforced()
+                && self.is_in_package_script_roots(literal_path))
+        {
             self.is_readable(literal_path)
         } else {
             self.is_writable(literal_path)
@@ -399,7 +404,9 @@ impl Sandbox {
         }
         let read_only_command =
             matches!(capability, Some(alan_agent_protocol::ToolCapability::Read));
-        let path_is_authorized = if read_only_command {
+        let os_projected_script =
+            self.active_backend().is_os_enforced() && self.is_in_package_script_roots(literal_path);
+        let path_is_authorized = if read_only_command || os_projected_script {
             self.is_readable(literal_path)
         } else {
             self.is_writable(literal_path)

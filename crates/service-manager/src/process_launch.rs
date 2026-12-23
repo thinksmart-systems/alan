@@ -17,6 +17,7 @@ pub struct ProcessLaunchContext {
     pub packaged_tools: Vec<Arc<dyn Tool>>,
     pub(crate) mcp_mounts: BTreeMap<String, crate::mcpfs::binding::Bridge>,
     pub(crate) packaged_tool_manifests: Vec<(String, Vec<u8>)>,
+    pub(crate) package_script_projections: Vec<crate::PackageScriptProjection>,
     pub(crate) tool_secret_resolver: Option<Arc<dyn ToolSecretResolver>>,
     pub credentials: Credentials,
     pub cwd: String,
@@ -54,6 +55,7 @@ impl ProcessLaunchContext {
             packaged_tools: Vec::new(),
             mcp_mounts: Default::default(),
             packaged_tool_manifests: Vec::new(),
+            package_script_projections: Vec::new(),
             tool_secret_resolver: None,
             credentials,
             cwd: normalize_namespace_path(&cwd.into())?,
@@ -71,6 +73,7 @@ impl ProcessLaunchContext {
             packaged_tools: Vec::new(),
             mcp_mounts: Default::default(),
             packaged_tool_manifests: Vec::new(),
+            package_script_projections: Vec::new(),
             tool_secret_resolver: None,
             credentials: Credentials::user("root-agent"),
             cwd: "/".to_string(),
@@ -102,6 +105,21 @@ impl ProcessLaunchContext {
 
     pub(crate) fn add_packaged_tool_manifest(&mut self, name: String, manifest_bytes: Vec<u8>) {
         self.packaged_tool_manifests.push((name, manifest_bytes));
+    }
+
+    pub(crate) fn add_package_script_projections(
+        &mut self,
+        projections: Vec<crate::PackageScriptProjection>,
+    ) {
+        for projection in projections {
+            if !self
+                .package_script_projections
+                .iter()
+                .any(|existing| existing.namespace_path == projection.namespace_path)
+            {
+                self.package_script_projections.push(projection);
+            }
+        }
     }
 
     pub fn set_tool_secret_resolver(&mut self, resolver: Arc<dyn ToolSecretResolver>) {

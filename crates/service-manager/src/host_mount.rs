@@ -23,6 +23,8 @@ mod delegation;
 mod file_server;
 mod guest;
 
+pub use authority::{PackageScriptProjection, UnavailableHostMountExportAdapter};
+
 use delegation::{ensure_no_ambient_child_projections, resolve_child_delegations};
 use file_server::{HostMountEventStreams, HostMountFs};
 
@@ -94,18 +96,13 @@ pub trait HostMountExportAdapter: std::fmt::Debug + Send + Sync {
         projections: &[HostMountToolProjection],
         requested_namespace_cwd: &Path,
     ) -> Result<Arc<dyn ToolExecutionAdapter>>;
-}
-
-#[derive(Debug, Default)]
-pub struct UnavailableHostMountExportAdapter;
-
-impl HostMountExportAdapter for UnavailableHostMountExportAdapter {
-    fn tool_execution_adapter(
+    fn tool_execution_adapter_with_package_scripts(
         &self,
-        _projections: &[HostMountToolProjection],
-        _requested_namespace_cwd: &Path,
+        projections: &[HostMountToolProjection],
+        _package_scripts: &[PackageScriptProjection],
+        requested_namespace_cwd: &Path,
     ) -> Result<Arc<dyn ToolExecutionAdapter>> {
-        anyhow::bail!("Host Mount Tool adapter is unavailable")
+        self.tool_execution_adapter(projections, requested_namespace_cwd)
     }
 }
 
@@ -214,6 +211,7 @@ struct State {
     grants: BTreeMap<String, Grant>,
     // An eligible Workstream pins the generation of its checked service bindings.
     processes: BTreeMap<Pid, (LiveNamespace, Option<u32>)>,
+    package_scripts: BTreeMap<Pid, Vec<PackageScriptProjection>>,
     audit: Vec<AuditRecord>,
     next_id: u64,
 }
@@ -323,6 +321,7 @@ impl HostMountService {
     pub fn unregister_process(&self, pid: Pid) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.processes.remove(&pid);
+        state.package_scripts.remove(&pid);
         for grant in state.grants.values_mut() {
             grant.projections.retain(|projection| projection.pid != pid);
         }

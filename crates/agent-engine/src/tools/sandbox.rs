@@ -66,6 +66,8 @@ pub struct ExecResult {
 pub struct Sandbox {
     spec: SandboxSpec,
     excluded_host_roots: Vec<PathBuf>,
+    /// Read-only native `scripts/` directories belonging to active packages on this Process.
+    package_script_roots: Vec<PathBuf>,
     /// Forces a specific backend instead of host detection (tests only).
     backend_override: Option<super::sandbox_backend::SandboxBackendKind>,
     /// Explicit invocation-only trust posture governing sandbox and guard enforcement.
@@ -88,6 +90,7 @@ impl Sandbox {
         Self {
             spec,
             excluded_host_roots: Vec::new(),
+            package_script_roots: Vec::new(),
             backend_override: None,
             trust_posture: crate::policy::TrustPosture::Governed,
         }
@@ -117,6 +120,7 @@ impl Sandbox {
         Self {
             spec,
             excluded_host_roots: Vec::new(),
+            package_script_roots: Vec::new(),
             backend_override: Some(backend),
             trust_posture: crate::policy::TrustPosture::Governed,
         }
@@ -170,6 +174,29 @@ impl Sandbox {
     pub fn with_excluded_host_roots(mut self, roots: Vec<PathBuf>) -> Self {
         self.excluded_host_roots = roots;
         self
+    }
+
+    /// Project active package `scripts/` directories read-only onto the shell's `PATH`
+    /// and `ALAN_PACKAGE_SCRIPTS` environment variable without widening write authority.
+    pub fn with_package_script_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.package_script_roots = roots;
+        self
+    }
+
+    /// Return the projected read-only package `scripts/` roots for this sandbox.
+    pub fn package_script_roots(&self) -> &[PathBuf] {
+        &self.package_script_roots
+    }
+
+    pub(super) fn is_in_package_script_roots(&self, path: &Path) -> bool {
+        let absolute_path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.primary_host_root().join(path)
+        };
+        self.package_script_roots
+            .iter()
+            .any(|root| self.is_path_in_root(&absolute_path, root))
     }
 
     fn primary_host_root(&self) -> &Path {
@@ -422,6 +449,7 @@ impl Sandbox {
             let mut command = tokio::process::Command::new("/bin/sh");
             command.arg("-p").arg("-c").arg(cmd);
             command.current_dir(cwd);
+            self.apply_package_script_env(&mut command);
             command
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())

@@ -1,10 +1,30 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use alan_agent_engine::tools::{ReifiedMountAccess, Sandbox, SandboxHostMount, SandboxSpec};
-use alan_service_manager::HostMountAccess;
+use alan_service_manager::{HostMountAccess, PackageScriptProjection};
 use anyhow::{Context, Result};
 
-use super::{NativeToolMount, longest_namespace_mount};
+use super::NativeToolMount;
+
+pub(super) fn longest_namespace_mount<'a>(
+    mounts: &'a [NativeToolMount],
+    path: &Path,
+) -> Option<&'a NativeToolMount> {
+    mounts
+        .iter()
+        .filter(|mount| path.starts_with(&mount.namespace_path))
+        .max_by_key(|mount| mount.namespace_path.components().count())
+}
+
+pub(super) fn longest_host_mount<'a>(
+    mounts: &'a [NativeToolMount],
+    path: &Path,
+) -> Option<&'a NativeToolMount> {
+    mounts
+        .iter()
+        .filter(|mount| path.starts_with(&mount.host_path))
+        .max_by_key(|mount| mount.host_path.components().count())
+}
 
 pub(super) fn sandbox_host_mounts(mounts: &[NativeToolMount]) -> Vec<SandboxHostMount> {
     mounts
@@ -20,10 +40,102 @@ pub(super) fn sandbox_host_mounts(mounts: &[NativeToolMount]) -> Vec<SandboxHost
         .collect()
 }
 
-/// Build a shell sandbox confined to `selected` (plus read-only sibling grants) while excluding
-/// every other `ReadWrite` Host Mount backing root.
+/// Validate and convert active package `scripts/` projections into strictly read-only
+/// `NativeToolMount` entries. Rejects path traversal, non-`/lib/pkg/.../scripts` targets,
+/// retargeted backing directories, and symlink escapes outside each `scripts/` root.
+pub(super) fn validate_package_script_projections(
+    projections: &[PackageScriptProjection],
+) -> Result<Vec<NativeToolMount>> {
+    let mut validated = Vec::with_capacity(projections.len());
+    for projection in projections {
+        let ns = &projection.namespace_path;
+        anyhow::ensure!(
+            ns.is_absolute()
+                && ns.starts_with("/lib/pkg")
+                && ns.file_name().is_some_and(|name| name == "scripts")
+                && ns
+                    .components()
+                    .all(|c| matches!(c, Component::RootDir | Component::Normal(_))),
+            "invalid package scripts projection namespace path: {}",
+            ns.display()
+        );
+        let expected = dunce::simplified(projection.host_path()).to_path_buf();
+        let canonical = dunce::canonicalize(&expected).with_context(|| {
+            format!(
+                "package scripts directory at {} is unavailable",
+                ns.display()
+            )
+        })?;
+        anyhow::ensure!(
+            canonical.is_dir(),
+            "package scripts projection at {} is not a directory",
+            ns.display()
+        );
+        anyhow::ensure!(
+            canonical == expected,
+            "package scripts directory at {} resolved outside its pinned backing root",
+            ns.display()
+        );
+        ensure_no_escaping_symlinks(&canonical, ns)?;
+        if !validated
+            .iter()
+            .any(|existing: &NativeToolMount| existing.host_path == canonical)
+        {
+            validated.push(NativeToolMount {
+                namespace_path: ns.clone(),
+                host_path: canonical,
+                access: HostMountAccess::ReadOnly,
+            });
+        }
+    }
+    Ok(validated)
+}
+
+fn ensure_no_escaping_symlinks(root: &Path, namespace_path: &Path) -> Result<()> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).with_context(|| {
+            format!(
+                "read projected package scripts directory {}",
+                namespace_path.display()
+            )
+        })? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                let target = dunce::canonicalize(&path).with_context(|| {
+                    format!(
+                        "symlink inside package scripts at {} cannot be resolved",
+                        namespace_path.display()
+                    )
+                })?;
+                anyhow::ensure!(
+                    target.starts_with(root),
+                    "symlink inside package scripts at {} escapes package root",
+                    namespace_path.display()
+                );
+                if target.is_dir() {
+                    anyhow::ensure!(
+                        !dir.starts_with(&target),
+                        "cyclic symlink inside package scripts at {}",
+                        namespace_path.display()
+                    );
+                    stack.push(target);
+                }
+            } else if meta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Build a shell sandbox confined to `selected` (plus read-only sibling grants and active
+/// package `scripts/` directories) while excluding every other `ReadWrite` Host Mount backing root.
 pub(super) fn build_shell_sandbox_for_mount(
     mounts: &[NativeToolMount],
+    package_scripts: &[NativeToolMount],
     selected: &NativeToolMount,
 ) -> Sandbox {
     let sandbox_mounts = sandbox_host_mounts(mounts);
@@ -42,6 +154,20 @@ pub(super) fn build_shell_sandbox_for_mount(
             })
             .cloned(),
     );
+    let mut package_script_roots = Vec::with_capacity(package_scripts.len());
+    for script_mount in package_scripts {
+        if !shell_mounts
+            .iter()
+            .any(|existing| existing.host_path == script_mount.host_path)
+        {
+            shell_mounts.push(SandboxHostMount {
+                namespace_path: script_mount.namespace_path.clone(),
+                host_path: script_mount.host_path.clone(),
+                access: ReifiedMountAccess::ReadOnly,
+            });
+        }
+        package_script_roots.push(script_mount.host_path.clone());
+    }
     let excluded_roots = mounts
         .iter()
         .filter(|mount| {
@@ -52,10 +178,12 @@ pub(super) fn build_shell_sandbox_for_mount(
         .collect();
     Sandbox::from_spec(SandboxSpec::from_host_mounts(&shell_mounts))
         .with_excluded_host_roots(excluded_roots)
+        .with_package_script_roots(package_script_roots)
 }
 
 pub(super) fn resolve_shell_execution_for_directory(
     mounts: &[NativeToolMount],
+    package_scripts: &[NativeToolMount],
     resolved_namespace_dir: &Path,
 ) -> Result<(PathBuf, Sandbox)> {
     anyhow::ensure!(
@@ -79,7 +207,26 @@ pub(super) fn resolve_shell_execution_for_directory(
         "{} is not a directory",
         resolved_namespace_dir.display()
     );
-    Ok((host_dir, build_shell_sandbox_for_mount(mounts, selected)))
+    Ok((
+        host_dir,
+        build_shell_sandbox_for_mount(mounts, package_scripts, selected),
+    ))
+}
+
+pub(super) fn normalize_tool_namespace_path(path: PathBuf) -> Result<PathBuf> {
+    anyhow::ensure!(path.is_absolute(), "Tool namespace path must be absolute");
+    let mut normalized = PathBuf::from("/");
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(part) => normalized.push(part),
+            Component::ParentDir => {
+                anyhow::ensure!(normalized.pop(), "Tool namespace path escapes root");
+            }
+            Component::Prefix(_) => anyhow::bail!("Tool namespace path contains a Host prefix"),
+        }
+    }
+    Ok(normalized)
 }
 
 pub(super) fn format_available_mounts(mounts: &[NativeToolMount]) -> String {
