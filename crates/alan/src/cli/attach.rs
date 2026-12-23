@@ -6,11 +6,20 @@
 //! `AlanOsHost` (ADR-0047).
 
 use std::path::{Path, PathBuf};
+#[cfg(feature = "tui")]
+use std::sync::Arc;
 
 use alan_os_host::HostEndpointPaths;
+#[cfg(feature = "tui")]
+use alan_os_host::remote_iroh::ReverseExportHandle;
 use alan_os_host::remote_iroh::{ReverseExportAccess, validate_export_name};
 #[cfg(any(feature = "tui", test))]
 use alan_os_host::{AttachedNamespace, LocalAttachment};
+use alan_service_manager::desktopfs::valid_app_id;
+#[cfg(feature = "tui")]
+use alan_service_manager::desktopfs::{
+    DesktopFs, DesktopFsConfig, UnixNshAgentBridge, default_platform,
+};
 #[cfg(any(feature = "tui", test))]
 use alan_shell::Shell;
 use anyhow::{Context, Result};
@@ -52,6 +61,43 @@ pub fn parse_reverse_export_spec(raw: &str) -> Result<ReverseExportSpec> {
     })
 }
 
+/// Parse and validate repeatable `--export-desktop-app <APP_ID>` arguments for
+/// reverse-exporting allowlisted local desktop apps at `/mnt/term/desktop`.
+pub fn parse_export_desktop_apps(raw: &[String]) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for entry in raw {
+        for part in entry.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            anyhow::ensure!(
+                valid_app_id(trimmed),
+                "invalid `--export-desktop-app` identifier `{trimmed}`"
+            );
+            if !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "tui")]
+async fn teardown_reverse_exports(
+    desktop_export: Option<Arc<DesktopFs>>,
+    export_handles: Vec<ReverseExportHandle>,
+) {
+    if let Some(desktop) = desktop_export {
+        let _ = desktop
+            .trigger_takeover("remote attach session closed")
+            .await;
+    }
+    for handle in export_handles {
+        handle.close().await;
+    }
+}
+
 /// Arguments for `alan attach`.
 #[derive(Args, Debug, Clone)]
 pub struct AttachArgs {
@@ -85,6 +131,16 @@ pub struct AttachArgs {
     /// Explicitly reverse-export a local directory into `/mnt/term/<name>` on the remote lease (`<name>=<dir>[:ro|:rw]`, repeatable).
     #[arg(long = "export", value_name = "NAME=DIR[:ro|:rw]", requires = "remote")]
     pub exports: Vec<String>,
+    /// Explicitly reverse-export allowlisted local desktop apps into `/mnt/term/desktop` on the remote lease (repeatable; read-only by default).
+    #[arg(
+        long = "export-desktop-app",
+        value_name = "APP_ID",
+        requires = "remote"
+    )]
+    pub export_desktop_apps: Vec<String>,
+    /// Allow read-write GUI actuation on the reverse-exported `/mnt/term/desktop` mount (requires `--export-desktop-app`; starts tainted so mutations require human Yield).
+    #[arg(long = "export-desktop-rw", requires = "export_desktop_apps")]
+    pub export_desktop_rw: bool,
 }
 
 /// Validate and normalize an in-namespace `--agent` target path.
@@ -191,6 +247,12 @@ pub async fn run(args: AttachArgs) -> Result<()> {
                 .iter()
                 .map(|raw| parse_reverse_export_spec(raw))
                 .collect::<Result<Vec<_>>>()?;
+            let desktop_apps = parse_export_desktop_apps(&args.export_desktop_apps)?;
+            if !desktop_apps.is_empty() && export_specs.iter().any(|s| s.name == "desktop") {
+                anyhow::bail!(
+                    "cannot combine `--export desktop=...` with `--export-desktop-app`: both target `/mnt/term/desktop`"
+                );
+            }
             for spec in &export_specs {
                 anyhow::ensure!(
                     spec.local_dir.is_dir(),
@@ -211,7 +273,8 @@ pub async fn run(args: AttachArgs) -> Result<()> {
                     alan_os_host::remote_iroh::DEFAULT_REMOTE_CONNECT_TIMEOUT,
                 )
                 .await?;
-            let mut export_handles = Vec::with_capacity(export_specs.len());
+            let mut export_handles = Vec::with_capacity(export_specs.len() + 1);
+            let mut desktop_export: Option<Arc<DesktopFs>> = None;
             for spec in &export_specs {
                 match attached
                     .export_dir(&spec.name, &spec.local_dir, spec.access)
@@ -219,9 +282,40 @@ pub async fn run(args: AttachArgs) -> Result<()> {
                 {
                     Ok(handle) => export_handles.push(handle),
                     Err(error) => {
-                        for handle in export_handles {
-                            handle.close().await;
-                        }
+                        teardown_reverse_exports(desktop_export, export_handles).await;
+                        attached.disconnect().await;
+                        return Err(error);
+                    }
+                }
+            }
+            if !desktop_apps.is_empty() {
+                let desktop_access = if args.export_desktop_rw {
+                    ReverseExportAccess::ReadWrite
+                } else {
+                    ReverseExportAccess::ReadOnly
+                };
+                let desktop_cfg = DesktopFsConfig::new()
+                    .with_read_only(!args.export_desktop_rw)
+                    .with_allowlisted_apps(desktop_apps)
+                    .with_context_tainted(true);
+                let desktop_fs = Arc::new(DesktopFs::new(
+                    default_platform(),
+                    Arc::new(UnixNshAgentBridge::new(Vec::new())),
+                    desktop_cfg,
+                ));
+                match attached
+                    .export_file_server("desktop", desktop_fs.clone(), desktop_access)
+                    .await
+                {
+                    Ok(handle) => {
+                        desktop_export = Some(desktop_fs);
+                        export_handles.push(handle);
+                    }
+                    Err(error) => {
+                        let _ = desktop_fs
+                            .trigger_takeover("reverse desktop export failed")
+                            .await;
+                        teardown_reverse_exports(desktop_export, export_handles).await;
                         attached.disconnect().await;
                         return Err(error);
                     }
@@ -230,9 +324,7 @@ pub async fn run(args: AttachArgs) -> Result<()> {
             let shell = Shell::new(attached.root.clone());
             if let Err(code) = shell.ls(&agent_path).await {
                 let device_label = attached.device_label.clone();
-                for handle in export_handles {
-                    handle.close().await;
-                }
+                teardown_reverse_exports(desktop_export, export_handles).await;
                 attached.disconnect().await;
                 anyhow::bail!(
                     "target remote agent `{agent_path}` on `{device_label}` is unavailable: {code:?}"
@@ -240,9 +332,7 @@ pub async fn run(args: AttachArgs) -> Result<()> {
             }
             let config = alan_tui::FileBackedRunConfig::new(attached.root.clone(), agent_path);
             let run_result = alan_tui::run_file_backed(config).await;
-            for handle in export_handles {
-                handle.close().await;
-            }
+            teardown_reverse_exports(desktop_export, export_handles).await;
             attached.disconnect().await;
             return run_result;
         }
@@ -470,5 +560,55 @@ mod tests {
             args.exports,
             vec!["docs=/tmp/docs:ro", "scratch=/tmp/scratch:rw"]
         );
+        assert!(args.export_desktop_apps.is_empty());
+        assert!(!args.export_desktop_rw);
+    }
+
+    #[test]
+    fn attach_remote_desktop_export_flags_enforce_remote_and_validate_app_ids() {
+        use crate::cli::dispatch::{Cli, Commands};
+        use clap::Parser;
+
+        assert!(
+            Cli::try_parse_from([
+                "alan",
+                "attach",
+                "--export-desktop-app",
+                "com.apple.TextEdit"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "alan",
+                "attach",
+                "--remote",
+                "studio",
+                "--export-desktop-rw"
+            ])
+            .is_err()
+        );
+
+        let parsed = Cli::try_parse_from([
+            "alan",
+            "attach",
+            "--remote",
+            "studio",
+            "--export-desktop-app",
+            "com.apple.TextEdit",
+            "--export-desktop-app",
+            "alan-gui",
+            "--export-desktop-rw",
+        ])
+        .unwrap();
+        let Some(Commands::Attach(args)) = parsed.command else {
+            panic!("expected attach subcommand");
+        };
+        assert_eq!(
+            parse_export_desktop_apps(&args.export_desktop_apps).unwrap(),
+            vec!["com.apple.TextEdit", "alan-gui"]
+        );
+        assert!(args.export_desktop_rw);
+        assert!(parse_export_desktop_apps(&["../escape".to_string()]).is_err());
     }
 }

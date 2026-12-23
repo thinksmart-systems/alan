@@ -324,7 +324,25 @@ impl DesktopFs {
             }
         }
 
-        let capture = match self.platform.capture_screen().await {
+        let allowlisted_windows = self.resolve_allowlisted_windows().await?;
+        let allow_full_screen = self.state.lock().await.allow_full_screen_capture;
+        let (capture_window_id, capture_scope) = if allow_full_screen {
+            (None, "full_screen".to_string())
+        } else {
+            let Some(target) = allowlisted_windows
+                .iter()
+                .find(|w| w.focused && w.window_id != 0)
+                .or_else(|| allowlisted_windows.iter().find(|w| w.window_id != 0))
+            else {
+                self.state.lock().await.record_error(
+                    "screen capture denied: no visible allowlisted window to capture (whole-screen capture is disabled)",
+                );
+                return Err(ErrorCode::NoAccess);
+            };
+            (Some(target.window_id), "window".to_string())
+        };
+
+        let capture = match self.platform.capture_screen(capture_window_id).await {
             Ok(cap) => cap,
             Err(err) => {
                 self.state
@@ -341,7 +359,6 @@ impl DesktopFs {
                 .record_error("screen capture exceeded maximum allowed payload size");
             return Err(ErrorCode::Io);
         }
-        let allowlisted_windows = self.resolve_allowlisted_windows().await?;
         let overlay_visible = self.state.lock().await.overlay.visible;
         let payload = DesktopScreenPayload {
             format: capture.format,
@@ -349,6 +366,8 @@ impl DesktopFs {
             width: capture.width,
             height: capture.height,
             captured_at: capture.captured_at,
+            capture_scope,
+            captured_window_id: capture_window_id,
             data_base64: base64::engine::general_purpose::STANDARD.encode(&capture.bytes),
             allowlisted_windows,
             overlay_visible,
@@ -396,6 +415,7 @@ impl DesktopFs {
                         action_summary: format!("snapshot({})", app.id),
                         action_fingerprint: fp,
                         confirm_token: None,
+                        satisfied_prior_kinds: Vec::new(),
                     });
                 self.state.lock().await.record_error(format!(
                     "{} (yield: {})",
@@ -617,64 +637,8 @@ impl DesktopFs {
             classify_sensitive_app(&app.id, app.bundle_id.as_deref(), &app.display_name).or(self
                 .check_target_window_sensitivity(&app, request.window_id)
                 .await?);
-        let is_tainted = self.state.lock().await.context_tainted;
-        if let Some(sensitive) = sensitive_match {
-            let approved = self.state.lock().await.consume_approved_yield(
-                request.human_yield_approval_id.as_deref(),
-                &app.id,
-                &fingerprint,
-                DesktopYieldKind::SensitiveSurface,
-            );
-            if approved.is_none() {
-                return Err(self
-                    .record_yield_gate(
-                        req_id,
-                        driver,
-                        PendingYieldDraft {
-                            kind: DesktopYieldKind::SensitiveSurface,
-                            app_id: app.id.clone(),
-                            bundle_id: app.bundle_id.clone(),
-                            reason: sensitive.reason,
-                            action_summary,
-                            action_fingerprint: fingerprint,
-                            confirm_token: None,
-                        },
-                        None,
-                    )
-                    .await);
-            }
-        } else if is_tainted {
-            let approved = self.state.lock().await.consume_approved_yield(
-                request.human_yield_approval_id.as_deref(),
-                &app.id,
-                &fingerprint,
-                DesktopYieldKind::TaintedContext,
-            );
-            if approved.is_none() {
-                let reason = format!(
-                    "context_tainted is active: mutating `{}` requires single-action human Yield confirmation",
-                    app.id
-                );
-                return Err(self
-                    .record_yield_gate(
-                        req_id,
-                        driver,
-                        PendingYieldDraft {
-                            kind: DesktopYieldKind::TaintedContext,
-                            app_id: app.id.clone(),
-                            bundle_id: app.bundle_id.clone(),
-                            reason,
-                            action_summary,
-                            action_fingerprint: fingerprint,
-                            confirm_token: None,
-                        },
-                        None,
-                    )
-                    .await);
-            }
-        }
-
-        // 5. Coordinate-click bounds enforcement (prevent clicking outside allowlisted windows).
+        // 4. Coordinate-click bounds enforcement before claiming Yield approvals so an
+        //    out-of-bounds click never consumes a human approval token.
         if !route_via_nsh
             && let Some(point) = request.point
             && let Err((code, reason)) = self
@@ -693,21 +657,63 @@ impl DesktopFs {
             return Err(code);
         }
 
-        // 6. Consume any server-side Host-approved two-phase `confirmToken` grant for nsh-agent/0.3.
-        let injected_confirm_token = if route_via_nsh {
-            self.state
-                .lock()
-                .await
-                .consume_approved_yield(
-                    request.human_yield_approval_id.as_deref(),
-                    &app.id,
-                    &fingerprint,
-                    DesktopYieldKind::ConfirmTokenRequired,
-                )
-                .and_then(|grant| grant.confirm_token)
+        // 5. Sensitive surface, context_tainted, and nsh-agent/0.3 confirmToken Yield gates.
+        //    Evaluated atomically so follow-up `ConfirmTokenRequired` grants compose cleanly
+        //    with earlier `SensitiveSurface` / `TaintedContext` approvals without endless loops.
+        let is_tainted = self.state.lock().await.context_tainted;
+        let required_prior = if sensitive_match.is_some() {
+            Some(DesktopYieldKind::SensitiveSurface)
+        } else if is_tainted {
+            Some(DesktopYieldKind::TaintedContext)
         } else {
             None
         };
+        let approval_ids = request.approval_ids();
+        let claim_result = {
+            let mut state = self.state.lock().await;
+            state.claim_action_approvals(
+                &approval_ids,
+                &app.id,
+                &fingerprint,
+                required_prior,
+                route_via_nsh,
+            )
+        };
+        let claimed = match claim_result {
+            Ok(claimed) => claimed,
+            Err(missing_kind) => {
+                let reason = match missing_kind {
+                    DesktopYieldKind::SensitiveSurface => sensitive_match
+                        .map(|m| m.reason)
+                        .unwrap_or_else(|| format!("target `{}` is a sensitive surface", app.id)),
+                    DesktopYieldKind::TaintedContext => format!(
+                        "context_tainted is active: mutating `{}` requires single-action human Yield confirmation",
+                        app.id
+                    ),
+                    DesktopYieldKind::ConfirmTokenRequired => {
+                        format!("mutating `{}` requires single-action confirmation", app.id)
+                    }
+                };
+                return Err(self
+                    .record_yield_gate(
+                        req_id,
+                        driver,
+                        PendingYieldDraft {
+                            kind: missing_kind,
+                            app_id: app.id.clone(),
+                            bundle_id: app.bundle_id.clone(),
+                            reason,
+                            action_summary,
+                            action_fingerprint: fingerprint,
+                            confirm_token: None,
+                            satisfied_prior_kinds: Vec::new(),
+                        },
+                        None,
+                    )
+                    .await);
+            }
+        };
+        let injected_confirm_token = claimed.confirm_token;
 
         // 7. Acquire Takeover cancellation signal and display drop-safe click-through overlay.
         let mut cancel_signal = self.takeover.begin_signal()?;
@@ -789,6 +795,10 @@ impl DesktopFs {
                                         action_summary,
                                         action_fingerprint: fingerprint,
                                         confirm_token,
+                                        satisfied_prior_kinds: claimed
+                                            .prior_satisfied
+                                            .into_iter()
+                                            .collect(),
                                     },
                                     Some(value),
                                 )
@@ -918,6 +928,7 @@ impl DesktopFs {
                     point: None,
                     window_id: None,
                     human_yield_approval_id: None,
+                    human_yield_approval_ids: Vec::new(),
                     reason: Some("focus via apps/<id>/ctl".to_string()),
                 };
                 self.execute_app_action(app_id, req).await

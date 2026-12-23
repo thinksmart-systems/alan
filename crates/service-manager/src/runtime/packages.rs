@@ -618,7 +618,11 @@ pub fn prepare_fileserver_launch_grant(
 
     let mut allow_local_unix_sockets = false;
     if service_id == "desktop" && package_id == "desktop-fileserver" {
-        for key in ["ALAN_DESKTOPFS_ALLOW_APPS", "ALAN_DESKTOPFS_TAINTED"] {
+        for key in [
+            "ALAN_DESKTOPFS_ALLOW_APPS",
+            "ALAN_DESKTOPFS_ALLOW_FULL_SCREEN",
+            "ALAN_DESKTOPFS_TAINTED",
+        ] {
             if let Some(val) = std::env::var(key)
                 .ok()
                 .filter(|v| !v.trim().is_empty() && !v.contains(['\0', '\n', '\r']))

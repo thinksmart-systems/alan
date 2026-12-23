@@ -211,6 +211,10 @@ impl DesktopFs {
                 .remove(yield_id)
                 .ok_or(ErrorCode::NotFound)?;
             let confirm_token = state.pending_confirm_tokens.remove(yield_id);
+            let satisfied_prior_kinds = state
+                .pending_satisfied_kinds
+                .remove(yield_id)
+                .unwrap_or_default();
             state.approved_yields.insert(
                 yield_id.to_string(),
                 ApprovedYieldGrant {
@@ -218,6 +222,7 @@ impl DesktopFs {
                     action_fingerprint: req.action_fingerprint.clone(),
                     kind: req.kind,
                     confirm_token,
+                    satisfied_prior_kinds,
                 },
             );
             state.bump(&Node::Status);
@@ -237,6 +242,7 @@ impl DesktopFs {
                 .remove(yield_id)
                 .ok_or(ErrorCode::NotFound)?;
             state.pending_confirm_tokens.remove(yield_id);
+            state.pending_satisfied_kinds.remove(yield_id);
             state.approved_yields.remove(yield_id);
             state.bump(&Node::Status);
             let pending = state.pending_yields.values().cloned().collect::<Vec<_>>();

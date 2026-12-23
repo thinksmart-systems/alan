@@ -32,7 +32,14 @@ pub trait DesktopPlatform: Send + Sync {
     async fn list_windows(&self) -> Result<Vec<DesktopWindowInfo>, DesktopBackendError>;
 
     /// Capture an on-demand screenshot (honoring OS Screen Recording permissions).
-    async fn capture_screen(&self) -> Result<DesktopScreenCapture, DesktopBackendError>;
+    ///
+    /// When `window_id` is `Some(id)`, implementations MUST capture only that authorized
+    /// window's pixels rather than the full desktop. `None` requests a full-screen capture
+    /// and is only invoked when the Host explicitly opted into whole-screen observation.
+    async fn capture_screen(
+        &self,
+        window_id: Option<u64>,
+    ) -> Result<DesktopScreenCapture, DesktopBackendError>;
 
     /// Capture a structured Accessibility tree snapshot for `app`.
     async fn accessibility_snapshot(
@@ -76,7 +83,10 @@ impl DesktopPlatform for UnavailableDesktopPlatform {
         Ok(Vec::new())
     }
 
-    async fn capture_screen(&self) -> Result<DesktopScreenCapture, DesktopBackendError> {
+    async fn capture_screen(
+        &self,
+        _window_id: Option<u64>,
+    ) -> Result<DesktopScreenCapture, DesktopBackendError> {
         Err(DesktopBackendError::new(
             ErrorCode::Unsupported,
             "native screen capture is unavailable on this platform",
@@ -150,6 +160,8 @@ struct MemoryPlatformState {
     list_windows_error: Option<DesktopBackendError>,
     snapshots: BTreeMap<String, Vec<DesktopUiElement>>,
     screen_capture: Option<DesktopScreenCapture>,
+    window_captures: BTreeMap<u64, DesktopScreenCapture>,
+    captured_window_ids: Vec<Option<u64>>,
     overlay_history: Vec<OverlayState>,
     accessibility_actions: Vec<RecordedAccessibilityAction>,
     accessibility_snapshot_calls: usize,
@@ -219,6 +231,21 @@ impl MemoryDesktopPlatform {
         if let Ok(mut guard) = self.state.lock() {
             guard.list_windows_error = err;
         }
+    }
+
+    /// Seed a window-scoped screenshot capture returned when `capture_screen(Some(window_id))` runs.
+    pub fn seed_window_capture(&self, window_id: u64, capture: DesktopScreenCapture) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.window_captures.insert(window_id, capture);
+        }
+    }
+
+    /// Recorded `window_id` arguments passed to [`DesktopPlatform::capture_screen`].
+    pub fn recorded_screen_captures(&self) -> Vec<Option<u64>> {
+        self.state
+            .lock()
+            .map(|g| g.captured_window_ids.clone())
+            .unwrap_or_default()
     }
 
     /// Toggle simulated OS secure-input state.
@@ -293,11 +320,20 @@ impl DesktopPlatform for MemoryDesktopPlatform {
         Ok(guard.windows.clone())
     }
 
-    async fn capture_screen(&self) -> Result<DesktopScreenCapture, DesktopBackendError> {
-        let guard = self
+    async fn capture_screen(
+        &self,
+        window_id: Option<u64>,
+    ) -> Result<DesktopScreenCapture, DesktopBackendError> {
+        let mut guard = self
             .state
             .lock()
             .map_err(|_| DesktopBackendError::new(ErrorCode::Io, "memory platform poisoned"))?;
+        guard.captured_window_ids.push(window_id);
+        if let Some(wid) = window_id
+            && let Some(capture) = guard.window_captures.get(&wid)
+        {
+            return Ok(capture.clone());
+        }
         guard.screen_capture.clone().ok_or_else(|| {
             DesktopBackendError::new(ErrorCode::Unsupported, "no mock screen capture configured")
         })

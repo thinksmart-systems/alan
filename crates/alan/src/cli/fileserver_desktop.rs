@@ -11,6 +11,7 @@ use anyhow::Result;
 use clap::Args;
 
 const ENV_DESKTOPFS_ALLOW_APPS: &str = "ALAN_DESKTOPFS_ALLOW_APPS";
+const ENV_DESKTOPFS_ALLOW_FULL_SCREEN: &str = "ALAN_DESKTOPFS_ALLOW_FULL_SCREEN";
 const ENV_DESKTOPFS_NSH_DISCOVERY_DIRS: &str = "ALAN_DESKTOPFS_NSH_DISCOVERY_DIRS";
 const ENV_DESKTOPFS_TAINTED: &str = "ALAN_DESKTOPFS_TAINTED";
 
@@ -23,6 +24,9 @@ pub struct FileserverDesktopArgs {
     /// Explicit `nsh-agent/0.3` discovery directories (repeatable; also `ALAN_DESKTOPFS_NSH_DISCOVERY_DIRS`).
     #[arg(long = "nsh-discovery-dir", hide = true)]
     pub nsh_discovery_dirs: Vec<PathBuf>,
+    /// Explicitly opt into whole-screen observation on `/mnt/desktop/screen` (default: window-scoped).
+    #[arg(long = "allow-full-screen", hide = true)]
+    pub allow_full_screen: bool,
     /// Enforce read-only mode even if mounted read-write.
     #[arg(long = "read-only", hide = true)]
     pub read_only: bool,
@@ -70,10 +74,14 @@ pub async fn run(args: FileserverDesktopArgs) -> Result<()> {
     let env_tainted = std::env::var(ENV_DESKTOPFS_TAINTED)
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let env_full_screen = std::env::var(ENV_DESKTOPFS_ALLOW_FULL_SCREEN)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
 
     let config = DesktopFsConfig::new()
         .with_read_only(args.read_only)
         .with_allowlisted_apps(allowlisted_apps)
+        .with_allow_full_screen_capture(args.allow_full_screen || env_full_screen)
         .with_context_tainted(args.tainted || env_tainted);
     let platform = default_platform();
     let nsh_bridge = Arc::new(UnixNshAgentBridge::new(discovery_dirs));
@@ -106,6 +114,7 @@ mod tests {
             Some(Commands::FileserverDesktop(FileserverDesktopArgs {
                 ref allow_apps,
                 ref nsh_discovery_dirs,
+                allow_full_screen: false,
                 read_only: false,
                 tainted: false,
             })) if allow_apps.is_empty() && nsh_discovery_dirs.is_empty()
@@ -120,6 +129,7 @@ mod tests {
             "alan-gui",
             "--nsh-discovery-dir",
             "/tmp/nsh-apps",
+            "--allow-full-screen",
             "--read-only",
             "--tainted",
         ])
@@ -129,6 +139,7 @@ mod tests {
             Some(Commands::FileserverDesktop(FileserverDesktopArgs {
                 ref allow_apps,
                 ref nsh_discovery_dirs,
+                allow_full_screen: true,
                 read_only: true,
                 tainted: true,
             })) if allow_apps == &vec!["com.apple.TextEdit".to_string(), "alan-gui".to_string()]

@@ -279,10 +279,11 @@ pub fn classify_sensitive_window(title: &str) -> Option<SensitiveSurfaceMatch> {
 }
 
 /// Deterministic SHA-256 fingerprint binding a single-use human Yield approval strictly to
-/// one `(app_id, action payload)` pair (excluding `human_yield_approval_id` itself).
+/// one `(app_id, action payload)` pair (excluding Yield approval ID fields).
 pub fn action_fingerprint(app_id: &str, request: &DesktopActionRequest) -> String {
     let mut normalized = request.clone();
     normalized.human_yield_approval_id = None;
+    normalized.human_yield_approval_ids.clear();
     let payload = serde_json::to_vec(&normalized).unwrap_or_default();
     let mut hasher = Sha256::new();
     hasher.update(normalize_app_key(app_id).as_bytes());

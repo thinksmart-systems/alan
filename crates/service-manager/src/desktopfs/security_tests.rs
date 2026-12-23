@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use alan_ap::{ErrorCode, Fid, FileServer, InProcessTransport, OpenMode};
 use alan_kernel::{Access, MountFs, Namespace};
+use base64::Engine as _;
 use serde_json::json;
 
 use super::*;
@@ -460,4 +461,306 @@ async fn unix_nsh_bridge_ignores_stale_dead_pid_discovery_manifest() {
         bridge.discover_all().await.is_empty(),
         "stale dead-PID app.json must be ignored"
     );
+}
+
+#[tokio::test]
+async fn screen_capture_enforces_app_allowlist_and_requires_explicit_full_screen_grant() {
+    let platform = Arc::new(MemoryDesktopPlatform::new());
+    platform.seed_app(mk_app("com.apple.TextEdit", "TextEdit", 10));
+    platform.seed_app(mk_app("com.example.private", "PrivateNotes", 20));
+    platform.seed_window(mk_window(
+        101,
+        "com.apple.TextEdit",
+        "TextEdit",
+        "Allowed Doc",
+        DesktopBounds {
+            x: 10,
+            y: 10,
+            width: 400,
+            height: 300,
+        },
+        false,
+    ));
+    platform.seed_window(mk_window(
+        999,
+        "com.example.private",
+        "PrivateNotes",
+        "Unallowlisted Secret Notes",
+        DesktopBounds {
+            x: 500,
+            y: 10,
+            width: 400,
+            height: 300,
+        },
+        true,
+    ));
+    let allowed_window_png = b"\x89PNG\r\n\x1a\nTEXTEDIT-ONLY-PIXELS".to_vec();
+    platform.seed_window_capture(
+        101,
+        DesktopScreenCapture {
+            format: "png".to_string(),
+            mime_type: "image/png".to_string(),
+            width: 400,
+            height: 300,
+            captured_at: "2026-12-23T00:00:00Z".to_string(),
+            bytes: allowed_window_png.clone(),
+        },
+    );
+
+    // 1. Empty allowlist with default fail-closed full-screen posture must deny `/mnt/desktop/screen`
+    //    without capturing any pixels.
+    let empty_desktop = Arc::new(DesktopFs::new(
+        platform.clone(),
+        Arc::new(MemoryNshAgentBridge::new()),
+        DesktopFsConfig::new(),
+    ));
+    let empty_mount = mount_rw(empty_desktop);
+    assert_eq!(
+        read_path(&empty_mount, "/mnt/desktop/screen")
+            .await
+            .unwrap_err(),
+        ErrorCode::NoAccess
+    );
+    assert!(
+        platform.recorded_screen_captures().is_empty(),
+        "empty allowlist must fail closed before calling capture_screen"
+    );
+
+    // 2. Allowlist containing only TextEdit must capture ONLY window 101 (never whole-screen `None`
+    //    and never unallowlisted window 999's pixels).
+    let scoped_desktop = Arc::new(DesktopFs::new(
+        platform.clone(),
+        Arc::new(MemoryNshAgentBridge::new()),
+        DesktopFsConfig::new().with_allowlisted_apps(["com.apple.TextEdit"]),
+    ));
+    let scoped_mount = mount_rw(scoped_desktop);
+    let screen: DesktopScreenPayload = serde_json::from_slice(
+        &read_path(&scoped_mount, "/mnt/desktop/screen")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(screen.capture_scope, "window");
+    assert_eq!(screen.captured_window_id, Some(101));
+    assert_eq!(
+        screen.data_base64,
+        base64::engine::general_purpose::STANDARD.encode(&allowed_window_png)
+    );
+    assert_eq!(platform.recorded_screen_captures(), vec![Some(101)]);
+
+    // 3. Explicit Host whole-screen grant enables full-screen capture (`None`) while still
+    //    blocking whenever a sensitive credential surface becomes visible.
+    let full_desktop = Arc::new(DesktopFs::new(
+        platform.clone(),
+        Arc::new(MemoryNshAgentBridge::new()),
+        DesktopFsConfig::new()
+            .with_allowlisted_apps(["com.apple.TextEdit"])
+            .with_allow_full_screen_capture(true),
+    ));
+    let full_mount = mount_rw(full_desktop);
+    let full_screen: DesktopScreenPayload =
+        serde_json::from_slice(&read_path(&full_mount, "/mnt/desktop/screen").await.unwrap())
+            .unwrap();
+    assert_eq!(full_screen.capture_scope, "full_screen");
+    assert_eq!(full_screen.captured_window_id, None);
+    assert_eq!(platform.recorded_screen_captures(), vec![Some(101), None]);
+
+    // Adding a visible Keychain Access window still blocks even explicit full-screen capture.
+    platform.seed_window(mk_window(
+        500,
+        "com.apple.keychainaccess",
+        "Keychain Access",
+        "login",
+        DesktopBounds {
+            x: 1000,
+            y: 10,
+            width: 300,
+            height: 200,
+        },
+        false,
+    ));
+    assert_eq!(
+        read_path(&full_mount, "/mnt/desktop/screen")
+            .await
+            .unwrap_err(),
+        ErrorCode::NoAccess
+    );
+}
+
+#[tokio::test]
+async fn tainted_and_sensitive_nsh_confirm_token_approvals_compose_without_loop() {
+    let platform = Arc::new(MemoryDesktopPlatform::new());
+    platform.seed_app(mk_app("alan-gui", "Alan", 70));
+    let nsh = Arc::new(MemoryNshAgentBridge::new());
+    nsh.register_app(
+        "alan-gui",
+        json!({ "elements": [{ "ref": "btn-delete", "role": "button", "label": "Delete" }] }),
+    );
+    nsh.require_confirm_token("alan-gui", "tok-compose-777");
+
+    // Flow A: Context starts tainted. Human approves taint Yield, bridge then requests
+    // `ConfirmTokenRequired`, human approves that Yield, and retrying with the single
+    // `ConfirmTokenRequired` approval ID completes cleanly without an endless loop.
+    let desktop = Arc::new(DesktopFs::new(
+        platform.clone(),
+        nsh.clone(),
+        DesktopFsConfig::new()
+            .with_allowlisted_apps(["alan-gui"])
+            .with_context_tainted(true),
+    ));
+    let mount = mount_rw(desktop.clone());
+
+    let act_raw = serde_json::to_vec(&json!({
+        "action": "press",
+        "target_ref": "btn-delete"
+    }))
+    .unwrap();
+    assert_eq!(
+        write_and_clunk(&mount, "/mnt/desktop/apps/alan-gui/act", &act_raw)
+            .await
+            .unwrap_err(),
+        ErrorCode::NoAccess
+    );
+    let receipt_taint: DesktopActionReceipt = serde_json::from_slice(
+        &read_path(&mount, "/mnt/desktop/apps/alan-gui/act")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt_taint.outcome, DesktopActionOutcome::YieldRequired);
+    let taint_yield = receipt_taint.yield_request.expect("taint yield");
+    assert_eq!(taint_yield.kind, DesktopYieldKind::TaintedContext);
+
+    desktop.approve_yield(&taint_yield.yield_id).await.unwrap();
+
+    // Retry with approved taint Yield -> bridge returns `confirmToken` -> mints ConfirmTokenRequired.
+    let retry_after_taint = serde_json::to_vec(&json!({
+        "action": "press",
+        "target_ref": "btn-delete",
+        "human_yield_approval_id": taint_yield.yield_id
+    }))
+    .unwrap();
+    assert_eq!(
+        write_and_clunk(&mount, "/mnt/desktop/apps/alan-gui/act", &retry_after_taint)
+            .await
+            .unwrap_err(),
+        ErrorCode::NoAccess
+    );
+    let receipt_confirm: DesktopActionReceipt = serde_json::from_slice(
+        &read_path(&mount, "/mnt/desktop/apps/alan-gui/act")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt_confirm.outcome, DesktopActionOutcome::YieldRequired);
+    assert!(
+        !serde_json::to_string(&receipt_confirm)
+            .unwrap()
+            .contains("tok-compose-777"),
+        "raw confirmToken must stay redacted from receipt"
+    );
+    let confirm_yield = receipt_confirm.yield_request.expect("confirm yield");
+    assert_eq!(confirm_yield.kind, DesktopYieldKind::ConfirmTokenRequired);
+
+    desktop
+        .approve_yield(&confirm_yield.yield_id)
+        .await
+        .unwrap();
+
+    // Retrying with the approved `ConfirmTokenRequired` ID must satisfy BOTH gates and succeed.
+    let retry_after_confirm = serde_json::to_vec(&json!({
+        "action": "press",
+        "target_ref": "btn-delete",
+        "human_yield_approval_id": confirm_yield.yield_id
+    }))
+    .unwrap();
+    write_and_clunk(
+        &mount,
+        "/mnt/desktop/apps/alan-gui/act",
+        &retry_after_confirm,
+    )
+    .await
+    .expect("approved confirmToken retry must compose with prior taint approval");
+    let done: DesktopActionReceipt = serde_json::from_slice(
+        &read_path(&mount, "/mnt/desktop/apps/alan-gui/act")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(done.outcome, DesktopActionOutcome::Completed);
+
+    // Replaying the consumed approval ID must fail closed (strictly single-use).
+    assert_eq!(
+        write_and_clunk(
+            &mount,
+            "/mnt/desktop/apps/alan-gui/act",
+            &retry_after_confirm,
+        )
+        .await
+        .unwrap_err(),
+        ErrorCode::NoAccess
+    );
+
+    // Flow B: Context becomes tainted AFTER a `ConfirmTokenRequired` yield was issued on a
+    // clean context. Retrying with only the confirm approval fails closed without burning it,
+    // and supplying both distinct grants via `human_yield_approval_ids` completes cleanly.
+    desktop.set_context_tainted(false).await;
+    assert_eq!(
+        write_and_clunk(&mount, "/mnt/desktop/apps/alan-gui/act", &act_raw)
+            .await
+            .unwrap_err(),
+        ErrorCode::NoAccess
+    );
+    let clean_confirm: DesktopActionReceipt = serde_json::from_slice(
+        &read_path(&mount, "/mnt/desktop/apps/alan-gui/act")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let confirm_id_b = clean_confirm.yield_request.unwrap().yield_id;
+    desktop.approve_yield(&confirm_id_b).await.unwrap();
+
+    // Context turns tainted before retry!
+    desktop.set_context_tainted(true).await;
+    let confirm_only = serde_json::to_vec(&json!({
+        "action": "press",
+        "target_ref": "btn-delete",
+        "human_yield_approval_id": confirm_id_b
+    }))
+    .unwrap();
+    assert_eq!(
+        write_and_clunk(&mount, "/mnt/desktop/apps/alan-gui/act", &confirm_only)
+            .await
+            .unwrap_err(),
+        ErrorCode::NoAccess
+    );
+    let late_taint: DesktopActionReceipt = serde_json::from_slice(
+        &read_path(&mount, "/mnt/desktop/apps/alan-gui/act")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let late_taint_yield = late_taint.yield_request.unwrap();
+    assert_eq!(late_taint_yield.kind, DesktopYieldKind::TaintedContext);
+    desktop
+        .approve_yield(&late_taint_yield.yield_id)
+        .await
+        .unwrap();
+
+    let combined = serde_json::to_vec(&json!({
+        "action": "press",
+        "target_ref": "btn-delete",
+        "human_yield_approval_ids": [late_taint_yield.yield_id, confirm_id_b]
+    }))
+    .unwrap();
+    write_and_clunk(&mount, "/mnt/desktop/apps/alan-gui/act", &combined)
+        .await
+        .expect("distinct taint + confirmToken grants supplied together must compose");
+    let final_done: DesktopActionReceipt = serde_json::from_slice(
+        &read_path(&mount, "/mnt/desktop/apps/alan-gui/act")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(final_done.outcome, DesktopActionOutcome::Completed);
 }

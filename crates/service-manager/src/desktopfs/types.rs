@@ -178,6 +178,9 @@ pub struct DesktopScreenPayload {
     pub width: u32,
     pub height: u32,
     pub captured_at: String,
+    pub capture_scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_window_id: Option<u64>,
     pub data_base64: String,
     #[serde(default)]
     pub allowlisted_windows: Vec<DesktopWindowInfo>,
@@ -216,6 +219,8 @@ pub struct DesktopActionRequest {
     pub window_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub human_yield_approval_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub human_yield_approval_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -269,7 +274,35 @@ impl DesktopActionRequest {
         {
             return Err(ErrorCode::BadRequest);
         }
+        if self.human_yield_approval_ids.len() > 8 {
+            return Err(ErrorCode::BadRequest);
+        }
+        for approval in &self.human_yield_approval_ids {
+            if approval.trim().is_empty() || approval.len() > 128 || approval.contains('\0') {
+                return Err(ErrorCode::BadRequest);
+            }
+        }
         Ok(())
+    }
+
+    /// Collect all non-empty Yield approval IDs supplied on this request, deduplicated in order.
+    pub fn approval_ids(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        if let Some(id) = self
+            .human_yield_approval_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push(id);
+        }
+        for raw in &self.human_yield_approval_ids {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !out.contains(&trimmed) {
+                out.push(trimmed);
+            }
+        }
+        out
     }
 
     /// Build a compact human-readable summary for Yield prompts and overlay indicators.
@@ -396,6 +429,8 @@ pub struct DesktopStatusSnapshot {
     pub mount_access: String,
     pub platform: String,
     pub allowlisted_apps: Vec<String>,
+    #[serde(default)]
+    pub allow_full_screen_capture: bool,
     pub context_tainted: bool,
     pub secure_input_active: bool,
     pub takeover: TakeoverState,
@@ -412,6 +447,7 @@ pub struct DesktopStatusSnapshot {
 pub struct DesktopFsConfig {
     pub read_only: bool,
     pub allowlisted_apps: Vec<String>,
+    pub allow_full_screen_capture: bool,
     pub context_tainted: bool,
     pub overlay_enabled: bool,
 }
@@ -421,6 +457,7 @@ impl Default for DesktopFsConfig {
         Self {
             read_only: false,
             allowlisted_apps: Vec::new(),
+            allow_full_screen_capture: false,
             context_tainted: false,
             overlay_enabled: true,
         }
@@ -446,6 +483,13 @@ impl DesktopFsConfig {
         S: Into<String>,
     {
         self.allowlisted_apps = apps.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Explicitly opt into whole-screen capture for `/mnt/desktop/screen` instead of
+    /// allowlisted-window-only capture (defaults to `false`, fail-closed).
+    pub fn with_allow_full_screen_capture(mut self, allow: bool) -> Self {
+        self.allow_full_screen_capture = allow;
         self
     }
 

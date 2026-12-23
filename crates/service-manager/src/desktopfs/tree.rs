@@ -110,6 +110,16 @@ pub(super) struct ApprovedYieldGrant {
     pub(super) kind: DesktopYieldKind,
     /// Server-held `nsh-agent/0.3` confirmToken injected only after Host `approve_yield`.
     pub(super) confirm_token: Option<String>,
+    /// Prior Yield gate kinds already satisfied for this exact `(app_key, action_fingerprint)`
+    /// before the bridge requested a follow-up `ConfirmTokenRequired` confirmation.
+    pub(super) satisfied_prior_kinds: Vec<DesktopYieldKind>,
+}
+
+/// Result of atomically claiming single-use Yield approval(s) for an action invocation.
+#[derive(Debug, Default)]
+pub(super) struct ClaimedActionApprovals {
+    pub(super) prior_satisfied: Option<DesktopYieldKind>,
+    pub(super) confirm_token: Option<String>,
 }
 
 /// Parameters for registering a new pending human Yield requirement.
@@ -121,17 +131,20 @@ pub(super) struct PendingYieldDraft {
     pub(super) action_summary: String,
     pub(super) action_fingerprint: String,
     pub(super) confirm_token: Option<String>,
+    pub(super) satisfied_prior_kinds: Vec<DesktopYieldKind>,
 }
 
 pub(super) struct FsState {
     pub(super) read_only: bool,
     pub(super) allowlist: AppAllowlist,
+    pub(super) allow_full_screen_capture: bool,
     pub(super) context_tainted: bool,
     pub(super) secure_input_active: bool,
     pub(super) overlay: OverlayState,
     pub(super) active_actuations: usize,
     pub(super) pending_yields: BTreeMap<String, DesktopYieldRequirement>,
     pub(super) pending_confirm_tokens: BTreeMap<String, String>,
+    pub(super) pending_satisfied_kinds: BTreeMap<String, Vec<DesktopYieldKind>>,
     pub(super) approved_yields: BTreeMap<String, ApprovedYieldGrant>,
     pub(super) last_receipts: BTreeMap<String, DesktopActionReceipt>,
     pub(super) nsh_bridges_discovered: Vec<String>,
@@ -152,6 +165,7 @@ impl FsState {
         Self {
             read_only: config.read_only,
             allowlist,
+            allow_full_screen_capture: config.allow_full_screen_capture,
             context_tainted: config.context_tainted,
             secure_input_active: false,
             overlay: OverlayState {
@@ -167,6 +181,7 @@ impl FsState {
             active_actuations: 0,
             pending_yields: BTreeMap::new(),
             pending_confirm_tokens: BTreeMap::new(),
+            pending_satisfied_kinds: BTreeMap::new(),
             approved_yields: BTreeMap::new(),
             last_receipts: BTreeMap::new(),
             nsh_bridges_discovered: Vec::new(),
@@ -259,6 +274,17 @@ impl FsState {
                 self.pending_confirm_tokens
                     .insert(existing_id.clone(), tok.clone());
             }
+            if !draft.satisfied_prior_kinds.is_empty() {
+                let entry = self
+                    .pending_satisfied_kinds
+                    .entry(existing_id.clone())
+                    .or_default();
+                for kind in &draft.satisfied_prior_kinds {
+                    if !entry.contains(kind) {
+                        entry.push(*kind);
+                    }
+                }
+            }
             if let Some(existing) = self.pending_yields.get(&existing_id) {
                 return existing.clone();
             }
@@ -279,34 +305,92 @@ impl FsState {
         if let Some(tok) = draft.confirm_token {
             self.pending_confirm_tokens.insert(yield_id.clone(), tok);
         }
+        if !draft.satisfied_prior_kinds.is_empty() {
+            self.pending_satisfied_kinds
+                .insert(yield_id.clone(), draft.satisfied_prior_kinds);
+        }
         self.pending_yields.insert(yield_id, req.clone());
         self.bump(&Node::Status);
         req
     }
 
-    /// Consume a single-use host-approved Yield token if and only if it matches `app_id`,
-    /// `action_fingerprint`, and required `kind`.
-    pub(super) fn consume_approved_yield(
+    /// Atomically validate and consume single-use Host Yield approvals for an action invocation.
+    ///
+    /// - Supports both a single follow-up `ConfirmTokenRequired` approval carrying
+    ///   `satisfied_prior_kinds` (so tainted/sensitive + `confirmToken` retries compose cleanly
+    ///   without an endless approval loop) and distinct grants supplied together via
+    ///   `human_yield_approval_ids`.
+    /// - Never consumes any grant if a required gate is missing.
+    pub(super) fn claim_action_approvals(
         &mut self,
-        approval_id: Option<&str>,
+        approval_ids: &[&str],
         app_id: &str,
         action_fingerprint: &str,
-        expected_kind: DesktopYieldKind,
-    ) -> Option<ApprovedYieldGrant> {
-        let id = approval_id.map(str::trim).filter(|s| !s.is_empty())?;
+        required_prior: Option<DesktopYieldKind>,
+        route_via_nsh: bool,
+    ) -> Result<ClaimedActionApprovals, DesktopYieldKind> {
         let app_key = normalize_app_key(app_id);
-        let matches = self.approved_yields.get(id).is_some_and(|grant| {
-            grant.app_key == app_key
-                && grant.action_fingerprint == action_fingerprint
-                && grant.kind == expected_kind
-        });
-        if matches {
-            let grant = self.approved_yields.remove(id);
-            self.bump(&Node::Status);
-            grant
+        let confirm_id = if route_via_nsh {
+            approval_ids
+                .iter()
+                .copied()
+                .find(|id| {
+                    self.approved_yields.get(*id).is_some_and(|grant| {
+                        grant.app_key == app_key
+                            && grant.action_fingerprint == action_fingerprint
+                            && grant.kind == DesktopYieldKind::ConfirmTokenRequired
+                    })
+                })
+                .map(str::to_string)
         } else {
             None
+        };
+
+        let mut prior_id_to_consume: Option<String> = None;
+        if let Some(req_kind) = required_prior {
+            let direct_id = approval_ids
+                .iter()
+                .copied()
+                .find(|id| {
+                    self.approved_yields.get(*id).is_some_and(|grant| {
+                        grant.app_key == app_key
+                            && grant.action_fingerprint == action_fingerprint
+                            && grant.kind == req_kind
+                    })
+                })
+                .map(str::to_string);
+            let covered_by_confirm = confirm_id.as_deref().is_some_and(|id| {
+                self.approved_yields
+                    .get(id)
+                    .is_some_and(|grant| grant.satisfied_prior_kinds.contains(&req_kind))
+            });
+            if let Some(id) = direct_id {
+                prior_id_to_consume = Some(id);
+            } else if !covered_by_confirm {
+                return Err(req_kind);
+            }
         }
+
+        let mut consumed = false;
+        if let Some(id) = prior_id_to_consume {
+            self.approved_yields.remove(&id);
+            consumed = true;
+        }
+        let confirm_token = if let Some(id) = confirm_id {
+            consumed = true;
+            self.approved_yields
+                .remove(&id)
+                .and_then(|grant| grant.confirm_token)
+        } else {
+            None
+        };
+        if consumed {
+            self.bump(&Node::Status);
+        }
+        Ok(ClaimedActionApprovals {
+            prior_satisfied: required_prior,
+            confirm_token,
+        })
     }
 
     /// Consume a single-use host-approved Yield token matching `(app_id, action_fingerprint, kind)`
@@ -417,6 +501,7 @@ impl FsState {
             },
             platform: platform.to_string(),
             allowlisted_apps: self.allowlist.list(),
+            allow_full_screen_capture: self.allow_full_screen_capture,
             context_tainted: self.context_tainted,
             secure_input_active: self.secure_input_active,
             takeover,

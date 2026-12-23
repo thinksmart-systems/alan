@@ -130,6 +130,12 @@ fn prepare_fileserver_launch_grant_gates_desktop_fileserver_env_by_package_ident
         !denied.runtime_env.contains_key("ALAN_DESKTOPFS_TAINTED"),
         "third-party package must not inherit desktop-fileserver tainted env"
     );
+    assert!(
+        !denied
+            .runtime_env
+            .contains_key("ALAN_DESKTOPFS_ALLOW_FULL_SCREEN"),
+        "third-party package must not inherit desktop-fileserver full-screen env"
+    );
 }
 
 #[test]

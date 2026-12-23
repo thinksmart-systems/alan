@@ -495,16 +495,24 @@ async fn sensitive_surfaces_and_tainted_context_gate_behind_single_use_human_yie
     // 2. System Settings, Keychain, 1Password, Terminal, and security dialog all gate `act` to Yield.
     let click_req = json!({ "action": "click", "point": { "x": 150, "y": 150 } });
     let click_bytes = serde_json::to_vec(&click_req).unwrap();
-    for app_id in [
+    for (idx, app_id) in [
         "com.apple.systempreferences",
         "com.apple.keychainaccess",
         "com.1password.1password",
         "com.apple.Terminal",
         "com.apple.TextEdit",
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let per_app_click = serde_json::to_vec(&json!({
+            "action": "click",
+            "point": { "x": 150 + (idx as i32) * 900, "y": 150 }
+        }))
+        .unwrap();
         let path = format!("/mnt/desktop/apps/{app_id}/act");
         assert_eq!(
-            write_and_clunk(&mount, &path, &click_bytes)
+            write_and_clunk(&mount, &path, &per_app_click)
                 .await
                 .unwrap_err(),
             ErrorCode::NoAccess,
@@ -659,6 +667,14 @@ async fn secure_input_suspends_overlay_and_blocks_screen_snapshot_and_actuation(
         Some("com.apple.TextEdit"),
         "TextEdit",
         501,
+    ));
+    platform.seed_window(sample_window(
+        501,
+        "com.apple.TextEdit",
+        Some("com.apple.TextEdit"),
+        "TextEdit",
+        "Draft.txt",
+        true,
     ));
 
     let desktop = Arc::new(DesktopFs::new(

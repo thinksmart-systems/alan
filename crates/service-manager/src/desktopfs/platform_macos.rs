@@ -393,7 +393,10 @@ impl DesktopPlatform for MacOsDesktopPlatform {
             .collect())
     }
 
-    async fn capture_screen(&self) -> Result<DesktopScreenCapture, DesktopBackendError> {
+    async fn capture_screen(
+        &self,
+        window_id: Option<u64>,
+    ) -> Result<DesktopScreenCapture, DesktopBackendError> {
         let temp = tempfile::Builder::new()
             .prefix("alan-desktop-screen-")
             .suffix(".png")
@@ -405,11 +408,17 @@ impl DesktopPlatform for MacOsDesktopPlatform {
                 )
             })?;
         let path = temp.path().to_path_buf();
+        let mut cmd = Command::new("/usr/sbin/screencapture");
+        if let Some(wid) = window_id {
+            // `-l<windowid>` captures only the authorized window's backing store;
+            // `-o` omits surrounding drop-shadow pixels.
+            cmd.args(["-x", "-o", "-t", "png", &format!("-l{wid}")]);
+        } else {
+            cmd.args(["-x", "-t", "png"]);
+        }
         let output = tokio::time::timeout(
             MACOS_CMD_TIMEOUT,
-            Command::new("/usr/sbin/screencapture")
-                .args(["-x", "-t", "png"])
-                .arg(&path)
+            cmd.arg(&path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
