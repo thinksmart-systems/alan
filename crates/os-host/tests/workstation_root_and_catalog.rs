@@ -39,7 +39,16 @@ use alan_shell::Shell;
 use tokio_util::sync::CancellationToken;
 
 fn create_synthetic_workstation_home() -> tempfile::TempDir {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    // Keep synthetic Workstation home outside `/tmp` so Linux Landlock's ambient writable
+    // `/tmp` rule cannot mask read-only enforcement on `/mnt/workstation`.
+    let parent = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = tempfile::Builder::new()
+        .prefix(".alan-workstation-test-")
+        .tempdir_in(parent)
+        .unwrap();
     let home = dir.path();
 
     // Ordinary files and repositories
@@ -210,7 +219,7 @@ async fn canonical_workstation_boot_mounts_read_only_root_with_secret_guard_and_
         b"# Today\n"
     );
 
-    for (fid_id, secret_name) in [(20, ".env"), (21, "private.key")] {
+    for (fid_id, redacted_filename) in [(20, ".env"), (21, "private.key")] {
         let fid = Fid::new(fid_id);
         root_transport
             .call(Request::Walk {
@@ -221,7 +230,7 @@ async fn canonical_workstation_boot_mounts_read_only_root_with_secret_guard_and_
                     "workstation".into(),
                     "Developer".into(),
                     "alpha".into(),
-                    secret_name.into(),
+                    redacted_filename.into(),
                 ],
             })
             .await
@@ -234,7 +243,7 @@ async fn canonical_workstation_boot_mounts_read_only_root_with_secret_guard_and_
                 })
                 .await,
             Err(ErrorCode::SecretRedacted),
-            "Layer 2 file {secret_name} must fail with SecretRedacted"
+            "Layer 2 file {redacted_filename} must fail with SecretRedacted"
         );
         root_transport.call(Request::Clunk { fid }).await.unwrap();
     }
@@ -431,14 +440,14 @@ async fn canonical_workstation_boot_mounts_read_only_root_with_secret_guard_and_
         assert!(!home.join("notes/blocked-by-os.txt").exists());
     }
 
-    for secret_cmd in [
+    for blocked_cmd in [
         "cat ../Library/Keychains/login.keychain",
         "cat ../.ssh/id_ed25519",
         "cat ../Developer/alpha/.env",
     ] {
         let attempt = shell_sandbox
             .exec_with_timeout_and_capability(
-                secret_cmd,
+                blocked_cmd,
                 &shell_cwd,
                 None,
                 Some(ToolCapability::Read),
@@ -446,7 +455,7 @@ async fn canonical_workstation_boot_mounts_read_only_root_with_secret_guard_and_
             .await;
         assert!(
             attempt.is_err() || attempt.as_ref().is_ok_and(|res| res.exit_code != 0),
-            "OS sandbox must block `{secret_cmd}`: {attempt:?}"
+            "OS sandbox must block `{blocked_cmd}`: {attempt:?}"
         );
     }
 
