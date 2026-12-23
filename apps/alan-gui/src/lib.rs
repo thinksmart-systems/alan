@@ -68,6 +68,7 @@ const BAR: f32 = 40.0;
 static LAUNCH_ATTACH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 static LAUNCH_OPEN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 static LAUNCH_STAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static LAUNCH_DRAWER_STAGE: std::sync::OnceLock<state::StageTab> = std::sync::OnceLock::new();
 static LAUNCH_SETTINGS: std::sync::OnceLock<state::SettingsTab> = std::sync::OnceLock::new();
 static LAUNCH_THEME: std::sync::OnceLock<state::ThemeMode> = std::sync::OnceLock::new();
 /// Explicit launch-time appearance (`--theme system|light|dark`).
@@ -97,14 +98,17 @@ pub fn stage_on_launch(stage: &str) {
     let _ = LAUNCH_STAGE.set(stage.into());
 }
 
-/// Legacy launch-time Inspector alias (`--drawer context|usage|closed`), mapped onto `StageTab`.
+/// Legacy launch-time Inspector alias (`--drawer context|usage|closed`), mapped onto `StageTab`
+/// without overriding an explicit `--stage` selection.
 pub fn drawer_on_launch(drawer: &str) {
     let tab = match drawer.trim().to_ascii_lowercase().as_str() {
-        "context" | "mnt" | "mounts" => "context",
-        "usage" | "budget" => "usage",
-        _ => "conversation",
+        "context" | "mnt" | "mounts" => Some(state::StageTab::Context),
+        "usage" | "budget" => Some(state::StageTab::Usage),
+        _ => None,
     };
-    let _ = LAUNCH_STAGE.set(tab.into());
+    if let Some(tab) = tab {
+        let _ = LAUNCH_DRAWER_STAGE.set(tab);
+    }
 }
 
 #[native_module("alan/native")]
@@ -208,10 +212,16 @@ pub fn App() -> impl IntoElement {
     } else if open_diff {
         store.show_diff();
     }
-    if let Some(tab) = stage.as_deref().and_then(state::StageTab::from_wire) {
-        store.stage_tab.set(tab);
-    } else if let Ok(drawer_env) = std::env::var("ALAN_GUI_DRAWER")
-        && let Some(tab) = state::StageTab::from_wire(&drawer_env)
+    if let Some(tab) = stage
+        .as_deref()
+        .and_then(state::StageTab::from_wire)
+        .or_else(|| LAUNCH_DRAWER_STAGE.get().copied())
+        .or_else(|| {
+            std::env::var("ALAN_GUI_DRAWER")
+                .ok()
+                .as_deref()
+                .and_then(state::StageTab::from_wire)
+        })
     {
         store.stage_tab.set(tab);
     }
