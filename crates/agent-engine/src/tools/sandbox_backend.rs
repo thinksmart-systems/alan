@@ -807,8 +807,8 @@ fn landlock_available() -> bool {
 ///
 /// Intended to run in a `pre_exec` hook so it confines the spawned shell, not
 /// the host Process. Returns an `io::Error` (fail-closed) when enforcement fails.
-#[cfg(target_os = "linux")]
-pub fn apply_landlock(
+#[cfg(all(target_os = "linux", test))]
+pub(crate) fn apply_landlock(
     writable_roots: &[PathBuf],
     read_denylist: &[PathBuf],
     allow_network: bool,

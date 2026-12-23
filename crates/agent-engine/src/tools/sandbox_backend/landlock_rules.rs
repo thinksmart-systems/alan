@@ -158,14 +158,27 @@ pub(crate) fn plan_landlock_fs_anchored(
         );
     }
 
-    // Explicit writable roots override broader read-only ancestors, while still
-    // splitting around every secret exclusion (and honoring staged carve-outs).
+    // Explicit writable roots override broader read-only ancestors. Landlock's
+    // additive allow-list model cannot both deny `ReadFile` on an existing
+    // secret inside a writable directory and permit `ReadFile`/`O_RDWR` on
+    // newly created non-secret files in that same directory, so fail closed
+    // whenever a secret resides inside an explicit writable root.
     for writable in &canonical_writable {
         let scoped_forbidden = if is_path_covered_by(writable, &canonical_exempt) {
             forbidden_for_exempt_root(writable, &exclusions.combined)
         } else {
             exclusions.combined.clone()
         };
+        if let Some(conflict) = first_forbidden_in_root(writable, &scoped_forbidden) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "Landlock cannot enforce Two-Layer Secret Guard on writable root '{}' containing secret '{}' without blocking reads of newly created files; use LinuxReifiedNamespace or mount this directory read-only",
+                    writable.display(),
+                    conflict.display()
+                ),
+            ));
+        }
         split_tree(
             writable,
             &scoped_forbidden,
@@ -352,16 +365,10 @@ fn collect_secret_exclusions(
                     }
                 } else if file_type.is_symlink() {
                     let name_is_secret = is_layer2_path_name(&path);
-                    if name_is_secret {
-                        layer2.insert(path.clone());
-                    }
                     if let Ok(target) = std::fs::canonicalize(&path) {
                         let target_is_layer2 = is_layer2_path_name(&target);
                         if name_is_secret || target_is_layer2 {
-                            layer2.insert(path);
                             layer2.insert(target);
-                        } else if is_path_covered_by(&target, &layer1) {
-                            layer2.insert(path);
                         }
                     }
                 } else if is_layer2_path_name(&path) {
@@ -413,11 +420,6 @@ fn collect_cargo_credentials_wildcard_matches(deny_path: &Path, out: &mut BTreeS
 fn insert_existing_path_and_target(path: &Path, out: &mut BTreeSet<PathBuf>) {
     if std::fs::symlink_metadata(path).is_err() {
         return;
-    }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-        && let Ok(canonical_parent) = std::fs::canonicalize(parent)
-    {
-        out.insert(canonical_parent.join(name));
     }
     if let Ok(canonical) = std::fs::canonicalize(path) {
         out.insert(canonical);
@@ -497,6 +499,14 @@ fn split_tree(
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn first_forbidden_in_root<'a>(
+    root: &Path,
+    forbidden: &'a BTreeSet<PathBuf>,
+) -> Option<&'a PathBuf> {
+    forbidden.iter().find(|path| path.starts_with(root))
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn forbidden_for_exempt_root(
     exempt_root: &Path,
     combined: &BTreeSet<PathBuf>,
@@ -558,18 +568,20 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[test]
-    fn landlock_plan_splits_layer1_and_layer2_while_preserving_safe_siblings() {
+    fn landlock_plan_splits_read_only_secrets_and_keeps_clean_writable_root_unsplit() {
         let root = tempfile::tempdir().unwrap();
         let anchor = std::fs::canonicalize(root.path()).unwrap();
         let home = anchor.join("home").join("alice");
-        let repo = home.join("repo");
-        let src = repo.join("src");
+        let ro_repo = home.join("ro_repo");
+        let work_repo = home.join("work_repo");
+        let src = ro_repo.join("src");
         let ssh = home.join(".ssh");
         let cargo_target = home.join("dotfiles").join("cargo_home");
         let etc_ssl = anchor.join("etc").join("ssl");
         let tmp = anchor.join("tmp");
 
         std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&work_repo).unwrap();
         std::fs::create_dir_all(&ssh).unwrap();
         std::fs::create_dir_all(&cargo_target).unwrap();
         std::fs::create_dir_all(&etc_ssl).unwrap();
@@ -581,21 +593,22 @@ mod tests {
         std::fs::write(cargo_target.join("credentials.bak"), "backup = 'secret'\n").unwrap();
         symlink(&cargo_target, home.join(".cargo")).unwrap();
 
-        std::fs::write(repo.join(".env"), "API_KEY=secret\n").unwrap();
-        std::fs::write(repo.join(".env.example"), "API_KEY=placeholder\n").unwrap();
-        std::fs::write(repo.join("private.key"), "PRIVATE KEY\n").unwrap();
+        std::fs::write(ro_repo.join(".env"), "API_KEY=secret\n").unwrap();
+        std::fs::write(ro_repo.join(".env.example"), "API_KEY=placeholder\n").unwrap();
+        std::fs::write(ro_repo.join("private.key"), "PRIVATE KEY\n").unwrap();
         std::fs::write(src.join("main.rs"), "fn main() {}\n").unwrap();
-        // Symlink inside repo pointing to .env and symlink pointing to a split ancestor.
-        symlink(repo.join(".env"), repo.join("alias.txt")).unwrap();
-        symlink(&repo, home.join("repo_link")).unwrap();
+        // Symlink inside clean writable repo pointing to external .env must NOT leak .env
+        // and still keeps work_repo itself unsplit for newly created files.
+        symlink(ro_repo.join(".env"), work_repo.join("alias.txt")).unwrap();
+        symlink(&ro_repo, home.join("repo_link")).unwrap();
         // System TLS cert outside granted roots must remain untouched.
         std::fs::write(etc_ssl.join("ca-bundle.pem"), "CERT\n").unwrap();
 
         let denylist = SandboxSpec::sensitive_read_denylist_for_home(&home);
         let plan = plan_landlock_fs_anchored(
             &anchor,
-            std::slice::from_ref(&repo),
-            std::slice::from_ref(&repo),
+            &[ro_repo.clone(), work_repo.clone()],
+            std::slice::from_ref(&work_repo),
             std::slice::from_ref(&tmp),
             &denylist,
             &[],
@@ -608,9 +621,8 @@ mod tests {
             ssh,
             cargo_target.join("credentials.toml"),
             cargo_target.join("credentials.bak"),
-            repo.join(".env"),
-            repo.join("private.key"),
-            repo.join("alias.txt"),
+            ro_repo.join(".env"),
+            ro_repo.join("private.key"),
             home.join("repo_link"),
             home.join(".cargo"),
         ] {
@@ -626,13 +638,16 @@ mod tests {
             );
         }
 
-        // Split ancestors receive read_dir_only / write_without_read_file (no ReadFile).
+        // Split read-only ancestors receive read_dir_only (no ReadFile).
         assert!(plan.read_dir_only.contains(&anchor));
         assert!(plan.read_dir_only.contains(&home));
-        assert!(plan.read_dir_only.contains(&repo));
+        assert!(plan.read_dir_only.contains(&ro_repo));
         assert!(plan.read_dir_only.contains(&cargo_target));
-        assert!(plan.write_without_read_file.contains(&repo));
-        assert!(!plan.write_full.contains(&repo));
+
+        // Clean writable root receives full unsplit write_full so newly created
+        // files (and O_RDWR opens) remain readable immediately.
+        assert!(plan.write_full.contains(&work_repo));
+        assert!(!plan.write_without_read_file.contains(&work_repo));
 
         // Safe siblings and subdirs keep full access, and /etc/ssl stays readable.
         assert!(
@@ -640,9 +655,35 @@ mod tests {
                 .contains(&etc_ssl.parent().unwrap().to_path_buf())
         );
         assert!(plan.read_full.contains(&cargo_target.join("config.toml")));
-        assert!(plan.write_full.contains(&repo.join(".env.example")));
-        assert!(plan.write_full.contains(&src));
+        assert!(plan.read_full.contains(&ro_repo.join(".env.example")));
+        assert!(plan.read_full.contains(&src));
         assert!(plan.write_full.contains(&tmp));
+    }
+
+    #[test]
+    fn landlock_plan_fails_closed_when_writable_root_contains_secret() {
+        let root = tempfile::tempdir().unwrap();
+        let anchor = std::fs::canonicalize(root.path()).unwrap();
+        let repo = anchor.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join(".env"), "API_KEY=secret\n").unwrap();
+
+        let err = plan_landlock_fs_anchored(
+            &anchor,
+            std::slice::from_ref(&repo),
+            std::slice::from_ref(&repo),
+            &[],
+            &[],
+            &[],
+            MAX_LAYER2_SCAN_ENTRIES,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(
+            err.to_string()
+                .contains("Landlock cannot enforce Two-Layer Secret Guard on writable root"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

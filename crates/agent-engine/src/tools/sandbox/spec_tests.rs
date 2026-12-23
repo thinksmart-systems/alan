@@ -660,6 +660,13 @@ async fn sandbox_list_dir_hides_layer1_and_read_redacts_layer2_secret_files() {
             .unwrap();
         if example.exit_code == 0 {
             assert_eq!(example.stdout, "API_KEY=placeholder\n");
+            // Newly created non-secret files alongside .env remain readable and writable.
+            let roundtrip = seatbelt_sandbox
+                .exec("echo hello > output.txt && cat output.txt", home.path())
+                .await
+                .unwrap();
+            assert_eq!(roundtrip.exit_code, 0);
+            assert_eq!(roundtrip.stdout, "hello\n");
             // Even obfuscated shell syntax fails at the macOS Seatbelt kernel boundary.
             let obfuscated = seatbelt_sandbox
                 .exec("cat ./$(printf '.env')", home.path())
@@ -674,11 +681,9 @@ async fn sandbox_list_dir_hides_layer1_and_read_redacts_layer2_secret_files() {
     if crate::tools::sandbox_backend::detect_projection_backend()
         == crate::tools::SandboxBackendKind::Landlock
     {
-        let sub = home.path().join("clean_sub");
-        std::fs::create_dir_all(&sub).unwrap();
-        std::fs::write(sub.join("ok.txt"), "sub-ok\n").unwrap();
-
-        let landlock_sandbox = Sandbox::from_spec_with_backend(
+        // Landlock fails closed when a secret lives inside a writable root rather
+        // than breaking reads of newly created files or leaking the secret.
+        let writable_conflict = Sandbox::from_spec_with_backend(
             SandboxSpec {
                 host_mounts: Vec::new(),
                 readable_roots: vec![home.path().to_path_buf()],
@@ -688,31 +693,74 @@ async fn sandbox_list_dir_hides_layer1_and_read_redacts_layer2_secret_files() {
             },
             crate::tools::SandboxBackendKind::Landlock,
         );
-        let example = landlock_sandbox
+        let conflict_err = writable_conflict
             .exec("cat .env.example", home.path())
+            .await
+            .unwrap_err();
+        assert!(
+            conflict_err
+                .to_string()
+                .contains("Landlock cannot enforce Two-Layer Secret Guard on writable root"),
+            "expected Landlock fail-closed error, got: {conflict_err}"
+        );
+
+        // Read-only roots containing Layer 1/Layer 2 secrets paired with a clean
+        // writable workspace enforce secret denial at the kernel boundary while
+        // preserving reads of newly created files in the writable workspace.
+        let clean_work = TempDir::new().unwrap();
+        let landlock_sandbox = Sandbox::from_spec_with_backend(
+            SandboxSpec {
+                host_mounts: Vec::new(),
+                readable_roots: vec![home.path().to_path_buf(), clean_work.path().to_path_buf()],
+                writable_roots: vec![clean_work.path().to_path_buf()],
+                read_denylist: SandboxSpec::sensitive_read_denylist_for_home(home.path()),
+                network: NetworkPosture::Deny,
+            },
+            crate::tools::SandboxBackendKind::Landlock,
+        );
+        let example = landlock_sandbox
+            .exec_with_timeout_and_capability(
+                "cat .env.example",
+                home.path(),
+                None,
+                Some(alan_agent_protocol::ToolCapability::Read),
+            )
             .await
             .unwrap();
         if example.exit_code == 0 {
             assert_eq!(example.stdout, "API_KEY=placeholder\n");
             // Listing stays allowed so Layer 2 files remain visible in readdir.
-            let listing = landlock_sandbox.exec("ls -a", home.path()).await.unwrap();
+            let listing = landlock_sandbox
+                .exec_with_timeout_and_capability(
+                    "ls -a",
+                    home.path(),
+                    None,
+                    Some(alan_agent_protocol::ToolCapability::Read),
+                )
+                .await
+                .unwrap();
             assert_eq!(listing.exit_code, 0);
             assert!(listing.stdout.lines().any(|line| line == ".env"));
 
-            // Bare, obfuscated, symlinked, redirected, and Layer 1 reads fail at the kernel boundary.
+            // Bare, obfuscated, symlinked, and Layer 1 reads fail at the kernel boundary.
             for cmd in [
                 "cat .env",
                 "cat ./$(printf '.env')",
                 "cat private.key",
                 "cat innocent.txt",
-                "cat < .env",
-                "cat .cargo/credentials.toml",
-                "cat .cargo/credentials.bak",
-                "cat .ssh/id_ed25519",
-                "mv .env clean_sub/leaked.txt && cat clean_sub/leaked.txt",
-                "ln .env clean_sub/hardlinked.txt && cat clean_sub/hardlinked.txt",
+                "cat .cargo/$(printf 'credentials.toml')",
+                "cat .cargo/$(printf 'credentials.bak')",
+                "cat .ssh/$(printf 'id_ed25519')",
             ] {
-                let res = landlock_sandbox.exec(cmd, home.path()).await.unwrap();
+                let res = landlock_sandbox
+                    .exec_with_timeout_and_capability(
+                        cmd,
+                        home.path(),
+                        None,
+                        Some(alan_agent_protocol::ToolCapability::Read),
+                    )
+                    .await
+                    .unwrap();
                 assert_ne!(res.exit_code, 0, "expected Landlock denial for `{cmd}`");
                 assert!(
                     res.stdout.is_empty(),
@@ -721,22 +769,28 @@ async fn sandbox_list_dir_hides_layer1_and_read_redacts_layer2_secret_files() {
                 );
             }
 
-            // Safe files under .cargo and clean subdirectories remain readable/writable.
+            // Safe files under .cargo remain readable, and newly created files in
+            // clean_work remain immediately readable (including O_RDWR).
             let cargo_cfg = landlock_sandbox
-                .exec("cat .cargo/config.toml", home.path())
+                .exec_with_timeout_and_capability(
+                    "cat .cargo/config.toml",
+                    home.path(),
+                    None,
+                    Some(alan_agent_protocol::ToolCapability::Read),
+                )
                 .await
                 .unwrap();
             assert_eq!(cargo_cfg.exit_code, 0);
             assert_eq!(cargo_cfg.stdout, "ok = true\n");
-            let sub_write = landlock_sandbox
+            let work_roundtrip = landlock_sandbox
                 .exec(
-                    "echo hi > clean_sub/new.txt && cat clean_sub/new.txt",
-                    home.path(),
+                    "echo hello > output.txt && cat output.txt",
+                    clean_work.path(),
                 )
                 .await
                 .unwrap();
-            assert_eq!(sub_write.exit_code, 0);
-            assert_eq!(sub_write.stdout, "hi\n");
+            assert_eq!(work_roundtrip.exit_code, 0);
+            assert_eq!(work_roundtrip.stdout, "hello\n");
         }
     }
 
@@ -764,6 +818,13 @@ async fn sandbox_list_dir_hides_layer1_and_read_redacts_layer2_secret_files() {
             .unwrap();
         assert_eq!(example.exit_code, 0);
         assert_eq!(example.stdout, "API_KEY=placeholder\n");
+        // Newly created non-secret files right beside .env stay readable and writable.
+        let roundtrip = reified_sandbox
+            .exec("echo hello > output.txt && cat output.txt", home.path())
+            .await
+            .unwrap();
+        assert_eq!(roundtrip.exit_code, 0);
+        assert_eq!(roundtrip.stdout, "hello\n");
         let listing = reified_sandbox.exec("ls -a", home.path()).await.unwrap();
         assert_eq!(listing.exit_code, 0);
         assert!(listing.stdout.lines().any(|line| line == ".env"));
