@@ -697,10 +697,6 @@ pub(super) fn preserve_user_history(
     let previous = previous.unwrap_or_default();
     let removed = estimate_text_tokens(previous)
         + messages.iter().map(estimate_message_tokens).sum::<usize>();
-    // Spend at most half of the space actually saved. Never cut a sentence
-    // short: losing the condition or negation can invert its meaning.
-    let budget = HISTORY_BUDGET.min(removed.saturating_sub(estimate_text_tokens(&summary)) / 2);
-    let mut left = budget.saturating_sub(estimate_text_tokens(HISTORY) + 4);
     let prior = previous
         .strip_prefix(HISTORY)
         .or_else(|| previous.strip_prefix(LEGACY_HISTORY))
@@ -708,6 +704,17 @@ pub(super) fn preserve_user_history(
         .filter(|s| estimate_text_tokens(s) <= HISTORY_BUDGET)
         .and_then(|s| serde_json::from_str::<Vec<Option<String>>>(s).ok())
         .unwrap_or_default();
+    // Repeated small compactions must not halve the same history allocation
+    // every time. Keep the old allocation within the actual savings, then
+    // spend at most half the newly reclaimed space on additional whole turns.
+    let saved = removed.saturating_sub(estimate_text_tokens(&summary));
+    let carried = if prior.is_empty() {
+        0
+    } else {
+        estimate_text_tokens(previous.lines().next().unwrap_or_default()).min(saved)
+    };
+    let budget = HISTORY_BUDGET.min(carried + (saved - carried) / 2);
+    let mut left = budget.saturating_sub(estimate_text_tokens(HISTORY) + 4);
     // A retained assistant/tool suffix has lost its initiating user turn.
     // Give its opener first claim on space. Otherwise favor the standing rule.
     // Only join complete text parts. Never flatten attachments or control data.

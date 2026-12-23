@@ -129,3 +129,44 @@ fn retain_early_revision_and_newest_hold_through_thirteen_checkpoints() {
         assert!(crate::tape::estimate_text_tokens(line) <= HISTORY_BUDGET);
     }
 }
+
+#[test]
+fn small_compactions_do_not_tax_prior_history_on_every_handoff() {
+    let first = "所有对账结果只写入审核区，金额保留原有精度。".repeat(6);
+    let revision = "改用新的结算日期，其他约束继续生效。".repeat(3);
+    let summary = "Evidence.".repeat(50);
+    let messages = [
+        Message::user(&first),
+        Message::user(&revision),
+        Message::tool_text("read", "invoice ".repeat(600)),
+    ];
+    let mut prior = preserve_user_history(summary.clone(), None, &messages, false);
+    assert!(prior.contains(&revision));
+    for step in 0..13 {
+        let newest = format!("确认第 {step} 条记录。");
+        let delta = [
+            Message::user(&newest),
+            Message::tool_text("read", "line ".repeat(80)),
+        ];
+        let updated = preserve_user_history(summary.clone(), Some(&prior), &delta, false);
+        assert!(updated.contains(&revision), "lost early change at {step}");
+        assert!(updated.contains(&first) && updated.contains(&newest));
+        assert!(
+            crate::tape::estimate_text_tokens(updated.lines().next().unwrap()) <= HISTORY_BUDGET
+        );
+        assert!(
+            crate::tape::estimate_text_tokens(&updated)
+                < crate::tape::estimate_text_tokens(&prior)
+                    + delta
+                        .iter()
+                        .map(crate::tape::estimate_message_tokens)
+                        .sum::<usize>()
+        );
+        prior = updated;
+    }
+    let bigger = "expanded ".repeat(600);
+    assert_eq!(
+        preserve_user_history(bigger.clone(), Some(&prior), &[], false),
+        bigger
+    );
+}
