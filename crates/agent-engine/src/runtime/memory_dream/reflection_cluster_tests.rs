@@ -235,6 +235,14 @@ async fn passes_pending_pattern_keys_read_only_into_analyze_without_leaking_secr
         "Should be excluded because pattern_key itself contains a credential",
         None,
     );
+    let secret_in_path = make_proposal(
+        "refl-secp00000004",
+        ReflectionTargetKind::SkillDraft,
+        "skills/sk-1234567890abcdefghijklmnop/SKILL.md",
+        "secret-in-target-path",
+        "Should be excluded because target_path itself contains a credential",
+        None,
+    );
     let leaked_host_path = make_proposal(
         "refl-leak00000002",
         ReflectionTargetKind::SystemDiagnostic,
@@ -245,7 +253,12 @@ async fn passes_pending_pattern_keys_read_only_into_analyze_without_leaking_secr
     );
     persist_reflection_proposals(
         &memory_dir,
-        &[safe_with_secret, secret_in_key, leaked_host_path],
+        &[
+            safe_with_secret,
+            secret_in_key,
+            secret_in_path,
+            leaked_host_path,
+        ],
     )
     .unwrap();
 

@@ -828,7 +828,10 @@ pub(super) fn render_pending_reflection_keys_section(
         let Some(target_path) = validate_reflection_target_path(kind, raw_path) else {
             return;
         };
-        if redact_secret_tokens(raw_key) != raw_key || validate_no_raw_host_path(raw_key).is_err() {
+        if redact_secret_tokens(&target_path) != target_path
+            || redact_secret_tokens(raw_key) != raw_key
+            || validate_no_raw_host_path(raw_key).is_err()
+        {
             return;
         }
         let pattern_key = normalize_pattern_key(raw_key);
