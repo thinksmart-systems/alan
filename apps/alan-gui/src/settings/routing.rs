@@ -65,6 +65,7 @@ fn current(r: &RoutingOverview, role: &str) -> String {
 
 pub fn render(store: Store) -> View {
     let editing = signal("");
+    let jev_account = signal(None::<String>);
     let custom = CustomEndpointForm::new(store.custom_endpoint_form_open);
     let show = move |role| {
         custom.close_and_reset();
@@ -151,7 +152,10 @@ pub fn render(store: Store) -> View {
                         .child(setting_row(
                             "TypeSafe Jev",
                             "System 1 only",
-                            button("Add API key", Tone::Quiet, move || show("jev")),
+                            button("Add API key", Tone::Quiet, move || {
+                                jev_account.set(None);
+                                show("jev")
+                            }),
                         ))
                         .child(hairline());
                 }
@@ -204,7 +208,20 @@ pub fn render(store: Store) -> View {
                     "unknown" => "",
                     b => b,
                 };
-                let right = view().child(small(balance.to_owned()));
+                let right = if field(line, "provider=") == "typesafe" {
+                    let account = id.to_owned();
+                    let label = if field(line, "credential=") == "unset" {
+                        "Add API key"
+                    } else {
+                        "Replace key"
+                    };
+                    button(label, Tone::Quiet, move || {
+                        jev_account.set(Some(account.clone()));
+                        show("jev");
+                    })
+                } else {
+                    view().child(small(balance.to_owned()))
+                };
                 list = list
                     .child(
                         setting_row(account_name(id), state, right)
@@ -231,7 +248,7 @@ pub fn render(store: Store) -> View {
                     return custom_endpoint::render_card(store, custom);
                 }
                 match editing.get() {
-                    "jev" => jev(store, editing),
+                    "jev" => jev(store, editing, jev_account.get()),
                     "add" => column().child(accounts()),
                     _ => column().child(models()).child(accounts()),
                 }
@@ -240,7 +257,14 @@ pub fn render(store: Store) -> View {
     )
 }
 
-fn jev(store: Store, editing: Signal<&'static str>) -> View {
+fn jev(store: Store, editing: Signal<&'static str>, account: Option<String>) -> View {
+    let hint = account.as_ref().map_or_else(
+        || {
+            "Save your key, then choose Jev under System 1. Saving does not test the key."
+                .to_owned()
+        },
+        |id| format!("Update the key for {id}. Model assignments stay unchanged."),
+    );
     let key = signal(String::new());
     let save_key = move || {
         if store.cli_busy.get_untracked() {
@@ -254,14 +278,16 @@ fn jev(store: Store, editing: Signal<&'static str>) -> View {
             return;
         }
         key.set(String::new());
+        let account = account.clone();
         connect_account(
             store,
             editing,
-            move || {
-                run_alan_sync_with_stdin(
+            move || match account {
+                Some(id) => run_alan_sync_with_stdin(&["account", "login", &id], secret.trim()),
+                None => run_alan_sync_with_stdin(
                     &["account", "add", "jev", "--api-key-stdin"],
                     secret.trim(),
-                )
+                ),
             },
             true,
         );
@@ -280,9 +306,7 @@ fn jev(store: Store, editing: Signal<&'static str>) -> View {
         .gap(px(8.))
         .py(px(8.))
         .child(body("TypeSafe Jev · System 1 only").font_weight(FontWeight::MEDIUM))
-        .child(small(
-            "Save your key, then choose Jev under System 1. Saving does not test the key.",
-        ))
+        .child(small(hint))
         .child(text_field("TypeSafe API key", key, true))
         .child(actions)
 }
@@ -307,7 +331,7 @@ fn connect_account(
             }
         }
         let msg = match (ok, jev) {
-            (true, true) => "Jev key saved. Select Jev for System 1 to use it.",
+            (true, true) => "Jev key saved. Model assignments are unchanged.",
             (true, false) => "Account connected.",
             (false, true) => "Couldn’t save Jev. Check the key and CLI version.",
             _ => "Sign-in unfinished. Try again.",
