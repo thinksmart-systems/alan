@@ -127,8 +127,9 @@ pub(super) async fn stream_pool(
 ) -> Result<(), ErrorCode> {
     let target = Target::Pool(pool);
     let shared = generation.shared();
-    let candidates = resolve_candidates(&target, shared, None, generation.kind());
-    let mut attempts = Attempts::default();
+    let (candidates, initial_fallback) =
+        resolve_candidates(&target, shared, None, generation.kind());
+    let mut attempts = Attempts::with_initial_fallback(initial_fallback);
     let mut claimed = false;
     for resolved in candidates {
         if !resolved.is_live(&generation) {
@@ -165,7 +166,8 @@ pub(super) async fn stream_pool(
             StartOutcome::Started { rx, first } => {
                 let _guard = generation.finalize.lock().await;
                 if !generation.is_terminal() {
-                    resolved.select(&generation, None, None);
+                    let fallback = attempts.fallback_for(&resolved.candidate);
+                    resolved.select(&generation, None, None, fallback);
                     spawn_drain(rx, first.map(|chunk| *chunk), generation.clone());
                 }
                 return Ok(());
@@ -176,6 +178,7 @@ pub(super) async fn stream_pool(
                 if let Some(kind) = ProviderFailureKind::from_safe_failure_reason(reason)
                     && kind.is_retryable_pre_stream()
                 {
+                    attempts.record_failure(&resolved, kind);
                     record_candidate_cooldown(&generation, &resolved, kind, reason);
                     continue;
                 }
@@ -332,7 +335,7 @@ mod tests {
             "version": 2,
             "messages": [{"role": "user", "content": "hi"}],
         });
-        stream_pool(pool, serde_json::to_vec(&req).unwrap(), generation)
+        stream_pool(pool, serde_json::to_vec(&req).unwrap(), generation.clone())
             .await
             .unwrap();
         let recorded = tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -351,5 +354,157 @@ mod tests {
             Some(alan_llm::ReasoningEffort::Low)
         );
         assert!(mock_primary.recorded_requests().is_empty());
+        let doc: serde_json::Value =
+            serde_json::from_str(&super::super::generation_status_doc("g0", &generation)).unwrap();
+        assert_eq!(doc["provenance"]["actual_account"], "fallback");
+        assert_eq!(doc["provenance"]["actual_model"], "m2");
+        assert_eq!(doc["provenance"]["requested_pool"], "s1");
+        assert_eq!(doc["provenance"]["fallback_from_account"], "primary");
+        assert_eq!(doc["provenance"]["fallback_from_model"], "m1");
+        assert_eq!(doc["provenance"]["fallback_reason"], "cooldown");
+    }
+
+    struct RateLimitedProvider;
+
+    #[async_trait::async_trait]
+    impl alan_llm::LlmProvider for RateLimitedProvider {
+        async fn generate(
+            &mut self,
+            _: alan_llm::GenerationRequest,
+        ) -> anyhow::Result<alan_llm::GenerationResponse> {
+            Err(anyhow::Error::new(alan_llm::ProviderFailure::from_http(
+                429, None, "",
+            )))
+        }
+
+        async fn chat(&mut self, _: Option<&str>, _: &str) -> anyhow::Result<String> {
+            Err(anyhow::Error::new(alan_llm::ProviderFailure::from_http(
+                429, None, "",
+            )))
+        }
+
+        async fn generate_stream(
+            &mut self,
+            _: alan_llm::GenerationRequest,
+        ) -> anyhow::Result<tokio::sync::mpsc::Receiver<alan_llm::StreamChunk>> {
+            Err(anyhow::Error::new(alan_llm::ProviderFailure::from_http(
+                429, None, "",
+            )))
+        }
+
+        fn provider_name(&self) -> &'static str {
+            "rate-limited-test"
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_pool_records_live_pre_stream_fallback_provenance() {
+        let failing = RateLimitedProvider;
+        let backup = MockLlmProvider::new();
+        let fs = crate::LlmFs::new();
+        fs.register_account(
+            "primary",
+            None,
+            None,
+            None,
+            None,
+            vec![("m1".into(), Box::new(failing))],
+        );
+        fs.register_account(
+            "backup",
+            None,
+            None,
+            None,
+            None,
+            vec![("m2".into(), Box::new(backup.clone()))],
+        );
+        fs.register_pool(
+            "failover",
+            PoolRules::new(
+                PoolStrategy::Ordered,
+                vec![
+                    Candidate::new("primary", "m1"),
+                    Candidate::new("backup", "m2"),
+                ],
+            )
+            .with_cross_model_fallback(true),
+        );
+        let pool = fs.shared.pool("failover").unwrap();
+        let generation = Arc::new(Generation::new(
+            Target::Pool(pool.clone()),
+            "pools/failover".into(),
+            "failover".into(),
+            fs.shared.clone(),
+            0,
+            crate::connection::OperationKind::Generation,
+        ));
+        let req =
+            serde_json::json!({"version": 2, "messages": [{"role": "user", "content": "hi"}]});
+        stream_pool(pool, serde_json::to_vec(&req).unwrap(), generation.clone())
+            .await
+            .unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&super::super::generation_status_doc("g0", &generation)).unwrap();
+        assert_eq!(doc["provenance"]["actual_account"], "backup");
+        assert_eq!(doc["provenance"]["actual_model"], "m2");
+        assert_eq!(doc["provenance"]["requested_pool"], "failover");
+        assert_eq!(doc["provenance"]["fallback_from_account"], "primary");
+        assert_eq!(doc["provenance"]["fallback_from_model"], "m1");
+        assert_eq!(doc["provenance"]["fallback_reason"], "rate_limited");
+    }
+
+    #[test]
+    fn fallback_exclusion_captured_at_resolution_survives_cooldown_expiry() {
+        let fs = crate::LlmFs::new();
+        fs.register_account(
+            "primary",
+            None,
+            None,
+            None,
+            None,
+            vec![("m1".into(), Box::new(MockLlmProvider::new()))],
+        );
+        fs.register_account(
+            "backup",
+            None,
+            None,
+            None,
+            None,
+            vec![("m2".into(), Box::new(MockLlmProvider::new()))],
+        );
+        fs.register_pool(
+            "s1",
+            PoolRules::new(
+                PoolStrategy::Ordered,
+                vec![
+                    Candidate::new("primary", "m1"),
+                    Candidate::new("backup", "m2"),
+                ],
+            )
+            .with_cross_model_fallback(true),
+        );
+        fs.shared.cooldowns.record(
+            "primary",
+            alan_llm::ProviderFailureKind::RateLimited,
+            std::time::Duration::from_secs(60),
+            "429",
+        );
+        let pool = fs.shared.pool("s1").unwrap();
+        let (candidates, initial_fallback) = resolve_candidates(
+            &Target::Pool(pool),
+            &fs.shared,
+            None,
+            crate::connection::OperationKind::Generation,
+        );
+        assert_eq!(candidates.len(), 1);
+        // Simulate cooldown expiring while the backup candidate is in flight.
+        fs.shared.cooldowns.clear("primary");
+        let attempts = Attempts::with_initial_fallback(initial_fallback);
+        let fb = attempts
+            .fallback_for(&candidates[0].candidate)
+            .expect("captured cooldown exclusion must survive cooldown expiry");
+        assert_eq!(fb.from_account, "primary");
+        assert_eq!(fb.from_model, "m1");
+        assert_eq!(fb.reason, "cooldown");
     }
 }

@@ -35,11 +35,14 @@ pub async fn run_account_list(json: bool) -> Result<()> {
     let (_, connections) = load_connections().await?;
     let store = RoutingStore::open()?;
     let quotas = store.read_quotas();
+    let now = unix_now();
+    let cooldowns = store.read_cooldowns();
     if json {
         let rows: Vec<Value> = connections
             .profiles
             .iter()
             .map(|(id, profile)| {
+                let active_cooldown = cooldowns.get(id).filter(|c| c.until_unix > now);
                 serde_json::json!({
                     "id": id,
                     "provider": profile.provider.as_str(),
@@ -47,6 +50,7 @@ pub async fn run_account_list(json: bool) -> Result<()> {
                     "credential": credential_state(profile),
                     "is_default": connections.default_profile.as_deref() == Some(id),
                     "quota": quotas.get(id),
+                    "cooldown": active_cooldown,
                 })
             })
             .collect();

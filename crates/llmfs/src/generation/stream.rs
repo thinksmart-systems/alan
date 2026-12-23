@@ -71,6 +71,10 @@ pub(super) async fn commit_generation(
                 actual_provider: connection.provider_name.clone(),
                 actual_model: connection.model.clone().unwrap_or_default(),
                 calibration: connection.decision_calibration,
+                requested_pool: None,
+                fallback_from_account: None,
+                fallback_from_model: None,
+                fallback_reason: None,
             };
             if !generation.claim(GenStatus::Running) {
                 return Err(ErrorCode::BadRequest);

@@ -182,6 +182,7 @@ async fn run_status_bar_child(dumb: bool, quota: serde_json::Value) -> Result<()
         last_generation: Some(alan_agent_protocol::UiGenerationProvenance {
             actual_account: "generation-account".into(),
             actual_model: "generation-model".into(),
+            ..Default::default()
         }),
         admitted: Vec::new(),
     };

@@ -80,6 +80,7 @@ async fn abort_before_publication_discards_returned_decision_and_usage() {
             }),
         },
         &resolved,
+        None,
     ));
     std::future::poll_fn(|cx| {
         assert!(publication.as_mut().poll(cx).is_pending());

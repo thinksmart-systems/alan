@@ -71,12 +71,20 @@ pub struct UiAdmittedModel {
     pub binding: Option<UiModelBinding>,
 }
 
-/// Account and model reported by llmfs for the last ordinary generation.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Account, model, pool, and fallback provenance reported by llmfs for the last ordinary generation.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
 pub struct UiGenerationProvenance {
     pub actual_account: String,
     pub actual_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_pool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_from_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_from_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

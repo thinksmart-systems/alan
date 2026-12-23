@@ -43,6 +43,10 @@ pub(crate) struct Provenance {
     pub actual_provider: String,
     pub actual_model: String,
     pub calibration: Option<CalibrationKind>,
+    pub requested_pool: Option<String>,
+    pub fallback_from_account: Option<String>,
+    pub fallback_from_model: Option<String>,
+    pub fallback_reason: Option<String>,
 }
 
 /// A Generation's lifecycle status.
@@ -371,12 +375,25 @@ pub(crate) fn generation_status_doc(id: &str, generation: &Generation) -> String
         });
     let provenance = generation.provenance();
     let provenance_json = provenance.map(|provenance| {
-        serde_json::json!({
+        let mut obj = serde_json::json!({
             "actual_account": provenance.actual_account,
             "actual_provider": provenance.actual_provider,
             "actual_model": provenance.actual_model,
             "calibration": provenance.calibration,
-        })
+        });
+        if let Some(map) = obj.as_object_mut() {
+            for (key, value) in [
+                ("requested_pool", provenance.requested_pool),
+                ("fallback_from_account", provenance.fallback_from_account),
+                ("fallback_from_model", provenance.fallback_from_model),
+                ("fallback_reason", provenance.fallback_reason),
+            ] {
+                if let Some(value) = value {
+                    map.insert(key.into(), serde_json::Value::String(value));
+                }
+            }
+        }
+        obj
     });
     render_json_doc(serde_json::json!({
         "version": 1,

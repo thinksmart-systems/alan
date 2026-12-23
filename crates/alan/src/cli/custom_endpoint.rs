@@ -356,13 +356,27 @@ pub(crate) async fn run_account_add_custom(request: AccountAddCustom) -> Result<
 /// Credential presence label shared by `alan connection` and `alan account` views:
 /// `configured`, `none` (no-auth endpoint), or `unset`.
 pub(super) fn credential_state(profile: &ConnectionProfile) -> &'static str {
-    match (
-        profile.credential_id.is_some(),
-        profile_allows_no_auth(profile.provider, &profile.settings),
-    ) {
-        (true, _) => "configured",
-        (false, true) => "none",
-        (false, false) => "unset",
+    credential_state_with_adc(
+        profile,
+        alan_auth::google::resolve_adc_credentials_path().is_some(),
+    )
+}
+
+pub(super) fn credential_state_with_adc(
+    profile: &ConnectionProfile,
+    adc_present: bool,
+) -> &'static str {
+    if profile.credential_id.is_some() {
+        "configured"
+    } else if profile_allows_no_auth(profile.provider, &profile.settings) {
+        "none"
+    } else if adc_present
+        && profile.provider == LlmProvider::GoogleGeminiGenerateContent
+        && !profile.settings.contains_key("base_url")
+    {
+        "configured"
+    } else {
+        "unset"
     }
 }
 
