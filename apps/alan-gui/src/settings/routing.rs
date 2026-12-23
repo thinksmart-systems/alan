@@ -11,9 +11,11 @@ use crate::{
 use nsh_core::prelude::*;
 
 mod accounts;
+mod picker;
+mod pools;
 
 use alan_agent_protocol::UiProfileModelCatalog;
-
+use picker::chooser;
 use serde_json::Value;
 
 fn load_catalog(id: String, catalogs: Signal<Vec<UiProfileModelCatalog>>, status: Signal<String>) {
@@ -144,8 +146,7 @@ fn account_name(id: &str) -> String {
 }
 
 fn eligible(account: &Value, role: &str) -> bool {
-    account["credential"] != "unset"
-        && (account["provider"] != "typesafe" || matches!(role, "system1" | "member"))
+    account["credential"] != "unset" && (account["provider"] != "typesafe" || role == "system1")
 }
 
 fn use_for(store: Store, r: &RoutingOverview, choice: Selection) -> View {
@@ -154,11 +155,21 @@ fn use_for(store: Store, r: &RoutingOverview, choice: Selection) -> View {
     let roles = ROLES
         .into_iter()
         .filter(|(role, _, _)| {
-            choice.target.split_once("::").is_some_and(|(account, _)| {
-                r.accounts
-                    .iter()
-                    .any(|a| a["id"] == account && eligible(a, role))
-            })
+            let ids = r
+                .accounts
+                .iter()
+                .filter(|a| eligible(a, role))
+                .filter_map(|a| a["id"].as_str())
+                .collect::<Vec<_>>();
+            if let Some((account, _)) = choice.target.split_once("::") {
+                ids.contains(&account)
+            } else {
+                r.pools.iter().any(|p| {
+                    Some(p["id"].as_str().unwrap_or_default())
+                        == choice.target.strip_prefix("pools/")
+                        && pool_available(p, &ids)
+                })
+            }
         })
         .collect::<Vec<_>>();
     if roles.is_empty() {
@@ -308,6 +319,34 @@ fn decision_pool_requires_an_eligible_candidate_for_generation() {
     assert!(pool_available(&pool, &["chat"]));
 }
 
+pub(crate) fn symbol(name: &str) -> View {
+    let lower = name.to_ascii_lowercase();
+    let path = if lower.starts_with("gpt") || lower == "chatgpt" {
+        "M4.5 7A5.4 5.4 0 0 1 15.3 7V14L12 16M12.6 3A5.4 5.4 0 0 1 18 12.4L12 16 8.6 14M20 8A5.4 5.4 0 0 1 14.6 17.4L8.6 14V10M19.5 17A5.4 5.4 0 0 1 8.7 17V10L12 8M11.4 21A5.4 5.4 0 0 1 6 11.6L12 8 15.4 10M4 16A5.4 5.4 0 0 1 9.4 6.6L15.4 10V14"
+    } else if lower.starts_with("deepseek") {
+        "M2 12Q5 3 14 10L17 13Q20 11 18 7L17 4 20 6 23 5 20 10Q18 22 8 19Q2 18 2 12ZM3 11Q7 8 10 13L14 17Q4 18 3 11"
+    } else {
+        match lower.as_str() {
+            "pool" | "pools" => "M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5",
+            "accounts" => "M4 21a8 8 0 0116 0M16 7a4 4 0 11-8 0 4 4 0 018 0",
+            "openrouter" => {
+                "M2 12H5C11 12 11 5 17 5H22M18 2L22 5 18 8M5 12C11 12 11 19 17 19H22M18 16L22 19 18 22"
+            }
+            "commandcode" => "M3 3V21M8 5L15 12 8 19M15 19H22",
+            _ => "M12 2l9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12V22",
+        }
+    };
+    view().flex_shrink_0().child(line_glyph(
+        path,
+        if lower == "pool" {
+            ink::accent
+        } else {
+            ink::text
+        },
+        false,
+    ))
+}
+
 fn save_role(store: Store, role: &'static str, choice: Selection) {
     if store.cli_busy.get_untracked() {
         return;
@@ -337,210 +376,70 @@ fn save_role(store: Store, role: &'static str, choice: Selection) {
     });
 }
 
-pub fn render(store: Store) -> View {
-    let editing = signal("");
-    let show = move |role| editing.set(role);
-    let models = move || {
-        let mut models = column().gap(px(0.)).child(hairline());
-        for (role, title, detail) in ROLES {
-            let mut label = row()
-                .gap(px(2.))
-                .child(body(title).font_weight(FontWeight::MEDIUM));
-            if role != "default" {
-                let icon = line_glyph(
-                    "M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20M9 9a3 3 0 1 1 5 2.2Q12 12.4 12 14M12 16.5v1.6",
-                    ink::muted,
-                    true,
-                );
-                label = label.child(
-                    view()
-                        .p(px(4.))
-                        .tooltip(crate::desktop::hint(detail))
-                        .child(icon),
-                );
-            }
-            let chosen = move || editing.get() == role;
-            let action = button(
-                move || if chosen() { "Cancel" } else { "Change" },
-                Tone::Quiet,
-                move || show(if chosen() { "" } else { role }),
-            );
-            let description = move || {
-                if chosen() {
-                    detail.to_owned()
-                } else {
-                    store
-                        .routing
-                        .with(|r| r.as_ref().and_then(|r| Selection::from_role(r, role)))
-                        .map(|s| {
-                            let (name, source) = s.labels();
-                            format!("{name} · {source}")
-                        })
-                        .unwrap_or_else(|| "Not set".into())
-                }
-            };
-            models = models
-                .child(super::setting_line(label, description, action))
-                .child(when(chosen, move || editor(store, role, editing)))
-                .child(hairline());
-        }
-        models
-    };
-
-    super::page_shell(
-        column()
-            .child(display("Models"))
-            .child(models())
-            .child(accounts::render(store)),
-    )
-}
-fn editor(store: Store, role: &'static str, editing: Signal<&'static str>) -> View {
-    let selected = signal(String::new());
-    column().child(dynamic(move || {
-        let Some(r) = store.routing.get() else {
-            return column().child(small("Loading accounts…"));
-        };
-        let mut list = column().gap(px(4.));
-        let mut ids = Vec::new();
-        for line in &r.accounts {
-            let Some(id) = line["id"].as_str() else {
-                continue;
-            };
-            if !eligible(line, role) {
-                continue;
-            }
-            let provider = line["provider"].as_str().unwrap_or_default();
-            let target = format!("accounts/{id}/call/");
-            if selected.get() == target {
-                let slug = binding(&r.roles, role)
-                    .and_then(|(t, _)| t.strip_prefix(&target))
-                    .map(|m| m.replace("%2F", "/").replace("%25", "%"))
-                    .unwrap_or_else(|| line["model"].as_str().unwrap_or_default().into());
-                return model_editor(
-                    store,
-                    role,
-                    editing,
-                    selected,
-                    id.to_owned(),
-                    provider,
-                    slug,
-                );
-            }
-            ids.push(id);
-            list = list.child(setting_row(
-                account_name(id),
-                model_name(line["model"].as_str().unwrap_or_default()),
-                button("Choose", Tone::Quiet, move || selected.set(target.clone())),
-            ));
-        }
-        for pool in &r.pools {
-            let Some(id) = pool["id"].as_str().filter(|_| pool_available(pool, &ids)) else {
-                continue;
-            };
-            let target = format!("pools/{id}");
-            let count = pool["candidates"].as_array().map_or(0, Vec::len);
-            let strategy = pool["strategy"]
-                .as_str()
-                .unwrap_or_default()
-                .replace('_', " ");
-            list = list.child(setting_row(
-                format!("Pool · {id}"),
-                format!(
-                    "{count} candidate{} · {strategy}",
-                    if count == 1 { "" } else { "s" }
-                ),
-                button("Use pool", Tone::Quiet, move || {
-                    save_role(
-                        store,
-                        role,
-                        Selection {
-                            target: target.clone(),
-                            effort: None,
-                        },
-                    );
-                    editing.set("");
-                }),
-            ));
-        }
-        if ids.is_empty() {
-            list = list.child(small("Connect an account below first."))
-        }
-        list
-    }))
-}
-
-fn model_editor(
-    store: Store,
-    role: &'static str,
-    editing: Signal<&'static str>,
-    selected: Signal<String>,
-    id: String,
-    provider: &str,
-    slug: String,
-) -> View {
-    let form = column().gap(px(8.)).child(
-        row()
-            .child(body(account_name(&id)))
-            .child(view().flex_1())
-            .child(button("Change account", Tone::Quiet, move || {
-                selected.set(String::new())
-            })),
+fn models(store: Store) -> View {
+    let mut page = column().gap(px(0.)).child(display("Models")).child(
+        small("For new conversations. Open chats keep their settings.")
+            .mt(px(4.))
+            .mb(px(18.)),
     );
-    let model = signal(slug);
-    if matches!(provider, "chatgpt" | "openrouter") {
-        let catalog = signal(None);
-        drop(spawn(async move {
-            let result = blocking(move || crate::desktop::fetch_catalog(&id))
-                .await
-                .ok()
-                .flatten();
-            let _ = catalog.try_set(Some(result));
-        }));
-        return column().child(dynamic(move || match catalog.get() {
-            Some(Some(data)) => crate::desktop::model_picker(
-                store,
-                data,
-                role,
-                move || selected.set(String::new()),
-                move || editing.set(""),
-            ),
-            Some(None) => column()
-                .child(small(
-                    "Couldn’t load models. Reconnect the account and try again.",
-                ))
-                .child(button("Back to accounts", Tone::Quiet, move || {
-                    selected.set(String::new())
-                })),
-            None => column().child(small("Checking available models…")),
-        }));
-    }
-    let form = form.child(if provider == "typesafe" {
-        column().child(body(move || model.get()))
-    } else {
-        column()
-            .gap(px(5.))
-            .child(small("Model ID from this account"))
-            .child(text_field("Model ID", model, false))
-    });
-    form.child(
-        row()
+    for (i, (role, title, help)) in ROLES.into_iter().enumerate() {
+        if i == 1 {
+            page = page.child(
+                body("Checks & reviews")
+                    .font_weight(FontWeight::MEDIUM)
+                    .mt(px(24.))
+                    .mb(px(9.)),
+            )
+        }
+        let selected = move || {
+            store
+                .routing
+                .with(|r| Selection::from_role(r.as_ref()?, role))
+        };
+        let hint = line_glyph(
+            "M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20M9 9a3 3 0 1 1 5 2.2Q12 12.4 12 14M12 16.5v1.6",
+            ink::muted,
+            true,
+        );
+        let label = row()
+            .gap(px(4.))
+            .child(body(title).font_weight(FontWeight::MEDIUM))
+            .child(view().tooltip(crate::desktop::hint(help)).child(hint));
+        let value = dynamic(move || {
+            let Some(choice) = selected() else {
+                return row().child(body("Choose…").text_color(ink::accent));
+            };
+            let (name, mut source) = choice.labels();
+            let icon = symbol(if source == "Pool" { "Pool" } else { &name });
+            if let Some(e) = choice.effort {
+                source.push_str(&format!(" · {e}"))
+            }
+            let detail = column()
+                .gap(px(1.))
+                .items_end()
+                .min_w(px(0.))
+                .child(body(name).text_color(ink::accent).truncate())
+                .child(small(source).truncate());
+            row().min_w(px(0.)).child(icon).child(detail)
+        });
+        let subtitle = ["New conversations", "Quick checks", "Second opinion"][i];
+        let trigger = row()
+            .w_full()
+            .py(px(10.))
+            .px(px(3.))
+            .cursor_pointer()
+            .hover(|s| s.bg(ink::hover()))
+            .child(column().gap(px(2.)).child(label).child(small(subtitle)))
             .child(view().flex_1())
-            .child(button("Save model", Tone::Primary, move || {
-                let model = model.get_untracked();
-                let slug = model.trim();
-                if slug.is_empty() || slug.contains(char::is_whitespace) {
-                    store.toast.set(Some(("Enter a model ID.".into(), false)));
-                    return;
-                }
-                save_role(
-                    store,
-                    role,
-                    Selection {
-                        target: format!("{id}::{slug}"),
-                        effort: None,
-                    },
-                );
-                editing.set("");
-            })),
-    )
+            .child(value)
+            .child(dropdown_chevron(true));
+        page = page
+            .child(hairline())
+            .child(chooser(store, role, selected, trigger));
+    }
+    page.child(hairline())
+}
+
+pub fn render(store: Store) -> View {
+    super::page_shell(column().child(models(store)).child(accounts::render(store)))
 }

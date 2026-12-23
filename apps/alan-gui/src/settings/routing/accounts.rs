@@ -65,7 +65,11 @@ pub(super) fn render(store: Store) -> View {
                     status.set(String::new());
                     detail.set(None)
                 })))
-                .child(row().child(display(account_name(&id))))
+                .child(
+                    row()
+                        .child(symbol(&account_name(&id)))
+                        .child(display(account_name(&id))),
+                )
                 .child(small(id.clone()))
                 .child(hairline().mt(px(12.)));
             let live = matches!(a["provider"].as_str(), Some("chatgpt" | "openrouter"));
@@ -150,6 +154,7 @@ pub(super) fn render(store: Store) -> View {
                             .px(px(4.))
                             .cursor_pointer()
                             .hover(|s| s.bg(ink::hover()))
+                            .child(symbol(&title))
                             .child(
                                 column()
                                     .gap(px(0.))
