@@ -61,19 +61,16 @@ validate_fqdn() {
 }
 
 discover_profile() {
-    python3 - "$1" <<'PY'
+    python3 - "$1" "$2" <<'PY'
 import datetime, glob, os, plistlib, subprocess, sys
-bid, now, hits = sys.argv[1], datetime.datetime.now(datetime.timezone.utc), []
+bid, req_team, now, hits = sys.argv[1], sys.argv[2], datetime.datetime.now(datetime.timezone.utc), []
 for d in ("~/Library/Developer/Xcode/UserData/Provisioning Profiles", "~/Library/MobileDevice/Provisioning Profiles"):
     for p in glob.glob(os.path.join(os.path.expanduser(d), "*.mobileprovision")):
         try:
             data = plistlib.loads(subprocess.check_output(["security", "cms", "-D", "-i", p], stderr=subprocess.DEVNULL))
         except Exception:
             continue
-        plats = data.get("Platform") or ["iOS"]
-        if "iOS" not in plats:
-            continue
-        if not (data.get("ProvisionedDevices") or data.get("ProvisionsAllDevices")):
+        if "iOS" not in (data.get("Platform") or ["iOS"]) or not (data.get("ProvisionedDevices") or data.get("ProvisionsAllDevices")):
             continue
         exp = data.get("ExpirationDate")
         if exp and (exp if exp.tzinfo else exp.replace(tzinfo=datetime.timezone.utc)) <= now:
@@ -82,6 +79,9 @@ for d in ("~/Library/Developer/Xcode/UserData/Provisioning Profiles", "~/Library
         if "." not in app_id:
             continue
         team, pat = app_id.split(".", 1)
+        teams = set(data.get("TeamIdentifier") or []) | {team}
+        if req_team and req_team not in teams:
+            continue
         exact = 2 if pat == bid else (1 if pat == "*" or (pat.endswith(".*") and bid.startswith(pat[:-1])) else 0)
         if not exact:
             continue
@@ -95,9 +95,9 @@ PY
 }
 
 prepare_profile_signing() {
-    python3 - "$1" "$2" "$3" "$4" <<'PY'
+    python3 - "$1" "$2" "$3" "$4" "$5" <<'PY'
 import datetime, hashlib, plistlib, re, subprocess, sys
-prof, bid, req_id, ent_out = sys.argv[1:5]
+prof, bid, req_team, req_id, ent_out = sys.argv[1:6]
 data = plistlib.loads(subprocess.check_output(["security", "cms", "-D", "-i", prof], stderr=subprocess.DEVNULL))
 if "iOS" not in (data.get("Platform") or ["iOS"]):
     sys.exit("provisioning profile does not target iOS")
@@ -112,6 +112,8 @@ app_id = ent.get("application-identifier", "")
 if "." not in app_id:
     sys.exit("provisioning profile missing Entitlements.application-identifier")
 team, pat = app_id.split(".", 1)
+if req_team and req_team not in (set(data.get("TeamIdentifier") or []) | {team}):
+    sys.exit(f"provisioning profile team '{team}' does not match --team-id '{req_team}'")
 if not (pat == bid or pat == "*" or (pat.endswith(".*") and bid.startswith(pat[:-1]))):
     sys.exit(f"bundle-id '{bid}' does not match profile application-identifier '{app_id}'")
 ent["application-identifier"] = f"{team}.{bid}"
@@ -123,18 +125,19 @@ if isinstance(ent.get("keychain-access-groups"), list):
 with open(ent_out, "wb") as f:
     plistlib.dump(ent, f)
 allowed = {hashlib.sha1(c).hexdigest().upper() for c in (data.get("DeveloperCertificates") or [])}
-if req_id:
-    print(req_id)
-    sys.exit(0)
 out = subprocess.check_output(["security", "find-identity", "-v", "-p", "codesigning"], stderr=subprocess.DEVNULL, text=True)
 cands = []
 for line in out.splitlines():
     m = re.match(r'^\s*\d+\)\s+([0-9A-F]{40})\s+"([^"]+)"', line)
-    if m and m.group(1) in allowed:
-        k = 2 if "Distribution" in m.group(2) else (1 if "Development" in m.group(2) else 0)
-        cands.append((k, m.group(1)))
+    if not m or m.group(1) not in allowed:
+        continue
+    sha, name = m.group(1), m.group(2)
+    if req_id and req_id.upper() != sha and req_id != name:
+        continue
+    k = 2 if "Distribution" in name else (1 if "Development" in name else 0)
+    cands.append((k, sha))
 if not cands:
-    sys.exit("no local codesigning identity matches profile DeveloperCertificates")
+    sys.exit("no local codesigning identity matches profile DeveloperCertificates" + (f" and --sign-identity '{req_id}'" if req_id else ""))
 cands.sort(reverse=True)
 print(cands[0][1])
 PY
@@ -157,7 +160,7 @@ build_and_package_ipa() {
     done
     if [[ -z "$PROFILE_PATH" ]]; then
         local found
-        found="$(discover_profile "$BUNDLE_ID")" || die "no matching valid OTA .mobileprovision for '$BUNDLE_ID'; pass --profile <path>"
+        found="$(discover_profile "$BUNDLE_ID" "$TEAM_ID")" || die "no matching valid OTA .mobileprovision for '$BUNDLE_ID'; pass --profile <path>"
         PROFILE_PATH="${found%%$'\t'*}"
         [[ -n "$TEAM_ID" ]] || TEAM_ID="${found#*$'\t'}"
     fi
@@ -165,7 +168,7 @@ build_and_package_ipa() {
 
     STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/alan-ios-ota-stage.XXXXXX")"
     local app_bundle="$STAGE_DIR/Payload/Alan.app" entitlements="$STAGE_DIR/entitlements.plist"
-    SIGN_IDENTITY="$(prepare_profile_signing "$PROFILE_PATH" "$BUNDLE_ID" "$SIGN_IDENTITY" "$entitlements")" \
+    SIGN_IDENTITY="$(prepare_profile_signing "$PROFILE_PATH" "$BUNDLE_ID" "$TEAM_ID" "$SIGN_IDENTITY" "$entitlements")" \
         || die "failed to validate profile or match signing identity"
 
     local bin_path
