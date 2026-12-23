@@ -590,7 +590,11 @@ where
             debug!("Streaming mode requested; generation uses request/response file semantics");
         }
         let llm_request_timeout_secs = state.runtime_config.llm_request_timeout_secs;
-        let live = LiveTurnStream::new(agent_files.clone(), active_response_schema.is_none());
+        let live = LiveTurnStream::new(
+            agent_files.clone(),
+            active_response_schema.is_none(),
+            u64::from(context_window_tokens),
+        );
         let request_start = Instant::now();
         let response = match Box::pin(generation.generate(
             &llm_generation,
@@ -640,13 +644,8 @@ where
                 return Err(anyhow::anyhow!(message));
             }
         };
-        let generation_ms = request_start.elapsed().as_millis() as u64;
         live.check()?;
 
-        agent_files.observe(crate::runtime::metrics::Observation::generation(
-            response.usage.as_ref(),
-            u64::from(context_window_tokens),
-        ));
         if let Some(usage) = response.usage {
             if let Ok(prompt_tokens) = usize::try_from(usage.prompt_tokens) {
                 state.machine.record_prompt_budget_anchor(
@@ -667,13 +666,6 @@ where
                 reasoning_tokens = ?usage.reasoning_tokens,
                 "LLM usage"
             );
-            usage_surface::record(
-                &agent_files,
-                &usage,
-                u64::from(context_window_tokens),
-                generation_ms,
-            )
-            .await;
         }
         crate::runtime::task_budget::publish_state(state).await;
 

@@ -94,6 +94,7 @@ impl NamespaceTurnGeneration {
                     }
                 }
             };
+            let started = std::time::Instant::now();
             let result = generation
                 .generate_with_text_events_controlled(
                     &attempt_request,
@@ -108,6 +109,11 @@ impl NamespaceTurnGeneration {
             // text has reached `io/output` or the turn was cancelled.
             let (error, retryable) = match result {
                 Ok((response, _saw_text_events)) => {
+                    live.record_generation(
+                        response.usage.as_ref(),
+                        started.elapsed().as_millis() as u64,
+                    )
+                    .await;
                     if !is_empty_completion(&response) {
                         return Ok(response);
                     }
@@ -117,7 +123,7 @@ impl NamespaceTurnGeneration {
                         ),
                         matches!(
                             response.finish_reason.as_deref(),
-                            None | Some("stop" | "end_turn")
+                            None | Some("stop" | "STOP" | "end_turn" | "completed")
                         ),
                     )
                 }

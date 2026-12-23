@@ -79,11 +79,28 @@ pub(super) fn scripted_reply(text: &str) -> GenerationResponse {
     }
 }
 
+fn metered_reply(text: &str, reason: &str) -> GenerationResponse {
+    GenerationResponse {
+        finish_reason: Some(reason.to_owned()),
+        usage: Some(alan_llm::TokenUsage {
+            prompt_tokens: 7,
+            completion_tokens: 2,
+            total_tokens: 9,
+            cost_usd: Some(0.125),
+            ..Default::default()
+        }),
+        ..scripted_reply(text)
+    }
+}
+
 #[tokio::test]
 async fn test_run_turn_empty_response_recovers_once() {
     let calls = Arc::new(AtomicUsize::new(0));
     let provider = SequenceMockProvider::new(
-        vec![scripted_reply(""), scripted_reply("Delivered")],
+        vec![
+            metered_reply("", "STOP"),
+            metered_reply("Delivered", "stop"),
+        ],
         calls.clone(),
     );
     let mut state = create_test_state_with_provider(provider);
@@ -117,13 +134,19 @@ async fn test_run_turn_empty_response_recovers_once() {
         .map(|m| m.non_thinking_text_content())
         .collect();
     assert_eq!(replies, ["Delivered"]);
+    let usage = state.agent_files().read_ui_usage_snapshot().await.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (14, 4));
+    assert_eq!(usage.session_cost_usd, Some(0.25));
+    assert_eq!(usage.context_tokens, 7);
 }
 
 #[tokio::test]
 async fn test_run_turn_empty_response_exhaustion_never_fabricates_delivery() {
-    let mut state = create_test_state_with_provider(
-        ContentMockProvider::new("").with_thinking("internal reasoning"),
-    );
+    let attempts = u64::from(crate::retry::DEFAULT_MAX_RETRIES) + 1;
+    let mut state = create_test_state_with_provider(SequenceMockProvider::new(
+        (0..attempts).map(|_| metered_reply("", "stop")).collect(),
+        Arc::new(AtomicUsize::new(0)),
+    ));
     let mut events = Vec::new();
     let result = run_turn_with_cancel(
         &mut state,
@@ -137,6 +160,10 @@ async fn test_run_turn_empty_response_exhaustion_never_fabricates_delivery() {
         None,
     )
     .await;
+    let usage = state.agent_files().read_ui_usage_snapshot().await.unwrap();
+    assert_eq!(usage.input_tokens, 7 * attempts);
+    assert_eq!(usage.session_output_tokens, 2 * attempts);
+    assert_eq!(usage.cost_usd, Some(0.125 * attempts as f64));
     assert!(
         result
             .err()

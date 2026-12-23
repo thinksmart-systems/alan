@@ -111,6 +111,7 @@ struct State {
 #[derive(Clone)]
 pub(super) struct LiveTurnStream {
     files: NamespaceAgentFiles,
+    context_window: u64,
     state: Arc<Mutex<State>>,
     stream_text: bool,
     visible: Arc<AtomicBool>,
@@ -119,13 +120,30 @@ pub(super) struct LiveTurnStream {
 
 impl LiveTurnStream {
     /// Structured output is published from the settled response after validation.
-    pub(super) fn new(files: NamespaceAgentFiles, stream_text: bool) -> Self {
+    pub(super) fn new(files: NamespaceAgentFiles, stream_text: bool, context_window: u64) -> Self {
         Self {
             files,
+            context_window,
             state: Arc::new(Mutex::new(State::default())),
             stream_text,
             visible: Arc::new(AtomicBool::new(false)),
             failure: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Record a settled attempt even when its empty body cannot be delivered.
+    pub(super) async fn record_generation(
+        &self,
+        usage: Option<&alan_llm::TokenUsage>,
+        elapsed_ms: u64,
+    ) {
+        self.files
+            .observe(crate::runtime::metrics::Observation::generation(
+                usage,
+                self.context_window,
+            ));
+        if let Some(usage) = usage {
+            super::usage_surface::record(&self.files, usage, self.context_window, elapsed_ms).await;
         }
     }
 
