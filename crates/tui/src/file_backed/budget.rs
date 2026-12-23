@@ -68,13 +68,21 @@ impl BudgetProjection {
         let Some(b) = self.active_snapshot() else {
             return vec!["  budget: unavailable".to_string()];
         };
-        let mut lines = vec![
+        let time_line = if b.max_secs > 0 {
             format!(
                 "  time:   {} / {} ({:.0}%)",
                 format_detailed_secs(b.elapsed_secs),
                 format_detailed_secs(b.max_secs),
                 ratio_pct(b.elapsed_secs, b.max_secs)
-            ),
+            )
+        } else {
+            format!(
+                "  time:   {} (unlimited)",
+                format_detailed_secs(b.elapsed_secs)
+            )
+        };
+        let mut lines = vec![
+            time_line,
             format!(
                 "  tools:  {} / {} ({:.0}%)",
                 b.tool_calls,
@@ -180,5 +188,16 @@ mod tests {
 
         proj.apply("/agent/1", Some(sample_budget(100, 10, 58)));
         assert!(proj.max_ratio_pct().unwrap() >= 90.0);
+    }
+
+    #[test]
+    fn detail_lines_omits_time_denominator_when_unlimited() {
+        let mut proj = BudgetProjection::default();
+        proj.apply("/agent/1", Some(sample_budget(60, 10, 5)));
+        assert_eq!(proj.detail_lines()[0], "  time:   1m00s / 30m00s (3%)");
+        let mut unlimited = sample_budget(60, 10, 5);
+        unlimited.max_secs = 0;
+        proj.apply("/agent/1", Some(unlimited));
+        assert_eq!(proj.detail_lines()[0], "  time:   1m00s (unlimited)");
     }
 }
