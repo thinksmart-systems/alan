@@ -61,9 +61,18 @@ validate_fqdn() {
 }
 
 discover_profile() {
-    python3 - "$1" "$2" <<'PY'
-import datetime, glob, os, plistlib, subprocess, sys
-bid, req_team, now, hits = sys.argv[1], sys.argv[2], datetime.datetime.now(datetime.timezone.utc), []
+    python3 - "$1" "$2" "$3" <<'PY'
+import datetime, glob, hashlib, os, plistlib, re, subprocess, sys
+bid, req_team, req_id = sys.argv[1:4]
+now, hits = datetime.datetime.now(datetime.timezone.utc), []
+id_out = subprocess.check_output(["security", "find-identity", "-v", "-p", "codesigning"], stderr=subprocess.DEVNULL, text=True)
+local_ids = set()
+for line in id_out.splitlines():
+    m = re.match(r'^\s*\d+\)\s+([0-9A-F]{40})\s+"([^"]+)"', line)
+    if m and (not req_id or req_id.upper() == m.group(1) or req_id == m.group(2)):
+        local_ids.add(m.group(1))
+if not local_ids:
+    sys.exit(1)
 for d in ("~/Library/Developer/Xcode/UserData/Provisioning Profiles", "~/Library/MobileDevice/Provisioning Profiles"):
     for p in glob.glob(os.path.join(os.path.expanduser(d), "*.mobileprovision")):
         try:
@@ -75,12 +84,13 @@ for d in ("~/Library/Developer/Xcode/UserData/Provisioning Profiles", "~/Library
         exp = data.get("ExpirationDate")
         if exp and (exp if exp.tzinfo else exp.replace(tzinfo=datetime.timezone.utc)) <= now:
             continue
+        if not ({hashlib.sha1(c).hexdigest().upper() for c in (data.get("DeveloperCertificates") or [])} & local_ids):
+            continue
         app_id = data.get("Entitlements", {}).get("application-identifier", "")
         if "." not in app_id:
             continue
         team, pat = app_id.split(".", 1)
-        teams = set(data.get("TeamIdentifier") or []) | {team}
-        if req_team and req_team not in teams:
+        if req_team and req_team not in (set(data.get("TeamIdentifier") or []) | {team}):
             continue
         exact = 2 if pat == bid else (1 if pat == "*" or (pat.endswith(".*") and bid.startswith(pat[:-1])) else 0)
         if not exact:
@@ -160,7 +170,7 @@ build_and_package_ipa() {
     done
     if [[ -z "$PROFILE_PATH" ]]; then
         local found
-        found="$(discover_profile "$BUNDLE_ID" "$TEAM_ID")" || die "no matching valid OTA .mobileprovision for '$BUNDLE_ID'; pass --profile <path>"
+        found="$(discover_profile "$BUNDLE_ID" "$TEAM_ID" "$SIGN_IDENTITY")" || die "no matching valid OTA .mobileprovision for '$BUNDLE_ID'; pass --profile <path>"
         PROFILE_PATH="${found%%$'\t'*}"
         [[ -n "$TEAM_ID" ]] || TEAM_ID="${found#*$'\t'}"
     fi
