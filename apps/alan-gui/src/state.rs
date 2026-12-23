@@ -28,7 +28,7 @@ pub enum ConfirmedSubmitTarget {
 mod choices;
 mod first_turn;
 
-pub use choices::{DrawerTab, SettingsTab, StageTab, TapeFilter, ThemeMode, parse_theme_mode};
+pub use choices::{SettingsTab, StageTab, TapeFilter, ThemeMode, parse_theme_mode};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Link {
@@ -311,8 +311,6 @@ pub struct Store {
     pub focus: Signal<Option<Key>>,
     pub draft: Signal<String>,
     pub answer_draft: Signal<String>,
-    pub drawer_open: Signal<bool>,
-    pub drawer_pinned: Signal<bool>,
     pub palette_open: Signal<bool>,
     pub(crate) choosing_boot: Signal<Option<PathBuf>>,
     pub palette_query: Signal<String>,
@@ -343,14 +341,12 @@ pub struct Store {
     pub(crate) stopping: Signal<usize>,
     pub(crate) stop_failures: Signal<Vec<String>>,
     pub(crate) mounting: Signal<HashSet<Key>>,
-    /// Center stage view tab: Conversation | Tape.
+    /// Center stage view tab: Conversation | Tape | Context | Usage.
     pub stage_tab: Signal<StageTab>,
     /// Turing Tape filter (`All | Tools | Checkpoints`).
     pub tape_filter: Signal<TapeFilter>,
     /// Highlighted tape frame index selected for the Tape viewport.
     pub viewport_tape_frame: Signal<Option<usize>>,
-    /// Right workbench panel tab: Mounts & Inbox (`Mnt`) | Usage.
-    pub drawer_tab: Signal<DrawerTab>,
     /// Persistent bound projects from `alan project list`.
     pub projects: Signal<Vec<ProjectRecordDto>>,
     /// Currently selected `project_key` (persists across idle projects).
@@ -429,8 +425,6 @@ impl Store {
             focus: signal(None),
             draft: signal(String::new()),
             answer_draft: signal(String::new()),
-            drawer_open: signal(false),
-            drawer_pinned: signal(false),
             palette_open: signal(false),
             choosing_boot: signal(None),
             palette_query: signal(String::new()),
@@ -458,7 +452,6 @@ impl Store {
             stage_tab: signal(StageTab::Conversation),
             tape_filter: signal(TapeFilter::All),
             viewport_tape_frame: signal(None),
-            drawer_tab: signal(DrawerTab::Mnt),
             projects: signal(Vec::new()),
             selected_project: signal(None),
             last_saved_project: signal(None),

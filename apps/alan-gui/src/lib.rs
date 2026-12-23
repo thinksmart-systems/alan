@@ -68,8 +68,7 @@ const BAR: f32 = 40.0;
 static LAUNCH_ATTACH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 static LAUNCH_OPEN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 static LAUNCH_STAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-static LAUNCH_DRAWER: std::sync::OnceLock<state::DrawerTab> = std::sync::OnceLock::new();
-static LAUNCH_DRAWER_CLOSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static LAUNCH_DRAWER_STAGE: std::sync::OnceLock<state::StageTab> = std::sync::OnceLock::new();
 static LAUNCH_SETTINGS: std::sync::OnceLock<state::SettingsTab> = std::sync::OnceLock::new();
 static LAUNCH_THEME: std::sync::OnceLock<state::ThemeMode> = std::sync::OnceLock::new();
 /// Explicit launch-time appearance (`--theme system|light|dark`).
@@ -94,16 +93,22 @@ pub fn open_on_launch(project_dir: std::path::PathBuf) {
     let _ = LAUNCH_OPEN.set(project_dir);
 }
 
-/// Explicit launch-time stage view (`--stage conversation|tape|changes`).
+/// Explicit launch-time stage view (`--stage conversation|tape|context|usage|changes`).
 pub fn stage_on_launch(stage: &str) {
     let _ = LAUNCH_STAGE.set(stage.into());
 }
 
-/// Explicit launch-time Inspector tab (`--drawer context|usage|closed`).
+/// Legacy launch-time Inspector alias (`--drawer context|usage|closed`), mapped onto `StageTab`
+/// without overriding an explicit `--stage` selection.
 pub fn drawer_on_launch(drawer: &str) {
-    let parsed = <state::DrawerTab as AgentChoice>::from_wire(drawer);
-    let _ = LAUNCH_DRAWER.set(parsed.unwrap_or(state::DrawerTab::Mnt));
-    let _ = LAUNCH_DRAWER_CLOSED.set(parsed.is_none());
+    let tab = match drawer.trim().to_ascii_lowercase().as_str() {
+        "context" | "mnt" | "mounts" => Some(state::StageTab::Context),
+        "usage" | "budget" => Some(state::StageTab::Usage),
+        _ => None,
+    };
+    if let Some(tab) = tab {
+        let _ = LAUNCH_DRAWER_STAGE.set(tab);
+    }
 }
 
 #[native_module("alan/native")]
@@ -207,23 +212,18 @@ pub fn App() -> impl IntoElement {
     } else if open_diff {
         store.show_diff();
     }
-    if let Some(tab) = stage.as_deref().and_then(state::StageTab::from_wire) {
+    if let Some(tab) = stage
+        .as_deref()
+        .and_then(state::StageTab::from_wire)
+        .or_else(|| LAUNCH_DRAWER_STAGE.get().copied())
+        .or_else(|| {
+            std::env::var("ALAN_GUI_DRAWER")
+                .ok()
+                .as_deref()
+                .and_then(state::StageTab::from_wire)
+        })
+    {
         store.stage_tab.set(tab);
-    }
-    if let Ok(drawer_env) = std::env::var("ALAN_GUI_DRAWER") {
-        match <state::DrawerTab as AgentChoice>::from_wire(&drawer_env) {
-            Some(tab) => {
-                store.drawer_tab.set(tab);
-                store.drawer_open.set(true);
-            }
-            None => store.drawer_open.set(false),
-        }
-    }
-    if let Some(drawer) = LAUNCH_DRAWER.get().copied() {
-        store.drawer_tab.set(drawer);
-        store
-            .drawer_open
-            .set(!LAUNCH_DRAWER_CLOSED.get().copied().unwrap_or(true));
     }
     if let Some(tab) = LAUNCH_SETTINGS.get().copied().or_else(|| {
         std::env::var("ALAN_GUI_SETTINGS")
@@ -362,32 +362,13 @@ fn mount_picker_overlay(store: Store) -> View {
 fn workbench_root(store: Store) -> View {
     let presence = use_agent_presence();
     let workspace = move || {
-        row()
+        column()
             .gap(px(0.))
-            .items_stretch()
             .flex_1()
             .min_w(px(0.0))
             .min_h(px(0.0))
-            .child(
-                column()
-                    .gap(px(0.))
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .min_h(px(0.0))
-                    .child(yield_bar(store))
-                    .child(desktop::render(store)),
-            )
-            .child(when(
-                move || store.drawer_open.get(),
-                move || {
-                    view()
-                        .flex()
-                        .flex_row()
-                        .h_full()
-                        .child(divider_v())
-                        .child(inspector::render(store))
-                },
-            ))
+            .child(yield_bar(store))
+            .child(desktop::render(store))
     };
 
     column()

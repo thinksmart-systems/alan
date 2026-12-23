@@ -320,94 +320,43 @@ fn tag(store: Store, id: Id) -> View {
         let mut stage_tabs = row().h_full().gap(px(0.));
         if is_agent_like {
             stage_tabs = stage_tabs.agent_presence_target(ids::STAGE_TAB);
-        }
-        let labels = if ns {
-            ["Files", "History"]
+            for (label, tab) in [
+                ("Chat", StageTab::Conversation),
+                ("Tape", StageTab::Tape),
+                ("Context", StageTab::Context),
+                ("Usage", StageTab::Usage),
+            ] {
+                let selected = move || owns_canvas(store, id) && store.stage_tab.get() == tab;
+                stage_tabs = stage_tabs.child(tag_tab(label, selected, move || {
+                    store.activate_tab(id, tab);
+                    if tab == StageTab::Context
+                        && let Some(p) = store.focused_project()
+                    {
+                        store.refresh_project_inbox(p.canonical_root_path);
+                    }
+                }));
+            }
         } else {
-            ["Chat", "Tape"]
-        };
-        for (index, label) in labels.into_iter().enumerate() {
-            let secondary = index == 1;
-            let selected = move || {
-                let second = if ns {
-                    path(store, &target(store, id)) == namespace::HISTORY
-                } else {
-                    owns_canvas(store, id) && store.stage_tab.get() == StageTab::Tape
-                };
-                second == secondary
-            };
-            stage_tabs = stage_tabs.child(
-                column()
-                    .h_full()
-                    .px(px(6.))
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_press(move || {
-                        if ns {
-                            if selected() {
-                                store.activate(id);
-                            } else if let Target::Namespace(k) = target(store, id) {
-                                store.browse_from(
-                                    Some(id),
-                                    k,
-                                    if secondary { namespace::HISTORY } else { "/" }.into(),
-                                );
-                            }
-                        } else {
-                            store.activate_tab(
-                                id,
-                                if secondary {
-                                    StageTab::Tape
-                                } else {
-                                    StageTab::Conversation
-                                },
-                            )
-                        }
-                    })
-                    .child(
-                        body(label)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(move || {
-                                if selected() {
-                                    ink::accent()
-                                } else {
-                                    ink::muted()
-                                }
-                            }),
-                    )
-                    .child(
-                        view()
-                            .absolute()
-                            .bottom(px(0.))
-                            .h(px(2.))
-                            .w_full()
-                            .bg(move || {
-                                if selected() {
-                                    ink::accent()
-                                } else {
-                                    ink::clear()
-                                }
-                            }),
-                    ),
-            );
+            for (secondary, label) in [(false, "Files"), (true, "History")] {
+                let selected =
+                    move || (path(store, &target(store, id)) == namespace::HISTORY) == secondary;
+                stage_tabs = stage_tabs.child(tag_tab(label, selected, move || {
+                    if selected() {
+                        store.activate(id);
+                    } else if let Target::Namespace(k) = target(store, id) {
+                        store.browse_from(
+                            Some(id),
+                            k,
+                            if secondary { namespace::HISTORY } else { "/" }.into(),
+                        );
+                    }
+                }));
+            }
         }
         bar = bar.child(stage_tabs);
     }
     let leading = bar;
-    let mut bar = group(1).gap(px(1.)).pl(px(7.)).pr(px(4.));
-    if is_agent_like {
-        bar = bar.child(
-            tag_button("Context & Usage   ⌘I", move || {
-                store.activate(id);
-                store.toggle_drawer()
-            })
-            .agent_presence_target(ids::INSPECTOR_OPEN)
-            .child(icon16(
-                include_str!("../../assets/iconmcp/info.path"),
-                false,
-            )),
-        );
-    }
+    let bar = group(1).gap(px(1.)).pl(px(7.)).pr(px(4.));
     let trailing = bar
         .child(when(
             move || d.board.with(|b| b.visible().nth(1).is_some()),
@@ -453,6 +402,43 @@ fn tag(store: Store, id: Id) -> View {
         .child(leading)
         .child(view().flex_1())
         .child(trailing)
+}
+fn tag_tab(
+    label: &'static str,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> View {
+    column()
+        .h_full()
+        .px(px(6.))
+        .justify_center()
+        .cursor_pointer()
+        .on_press(on_press)
+        .child(
+            body(label)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if selected() {
+                        ink::accent()
+                    } else {
+                        ink::muted()
+                    }
+                }),
+        )
+        .child(
+            view()
+                .absolute()
+                .bottom(px(0.))
+                .h(px(2.))
+                .w_full()
+                .bg(move || {
+                    if selected() {
+                        ink::accent()
+                    } else {
+                        ink::clear()
+                    }
+                }),
+        )
 }
 fn tile(store: Store, id: Id) -> View {
     let d = store.desktop;

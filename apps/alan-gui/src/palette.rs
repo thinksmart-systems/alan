@@ -14,14 +14,14 @@ use nsh_ui_sdk::{
 
 use crate::agent_bridge::ids;
 use crate::components::*;
-use crate::state::{DrawerTab, StageTab, Store, ThemeMode};
+use crate::state::{StageTab, Store, ThemeMode};
 use crate::tactile;
 
 fn guarded_control_for_command(command: &Command) -> Option<&'static str> {
     use Command::*;
     match command {
         Stage(_) | Window(_) | Agent(..) | Decision(..) | ToggleDesktop | AgentsMonitor
-        | OpenSettings | OpenDrawer(_) | ToggleDrawer | NextYield => None,
+        | OpenSettings | NextYield => None,
         ToggleMountFinder => Some(ids::INSPECTOR_FINDER_MOUNT),
         _ => Some("native Alan window"),
     }
@@ -149,8 +149,6 @@ pub enum Command {
     Scan,
     Stage(StageTab),
     Diff(String),
-    OpenDrawer(DrawerTab),
-    ToggleDrawer,
     NewWorkstream,
     NextYield,
     ToggleMountFinder,
@@ -411,16 +409,15 @@ pub fn items(store: Store) -> Vec<Item> {
         ("Rescan projects and Hosts", "⌘R", Command::Scan),
         ("Show Chat", "Esc", Command::Stage(StageTab::Conversation)),
         ("Show Tape", "⌘T", Command::Stage(StageTab::Tape)),
-        ("Toggle Inspector", "⌘I", Command::ToggleDrawer),
         (
-            "Inspector: Context",
-            "mounts · memory · inbox",
-            Command::OpenDrawer(DrawerTab::Mnt),
+            "Show Context",
+            "⌘I · mounts · memory · inbox",
+            Command::Stage(StageTab::Context),
         ),
         (
-            "Inspector: Usage",
+            "Show Usage",
             "tokens · cost · limits",
-            Command::OpenDrawer(DrawerTab::Usage),
+            Command::Stage(StageTab::Usage),
         ),
         ("Open settings", "⌘,", Command::OpenSettings),
         ("Models", "Jev · System 1 · System 2", Command::Models),
@@ -470,12 +467,7 @@ pub fn items(store: Store) -> Vec<Item> {
     }
     quick::agent_items(store, &mut out);
     if store.focused().is_none() && store.focused_project().is_none() {
-        out.retain(|i| {
-            !matches!(
-                i.command,
-                Command::Stage(_) | Command::ToggleDrawer | Command::OpenDrawer(_)
-            )
-        });
+        out.retain(|i| !matches!(i.command, Command::Stage(_)));
     }
     out.sort_by_key(|item| item.command.section().0);
     out
@@ -606,17 +598,8 @@ pub(crate) fn run(store: Store, command: &Command) {
         }
         Command::Diff(boot) => store.open_tile(crate::desktop::Target::Diff(boot.clone()), false),
         Command::Stage(tab) => {
-            store.reveal_bound_agent();
             store.settings_open.set(false);
-            store.stage_tab.set(*tab);
-        }
-        Command::OpenDrawer(tab) => {
-            store.settings_open.set(false);
-            store.open_drawer(*tab);
-        }
-        Command::ToggleDrawer => {
-            store.settings_open.set(false);
-            store.toggle_drawer();
+            store.open_stage_tab(*tab);
         }
         Command::NewWorkstream => {
             store.settings_open.set(false);

@@ -43,10 +43,7 @@ pub mod ids {
     pub const STAGE_HANDOFF: &str = "alan.stage.handoff";
     pub const STAGE_ROLLBACK: &str = "alan.stage.rollback";
 
-    // Right Inspector
-    pub const INSPECTOR_OPEN: &str = "alan.inspector.open";
-    pub const INSPECTOR_TAB: &str = "alan.inspector.tab";
-    pub const INSPECTOR_PINNED: &str = "alan.inspector.pinned";
+    // Inspector actions
     pub const INSPECTOR_FINDER_MOUNT: &str = "alan.inspector.finder_mount";
 
     // Composer & Mounts
@@ -91,8 +88,6 @@ pub mod ids {
 
     // Channel B Viewport Presentation Aliases
     pub const VIEWPORT_STAGE_TAB: &str = "alan.viewport.stage_tab";
-    pub const VIEWPORT_INSPECTOR_OPEN: &str = "alan.viewport.inspector_open";
-    pub const VIEWPORT_INSPECTOR_TAB: &str = "alan.viewport.inspector_tab";
     pub const VIEWPORT_DIFF_FILE: &str = "alan.viewport.diff_file";
     pub const VIEWPORT_TAPE_FRAME: &str = "alan.viewport.tape_frame";
     pub const VIEWPORT_COMPOSER_DRAFT: &str = "alan.viewport.composer_draft";
@@ -221,9 +216,6 @@ pub fn dispatch_external_ipc_request(registry: &AgentRegistry, req: &IpcRequest)
                         | ids::STAGE_DIFF_FILE
                         | ids::STAGE_TAPE_FILTER
                         | ids::STAGE_TAPE_FRAME
-                        | ids::INSPECTOR_OPEN
-                        | ids::INSPECTOR_TAB
-                        | ids::INSPECTOR_PINNED
                         | ids::COMPOSER_DRAFT
                         | ids::PALETTE_OPEN
                         | ids::PALETTE_QUERY

@@ -1,93 +1,25 @@
-//! Inspector (`320px`, collapsed by default, `⌘I`) with two tabs:
+//! Agent Inspector views (`Context` and `Usage` tabs inside the Agent tile):
 //! - `Context`: host mounts and staged Mount Chips, workspace backing, command isolation, Memory Stores and the
 //!   Cron Inbox.
 //! - `Usage`: session tokens, cost, context window, budget limits and model connections,
 //!   each figure shown once.
 
 use nsh_core::prelude::*;
-use nsh_ui_sdk::nsh_ui_agent::{ActionOutcome, OffPageDescriptor};
+use nsh_ui_sdk::nsh_ui_agent::ActionOutcome;
 use nsh_ui_sdk::{
-    ButtonParts, ButtonPartsConfig, DisclosureParts, DisclosurePartsConfig, SwitchPartsConfig,
-    TabsParts, TabsPartsConfig, use_button_parts, use_disclosure_parts, use_part,
-    use_revealed_scope_unit, use_switch_parts, use_tabs_parts,
+    ButtonParts, ButtonPartsConfig, use_button_parts, use_part, use_revealed_scope_unit,
 };
 use serde_json::Value;
 
 use crate::agent_bridge::ids;
 use crate::components::*;
 use crate::model::{IsolationBacking, compact_cost, compact_secs, compact_tokens};
-use crate::state::{DrawerTab, SettingsTab, Store};
-use crate::tactile;
-use nsh_ui_sdk::AgentChoice;
+use crate::state::{SettingsTab, StageTab, Store};
 
 pub(crate) fn register_inspector_controls(store: Store) {
-    let _ = use_switch_parts(
-        SwitchPartsConfig::new(
-            ids::INSPECTOR_PINNED,
-            "Pin Inspector",
-            move || untracked(|| store.drawer_pinned.try_get()).unwrap_or(false),
-            move |pin| {
-                store.drawer_pinned.set(pin);
-                if pin && !store.drawer_open.get_untracked() {
-                    store.open_drawer(store.drawer_tab.get_untracked());
-                }
-                Ok(())
-            },
-        )
-        .section("Inspector"),
-    );
-
-    let _ = use_disclosure_parts(
-        DisclosurePartsConfig::new(
-            ids::INSPECTOR_OPEN,
-            "Right Inspector",
-            move || untracked(|| store.drawer_open.try_get()).unwrap_or(false),
-            move |open| {
-                if open {
-                    store.open_drawer(store.drawer_tab.get_untracked());
-                } else {
-                    store.close_drawer();
-                }
-                Ok(())
-            },
-        )
-        .section("Inspector")
-        .reveals(true)
-        .off_page(vec![
-            OffPageDescriptor::new("tabs")
-                .id(ids::INSPECTOR_TAB)
-                .label("Inspector Tab")
-                .section("Inspector")
-                .closed(true)
-                .reveals(true)
-                .items(DrawerTab::agent_items())
-                .actions(["setValue"]),
-            OffPageDescriptor::new("button")
-                .id(ids::INSPECTOR_FINDER_MOUNT)
-                .label("Mount Namespace in Finder")
-                .section("Inspector")
-                .confirm("Mount or unmount Alan namespace in Finder?")
-                .actions(["press"]),
-        ]),
-    );
-
     use_revealed_scope_unit(
-        move || store.drawer_open.get(),
+        move || store.stage_tab.get() == StageTab::Context,
         move || {
-            let _ = use_tabs_parts(
-                TabsPartsConfig::from_choice(
-                    ids::INSPECTOR_TAB,
-                    "Inspector Tab",
-                    store.drawer_tab,
-                    move |next| {
-                        store.open_drawer(next);
-                        Ok(())
-                    },
-                )
-                .section("Inspector")
-                .reveal_by(ids::INSPECTOR_OPEN, true),
-            );
-
             let _ = use_button_parts(
                 ButtonPartsConfig::with_args(
                     ids::INSPECTOR_FINDER_MOUNT,
@@ -122,7 +54,6 @@ pub(crate) fn register_inspector_controls(store: Store) {
                     },
                 )
                 .section("Inspector")
-                .reveal_by(ids::INSPECTOR_OPEN, true)
                 .confirm("Mount or unmount Alan namespace in Finder?")
                 .on_ui_press(move || {
                     if let Some(key) = store.focus.get_untracked() {
@@ -135,58 +66,25 @@ pub(crate) fn register_inspector_controls(store: Store) {
     );
 }
 
-pub fn render(store: Store) -> View {
-    let open_parts = use_part::<DisclosureParts>(ids::INSPECTOR_OPEN);
-    let tab_parts = use_part::<TabsParts>(ids::INSPECTOR_TAB);
+pub fn render_context(store: Store) -> View {
+    tab_surface(mnt_tab(store))
+}
 
-    let tab = |label: &'static str, tab: DrawerTab| {
-        let active = move || store.drawer_tab.get() == tab;
-        if let Some(tabs) = &tab_parts {
-            tabs.bind_trigger(segment_view(label, active), tab.to_wire(), label)
-        } else {
-            segment(label, active, move || store.open_drawer(tab))
-        }
-    };
-    let mut tabs_bar = segmented_bar()
-        .child(tab("Context", DrawerTab::Mnt))
-        .child(tab("Usage", DrawerTab::Usage));
-    if let Some(tabs) = &tab_parts {
-        tabs_bar = tabs.bind_list_with_presence(tabs_bar);
-    }
+pub fn render_usage(store: Store) -> View {
+    tab_surface(usage_tab(store))
+}
 
-    let header = row()
-        .h(px(44.0))
-        .px(px(12.0))
-        .gap(px(8.0))
-        .child(tabs_bar)
-        .child(view().flex_1())
-        .child(button_sized("✕", Tone::Quiet, BtnSize::Xs, move || {
-            store.close_drawer()
-        }));
-
-    let mut panel = view()
+fn tab_surface(content: View) -> View {
+    view()
         .relative()
         .overflow_hidden()
         .flex()
         .flex_col()
-        .w(px(320.0))
-        .flex_shrink_0()
-        .bg(ink::panel)
-        .child(header)
-        .child(divider_h())
-        .child(when(
-            move || store.drawer_tab.get() == DrawerTab::Mnt,
-            move || mnt_tab(store),
-        ))
-        .child(when(
-            move || store.drawer_tab.get() == DrawerTab::Usage,
-            move || usage_tab(store),
-        ));
-    if let Some(open) = &open_parts {
-        panel = open.bind_content(panel);
-    }
-
-    tactile::reveal(panel, 10.0, 0.0, None, tactile::CARD_MS, false)
+        .flex_1()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .bg(ink::window)
+        .child(content)
 }
 
 fn isolation_policy_labels(backing: IsolationBacking) -> (&'static str, Option<&'static str>) {
@@ -273,12 +171,12 @@ fn mnt_tab(store: Store) -> View {
         .child(memory_section(store))
         .child(inbox_section(store));
 
-    view()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_h(px(0.0))
-        .child(scroll().flex_1().min_h(px(0.0)).child(body_view))
+    view().flex().flex_col().flex_1().min_h(px(0.0)).child(
+        scroll()
+            .flex_1()
+            .min_h(px(0.0))
+            .child(crate::canvas::reading(body_view)),
+    )
 }
 
 fn project_mounts_section(store: Store) -> View {
@@ -887,7 +785,12 @@ fn usage_tab(store: Store) -> View {
                     .child(small("Usage appears once a session is running."))
             },
         ))
-        .child(scroll().flex_1().min_h(px(0.0)).child(body_view))
+        .child(
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(crate::canvas::reading(body_view)),
+        )
 }
 
 #[cfg(test)]

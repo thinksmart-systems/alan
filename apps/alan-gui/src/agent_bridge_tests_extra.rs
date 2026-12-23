@@ -156,7 +156,7 @@ fn confirmed_guarded_controls_reject_missing_explicit_targets() {
         store.answer_draft.set("decoy ui answer".to_string());
         store.add_mount_chip(PathBuf::from("/tmp/chip-g1"), false);
 
-        assert_off_page_auto_reveal(registry, ids::INSPECTOR_TAB, "setValue", &[json!("usage")]);
+        store.open_stage_tab(StageTab::Context);
         assert_off_page_auto_reveal(
             registry,
             ids::RACK_WORKSTREAM_NAME,

@@ -25,10 +25,14 @@ pub enum StageTab {
     #[default]
     Conversation,
     Tape,
+    Context,
+    Usage,
 }
 impl_agent_choice!(StageTab {
     Conversation => "conversation", "Chat" | "chat";
     Tape => "tape", "Tape";
+    Context => "context", "Context" | "mnt" | "mounts";
+    Usage => "usage", "Usage" | "budget";
 });
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -42,17 +46,6 @@ impl_agent_choice!(TapeFilter {
     All => "all", "All";
     Tools => "tools", "Tools" | "tool";
     Checkpoints => "checkpoints", "Checkpoints" | "checkpoint";
-});
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum DrawerTab {
-    #[default]
-    Mnt,
-    Usage,
-}
-impl_agent_choice!(DrawerTab {
-    Mnt => "context", "Context" | "mnt" | "mounts";
-    Usage => "usage", "Usage" | "budget";
 });
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

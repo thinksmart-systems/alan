@@ -88,9 +88,6 @@ pub mod ink {
     pub fn sidebar() -> Hsla {
         pick(0xebefed, 0x242e3b)
     }
-    pub fn panel() -> Hsla {
-        sidebar()
-    }
     /// Raised surface: cards, composer, popovers.
     pub fn card() -> Hsla {
         pick(0xfffef9, 0x171c26)
