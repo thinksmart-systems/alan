@@ -81,6 +81,10 @@ pub mod ids {
     pub const SETTINGS_MCP_JSON: &str = "alan.settings.mcp_json";
     pub const SETTINGS_MCP_ALLOW_NET: &str = "alan.settings.mcp_allow_net";
     pub const SETTINGS_MEMORY_QUERY: &str = "alan.settings.memory_query";
+    pub const SETTINGS_REMOTE_REACHABILITY: &str = "alan.settings.remote_reachability";
+    pub const SETTINGS_REMOTE_PAIR_TOKEN: &str = "alan.settings.remote_pair_token";
+    pub const SETTINGS_REMOTE_JOIN_TOKEN: &str = "alan.settings.remote_join_token";
+    pub const SETTINGS_REMOTE_PEERS: &str = "alan.settings.remote_peers";
     pub const PALETTE_OPEN: &str = "alan.palette.open";
     pub const PALETTE_QUERY: &str = "alan.palette.query";
     pub const OPEN_PROMPT_DIALOG: &str = "alan.open_prompt.open";

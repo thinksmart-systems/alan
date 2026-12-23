@@ -7,6 +7,7 @@ mod integrations;
 mod look;
 mod mcp;
 pub(crate) mod memory;
+mod remote;
 pub(crate) mod routing;
 mod skills;
 
@@ -101,6 +102,25 @@ pub(crate) fn register_settings_controls(store: Store) {
                 .id(ids::SETTINGS_MEMORY_QUERY)
                 .label("Memory Search Query")
                 .actions(["setQuery", "setValue", "clear"]),
+            OffPageDescriptor::new("switch")
+                .id(ids::SETTINGS_REMOTE_REACHABILITY)
+                .label("Remote Reachability")
+                .confirm("Enable or disable Remote Reachability on this host?")
+                .actions(["setChecked"]),
+            OffPageDescriptor::new("input")
+                .id(ids::SETTINGS_REMOTE_JOIN_TOKEN)
+                .label("Remote Pairing Token Input")
+                .secret(true)
+                .actions(["setValue", "clear"]),
+            OffPageDescriptor::new("button")
+                .id(ids::SETTINGS_REMOTE_PAIR_TOKEN)
+                .label("Generate Remote Pairing QR")
+                .actions(["generate", "clear"]),
+            OffPageDescriptor::new("button")
+                .id(ids::SETTINGS_REMOTE_PEERS)
+                .label("Paired Remote Peers")
+                .confirm("Modify paired remote peer trust or attachment?")
+                .actions(["refresh", "attach", "disconnect", "revoke"]),
         ]),
     );
 
@@ -261,6 +281,182 @@ pub(crate) fn register_settings_controls(store: Store) {
                     Ok(())
                 }),
             );
+
+            let _ = use_switch_parts(
+                SwitchPartsConfig::new(
+                    ids::SETTINGS_REMOTE_REACHABILITY,
+                    "Remote Reachability",
+                    move || {
+                        untracked(|| store.remote.try_get())
+                            .map(|r| r.status.enabled)
+                            .unwrap_or(false)
+                    },
+                    move |enabled| {
+                        store.toggle_remote_reachability(enabled);
+                        Ok(())
+                    },
+                )
+                .section("Settings")
+                .reveal_by(ids::SETTINGS_OPEN, true)
+                .confirm("Enable or disable Remote Reachability on this host?"),
+            );
+
+            let _ = use_input_parts(
+                InputPartsConfig::new(
+                    ids::SETTINGS_REMOTE_JOIN_TOKEN,
+                    "Remote Pairing Token Input",
+                    move || {
+                        untracked(|| store.remote.try_get())
+                            .map(|r| r.join_token_draft)
+                            .unwrap_or_default()
+                    },
+                    move |next| {
+                        store
+                            .remote
+                            .update(|r| r.join_token_draft = next.to_string());
+                        Ok(())
+                    },
+                )
+                .secret(true)
+                .section("Settings")
+                .reveal_by(ids::SETTINGS_OPEN, true)
+                .on_clear(move || {
+                    store.remote.update(|r| r.join_token_draft.clear());
+                    Ok(())
+                }),
+            );
+
+            let _ = with_agent_scope(
+                AgentScope::section("Settings").reveal_by(ids::SETTINGS_OPEN, true),
+                || {
+                    register_control(
+                        ComponentDescriptor::new("button")
+                            .id(ids::SETTINGS_REMOTE_PAIR_TOKEN)
+                            .label("Generate Remote Pairing QR")
+                            .state_fn(move || {
+                                let mut map = base_state(ids::SETTINGS_REMOTE_PAIR_TOKEN);
+                                untracked(|| {
+                                    store.remote.with(|r| {
+                                        map.insert("has_token".into(), json!(r.pairing.is_some()));
+                                        map.insert(
+                                            "qr_size".into(),
+                                            json!(r.pairing.as_ref().map_or(0, |t| t.qr_size)),
+                                        );
+                                        map.insert(
+                                            "ttl_secs".into(),
+                                            json!(r.pairing.as_ref().map_or(0, |t| t.ttl_secs)),
+                                        );
+                                    });
+                                });
+                                map
+                            })
+                            .action_with_context("generate", move |ctx, _| {
+                                if !store.remote.with_untracked(|r| r.status.enabled) {
+                                    return ActionOutcome::Error(
+                                        "Enable Remote Reachability first".into(),
+                                    );
+                                }
+                                store.generate_remote_pairing_token();
+                                ctx.emit_commit();
+                                ActionOutcome::Ok
+                            })
+                            .action_with_context("clear", move |ctx, _| {
+                                store.clear_remote_pairing_token();
+                                ctx.emit_commit();
+                                ActionOutcome::Ok
+                            }),
+                    );
+                    register_control(
+                        ComponentDescriptor::new("button")
+                            .id(ids::SETTINGS_REMOTE_PEERS)
+                            .label("Paired Remote Peers")
+                            .confirm("Modify paired remote peer trust or attachment?")
+                            .state_fn(move || {
+                                let mut map = base_state(ids::SETTINGS_REMOTE_PEERS);
+                                untracked(|| {
+                                    store.remote.with(|r| {
+                                        map.insert(
+                                            "reachability_enabled".into(),
+                                            json!(r.status.enabled),
+                                        );
+                                        map.insert(
+                                            "host_running".into(),
+                                            json!(r.status.host_running),
+                                        );
+                                        map.insert(
+                                            "sleep_assertion".into(),
+                                            json!(r.status.sleep_assertion.wire()),
+                                        );
+                                        map.insert(
+                                            "paired_peer_count".into(),
+                                            json!(r.paired_peer_count()),
+                                        );
+                                        map.insert(
+                                            "attachments".into(),
+                                            json!(
+                                                r.attachments
+                                                    .iter()
+                                                    .map(|a| json!({
+                                                        "peer_id": a.peer_id,
+                                                        "device_label": a.device_label,
+                                                        "status": a.status_label(),
+                                                        "boot_id": a.boot_id(),
+                                                        "lease_id": a.lease_id(),
+                                                    }))
+                                                    .collect::<Vec<_>>()
+                                            ),
+                                        );
+                                    });
+                                });
+                                map
+                            })
+                            .action_with_context("refresh", move |ctx, _| {
+                                store.refresh_remote();
+                                ctx.emit_commit();
+                                ActionOutcome::Ok
+                            })
+                            .action_with_context("attach", move |ctx, args| {
+                                let Some(peer_id) = args.first().and_then(Value::as_str) else {
+                                    return ActionOutcome::Error("expected peer id".into());
+                                };
+                                let label = store.remote.with_untracked(|r| {
+                                    r.peers
+                                        .iter()
+                                        .find(|p| p.peer_id == peer_id)
+                                        .map(|p| p.device_label.clone())
+                                        .unwrap_or_else(|| peer_id.to_string())
+                                });
+                                let lease = args.get(1).and_then(Value::as_str).map(String::from);
+                                store.attach_remote_peer(peer_id.to_string(), label, lease);
+                                ctx.emit_commit();
+                                ActionOutcome::Ok
+                            })
+                            .action_with_context("disconnect", move |ctx, args| {
+                                let Some(peer_id) = args.first().and_then(Value::as_str) else {
+                                    return ActionOutcome::Error("expected peer id".into());
+                                };
+                                store.disconnect_remote_peer(peer_id);
+                                ctx.emit_commit();
+                                ActionOutcome::Ok
+                            })
+                            .action_with_context("revoke", move |ctx, args| {
+                                let Some(peer_id) = args.first().and_then(Value::as_str) else {
+                                    return ActionOutcome::Error("expected peer id".into());
+                                };
+                                let label = store.remote.with_untracked(|r| {
+                                    r.peers
+                                        .iter()
+                                        .find(|p| p.peer_id == peer_id)
+                                        .map(|p| p.device_label.clone())
+                                        .unwrap_or_else(|| peer_id.to_string())
+                                });
+                                store.revoke_remote_peer(peer_id.to_string(), label);
+                                ctx.emit_commit();
+                                ActionOutcome::Ok
+                            }),
+                    )
+                },
+            );
         },
     );
 }
@@ -304,6 +500,13 @@ pub fn render_rail(store: Store) -> View {
             "general",
             "General",
             SettingsTab::General,
+        ))
+        .child(nav_item(
+            store,
+            tab_parts.as_ref(),
+            "remote",
+            "Remote",
+            SettingsTab::Remote,
         ))
         .child(group("Intelligence"))
         .child(nav_item(
@@ -421,6 +624,10 @@ pub fn render_page(store: Store) -> View {
         .child(when(
             move || store.settings_tab.get() == SettingsTab::General,
             move || general::render(store),
+        ))
+        .child(when(
+            move || store.settings_tab.get() == SettingsTab::Remote,
+            move || remote::render(store),
         ));
     if let Some(d) = &dialog {
         (stage, _) = d.bind_content(stage);

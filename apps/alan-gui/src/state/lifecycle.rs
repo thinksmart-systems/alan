@@ -373,6 +373,9 @@ impl Store {
     }
 
     pub fn reattach(&self, key: &str) {
+        if self.reattach_remote_if_known(key) {
+            return;
+        }
         let mut attach = None;
         self.instances.update(|list| {
             if let Some(existing) = list.iter_mut().find(|i| i.key() == key) {
@@ -395,6 +398,11 @@ impl Store {
             .with(|map| map.remove(key))
             .into_iter()
             .collect();
+        let remote_proxy = self.remote_proxies.with(|map| map.remove(key));
+        if let Some(proxy) = remote_proxy {
+            self.drain_remote_proxies(vec![proxy]);
+        }
+        self.remote.update(|r| r.remove_attachment_for_boot(key));
         let host = self.canonical_host.with(|slot| {
             if slot
                 .as_ref()
@@ -478,7 +486,7 @@ impl Store {
             .with(|map| map.get(&key).map_or(0, String::len))
     }
 
-    pub(super) fn clear_live_for(&self, key: &str, watermark: Option<u64>) {
+    pub(crate) fn clear_live_for(&self, key: &str, watermark: Option<u64>) {
         self.live_watermarks.with(|map| match watermark {
             Some(wm) => {
                 map.insert(key.to_owned(), wm);

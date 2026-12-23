@@ -378,6 +378,7 @@ impl Store {
                 self.refresh_routing()
             }
             SettingsTab::Memory => self.refresh_memory("all".into(), String::new()),
+            SettingsTab::Remote => self.refresh_remote(),
             SettingsTab::General | SettingsTab::Integrations => {}
         }
     }
@@ -660,6 +661,9 @@ impl Store {
                 text,
             } => self.apply_output_chunk(key, &agent, epoch, end_offset, text),
             Update::Lost { key, reason } => {
+                self.remote.update(|r| {
+                    r.apply_boot_lost(&key, reason.clone());
+                });
                 self.edit(&key, |i| i.link = Link::Lost(reason));
                 self.release_start_prompts(&key, None);
             }

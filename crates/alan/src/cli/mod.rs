@@ -21,6 +21,7 @@ pub mod ns;
 pub mod project;
 pub mod q;
 pub mod remote;
+pub(crate) mod remote_proxy;
 pub mod reset;
 pub mod routing;
 pub mod rpc;

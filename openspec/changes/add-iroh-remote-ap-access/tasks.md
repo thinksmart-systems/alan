@@ -11,7 +11,7 @@
 
 ## 3. Mac-to-Mac Remote Attachment (`alan` CLI & `Alan.app`)
 - [ ] 3.1 Implement `alan attach --remote <peer>` over Iroh `aP` with automatic `leases/` reattachment on transport drop.
-- [ ] 3.2 Add Remote Reachability toggle, QR pairing display, peer revocation list, and remote host attachment to `Alan.app`.
+- [x] 3.2 Add Remote Reachability toggle, QR pairing display, peer revocation list, and remote host attachment to `Alan.app`.
 - [ ] 3.3 Run live Mac-to-Mac field verification (across Wi-Fi, hotspot/cellular NAT, and forced network drop/reconnect) and measure direct vs relay latency.
 
 ## 4. Verification, PR Review & Archive Readiness

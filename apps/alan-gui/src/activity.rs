@@ -251,6 +251,7 @@ impl Store {
             .waking_projects
             .with_untracked(std::collections::HashSet::is_empty)
             || self.restoring_inflight.get_untracked() > 0
+            || (self.owns_canonical_host() && self.remote.with_untracked(|r| r.status.enabled))
             || self.instances.with_untracked(|list| {
                 list.iter()
                     .any(|i| i.managed && i.work().needs_confirmation())
@@ -282,6 +283,15 @@ impl Store {
             }
             if target.is_none() && self.has_ephemeral_managed_host() {
                 rows.push("Ephemeral sessions will be discarded and not restored.".into());
+            }
+            if target.is_none()
+                && self.owns_canonical_host()
+                && self.remote.with(|r| r.status.enabled)
+            {
+                rows.push(
+                    "Remote Reachability is active; quitting will stop incoming remote access."
+                        .into(),
+                );
             }
             rows.push("Alan will request a checkpoint and stop. Pending inputs may be lost. Terminal sessions keep running.".into());
             rows.join("\n")

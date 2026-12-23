@@ -1,7 +1,6 @@
 //! Pure-Rust Iroh QUIC server and client carrying raw `aP` streams (`alan/ap/1`)
 //! and single-use mutual Ed25519 pairing (`alan/pair/1`).
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,12 +31,11 @@ use super::store::{
 };
 use super::wake::{HostWakeDispatcher, WakeDispatchConfig};
 use super::{
-    ALPN_AP_V1, ALPN_PAIR_V1, IrohRelayConfig, IrohTransportConfig, RevocationListenerList,
-    read_stream_header,
+    ALPN_AP_V1, ALPN_PAIR_V1, ActiveConnections, IrohRelayConfig, IrohTransportConfig,
+    RevocationListenerList, read_stream_header,
 };
 
 const QUIC_CLOSE_UNAUTHORIZED: u32 = 403;
-const QUIC_CLOSE_REVOKED: u32 = 410;
 const QUIC_CLOSE_BAD_ALPN: u32 = 400;
 const MAX_PAIR_FRAME_BYTES: usize = 16 * 1024;
 
@@ -59,56 +57,6 @@ impl std::fmt::Display for RemoteHostOffline {
 }
 
 impl std::error::Error for RemoteHostOffline {}
-
-/// Active connections registry shared between the Iroh accept loop and revocation hook.
-#[derive(Clone, Default)]
-struct ActiveConnections {
-    by_peer: Arc<Mutex<HashMap<String, Vec<Connection>>>>,
-}
-
-impl ActiveConnections {
-    fn register(&self, peer_id: &str, conn: Connection) {
-        let mut guard = self
-            .by_peer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.entry(peer_id.to_string()).or_default().push(conn);
-    }
-
-    fn unregister(&self, peer_id: &str, stable_id: usize) {
-        let mut guard = self
-            .by_peer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(list) = guard.get_mut(peer_id) {
-            list.retain(|conn| conn.stable_id() != stable_id);
-            if list.is_empty() {
-                guard.remove(peer_id);
-            }
-        }
-    }
-
-    fn close_peer(&self, peer_id: &str, reason: &[u8]) {
-        let conns = {
-            let mut guard = self
-                .by_peer
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.remove(peer_id).unwrap_or_default()
-        };
-        for conn in conns {
-            conn.close(VarInt::from_u32(QUIC_CLOSE_REVOKED), reason);
-        }
-    }
-
-    fn connected_peer_ids(&self) -> Vec<String> {
-        let guard = self
-            .by_peer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.keys().cloned().collect()
-    }
-}
 
 struct IrohRevocationHook {
     store: RemoteHostStore,
@@ -143,7 +91,7 @@ pub struct IrohRemoteServer {
     host_label: String,
     sleep_guard: SleepAssertionGuard,
     shutdown_tx: watch::Sender<bool>,
-    accept_task: Option<JoinHandle<()>>,
+    accept_task: Mutex<Option<JoinHandle<()>>>,
     wake_observer_task: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -201,7 +149,7 @@ impl IrohRemoteServer {
             host_label: config.host_label,
             sleep_guard,
             shutdown_tx,
-            accept_task: Some(accept_task),
+            accept_task: Mutex::new(Some(accept_task)),
             wake_observer_task: Mutex::new(None),
         })
     }
@@ -281,6 +229,16 @@ impl IrohRemoteServer {
         self.active.connected_peer_ids()
     }
 
+    /// Count currently active remote attachment leases on `/srv/remote-access`.
+    pub async fn active_lease_count(&self) -> usize {
+        self.service
+            .list_leases()
+            .await
+            .into_iter()
+            .filter(|lease| lease.status == alan_service_manager::RemoteLeaseStatus::Active)
+            .count()
+    }
+
     /// Construct a host-side content-free APNs wake dispatcher bound to this server's `NodeId` and Host Store.
     pub fn wake_dispatcher(&self) -> Result<HostWakeDispatcher> {
         let cfg = self.store.load_config()?;
@@ -308,8 +266,9 @@ impl IrohRemoteServer {
         Ok(())
     }
 
-    /// Stop accepting new connections, close the endpoint, and release the sleep assertion.
-    pub async fn shutdown(mut self) {
+    /// Stop accepting new connections, close active remote streams and endpoint,
+    /// and immediately release the macOS AC sleep assertion.
+    pub async fn stop(&self) {
         let _ = self.shutdown_tx.send(true);
         let wake_task = {
             self.wake_observer_task
@@ -321,11 +280,24 @@ impl IrohRemoteServer {
             task.abort();
             let _ = task.await;
         }
+        self.active.close_all(b"remote reachability disabled");
         self.endpoint.close().await;
-        if let Some(task) = self.accept_task.take() {
+        let accept_task = {
+            self.accept_task
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+        };
+        if let Some(task) = accept_task {
             task.abort();
             let _ = task.await;
         }
+        self.sleep_guard.release();
+    }
+
+    /// Stop accepting new connections, close the endpoint, and release the sleep assertion.
+    pub async fn shutdown(self) {
+        self.stop().await;
     }
 }
 
@@ -340,9 +312,15 @@ impl Drop for IrohRemoteServer {
         {
             task.abort();
         }
-        if let Some(task) = self.accept_task.take() {
+        if let Some(task) = self
+            .accept_task
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
             task.abort();
         }
+        self.sleep_guard.release();
     }
 }
 
@@ -617,6 +595,11 @@ pub struct RemoteAttachedNamespace {
 impl RemoteAttachedNamespace {
     pub(super) fn connection(&self) -> &Connection {
         &self.connection
+    }
+
+    /// Wait until the underlying Iroh QUIC connection closes, returning a human-readable reason.
+    pub async fn closed(&self) -> String {
+        self.connection.closed().await.to_string()
     }
 
     /// Close the underlying QUIC transport (simulating or performing disconnect without revoking the lease).
