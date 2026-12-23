@@ -14,11 +14,10 @@ use super::nsh_bridge::{
     extract_ui_elements_from_nsh_snapshot, redact_nsh_confirm_tokens,
 };
 use super::policy::{
-    AppCtlCommand, SensitiveSurfaceMatch, TopCtlCommand, action_fingerprint,
-    classify_sensitive_app, classify_sensitive_window, normalize_app_key, parse_app_ctl,
-    parse_top_ctl, snapshot_fingerprint, valid_app_id,
+    SensitiveSurfaceMatch, action_fingerprint, classify_sensitive_app, classify_sensitive_window,
+    normalize_app_key, snapshot_fingerprint, valid_app_id,
 };
-use super::tree::{ActuationOverlayGuard, Node, PendingYieldDraft, encode_pretty_json};
+use super::tree::{ActuationOverlayGuard, PendingYieldDraft, encode_pretty_json};
 use super::types::{
     DesktopActionOutcome, DesktopActionReceipt, DesktopActionRequest, DesktopAppDriver,
     DesktopAppRecord, DesktopBackendError, DesktopPoint, DesktopScreenPayload, DesktopSnapshot,
@@ -708,9 +707,22 @@ impl DesktopFs {
         };
         let injected_confirm_tokens = claimed.confirm_tokens;
 
-        // 7. Arm drop-safe click-through overlay guard and broadcast active overlay state.
+        // 7. Arm drop-safe click-through overlay guard and verify a visible presence overlay
+        //    renderer actually displays the indicator before dispatching any GUI mutation.
         let overlay_guard = ActuationOverlayGuard::arm(self);
-        self.publish_overlay(active_overlay).await;
+        if let Err(err) = self.try_activate_overlay(&active_overlay).await {
+            overlay_guard.finish().await;
+            self.record_terminal_receipt(
+                req_id,
+                &app.id,
+                driver,
+                DesktopActionOutcome::Denied,
+                None,
+                err.message,
+            )
+            .await;
+            return Err(err.code);
+        }
 
         enum DispatchOutcome {
             Completed(Value),
@@ -828,6 +840,24 @@ impl DesktopFs {
                                 )
                                 .await);
                         }
+                        NshActEvaluation::PartialExecution {
+                            completed_steps,
+                            reason,
+                        } => {
+                            self.record_terminal_receipt(
+                                req_id,
+                                &app.id,
+                                driver,
+                                DesktopActionOutcome::UnknownOutcome,
+                                Some(value),
+                                format!(
+                                    "partial batch execution (completed step indices {completed_steps:?}; {reason}): refusing whole-batch retry to avoid replaying completed effects; inspect apps/{}/snapshot and submit only remaining unexecuted steps",
+                                    app.id
+                                ),
+                            )
+                            .await;
+                            return Err(ErrorCode::NoAccess);
+                        }
                         NshActEvaluation::Failed { code, reason } => {
                             self.record_terminal_receipt(
                                 req_id,
@@ -926,71 +956,5 @@ impl DesktopFs {
             }
         }
         Ok(None)
-    }
-
-    pub(super) async fn commit_top_ctl(&self, bytes: &[u8]) -> Result<(), ErrorCode> {
-        match parse_top_ctl(bytes)? {
-            TopCtlCommand::Refresh => {
-                let _ = self.refresh_secure_input().await?;
-                let _ = self.resolve_discovered_apps().await?;
-                let mut state = self.state.lock().await;
-                state.bump(&Node::AppsDir);
-                state.bump(&Node::WindowsDir);
-                state.bump(&Node::Status);
-                Ok(())
-            }
-            TopCtlCommand::Takeover { reason } => {
-                let _ = self.trigger_takeover(reason).await;
-                Ok(())
-            }
-            TopCtlCommand::Cancel => {
-                self.takeover.cancel_in_flight();
-                let _ = self.platform.cancel_pending_actuation().await;
-                Ok(())
-            }
-            TopCtlCommand::Disallow(app_id) => {
-                let _ = self.disallow_app(&app_id).await;
-                Ok(())
-            }
-            TopCtlCommand::Taint => {
-                self.set_context_tainted(true).await;
-                Ok(())
-            }
-        }
-    }
-
-    pub(super) async fn commit_app_ctl(&self, app_id: &str, bytes: &[u8]) -> Result<(), ErrorCode> {
-        match parse_app_ctl(bytes)? {
-            AppCtlCommand::Refresh => {
-                let _ = self.refresh_secure_input().await?;
-                let _ = self.resolve_allowlisted_app(app_id).await?;
-                let mut state = self.state.lock().await;
-                state.bump(&Node::AppMeta(app_id.to_string()));
-                state.bump(&Node::AppSnapshot(app_id.to_string()));
-                Ok(())
-            }
-            AppCtlCommand::Focus => {
-                let req = DesktopActionRequest {
-                    action: "focus".to_string(),
-                    target_ref: None,
-                    text: None,
-                    value: None,
-                    args: Vec::new(),
-                    steps: Vec::new(),
-                    point: None,
-                    window_id: None,
-                    human_yield_approval_id: None,
-                    human_yield_approval_ids: Vec::new(),
-                    reason: Some("focus via apps/<id>/ctl".to_string()),
-                };
-                self.execute_app_action(app_id, req).await
-            }
-            AppCtlCommand::Cancel => {
-                let _ = self.resolve_allowlisted_app(app_id).await?;
-                self.takeover.cancel_in_flight();
-                let _ = self.platform.cancel_pending_actuation().await;
-                Ok(())
-            }
-        }
     }
 }

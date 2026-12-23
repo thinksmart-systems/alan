@@ -681,13 +681,19 @@ impl DesktopPlatform for MacOsDesktopPlatform {
     }
 
     async fn sync_overlay(&self, state: &OverlayState) -> Result<(), DesktopBackendError> {
+        if state.visible {
+            return Err(DesktopBackendError::new(
+                ErrorCode::NoAccess,
+                "visible presence overlay renderer is not connected: attach a presence overlay host (such as Alan.app) before enabling desktop actuation",
+            ));
+        }
         tracing::debug!(
             enabled = state.enabled,
             visible = state.visible,
             click_through = state.click_through,
             suspended_for_secure_input = state.suspended_for_secure_input,
             active_app = ?state.active_app_id,
-            "desktopfs overlay state updated"
+            "desktopfs overlay hidden"
         );
         Ok(())
     }
@@ -797,5 +803,22 @@ mod tests {
             .acquire_actuation_permit(&mut sig_c)
             .await
             .expect("C acquires permit after A drops");
+    }
+
+    #[tokio::test]
+    async fn macos_sync_overlay_fails_closed_when_visible_without_renderer() {
+        let platform = MacOsDesktopPlatform::new();
+        let hidden = OverlayState::default();
+        assert!(platform.sync_overlay(&hidden).await.is_ok());
+
+        let visible = OverlayState {
+            visible: true,
+            ..OverlayState::default()
+        };
+        let err = platform
+            .sync_overlay(&visible)
+            .await
+            .expect_err("visible overlay without connected renderer must fail closed");
+        assert_eq!(err.code, ErrorCode::NoAccess);
     }
 }

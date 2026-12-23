@@ -212,15 +212,21 @@ async fn desktop_fileserver_package_and_unix_nsh_agent_bridge_over_framed_ap() {
     assert_eq!(live_snap.elements.len(), 1);
     assert_eq!(live_snap.elements[0].ref_id, "alan.composer.submit");
 
+    // Standalone headless `__fileserver-desktop` has no visible presence overlay renderer
+    // connected yet, so actuation MUST fail closed rather than executing invisibly.
     let act_body = serde_json::to_vec(&json!({
         "action": "press",
         "target_ref": "alan.composer.submit"
     }))
     .unwrap();
-    live_shell
+    let act_err = live_shell
         .write("/mnt/desktop/apps/alan-gui/act", &act_body)
         .await
-        .unwrap();
+        .expect_err("standalone headless desktop-fileserver must fail closed without presence overlay renderer");
+    assert!(
+        matches!(act_err, ErrorCode::NoAccess | ErrorCode::Unsupported),
+        "unexpected error without overlay renderer: {act_err:?}"
+    );
     let live_receipt: DesktopActionReceipt = serde_json::from_slice(
         &live_shell
             .cat("/mnt/desktop/apps/alan-gui/act")
@@ -228,8 +234,16 @@ async fn desktop_fileserver_package_and_unix_nsh_agent_bridge_over_framed_ap() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(live_receipt.outcome, DesktopActionOutcome::Completed);
-    assert_eq!(live_receipt.driver, DesktopAppDriver::NshAgent);
+    assert_eq!(live_receipt.outcome, DesktopActionOutcome::Denied);
+    assert!(
+        live_receipt.message.contains("overlay"),
+        "expected missing overlay renderer explanation: {}",
+        live_receipt.message
+    );
+    let post_act_status: DesktopStatusSnapshot =
+        serde_json::from_slice(&live_shell.cat("/mnt/desktop/status").await.unwrap()).unwrap();
+    assert!(!post_act_status.overlay.visible);
+    assert_eq!(post_act_status.active_actuations, 0);
     fs_manager.stop(DESKTOP_SRV_HANDLE).await.unwrap();
 
     // 4. Deterministic framed aP wire round-trip (independent of host secure-input state)

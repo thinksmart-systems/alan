@@ -685,3 +685,111 @@ fn node_identity(node: &Node) -> (FileKind, u64) {
     node.hash(&mut hasher);
     (kind, hasher.finish())
 }
+
+#[cfg(test)]
+mod step_confirm_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use alan_ap::{ErrorCode, Fid, FileServer, OpenMode};
+    use serde_json::{Value, json};
+
+    use crate::desktopfs::{
+        DesktopActionOutcome, DesktopActionReceipt, DesktopAppDriver, DesktopAppRecord, DesktopFs,
+        DesktopFsConfig, MemoryDesktopPlatform, MemoryNshAgentBridge,
+    };
+
+    async fn send_act(desktop: &DesktopFs, req: &Value) -> Result<(), ErrorCode> {
+        let act_path = ["apps", "alan-gui", "act"].map(str::to_string);
+        let fid = Fid::new(60);
+        desktop.walk(Fid::ROOT, fid, &act_path).await.unwrap();
+        desktop.open(fid, OpenMode::Write).await.unwrap();
+        desktop
+            .write(fid, 0, &serde_json::to_vec(req).unwrap())
+            .await
+            .unwrap();
+        desktop.clunk(fid).await
+    }
+
+    async fn read_receipt(desktop: &DesktopFs) -> (String, DesktopActionReceipt) {
+        let act_path = ["apps", "alan-gui", "act"].map(str::to_string);
+        let rfid = Fid::new(61);
+        desktop.walk(Fid::ROOT, rfid, &act_path).await.unwrap();
+        desktop.open(rfid, OpenMode::Read).await.unwrap();
+        let raw = desktop.read(rfid, 0, 8192).await.unwrap();
+        desktop.clunk(rfid).await.unwrap();
+        let text = String::from_utf8(raw.clone()).unwrap();
+        let receipt: DesktopActionReceipt = serde_json::from_slice(&raw).unwrap();
+        (text, receipt)
+    }
+
+    #[tokio::test]
+    async fn multistep_nsh_batch_preserves_distinct_tokens_and_refuses_partial_replay() {
+        let platform = Arc::new(MemoryDesktopPlatform::new());
+        platform.seed_app(DesktopAppRecord {
+            id: "alan-gui".to_string(),
+            bundle_id: Some("alan-gui".to_string()),
+            display_name: "Alan".to_string(),
+            pid: Some(804),
+            driver: DesktopAppDriver::NshAgent,
+            nsh_protocol: Some("nsh-agent/0.3".to_string()),
+            allowlisted: false,
+            sensitive_surface: None,
+            active_window_count: 1,
+        });
+        let nsh = Arc::new(MemoryNshAgentBridge::new());
+        nsh.register_app("alan-gui", json!({ "elements": [] }));
+        let steps = json!([
+            { "ref": "btn-a", "action": "press", "args": [] },
+            { "ref": "btn-b", "action": "press", "args": [] }
+        ]);
+        // 1. Simultaneous multi-step challenges (zero steps executed): both distinct tokens are
+        //    retained and injected strictly into their own step indices.
+        nsh.require_step_confirm_tokens(
+            "alan-gui",
+            BTreeMap::from([(0, "tok-0".to_string()), (1, "tok-1".to_string())]),
+            false,
+        );
+        let desktop = Arc::new(DesktopFs::new(
+            platform.clone(),
+            nsh.clone(),
+            DesktopFsConfig::new().with_allowlisted_apps(["alan-gui"]),
+        ));
+        let req = json!({ "action": "batch", "steps": steps });
+        assert_eq!(
+            send_act(&desktop, &req).await.unwrap_err(),
+            ErrorCode::NoAccess
+        );
+        let (text, receipt) = read_receipt(&desktop).await;
+        assert!(!text.contains("tok-0") && !text.contains("tok-1"));
+        let yid = receipt.yield_request.expect("yield").yield_id;
+        desktop.approve_yield(&yid).await.unwrap();
+        send_act(
+            &desktop,
+            &json!({ "action": "batch", "steps": steps, "human_yield_approval_id": yid }),
+        )
+        .await
+        .unwrap();
+        let last = nsh.recorded_actions().pop().expect("recorded");
+        let sent = last.params["steps"].as_array().unwrap();
+        assert_eq!(sent[0]["confirmToken"], "tok-0");
+        assert_eq!(sent[1]["confirmToken"], "tok-1");
+
+        // 2. Partial batch execution (step 0 already ran `ok: true`, step 1 needs confirm):
+        //    must NOT mint a whole-batch retry Yield that would replay step 0 twice.
+        nsh.require_step_confirm_tokens(
+            "alan-gui",
+            BTreeMap::from([(1, "tok-only-step-1".to_string())]),
+            false,
+        );
+        assert_eq!(
+            send_act(&desktop, &req).await.unwrap_err(),
+            ErrorCode::NoAccess
+        );
+        let (text2, receipt2) = read_receipt(&desktop).await;
+        assert!(!text2.contains("tok-only-step-1"));
+        assert_eq!(receipt2.outcome, DesktopActionOutcome::UnknownOutcome);
+        assert!(receipt2.yield_request.is_none());
+        assert!(receipt2.message.contains("apps/alan-gui/snapshot"));
+    }
+}

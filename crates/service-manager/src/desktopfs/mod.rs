@@ -306,9 +306,90 @@ impl DesktopFs {
         }
     }
 
+    pub(super) async fn try_activate_overlay(
+        &self,
+        overlay: &OverlayState,
+    ) -> Result<(), DesktopBackendError> {
+        if !overlay.visible {
+            return Err(DesktopBackendError::new(
+                ErrorCode::NoAccess,
+                "visible presence overlay is disabled or suspended; desktop actuation requires an active click-through indicator",
+            ));
+        }
+        self.platform.sync_overlay(overlay).await?;
+        self.overlay_tx.send_replace(overlay.clone());
+        Ok(())
+    }
+
     pub(super) async fn publish_overlay(&self, overlay: OverlayState) {
         self.overlay_tx.send_replace(overlay.clone());
         let _ = self.platform.sync_overlay(&overlay).await;
+    }
+
+    pub(super) async fn commit_top_ctl(&self, bytes: &[u8]) -> Result<(), ErrorCode> {
+        match parse_top_ctl(bytes)? {
+            TopCtlCommand::Refresh => {
+                let _ = self.refresh_secure_input().await?;
+                let _ = self.resolve_discovered_apps().await?;
+                let mut state = self.state.lock().await;
+                state.bump(&Node::AppsDir);
+                state.bump(&Node::WindowsDir);
+                state.bump(&Node::Status);
+                Ok(())
+            }
+            TopCtlCommand::Takeover { reason } => {
+                let _ = self.trigger_takeover(reason).await;
+                Ok(())
+            }
+            TopCtlCommand::Cancel => {
+                self.takeover.cancel_in_flight();
+                let _ = self.platform.cancel_pending_actuation().await;
+                Ok(())
+            }
+            TopCtlCommand::Disallow(app_id) => {
+                let _ = self.disallow_app(&app_id).await;
+                Ok(())
+            }
+            TopCtlCommand::Taint => {
+                self.set_context_tainted(true).await;
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) async fn commit_app_ctl(&self, app_id: &str, bytes: &[u8]) -> Result<(), ErrorCode> {
+        match parse_app_ctl(bytes)? {
+            AppCtlCommand::Refresh => {
+                let _ = self.refresh_secure_input().await?;
+                let _ = self.resolve_allowlisted_app(app_id).await?;
+                let mut state = self.state.lock().await;
+                state.bump(&Node::AppMeta(app_id.to_string()));
+                state.bump(&Node::AppSnapshot(app_id.to_string()));
+                Ok(())
+            }
+            AppCtlCommand::Focus => {
+                let req = DesktopActionRequest {
+                    action: "focus".to_string(),
+                    target_ref: None,
+                    text: None,
+                    value: None,
+                    args: Vec::new(),
+                    steps: Vec::new(),
+                    point: None,
+                    window_id: None,
+                    human_yield_approval_id: None,
+                    human_yield_approval_ids: Vec::new(),
+                    reason: Some("focus via apps/<id>/ctl".to_string()),
+                };
+                self.execute_app_action(app_id, req).await
+            }
+            AppCtlCommand::Cancel => {
+                let _ = self.resolve_allowlisted_app(app_id).await?;
+                self.takeover.cancel_in_flight();
+                let _ = self.platform.cancel_pending_actuation().await;
+                Ok(())
+            }
+        }
     }
 
     pub(super) async fn publish_pending_yields(&self) {

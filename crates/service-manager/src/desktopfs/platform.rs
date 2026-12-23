@@ -126,7 +126,13 @@ impl DesktopPlatform for UnavailableDesktopPlatform {
         Ok(false)
     }
 
-    async fn sync_overlay(&self, _state: &OverlayState) -> Result<(), DesktopBackendError> {
+    async fn sync_overlay(&self, state: &OverlayState) -> Result<(), DesktopBackendError> {
+        if state.visible {
+            return Err(DesktopBackendError::new(
+                ErrorCode::Unsupported,
+                "visible presence overlay renderer is unavailable on this platform",
+            ));
+        }
         Ok(())
     }
 

@@ -152,9 +152,16 @@ pub fn build_nsh_act_params(
 pub enum NshActEvaluation {
     /// Every step succeeded (`ok == true`).
     Succeeded,
-    /// One or more steps require two-phase confirmation / approval, keyed by step index.
+    /// One or more steps require two-phase confirmation / approval, keyed by step index
+    /// (zero earlier steps have already executed).
     ConfirmRequired {
         confirm_tokens: BTreeMap<usize, String>,
+        reason: String,
+    },
+    /// One or more earlier steps already executed (`ok == true`) before a later step failed
+    /// or requested confirmation; whole-batch retry must be refused to prevent duplicating effects.
+    PartialExecution {
+        completed_steps: Vec<usize>,
         reason: String,
     },
     /// Action failed or was denied by the target `nsh-agent/0.3` bridge.
@@ -188,6 +195,7 @@ pub fn evaluate_nsh_act_result(result: &Value) -> NshActEvaluation {
     //    separately per step index so multi-step batches accumulate every step's challenge.
     if let Some(results) = result.get("results").and_then(Value::as_array) {
         let mut confirm_tokens = BTreeMap::new();
+        let mut completed_steps = Vec::new();
         let mut any_confirm_required = false;
         let mut first_confirm_reason: Option<String> = None;
         let mut first_hard_failure: Option<(ErrorCode, String)> = None;
@@ -222,13 +230,27 @@ pub fn evaluate_nsh_act_result(result: &Value) -> NshActEvaluation {
                 }
                 continue;
             }
-            if !step_ok && first_hard_failure.is_none() {
-                let err_code = step_err.unwrap_or("act-failed");
-                let reason = step_detail
-                    .map(|d| format!("{err_code}: {d}"))
-                    .unwrap_or_else(|| err_code.to_string());
-                first_hard_failure = Some((map_nsh_error_code(err_code), reason));
+            if !step_ok {
+                if first_hard_failure.is_none() {
+                    let err_code = step_err.unwrap_or("act-failed");
+                    let reason = step_detail
+                        .map(|d| format!("{err_code}: {d}"))
+                        .unwrap_or_else(|| err_code.to_string());
+                    first_hard_failure = Some((map_nsh_error_code(err_code), reason));
+                }
+                continue;
             }
+            completed_steps.push(idx);
+        }
+        if !completed_steps.is_empty() && (any_confirm_required || first_hard_failure.is_some()) {
+            let reason = first_hard_failure
+                .map(|(_, r)| r)
+                .or(first_confirm_reason)
+                .unwrap_or_else(|| "later batch step did not complete".to_string());
+            return NshActEvaluation::PartialExecution {
+                completed_steps,
+                reason,
+            };
         }
         if let Some((code, reason)) = first_hard_failure {
             return NshActEvaluation::Failed { code, reason };
@@ -904,92 +926,5 @@ impl NshAgentBridge for MemoryNshAgentBridge {
             .get(&key)
             .cloned()
             .unwrap_or_else(|| json!({ "ok": true, "results": [{ "ok": true }] })))
-    }
-}
-
-#[cfg(test)]
-mod step_confirm_tests {
-    use alan_ap::{Fid, FileServer, OpenMode};
-
-    use super::*;
-    use crate::desktopfs::{
-        DesktopActionReceipt, DesktopAppDriver, DesktopAppRecord, DesktopFs, DesktopFsConfig,
-        MemoryDesktopPlatform,
-    };
-
-    #[tokio::test]
-    async fn multistep_nsh_batch_preserves_distinct_per_step_confirm_tokens() {
-        let platform = Arc::new(MemoryDesktopPlatform::new());
-        platform.seed_app(DesktopAppRecord {
-            id: "alan-gui".to_string(),
-            bundle_id: Some("alan-gui".to_string()),
-            display_name: "Alan".to_string(),
-            pid: Some(804),
-            driver: DesktopAppDriver::NshAgent,
-            nsh_protocol: Some("nsh-agent/0.3".to_string()),
-            allowlisted: false,
-            sensitive_surface: None,
-            active_window_count: 1,
-        });
-        let nsh = Arc::new(MemoryNshAgentBridge::new());
-        nsh.register_app("alan-gui", json!({ "elements": [] }));
-        let act_path = ["apps", "alan-gui", "act"].map(str::to_string);
-        let base_steps = json!([
-            { "ref": "btn-a", "action": "press", "args": [] },
-            { "ref": "btn-b", "action": "press", "args": [] }
-        ]);
-        for stop_on_first in [false, true] {
-            nsh.require_step_confirm_tokens(
-                "alan-gui",
-                BTreeMap::from([
-                    (0usize, "tok-step-zero".to_string()),
-                    (1usize, "tok-step-one".to_string()),
-                ]),
-                stop_on_first,
-            );
-            let desktop = Arc::new(DesktopFs::new(
-                platform.clone(),
-                nsh.clone(),
-                DesktopFsConfig::new().with_allowlisted_apps(["alan-gui"]),
-            ));
-            let mut next_approval: Option<String> = None;
-            let mut completed = false;
-            for _ in 0..4 {
-                let mut req = json!({ "action": "batch", "steps": base_steps });
-                if let Some(id) = next_approval.take() {
-                    req["human_yield_approval_id"] = Value::String(id);
-                }
-                let fid = Fid::new(60);
-                desktop.walk(Fid::ROOT, fid, &act_path).await.unwrap();
-                desktop.open(fid, OpenMode::Write).await.unwrap();
-                let payload = serde_json::to_vec(&req).unwrap();
-                desktop.write(fid, 0, &payload).await.unwrap();
-                match desktop.clunk(fid).await {
-                    Ok(()) => {
-                        completed = true;
-                        break;
-                    }
-                    Err(ErrorCode::NoAccess) => {
-                        let rfid = Fid::new(61);
-                        desktop.walk(Fid::ROOT, rfid, &act_path).await.unwrap();
-                        desktop.open(rfid, OpenMode::Read).await.unwrap();
-                        let raw = desktop.read(rfid, 0, 8192).await.unwrap();
-                        desktop.clunk(rfid).await.unwrap();
-                        let text = String::from_utf8(raw.clone()).unwrap();
-                        assert!(!text.contains("tok-step-zero") && !text.contains("tok-step-one"));
-                        let receipt: DesktopActionReceipt = serde_json::from_slice(&raw).unwrap();
-                        let yid = receipt.yield_request.expect("yield").yield_id;
-                        desktop.approve_yield(&yid).await.unwrap();
-                        next_approval = Some(yid);
-                    }
-                    Err(other) => panic!("unexpected error: {other:?}"),
-                }
-            }
-            assert!(completed, "batch failed (stop_on_first={stop_on_first})");
-            let last = nsh.recorded_actions().pop().expect("recorded batch action");
-            let sent = last.params["steps"].as_array().unwrap();
-            assert_eq!(sent[0]["confirmToken"], "tok-step-zero");
-            assert_eq!(sent[1]["confirmToken"], "tok-step-one");
-        }
     }
 }
