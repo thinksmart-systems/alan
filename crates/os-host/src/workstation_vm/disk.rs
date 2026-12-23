@@ -1,11 +1,14 @@
 #![allow(
     unsafe_code,
-    reason = "OS CoW cloning (APFS clonefile, Linux FICLONE ioctl) and POSIX flock for VM disk storage"
+    reason = "OS CoW cloning (APFS clonefile, Linux FICLONE ioctl), SEEK_DATA/SEEK_HOLE, and POSIX flock"
 )]
-//! Managed sparse persistent virtual disk and CoW snapshot storage for Local VM Workstations.
+//! Managed dual-volume persistent private storage and CoW snapshot engine for Local VM Workstations.
 //!
-//! All VM disks, persistent personal trees, and snapshots live exclusively under
-//! `System Store/workstations/<name>/`, never inside any Host project directory.
+//! All VM private disks (`disk/image/private.img`), persistent VirtioFS personal/cache/browser
+//! trees (`disk/data/{personal,cache,browser-profile}`), and snapshots live exclusively under
+//! `System Store/workstations/<name>/`, never inside any Host project directory. Every CoW
+//! snapshot (`clonefile(2)` on APFS, `FICLONE` on Linux, or `SEEK_DATA`/`SEEK_HOLE` sparse copy)
+//! atomically captures and restores the entire `disk/` volume (both sparse block image and data tree).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -18,11 +21,11 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Default logical size for a new sparse persistent Workstation virtual disk (20 GiB).
+/// Default logical capacity for a new sparse persistent Workstation virtual disk image (20 GiB).
 pub const DEFAULT_DISK_SIZE_BYTES: u64 = 20 * 1024 * 1024 * 1024;
-/// Minimum allowed logical virtual disk size (64 MiB).
+/// Minimum allowed logical virtual disk image size (64 MiB).
 pub const MIN_DISK_SIZE_BYTES: u64 = 64 * 1024 * 1024;
-/// Maximum allowed logical virtual disk size (512 GiB).
+/// Maximum allowed logical virtual disk image size (512 GiB).
 pub const MAX_DISK_SIZE_BYTES: u64 = 512 * 1024 * 1024 * 1024;
 
 const DISK_DIR: &str = "disk";
@@ -46,7 +49,7 @@ pub enum DiskCloneBacking {
     ApfsClonefile,
     /// Linux `FICLONE` reflink Copy-on-Write clone (Btrfs/XFS).
     LinuxFiclone,
-    /// Sparse-preserving recursive copy fallback (e.g. ext4/tmpfs).
+    /// Sparse-preserving recursive copy fallback (`SEEK_DATA`/`SEEK_HOLE` on ext4/tmpfs).
     SparseCopy,
 }
 
@@ -67,18 +70,24 @@ pub struct WorkstationSnapshotRecord {
     pub id: String,
     pub created_at_ms: u128,
     pub backing: DiskCloneBacking,
-    pub disk_logical_bytes: u64,
-    pub disk_allocated_bytes: u64,
+    pub disk_image_logical_bytes: u64,
+    pub disk_image_allocated_bytes: u64,
+    pub personal_data_bytes: u64,
     pub personal_file_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
 
-/// Measured usage of the active managed sparse private disk volume.
+/// Measured usage of the active managed private disk volume (both sparse block image and data tree).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskUsage {
-    pub logical_bytes: u64,
-    pub allocated_bytes: u64,
+    /// Logical sparse capacity of `disk/image/private.img`.
+    pub disk_image_logical_bytes: u64,
+    /// Physical allocated bytes backing `disk/image/private.img`.
+    pub disk_image_allocated_bytes: u64,
+    /// Actual byte total of regular files stored inside `disk/data/` (`personal/`, `cache/`, `browser-profile/`).
+    pub personal_data_bytes: u64,
+    /// Count of regular files inside `disk/data/personal/`.
     pub personal_file_count: usize,
 }
 
@@ -87,6 +96,7 @@ pub struct DiskUsage {
 pub struct WorkstationDiskLayout {
     pub root: PathBuf,
     pub disk_dir: PathBuf,
+    pub image_dir: PathBuf,
     pub image_path: PathBuf,
     pub data_dir: PathBuf,
     pub personal_dir: PathBuf,
@@ -101,9 +111,10 @@ impl WorkstationDiskLayout {
     /// Construct the managed disk layout inside `workstation_root`.
     pub fn from_root(workstation_root: PathBuf) -> Self {
         let disk_dir = workstation_root.join(DISK_DIR);
+        let image_dir = disk_dir.join(DISK_IMAGE_DIR);
         let data_dir = disk_dir.join(DISK_DATA_DIR);
         Self {
-            image_path: disk_dir.join(DISK_IMAGE_DIR).join(DISK_IMAGE_FILE),
+            image_path: image_dir.join(DISK_IMAGE_FILE),
             personal_dir: data_dir.join(PERSONAL_SUBDIR),
             cache_dir: data_dir.join(CACHE_SUBDIR),
             browser_profile_dir: data_dir.join(BROWSER_PROFILE_SUBDIR),
@@ -111,6 +122,7 @@ impl WorkstationDiskLayout {
             staging_dir: workstation_root.join(STAGING_DIR),
             lock_path: workstation_root.join(LOCK_FILE),
             disk_dir,
+            image_dir,
             data_dir,
             root: workstation_root,
         }
@@ -142,9 +154,7 @@ impl WorkstationDiskLayout {
             })?;
         } else {
             ensure_not_symlink(&self.disk_dir)?;
-            if let Some(image_dir) = self.image_path.parent() {
-                ensure_private_dir(image_dir)?;
-            }
+            ensure_private_dir(&self.image_dir)?;
             ensure_private_dir(&self.data_dir)?;
             ensure_private_dir(&self.personal_dir)?;
             ensure_private_dir(&self.cache_dir)?;
@@ -158,7 +168,7 @@ impl WorkstationDiskLayout {
         self.measure_usage()
     }
 
-    /// Measure the current logical/allocated bytes and personal file count.
+    /// Measure current sparse image capacity/allocation and persistent `disk/data/` usage.
     pub fn measure_usage(&self) -> Result<DiskUsage> {
         if !self.disk_dir.exists() {
             return Ok(DiskUsage::default());
@@ -170,15 +180,17 @@ impl WorkstationDiskLayout {
             "workstation virtual disk is not a regular file: {}",
             self.image_path.display()
         );
-        let personal_file_count = count_regular_files(&self.personal_dir)?;
+        let (personal_file_count, _) = measure_dir_files(&self.personal_dir)?;
+        let (_, personal_data_bytes) = measure_dir_files(&self.data_dir)?;
         Ok(DiskUsage {
-            logical_bytes: image_meta.len(),
-            allocated_bytes: image_meta.blocks().saturating_mul(512),
+            disk_image_logical_bytes: image_meta.len(),
+            disk_image_allocated_bytes: image_meta.blocks().saturating_mul(512),
+            personal_data_bytes,
             personal_file_count,
         })
     }
 
-    /// Create an atomic CoW (or sparse-copy fallback) snapshot of the active private disk volume.
+    /// Create an atomic CoW (or sparse-copy fallback) snapshot of the entire `disk/` volume.
     pub fn create_snapshot(
         &self,
         snapshot_id: &str,
@@ -201,8 +213,7 @@ impl WorkstationDiskLayout {
         ensure_private_dir(&stage_dir)?;
         let staged_disk = stage_dir.join(DISK_DIR);
 
-        let clone_result = clone_disk_volume(&self.disk_dir, &staged_disk);
-        let backing = match clone_result {
+        let backing = match clone_disk_volume(&self.disk_dir, &staged_disk) {
             Ok(backing) => backing,
             Err(err) => {
                 let _ = fs::remove_dir_all(&stage_dir);
@@ -215,8 +226,9 @@ impl WorkstationDiskLayout {
             id: snapshot_id.to_string(),
             created_at_ms: now_ms(),
             backing,
-            disk_logical_bytes: usage.logical_bytes,
-            disk_allocated_bytes: usage.allocated_bytes,
+            disk_image_logical_bytes: usage.disk_image_logical_bytes,
+            disk_image_allocated_bytes: usage.disk_image_allocated_bytes,
+            personal_data_bytes: usage.personal_data_bytes,
             personal_file_count: usage.personal_file_count,
             note,
         };
@@ -451,7 +463,6 @@ fn swap_disk_directory(active_disk: &Path, staged_new: &Path, staging_dir: &Path
         fs::rename(active_disk, &backup)
             .with_context(|| format!("stage previous disk {}", active_disk.display()))?;
         if let Err(err) = fs::rename(staged_new, active_disk) {
-            // Best-effort restore of previous active disk on swap failure.
             let _ = fs::rename(&backup, active_disk);
             let _ = fs::remove_dir_all(staged_new);
             return Err(err)
@@ -622,16 +633,12 @@ pub(crate) fn copy_sparse_file(src: &Path, dst: &Path, mode: u32) -> Result<()> 
         .custom_flags(libc::O_NOFOLLOW)
         .open(dst)?;
 
-    // Preserve sparsity for large zero-filled virtual disk images: if the source
-    // allocates zero disk blocks (empty sparse file), set length directly without scanning.
     if meta.blocks() == 0 {
         writer.set_len(total_len)?;
         writer.sync_all()?;
         return Ok(());
     }
 
-    // Prefer SEEK_DATA/SEEK_HOLE extent iteration so multi-GiB sparse virtual disks with
-    // small allocated regions copy in O(allocated_bytes) on ext4/APFS/XFS/Btrfs.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if try_copy_sparse_extents(&mut reader, &mut writer, total_len)? {
         writer.set_len(total_len)?;
@@ -712,21 +719,25 @@ fn try_copy_sparse_extents(reader: &mut File, writer: &mut File, total_len: u64)
     Ok(true)
 }
 
-fn count_regular_files(dir: &Path) -> Result<usize> {
+fn measure_dir_files(dir: &Path) -> Result<(usize, u64)> {
     if !dir.exists() {
-        return Ok(0);
+        return Ok((0, 0));
     }
     let mut count = 0usize;
+    let mut bytes = 0u64;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let meta = fs::symlink_metadata(entry.path())?;
         if meta.is_dir() {
-            count += count_regular_files(&entry.path())?;
+            let (sub_count, sub_bytes) = measure_dir_files(&entry.path())?;
+            count += sub_count;
+            bytes = bytes.saturating_add(sub_bytes);
         } else if meta.is_file() {
             count += 1;
+            bytes = bytes.saturating_add(meta.len());
         }
     }
-    Ok(count)
+    Ok((count, bytes))
 }
 
 pub(crate) fn ensure_private_dir(path: &Path) -> Result<()> {

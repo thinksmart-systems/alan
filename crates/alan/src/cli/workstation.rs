@@ -1,7 +1,9 @@
 //! Host Command Plane CLI for Dual-Volume Persistent Local VM Workstations
 //! (`alan workstation status|boot|stop|snapshot|rollback|reset`).
 
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -15,6 +17,7 @@ use clap::{Args, Subcommand};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const BOOT_READY_TIMEOUT: Duration = Duration::from_secs(15);
+const SUPERVISOR_LOG_FILE: &str = "supervisor.log";
 
 /// Top-level `alan workstation ...` arguments.
 #[derive(Args, Debug, Clone)]
@@ -228,9 +231,9 @@ async fn boot_detached_supervisor(
     disk_size_gib: u64,
     cpus: u8,
     memory_mib: u32,
-    host_root: Option<&std::path::Path>,
+    host_root: Option<&Path>,
     network: bool,
-    runtime_dir: Option<&std::path::Path>,
+    runtime_dir: Option<&Path>,
 ) -> Result<WorkstationStatus> {
     let probe = manager.probe_backend();
     ensure!(
@@ -249,6 +252,17 @@ async fn boot_detached_supervisor(
         current.host_pid.unwrap_or(0)
     );
 
+    // Redirect detached supervisor stdout/stderr to a private file inside the workstation store
+    // so dropping `Child` after readiness never closes a pipe and triggers SIGPIPE/EPIPE.
+    let layout = manager.disk_layout(name)?;
+    std::fs::create_dir_all(&layout.root)?;
+    std::fs::set_permissions(&layout.root, std::fs::Permissions::from_mode(0o700))?;
+    let log_path = layout.root.join(SUPERVISOR_LOG_FILE);
+    let log_file = open_private_log_file(&log_path)?;
+    let log_err = log_file
+        .try_clone()
+        .context("clone supervisor log handle")?;
+
     let exe = std::env::current_exe().context("resolve current `alan` executable path")?;
     let mut cmd = tokio::process::Command::new(exe);
     cmd.args(["workstation", "boot", "--foreground", "--name", name])
@@ -256,8 +270,8 @@ async fn boot_detached_supervisor(
         .args(["--cpus", &cpus.to_string()])
         .args(["--memory-mib", &memory_mib.to_string()])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err));
     if let Some(root) = host_root {
         cmd.arg("--host-root").arg(root);
     }
@@ -271,14 +285,33 @@ async fn boot_detached_supervisor(
     let mut child = cmd
         .spawn()
         .context("spawn Local VM Workstation supervisor process")?;
+    wait_for_detached_boot(manager, name, &mut child, &log_path).await
+}
+
+fn open_private_log_file(path: &Path) -> Result<std::fs::File> {
+    OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| format!("open workstation supervisor log {}", path.display()))
+}
+
+async fn wait_for_detached_boot(
+    manager: &WorkstationVmManager,
+    name: &str,
+    child: &mut tokio::process::Child,
+    log_path: &Path,
+) -> Result<WorkstationStatus> {
     let deadline = tokio::time::Instant::now() + BOOT_READY_TIMEOUT;
     loop {
         if let Some(exit) = child.try_wait()? {
-            let output = child.wait_with_output().await?;
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let log = std::fs::read_to_string(log_path).unwrap_or_default();
             anyhow::bail!(
                 "Local VM Workstation `{name}` exited during boot ({exit}): {}",
-                stderr.trim()
+                log.trim()
             );
         }
         let status = manager.status(name)?;
@@ -287,7 +320,12 @@ async fn boot_detached_supervisor(
         }
         if tokio::time::Instant::now() >= deadline {
             let _ = child.kill().await;
-            anyhow::bail!("timed out waiting for Local VM Workstation `{name}` to become ready");
+            let _ = child.wait().await;
+            let log = std::fs::read_to_string(log_path).unwrap_or_default();
+            anyhow::bail!(
+                "timed out waiting for Local VM Workstation `{name}` to become ready: {}",
+                log.trim()
+            );
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -311,10 +349,11 @@ fn print_status(status: &WorkstationStatus, json: bool) -> Result<()> {
     );
     println!("  backend_detail: {}", status.backend_detail);
     println!(
-        "  disk: {} (logical={} bytes, allocated={} bytes, personal_files={})",
+        "  disk: {} (sparse_image={}/{} bytes, personal_data={} bytes, personal_files={})",
         status.disk_dir.display(),
-        status.disk_logical_bytes,
-        status.disk_allocated_bytes,
+        status.disk_image_allocated_bytes,
+        status.disk_image_logical_bytes,
+        status.personal_data_bytes,
         status.personal_file_count
     );
     if status.host_projection_enabled {
@@ -346,11 +385,12 @@ fn print_snapshot(name: &str, record: &WorkstationSnapshotRecord, json: bool) ->
         return Ok(());
     }
     println!(
-        "Snapshot `{}` created for workstation `{}` (backing={}, personal_files={})",
+        "Snapshot `{}` created for workstation `{}` (backing={}, personal_files={}, personal_data={} bytes)",
         record.id,
         name,
         record.backing.as_str(),
-        record.personal_file_count
+        record.personal_file_count,
+        record.personal_data_bytes
     );
     Ok(())
 }
@@ -373,8 +413,9 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
     use crate::cli::dispatch::{Cli, Commands};
-    use alan_os_host::SystemStorePaths;
+    use alan_agent_engine::{AgentProcessConfig, LlmClient, MockLlmProvider, ToolRegistry};
     use alan_os_host::workstation_vm::{MIN_DISK_SIZE_BYTES, SimulatedVmSubstrate};
+    use alan_os_host::{HostBootConfig, SystemStorePaths};
     use clap::Parser;
     use std::sync::Arc;
 
@@ -431,7 +472,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workstation_cli_status_snapshot_rollback_and_reset_round_trip() {
+    async fn workstation_cli_status_snapshot_rollback_reset_and_sigterm_stop_round_trip() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let store = SystemStorePaths::from_root(&dir.path().join("System Store")).unwrap();
         let manager =
@@ -450,18 +491,26 @@ mod tests {
         .await
         .unwrap();
 
-        // Provision + boot, write a file, stop cleanly, then run CLI snapshot -> destructive write -> rollback -> reset.
+        // Boot a live workstation with a real AlanOsHost, write a file, then stop cleanly.
         let vm = manager
             .boot(
                 WorkstationBootConfig::named("cli-box")
                     .with_disk_size_bytes(MIN_DISK_SIZE_BYTES)
-                    .with_runtime_dir(dir.path().join("rt-cli")),
+                    .with_runtime_dir(dir.path().join("rt-cli"))
+                    .with_host_boot_factory(|| {
+                        Ok(HostBootConfig::ephemeral(
+                            AgentProcessConfig::default(),
+                            LlmClient::new(MockLlmProvider::new()),
+                            ToolRegistry::new(),
+                        ))
+                    }),
             )
             .await
             .unwrap();
         vm.exec_in_vm("write doc.txt v1").await.unwrap();
         vm.stop().await.unwrap();
 
+        // Take offline snapshot via CLI.
         run_with_manager(
             &manager,
             WorkstationArgs {
@@ -496,6 +545,29 @@ mod tests {
             "v1"
         );
 
+        // Verify private supervisor log helper creates a 0600 file and supports error diagnostics.
+        let log_path = dir.path().join("supervisor.log");
+        {
+            use std::io::Write;
+            let mut log = open_private_log_file(&log_path).unwrap();
+            writeln!(log, "supervisor boot test").unwrap();
+        }
+        let log_mode = std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(log_mode, 0o600);
+
+        // Verify `alan workstation stop` against a stopped workstation returns cleanly.
+        run_with_manager(
+            &manager,
+            WorkstationArgs {
+                action: WorkstationAction::Stop {
+                    name: "cli-box".into(),
+                    json: true,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
         // Reset via CLI clears personal files and snapshots when `--purge-snapshots` is passed.
         run_with_manager(
             &manager,
@@ -512,6 +584,7 @@ mod tests {
         .unwrap();
         let final_status = manager.status("cli-box").unwrap();
         assert_eq!(final_status.personal_file_count, 0);
+        assert_eq!(final_status.personal_data_bytes, 0);
         assert!(final_status.snapshots.is_empty());
     }
 }

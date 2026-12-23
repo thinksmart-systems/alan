@@ -923,4 +923,59 @@ mod tests {
             .is_err()
         );
     }
+
+    #[tokio::test]
+    async fn attach_workstation_connects_to_real_root_agent_and_hydrates_proc_root_agent() {
+        use alan_os_host::SystemStorePaths;
+        use alan_os_host::workstation_vm::{
+            MIN_DISK_SIZE_BYTES, SimulatedVmSubstrate, WorkstationBootConfig, WorkstationVmManager,
+        };
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let store = SystemStorePaths::from_root(&dir.path().join("System Store")).unwrap();
+        let manager =
+            WorkstationVmManager::with_substrate(store, Arc::new(SimulatedVmSubstrate::new()));
+        let vm = manager
+            .boot(
+                WorkstationBootConfig::named("tui-ws")
+                    .with_disk_size_bytes(MIN_DISK_SIZE_BYTES)
+                    .with_runtime_dir(dir.path().join("rt-tui"))
+                    .with_host_boot_factory(|| {
+                        Ok(HostBootConfig::ephemeral(
+                            AgentProcessConfig::default(),
+                            LlmClient::new(MockLlmProvider::new()),
+                            ToolRegistry::new(),
+                        ))
+                    }),
+            )
+            .await
+            .unwrap();
+
+        let paths = manager.running_endpoint_paths("tui-ws").unwrap();
+        let (attached, agent_path) = connect_for_attach(paths, "/agent/root", None)
+            .await
+            .unwrap();
+        assert_eq!(agent_path, "/agent/root");
+        let shell = Shell::new(attached.root);
+        // Verify the exact files `alan_tui::file_backed` hydration reads on attach.
+        let root_pid = String::from_utf8(
+            shell
+                .cat("/mnt/service-manager/units/root-agent/pid")
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+        .trim()
+        .parse::<u64>()
+        .unwrap();
+        assert!(root_pid > 0);
+        let root_entries = shell.ls("/agent/root").await.unwrap();
+        assert!(root_entries.contains(&"io".to_string()));
+        assert!(root_entries.contains(&"machine".to_string()));
+        assert!(shell.ls("/mnt/personal").await.is_ok());
+
+        drop(shell);
+        vm.stop().await.unwrap();
+    }
 }

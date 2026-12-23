@@ -12,8 +12,8 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub(crate) const STATUS_VERSION: u16 = 2;
-pub(crate) const LOCAL_ATTACHMENT_PROTOCOL_VERSION: u16 = 4;
+pub(super) const STATUS_VERSION: u16 = 2;
+pub(super) const LOCAL_ATTACHMENT_PROTOCOL_VERSION: u16 = 4;
 pub(super) const LOCAL_PROCESSLESS_ATTACHMENT_PROTOCOL_VERSION: u16 = 2;
 pub(super) const LOCAL_PROJECT_MOUNT_PROTOCOL_VERSION: u16 = 4;
 pub(super) const LEGACY_LOCAL_ATTACHMENT_PROTOCOL_VERSION: u16 = 1;
@@ -323,12 +323,12 @@ fn legacy_local_attachment_protocol_version() -> u16 {
     LEGACY_LOCAL_ATTACHMENT_PROTOCOL_VERSION
 }
 
-pub(crate) struct SingletonLock {
+pub(super) struct SingletonLock {
     file: File,
 }
 
 impl SingletonLock {
-    pub(crate) fn acquire(path: &Path) -> Result<Self> {
+    pub(super) fn acquire(path: &Path) -> Result<Self> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -363,7 +363,7 @@ impl Drop for SingletonLock {
     }
 }
 
-pub(crate) fn write_status(path: &Path, status: &HostStatus) -> Result<()> {
+pub(super) fn write_status(path: &Path, status: &HostStatus) -> Result<()> {
     let temporary = path.with_extension(format!("tmp.{}", std::process::id()));
     let mut file = OpenOptions::new()
         .write(true)
@@ -428,7 +428,7 @@ pub(crate) fn remove_owned_file(path: &Path) {
     }
 }
 
-pub(crate) fn verify_owned_private_file(path: &Path, socket: bool) -> Result<()> {
+pub(super) fn verify_owned_private_file(path: &Path, socket: bool) -> Result<()> {
     let metadata = std::fs::symlink_metadata(path)?;
     ensure!(
         !metadata.file_type().is_symlink(),

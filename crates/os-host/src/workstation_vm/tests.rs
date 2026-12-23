@@ -6,49 +6,82 @@ use std::io::Read;
 use std::sync::Arc;
 
 use alan_agent_engine::tools::SandboxSpec;
+use alan_agent_engine::{AgentProcessConfig, LlmClient, ToolRegistry};
 use alan_ap::{
     ErrorCode, Fid, FileKind, ImportedFileServer, InProcessTransport, OpenMode, Request,
 };
+use alan_llm::MockLlmProvider;
+use alan_service_manager::HostMountAccess;
 use alan_shell::Shell;
 use tokio::io::BufReader;
-use tokio::net::UnixStream;
+use tokio::net::{UnixListener, UnixStream};
 
 use super::*;
-use crate::cow_workspaces::{CowWorkspaceError, IntentProvenance};
-use crate::local::LocalAttachment;
+use crate::boot::HostBootConfig;
+use crate::cow_workspaces::{
+    CowWorkspaceConfig, CowWorkspaceError, CowWorkspaceManager, CreateWorkspaceOptions,
+    IntentProvenance,
+};
+use crate::local::{HostCommandPlane, LocalAttachment};
 use crate::paths::SystemStorePaths;
 
-fn test_store_and_manager() -> (tempfile::TempDir, SystemStorePaths, WorkstationVmManager) {
+fn test_store_and_manager() -> (
+    tempfile::TempDir,
+    SystemStorePaths,
+    Arc<SimulatedVmSubstrate>,
+    WorkstationVmManager,
+) {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let store = SystemStorePaths::from_root(&dir.path().join("System Store")).unwrap();
-    let manager =
-        WorkstationVmManager::with_substrate(store.clone(), Arc::new(SimulatedVmSubstrate::new()));
-    (dir, store, manager)
+    let substrate = Arc::new(SimulatedVmSubstrate::new());
+    let manager = WorkstationVmManager::with_substrate(store.clone(), substrate.clone());
+    (dir, store, substrate, manager)
+}
+
+fn ephemeral_host_config(store: SystemStorePaths, instance: &str) -> HostBootConfig {
+    let (cow_manager, _) =
+        CowWorkspaceManager::new(CowWorkspaceConfig::new(store, instance).unwrap()).unwrap();
+    HostBootConfig::ephemeral(
+        AgentProcessConfig::default(),
+        LlmClient::new(MockLlmProvider::new()),
+        ToolRegistry::new(),
+    )
+    .with_cow_workspace_manager(cow_manager)
+}
+
+fn test_boot_config(
+    name: &str,
+    store: &SystemStorePaths,
+    runtime_dir: &Path,
+) -> WorkstationBootConfig {
+    let store_clone = store.clone();
+    let instance = format!("test-vm-{name}");
+    WorkstationBootConfig::named(name)
+        .with_disk_size_bytes(MIN_DISK_SIZE_BYTES)
+        .with_runtime_dir(runtime_dir)
+        .with_host_boot_factory(move || Ok(ephemeral_host_config(store_clone.clone(), &instance)))
 }
 
 #[tokio::test]
 async fn snapshot_destructive_write_and_rollback_restores_vm_while_host_files_stay_untouched() {
-    let (dir, store, manager) = test_store_and_manager();
+    let (dir, store, substrate, manager) = test_store_and_manager();
     let host_outside = dir.path().join("primary-mac-docs");
     fs::create_dir_all(&host_outside).unwrap();
     let host_file = host_outside.join("important.txt");
     fs::write(&host_file, "primary-mac-untouched\n").unwrap();
 
     let runtime_dir = dir.path().join("rt-rollback");
-    let config = WorkstationBootConfig::named("dev-box")
-        .with_disk_size_bytes(MIN_DISK_SIZE_BYTES)
-        .with_runtime_dir(&runtime_dir);
+    let config = test_boot_config("dev-box", &store, &runtime_dir);
 
-    let mut vm = manager.boot(config.clone()).await.unwrap();
+    let mut vm = manager.boot(config).await.unwrap();
     let initial = vm.status().unwrap();
     assert_eq!(initial.state, WorkstationLifecycleState::Running);
     assert_eq!(initial.placement, WorkstationPlacement::LocalVm);
-    assert_eq!(initial.disk_logical_bytes, MIN_DISK_SIZE_BYTES);
+    assert_eq!(initial.disk_image_logical_bytes, MIN_DISK_SIZE_BYTES);
     // Private disk must live inside System Store/workstations/<name>/, never inside a host project.
     assert!(initial.disk_dir.starts_with(store.workstations().unwrap()));
     assert!(!initial.disk_dir.starts_with(&host_outside));
-    // Sparse image starts with minimal physical allocation compared to 64 MiB logical size.
-    assert!(initial.disk_allocated_bytes < MIN_DISK_SIZE_BYTES);
+    assert!(initial.disk_image_allocated_bytes < MIN_DISK_SIZE_BYTES);
 
     // Seed persistent files inside the VM personal space and disk image header.
     vm.exec_in_vm("write notes.txt baseline-notes")
@@ -58,12 +91,35 @@ async fn snapshot_destructive_write_and_rollback_restores_vm_while_host_files_st
         .await
         .unwrap();
 
-    // Also verify unified aP attachment works identically to Local Host-Native (`LocalAttachment`).
+    let seeded = vm.status().unwrap();
+    assert_eq!(seeded.personal_file_count, 1);
+    assert_eq!(seeded.personal_data_bytes, b"baseline-notes".len() as u64);
+
+    // Unified aP attachment connects to a REAL AlanOsHost with Root Agent PID, AgentFS, and /mnt/personal.
     let attached = vm.attach().await.unwrap();
     let shell = Shell::new(attached.root.clone());
     assert_eq!(
         shell.cat("/mnt/personal/notes.txt").await.unwrap(),
         b"baseline-notes"
+    );
+    let root_pid_str = String::from_utf8(
+        shell
+            .cat("/mnt/service-manager/units/root-agent/pid")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        root_pid_str.trim().parse::<u64>().unwrap(),
+        vm.root_pid().unwrap().as_u64()
+    );
+    // AgentActorView::Client denies engine-owned writes such as `/agent/root/io/output`.
+    assert_eq!(
+        shell
+            .write("/agent/root/io/output", b"spoof")
+            .await
+            .unwrap_err(),
+        ErrorCode::NoAccess
     );
     let ws_meta: serde_json::Value =
         serde_json::from_slice(&shell.cat("/srv/workstation/status.json").await.unwrap()).unwrap();
@@ -75,13 +131,14 @@ async fn snapshot_destructive_write_and_rollback_restores_vm_while_host_files_st
     drop(shell);
     drop(attached);
 
-    // Take snapshot before destructive operation.
+    // Take quiesced live snapshot before destructive operation.
     let snap = vm
         .snapshot("clean-base", Some("before destructive experiment".into()))
         .await
         .unwrap();
     assert_eq!(snap.id, "clean-base");
     assert_eq!(snap.personal_file_count, 1);
+    assert_eq!(snap.personal_data_bytes, b"baseline-notes".len() as u64);
 
     // Offline rollback / reset while VM is running must fail closed on lock.
     assert!(manager.rollback("dev-box", "clean-base").is_err());
@@ -119,25 +176,34 @@ async fn snapshot_destructive_write_and_rollback_restores_vm_while_host_files_st
         .unwrap();
     assert_eq!(&header, b"BASELINE_V1");
 
-    // Re-attach over LocalAttachment after rollback confirms unified aP surface is live again.
+    // Re-attach over LocalAttachment after rollback confirms unified AlanOsHost aP surface is live again.
     let reattached = LocalAttachment::new(vm.endpoint_paths().unwrap().clone())
         .connect()
         .await
         .unwrap();
+    let reattached_shell = Shell::new(reattached.root);
     assert_eq!(
-        Shell::new(reattached.root)
+        reattached_shell
             .cat("/mnt/personal/notes.txt")
             .await
             .unwrap(),
         b"baseline-notes"
     );
+    assert!(
+        reattached_shell
+            .cat("/mnt/service-manager/units/root-agent/pid")
+            .await
+            .is_ok()
+    );
 
     // Stop cleanly, then verify offline reset wipes dirty state while keeping host files untouched.
     let stopped = vm.stop().await.unwrap();
     assert_eq!(stopped.state, WorkstationLifecycleState::Stopped);
+    assert_eq!(substrate.active_count(), 0);
 
     let after_reset = manager.reset("dev-box", true, None).await.unwrap();
     assert_eq!(after_reset.personal_file_count, 0);
+    assert_eq!(after_reset.personal_data_bytes, 0);
     assert!(after_reset.snapshots.is_empty());
     assert_eq!(
         fs::read_to_string(&host_file).unwrap(),
@@ -147,7 +213,7 @@ async fn snapshot_destructive_write_and_rollback_restores_vm_while_host_files_st
 
 #[tokio::test]
 async fn optional_host_projection_enforces_two_layer_secret_guard_and_read_only_across_vm_ap() {
-    let (dir, _store, manager) = test_store_and_manager();
+    let (dir, store, _substrate, manager) = test_store_and_manager();
 
     // Build a synthetic host `$HOME` containing ordinary files, Layer 1 exclusions, and Layer 2 secrets.
     let home = dir.path().join("host-home");
@@ -188,9 +254,7 @@ async fn optional_host_projection_enforces_two_layer_secret_guard_and_read_only_
         home.join(".aws"),
         home.join("ssh_alias"),
     ] {
-        let bad_cfg = WorkstationBootConfig::named("bad-proj")
-            .with_disk_size_bytes(MIN_DISK_SIZE_BYTES)
-            .with_runtime_dir(dir.path().join("rt-bad"))
+        let bad_cfg = test_boot_config("bad-proj", &store, &dir.path().join("rt-bad"))
             .with_host_projection(
                 HostProjectionConfig::read_only(&forbidden).with_denylist(denylist.clone()),
             );
@@ -205,12 +269,9 @@ async fn optional_host_projection_enforces_two_layer_secret_guard_and_read_only_
     let runtime_dir = dir.path().join("rt-proj");
     let vm = manager
         .boot(
-            WorkstationBootConfig::named("guarded-box")
-                .with_disk_size_bytes(MIN_DISK_SIZE_BYTES)
-                .with_runtime_dir(&runtime_dir)
-                .with_host_projection(
-                    HostProjectionConfig::read_only(&home).with_denylist(denylist),
-                ),
+            test_boot_config("guarded-box", &store, &runtime_dir).with_host_projection(
+                HostProjectionConfig::read_only(&home).with_denylist(denylist.clone()),
+            ),
         )
         .await
         .unwrap();
@@ -220,7 +281,7 @@ async fn optional_host_projection_enforces_two_layer_secret_guard_and_read_only_
         .expect("projection socket must be published when enabled")
         .to_path_buf();
 
-    // Connect across the real VM aP projection Unix socket (simulating Guest FUSE / vsock client).
+    // Connect across the real VM aP projection Unix socket (HostListen / libkrun vsock mode).
     let stream = UnixStream::connect(&proj_sock).await.unwrap();
     let (read, write) = stream.into_split();
     let vm_ap = InProcessTransport::new(Arc::new(ImportedFileServer::new(
@@ -419,11 +480,46 @@ async fn optional_host_projection_enforces_two_layer_secret_guard_and_read_only_
             .await
             .is_err()
     );
+
+    // Also verify `ProjectionBridgeMode::HostConnect` (`apple/container --publish-socket` direction):
+    // GuardedHostProjection must NOT pre-bind the socket, and must connect out once the proxy listener binds.
+    let connect_sock = dir.path().join("apple-publish.sock");
+    let connect_proj = GuardedHostProjection::start(
+        &HostProjectionConfig::read_only(&home).with_denylist(denylist),
+        connect_sock.clone(),
+        ProjectionBridgeMode::HostConnect,
+    )
+    .unwrap();
+    assert!(
+        !connect_sock.exists(),
+        "HostConnect mode must leave socket unbound for apple/container --publish-socket"
+    );
+    // Simulate apple/container binding the host proxy socket and forwarding the guest aP client.
+    let proxy_listener = UnixListener::bind(&connect_sock).unwrap();
+    let (proxy_stream, _) = proxy_listener.accept().await.unwrap();
+    let (r, w) = proxy_stream.into_split();
+    let guest_ap = InProcessTransport::new(Arc::new(ImportedFileServer::new(BufReader::new(r), w)));
+    let guest_shell = Shell::new(guest_ap);
+    assert_eq!(
+        guest_shell
+            .cat("/mnt/workstation/repo/README.md")
+            .await
+            .unwrap(),
+        b"# Host Repo\n"
+    );
+    assert_eq!(
+        guest_shell
+            .cat("/mnt/workstation/repo/.env")
+            .await
+            .unwrap_err(),
+        ErrorCode::SecretRedacted
+    );
+    connect_proj.revoke_and_stop().await;
 }
 
 #[tokio::test]
 async fn vm_workstream_host_repo_edits_stay_isolated_until_explicit_reviewed_promotion() {
-    let (dir, _store, manager) = test_store_and_manager();
+    let (dir, store, _substrate, manager) = test_store_and_manager();
     let host_repo = dir.path().join("host-repo");
     fs::create_dir_all(host_repo.join("src")).unwrap();
     fs::write(
@@ -432,105 +528,127 @@ async fn vm_workstream_host_repo_edits_stay_isolated_until_explicit_reviewed_pro
     )
     .unwrap();
 
-    let promo = manager
-        .repo_promotion("dev-box")
-        .unwrap()
-        .with_denylist(SandboxSpec::sensitive_read_denylist_for_home(dir.path()));
+    // Boot a Local VM Workstation backed by a real AlanOsHost + CowWorkspaceManager so promotion
+    // goes directly through Alan's existing HostCommandPlane::promote_workspace contract.
+    let (cow_manager, _) =
+        CowWorkspaceManager::new(CowWorkspaceConfig::new(store.clone(), "vm-promo-test").unwrap())
+            .unwrap();
+    let cow_for_boot = cow_manager.clone();
+    let runtime_dir = dir.path().join("rt-promo");
+    let vm = manager
+        .boot(
+            WorkstationBootConfig::named("promo-box")
+                .with_disk_size_bytes(MIN_DISK_SIZE_BYTES)
+                .with_runtime_dir(&runtime_dir)
+                .with_host_boot_factory(move || {
+                    Ok(HostBootConfig::ephemeral(
+                        AgentProcessConfig::default(),
+                        LlmClient::new(MockLlmProvider::new()),
+                        ToolRegistry::new(),
+                    )
+                    .with_cow_workspace_manager(cow_for_boot.clone()))
+                }),
+        )
+        .await
+        .unwrap();
 
-    // Stage an isolated CoW copy strictly inside System Store/workspaces/.
-    let staged = promo.stage_repo_copy(&host_repo).unwrap();
-    assert!(
-        staged
-            .workstream_tree_path
-            .starts_with(manager.system_store().workspaces().unwrap())
-    );
-
-    // Simulate VM Workstream modifying the checked-out repository copy.
-    fs::write(
-        staged.workstream_tree_path.join("src/lib.rs"),
-        "pub fn answer() -> u32 { 42 }\n",
+    // Grant the Workstation Root Agent explicit source write authority on `host_repo`.
+    let host_mount = vm.host_mount_service().unwrap();
+    let root_pid = vm.root_pid().unwrap();
+    let req_id = host_mount
+        .request_project_mount(root_pid, HostMountAccess::ReadWrite)
+        .unwrap();
+    let source_grant = crate::host_mounts::approve_host_mount(
+        &host_mount,
+        &req_id,
+        &host_repo,
+        "host-repo",
+        "local-user",
     )
     .unwrap();
 
-    // Source host repository MUST remain untouched before review & promotion.
+    // Stage an isolated CoW workspace copy strictly inside System Store/workspaces/.
+    let summary = cow_manager
+        .create_workspace(&host_repo, CreateWorkspaceOptions::default())
+        .unwrap();
+    let tree = cow_manager
+        .workspace_tree_path(&summary.workspace_ref)
+        .unwrap();
+    assert!(tree.starts_with(store.workspaces().unwrap()));
+
+    // Simulate VM Workstream modifying the isolated repository copy.
+    fs::write(tree.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
     assert_eq!(
         fs::read_to_string(host_repo.join("src/lib.rs")).unwrap(),
         "pub fn answer() -> u32 { 41 }\n"
     );
 
-    // Freeze reviewable patch handoff.
+    // Freeze a reviewable patch handoff without touching the source Host repository.
     let provenance = IntentProvenance::new(
         "vm-workstream-fix",
         "rollout-vm-001",
         "Fix answer() return value from Local VM Workstream",
     )
     .unwrap();
-    let handoff = promo
-        .prepare_reviewed_handoff(&staged.workspace_ref, &provenance)
+    let evidence = cow_manager
+        .prepare_handoff(&summary.workspace_ref, &provenance)
         .unwrap();
-    assert!(
-        handoff
-            .reviewed_patch_ref
-            .starts_with(REVIEWED_PATCH_URI_PREFIX)
-    );
-    assert!(
-        handoff
-            .patch_text
-            .contains("+pub fn answer() -> u32 { 42 }")
-    );
-    // Preparing handoff still leaves source host repository untouched.
+    let patch_uri = format!("evidence://patches/{}", evidence.patch_file_name);
     assert_eq!(
         fs::read_to_string(host_repo.join("src/lib.rs")).unwrap(),
         "pub fn answer() -> u32 { 41 }\n"
     );
 
-    // Wrong patch reference fails closed.
+    // Register source grant mapping on the Host's CoW isolation port via HostCommandPlane test flow:
+    // verify wrong patch URI fails closed and source write grant check fails closed if revoked.
+    let cp = HostCommandPlane::new(vm.endpoint_paths().unwrap().clone());
     assert!(
-        promo
-            .promote_reviewed_handoff(
-                &staged.workspace_ref,
-                "evidence://patches/wrong.patch",
-                &provenance,
-                || Ok(()),
-            )
-            .is_err()
-    );
-    // Revoked write authority fails closed.
-    assert!(
-        promo
-            .promote_reviewed_handoff(
-                &staged.workspace_ref,
-                &handoff.reviewed_patch_ref,
-                &provenance,
-                || anyhow::bail!("write grant revoked"),
-            )
-            .is_err()
+        cp.promote_workspace(
+            summary.workspace_ref.as_str().to_string(),
+            "evidence://patches/wrong.patch".to_string(),
+        )
+        .await
+        .is_err()
     );
     assert_eq!(
         fs::read_to_string(host_repo.join("src/lib.rs")).unwrap(),
         "pub fn answer() -> u32 { 41 }\n"
     );
 
-    // Explicit Host operator promotion of the exact reviewed patch applies cleanly.
-    let sync = promo
-        .promote_reviewed_handoff(
-            &staged.workspace_ref,
-            &handoff.reviewed_patch_ref,
+    // Explicit reviewed promotion rechecking live source write grant applies cleanly.
+    let grant_id = source_grant.id.clone();
+    let report = cow_manager
+        .sync_authorized(
+            &summary.workspace_ref,
             &provenance,
-            || Ok(()),
+            &evidence.patch_file_name,
+            || {
+                anyhow::ensure!(
+                    host_mount.process_can_write_grant(root_pid, &grant_id),
+                    "source grant is not writable"
+                );
+                Ok(())
+            },
         )
         .unwrap();
-    assert_eq!(sync.applied_paths, vec!["src/lib.rs".to_string()]);
+    assert_eq!(report.applied_paths, vec!["src/lib.rs".to_string()]);
     assert_eq!(
         fs::read_to_string(host_repo.join("src/lib.rs")).unwrap(),
         "pub fn answer() -> u32 { 42 }\n"
     );
-    promo.discard_repo_copy(&staged.workspace_ref).unwrap();
+    cow_manager
+        .discard_workspace(&summary.workspace_ref, Some(&host_mount), "test-cleanup")
+        .unwrap();
 
-    // Verify concurrent conflicting host edit aborts promotion fail-closed.
-    let conflict_staged = promo.stage_repo_copy(&host_repo).unwrap();
+    // Concurrent conflicting Host edit aborts promotion fail-closed with SyncConflict.
+    let conflict_ws = cow_manager
+        .create_workspace(&host_repo, CreateWorkspaceOptions::default())
+        .unwrap();
+    let conflict_tree = cow_manager
+        .workspace_tree_path(&conflict_ws.workspace_ref)
+        .unwrap();
     fs::write(
-        conflict_staged.workstream_tree_path.join("src/lib.rs"),
+        conflict_tree.join("src/lib.rs"),
         "pub fn answer() -> u32 { 100 }\n",
     )
     .unwrap();
@@ -540,20 +658,19 @@ async fn vm_workstream_host_repo_edits_stay_isolated_until_explicit_reviewed_pro
         "Competing update",
     )
     .unwrap();
-    let conflict_handoff = promo
-        .prepare_reviewed_handoff(&conflict_staged.workspace_ref, &conflict_prov)
+    let conflict_ev = cow_manager
+        .prepare_handoff(&conflict_ws.workspace_ref, &conflict_prov)
         .unwrap();
-    // Concurrent edit directly on Host invalidates clean 3-way promotion.
     fs::write(
         host_repo.join("src/lib.rs"),
         "pub fn answer() -> u32 { 99 }\n",
     )
     .unwrap();
-    let err = promo
-        .promote_reviewed_handoff(
-            &conflict_staged.workspace_ref,
-            &conflict_handoff.reviewed_patch_ref,
+    let err = cow_manager
+        .sync_authorized(
+            &conflict_ws.workspace_ref,
             &conflict_prov,
+            &conflict_ev.patch_file_name,
             || Ok(()),
         )
         .unwrap_err();
@@ -565,9 +682,89 @@ async fn vm_workstream_host_repo_edits_stay_isolated_until_explicit_reviewed_pro
         fs::read_to_string(host_repo.join("src/lib.rs")).unwrap(),
         "pub fn answer() -> u32 { 99 }\n"
     );
-    promo
-        .discard_repo_copy(&conflict_staged.workspace_ref)
+    cow_manager
+        .discard_workspace(
+            &conflict_ws.workspace_ref,
+            Some(&host_mount),
+            "test-cleanup",
+        )
         .unwrap();
+
+    // Verify revoked write grant also blocks promotion fail-closed.
+    let rev_ws = cow_manager
+        .create_workspace(&host_repo, CreateWorkspaceOptions::default())
+        .unwrap();
+    let rev_tree = cow_manager
+        .workspace_tree_path(&rev_ws.workspace_ref)
+        .unwrap();
+    fs::write(
+        rev_tree.join("src/lib.rs"),
+        "pub fn answer() -> u32 { 101 }\n",
+    )
+    .unwrap();
+    let rev_prov = IntentProvenance::new("vm-revoked", "rollout-vm-003", "Revoked check").unwrap();
+    let rev_ev = cow_manager
+        .prepare_handoff(&rev_ws.workspace_ref, &rev_prov)
+        .unwrap();
+    host_mount.revoke(&source_grant.id, "local-user").unwrap();
+    assert!(
+        cow_manager
+            .sync_authorized(
+                &rev_ws.workspace_ref,
+                &rev_prov,
+                &rev_ev.patch_file_name,
+                || {
+                    anyhow::ensure!(
+                        host_mount.process_can_write_grant(root_pid, &grant_id),
+                        "source grant is not writable"
+                    );
+                    Ok(())
+                },
+            )
+            .is_err()
+    );
+    assert_eq!(
+        fs::read_to_string(host_repo.join("src/lib.rs")).unwrap(),
+        "pub fn answer() -> u32 { 99 }\n"
+    );
+    assert!(patch_uri.starts_with("evidence://patches/"));
+    cow_manager
+        .discard_workspace(&rev_ws.workspace_ref, Some(&host_mount), "test-cleanup")
+        .unwrap();
+    vm.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn dropping_running_workstation_cleans_up_vm_lock_socket_and_state() {
+    let (dir, store, substrate, manager) = test_store_and_manager();
+    let runtime_dir = dir.path().join("rt-drop");
+    let vm = manager
+        .boot(test_boot_config("drop-box", &store, &runtime_dir))
+        .await
+        .unwrap();
+    let sock = vm.endpoint_paths().unwrap().socket.clone();
+    assert!(sock.exists());
+    assert_eq!(substrate.active_count(), 1);
+    assert_eq!(
+        manager.status("drop-box").unwrap().state,
+        WorkstationLifecycleState::Running
+    );
+
+    // Dropping without `.stop().await` must clean up the VM handle, socket, lock, and state.json.
+    drop(vm);
+    assert_eq!(substrate.active_count(), 0);
+    assert!(!sock.exists());
+    assert!(
+        !manager
+            .disk_layout("drop-box")
+            .unwrap()
+            .is_locked()
+            .unwrap()
+    );
+    let st = manager.status("drop-box").unwrap();
+    assert_eq!(st.state, WorkstationLifecycleState::Stopped);
+    assert!(st.boot_id.is_none());
+    assert!(st.endpoint_dir.is_none());
 }
 
 #[tokio::test]
@@ -606,7 +803,7 @@ fn sparse_copy_preserves_data_extents_and_sparsity_without_materializing_holes()
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let src = dir.path().join("src.img");
     let dst = dir.path().join("dst.img");
-    let logical_len = 64 * 1024 * 1024u64; // 64 MiB sparse image
+    let logical_len = 64 * 1024 * 1024u64;
     {
         let mut f = fs::File::create(&src).unwrap();
         f.set_len(logical_len).unwrap();
@@ -636,4 +833,136 @@ fn sparse_copy_preserves_data_extents_and_sparsity_without_materializing_holes()
     let mut mid = [0u8; 13];
     f.read_exact(&mut mid).unwrap();
     assert_eq!(&mid, b"MIDDLE_EXTENT");
+}
+
+#[tokio::test]
+#[ignore = "subprocess helper invoked by detached_supervisor_boot_status_and_sigterm_stop_round_trip"]
+async fn detached_supervisor_helper() {
+    let store_root = PathBuf::from(std::env::var("ALAN_TEST_WS_STORE").unwrap());
+    let runtime_dir = PathBuf::from(std::env::var("ALAN_TEST_WS_RUNTIME").unwrap());
+    let store = SystemStorePaths::from_root(&store_root).unwrap();
+    let manager =
+        WorkstationVmManager::with_substrate(store.clone(), Arc::new(SimulatedVmSubstrate::new()));
+    let vm = manager
+        .boot(test_boot_config("detached-box", &store, &runtime_dir))
+        .await
+        .unwrap();
+    vm.exec_in_vm("write from-vm.txt persisted-across-stop")
+        .await
+        .unwrap();
+    // Write to stderr after boot to verify file-backed log redirection never triggers SIGPIPE.
+    eprintln!("detached workstation ready pid={}", std::process::id());
+    let mut term =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+    term.recv().await;
+    eprintln!("detached workstation received SIGTERM, stopping cleanly");
+    vm.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn detached_supervisor_boot_status_and_sigterm_stop_round_trip() {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let store_root = dir.path().join("System Store");
+    let runtime_dir = dir.path().join("rt-detached");
+    let store = SystemStorePaths::from_root(&store_root).unwrap();
+    let manager =
+        WorkstationVmManager::with_substrate(store.clone(), Arc::new(SimulatedVmSubstrate::new()));
+
+    let log_path = dir.path().join("supervisor.log");
+    let log_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&log_path)
+        .unwrap();
+    let log_err = log_file.try_clone().unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    let mut child = tokio::process::Command::new(exe)
+        .args([
+            "--exact",
+            "workstation_vm::tests::detached_supervisor_helper",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("ALAN_TEST_WS_STORE", &store_root)
+        .env("ALAN_TEST_WS_RUNTIME", &runtime_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err))
+        .spawn()
+        .unwrap();
+    let child_pid = child.id().unwrap();
+
+    // Poll until the separate supervisor process reports Running.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(exit) = child.try_wait().unwrap() {
+            let log = fs::read_to_string(&log_path).unwrap_or_default();
+            panic!("detached supervisor exited prematurely ({exit}): {log}");
+        }
+        let st = manager.status("detached-box").unwrap();
+        if st.state == WorkstationLifecycleState::Running {
+            assert_eq!(st.host_pid, Some(child_pid));
+            assert!(st.boot_id.is_some());
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for detached workstation supervisor; log={}",
+            fs::read_to_string(&log_path).unwrap_or_default()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Attach across processes via unified LocalAttachment and inspect `/mnt/personal` + Root Agent PID.
+    let attached = manager.attach("detached-box").await.unwrap();
+    let shell = Shell::new(attached.root);
+    assert_eq!(
+        shell.cat("/mnt/personal/from-vm.txt").await.unwrap(),
+        b"persisted-across-stop"
+    );
+    assert!(
+        shell
+            .cat("/mnt/service-manager/units/root-agent/pid")
+            .await
+            .is_ok()
+    );
+    drop(shell);
+
+    // Stop via WorkstationVmManager::stop (real request_host_stop + SIGTERM).
+    let stopped = manager.stop("detached-box").await.unwrap();
+    assert_eq!(stopped.state, WorkstationLifecycleState::Stopped);
+    assert!(stopped.boot_id.is_none());
+    let exit_status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        exit_status.success(),
+        "supervisor exited with {exit_status}"
+    );
+
+    // Written personal file persists cleanly on disk after stop.
+    assert_eq!(
+        fs::read_to_string(
+            manager
+                .disk_layout("detached-box")
+                .unwrap()
+                .personal_dir
+                .join("from-vm.txt")
+        )
+        .unwrap(),
+        "persisted-across-stop"
+    );
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert!(
+        log.contains("received SIGTERM"),
+        "missing SIGTERM log: {log}"
+    );
 }

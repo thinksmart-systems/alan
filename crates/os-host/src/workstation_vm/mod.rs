@@ -3,20 +3,22 @@
 //! Provides a persistent, snapshottable, rollbackable Mode B Local VM Workstation
 //! reusing ADR-0067's `apple/container` (macOS Apple Silicon) and Linux KVM /
 //! `libkrun` substrate behind Alan's unified `Workstation Host` `aP` attachment
-//! surface (`LocalAttachment` -> `AttachedNamespace`).
+//! surface (`AlanOsHost` -> `LocalAttachment` -> `AttachedNamespace`).
 //!
 //! Storage invariants:
-//! - Managed sparse private virtual disk and snapshots live strictly under
+//! - Managed sparse private virtual disk (`disk/image/private.img`), persistent
+//!   personal/cache/browser data (`disk/data/`), and snapshots live strictly under
 //!   `System Store/workstations/<name>/` — never inside any Host project directory.
 //! - Optional Host projection is strictly read-only over `aP`/`vsock` through
 //!   `HostDirFs` + `HostDirPolicy` Two-Layer Secret Guard (PR #1531).
 //! - Mutations targeting Host repositories run in isolated CoW clones and apply
-//!   back only after explicit Host review (`WorkstationRepoPromotion`).
+//!   back only after explicit Host review (`CowWorkspaceManager` + `HostCommandPlane`).
 
 mod ap_endpoint;
 pub mod disk;
 pub mod host_projection;
-pub mod promotion;
+#[cfg(any(test, feature = "test-utils"))]
+mod simulated_substrate;
 pub mod substrate;
 
 #[cfg(test)]
@@ -30,6 +32,8 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[cfg(any(test, feature = "test-utils"))]
+use crate::boot::HostBootConfig;
 use crate::local::{AttachedNamespace, HostEndpointPaths, LocalAttachment, request_host_stop};
 use crate::paths::{SystemStorePaths, validate_store_segment};
 
@@ -40,13 +44,13 @@ pub use disk::{
 };
 pub use host_projection::{
     DEFAULT_HOST_PROJECTION_MOUNT, GuardedHostProjection, HostProjectionConfig,
+    ProjectionBridgeMode,
 };
-pub use promotion::{
-    REVIEWED_PATCH_URI_PREFIX, StagedVmRepo, WorkstationRepoHandoff, WorkstationRepoPromotion,
-};
+#[cfg(any(test, feature = "test-utils"))]
+pub use simulated_substrate::SimulatedVmSubstrate;
 pub use substrate::{
-    AppleContainerSubstrate, LibkrunKvmSubstrate, SimulatedVmSubstrate, UnavailableVmSubstrate,
-    VmBackendKind, VmBackendProbe, VmExecOutput, VmInstanceHandle, VmLaunchSpec, VmSubstrate,
+    AppleContainerSubstrate, LibkrunKvmSubstrate, UnavailableVmSubstrate, VmBackendKind,
+    VmBackendProbe, VmExecOutput, VmInstanceHandle, VmLaunchSpec, VmSubstrate,
     detect_platform_substrate,
 };
 
@@ -77,8 +81,11 @@ pub enum WorkstationLifecycleState {
     Running,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+type HostBootFactory = Arc<dyn Fn() -> Result<HostBootConfig> + Send + Sync>;
+
 /// Configuration used to boot or initialize a Local Persistent VM Workstation.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct WorkstationBootConfig {
     pub name: String,
     pub disk_size_bytes: u64,
@@ -87,6 +94,22 @@ pub struct WorkstationBootConfig {
     pub host_projection: Option<HostProjectionConfig>,
     pub runtime_dir: Option<PathBuf>,
     pub network_enabled: bool,
+    #[cfg(any(test, feature = "test-utils"))]
+    host_boot_factory: Option<HostBootFactory>,
+}
+
+impl std::fmt::Debug for WorkstationBootConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkstationBootConfig")
+            .field("name", &self.name)
+            .field("disk_size_bytes", &self.disk_size_bytes)
+            .field("cpus", &self.cpus)
+            .field("memory_mib", &self.memory_mib)
+            .field("host_projection", &self.host_projection)
+            .field("runtime_dir", &self.runtime_dir)
+            .field("network_enabled", &self.network_enabled)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for WorkstationBootConfig {
@@ -99,6 +122,8 @@ impl Default for WorkstationBootConfig {
             host_projection: None,
             runtime_dir: None,
             network_enabled: false,
+            #[cfg(any(test, feature = "test-utils"))]
+            host_boot_factory: None,
         }
     }
 }
@@ -128,6 +153,25 @@ impl WorkstationBootConfig {
     pub fn with_runtime_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.runtime_dir = Some(dir.into());
         self
+    }
+
+    /// Inject a deterministic [`HostBootConfig`] factory for hermetic tests (e.g. ephemeral
+    /// `AlanOsHost` with `MockLlmProvider` + `CowWorkspaceManager`).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn with_host_boot_factory(
+        mut self,
+        factory: impl Fn() -> Result<HostBootConfig> + Send + Sync + 'static,
+    ) -> Self {
+        self.host_boot_factory = Some(Arc::new(factory));
+        self
+    }
+
+    fn build_host_boot_config(&self) -> Result<Option<crate::boot::HostBootConfig>> {
+        #[cfg(any(test, feature = "test-utils"))]
+        if let Some(factory) = &self.host_boot_factory {
+            return Ok(Some(factory()?));
+        }
+        Ok(None)
     }
 
     fn validate(&self) -> Result<()> {
@@ -191,8 +235,12 @@ pub struct WorkstationStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket: Option<PathBuf>,
     pub disk_dir: PathBuf,
-    pub disk_logical_bytes: u64,
-    pub disk_allocated_bytes: u64,
+    /// Sparse logical capacity of `disk/image/private.img`.
+    pub disk_image_logical_bytes: u64,
+    /// Physical allocated bytes backing `disk/image/private.img`.
+    pub disk_image_allocated_bytes: u64,
+    /// Actual byte total stored inside persistent `disk/data/` (`personal/`, `cache/`, `browser-profile/`).
+    pub personal_data_bytes: u64,
     pub personal_file_count: usize,
     pub host_projection_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -223,7 +271,7 @@ impl WorkstationVmManager {
         Ok(Self::new(SystemStorePaths::detect()?))
     }
 
-    /// Create a manager with an explicit [`VmSubstrate`] implementation (e.g. [`SimulatedVmSubstrate`]).
+    /// Create a manager with an explicit [`VmSubstrate`] implementation.
     pub fn with_substrate(system_store: SystemStorePaths, substrate: Arc<dyn VmSubstrate>) -> Self {
         Self {
             system_store,
@@ -245,12 +293,6 @@ impl WorkstationVmManager {
     pub fn disk_layout(&self, name: &str) -> Result<WorkstationDiskLayout> {
         let root = self.system_store.workstation(name)?;
         Ok(WorkstationDiskLayout::from_root(root))
-    }
-
-    /// Return a repository promotion coordinator bound to `name`.
-    pub fn repo_promotion(&self, name: &str) -> Result<WorkstationRepoPromotion> {
-        validate_store_segment("workstation name", name)?;
-        WorkstationRepoPromotion::new(self.system_store.clone(), name)
     }
 
     /// Inspect current status, storage usage, live endpoint, and snapshots for `name`.
@@ -316,8 +358,9 @@ impl WorkstationVmManager {
             endpoint_dir,
             socket,
             disk_dir: layout.disk_dir,
-            disk_logical_bytes: usage.logical_bytes,
-            disk_allocated_bytes: usage.allocated_bytes,
+            disk_image_logical_bytes: usage.disk_image_logical_bytes,
+            disk_image_allocated_bytes: usage.disk_image_allocated_bytes,
+            personal_data_bytes: usage.personal_data_bytes,
             personal_file_count: usage.personal_file_count,
             host_projection_enabled,
             host_projection_mount,
@@ -367,15 +410,42 @@ impl WorkstationVmManager {
         let lock = layout.try_acquire_lock()?;
         layout.ensure_provisioned(config.disk_size_bytes)?;
 
+        let (handle, projection, ap_endpoint) = self.start_live_layers(&config, &layout).await?;
+
+        Ok(RunningWorkstationVm {
+            manager: self.clone(),
+            config,
+            layout,
+            handle: Some(handle),
+            projection,
+            ap_endpoint: Some(ap_endpoint),
+            _lock: lock,
+        })
+    }
+
+    async fn start_live_layers(
+        &self,
+        config: &WorkstationBootConfig,
+        layout: &WorkstationDiskLayout,
+    ) -> Result<(
+        VmInstanceHandle,
+        Option<GuardedHostProjection>,
+        WorkstationApEndpoint,
+    )> {
         let endpoint_dir =
             resolve_runtime_endpoint_dir(&config.name, config.runtime_dir.as_deref())?;
         let endpoint_paths = HostEndpointPaths::from_endpoint_dir(&endpoint_dir)?;
         endpoint_paths.prepare_private_root()?;
 
+        let bridge_mode = self.substrate.projection_bridge_mode();
         let projection = match &config.host_projection {
             Some(proj_cfg) => {
                 let proj_sock = endpoint_dir.join(PROJECTION_SOCKET_FILE);
-                Some(GuardedHostProjection::start(proj_cfg, proj_sock)?)
+                Some(GuardedHostProjection::start(
+                    proj_cfg,
+                    proj_sock,
+                    bridge_mode,
+                )?)
             }
             None => None,
         };
@@ -384,6 +454,7 @@ impl WorkstationVmManager {
         let launch_spec = VmLaunchSpec {
             workstation_name: config.name.clone(),
             vm_id: vm_id.clone(),
+            runtime_dir: endpoint_dir.clone(),
             disk_image_path: layout.image_path.clone(),
             personal_data_dir: layout.data_dir.clone(),
             projection_ap_socket: projection.as_ref().map(|p| p.socket_path().to_path_buf()),
@@ -402,14 +473,30 @@ impl WorkstationVmManager {
             }
         };
 
+        let ws_state_store = SystemStorePaths::from_root(&layout.root.join("alan-state"))?;
+        let boot_override = match config.build_host_boot_config() {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                let _ = self.substrate.stop(&handle).await;
+                if let Some(proj) = projection {
+                    proj.revoke_and_stop().await;
+                }
+                return Err(err);
+            }
+        };
+
         let ap_endpoint = match WorkstationApEndpoint::start(
             endpoint_paths,
+            ws_state_store,
             &config.name,
             handle.backend,
             &handle.vm_id,
             &layout.personal_dir,
             projection.as_ref(),
-        ) {
+            boot_override,
+        )
+        .await
+        {
             Ok(endpoint) => endpoint,
             Err(err) => {
                 let _ = self.substrate.stop(&handle).await;
@@ -445,15 +532,7 @@ impl WorkstationVmManager {
             return Err(err);
         }
 
-        Ok(RunningWorkstationVm {
-            manager: self.clone(),
-            config,
-            layout,
-            handle: Some(handle),
-            projection,
-            ap_endpoint: Some(ap_endpoint),
-            _lock: lock,
-        })
+        Ok((handle, projection, ap_endpoint))
     }
 
     /// Request graceful shutdown of a running Local VM Workstation supervisor process.
@@ -570,8 +649,8 @@ impl WorkstationVmManager {
     }
 }
 
-/// Active handle owning a booted Local Persistent VM Workstation, its `aP` attachment
-/// endpoint, its optional Host-side Secret Guard read-only projection, and its lock.
+/// Active handle owning a booted Local Persistent VM Workstation, its real [`crate::AlanOsHost`]
+/// `aP` attachment endpoint, its optional Host-side Secret Guard read-only projection, and its lock.
 pub struct RunningWorkstationVm {
     manager: WorkstationVmManager,
     config: WorkstationBootConfig,
@@ -608,6 +687,20 @@ impl RunningWorkstationVm {
             .map(GuardedHostProjection::socket_path)
     }
 
+    #[cfg(test)]
+    pub(crate) fn root_pid(&self) -> Option<alan_kernel::Pid> {
+        self.ap_endpoint
+            .as_ref()
+            .map(WorkstationApEndpoint::root_pid)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn host_mount_service(&self) -> Option<Arc<alan_service_manager::HostMountService>> {
+        self.ap_endpoint
+            .as_ref()
+            .map(WorkstationApEndpoint::host_mount_service)
+    }
+
     /// Live status snapshot for this running Workstation.
     pub fn status(&self) -> Result<WorkstationStatus> {
         self.manager.status(&self.config.name)
@@ -628,7 +721,8 @@ impl RunningWorkstationVm {
         self.manager.substrate.exec(handle, command).await
     }
 
-    /// Quiesce the running VM and take an atomic CoW snapshot of its private persistent disk.
+    /// Quiesce both `/mnt/personal` `aP` writes and the guest VM, then take an atomic CoW
+    /// snapshot of the private persistent disk volume.
     pub async fn snapshot(
         &self,
         snapshot_id: &str,
@@ -639,6 +733,12 @@ impl RunningWorkstationVm {
             .handle
             .as_ref()
             .context("workstation VM is not running")?;
+        let ap_endpoint = self
+            .ap_endpoint
+            .as_ref()
+            .context("workstation aP endpoint is not running")?;
+        // Drain all active `/mnt/personal` aP writes and block new mutations while cloning.
+        let _personal_quiesce_guard = ap_endpoint.quiesce_personal().await;
         self.manager.substrate.quiesce(handle).await?;
         let record = self.layout.create_snapshot(snapshot_id, note)?;
         update_last_snapshot(&self.layout.root, Some(record.id.clone()))?;
@@ -646,7 +746,7 @@ impl RunningWorkstationVm {
     }
 
     /// Cleanly stop the VM, atomically roll back the private disk to `snapshot_id`, and reboot
-    /// the VM + unified `aP` surface onto the restored snapshot state.
+    /// the VM + unified `AlanOsHost` `aP` surface onto the restored snapshot state.
     pub async fn rollback(&mut self, snapshot_id: &str) -> Result<WorkstationStatus> {
         validate_store_segment("snapshot id", snapshot_id)?;
         self.teardown_live_layers().await?;
@@ -654,88 +754,25 @@ impl RunningWorkstationVm {
         self.layout.rollback_to_snapshot(snapshot_id)?;
         update_last_snapshot(&self.layout.root, Some(snapshot_id.to_string()))?;
 
-        // Re-start projection, VM substrate, and unified aP attachment endpoint on the restored disk.
-        let endpoint_dir =
-            resolve_runtime_endpoint_dir(&self.config.name, self.config.runtime_dir.as_deref())?;
-        let endpoint_paths = HostEndpointPaths::from_endpoint_dir(&endpoint_dir)?;
-        endpoint_paths.prepare_private_root()?;
-
-        let projection = match &self.config.host_projection {
-            Some(proj_cfg) => {
-                let proj_sock = endpoint_dir.join(PROJECTION_SOCKET_FILE);
-                Some(GuardedHostProjection::start(proj_cfg, proj_sock)?)
-            }
-            None => None,
-        };
-        let vm_id = default_vm_id(&self.config.name);
-        let launch_spec = VmLaunchSpec {
-            workstation_name: self.config.name.clone(),
-            vm_id: vm_id.clone(),
-            disk_image_path: self.layout.image_path.clone(),
-            personal_data_dir: self.layout.data_dir.clone(),
-            projection_ap_socket: projection.as_ref().map(|p| p.socket_path().to_path_buf()),
-            cpus: self.config.cpus,
-            memory_mib: self.config.memory_mib,
-            network_enabled: self.config.network_enabled,
-        };
-        let handle = match self.manager.substrate.start(&launch_spec).await {
-            Ok(handle) => handle,
-            Err(err) => {
-                if let Some(proj) = projection {
-                    proj.revoke_and_stop().await;
-                }
-                return Err(err);
-            }
-        };
-        let ap_endpoint = match WorkstationApEndpoint::start(
-            endpoint_paths,
-            &self.config.name,
-            handle.backend,
-            &handle.vm_id,
-            &self.layout.personal_dir,
-            projection.as_ref(),
-        ) {
-            Ok(ep) => ep,
-            Err(err) => {
-                let _ = self.manager.substrate.stop(&handle).await;
-                if let Some(proj) = projection {
-                    proj.revoke_and_stop().await;
-                }
-                return Err(err);
-            }
-        };
-
-        let persisted = PersistedWorkstationState {
-            name: self.config.name.clone(),
-            disk_size_bytes: self.config.disk_size_bytes,
-            cpus: self.config.cpus,
-            memory_mib: self.config.memory_mib,
-            network_enabled: self.config.network_enabled,
-            vm_id,
-            backend: handle.backend,
-            boot_id: Some(ap_endpoint.status().boot_id),
-            host_pid: Some(ap_endpoint.status().pid),
-            endpoint_dir: Some(ap_endpoint.paths().root.clone()),
-            host_projection_root: projection.as_ref().map(|p| p.host_root().to_path_buf()),
-            host_projection_mount: projection.as_ref().map(|p| p.mount_point().to_string()),
-            last_snapshot: Some(snapshot_id.to_string()),
-            updated_at_ms: disk::now_ms(),
-        };
-        write_persisted_state(&self.layout.root, &persisted)?;
-
+        let (handle, projection, ap_endpoint) = self
+            .manager
+            .start_live_layers(&self.config, &self.layout)
+            .await?;
         self.handle = Some(handle);
         self.projection = projection;
         self.ap_endpoint = Some(ap_endpoint);
         self.status()
     }
 
-    /// Gracefully stop the VM, revoke any Host projection, tear down the `aP` endpoint,
+    /// Gracefully stop the VM, revoke any Host projection, tear down the `AlanOsHost` endpoint,
     /// mark the Workstation stopped, and release the exclusive lock.
     pub async fn stop(mut self) -> Result<WorkstationStatus> {
         self.teardown_live_layers().await?;
         clear_live_state(&self.layout.root)?;
-        drop(self._lock);
-        self.manager.status(&self.config.name)
+        let name = self.config.name.clone();
+        let manager = self.manager.clone();
+        drop(self);
+        manager.status(&name)
     }
 
     async fn teardown_live_layers(&mut self) -> Result<()> {
@@ -749,6 +786,19 @@ impl RunningWorkstationVm {
             self.manager.substrate.stop(&handle).await?;
         }
         Ok(())
+    }
+}
+
+impl Drop for RunningWorkstationVm {
+    fn drop(&mut self) {
+        // Ensure dropping a live handle without calling `.stop().await` never leaks the VM,
+        // projection, aP socket, or stale running state in `state.json`.
+        drop(self.ap_endpoint.take());
+        drop(self.projection.take());
+        if let Some(handle) = self.handle.take() {
+            self.manager.substrate.stop_sync_on_drop(&handle);
+        }
+        let _ = clear_live_state(&self.layout.root);
     }
 }
 

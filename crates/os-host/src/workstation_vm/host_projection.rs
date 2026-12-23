@@ -1,21 +1,23 @@
 //! Optional Host-side Two-Layer Secret Guard read-only projection for Local VM Workstations.
 //!
-//! Reuses `HostDirFs` + `HostDirPolicy` (PR #1531) and serves the strictly read-only
-//! filtered host tree over a private `aP` Unix socket (bridged into the VM via
-//! `apple/container --publish-socket` or Linux KVM `AF_VSOCK`) as well as into the
-//! Workstation's unified `aP` namespace at `/mnt/workstation`.
+//! Reuses `HostDirFs` + `HostDirPolicy` (PR #1531) and bridges the strictly read-only
+//! filtered host tree into the VM over `aP`/`vsock` in the exact direction required by
+//! each virtualization substrate (`HostListen` for Linux KVM `libkrun` `AF_VSOCK` port 9100;
+//! `HostConnect` for macOS `apple/container --publish-socket`), while also projecting the
+//! same `HostDirFs` into the Workstation's unified `AlanOsHost` `aP` namespace.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use alan_agent_engine::tools::{PROTECTED_SUBPATHS, SandboxSpec};
-use alan_ap::{InProcessTransport, export_file_server};
+use alan_ap::{FileServer, InProcessTransport, export_file_server};
 use alan_hostfs::{HostDirAccess, HostDirFs, HostDirPolicy};
 use alan_kernel::{Access, LiveNamespace, MountFs, Namespace};
 use anyhow::{Context, Result, ensure};
-use tokio::io::BufReader;
-use tokio::net::UnixListener;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -25,6 +27,18 @@ use crate::local::peer_uid;
 
 /// Canonical mount point inside the Workstation namespace for the guarded read-only host projection.
 pub const DEFAULT_HOST_PROJECTION_MOUNT: &str = "/mnt/workstation";
+
+/// Transport direction used to connect the Host-side Secret Guard `aP` projection to the guest VM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectionBridgeMode {
+    /// Host binds a private `0o600` `UnixListener` at `socket_path` and accepts same-UID connections
+    /// (used by Linux KVM `libkrun` `krun_add_vsock_port(9100, host_sock)` and local socket tests).
+    HostListen,
+    /// Hypervisor (`apple/container --publish-socket <host_sock>:/run/alan/ap.sock`) creates the
+    /// host proxy socket forwarding to a guest listener; Host connects out once the guest listener
+    /// emits its first `aP` frame (ADR-0067 `cow_workspaces/guest.rs::connect_guest` direction).
+    HostConnect,
+}
 
 /// Configuration for the optional strictly read-only Secret-Guard-filtered host projection.
 ///
@@ -64,10 +78,11 @@ impl HostProjectionConfig {
 }
 
 /// Live Host-side read-only Secret-Guard-filtered projection serving both the VM `aP`/`vsock`
-/// bridge socket and the Workstation's unified `aP` namespace.
+/// bridge and the Workstation's unified `AlanOsHost` namespace.
 pub struct GuardedHostProjection {
     host_root: PathBuf,
     mount_point: String,
+    mode: ProjectionBridgeMode,
     tree: Arc<HostDirFs>,
     namespace: LiveNamespace,
     socket_path: PathBuf,
@@ -77,8 +92,12 @@ pub struct GuardedHostProjection {
 
 impl GuardedHostProjection {
     /// Validate `config` against Layer 1 structural exclusions, construct the strictly read-only
-    /// `HostDirFs` + `HostDirPolicy`, and bind a private `0o600` `aP` Unix socket at `socket_path`.
-    pub fn start(config: &HostProjectionConfig, socket_path: PathBuf) -> Result<Self> {
+    /// `HostDirFs` + `HostDirPolicy`, and start the `aP` bridge in `mode` at `socket_path`.
+    pub fn start(
+        config: &HostProjectionConfig,
+        socket_path: PathBuf,
+        mode: ProjectionBridgeMode,
+    ) -> Result<Self> {
         validate_mount_point(&config.mount_point)?;
         let denylist = config
             .read_denylist_override
@@ -121,53 +140,30 @@ impl GuardedHostProjection {
         );
 
         remove_stale_owned_file(&socket_path)?;
-        let listener = UnixListener::bind(&socket_path).with_context(|| {
-            format!(
-                "bind workstation host projection aP socket {}",
-                socket_path.display()
-            )
-        })?;
-        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let serve_ns = namespace.clone();
-        let server_task = tokio::spawn(async move {
-            let mut active = tokio::task::JoinSet::new();
-            loop {
-                tokio::select! {
-                    changed = shutdown_rx.changed() => {
-                        if changed.is_err() || *shutdown_rx.borrow() {
-                            break;
-                        }
-                    }
-                    accepted = listener.accept() => {
-                        let Ok((stream, _)) = accepted else {
-                            break;
-                        };
-                        match peer_uid(&stream) {
-                            Ok(uid) if uid == current_uid() => {}
-                            _ => {
-                                tracing::warn!("rejected foreign-uid workstation projection connection");
-                                continue;
-                            }
-                        }
-                        let mount_fs = Arc::new(MountFs::from_live_namespace(serve_ns.clone()));
-                        active.spawn(async move {
-                            let (read, write) = stream.into_split();
-                            let _ = export_file_server(mount_fs.clone(), BufReader::new(read), write).await;
-                            mount_fs.clunk_all().await;
-                        });
-                    }
-                    _ = active.join_next(), if !active.is_empty() => {}
-                }
+        let server_task = match mode {
+            ProjectionBridgeMode::HostListen => {
+                let listener = UnixListener::bind(&socket_path).with_context(|| {
+                    format!(
+                        "bind workstation host projection aP socket {}",
+                        socket_path.display()
+                    )
+                })?;
+                std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
+                spawn_host_listen_bridge(listener, namespace.clone(), shutdown_rx)
             }
-            active.abort_all();
-            while active.join_next().await.is_some() {}
-        });
+            ProjectionBridgeMode::HostConnect => {
+                // Leave `socket_path` unbound so `apple/container --publish-socket` binds the
+                // host proxy socket cleanly, then connect out once the guest listener is ready.
+                spawn_host_connect_bridge(socket_path.clone(), namespace.clone(), shutdown_rx)
+            }
+        };
 
         Ok(Self {
             host_root: canonical_root,
             mount_point: config.mount_point.clone(),
+            mode,
             tree,
             namespace,
             socket_path,
@@ -181,22 +177,27 @@ impl GuardedHostProjection {
         &self.mount_point
     }
 
+    /// Bridge direction used for this projection (`HostListen` or `HostConnect`).
+    pub fn bridge_mode(&self) -> ProjectionBridgeMode {
+        self.mode
+    }
+
     /// Canonical Host root directory retained internally by the Host adapter.
     pub fn host_root(&self) -> &Path {
         &self.host_root
     }
 
-    /// Private `0o600` `aP` Unix socket path bridged into the VM over `vsock`/`--publish-socket`.
+    /// Private `aP` Unix socket path bridged into the VM over `vsock` / `--publish-socket`.
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
 
-    /// Read-only `aP` transport backed by the live Secret-Guard-enforced `HostDirFs`.
-    pub fn file_tree(&self) -> InProcessTransport {
-        InProcessTransport::new(self.tree.clone())
+    /// Read-only `FileServer` backed by the live Secret-Guard-enforced `HostDirFs`.
+    pub fn file_server(&self) -> Arc<dyn FileServer> {
+        self.tree.clone()
     }
 
-    /// Immediately revoke the underlying `HostDirFs` and shut down the VM projection socket.
+    /// Immediately revoke the underlying `HostDirFs` and shut down the VM projection bridge.
     ///
     /// Any open fids or retained connections immediately fail closed with `ErrorCode::NoAccess`.
     pub async fn revoke_and_stop(mut self) {
@@ -206,7 +207,9 @@ impl GuardedHostProjection {
         if let Some(task) = self.server_task.take() {
             let _ = task.await;
         }
-        remove_owned_file(&self.socket_path);
+        if self.mode == ProjectionBridgeMode::HostListen {
+            remove_owned_file(&self.socket_path);
+        }
     }
 }
 
@@ -218,8 +221,100 @@ impl Drop for GuardedHostProjection {
         if let Some(task) = self.server_task.take() {
             task.abort();
         }
-        remove_owned_file(&self.socket_path);
+        if self.mode == ProjectionBridgeMode::HostListen {
+            remove_owned_file(&self.socket_path);
+        }
     }
+}
+
+fn spawn_host_listen_bridge(
+    listener: UnixListener,
+    serve_ns: LiveNamespace,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut active = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        break;
+                    };
+                    match peer_uid(&stream) {
+                        Ok(uid) if uid == current_uid() => {}
+                        _ => {
+                            tracing::warn!("rejected foreign-uid workstation projection connection");
+                            continue;
+                        }
+                    }
+                    let mount_fs = Arc::new(MountFs::from_live_namespace(serve_ns.clone()));
+                    active.spawn(async move {
+                        let (read, write) = stream.into_split();
+                        let _ = export_file_server(mount_fs.clone(), BufReader::new(read), write).await;
+                        mount_fs.clunk_all().await;
+                    });
+                }
+                _ = active.join_next(), if !active.is_empty() => {}
+            }
+        }
+        active.abort_all();
+        while active.join_next().await.is_some() {}
+    })
+}
+
+fn spawn_host_connect_bridge(
+    socket_path: PathBuf,
+    serve_ns: LiveNamespace,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        // Mirror ADR-0067 `cow_workspaces/guest.rs::connect_guest`: wait until the hypervisor
+        // creates the proxy socket and the guest listener sends its first aP request byte.
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+            let Ok(stream) = UnixStream::connect(&socket_path).await else {
+                continue;
+            };
+            let (read, write) = stream.into_split();
+            let mut reader = BufReader::new(read);
+            let ready = tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                    false
+                }
+                buf = reader.fill_buf() => matches!(buf, Ok(bytes) if !bytes.is_empty()),
+            };
+            if !ready {
+                continue;
+            }
+            let mount_fs = Arc::new(MountFs::from_live_namespace(serve_ns.clone()));
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        mount_fs.clunk_all().await;
+                        break;
+                    }
+                }
+                _ = export_file_server(mount_fs.clone(), reader, write) => {
+                    mount_fs.clunk_all().await;
+                }
+            }
+        }
+    })
 }
 
 fn validate_mount_point(mount_point: &str) -> Result<()> {

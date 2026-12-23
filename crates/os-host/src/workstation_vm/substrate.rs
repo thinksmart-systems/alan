@@ -1,22 +1,33 @@
 //! Generalized persistent VM substrate reusing ADR-0067's `apple/container` (macOS
 //! Apple Silicon) and `libkrun` / Linux KVM virtualization backends.
 //!
-//! Fails closed when no qualified hypervisor backend is available — never silently
-//! downgrades a Local VM Workstation to unsandboxed Host-native execution.
+//! Fails closed when no qualified hypervisor backend, daemon, or guest runtime is
+//! available — never silently downgrades a Local VM Workstation to unsandboxed Host
+//! execution and never reports a VM started before confirming live guest readiness.
 
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
+use super::host_projection::ProjectionBridgeMode;
+
 #[cfg(target_os = "macos")]
 const APPLE_CONTAINER_CODESIGN_REQ: &str = r#"-R=anchor apple generic and identifier "com.apple.container.cli" and certificate leaf[subject.OU] = "UPBK2H6LZM""#;
 #[cfg(target_os = "macos")]
-const DEFAULT_WORKSTATION_IMAGE: &str = "docker.io/library/debian@sha256:40b107342c492c836922c693a23a4887e85549529400083447926c405766176d";
+const DEFAULT_WORKSTATION_IMAGE: &str = "docker.io/library/rust@sha256:3c38f3f82c2f3d73da3b38e18d279393a04cb43ddded0e35088a8c3324d40900";
+#[cfg(target_os = "linux")]
+const GUEST_BOOT_TIMEOUT: Duration = Duration::from_secs(20);
+#[cfg(target_os = "linux")]
+const GUEST_READY_MARKER: &str = "alan-workstation-ready";
 
 /// Virtualization backend kind driving a Local Persistent VM Workstation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,9 +35,10 @@ const DEFAULT_WORKSTATION_IMAGE: &str = "docker.io/library/debian@sha256:40b1073
 pub enum VmBackendKind {
     /// macOS Apple Silicon `apple/container` (`Virtualization.framework` + VirtioFS + vsock).
     AppleContainer,
-    /// Linux KVM `libkrun` rootless microVM (`AF_VSOCK` + VirtioFS).
+    /// Linux KVM `libkrun` rootless microVM (`AF_VSOCK` + VirtioFS + sparse block disk).
     LibkrunKvm,
     /// Deterministic local test substrate operating strictly inside the managed VM private disk.
+    #[cfg(any(test, feature = "test-utils"))]
     Simulated,
     /// No qualified local VM substrate is present on this machine.
     Unavailable,
@@ -38,6 +50,7 @@ impl VmBackendKind {
         match self {
             Self::AppleContainer => "apple_container",
             Self::LibkrunKvm => "libkrun_kvm",
+            #[cfg(any(test, feature = "test-utils"))]
             Self::Simulated => "simulated",
             Self::Unavailable => "unavailable",
         }
@@ -57,6 +70,7 @@ pub struct VmBackendProbe {
 pub struct VmLaunchSpec {
     pub workstation_name: String,
     pub vm_id: String,
+    pub runtime_dir: PathBuf,
     pub disk_image_path: PathBuf,
     pub personal_data_dir: PathBuf,
     pub projection_ap_socket: Option<PathBuf>,
@@ -86,10 +100,16 @@ pub struct VmExecOutput {
 /// Persistent VM backend contract generalizing ADR-0067's microVM substrates.
 #[async_trait]
 pub trait VmSubstrate: Send + Sync {
-    /// Probe whether the substrate is qualified and available on this Host.
+    /// Probe whether the substrate, daemon, and guest image/rootfs are qualified and available.
     fn probe(&self) -> VmBackendProbe;
 
-    /// Boot or resume the persistent VM attached to the dual-volume paths in `spec`.
+    /// Socket direction expected by this substrate for the optional Host Secret Guard projection.
+    fn projection_bridge_mode(&self) -> ProjectionBridgeMode {
+        ProjectionBridgeMode::HostListen
+    }
+
+    /// Boot or resume the persistent VM attached to the dual-volume paths in `spec` and confirm
+    /// live guest readiness before returning.
     async fn start(&self, spec: &VmLaunchSpec) -> Result<VmInstanceHandle>;
 
     /// Execute a command inside the running VM's private persistent space.
@@ -100,6 +120,10 @@ pub trait VmSubstrate: Send + Sync {
 
     /// Gracefully stop the running persistent VM while keeping its private disk intact.
     async fn stop(&self, handle: &VmInstanceHandle) -> Result<()>;
+
+    /// Best-effort synchronous stop invoked by [`super::RunningWorkstationVm`]'s `Drop` guard
+    /// if dropped without awaiting `.stop()`.
+    fn stop_sync_on_drop(&self, handle: &VmInstanceHandle);
 
     /// Remove any hypervisor container/VM registration for `vm_id` during reset.
     async fn delete(&self, vm_id: &str) -> Result<()>;
@@ -137,10 +161,23 @@ impl AppleContainerSubstrate {
         }
     }
 
-    /// Override the guest OCI image reference used for the Workstation VM.
+    /// Override the pinned guest OCI image reference used for the Workstation VM.
     pub fn with_image(mut self, image: impl Into<String>) -> Self {
         self.image_override = Some(image.into());
         self
+    }
+
+    fn selected_image(&self) -> &str {
+        self.image_override.as_deref().unwrap_or({
+            #[cfg(target_os = "macos")]
+            {
+                DEFAULT_WORKSTATION_IMAGE
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                "unavailable"
+            }
+        })
     }
 
     #[cfg(target_os = "macos")]
@@ -171,16 +208,53 @@ impl AppleContainerSubstrate {
     fn resolve_verified_cli() -> Result<PathBuf> {
         bail!("AppleContainerSubstrate is only supported on Apple Silicon macOS")
     }
+
+    #[cfg(target_os = "macos")]
+    fn verify_runtime_and_image(&self, cli: &Path) -> Result<()> {
+        let daemon = std::process::Command::new(cli)
+            .env_clear()
+            .current_dir("/")
+            .args(["ls"])
+            .output()
+            .context("probe Apple container runtime daemon")?;
+        ensure!(
+            daemon.status.success(),
+            "Apple `container` service is not running (run `container system start`)"
+        );
+        let image = self.selected_image();
+        let inspect = std::process::Command::new(cli)
+            .env_clear()
+            .current_dir("/")
+            .args(["image", "inspect", image])
+            .output()
+            .context("inspect cached Apple container guest image")?;
+        ensure!(
+            inspect.status.success(),
+            "Local VM Workstation requires cached Apple container image {image}"
+        );
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn verify_runtime_and_image(&self, _cli: &Path) -> Result<()> {
+        bail!("AppleContainerSubstrate is only supported on Apple Silicon macOS")
+    }
 }
 
 #[async_trait]
 impl VmSubstrate for AppleContainerSubstrate {
     fn probe(&self) -> VmBackendProbe {
-        match Self::resolve_verified_cli() {
+        match Self::resolve_verified_cli().and_then(|cli| {
+            self.verify_runtime_and_image(&cli)?;
+            Ok(cli)
+        }) {
             Ok(cli) => VmBackendProbe {
                 backend: VmBackendKind::AppleContainer,
                 available: true,
-                detail: format!("verified Apple container CLI at {}", cli.display()),
+                detail: format!(
+                    "verified Apple container CLI at {} with cached guest image",
+                    cli.display()
+                ),
             },
             Err(err) => VmBackendProbe {
                 backend: VmBackendKind::AppleContainer,
@@ -190,33 +264,33 @@ impl VmSubstrate for AppleContainerSubstrate {
         }
     }
 
+    fn projection_bridge_mode(&self) -> ProjectionBridgeMode {
+        // `apple/container --publish-socket <host>:<guest>` binds the host proxy socket
+        // forwarding to the guest listener (`/run/alan/ap.sock`), so Host connects out.
+        ProjectionBridgeMode::HostConnect
+    }
+
     async fn start(&self, spec: &VmLaunchSpec) -> Result<VmInstanceHandle> {
+        use std::os::unix::fs::PermissionsExt;
+
         let cli = Self::resolve_verified_cli()?;
+        self.verify_runtime_and_image(&cli)?;
+
         let data_dir = spec
             .personal_data_dir
             .to_str()
             .context("invalid workstation personal data path")?;
-        let disk_parent = spec
+        let image_dir = spec
             .disk_image_path
             .parent()
             .and_then(Path::to_str)
             .context("invalid workstation disk image directory")?;
         ensure!(
-            !data_dir.contains([':', ',']) && !disk_parent.contains([':', ',']),
+            !data_dir.contains([':', ',']) && !image_dir.contains([':', ',']),
             "unsupported colon or comma in workstation volume path"
         );
 
-        let image = self.image_override.as_deref().unwrap_or({
-            #[cfg(target_os = "macos")]
-            {
-                DEFAULT_WORKSTATION_IMAGE
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                "unavailable"
-            }
-        });
-
+        let image = self.selected_image();
         let apple = || {
             let mut cmd = Command::new(&cli);
             cmd.env_clear()
@@ -226,7 +300,6 @@ impl VmSubstrate for AppleContainerSubstrate {
             cmd
         };
 
-        // Recreate container config cleanly on boot while preserving the persistent private disk volume.
         let _ = apple()
             .args(["delete", "--force", &spec.vm_id])
             .output()
@@ -238,24 +311,52 @@ impl VmSubstrate for AppleContainerSubstrate {
             .args(["--cpus", &spec.cpus.to_string()])
             .args(["--memory", &format!("{}M", spec.memory_mib)])
             .args(["--volume", &format!("{data_dir}:/personal")])
-            .args(["--volume", &format!("{disk_parent}:/var/lib/alan-disk")])
+            .args(["--volume", &format!("{image_dir}:/var/lib/alan-disk")])
             .args(["--workdir", "/personal"]);
         if !spec.network_enabled {
             create.args(["--network", "none", "--no-dns"]);
         }
+
         if let Some(ap_sock) = &spec.projection_ap_socket {
-            create.arg("--publish-socket").arg(format!(
-                "{}:/run/alan/projection.ap.sock",
-                ap_sock.display()
-            ));
+            let helper_bytes = crate::cow_workspaces::embedded_guest_mount_helper();
+            ensure!(
+                !helper_bytes.is_empty(),
+                "Local VM Workstation host projection on Apple container requires a Host built with ALAN_GUEST_MOUNT"
+            );
+            let helper_dir = spec.runtime_dir.join("guest-bin");
+            std::fs::create_dir_all(&helper_dir)?;
+            std::fs::set_permissions(&helper_dir, std::fs::Permissions::from_mode(0o700))?;
+            let helper_bin = helper_dir.join("mount");
+            std::fs::write(&helper_bin, helper_bytes)?;
+            std::fs::set_permissions(&helper_bin, std::fs::Permissions::from_mode(0o555))?;
+            // `alan-guest-mount` mounts Guest FUSE then immediately drops ALL capabilities
+            // and sets NoNewPrivs before execing the idle workstation loop (ADR-0067).
+            create
+                .args(["--cap-add", "CAP_SYS_ADMIN", "--mount"])
+                .arg(format!(
+                    "type=bind,source={},target=/opt/alan,readonly",
+                    helper_dir.display()
+                ))
+                .arg("--publish-socket")
+                .arg(format!("{}:/run/alan/ap.sock", ap_sock.display()))
+                .args([
+                    "--entrypoint",
+                    "/opt/alan/mount",
+                    image,
+                    "while true; do sleep 3600; done",
+                ]);
+        } else {
+            create.args([
+                "--cap-drop",
+                "ALL",
+                "--entrypoint",
+                "/bin/sh",
+                image,
+                "-c",
+                "while true; do sleep 3600; done",
+            ]);
         }
-        create.args([
-            "--entrypoint",
-            "/bin/sh",
-            image,
-            "-c",
-            "while true; do sleep 3600; done",
-        ]);
+
         let created = create
             .output()
             .await
@@ -271,18 +372,31 @@ impl VmSubstrate for AppleContainerSubstrate {
             .output()
             .await
             .context("start Apple container Workstation VM")?;
-        ensure!(
-            started.status.success(),
-            "Apple container VM start failed: {}",
-            String::from_utf8_lossy(&started.stderr).trim()
-        );
+        if !started.status.success() {
+            let _ = apple()
+                .args(["delete", "--force", &spec.vm_id])
+                .output()
+                .await;
+            bail!(
+                "Apple container VM start failed: {}",
+                String::from_utf8_lossy(&started.stderr).trim()
+            );
+        }
 
-        Ok(VmInstanceHandle {
+        // Confirm live guest execution before reporting the VM booted.
+        let handle = VmInstanceHandle {
             backend: VmBackendKind::AppleContainer,
             vm_id: spec.vm_id.clone(),
             pid: None,
             detail: format!("apple/container persistent VM `{}`", spec.vm_id),
-        })
+        };
+        let verify = self.exec(&handle, "test -d /personal").await;
+        if !matches!(verify, Ok(ref out) if out.exit_code == 0) {
+            let _ = self.stop(&handle).await;
+            let _ = self.delete(&spec.vm_id).await;
+            bail!("Apple container VM started but failed guest readiness verification");
+        }
+        Ok(handle)
     }
 
     async fn exec(&self, handle: &VmInstanceHandle, command: &str) -> Result<VmExecOutput> {
@@ -302,7 +416,12 @@ impl VmSubstrate for AppleContainerSubstrate {
     }
 
     async fn quiesce(&self, handle: &VmInstanceHandle) -> Result<()> {
-        let _ = self.exec(handle, "sync").await?;
+        let out = self.exec(handle, "sync").await?;
+        ensure!(
+            out.exit_code == 0,
+            "Apple container guest quiesce failed (exit={})",
+            out.exit_code
+        );
         Ok(())
     }
 
@@ -323,6 +442,16 @@ impl VmSubstrate for AppleContainerSubstrate {
         Ok(())
     }
 
+    fn stop_sync_on_drop(&self, handle: &VmInstanceHandle) {
+        if let Ok(cli) = Self::resolve_verified_cli() {
+            let _ = std::process::Command::new(cli)
+                .env_clear()
+                .current_dir("/")
+                .args(["stop", &handle.vm_id])
+                .output();
+        }
+    }
+
     async fn delete(&self, vm_id: &str) -> Result<()> {
         let Ok(cli) = Self::resolve_verified_cli() else {
             return Ok(());
@@ -337,10 +466,26 @@ impl VmSubstrate for AppleContainerSubstrate {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct LiveLibkrunSession {
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
+}
+
 /// Linux KVM / `libkrun` persistent Workstation VM backend (ADR-0067 / ADR-0073).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct LibkrunKvmSubstrate {
-    children: Arc<tokio::sync::Mutex<std::collections::HashMap<String, tokio::process::Child>>>,
+    #[cfg(target_os = "linux")]
+    sessions: Arc<tokio::sync::Mutex<HashMap<String, LiveLibkrunSession>>>,
+    #[cfg(not(target_os = "linux"))]
+    _phantom: (),
+}
+
+impl std::fmt::Debug for LibkrunKvmSubstrate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LibkrunKvmSubstrate").finish()
+    }
 }
 
 impl LibkrunKvmSubstrate {
@@ -352,6 +497,12 @@ impl LibkrunKvmSubstrate {
     #[cfg(target_os = "linux")]
     fn check_prerequisites() -> Result<()> {
         use std::os::unix::fs::MetadataExt;
+
+        ensure!(
+            !crate::cow_workspaces::embedded_guest_busybox().is_empty()
+                && !crate::cow_workspaces::embedded_guest_mount_helper().is_empty(),
+            "Local VM Workstation on Linux requires a Host built with static Linux BusyBox (ALAN_GUEST_BUSYBOX) and alan-guest-mount (ALAN_GUEST_MOUNT)"
+        );
         std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -364,6 +515,10 @@ impl LibkrunKvmSubstrate {
         ensure!(
             Path::new("/usr/bin/unshare").is_file(),
             "Local VM Workstation requires /usr/bin/unshare"
+        );
+        ensure!(
+            Path::new("/usr/bin/python3").is_file(),
+            "Local VM Workstation requires /usr/bin/python3"
         );
         let has_libkrun = [
             "/usr/lib/libkrun.so.1",
@@ -394,7 +549,8 @@ impl VmSubstrate for LibkrunKvmSubstrate {
             Ok(()) => VmBackendProbe {
                 backend: VmBackendKind::LibkrunKvm,
                 available: true,
-                detail: "accessible /dev/kvm + unprivileged userns + libkrun.so.1".to_string(),
+                detail: "accessible /dev/kvm + unprivileged userns + libkrun.so.1 + guest rootfs"
+                    .to_string(),
             },
             Err(err) => VmBackendProbe {
                 backend: VmBackendKind::LibkrunKvm,
@@ -404,8 +560,37 @@ impl VmSubstrate for LibkrunKvmSubstrate {
         }
     }
 
+    fn projection_bridge_mode(&self) -> ProjectionBridgeMode {
+        ProjectionBridgeMode::HostListen
+    }
+
+    #[cfg(target_os = "linux")]
     async fn start(&self, spec: &VmLaunchSpec) -> Result<VmInstanceHandle> {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::AsyncBufReadExt;
+
         Self::check_prerequisites()?;
+
+        let rootfs = spec.runtime_dir.join("kvm-rootfs");
+        if rootfs.exists() {
+            let _ = std::fs::remove_dir_all(&rootfs);
+        }
+        std::fs::create_dir_all(&rootfs)?;
+        for sub in ["bin", "dev", "proc", "sys", "tmp", "run", "etc", "personal"] {
+            std::fs::create_dir_all(rootfs.join(sub))?;
+        }
+        let busybox = rootfs.join("bin/busybox");
+        std::fs::write(&busybox, crate::cow_workspaces::embedded_guest_busybox())?;
+        std::fs::set_permissions(&busybox, std::fs::Permissions::from_mode(0o555))?;
+        let mount_bin = rootfs.join("mount");
+        std::fs::write(
+            &mount_bin,
+            crate::cow_workspaces::embedded_guest_mount_helper(),
+        )?;
+        std::fs::set_permissions(&mount_bin, std::fs::Permissions::from_mode(0o555))?;
+        std::fs::write(rootfs.join("boot.sh"), LIBKRUN_GUEST_BOOT_SH)?;
+        std::fs::write(rootfs.join("start"), LIBKRUN_GUEST_AGENT_LOOP_SH)?;
+
         let mut launch = Command::new("/usr/bin/unshare");
         launch.args(["--user", "--map-root-user", "--mount"]);
         if !spec.network_enabled {
@@ -418,23 +603,57 @@ impl VmSubstrate for LibkrunKvmSubstrate {
                 "-c",
                 LIBKRUN_PERSISTENT_BOOTSTRAP_PY,
             ])
+            .arg(&rootfs)
             .arg(&spec.personal_data_dir)
+            .arg(&spec.disk_image_path)
             .arg(spec.cpus.to_string())
             .arg(spec.memory_mib.to_string());
         if let Some(ap_sock) = &spec.projection_ap_socket {
             launch.arg(ap_sock);
         }
-        let child = launch
+
+        let mut child = launch
             .current_dir("/")
             .env_clear()
             .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .context("launch rootless libkrun persistent Workstation VM")?;
         let pid = child.id().context("missing libkrun VM process pid")?;
-        self.children.lock().await.insert(spec.vm_id.clone(), child);
+        let stdin = child.stdin.take().context("missing libkrun stdin")?;
+        let stdout = child.stdout.take().context("missing libkrun stdout")?;
+        let mut reader = tokio::io::BufReader::new(stdout);
+
+        // Confirm live guest execution before reporting `linux-kvm` running (container-execution-arena).
+        let mut ready_line = String::new();
+        let ready =
+            tokio::time::timeout(GUEST_BOOT_TIMEOUT, reader.read_line(&mut ready_line)).await;
+        match ready {
+            Ok(Ok(n)) if n > 0 && ready_line.trim() == GUEST_READY_MARKER => {}
+            _ => {
+                let _ = child.kill().await;
+                let out = child.wait_with_output().await.ok();
+                let stderr = out
+                    .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
+                    .unwrap_or_default();
+                bail!(
+                    "libkrun KVM guest failed readiness handshake (got {:?}, stderr: {})",
+                    ready_line.trim(),
+                    stderr
+                );
+            }
+        }
+
+        self.sessions.lock().await.insert(
+            spec.vm_id.clone(),
+            LiveLibkrunSession {
+                child,
+                stdin,
+                stdout: reader,
+            },
+        );
         Ok(VmInstanceHandle {
             backend: VmBackendKind::LibkrunKvm,
             vm_id: spec.vm_id.clone(),
@@ -446,34 +665,115 @@ impl VmSubstrate for LibkrunKvmSubstrate {
         })
     }
 
-    async fn exec(&self, handle: &VmInstanceHandle, _command: &str) -> Result<VmExecOutput> {
-        bail!(
-            "direct exec on libkrun VM `{}` requires guest vsock agent channel",
-            handle.vm_id
-        )
+    #[cfg(not(target_os = "linux"))]
+    async fn start(&self, _spec: &VmLaunchSpec) -> Result<VmInstanceHandle> {
+        Self::check_prerequisites()?;
+        unreachable!()
     }
 
-    async fn quiesce(&self, _handle: &VmInstanceHandle) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    async fn exec(&self, handle: &VmInstanceHandle, command: &str) -> Result<VmExecOutput> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        ensure!(
+            !command.contains('\n') && !command.contains('\r'),
+            "libkrun guest exec command must be single-line"
+        );
+        let mut sessions = self.sessions.lock().await;
+        let session = sessions
+            .get_mut(&handle.vm_id)
+            .with_context(|| format!("libkrun VM `{}` is not running", handle.vm_id))?;
+
+        let sentinel = format!("__ALAN_DONE_{}__", uuid::Uuid::new_v4().simple());
+        let line = format!("{sentinel}\t{command}\n");
+        session.stdin.write_all(line.as_bytes()).await?;
+        session.stdin.flush().await?;
+
+        let mut stdout = String::new();
+        let mut buf = String::new();
+        loop {
+            buf.clear();
+            let n = session.stdout.read_line(&mut buf).await?;
+            ensure!(n > 0, "libkrun guest closed stdout unexpectedly");
+            if let Some(code_str) = buf.trim_end().strip_prefix(&format!("{sentinel}:")) {
+                let exit_code = code_str.trim().parse::<i32>().unwrap_or(-1);
+                return Ok(VmExecOutput {
+                    exit_code,
+                    stdout,
+                    stderr: String::new(),
+                });
+            }
+            stdout.push_str(&buf);
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn exec(&self, _handle: &VmInstanceHandle, _command: &str) -> Result<VmExecOutput> {
+        Self::check_prerequisites()?;
+        unreachable!()
+    }
+
+    async fn quiesce(&self, handle: &VmInstanceHandle) -> Result<()> {
+        let out = self.exec(handle, "sync").await?;
+        ensure!(
+            out.exit_code == 0,
+            "libkrun guest quiesce failed (exit={})",
+            out.exit_code
+        );
         Ok(())
     }
 
     async fn stop(&self, handle: &VmInstanceHandle) -> Result<()> {
-        if let Some(mut child) = self.children.lock().await.remove(&handle.vm_id) {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+        #[cfg(target_os = "linux")]
+        if let Some(mut session) = self.sessions.lock().await.remove(&handle.vm_id) {
+            let _ = session.child.kill().await;
+            let _ = session.child.wait().await;
         }
+        let _ = handle;
         Ok(())
     }
 
-    async fn delete(&self, vm_id: &str) -> Result<()> {
-        if let Some(mut child) = self.children.lock().await.remove(vm_id) {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+    fn stop_sync_on_drop(&self, handle: &VmInstanceHandle) {
+        #[cfg(target_os = "linux")]
+        if let Ok(mut guard) = self.sessions.try_lock()
+            && let Some(mut session) = guard.remove(&handle.vm_id)
+        {
+            let _ = session.child.start_kill();
         }
+        let _ = handle;
+    }
+
+    async fn delete(&self, vm_id: &str) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(mut session) = self.sessions.lock().await.remove(vm_id) {
+            let _ = session.child.kill().await;
+            let _ = session.child.wait().await;
+        }
+        let _ = vm_id;
         Ok(())
     }
 }
 
+#[cfg(target_os = "linux")]
+const LIBKRUN_GUEST_BOOT_SH: &str = r#"set -e
+/bin/busybox --install -s /bin
+mount -t virtiofs personal /personal 2>/dev/null || true
+exec /mount "$1"
+"#;
+
+#[cfg(target_os = "linux")]
+const LIBKRUN_GUEST_AGENT_LOOP_SH: &str = r#"set -e
+cd /personal
+printf 'alan-workstation-ready\n'
+while IFS="$(printf '\t')" read -r sentinel cmd; do
+    [ -z "$sentinel" ] && continue
+    /bin/sh -c "$cmd" 2>&1
+    rc=$?
+    printf '%s:%d\n' "$sentinel" "$rc"
+done
+"#;
+
+#[cfg(target_os = "linux")]
 const LIBKRUN_PERSISTENT_BOOTSTRAP_PY: &str = r#"
 import ctypes as c, os, sys
 lib = c.CDLL("libkrun.so.1")
@@ -482,16 +782,21 @@ def checked(r):
     return r
 checked(lib.krun_set_log_level(1))
 ctx = checked(lib.krun_create_ctx())
-checked(lib.krun_set_vm_config(ctx, int(sys.argv[2]), int(sys.argv[3])))
+checked(lib.krun_set_vm_config(ctx, int(sys.argv[4]), int(sys.argv[5])))
 checked(lib.krun_disable_implicit_vsock(ctx))
 checked(lib.krun_set_root(ctx, os.fsencode(sys.argv[1])))
-if len(sys.argv) >= 5:
+checked(lib.krun_add_virtiofs(ctx, b"personal", os.fsencode(sys.argv[2])))
+checked(lib.krun_add_disk(ctx, b"alandisk", os.fsencode(sys.argv[3]), False))
+mode = b"--offline"
+if len(sys.argv) >= 7:
     checked(lib.krun_add_vsock(ctx, 0))
-    checked(lib.krun_add_vsock_port(ctx, 9100, os.fsencode(sys.argv[4])))
-args = (c.c_char_p * 3)(b"sh", b"-c", b"while true; do sleep 3600; done")
-env = (c.c_char_p * 2)(b"PATH=/bin:/usr/bin", None)
-checked(lib.krun_set_exec(ctx, b"/bin/sh", args, env))
+    checked(lib.krun_add_vsock_port(ctx, 9100, os.fsencode(sys.argv[6])))
+    mode = b"--vsock"
+args = (c.c_char_p * 4)(b"sh", b"/boot.sh", mode, None)
+env = (c.c_char_p * 2)(b"PATH=/bin", None)
+checked(lib.krun_set_exec(ctx, b"/bin/busybox", args, env))
 checked(lib.krun_start_enter(ctx))
+sys.exit(125)
 "#;
 
 /// Fail-closed substrate returned on unsupported platforms.
@@ -535,167 +840,9 @@ impl VmSubstrate for UnavailableVmSubstrate {
         Ok(())
     }
 
+    fn stop_sync_on_drop(&self, _handle: &VmInstanceHandle) {}
+
     async fn delete(&self, _vm_id: &str) -> Result<()> {
         Ok(())
     }
-}
-
-/// Deterministic, hermetic VM substrate for cross-platform automated verification on CI runners
-/// without nested KVM or `apple/container`.
-///
-/// Operates strictly on the Workstation's managed private disk image and personal directory
-/// (zero ambient `$HOME` access) while exercising the real dual-volume lifecycle, `aP`
-/// attachment endpoint, and `aP` host-projection socket boundary.
-#[derive(Clone, Debug, Default)]
-pub struct SimulatedVmSubstrate {
-    running: Arc<Mutex<std::collections::HashMap<String, VmLaunchSpec>>>,
-}
-
-impl SimulatedVmSubstrate {
-    /// Create a new deterministic in-process VM substrate harness.
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-#[async_trait]
-impl VmSubstrate for SimulatedVmSubstrate {
-    fn probe(&self) -> VmBackendProbe {
-        VmBackendProbe {
-            backend: VmBackendKind::Simulated,
-            available: true,
-            detail: "deterministic local VM workstation harness".to_string(),
-        }
-    }
-
-    async fn start(&self, spec: &VmLaunchSpec) -> Result<VmInstanceHandle> {
-        ensure!(
-            spec.personal_data_dir.is_dir() && spec.disk_image_path.is_file(),
-            "simulated VM requires provisioned private disk and personal data dir"
-        );
-        self.running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(spec.vm_id.clone(), spec.clone());
-        Ok(VmInstanceHandle {
-            backend: VmBackendKind::Simulated,
-            vm_id: spec.vm_id.clone(),
-            pid: Some(std::process::id()),
-            detail: format!("simulated persistent VM `{}`", spec.vm_id),
-        })
-    }
-
-    async fn exec(&self, handle: &VmInstanceHandle, command: &str) -> Result<VmExecOutput> {
-        let spec = self
-            .running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&handle.vm_id)
-            .cloned()
-            .with_context(|| format!("simulated VM `{}` is not running", handle.vm_id))?;
-
-        let personal = spec.personal_data_dir.join("personal");
-        let trimmed = command.trim();
-        if let Some(rest) = trimmed.strip_prefix("write ") {
-            let (rel, content) = rest
-                .split_once(' ')
-                .context("simulated `write <rel> <content>` requires path and content")?;
-            let target = safe_relative_target(&personal, rel)?;
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&target, content.as_bytes())?;
-            return Ok(VmExecOutput {
-                exit_code: 0,
-                stdout: format!("wrote {rel}\n"),
-                stderr: String::new(),
-            });
-        }
-        if let Some(rel) = trimmed.strip_prefix("read ") {
-            let target = safe_relative_target(&personal, rel.trim())?;
-            let data = std::fs::read_to_string(&target)?;
-            return Ok(VmExecOutput {
-                exit_code: 0,
-                stdout: data,
-                stderr: String::new(),
-            });
-        }
-        if trimmed == "wipe-personal" {
-            if personal.exists() {
-                for entry in std::fs::read_dir(&personal)? {
-                    let entry = entry?;
-                    let path = entry.path();
-                    if path.is_dir() {
-                        std::fs::remove_dir_all(&path)?;
-                    } else {
-                        std::fs::remove_file(&path)?;
-                    }
-                }
-            }
-            return Ok(VmExecOutput {
-                exit_code: 0,
-                stdout: "wiped personal space\n".to_string(),
-                stderr: String::new(),
-            });
-        }
-        if let Some(marker) = trimmed.strip_prefix("write-disk-header ") {
-            use std::io::{Seek, SeekFrom, Write};
-            let mut file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&spec.disk_image_path)?;
-            file.seek(SeekFrom::Start(0))?;
-            let mut block = [0u8; 64];
-            let bytes = marker.as_bytes();
-            let copy_len = bytes.len().min(block.len());
-            block[..copy_len].copy_from_slice(&bytes[..copy_len]);
-            file.write_all(&block)?;
-            file.sync_all()?;
-            return Ok(VmExecOutput {
-                exit_code: 0,
-                stdout: "updated disk header\n".to_string(),
-                stderr: String::new(),
-            });
-        }
-        bail!("unsupported simulated VM command `{trimmed}`")
-    }
-
-    async fn quiesce(&self, handle: &VmInstanceHandle) -> Result<()> {
-        let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        ensure!(
-            running.contains_key(&handle.vm_id),
-            "simulated VM `{}` is not running",
-            handle.vm_id
-        );
-        Ok(())
-    }
-
-    async fn stop(&self, handle: &VmInstanceHandle) -> Result<()> {
-        self.running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&handle.vm_id);
-        Ok(())
-    }
-
-    async fn delete(&self, vm_id: &str) -> Result<()> {
-        self.running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(vm_id);
-        Ok(())
-    }
-}
-
-fn safe_relative_target(root: &Path, rel: &str) -> Result<PathBuf> {
-    let rel_path = Path::new(rel);
-    ensure!(
-        !rel_path.is_absolute()
-            && !rel_path.as_os_str().is_empty()
-            && rel_path
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_))),
-        "simulated VM path must be a safe relative path inside /personal: `{rel}`"
-    );
-    Ok(root.join(rel_path))
 }
