@@ -581,13 +581,9 @@ fn ficlone_dir_recursive(src: &Path, dst: &Path) -> std::result::Result<(), Ficl
             if rc != 0 {
                 let err = std::io::Error::last_os_error();
                 return match err.raw_os_error() {
-                    Some(
-                        libc::EXDEV
-                        | libc::EOPNOTSUPP
-                        | libc::ENOTSUP
-                        | libc::EINVAL
-                        | libc::ENOSYS,
-                    ) => Err(FicloneError::Unsupported),
+                    Some(libc::EXDEV | libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS) => {
+                        Err(FicloneError::Unsupported)
+                    }
                     _ => Err(FicloneError::Other(err.into())),
                 };
             }
@@ -669,6 +665,18 @@ pub(crate) fn copy_sparse_file(src: &Path, dst: &Path, mode: u32) -> Result<()> 
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn is_sparse_seek_unsupported(errno: Option<i32>) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(errno, Some(libc::EINVAL | libc::ENOTSUP | libc::EOPNOTSUPP))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        matches!(errno, Some(libc::EINVAL | libc::EOPNOTSUPP))
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn try_copy_sparse_extents(reader: &mut File, writer: &mut File, total_len: u64) -> Result<bool> {
     let fd = reader.as_raw_fd();
     let mut pos: i64 = 0;
@@ -680,20 +688,19 @@ fn try_copy_sparse_extents(reader: &mut File, writer: &mut File, total_len: u64)
         let data_start = unsafe { libc::lseek(fd, pos, libc::SEEK_DATA) };
         if data_start < 0 {
             let err = std::io::Error::last_os_error();
-            return match err.raw_os_error() {
-                Some(libc::ENXIO) => Ok(true),
-                Some(libc::EINVAL | libc::ENOTSUP | libc::EOPNOTSUPP) => Ok(false),
-                _ => Err(err).context("SEEK_DATA on sparse file"),
-            };
+            if err.raw_os_error() == Some(libc::ENXIO) {
+                return Ok(true);
+            }
+            if is_sparse_seek_unsupported(err.raw_os_error()) {
+                return Ok(false);
+            }
+            return Err(err).context("SEEK_DATA on sparse file");
         }
         // SAFETY: `fd` is valid and `data_start` is within the file.
         let hole_start = unsafe { libc::lseek(fd, data_start, libc::SEEK_HOLE) };
         let extent_end = if hole_start < 0 {
             let err = std::io::Error::last_os_error();
-            if matches!(
-                err.raw_os_error(),
-                Some(libc::EINVAL | libc::ENOTSUP | libc::EOPNOTSUPP)
-            ) {
+            if is_sparse_seek_unsupported(err.raw_os_error()) {
                 return Ok(false);
             }
             return Err(err).context("SEEK_HOLE on sparse file");

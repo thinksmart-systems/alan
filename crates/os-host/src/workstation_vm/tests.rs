@@ -538,6 +538,27 @@ async fn optional_host_projection_enforces_two_layer_secret_guard_and_read_only_
     connect_proj.revoke_and_stop().await;
 }
 
+fn init_git_repo(repo: &Path) {
+    for args in [
+        &["init"][..],
+        &["config", "user.name", "Alan Test"],
+        &["config", "user.email", "alan@example.com"],
+        &["add", "."],
+        &["commit", "-m", "initial"],
+    ] {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {:?}",
+            out.stderr
+        );
+    }
+}
+
 #[tokio::test]
 async fn vm_workstream_host_repo_edits_stay_isolated_until_explicit_reviewed_promotion() {
     let (dir, store, _substrate, manager) = test_store_and_manager();
@@ -548,6 +569,8 @@ async fn vm_workstream_host_repo_edits_stay_isolated_until_explicit_reviewed_pro
         "pub fn answer() -> u32 { 41 }\n",
     )
     .unwrap();
+    init_git_repo(&host_repo);
+    let read_host = || fs::read_to_string(host_repo.join("src/lib.rs")).unwrap();
 
     // Boot a Local VM Workstation backed by a real AlanOsHost + CowWorkspaceManager so promotion
     // goes directly through Alan's existing HostCommandPlane::promote_workspace contract.
@@ -599,10 +622,7 @@ async fn vm_workstream_host_repo_edits_stay_isolated_until_explicit_reviewed_pro
 
     // Simulate VM Workstream modifying the isolated repository copy.
     fs::write(tree.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
-    assert_eq!(
-        fs::read_to_string(host_repo.join("src/lib.rs")).unwrap(),
-        "pub fn answer() -> u32 { 41 }\n"
-    );
+    assert_eq!(read_host(), "pub fn answer() -> u32 { 41 }\n");
 
     // Freeze a reviewable patch handoff without touching the source Host repository.
     let provenance = IntentProvenance::new(
@@ -615,10 +635,7 @@ async fn vm_workstream_host_repo_edits_stay_isolated_until_explicit_reviewed_pro
         .prepare_handoff(&summary.workspace_ref, &provenance)
         .unwrap();
     let patch_uri = format!("evidence://patches/{}", evidence.patch_file_name);
-    assert_eq!(
-        fs::read_to_string(host_repo.join("src/lib.rs")).unwrap(),
-        "pub fn answer() -> u32 { 41 }\n"
-    );
+    assert_eq!(read_host(), "pub fn answer() -> u32 { 41 }\n");
 
     // Register source grant mapping on the Host's CoW isolation port via HostCommandPlane test flow:
     // verify wrong patch URI fails closed and source write grant check fails closed if revoked.
@@ -631,10 +648,7 @@ async fn vm_workstream_host_repo_edits_stay_isolated_until_explicit_reviewed_pro
         .await
         .is_err()
     );
-    assert_eq!(
-        fs::read_to_string(host_repo.join("src/lib.rs")).unwrap(),
-        "pub fn answer() -> u32 { 41 }\n"
-    );
+    assert_eq!(read_host(), "pub fn answer() -> u32 { 41 }\n");
 
     // Explicit reviewed promotion rechecking live source write grant applies cleanly.
     let grant_id = source_grant.id.clone();
@@ -653,10 +667,7 @@ async fn vm_workstream_host_repo_edits_stay_isolated_until_explicit_reviewed_pro
         )
         .unwrap();
     assert_eq!(report.applied_paths, vec!["src/lib.rs".to_string()]);
-    assert_eq!(
-        fs::read_to_string(host_repo.join("src/lib.rs")).unwrap(),
-        "pub fn answer() -> u32 { 42 }\n"
-    );
+    assert_eq!(read_host(), "pub fn answer() -> u32 { 42 }\n");
     cow_manager
         .discard_workspace(&summary.workspace_ref, Some(&host_mount), "test-cleanup")
         .unwrap();
@@ -699,10 +710,7 @@ async fn vm_workstream_host_repo_edits_stay_isolated_until_explicit_reviewed_pro
         matches!(err, CowWorkspaceError::SyncConflict { .. }),
         "expected SyncConflict, got {err:?}"
     );
-    assert_eq!(
-        fs::read_to_string(host_repo.join("src/lib.rs")).unwrap(),
-        "pub fn answer() -> u32 { 99 }\n"
-    );
+    assert_eq!(read_host(), "pub fn answer() -> u32 { 99 }\n");
     cow_manager
         .discard_workspace(
             &conflict_ws.workspace_ref,
@@ -744,10 +752,7 @@ async fn vm_workstream_host_repo_edits_stay_isolated_until_explicit_reviewed_pro
             )
             .is_err()
     );
-    assert_eq!(
-        fs::read_to_string(host_repo.join("src/lib.rs")).unwrap(),
-        "pub fn answer() -> u32 { 99 }\n"
-    );
+    assert_eq!(read_host(), "pub fn answer() -> u32 { 99 }\n");
     assert!(patch_uri.starts_with("evidence://patches/"));
     cow_manager
         .discard_workspace(&rev_ws.workspace_ref, Some(&host_mount), "test-cleanup")
