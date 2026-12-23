@@ -422,3 +422,126 @@ impl HostWakeDispatcher {
         guard.by_peer.insert(mobile_peer_id.to_string(), now);
     }
 }
+
+/// Default polling interval for the host-side `/agent/` wake observer.
+pub const DEFAULT_WAKE_OBSERVER_POLL: Duration = Duration::from_secs(2);
+
+/// Observe `/agent/<id>/{requests,proposals}` over `root_transport` and automatically
+/// invoke [`HostWakeDispatcher`] whenever a new pending blocking Yield or Proposal appears.
+pub fn spawn_host_wake_observer(
+    dispatcher: Arc<HostWakeDispatcher>,
+    root_transport: alan_ap::InProcessTransport,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    poll_interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let shell = alan_shell::Shell::new(root_transport);
+        let mut seen: std::collections::HashSet<(String, WakeTriggerKind, String)> =
+            std::collections::HashSet::new();
+        let mut tick = tokio::time::interval(poll_interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                _ = tick.tick() => {
+                    poll_agent_namespace_for_wakes(&shell, &dispatcher, &mut seen).await;
+                }
+            }
+        }
+    })
+}
+
+async fn poll_agent_namespace_for_wakes(
+    shell: &alan_shell::Shell,
+    dispatcher: &HostWakeDispatcher,
+    seen: &mut std::collections::HashSet<(String, WakeTriggerKind, String)>,
+) {
+    let Ok(agents_raw) = shell.ls("/agent").await else {
+        return;
+    };
+    let mut active_now = std::collections::HashSet::new();
+
+    for agent_id in agents_raw
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "history")
+    {
+        scan_agent_subdir(
+            shell,
+            dispatcher,
+            &agent_id,
+            "requests",
+            WakeTriggerKind::Yield,
+            seen,
+            &mut active_now,
+        )
+        .await;
+        scan_agent_subdir(
+            shell,
+            dispatcher,
+            &agent_id,
+            "proposals",
+            WakeTriggerKind::Proposal,
+            seen,
+            &mut active_now,
+        )
+        .await;
+    }
+
+    seen.retain(|entry| active_now.contains(entry));
+}
+
+async fn scan_agent_subdir(
+    shell: &alan_shell::Shell,
+    dispatcher: &HostWakeDispatcher,
+    agent_id: &str,
+    subdir: &str,
+    kind: WakeTriggerKind,
+    seen: &mut std::collections::HashSet<(String, WakeTriggerKind, String)>,
+    active_now: &mut std::collections::HashSet<(String, WakeTriggerKind, String)>,
+) {
+    let dir_path = format!("/agent/{agent_id}/{subdir}");
+    let Ok(entries) = shell.ls(&dir_path).await else {
+        return;
+    };
+    for raw_id in entries {
+        let item_id = raw_id.trim();
+        if item_id.is_empty() || item_id == "clone" || item_id == "events" {
+            continue;
+        }
+        let status_path = format!("{dir_path}/{item_id}/status");
+        if let Ok(raw_status) = shell.cat(&status_path).await {
+            let status = String::from_utf8_lossy(&raw_status)
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(
+                status.as_str(),
+                "resolved" | "completed" | "cancelled" | "canceled" | "closed" | "rejected"
+            ) {
+                continue;
+            }
+        }
+        let key = (agent_id.to_string(), kind, item_id.to_string());
+        active_now.insert(key.clone());
+        if seen.insert(key) {
+            let res = match kind {
+                WakeTriggerKind::Yield => dispatcher.dispatch_blocking_yield(item_id).await,
+                WakeTriggerKind::Proposal => dispatcher.dispatch_proposal(item_id).await,
+            };
+            if let Err(error) = res {
+                tracing::debug!(
+                    %error,
+                    agent_id = %agent_id,
+                    item_id = %item_id,
+                    "host wake observer skipped non-dispatchable event"
+                );
+            }
+        }
+    }
+}

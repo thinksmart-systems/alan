@@ -32,6 +32,11 @@ impl AlanOsHost {
     ) -> Result<RemoteReachabilityInfo> {
         let service = self.enable_remote_access().await?;
         let server = IrohRemoteServer::start(store, service, config).await?;
+        let login_ns = self.service_manager.local_entry().login_namespace();
+        let root_transport = alan_ap::InProcessTransport::new(Arc::new(
+            alan_kernel::MountFs::from_live_namespace(login_ns),
+        ));
+        server.spawn_wake_observer(root_transport)?;
         let info = RemoteReachabilityInfo {
             node_id: server.node_id().to_string(),
             sleep_assertion: server.sleep_assertion_status(),

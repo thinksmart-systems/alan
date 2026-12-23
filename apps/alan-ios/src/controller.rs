@@ -20,6 +20,32 @@ use crate::remote_client::{
     RemoteNamespaceConnector, TransportState,
 };
 
+/// Interactive action emitted by the thin NSH view layer and executed by [`AlanIosController`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UiAction {
+    SelectTab(MobileTab),
+    PairViaQr,
+    Refresh,
+    ResolveYield {
+        agent_path: String,
+        request_id: String,
+        answer: String,
+    },
+    SteerWorkstream {
+        agent_path: String,
+        guidance: String,
+    },
+    InterruptWorkstream {
+        agent_path: String,
+    },
+    TakeoverWorkstream {
+        agent_path: String,
+    },
+    SelectCaptureTarget(String),
+    CaptureVoice,
+    SubmitCapture,
+}
+
 /// Active top-level mobile HITE tab.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum MobileTab {
@@ -409,6 +435,97 @@ impl AlanIosController {
         self.capture_draft.clear();
         self.last_status = Some(format!("Dispatched to {}", target.label));
         Ok(sub_id)
+    }
+
+    /// Project the controller's live state into the pure [`crate::views::MobileUiState`]
+    /// rendered by the thin NSH root component.
+    pub fn ui_state(&self) -> crate::views::MobileUiState {
+        crate::views::MobileUiState {
+            active_tab: self.active_tab,
+            host_label: self
+                .paired_host
+                .as_ref()
+                .map(|h| h.host_label.clone())
+                .unwrap_or_default(),
+            transport_state: self.session.transport_state.clone(),
+            focused_yield_id: self.focused_yield_id.clone(),
+            snapshot: self.snapshot.clone(),
+            capture_draft: self.capture_draft.clone(),
+            selected_capture_agent: self.selected_capture_agent.clone().or_else(|| {
+                self.snapshot
+                    .capture_targets
+                    .first()
+                    .map(|t| t.agent_path.clone())
+            }),
+            status_banner: self.last_status.clone(),
+        }
+    }
+
+    /// Execute one UI action from the NSH view layer and return the updated [`crate::views::MobileUiState`].
+    pub async fn handle_action(&mut self, action: UiAction) -> crate::views::MobileUiState {
+        let result: Result<()> = match action {
+            UiAction::SelectTab(tab) => {
+                self.set_active_tab(tab);
+                Ok(())
+            }
+            UiAction::PairViaQr => match self.pair_via_qr().await {
+                Ok(_) => self.connect_or_reattach().await.map(|_| ()),
+                Err(err) => Err(err),
+            },
+            UiAction::Refresh => {
+                if self.attachment.is_some() {
+                    self.refresh().await.map(|_| ())
+                } else if self.paired_host.is_some() {
+                    self.connect_or_reattach().await.map(|_| ())
+                } else {
+                    Err(anyhow!("Pair with your Mac host first"))
+                }
+            }
+            UiAction::ResolveYield {
+                agent_path,
+                request_id,
+                answer,
+            } => self
+                .submit_yield_decision(&agent_path, &request_id, &answer)
+                .await
+                .map(|_| ()),
+            UiAction::SteerWorkstream {
+                agent_path,
+                guidance,
+            } => self
+                .send_workstream_guidance(&agent_path, &guidance)
+                .await
+                .map(|_| ()),
+            UiAction::InterruptWorkstream { agent_path } => {
+                self.interrupt_workstream(&agent_path).await
+            }
+            UiAction::TakeoverWorkstream { agent_path } => {
+                self.takeover_workstream(&agent_path).await
+            }
+            UiAction::SelectCaptureTarget(agent_path) => {
+                self.set_selected_capture_agent(Some(agent_path));
+                Ok(())
+            }
+            UiAction::CaptureVoice => self.dictate_quick_capture().map(|_| ()),
+            UiAction::SubmitCapture => {
+                let target = self
+                    .selected_capture_agent
+                    .clone()
+                    .or_else(|| {
+                        self.snapshot
+                            .capture_targets
+                            .first()
+                            .map(|t| t.agent_path.clone())
+                    })
+                    .unwrap_or_else(|| "/agent/root".to_string());
+                let draft = self.capture_draft.clone();
+                self.submit_quick_capture(&target, &draft).await.map(|_| ())
+            }
+        };
+        if let Err(err) = result {
+            self.last_status = Some(err.to_string());
+        }
+        self.ui_state()
     }
 
     fn ap_client(&self) -> Result<MobileApClient> {

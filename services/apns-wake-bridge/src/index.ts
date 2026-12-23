@@ -34,6 +34,8 @@ export interface WakeBridgeEnv {
   APNS_KEY_ID: string;
   APNS_PRIVATE_KEY_P8: string;
   APNS_BUNDLE_ID: string;
+  /** Bridge-owned HMAC-SHA256 secret binding each `wake_secret` capability token to a specific `apns_token`. */
+  WAKE_BRIDGE_HMAC_SECRET: string;
   WAKE_RATE_LIMIT_MAX_PER_WINDOW?: string;
   WAKE_RATE_LIMIT_WINDOW_SECS?: string;
 }
@@ -126,6 +128,105 @@ export function validateWakePayload(raw: unknown): { ok: true; value: ValidatedW
   };
 }
 
+const CAPABILITY_PREFIX = "wk1";
+const NONCE_RE = /^[A-Za-z0-9_-]{16,64}$/;
+const B64URL_MAC_RE = /^[A-Za-z0-9_-]{43}$/;
+
+function base64UrlEncodeBytes(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function base64UrlDecodeBytes(encoded: string): Uint8Array | null {
+  try {
+    const padded = encoded
+      .replace(/-/g, "+")
+      .replace(/_/g, "/")
+      .padEnd(Math.ceil(encoded.length / 4) * 4, "=");
+    const binary = atob(padded);
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      out[i] = binary.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+async function importHmacKey(secret: string, usages: KeyUsage[]): Promise<CryptoKey> {
+  return crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    usages,
+  );
+}
+
+/**
+ * Mint a stateless HMAC-SHA256 wake capability token bound to a specific `apns_token`:
+ * `wk1.<nonce>.<base64url(HMAC-SHA256(bridgeSecret, "wk1:" + nonce + ":" + apnsToken.toLowerCase()))>`.
+ */
+export async function mintWakeCapabilityToken(
+  apnsToken: string,
+  bridgeHmacSecret: string,
+  nonce?: string,
+): Promise<string> {
+  if (!APNS_TOKEN_RE.test(apnsToken)) {
+    throw new Error("invalid apns_token");
+  }
+  if (!bridgeHmacSecret || bridgeHmacSecret.length < 32) {
+    throw new Error("WAKE_BRIDGE_HMAC_SECRET must be at least 32 characters");
+  }
+  const effectiveNonce =
+    nonce ??
+    base64UrlEncodeBytes(crypto.getRandomValues(new Uint8Array(12)));
+  if (!NONCE_RE.test(effectiveNonce)) {
+    throw new Error("invalid wake capability nonce");
+  }
+  const key = await importHmacKey(bridgeHmacSecret, ["sign"]);
+  const message = new TextEncoder().encode(
+    `${CAPABILITY_PREFIX}:${effectiveNonce}:${apnsToken.toLowerCase()}`,
+  );
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, message));
+  return `${CAPABILITY_PREFIX}.${effectiveNonce}.${base64UrlEncodeBytes(sig)}`;
+}
+
+/**
+ * Verify in constant time (via Web Crypto `crypto.subtle.verify`) that `wakeSecret`
+ * is an authentic bridge-minted capability bound to `apnsToken`.
+ */
+export async function verifyWakeCapabilityToken(
+  wakeSecret: string,
+  apnsToken: string,
+  bridgeHmacSecret: string,
+): Promise<boolean> {
+  if (!bridgeHmacSecret || bridgeHmacSecret.length < 32) {
+    return false;
+  }
+  const parts = wakeSecret.split(".");
+  if (parts.length !== 3 || parts[0] !== CAPABILITY_PREFIX) {
+    return false;
+  }
+  const [, nonce, macB64] = parts;
+  if (!NONCE_RE.test(nonce) || !B64URL_MAC_RE.test(macB64)) {
+    return false;
+  }
+  const macBytes = base64UrlDecodeBytes(macB64);
+  if (!macBytes || macBytes.byteLength !== 32) {
+    return false;
+  }
+  const key = await importHmacKey(bridgeHmacSecret, ["verify"]);
+  const message = new TextEncoder().encode(
+    `${CAPABILITY_PREFIX}:${nonce}:${apnsToken.toLowerCase()}`,
+  );
+  return crypto.subtle.verify("HMAC", key, macBytes, message);
+}
+
 function extractWakeSecret(request: Request): string | null {
   const auth = request.headers.get("authorization");
   if (!auth) {
@@ -192,6 +293,26 @@ export function createWorker(deps: WorkerDeps = {}) {
         return jsonResponse({ error: validated.error }, 400);
       }
 
+      if (
+        !env.APNS_TEAM_ID ||
+        !env.APNS_KEY_ID ||
+        !env.APNS_PRIVATE_KEY_P8 ||
+        !env.APNS_BUNDLE_ID ||
+        !env.WAKE_BRIDGE_HMAC_SECRET ||
+        env.WAKE_BRIDGE_HMAC_SECRET.length < 32
+      ) {
+        return jsonResponse({ error: "bridge_misconfigured" }, 500);
+      }
+
+      const authorized = await verifyWakeCapabilityToken(
+        wakeSecret,
+        validated.value.apns_token,
+        env.WAKE_BRIDGE_HMAC_SECRET,
+      );
+      if (!authorized) {
+        return jsonResponse({ error: "unauthorized" }, 401);
+      }
+
       const maxPerWindow = Number.parseInt(
         env.WAKE_RATE_LIMIT_MAX_PER_WINDOW ?? `${DEFAULT_RATE_LIMIT_MAX}`,
         10,
@@ -200,8 +321,10 @@ export function createWorker(deps: WorkerDeps = {}) {
         env.WAKE_RATE_LIMIT_WINDOW_SECS ?? `${DEFAULT_RATE_LIMIT_WINDOW_SECS}`,
         10,
       );
+      // Rate-limit by the target device token (hashed inside EphemeralRateLimiter),
+      // never by a caller-selected bearer string, so rotating tokens cannot bypass abuse limits.
       const limit = await rateLimiter.check(
-        wakeSecret,
+        `apns:${validated.value.apns_token.toLowerCase()}`,
         Number.isFinite(maxPerWindow) && maxPerWindow > 0 ? maxPerWindow : DEFAULT_RATE_LIMIT_MAX,
         (Number.isFinite(windowSecs) && windowSecs > 0 ? windowSecs : DEFAULT_RATE_LIMIT_WINDOW_SECS) * 1000,
         now(),
@@ -212,10 +335,6 @@ export function createWorker(deps: WorkerDeps = {}) {
           429,
           { "retry-after": String(limit.retryAfterSecs) },
         );
-      }
-
-      if (!env.APNS_TEAM_ID || !env.APNS_KEY_ID || !env.APNS_PRIVATE_KEY_P8 || !env.APNS_BUNDLE_ID) {
-        return jsonResponse({ error: "bridge_misconfigured" }, 500);
       }
 
       let apnsJwt: string;

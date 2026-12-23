@@ -3,13 +3,14 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use alan_service_manager::PeerRole;
 use anyhow::{Context, Result, ensure};
-use iroh::{EndpointId, SecretKey};
+use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey, TransportAddr};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -483,4 +484,49 @@ pub(crate) fn now_unix_rfc3339() -> String {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if month <= 2 { y + 1 } else { y };
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+pub(crate) fn normalize_dialable_socket(sock: SocketAddr) -> SocketAddr {
+    if sock.ip().is_unspecified() {
+        match sock {
+            SocketAddr::V4(v4) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), v4.port()),
+            SocketAddr::V6(v6) => {
+                SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), v6.port())
+            }
+        }
+    } else {
+        sock
+    }
+}
+
+pub(crate) fn peer_record_to_endpoint_addr(peer: &PairedPeerRecord) -> Result<EndpointAddr> {
+    let id: EndpointId = peer
+        .peer_id
+        .parse()
+        .with_context(|| format!("invalid stored peer NodeId `{}`", peer.peer_id))?;
+    let mut addr = EndpointAddr::new(id);
+    if let Some(raw_relay) = &peer.relay_url {
+        let url: RelayUrl = raw_relay
+            .parse()
+            .with_context(|| format!("invalid stored relay URL `{raw_relay}`"))?;
+        addr = addr.with_relay_url(url);
+    }
+    for raw_sock in &peer.direct_addrs {
+        if let Ok(sock) = raw_sock.parse::<SocketAddr>() {
+            addr = addr.with_ip_addr(sock);
+        }
+    }
+    Ok(addr)
+}
+
+pub(crate) fn classify_transport_path(conn: &iroh::endpoint::Connection) -> String {
+    let paths = conn.paths();
+    if let Some(selected) = paths.iter().find(|p| p.is_selected()) {
+        return match selected.remote_addr() {
+            TransportAddr::Ip(_) => "direct".to_string(),
+            TransportAddr::Relay(_) => "relay".to_string(),
+            _ => "other".to_string(),
+        };
+    }
+    "direct".to_string()
 }

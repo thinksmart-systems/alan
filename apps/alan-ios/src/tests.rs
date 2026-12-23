@@ -582,3 +582,75 @@ async fn qr_pairing_sends_owner_mobile_fields_and_redacts_secrets_in_debug() {
     assert!(!debug_str.contains(&apns_hex));
     assert!(!debug_str.contains(wake_secret));
 }
+
+#[test]
+fn persisted_device_key_is_reused_across_reloads_with_0600_permissions() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("unix time")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("alan-ios-key-test-{unique}"));
+    let key_path = dir.join("device_key");
+
+    let first = crate::platform_ios::load_or_create_persisted_device_key(&key_path)
+        .expect("create persistent device key");
+    let second = crate::platform_ios::load_or_create_persisted_device_key(&key_path)
+        .expect("reload persistent device key");
+    assert_eq!(
+        first, second,
+        "paired device key must remain identical across calls and app launches"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key_path)
+            .expect("key metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "persisted device key must be 0600");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn controller_ui_action_dispatch_drives_pairing_yields_and_capture() {
+    let host_node_id = iroh::SecretKey::generate().public().to_string();
+    let fixture = InMemoryRemoteFixture::new(&host_node_id).await;
+    let raw_qr = format!("alan-pair-v1:{host_node_id}:{}:", "b".repeat(48));
+
+    let platform = Arc::new(HostStubPlatform::new([0x33; 32]));
+    platform.set_qr_payload(Some(raw_qr));
+    platform.set_voice_transcript(Some("Check mobile wake bridge".to_string()));
+
+    let mut controller = AlanIosController::new(platform, fixture, "Morris iPhone", None);
+
+    // Pair + connect via UiAction::PairViaQr populates live MobileUiState.
+    let paired_state = controller
+        .handle_action(crate::controller::UiAction::PairViaQr)
+        .await;
+    assert_eq!(paired_state.host_label, "Morris Mac Studio");
+    assert_eq!(paired_state.snapshot.yields.len(), 1);
+    assert!(!paired_state.snapshot.workstreams.is_empty());
+
+    // Quick capture voice + submit through UiAction updates draft and dispatches.
+    let voice_state = controller
+        .handle_action(crate::controller::UiAction::CaptureVoice)
+        .await;
+    assert_eq!(voice_state.active_tab, MobileTab::Capture);
+    assert_eq!(voice_state.capture_draft, "Check mobile wake bridge");
+
+    let submitted_state = controller
+        .handle_action(crate::controller::UiAction::SubmitCapture)
+        .await;
+    assert!(submitted_state.capture_draft.is_empty());
+    assert!(
+        submitted_state
+            .status_banner
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Dispatched")
+    );
+}

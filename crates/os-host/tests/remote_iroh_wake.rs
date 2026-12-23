@@ -464,3 +464,114 @@ async fn wake_dispatch_respects_opt_in_content_free_invariant_and_debouncing() {
     assert_eq!(out_fail.sent, 0);
     assert_eq!(out_fail.failed, 1);
 }
+
+#[tokio::test]
+async fn host_wake_observer_dispatches_blocking_yield_and_proposal_from_agent_namespace() {
+    use alan_ap::FileKind;
+    use alan_ap::reference::MemFs;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = RemoteHostStore::from_root(dir.path().join("remote")).expect("store");
+    let host_node_id = store.node_id().expect("host node id").to_string();
+    let mobile_peer_id = iroh::SecretKey::generate().public().to_string();
+
+    store
+        .upsert_peer(PairedPeerRecord {
+            peer_id: mobile_peer_id,
+            device_label: "Morris iPhone".to_string(),
+            relay_url: None,
+            direct_addrs: Vec::new(),
+            paired_at: "2026-12-22T00:00:00Z".to_string(),
+            last_seen_at: None,
+            role: PeerRole::OwnerMobile,
+            apns_token: Some(TEST_APNS_TOKEN.to_string()),
+            wake_secret: Some(TEST_WAKE_SECRET.to_string()),
+            wake_bridge_url: Some("https://wake.example.com/v1/wake".to_string()),
+        })
+        .expect("upsert mobile peer");
+
+    let fs = Arc::new(MemFs::writable());
+    let tree: &[(u64, u64, &str, FileKind)] = &[
+        (0, 1, "agent", FileKind::Dir),
+        (1, 2, "100", FileKind::Dir),
+        (2, 3, "requests", FileKind::Dir),
+        (3, 4, "req_live_99", FileKind::Dir),
+        (4, 5, "status", FileKind::File),
+        (2, 6, "proposals", FileKind::Dir),
+        (6, 7, "prop_live_7", FileKind::Dir),
+        (7, 8, "status", FileKind::File),
+    ];
+    for &(parent, fid, name, kind) in tree {
+        let parent_fid = if parent == 0 {
+            Fid::ROOT
+        } else {
+            Fid::new(parent)
+        };
+        fs.create(parent_fid, Fid::new(fid), name, kind)
+            .await
+            .expect("create node");
+    }
+    fs.open(Fid::new(5), OpenMode::Write)
+        .await
+        .expect("open yield status");
+    fs.write(Fid::new(5), 0, b"pending\n")
+        .await
+        .expect("write yield status");
+    fs.open(Fid::new(8), OpenMode::Write)
+        .await
+        .expect("open proposal status");
+    fs.write(Fid::new(8), 0, b"pending\n")
+        .await
+        .expect("write proposal status");
+
+    let transport = Arc::new(MockWakeTransport::default());
+    let dispatcher = Arc::new(HostWakeDispatcher::with_transport(
+        host_node_id,
+        store,
+        WakeDispatchConfig {
+            enabled: true,
+            default_bridge_url: "https://wake.example.com/v1/wake".to_string(),
+            debounce_window: Duration::from_secs(30),
+            peer_cooldown: Duration::from_millis(0),
+            request_timeout: Duration::from_secs(5),
+            apns_environment: None,
+        },
+        Arc::clone(&transport) as Arc<dyn WakeTransport>,
+    ));
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handle = alan_os_host::remote_iroh::spawn_host_wake_observer(
+        dispatcher,
+        InProcessTransport::new(fs),
+        shutdown_rx,
+        Duration::from_millis(20),
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if transport.calls().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("host wake observer should dispatch both Yield and Proposal wakes");
+
+    let _ = shutdown_tx.send(true);
+    let _ = handle.await;
+
+    let calls = transport.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.payload.kind == WakeTriggerKind::Yield
+                && c.payload.request_id == "req_live_99")
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.payload.kind == WakeTriggerKind::Proposal
+                && c.payload.request_id == "prop_live_7")
+    );
+}

@@ -2,7 +2,7 @@
 //! and single-use mutual Ed25519 pairing (`alan/pair/1`).
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use alan_shell::Shell;
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use iroh::endpoint::{Connection, VarInt, presets};
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, TransportAddr};
+use iroh::{Endpoint, EndpointAddr, EndpointId};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -24,7 +24,10 @@ use super::pairing::{
     MobilePairingCredentials, PairRequest, PairResponse, PairingToken, PendingPairingRegistry,
 };
 use super::sleep_guard::{SleepAssertionGuard, SleepAssertionStatus};
-use super::store::{PairedPeerRecord, PeerRole, RemoteHostStore, now_unix_rfc3339};
+use super::store::{
+    PairedPeerRecord, PeerRole, RemoteHostStore, classify_transport_path,
+    normalize_dialable_socket, now_unix_rfc3339, peer_record_to_endpoint_addr,
+};
 use super::wake::{HostWakeDispatcher, WakeDispatchConfig};
 use super::{ALPN_AP_V1, ALPN_PAIR_V1, IrohRelayConfig, IrohTransportConfig};
 
@@ -135,6 +138,7 @@ pub struct IrohRemoteServer {
     sleep_guard: SleepAssertionGuard,
     shutdown_tx: watch::Sender<bool>,
     accept_task: Option<JoinHandle<()>>,
+    wake_observer_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl IrohRemoteServer {
@@ -189,6 +193,7 @@ impl IrohRemoteServer {
             sleep_guard,
             shutdown_tx,
             accept_task: Some(accept_task),
+            wake_observer_task: Mutex::new(None),
         })
     }
 
@@ -269,9 +274,39 @@ impl IrohRemoteServer {
         HostWakeDispatcher::new(self.endpoint.id().to_string(), self.store.clone(), wake_cfg)
     }
 
+    /// Attach a host-side event observer watching `/agent/` for pending blocking Yields and
+    /// Proposals and dispatching content-free APNs wakes via [`HostWakeDispatcher`].
+    pub fn spawn_wake_observer(&self, root_transport: InProcessTransport) -> Result<()> {
+        let dispatcher = Arc::new(self.wake_dispatcher()?);
+        let handle = super::wake::spawn_host_wake_observer(
+            dispatcher,
+            root_transport,
+            self.shutdown_tx.subscribe(),
+            super::wake::DEFAULT_WAKE_OBSERVER_POLL,
+        );
+        let mut slot = self
+            .wake_observer_task
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(prev) = slot.replace(handle) {
+            prev.abort();
+        }
+        Ok(())
+    }
+
     /// Stop accepting new connections, close the endpoint, and release the sleep assertion.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
+        let wake_task = {
+            self.wake_observer_task
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+        };
+        if let Some(task) = wake_task {
+            task.abort();
+            let _ = task.await;
+        }
         self.endpoint.close().await;
         if let Some(task) = self.accept_task.take() {
             task.abort();
@@ -283,6 +318,14 @@ impl IrohRemoteServer {
 impl Drop for IrohRemoteServer {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
+        if let Some(task) = self
+            .wake_observer_task
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            task.abort();
+        }
         if let Some(task) = self.accept_task.take() {
             task.abort();
         }
@@ -930,51 +973,6 @@ async fn build_endpoint(
         .bind()
         .await
         .context("bind Iroh QUIC endpoint")
-}
-
-fn normalize_dialable_socket(sock: SocketAddr) -> SocketAddr {
-    if sock.ip().is_unspecified() {
-        match sock {
-            SocketAddr::V4(v4) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), v4.port()),
-            SocketAddr::V6(v6) => {
-                SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), v6.port())
-            }
-        }
-    } else {
-        sock
-    }
-}
-
-fn peer_record_to_endpoint_addr(peer: &PairedPeerRecord) -> Result<EndpointAddr> {
-    let id: EndpointId = peer
-        .peer_id
-        .parse()
-        .with_context(|| format!("invalid stored peer NodeId `{}`", peer.peer_id))?;
-    let mut addr = EndpointAddr::new(id);
-    if let Some(raw_relay) = &peer.relay_url {
-        let url: RelayUrl = raw_relay
-            .parse()
-            .with_context(|| format!("invalid stored relay URL `{raw_relay}`"))?;
-        addr = addr.with_relay_url(url);
-    }
-    for raw_sock in &peer.direct_addrs {
-        if let Ok(sock) = raw_sock.parse::<SocketAddr>() {
-            addr = addr.with_ip_addr(sock);
-        }
-    }
-    Ok(addr)
-}
-
-fn classify_transport_path(conn: &Connection) -> String {
-    let paths = conn.paths();
-    if let Some(selected) = paths.iter().find(|p| p.is_selected()) {
-        return match selected.remote_addr() {
-            TransportAddr::Ip(_) => "direct".to_string(),
-            TransportAddr::Relay(_) => "relay".to_string(),
-            _ => "other".to_string(),
-        };
-    }
-    "direct".to_string()
 }
 
 async fn read_stream_header<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Result<String> {

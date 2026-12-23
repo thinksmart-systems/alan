@@ -5,11 +5,16 @@
 //! 2. **Active Workstreams** (live progress, Guidance input, Interrupt / Takeover)
 //! 3. **Quick Capture** (voice dictation + text composer + Personal/Workstream target selector)
 
+use std::sync::Arc;
+
 use nsh_core::prelude::*;
 
 use crate::ap_model::{CaptureTarget, MobileSnapshot, WorkstreamSummary, YieldCard};
-use crate::controller::MobileTab;
+use crate::controller::{MobileTab, UiAction};
 use crate::remote_client::TransportState;
+
+/// Callback invoked by thin NSH views whenever the user triggers an interactive mobile action.
+pub type ActionCallback = Arc<dyn Fn(UiAction) + Send + Sync>;
 
 /// Pure view model passed into the thin NSH root component.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -32,8 +37,8 @@ fn vstack() -> View {
     view().flex().flex_col()
 }
 
-/// Top connection and lease status bar showing truthful host reachability.
-pub fn status_header(state: &MobileUiState) -> View {
+/// Top connection and lease status bar showing truthful host reachability and Pair/Refresh control.
+pub fn status_header(state: &MobileUiState, on_action: &ActionCallback) -> View {
     let transport_badge = match &state.transport_state {
         TransportState::Connected { transport_path } => format!("Live ({transport_path})"),
         TransportState::Connecting => "Connecting…".to_string(),
@@ -46,19 +51,52 @@ pub fn status_header(state: &MobileUiState) -> View {
     } else {
         state.host_label.clone()
     };
+    let (primary_label, primary_action) = if state.host_label.is_empty() {
+        ("Pair", UiAction::PairViaQr)
+    } else {
+        ("Refresh", UiAction::Refresh)
+    };
+    let action_cb = Arc::clone(on_action);
 
-    hstack()
+    let mut header = vstack()
         .w_full()
+        .gap(px(6.0))
         .px(px(16.0))
         .py(px(12.0))
-        .justify_between()
         .bg(rgb(0x14161A))
-        .child(text(host_title).text_color(rgb(0xF5F7FA)))
-        .child(text(transport_badge).text_color(rgb(0x8FA3BF)))
+        .child(
+            hstack()
+                .w_full()
+                .justify_between()
+                .child(text(host_title).text_color(rgb(0xF5F7FA)))
+                .child(
+                    hstack()
+                        .gap(px(10.0))
+                        .child(text(transport_badge).text_color(rgb(0x8FA3BF)))
+                        .child(
+                            hstack()
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .bg(rgb(0x1E293B))
+                                .cursor_pointer()
+                                .on_press(move || action_cb(primary_action.clone()))
+                                .child(text(primary_label).text_color(rgb(0xE2E8F0))),
+                        ),
+                ),
+        );
+    if let Some(banner) = &state.status_banner {
+        header = header.child(text(banner.clone()).text_color(rgb(0x94A3B8)));
+    }
+    header
 }
 
 /// Screen 1: Yield Triage Cards with bounded diff/evidence previews and FaceID badges.
-pub fn yields_view(yields: &[YieldCard], focused_yield_id: Option<&str>) -> View {
+pub fn yields_view(
+    yields: &[YieldCard],
+    focused_yield_id: Option<&str>,
+    on_action: &ActionCallback,
+) -> View {
     let mut list = vstack().w_full().gap(px(12.0)).p(px(16.0));
     if yields.is_empty() {
         return list.child(
@@ -111,6 +149,10 @@ pub fn yields_view(yields: &[YieldCard], focused_yield_id: Option<&str>) -> View
         }
         let mut actions = hstack().gap(px(8.0));
         for choice in card.choices() {
+            let cb = Arc::clone(on_action);
+            let agent_path = card.agent_path.clone();
+            let request_id = card.id.clone();
+            let answer = choice.clone();
             actions = actions.child(
                 hstack()
                     .px(px(12.0))
@@ -120,6 +162,14 @@ pub fn yields_view(yields: &[YieldCard], focused_yield_id: Option<&str>) -> View
                         rgb(0x3F1D24)
                     } else {
                         rgb(0x1D4ED8)
+                    })
+                    .cursor_pointer()
+                    .on_press(move || {
+                        cb(UiAction::ResolveYield {
+                            agent_path: agent_path.clone(),
+                            request_id: request_id.clone(),
+                            answer: answer.clone(),
+                        });
                     })
                     .child(text(choice).text_color(rgb(0xFFFFFF))),
             );
@@ -131,13 +181,17 @@ pub fn yields_view(yields: &[YieldCard], focused_yield_id: Option<&str>) -> View
 }
 
 /// Screen 2: Active Workstreams with live progress, Guidance hint, and Interrupt/Takeover.
-pub fn workstreams_view(workstreams: &[WorkstreamSummary]) -> View {
+pub fn workstreams_view(workstreams: &[WorkstreamSummary], on_action: &ActionCallback) -> View {
     let mut list = vstack().w_full().gap(px(12.0)).p(px(16.0));
     if workstreams.is_empty() {
         return list
             .child(text("No active Workstreams on the paired Mac.").text_color(rgb(0x94A3B8)));
     }
     for ws in workstreams {
+        let guide_cb = Arc::clone(on_action);
+        let guide_path = ws.agent_path.clone();
+        let interrupt_cb = Arc::clone(on_action);
+        let interrupt_path = ws.agent_path.clone();
         let mut actions = hstack()
             .gap(px(8.0))
             .child(
@@ -146,6 +200,13 @@ pub fn workstreams_view(workstreams: &[WorkstreamSummary]) -> View {
                     .py(px(6.0))
                     .rounded(px(8.0))
                     .bg(rgb(0x272B33))
+                    .cursor_pointer()
+                    .on_press(move || {
+                        guide_cb(UiAction::SteerWorkstream {
+                            agent_path: guide_path.clone(),
+                            guidance: "Continue with current plan".to_string(),
+                        });
+                    })
                     .child(text("Guide").text_color(rgb(0xE2E8F0))),
             )
             .child(
@@ -154,15 +215,29 @@ pub fn workstreams_view(workstreams: &[WorkstreamSummary]) -> View {
                     .py(px(6.0))
                     .rounded(px(8.0))
                     .bg(rgb(0x4C1D24))
+                    .cursor_pointer()
+                    .on_press(move || {
+                        interrupt_cb(UiAction::InterruptWorkstream {
+                            agent_path: interrupt_path.clone(),
+                        });
+                    })
                     .child(text("Interrupt").text_color(rgb(0xFCA5A5))),
             );
         if ws.delegation.is_some_and(|d| d.action == "takeover") {
+            let takeover_cb = Arc::clone(on_action);
+            let takeover_path = ws.agent_path.clone();
             actions = actions.child(
                 hstack()
                     .px(px(10.0))
                     .py(px(6.0))
                     .rounded(px(8.0))
                     .bg(rgb(0x1E3A8A))
+                    .cursor_pointer()
+                    .on_press(move || {
+                        takeover_cb(UiAction::TakeoverWorkstream {
+                            agent_path: takeover_path.clone(),
+                        });
+                    })
                     .child(text("Takeover").text_color(rgb(0xBFDBFE))),
             );
         }
@@ -187,10 +262,17 @@ pub fn workstreams_view(workstreams: &[WorkstreamSummary]) -> View {
 }
 
 /// Screen 3: Quick Capture voice/text composer with Personal / Workstream target selector.
-pub fn capture_view(targets: &[CaptureTarget], selected_agent: Option<&str>, draft: &str) -> View {
+pub fn capture_view(
+    targets: &[CaptureTarget],
+    selected_agent: Option<&str>,
+    draft: &str,
+    on_action: &ActionCallback,
+) -> View {
     let mut target_row = hstack().gap(px(8.0));
     for target in targets {
         let selected = selected_agent == Some(target.agent_path.as_str());
+        let cb = Arc::clone(on_action);
+        let agent_path = target.agent_path.clone();
         target_row = target_row.child(
             hstack()
                 .px(px(10.0))
@@ -201,9 +283,14 @@ pub fn capture_view(targets: &[CaptureTarget], selected_agent: Option<&str>, dra
                 } else {
                     rgb(0x1F242D)
                 })
+                .cursor_pointer()
+                .on_press(move || cb(UiAction::SelectCaptureTarget(agent_path.clone())))
                 .child(text(target.label.clone()).text_color(rgb(0xF8FAFC))),
         );
     }
+
+    let voice_cb = Arc::clone(on_action);
+    let submit_cb = Arc::clone(on_action);
 
     vstack()
         .w_full()
@@ -235,6 +322,8 @@ pub fn capture_view(targets: &[CaptureTarget], selected_agent: Option<&str>, dra
                         .py(px(8.0))
                         .rounded(px(8.0))
                         .bg(rgb(0x272B33))
+                        .cursor_pointer()
+                        .on_press(move || voice_cb(UiAction::CaptureVoice))
                         .child(text("Voice").text_color(rgb(0xF8FAFC))),
                 )
                 .child(
@@ -243,13 +332,15 @@ pub fn capture_view(targets: &[CaptureTarget], selected_agent: Option<&str>, dra
                         .py(px(8.0))
                         .rounded(px(8.0))
                         .bg(rgb(0x2563EB))
+                        .cursor_pointer()
+                        .on_press(move || submit_cb(UiAction::SubmitCapture))
                         .child(text("Dispatch").text_color(rgb(0xFFFFFF))),
                 ),
         )
 }
 
 /// Bottom mobile navigation tab bar for the 3 HITE screens.
-pub fn tab_bar(active: MobileTab, on_select: impl Fn(MobileTab) + Copy + 'static) -> View {
+pub fn tab_bar(active: MobileTab, on_action: &ActionCallback) -> View {
     let tabs = [
         (MobileTab::Yields, "Yields"),
         (MobileTab::Workstreams, "Workstreams"),
@@ -263,12 +354,13 @@ pub fn tab_bar(active: MobileTab, on_select: impl Fn(MobileTab) + Copy + 'static
         .bg(rgb(0x14161A));
     for (tab, label) in tabs {
         let is_active = tab == active;
+        let cb = Arc::clone(on_action);
         bar = bar.child(
             hstack()
                 .px(px(12.0))
                 .py(px(6.0))
                 .cursor_pointer()
-                .on_press(move || on_select(tab))
+                .on_press(move || cb(UiAction::SelectTab(tab)))
                 .child(text(label).text_color(if is_active {
                     rgb(0x60A5FA)
                 } else {

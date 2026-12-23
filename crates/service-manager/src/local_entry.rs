@@ -116,7 +116,8 @@ impl LocalEntryService {
             .replace_mount(mount_path, transport, access);
     }
 
-    pub(crate) fn login_namespace(&self) -> LiveNamespace {
+    /// Clone the host's live Login Namespace Template (read/observe handle).
+    pub fn login_namespace(&self) -> LiveNamespace {
         self.login_namespace.clone()
     }
 
