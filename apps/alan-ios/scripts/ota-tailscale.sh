@@ -70,6 +70,11 @@ for d in ("~/Library/Developer/Xcode/UserData/Provisioning Profiles", "~/Library
             data = plistlib.loads(subprocess.check_output(["security", "cms", "-D", "-i", p], stderr=subprocess.DEVNULL))
         except Exception:
             continue
+        plats = data.get("Platform") or ["iOS"]
+        if "iOS" not in plats:
+            continue
+        if not (data.get("ProvisionedDevices") or data.get("ProvisionsAllDevices")):
+            continue
         exp = data.get("ExpirationDate")
         if exp and (exp if exp.tzinfo else exp.replace(tzinfo=datetime.timezone.utc)) <= now:
             continue
@@ -89,24 +94,49 @@ print(f"{hits[0][2]}\t{hits[0][3]}")
 PY
 }
 
-discover_sign_identity() {
-    python3 - "$1" <<'PY'
-import re, subprocess, sys
-team = sys.argv[1]
+prepare_profile_signing() {
+    python3 - "$1" "$2" "$3" "$4" <<'PY'
+import datetime, hashlib, plistlib, re, subprocess, sys
+prof, bid, req_id, ent_out = sys.argv[1:5]
+data = plistlib.loads(subprocess.check_output(["security", "cms", "-D", "-i", prof], stderr=subprocess.DEVNULL))
+if "iOS" not in (data.get("Platform") or ["iOS"]):
+    sys.exit("provisioning profile does not target iOS")
+if not (data.get("ProvisionedDevices") or data.get("ProvisionsAllDevices")):
+    sys.exit("provisioning profile is App Store / non-OTA (missing ProvisionedDevices or ProvisionsAllDevices)")
+exp = data.get("ExpirationDate")
+now = datetime.datetime.now(datetime.timezone.utc)
+if exp and (exp if exp.tzinfo else exp.replace(tzinfo=datetime.timezone.utc)) <= now:
+    sys.exit("provisioning profile is expired")
+ent = dict(data.get("Entitlements") or {})
+app_id = ent.get("application-identifier", "")
+if "." not in app_id:
+    sys.exit("provisioning profile missing Entitlements.application-identifier")
+team, pat = app_id.split(".", 1)
+if not (pat == bid or pat == "*" or (pat.endswith(".*") and bid.startswith(pat[:-1]))):
+    sys.exit(f"bundle-id '{bid}' does not match profile application-identifier '{app_id}'")
+ent["application-identifier"] = f"{team}.{bid}"
+if isinstance(ent.get("keychain-access-groups"), list):
+    ent["keychain-access-groups"] = [
+        f"{team}.{bid}" if g == f"{team}.*" or (g.startswith(f"{team}.") and g.endswith(".*") and bid.startswith(g[len(team) + 1 : -1])) else g
+        for g in ent["keychain-access-groups"]
+    ]
+with open(ent_out, "wb") as f:
+    plistlib.dump(ent, f)
+allowed = {hashlib.sha1(c).hexdigest().upper() for c in (data.get("DeveloperCertificates") or [])}
+if req_id:
+    print(req_id)
+    sys.exit(0)
 out = subprocess.check_output(["security", "find-identity", "-v", "-p", "codesigning"], stderr=subprocess.DEVNULL, text=True)
 cands = []
 for line in out.splitlines():
     m = re.match(r'^\s*\d+\)\s+([0-9A-F]{40})\s+"([^"]+)"', line)
-    if not m:
-        continue
-    sha, name = m.group(1), m.group(2)
-    t = 1 if (team and f"({team})" in name) else 0
-    k = 2 if "Distribution" in name else (1 if "Development" in name else 0)
-    cands.append((t, k, sha))
+    if m and m.group(1) in allowed:
+        k = 2 if "Distribution" in m.group(2) else (1 if "Development" in m.group(2) else 0)
+        cands.append((k, m.group(1)))
 if not cands:
-    sys.exit(1)
-cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
-print(cands[0][2])
+    sys.exit("no local codesigning identity matches profile DeveloperCertificates")
+cands.sort(reverse=True)
+print(cands[0][1])
 PY
 }
 
@@ -122,25 +152,26 @@ package_app_to_ipa() {
 build_and_package_ipa() {
     local dest_ipa="$1"
     [[ "$(uname -s)" == "Darwin" ]] || die "--build requires macOS with Xcode/codesign"
-    for cmd in cargo codesign plutil security zip; do
+    for cmd in cargo codesign python3 security zip; do
         command -v "$cmd" >/dev/null 2>&1 || die "--build requires '$cmd' on PATH"
     done
     if [[ -z "$PROFILE_PATH" ]]; then
         local found
-        found="$(discover_profile "$BUNDLE_ID")" || die "no matching valid .mobileprovision for '$BUNDLE_ID'; pass --profile <path>"
+        found="$(discover_profile "$BUNDLE_ID")" || die "no matching valid OTA .mobileprovision for '$BUNDLE_ID'; pass --profile <path>"
         PROFILE_PATH="${found%%$'\t'*}"
         [[ -n "$TEAM_ID" ]] || TEAM_ID="${found#*$'\t'}"
     fi
     [[ -f "$PROFILE_PATH" ]] || die "provisioning profile not found: $PROFILE_PATH"
-    if [[ -z "$SIGN_IDENTITY" ]]; then
-        SIGN_IDENTITY="$(discover_sign_identity "$TEAM_ID")" || die "no valid codesigning identity found; pass --sign-identity <id>"
-    fi
+
+    STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/alan-ios-ota-stage.XXXXXX")"
+    local app_bundle="$STAGE_DIR/Payload/Alan.app" entitlements="$STAGE_DIR/entitlements.plist"
+    SIGN_IDENTITY="$(prepare_profile_signing "$PROFILE_PATH" "$BUNDLE_ID" "$SIGN_IDENTITY" "$entitlements")" \
+        || die "failed to validate profile or match signing identity"
+
     cargo build --manifest-path "$CARGO_TOML" --release --target aarch64-apple-ios
     local bin_path="$APP_DIR/target/aarch64-apple-ios/release/alan-ios"
     [[ -f "$bin_path" ]] || die "built binary not found at $bin_path"
 
-    STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/alan-ios-ota-stage.XXXXXX")"
-    local app_bundle="$STAGE_DIR/Payload/Alan.app" entitlements="$STAGE_DIR/entitlements.plist"
     mkdir -p "$app_bundle"
     cp "$bin_path" "$app_bundle/alan-ios" && chmod 0755 "$app_bundle/alan-ios"
     cp "$PROFILE_PATH" "$app_bundle/embedded.mobileprovision"
@@ -161,7 +192,6 @@ build_and_package_ipa() {
 <key>UILaunchScreen</key><dict/><key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
 </dict></plist>
 EOF
-    security cms -D -i "$PROFILE_PATH" | plutil -extract Entitlements xml1 -o "$entitlements" -
     codesign --force --sign "$SIGN_IDENTITY" --entitlements "$entitlements" --timestamp=none "$app_bundle"
     rm -f "$dest_ipa"
     (cd "$STAGE_DIR" && zip -qry "$dest_ipa" Payload)
