@@ -12,7 +12,7 @@ use clap::Args;
 
 const ENV_DESKTOPFS_ALLOW_APPS: &str = "ALAN_DESKTOPFS_ALLOW_APPS";
 const ENV_DESKTOPFS_ALLOW_FULL_SCREEN: &str = "ALAN_DESKTOPFS_ALLOW_FULL_SCREEN";
-const ENV_DESKTOPFS_NSH_DISCOVERY_DIRS: &str = "ALAN_DESKTOPFS_NSH_DISCOVERY_DIRS";
+pub(crate) const ENV_DESKTOPFS_NSH_DISCOVERY_DIRS: &str = "ALAN_DESKTOPFS_NSH_DISCOVERY_DIRS";
 const ENV_DESKTOPFS_TAINTED: &str = "ALAN_DESKTOPFS_TAINTED";
 
 /// Hidden arguments for `alan __fileserver-desktop`.
@@ -53,8 +53,16 @@ fn parse_allow_apps(args: &[String], env_val: Option<&str>) -> Vec<String> {
     out
 }
 
-fn parse_discovery_dirs(args: &[PathBuf], env_val: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
-    let mut out = args.to_vec();
+pub(crate) fn parse_discovery_dirs(
+    args: &[PathBuf],
+    env_val: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(args.len());
+    for path in args {
+        if !path.as_os_str().is_empty() && !out.contains(path) {
+            out.push(path.clone());
+        }
+    }
     if let Some(raw) = env_val {
         for path in std::env::split_paths(raw) {
             if !path.as_os_str().is_empty() && !out.contains(&path) {

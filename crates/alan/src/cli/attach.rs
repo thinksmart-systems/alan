@@ -6,7 +6,7 @@
 //! `AlanOsHost` (ADR-0047).
 
 use std::path::{Path, PathBuf};
-#[cfg(feature = "tui")]
+#[cfg(any(feature = "tui", test))]
 use std::sync::Arc;
 
 use alan_os_host::HostEndpointPaths;
@@ -16,7 +16,7 @@ use alan_os_host::remote_iroh::{ReverseExportAccess, validate_export_name};
 #[cfg(any(feature = "tui", test))]
 use alan_os_host::{AttachedNamespace, LocalAttachment};
 use alan_service_manager::desktopfs::valid_app_id;
-#[cfg(feature = "tui")]
+#[cfg(any(feature = "tui", test))]
 use alan_service_manager::desktopfs::{
     DesktopFs, DesktopFsConfig, UnixNshAgentBridge, default_platform,
 };
@@ -83,6 +83,26 @@ pub fn parse_export_desktop_apps(raw: &[String]) -> Result<Vec<String>> {
     Ok(out)
 }
 
+#[cfg(any(feature = "tui", test))]
+fn build_reverse_desktop_fs(
+    desktop_apps: Vec<String>,
+    explicit_nsh_dirs: &[PathBuf],
+    env_nsh_dirs: Option<&std::ffi::OsStr>,
+) -> Arc<DesktopFs> {
+    // Reverse-exported CLI desktop mounts stay strictly read-only until an interactive
+    // host-side Yield approval UI (Phase C3 `Alan.app`) is attached.
+    let discovery_dirs =
+        super::fileserver_desktop::parse_discovery_dirs(explicit_nsh_dirs, env_nsh_dirs);
+    let desktop_cfg = DesktopFsConfig::new()
+        .with_read_only(true)
+        .with_allowlisted_apps(desktop_apps);
+    Arc::new(DesktopFs::new(
+        default_platform(),
+        Arc::new(UnixNshAgentBridge::new(discovery_dirs)),
+        desktop_cfg,
+    ))
+}
+
 #[cfg(feature = "tui")]
 async fn teardown_reverse_exports(
     desktop_export: Option<Arc<DesktopFs>>,
@@ -138,6 +158,13 @@ pub struct AttachArgs {
         requires = "remote"
     )]
     pub export_desktop_apps: Vec<String>,
+    /// Explicit `nsh-agent/0.3` discovery directory for reverse-exported desktop apps (repeatable; also `ALAN_DESKTOPFS_NSH_DISCOVERY_DIRS`).
+    #[arg(
+        long = "export-desktop-nsh-dir",
+        value_name = "DIR",
+        requires = "export_desktop_apps"
+    )]
+    pub export_desktop_nsh_dirs: Vec<PathBuf>,
 }
 
 /// Validate and normalize an in-namespace `--agent` target path.
@@ -258,6 +285,13 @@ pub async fn run(args: AttachArgs) -> Result<()> {
                     spec.local_dir.display()
                 );
             }
+            for dir in &args.export_desktop_nsh_dirs {
+                anyhow::ensure!(
+                    dir.is_dir(),
+                    "`--export-desktop-nsh-dir {}` path is not an existing directory",
+                    dir.display()
+                );
+            }
             let store = alan_os_host::remote_iroh::RemoteHostStore::detect()?;
             let relay_cfg = super::remote::resolve_relay_config(&store, args.relays)?;
             let attached =
@@ -286,16 +320,13 @@ pub async fn run(args: AttachArgs) -> Result<()> {
                 }
             }
             if !desktop_apps.is_empty() {
-                // Reverse-exported CLI desktop mounts stay strictly read-only until an interactive
-                // host-side Yield approval UI (Phase C3 `Alan.app`) is attached.
-                let desktop_cfg = DesktopFsConfig::new()
-                    .with_read_only(true)
-                    .with_allowlisted_apps(desktop_apps);
-                let desktop_fs = Arc::new(DesktopFs::new(
-                    default_platform(),
-                    Arc::new(UnixNshAgentBridge::new(Vec::new())),
-                    desktop_cfg,
-                ));
+                let env_nsh_dirs =
+                    std::env::var_os(super::fileserver_desktop::ENV_DESKTOPFS_NSH_DISCOVERY_DIRS);
+                let desktop_fs = build_reverse_desktop_fs(
+                    desktop_apps,
+                    &args.export_desktop_nsh_dirs,
+                    env_nsh_dirs.as_deref(),
+                );
                 match attached
                     .export_file_server(
                         "desktop",
@@ -575,6 +606,18 @@ mod tests {
             .is_err()
         );
 
+        assert!(
+            Cli::try_parse_from([
+                "alan",
+                "attach",
+                "--remote",
+                "studio",
+                "--export-desktop-nsh-dir",
+                "/tmp/nsh",
+            ])
+            .is_err()
+        );
+
         let parsed = Cli::try_parse_from([
             "alan",
             "attach",
@@ -584,6 +627,10 @@ mod tests {
             "com.apple.TextEdit",
             "--export-desktop-app",
             "alan-gui",
+            "--export-desktop-nsh-dir",
+            "/tmp/nsh-a",
+            "--export-desktop-nsh-dir",
+            "/tmp/nsh-b",
         ])
         .unwrap();
         let Some(Commands::Attach(args)) = parsed.command else {
@@ -593,6 +640,109 @@ mod tests {
             parse_export_desktop_apps(&args.export_desktop_apps).unwrap(),
             vec!["com.apple.TextEdit", "alan-gui"]
         );
+        assert_eq!(
+            args.export_desktop_nsh_dirs,
+            vec![PathBuf::from("/tmp/nsh-a"), PathBuf::from("/tmp/nsh-b")]
+        );
         assert!(parse_export_desktop_apps(&["../escape".to_string()]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reverse_desktop_fs_discovers_nsh_bridge_from_explicit_and_env_dirs() {
+        use alan_service_manager::desktopfs::{
+            DesktopAppDriver, DesktopSnapshot, NshAppDiscoveryManifest,
+        };
+        use std::os::unix::fs::MetadataExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::Builder::new()
+            .prefix("alan-attach-nsh-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let canonical_dir = std::fs::canonicalize(dir.path()).unwrap();
+        let uid = std::fs::metadata(&canonical_dir).unwrap().uid();
+        let socket_path = canonical_dir.join("control.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let manifest = NshAppDiscoveryManifest {
+            app_id: "cadio".to_string(),
+            protocol: "nsh-agent/0.3".to_string(),
+            pid: std::process::id(),
+            uid,
+            boot_id: Some("attach-test-boot".to_string()),
+            socket: socket_path.clone(),
+            viewport_socket: None,
+            started_at: Some(1_700_000_000),
+        };
+        std::fs::write(
+            canonical_dir.join("app.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let bridge_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let resp = serde_json::json!({
+                        "id": req["id"],
+                        "ok": true,
+                        "result": {
+                            "app": "cadio",
+                            "components": [
+                                {"ref": "btn-extrude", "role": "button", "label": "Extrude", "enabled": true}
+                            ]
+                        }
+                    });
+                    let mut wire = serde_json::to_vec(&resp).unwrap();
+                    wire.push(b'\n');
+                    let _ = write_half.write_all(&wire).await;
+                    let _ = write_half.flush().await;
+                });
+            }
+        });
+
+        // 1. Discovers via explicit `--export-desktop-nsh-dir`
+        let fs_explicit = build_reverse_desktop_fs(
+            vec!["cadio".to_string()],
+            std::slice::from_ref(&canonical_dir),
+            None,
+        );
+        let shell_explicit = Shell::new(alan_ap::InProcessTransport::new(fs_explicit));
+        let snap_explicit: DesktopSnapshot =
+            serde_json::from_slice(&shell_explicit.cat("/apps/cadio/snapshot").await.unwrap())
+                .unwrap();
+        assert_eq!(snap_explicit.driver, DesktopAppDriver::NshAgent);
+        assert_eq!(snap_explicit.elements.len(), 1);
+        assert_eq!(snap_explicit.elements[0].ref_id, "btn-extrude");
+        assert_eq!(
+            shell_explicit
+                .write(
+                    "/apps/cadio/act",
+                    br#"{"action":"press","ref":"btn-extrude"}"#
+                )
+                .await
+                .unwrap_err(),
+            ErrorCode::NoAccess
+        );
+
+        // 2. Discovers via `ALAN_DESKTOPFS_NSH_DISCOVERY_DIRS` env value
+        let env_joined = std::env::join_paths([canonical_dir.clone()]).unwrap();
+        let fs_env =
+            build_reverse_desktop_fs(vec!["cadio".to_string()], &[], Some(env_joined.as_os_str()));
+        let shell_env = Shell::new(alan_ap::InProcessTransport::new(fs_env));
+        let snap_env: DesktopSnapshot =
+            serde_json::from_slice(&shell_env.cat("/apps/cadio/snapshot").await.unwrap()).unwrap();
+        assert_eq!(snap_env.driver, DesktopAppDriver::NshAgent);
+        assert_eq!(snap_env.elements[0].ref_id, "btn-extrude");
+
+        bridge_task.abort();
     }
 }
