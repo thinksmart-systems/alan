@@ -262,10 +262,16 @@ pub(crate) fn chooser(
                                 }
                             }
                         }
+                        let q = query.get();
+                        let limit = if q.trim().is_empty() { 40 } else { 60 };
                         store.routing.with(|r| {
-                            r.as_ref()
-                                .map(|r| targets(r, role, &merged, &query.get()))
-                                .unwrap_or_default()
+                            let mut all = r
+                                .as_ref()
+                                .map(|r| targets(r, role, &merged, &q))
+                                .unwrap_or_default();
+                            let total = all.len();
+                            all.truncate(limit);
+                            (all, total)
                         })
                     });
                     let search = input()
@@ -291,7 +297,7 @@ pub(crate) fn chooser(
                             "ArrowDown" => cursor.update(|v| {
                                 *v = Some(
                                     v.map_or(0, |i| i + 1)
-                                        .min(choices.get().len().saturating_sub(1)),
+                                        .min(choices.get().0.len().saturating_sub(1)),
                                 )
                             }),
                             "ArrowUp" => {
@@ -301,7 +307,7 @@ pub(crate) fn chooser(
                         })
                         .on_submit(move |_: &str| {
                             if let Some(i) = cursor.get_untracked()
-                                && let Some(s) = choices.get().get(i)
+                                && let Some(s) = choices.get().0.get(i)
                             {
                                 choose(s.clone())
                             }
@@ -312,17 +318,12 @@ pub(crate) fn chooser(
                             return list.child(small("Loading accounts…"));
                         };
                         let mut last = "";
-                        let all = choices.get();
-                        let total = all.len();
-                        let limit = if query.with(|q| q.trim().is_empty()) {
-                            40
-                        } else {
-                            60
-                        };
-                        if all.is_empty() {
+                        let (visible, total) = choices.get();
+                        let shown = visible.len();
+                        if visible.is_empty() {
                             list = list.child(small("No matching models or pools.").p(px(8.)))
                         }
-                        for (idx, choice) in all.into_iter().take(limit).enumerate() {
+                        for (idx, choice) in visible.into_iter().enumerate() {
                             let (name, mut source) = choice.labels();
                             let pool = choice.target.strip_prefix("pools/");
                             let section = if pool.is_some() { "Pools" } else { "Models" };
@@ -378,9 +379,9 @@ pub(crate) fn chooser(
                             item = item.child(mark);
                             list = list.child(item)
                         }
-                        if total > limit {
+                        if total > shown {
                             list = list.child(
-                                caption(format!("Showing {limit} of {total} · Type to filter"))
+                                caption(format!("Showing {shown} of {total} · Type to filter"))
                                     .mx(px(9.))
                                     .my(px(4.)),
                             );
