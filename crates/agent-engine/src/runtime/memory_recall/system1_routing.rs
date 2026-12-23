@@ -1,5 +1,6 @@
 //! System 1 pre-turn memory routing: Stage 0 short-circuit, Stage 2 single-shot batch scoring,
-//! abstention, calibration-aware gating, fail-open fallback to BM25, and redacted rollout telemetry.
+//! abstention, adaptive calibrated/generation-only dispatch, fail-open omission on failure,
+//! and redacted rollout telemetry.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -584,11 +585,7 @@ fn finalize_routed_response(
         MemoryRoutingMode::Off => (baseline_bundle, false, None),
         MemoryRoutingMode::Shadow => (baseline_bundle, false, None),
         MemoryRoutingMode::Active => {
-            if response.calibration == CalibrationKind::Uncalibrated
-                && !memory_config.allow_uncalibrated_routing
-            {
-                (None, false, Some("uncalibrated_evaluator"))
-            } else if abstained {
+            if abstained {
                 (None, true, None)
             } else {
                 let selected_full_paths = scored_candidates

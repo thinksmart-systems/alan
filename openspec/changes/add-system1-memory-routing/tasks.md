@@ -2,7 +2,7 @@
 
 - [ ] 1.1 Extract `try_decision_with_tier2` from `crates/agent-engine/src/runtime/smart_approval/tier2_fallback.rs` into a shared System 1 decision runner reused by both `smart_approval` and `memory_recall`.
 - [ ] 1.2 Split `crates/agent-engine/src/runtime/memory_recall.rs` into deterministic hybrid candidate collection (`RecallCandidate` capped by configurable `max_routing_candidates` [default `48`, clamped `1..=64`], allocated proportionally across BM25 35% + `topics/`/project summary 45% + recent `episodic/`/`daily/` 20% with spillover) and final `## Runtime Recall Bundle` rendering while keeping existing deterministic recall behavior unchanged when routing is `off`.
-- [ ] 1.3 Add `routing_mode` (`off` | `shadow` | `active`), `routing_timeout_ms`, `max_routing_candidates` (default `48`, clamped `1..=64`), and `allow_uncalibrated_routing` with backward-compatible defaults to `MemoryConfig` in `crates/agent-engine/src/config/memory.rs` (re-exported from `config.rs`).
+- [ ] 1.3 Add `routing_mode` (`active` [default] | `shadow` | `off`), `routing_timeout_ms`, and `max_routing_candidates` (default `48`, clamped `1..=64`) with backward-compatible defaults to `MemoryConfig` in `crates/agent-engine/src/config/memory.rs` (re-exported from `config.rs`).
 
 ## 2. System 1 Batch Scoring, Fail-Open Fallback & Telemetry
 

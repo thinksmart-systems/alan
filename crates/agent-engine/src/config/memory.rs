@@ -8,11 +8,11 @@ use std::path::PathBuf;
 #[serde(rename_all = "snake_case")]
 pub enum MemoryRoutingMode {
     /// Disabled: use deterministic BM25 pre-turn recall only.
-    #[default]
     Off,
     /// Diagnostic shadow mode: evaluate System 1 routing and record comparison, but inject BM25 recall.
     Shadow,
-    /// Active mode: inject System 1-selected memory candidates with abstention and fail-open fallback.
+    /// Active mode: inject System 1-selected memory candidates with abstention and non-blocking omission on failure.
+    #[default]
     Active,
 }
 
@@ -44,7 +44,7 @@ pub struct MemoryConfig {
     /// (default `false` so daily dreaming stays zero-extra-cost deterministic).
     #[serde(default)]
     pub dream_llm_eval_judge: bool,
-    /// Pre-turn System 1 memory routing mode (`off`, `shadow`, or `active`; default `off`).
+    /// Pre-turn System 1 memory routing mode (`active`, `shadow`, or `off`; default `active`).
     #[serde(default)]
     pub routing_mode: MemoryRoutingMode,
     /// Per-turn timeout in milliseconds for System 1 memory routing (default `1_200`).
@@ -53,10 +53,6 @@ pub struct MemoryConfig {
     /// Stage 1 candidate pool cap for System 1 memory routing (default `48`, clamped `1..=64`).
     #[serde(default = "default_memory_routing_max_candidates")]
     pub max_routing_candidates: usize,
-    /// Opt-in to allow generation-only (`Uncalibrated`) System 1 evaluators in `active` routing
-    /// (default `false`).
-    #[serde(default)]
-    pub allow_uncalibrated_routing: bool,
 }
 
 fn default_memory_brief_time() -> String {
@@ -95,10 +91,9 @@ impl Default for MemoryConfig {
             strict_store: true,
             brief_time: default_memory_brief_time(),
             dream_llm_eval_judge: false,
-            routing_mode: MemoryRoutingMode::Off,
+            routing_mode: MemoryRoutingMode::Active,
             routing_timeout_ms: default_memory_routing_timeout_ms(),
             max_routing_candidates: default_memory_routing_max_candidates(),
-            allow_uncalibrated_routing: false,
         }
     }
 }

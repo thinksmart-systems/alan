@@ -23,11 +23,12 @@ When System 1 memory routing is enabled, Alan SHALL score a bounded, namespace-s
 - **THEN** Alan spends zero System 1 calls for pre-turn recall
 
 ### Requirement: System 1 memory routing enforces calibration, privacy, and authority boundaries
-Alan SHALL restrict System 1 memory routing to candidates already visible in the Process's authorized Memory Store, scrub candidate previews and turn context with `redact_secret_tokens` before calling `/mnt/llm/system1/decide`, and keep memory routing advice strictly non-authoritative. Generation-only (`Uncalibrated`) System 1 bindings SHALL NOT alter active recall selection unless explicitly opted in via configuration.
+Alan SHALL restrict System 1 memory routing to candidates already visible in the Process's authorized Memory Store, scrub candidate previews and turn context with `redact_secret_tokens` before calling `/mnt/llm/system1/decide`, and keep memory routing advice strictly non-authoritative. Routing SHALL adapt automatically to calibrated or generation-only (`Uncalibrated`) System 1 bindings and record calibration provenance in rollout telemetry.
 
-#### Scenario: Uncalibrated evaluator does not inject unvetted recall by default
-- **WHEN** `memory.routing_mode` is `active`, `allow_uncalibrated_routing` is `false`, and `/mnt/llm/system1` resolves to an `Uncalibrated` generation-only evaluator
-- **THEN** Alan omits `## Runtime Recall Bundle` rather than applying uncalibrated active selection or falling back to unvetted BM25 hits
+#### Scenario: Active routing adapts to generation-only System 1 bindings automatically
+- **WHEN** `memory.routing_mode` is `active` and `/mnt/llm/system1` resolves to an `Uncalibrated` generation-only evaluator
+- **THEN** Alan adaptively routes via the sparse generation fast path without requiring a separate opt-in toggle
+- **AND** Alan records `calibration = "uncalibrated"` provenance in the `memory_recall_decision` rollout event
 
 #### Scenario: Redacted shadow evaluation compares System 1 against deterministic recall
 - **WHEN** `memory.routing_mode` is `shadow`

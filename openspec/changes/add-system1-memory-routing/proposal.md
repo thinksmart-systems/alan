@@ -63,5 +63,7 @@ database, knowledge graph, or new Process type.
   `Memory Store` namespace boundaries; introduces no new FileServer, kernel
   Process type, vector store, or execution authority.
 - Leaves `qualify-agent-input-routing` and `compose-intelligence-capabilities`
-  work-routing evaluation parked. Slice 1 ships with `routing_mode = off` by
-  default and `shadow` opt-in for qualification before any default activation.
+  work-routing evaluation parked. `routing_mode` defaults to `active` (with
+  `shadow` and `off` available for diagnostics or deterministic fallback), and
+  dispatch adapts automatically to calibrated vs generation-only System 1
+  bindings.

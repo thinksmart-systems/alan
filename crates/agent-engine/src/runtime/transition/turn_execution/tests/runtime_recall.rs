@@ -23,6 +23,7 @@ async fn test_run_turn_includes_runtime_recall_bundle_for_identity_query() {
         .with_seen_requests(seen_requests.clone()),
     );
     state.core_config.memory.store_dir = Some(memory_dir);
+    state.core_config.memory.routing_mode = crate::config::MemoryRoutingMode::Off;
     state.prompt_cache = prompt_cache_for_definition_root(&definition_root, Vec::new());
 
     let cancel = CancellationToken::new();
@@ -98,6 +99,7 @@ async fn test_run_turn_includes_runtime_recall_bundle_for_continuity_query() {
         .with_seen_requests(seen_requests.clone()),
     );
     state.core_config.memory.store_dir = Some(memory_dir);
+    state.core_config.memory.routing_mode = crate::config::MemoryRoutingMode::Off;
     state.prompt_cache = prompt_cache_for_definition_root(&definition_root, Vec::new());
 
     let cancel = CancellationToken::new();
@@ -187,6 +189,7 @@ async fn test_run_turn_includes_runtime_recall_bundle_for_recent_query_fallback(
         .with_seen_requests(seen_requests.clone()),
     );
     state.core_config.memory.store_dir = Some(memory_dir);
+    state.core_config.memory.routing_mode = crate::config::MemoryRoutingMode::Off;
     state.prompt_cache = prompt_cache_for_definition_root(&definition_root, Vec::new());
 
     let cancel = CancellationToken::new();
@@ -263,6 +266,7 @@ async fn test_run_turn_pre_turn_compaction_accounts_for_runtime_recall_budget() 
         .with_seen_requests(seen_requests.clone()),
     );
     state.core_config.memory.store_dir = Some(memory_dir.clone());
+    state.core_config.memory.routing_mode = crate::config::MemoryRoutingMode::Off;
     state.prompt_cache = prompt_cache_for_definition_root(&definition_root, Vec::new());
     state
         .prompt_cache
@@ -417,6 +421,7 @@ async fn test_run_turn_keeps_system_prompt_static_and_deduplicates_bootstrapped_
             .with_seen_requests(seen_requests.clone()),
     );
     state.core_config.memory.store_dir = Some(memory_dir.clone());
+    state.core_config.memory.routing_mode = crate::config::MemoryRoutingMode::Off;
     state.prompt_cache = prompt_cache_for_definition_root(&definition_root, Vec::new());
     state.prompt_cache.set_memory_store_dir(Some(memory_dir));
 
