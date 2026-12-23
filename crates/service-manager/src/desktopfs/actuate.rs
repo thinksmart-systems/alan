@@ -394,7 +394,7 @@ impl DesktopFs {
         let sensitive_snapshot =
             classify_sensitive_app(&app.id, app.bundle_id.as_deref(), &app.display_name)
                 .filter(|m| m.kind.gates_snapshot())
-                .or(self.check_target_window_sensitivity(&app, None).await?);
+                .or(self.check_target_window_sensitivity(&app).await?);
         if let Some(sensitive) = sensitive_snapshot {
             let fp = snapshot_fingerprint(&app.id);
             let approved = self.state.lock().await.consume_any_approved_yield(
@@ -631,30 +631,45 @@ impl DesktopFs {
             return Err(ErrorCode::NoAccess);
         }
 
-        // 3 & 4. Sensitive-surface gate and context-taint gate (single-use human Yield;
-        //        approving one action never clears `context_tainted`).
+        // 3. Sensitive-surface gate across ALL visible/focused windows of `app` (never narrowed
+        //    by an untrusted `request.window_id` because Accessibility `type_text`/`focus` target
+        //    the application's active focus).
         let sensitive_match =
-            classify_sensitive_app(&app.id, app.bundle_id.as_deref(), &app.display_name).or(self
-                .check_target_window_sensitivity(&app, request.window_id)
-                .await?);
-        // 4. Coordinate-click bounds enforcement before claiming Yield approvals so an
-        //    out-of-bounds click never consumes a human approval token.
-        if !route_via_nsh
-            && let Some(point) = request.point
-            && let Err((code, reason)) = self
-                .validate_coordinate_point(&app, request.window_id, point)
-                .await
-        {
-            self.record_terminal_receipt(
-                req_id,
-                &app.id,
-                driver,
-                DesktopActionOutcome::Denied,
-                None,
-                reason,
-            )
-            .await;
-            return Err(code);
+            classify_sensitive_app(&app.id, app.bundle_id.as_deref(), &app.display_name)
+                .or(self.check_target_window_sensitivity(&app).await?);
+        // 4. Target window_id and coordinate-click bounds enforcement before claiming Yield
+        //    approvals so an invalid target never consumes a human approval token.
+        if !route_via_nsh {
+            if let Some(point) = request.point {
+                if let Err((code, reason)) = self
+                    .validate_coordinate_point(&app, request.window_id, point)
+                    .await
+                {
+                    self.record_terminal_receipt(
+                        req_id,
+                        &app.id,
+                        driver,
+                        DesktopActionOutcome::Denied,
+                        None,
+                        reason,
+                    )
+                    .await;
+                    return Err(code);
+                }
+            } else if let Some(wanted_wid) = request.window_id
+                && let Err((code, reason)) = self.validate_target_window_id(&app, wanted_wid).await
+            {
+                self.record_terminal_receipt(
+                    req_id,
+                    &app.id,
+                    driver,
+                    DesktopActionOutcome::Denied,
+                    None,
+                    reason,
+                )
+                .await;
+                return Err(code);
+            }
         }
 
         // 5. Sensitive surface, context_tainted, and nsh-agent/0.3 confirmToken Yield gates.
@@ -845,10 +860,35 @@ impl DesktopFs {
         }
     }
 
+    async fn validate_target_window_id(
+        &self,
+        app: &DesktopAppRecord,
+        wanted_window_id: u64,
+    ) -> Result<(), (ErrorCode, String)> {
+        let windows = self.platform.list_windows().await.map_err(|err| {
+            (
+                ErrorCode::NoAccess,
+                format!("window target validation failed closed: unable to list windows ({err})"),
+            )
+        })?;
+        let exists = windows.iter().any(|win| {
+            win.visible && win.window_id == wanted_window_id && window_belongs_to_app(win, app)
+        });
+        if !exists {
+            return Err((
+                ErrorCode::NoAccess,
+                format!(
+                    "target window_id `{wanted_window_id}` is not a visible window of allowlisted app `{}`",
+                    app.id
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     async fn check_target_window_sensitivity(
         &self,
         app: &DesktopAppRecord,
-        window_id: Option<u64>,
     ) -> Result<Option<SensitiveSurfaceMatch>, ErrorCode> {
         let windows = match self.platform.list_windows().await {
             Ok(windows) => windows,
@@ -863,10 +903,7 @@ impl DesktopFs {
             if !window_belongs_to_app(&win, app) {
                 continue;
             }
-            if window_id.is_some_and(|wanted| win.window_id != wanted) {
-                continue;
-            }
-            if window_id.is_none() && !win.focused && !win.visible {
+            if !win.focused && !win.visible {
                 continue;
             }
             if let Some(matched) = classify_sensitive_window(&win.title) {

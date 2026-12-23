@@ -764,3 +764,92 @@ async fn tainted_and_sensitive_nsh_confirm_token_approvals_compose_without_loop(
     .unwrap();
     assert_eq!(final_done.outcome, DesktopActionOutcome::Completed);
 }
+
+#[tokio::test]
+async fn window_id_cannot_bypass_sensitive_dialog_yield_gate() {
+    let platform = Arc::new(MemoryDesktopPlatform::new());
+    platform.seed_app(mk_app("com.apple.TextEdit", "TextEdit", 88));
+    platform.seed_window(mk_window(
+        101,
+        "com.apple.TextEdit",
+        "TextEdit",
+        "Notes.txt",
+        DesktopBounds {
+            x: 10,
+            y: 10,
+            width: 500,
+            height: 400,
+        },
+        false,
+    ));
+    platform.seed_window(mk_window(
+        102,
+        "com.apple.TextEdit",
+        "TextEdit",
+        "Enter Password to Unlock Document",
+        DesktopBounds {
+            x: 120,
+            y: 120,
+            width: 300,
+            height: 180,
+        },
+        true,
+    ));
+
+    let desktop = Arc::new(DesktopFs::new(
+        platform.clone(),
+        Arc::new(MemoryNshAgentBridge::new()),
+        DesktopFsConfig::new().with_allowlisted_apps(["com.apple.TextEdit"]),
+    ));
+    let mount = mount_rw(desktop);
+
+    // 1. Supplying a nonexistent `window_id` must fail closed (never bypass the sensitive dialog).
+    let bogus_wid = serde_json::to_vec(&json!({
+        "action": "type_text",
+        "text": "secret",
+        "window_id": 999_999
+    }))
+    .unwrap();
+    assert_eq!(
+        write_and_clunk(
+            &mount,
+            "/mnt/desktop/apps/com.apple.TextEdit/act",
+            &bogus_wid
+        )
+        .await
+        .unwrap_err(),
+        ErrorCode::NoAccess
+    );
+    assert!(platform.recorded_accessibility_actions().is_empty());
+
+    // 2. Supplying the non-sensitive sibling `window_id` (101) must STILL gate behind
+    //    `SensitiveSurface` Yield because `type_text` targets the app's active focus.
+    let sibling_wid = serde_json::to_vec(&json!({
+        "action": "type_text",
+        "text": "secret",
+        "window_id": 101
+    }))
+    .unwrap();
+    assert_eq!(
+        write_and_clunk(
+            &mount,
+            "/mnt/desktop/apps/com.apple.TextEdit/act",
+            &sibling_wid
+        )
+        .await
+        .unwrap_err(),
+        ErrorCode::NoAccess
+    );
+    let receipt: DesktopActionReceipt = serde_json::from_slice(
+        &read_path(&mount, "/mnt/desktop/apps/com.apple.TextEdit/act")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt.outcome, DesktopActionOutcome::YieldRequired);
+    assert_eq!(
+        receipt.yield_request.as_ref().unwrap().kind,
+        DesktopYieldKind::SensitiveSurface
+    );
+    assert!(platform.recorded_accessibility_actions().is_empty());
+}

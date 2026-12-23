@@ -120,6 +120,25 @@ JSON.stringify(out);
 "#;
 
 const JXA_AX_SNAPSHOT: &str = r#"
+function readBounds(obj) {
+  try {
+    const pos = obj.position();
+    const sz = obj.size();
+    if (pos && sz && pos.length >= 2 && sz.length >= 2) {
+      const width = Math.max(0, Math.round(Number(sz[0] || 0)));
+      const height = Math.max(0, Math.round(Number(sz[1] || 0)));
+      if (width > 0 && height > 0) {
+        return {
+          x: Math.round(Number(pos[0] || 0)),
+          y: Math.round(Number(pos[1] || 0)),
+          width,
+          height,
+        };
+      }
+    }
+  } catch (_) {}
+  return null;
+}
 function run(argv) {
   const req = JSON.parse(argv[0]);
   const se = Application('System Events');
@@ -129,7 +148,6 @@ function run(argv) {
   }
   const proc = procs[0];
   const elements = [];
-  let idx = 0;
   const wins = proc.windows();
   for (let w = 0; w < wins.length && elements.length < 64; w++) {
     const win = wins[w];
@@ -141,6 +159,7 @@ function run(argv) {
       label: title || null,
       enabled: true,
       focused: w === 0,
+      bounds: readBounds(win),
       actions: ['focus'],
     });
     let ui = [];
@@ -153,13 +172,13 @@ function run(argv) {
       try { role = String(el.role() || 'AXUnknown'); } catch (_) {}
       try { label = el.title() || el.description() || el.name() || null; } catch (_) {}
       try { enabled = Boolean(el.enabled()); } catch (_) {}
-      idx += 1;
       elements.push({
-        ref_id: 'ax-el-' + idx,
+        ref_id: 'ax-win-' + w + '-el-' + i,
         role: role,
         label: label ? String(label) : null,
         enabled: enabled,
         focused: false,
+        bounds: readBounds(el),
         actions: ['press'],
       });
     }
@@ -179,12 +198,48 @@ function run(argv) {
   const proc = procs[0];
   if (req.action === 'focus') {
     proc.frontmost = true;
-    return JSON.stringify({ ok: true, action: 'focus' });
+    if (typeof req.target_ref === 'string') {
+      const m = /^ax-win-(\d+)$/.exec(req.target_ref);
+      if (!m) {
+        throw new Error('invalid AX window target_ref: ' + req.target_ref);
+      }
+      const winIdx = Number(m[1]);
+      const wins = proc.windows();
+      if (!wins || winIdx >= wins.length) {
+        throw new Error('target AX window not found: ' + req.target_ref);
+      }
+      try { wins[winIdx].actions.byName('AXRaise').perform(); } catch (_) {}
+    }
+    return JSON.stringify({ ok: true, action: 'focus', target_ref: req.target_ref || null });
   }
   if (req.action === 'type_text' && typeof req.text === 'string') {
     proc.frontmost = true;
     se.keystroke(req.text);
     return JSON.stringify({ ok: true, action: 'type_text' });
+  }
+  if ((req.action === 'press' || req.action === 'click') && typeof req.target_ref === 'string') {
+    const m = /^ax-win-(\d+)-el-(\d+)$/.exec(req.target_ref);
+    if (!m) {
+      throw new Error('invalid AX element target_ref: ' + req.target_ref);
+    }
+    const winIdx = Number(m[1]);
+    const elIdx = Number(m[2]);
+    proc.frontmost = true;
+    const wins = proc.windows();
+    if (!wins || winIdx >= wins.length) {
+      throw new Error('target AX window not found: ' + req.target_ref);
+    }
+    const ui = wins[winIdx].uiElements();
+    if (!ui || elIdx >= ui.length) {
+      throw new Error('target AX element not found: ' + req.target_ref);
+    }
+    const el = ui[elIdx];
+    try {
+      el.actions.byName('AXPress').perform();
+    } catch (_) {
+      el.click();
+    }
+    return JSON.stringify({ ok: true, action: req.action, target_ref: req.target_ref });
   }
   if ((req.action === 'click' || req.action === 'press') && req.point) {
     proc.frontmost = true;
@@ -541,5 +596,33 @@ impl DesktopPlatform for MacOsDesktopPlatform {
     async fn cancel_pending_actuation(&self) -> Result<(), DesktopBackendError> {
         tracing::info!("desktopfs macOS adapter cancelled pending actuation on Takeover");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn macos_jxa_ax_scripts_parse_cleanly_and_align_target_refs() {
+        // Verify both JXA scripts compile cleanly under the real macOS JavaScriptCore engine
+        // without requiring Accessibility TCC permissions.
+        let platform = MacOsDesktopPlatform::new();
+        for (name, script) in [
+            ("JXA_AX_SNAPSHOT", JXA_AX_SNAPSHOT),
+            ("JXA_AX_ACT", JXA_AX_ACT),
+        ] {
+            let validator = "function run(argv) { new Function(argv[0]); return 'ok'; }";
+            let out = platform
+                .run_jxa(validator, Some(script), DesktopCancelSignal::never())
+                .await
+                .unwrap_or_else(|err| panic!("{name} failed JXA syntax parse: {err}"));
+            assert_eq!(out.trim(), "ok");
+        }
+        assert!(JXA_AX_SNAPSHOT.contains("'ax-win-' + w + '-el-' + i"));
+        assert!(JXA_AX_SNAPSHOT.contains("bounds: readBounds(el)"));
+        assert!(JXA_AX_ACT.contains("/^ax-win-(\\d+)-el-(\\d+)$/"));
+        assert!(JXA_AX_ACT.contains("AXPress"));
+        assert!(JXA_AX_ACT.contains("AXRaise"));
     }
 }

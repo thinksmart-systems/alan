@@ -131,16 +131,13 @@ pub struct AttachArgs {
     /// Explicitly reverse-export a local directory into `/mnt/term/<name>` on the remote lease (`<name>=<dir>[:ro|:rw]`, repeatable).
     #[arg(long = "export", value_name = "NAME=DIR[:ro|:rw]", requires = "remote")]
     pub exports: Vec<String>,
-    /// Explicitly reverse-export allowlisted local desktop apps into `/mnt/term/desktop` on the remote lease (repeatable; read-only by default).
+    /// Explicitly reverse-export allowlisted local desktop apps read-only into `/mnt/term/desktop` on the remote lease (repeatable).
     #[arg(
         long = "export-desktop-app",
         value_name = "APP_ID",
         requires = "remote"
     )]
     pub export_desktop_apps: Vec<String>,
-    /// Allow read-write GUI actuation on the reverse-exported `/mnt/term/desktop` mount (requires `--export-desktop-app`; starts tainted so mutations require human Yield).
-    #[arg(long = "export-desktop-rw", requires = "export_desktop_apps")]
-    pub export_desktop_rw: bool,
 }
 
 /// Validate and normalize an in-namespace `--agent` target path.
@@ -289,22 +286,22 @@ pub async fn run(args: AttachArgs) -> Result<()> {
                 }
             }
             if !desktop_apps.is_empty() {
-                let desktop_access = if args.export_desktop_rw {
-                    ReverseExportAccess::ReadWrite
-                } else {
-                    ReverseExportAccess::ReadOnly
-                };
+                // Reverse-exported CLI desktop mounts stay strictly read-only until an interactive
+                // host-side Yield approval UI (Phase C3 `Alan.app`) is attached.
                 let desktop_cfg = DesktopFsConfig::new()
-                    .with_read_only(!args.export_desktop_rw)
-                    .with_allowlisted_apps(desktop_apps)
-                    .with_context_tainted(true);
+                    .with_read_only(true)
+                    .with_allowlisted_apps(desktop_apps);
                 let desktop_fs = Arc::new(DesktopFs::new(
                     default_platform(),
                     Arc::new(UnixNshAgentBridge::new(Vec::new())),
                     desktop_cfg,
                 ));
                 match attached
-                    .export_file_server("desktop", desktop_fs.clone(), desktop_access)
+                    .export_file_server(
+                        "desktop",
+                        desktop_fs.clone(),
+                        ReverseExportAccess::ReadOnly,
+                    )
                     .await
                 {
                     Ok(handle) => {
@@ -561,7 +558,6 @@ mod tests {
             vec!["docs=/tmp/docs:ro", "scratch=/tmp/scratch:rw"]
         );
         assert!(args.export_desktop_apps.is_empty());
-        assert!(!args.export_desktop_rw);
     }
 
     #[test]
@@ -578,16 +574,6 @@ mod tests {
             ])
             .is_err()
         );
-        assert!(
-            Cli::try_parse_from([
-                "alan",
-                "attach",
-                "--remote",
-                "studio",
-                "--export-desktop-rw"
-            ])
-            .is_err()
-        );
 
         let parsed = Cli::try_parse_from([
             "alan",
@@ -598,7 +584,6 @@ mod tests {
             "com.apple.TextEdit",
             "--export-desktop-app",
             "alan-gui",
-            "--export-desktop-rw",
         ])
         .unwrap();
         let Some(Commands::Attach(args)) = parsed.command else {
@@ -608,7 +593,6 @@ mod tests {
             parse_export_desktop_apps(&args.export_desktop_apps).unwrap(),
             vec!["com.apple.TextEdit", "alan-gui"]
         );
-        assert!(args.export_desktop_rw);
         assert!(parse_export_desktop_apps(&["../escape".to_string()]).is_err());
     }
 }
