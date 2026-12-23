@@ -135,6 +135,9 @@ impl DesktopFs {
         let removed = {
             let mut state = self.state.lock().await;
             let removed = state.allowlist.remove(app_id);
+            if removed {
+                state.invalidate_observation_fids();
+            }
             state.bump(&Node::AppsDir);
             state.bump(&Node::WindowsDir);
             state.bump(&Node::Status);
@@ -160,6 +163,7 @@ impl DesktopFs {
         let list = next.list();
         let mut state = self.state.lock().await;
         state.allowlist = next;
+        state.invalidate_observation_fids();
         state.bump(&Node::AppsDir);
         state.bump(&Node::WindowsDir);
         state.bump(&Node::Status);
@@ -180,6 +184,7 @@ impl DesktopFs {
         let _gen = self.takeover.trigger(reason_str.clone());
         let overlay = {
             let mut state = self.state.lock().await;
+            state.invalidate_observation_fids();
             state.record_error(format!("takeover active: {reason_str}"));
             state.hide_overlay_for_takeover()
         };
@@ -474,28 +479,40 @@ impl FileServer for DesktopFs {
             return Ok(slice_bytes(&bytes, offset, count));
         }
 
-        let need_refresh = {
-            let state = self.state.lock().await;
-            let f = state.fids.get(&fid).ok_or(ErrorCode::NotFound)?;
-            offset == 0 || f.read_snapshot.is_none()
+        let (need_refresh, read_revoked) = {
+            let mut state = self.state.lock().await;
+            let f = state.fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
+            if offset == 0 {
+                f.read_revoked = false;
+            }
+            (offset == 0 || f.read_snapshot.is_none(), f.read_revoked)
         };
+        if read_revoked {
+            return Err(ErrorCode::NoAccess);
+        }
         if need_refresh {
             let bytes = self.computed_bytes(&node).await?;
             let mut state = self.state.lock().await;
             if let Some(f) = state.fids.get_mut(&fid) {
                 f.read_snapshot = Some(bytes);
+                f.read_revoked = false;
             } else {
                 return Err(ErrorCode::NotFound);
             }
+        } else if let Err(code) = self.revalidate_cached_read(&node).await {
+            let mut state = self.state.lock().await;
+            if let Some(f) = state.fids.get_mut(&fid) {
+                f.read_snapshot = None;
+                f.read_revoked = true;
+            }
+            return Err(code);
         }
         let state = self.state.lock().await;
-        let bytes = state
-            .fids
-            .get(&fid)
-            .ok_or(ErrorCode::NotFound)?
-            .read_snapshot
-            .as_ref()
-            .ok_or(ErrorCode::Io)?;
+        let f = state.fids.get(&fid).ok_or(ErrorCode::NotFound)?;
+        if f.read_revoked {
+            return Err(ErrorCode::NoAccess);
+        }
+        let bytes = f.read_snapshot.as_ref().ok_or(ErrorCode::NoAccess)?;
         Ok(slice_bytes(bytes, offset, count))
     }
 

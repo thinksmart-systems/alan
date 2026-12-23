@@ -28,7 +28,8 @@ pub trait DesktopPlatform: Send + Sync {
     /// Enumerate running desktop applications visible to the host adapter.
     async fn list_apps(&self) -> Result<Vec<DesktopAppRecord>, DesktopBackendError>;
 
-    /// Enumerate visible desktop windows.
+    /// Enumerate visible desktop windows in front-to-back z-order (topmost first, matching
+    /// macOS `CGWindowListCopyWindowInfo`).
     async fn list_windows(&self) -> Result<Vec<DesktopWindowInfo>, DesktopBackendError>;
 
     /// Capture an on-demand screenshot (honoring OS Screen Recording permissions).
@@ -215,10 +216,17 @@ impl MemoryDesktopPlatform {
         }
     }
 
-    /// Seed a visible window.
+    /// Seed a visible window behind previously seeded windows (front-to-back z-order).
     pub fn seed_window(&self, window: DesktopWindowInfo) {
         if let Ok(mut guard) = self.state.lock() {
             guard.windows.push(window);
+        }
+    }
+
+    /// Seed a visible window in front of all previously seeded windows (topmost in z-order).
+    pub fn seed_window_front(&self, window: DesktopWindowInfo) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.windows.insert(0, window);
         }
     }
 

@@ -463,6 +463,39 @@ impl DesktopFs {
         }
     }
 
+    /// Revalidate live observation gates before serving nonzero-offset cached chunks from an
+    /// already-open fid, preventing open fids from bypassing Takeover, secure input, or
+    /// allowlist revocation.
+    pub(super) async fn revalidate_cached_read(&self, node: &Node) -> Result<(), ErrorCode> {
+        match node {
+            Node::Screen => {
+                if self.takeover.is_active() || self.refresh_secure_input().await? {
+                    return Err(ErrorCode::NoAccess);
+                }
+                let state = self.state.lock().await;
+                if !state.allow_full_screen_capture && state.allowlist.is_empty() {
+                    return Err(ErrorCode::NoAccess);
+                }
+                Ok(())
+            }
+            Node::AppSnapshot(app_id) => {
+                if self.takeover.is_active() || self.refresh_secure_input().await? {
+                    return Err(ErrorCode::NoAccess);
+                }
+                let _ = self.resolve_allowlisted_app(app_id).await?;
+                Ok(())
+            }
+            Node::AppMeta(app_id)
+            | Node::AppAct(app_id)
+            | Node::AppCtl(app_id)
+            | Node::AppDir(app_id) => {
+                let _ = self.resolve_allowlisted_app(app_id).await?;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     async fn validate_coordinate_point(
         &self,
         app: &DesktopAppRecord,
@@ -475,35 +508,40 @@ impl DesktopFs {
                 format!("coordinate click failed closed: unable to verify window bounds ({err})"),
             )
         })?;
-        for win in windows.iter().filter(|w| w.visible) {
-            if !win.bounds.contains(point) {
-                continue;
-            }
-            // Reject clicks when ANY other application's visible window overlaps `point`
-            // (including non-sensitive floating/always-on-top windows), because global screen
-            // coordinate clicks could otherwise land on an unallowlisted app.
-            if !window_belongs_to_app(win, app) {
-                return Err((
-                    ErrorCode::NoAccess,
-                    format!(
-                        "coordinate ({}, {}) intersects another application's visible window `{}` owned by `{}`",
-                        point.x, point.y, win.title, win.app_id
-                    ),
-                ));
-            }
-        }
-        let target_contains = windows.iter().any(|win| {
-            win.visible
-                && window_belongs_to_app(win, app)
-                && window_id.is_none_or(|wanted| win.window_id == wanted)
-                && win.bounds.contains(point)
-        });
-        if !target_contains {
+        // `list_windows()` returns visible windows in front-to-back z-order (matching macOS
+        // `CGWindowListCopyWindowInfo`). Inspect the topmost visible window containing `point`
+        // so background windows behind an allowlisted foreground target do not block legitimate
+        // clicks, while foreground/floating windows of another app fail closed.
+        let Some(topmost) = windows
+            .iter()
+            .filter(|w| w.visible)
+            .find(|w| w.bounds.contains(point))
+        else {
             return Err((
                 ErrorCode::NoAccess,
                 format!(
                     "coordinate ({}, {}) is outside visible window bounds of allowlisted app `{}`",
                     point.x, point.y, app.id
+                ),
+            ));
+        };
+        if !window_belongs_to_app(topmost, app) {
+            return Err((
+                ErrorCode::NoAccess,
+                format!(
+                    "coordinate ({}, {}) is occluded by foreground window `{}` owned by `{}`",
+                    point.x, point.y, topmost.title, topmost.app_id
+                ),
+            ));
+        }
+        if let Some(wanted) = window_id
+            && topmost.window_id != wanted
+        {
+            return Err((
+                ErrorCode::NoAccess,
+                format!(
+                    "coordinate ({}, {}) hits window `{}` rather than requested target window `{wanted}`",
+                    point.x, point.y, topmost.window_id
                 ),
             ));
         }

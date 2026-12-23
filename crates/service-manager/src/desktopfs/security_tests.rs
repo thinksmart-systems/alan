@@ -348,7 +348,21 @@ async fn coordinate_clicks_enforce_target_window_bounds_and_allow_in_bounds_clic
     );
     assert!(platform.recorded_accessibility_actions().is_empty());
 
-    // Clicking strictly inside TextEdit bounds succeeds cleanly.
+    // A background browser window BEHIND the foreground TextEdit window must NOT block
+    // legitimate coordinate clicks inside the foreground TextEdit area.
+    platform.seed_window(mk_window(
+        13,
+        "com.apple.Safari",
+        "Safari",
+        "Docs",
+        DesktopBounds {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        },
+        false,
+    ));
     let inside = serde_json::to_vec(&json!({
         "action": "click",
         "point": { "x": 150, "y": 180 }
@@ -359,9 +373,9 @@ async fn coordinate_clicks_enforce_target_window_bounds_and_allow_in_bounds_clic
         .unwrap();
     assert_eq!(platform.recorded_accessibility_actions().len(), 1);
 
-    // An overlapping non-sensitive unallowlisted floating window covering `(150, 180)` must
-    // also block coordinate clicks so global clicks cannot land on an unallowlisted app.
-    platform.seed_window(mk_window(
+    // A foreground unallowlisted floating window IN FRONT of TextEdit covering `(150, 180)`
+    // must block coordinate clicks so clicks cannot land on the unallowlisted app.
+    platform.seed_window_front(mk_window(
         12,
         "com.example.floating",
         "FloatingHelper",

@@ -140,6 +140,7 @@ pub(super) struct DesktopFid {
     pub(super) wrote: bool,
     pub(super) write_failed: bool,
     pub(super) read_snapshot: Option<Vec<u8>>,
+    pub(super) read_revoked: bool,
 }
 
 impl DesktopFid {
@@ -151,6 +152,7 @@ impl DesktopFid {
             wrote: false,
             write_failed: false,
             read_snapshot: None,
+            read_revoked: false,
         }
     }
 
@@ -498,12 +500,35 @@ impl FsState {
         }
     }
 
+    /// Invalidate cached read snapshots on all open observation fids (screen, window info,
+    /// app metadata/snapshots/receipts) so partial reads at nonzero offsets cannot bypass
+    /// allowlist revocation, Takeover, or OS secure input.
+    pub(super) fn invalidate_observation_fids(&mut self) {
+        for fid in self.fids.values_mut() {
+            if matches!(
+                fid.node,
+                Node::Screen
+                    | Node::WindowsDir
+                    | Node::WindowInfo(_)
+                    | Node::AppsDir
+                    | Node::AppDir(_)
+                    | Node::AppMeta(_)
+                    | Node::AppSnapshot(_)
+                    | Node::AppAct(_)
+            ) && fid.read_snapshot.take().is_some()
+            {
+                fid.read_revoked = true;
+            }
+        }
+    }
+
     pub(super) fn apply_secure_input(&mut self, secure_input_active: bool) -> Option<OverlayState> {
         let changed = self.secure_input_active != secure_input_active
             || self.overlay.suspended_for_secure_input != secure_input_active
             || (secure_input_active && self.overlay.visible);
         self.secure_input_active = secure_input_active;
         if secure_input_active {
+            self.invalidate_observation_fids();
             self.overlay.visible = false;
             self.overlay.click_through = true;
             self.overlay.suspended_for_secure_input = true;

@@ -913,3 +913,70 @@ async fn readonly_mount_and_local_readonly_clamp_reject_mutations() {
         ErrorCode::NoAccess
     );
 }
+
+#[tokio::test]
+async fn partial_read_revalidates_revocation_takeover_and_secure_input() {
+    let platform = Arc::new(MemoryDesktopPlatform::new());
+    platform.seed_app(sample_app(
+        "com.apple.TextEdit",
+        Some("com.apple.TextEdit"),
+        "TextEdit",
+        701,
+    ));
+    platform.seed_window(sample_window(
+        701,
+        "com.apple.TextEdit",
+        Some("com.apple.TextEdit"),
+        "TextEdit",
+        "Draft.txt",
+        true,
+    ));
+    let desktop = Arc::new(DesktopFs::new(
+        platform.clone(),
+        Arc::new(MemoryNshAgentBridge::new()),
+        DesktopFsConfig::new().with_allowlisted_apps(["com.apple.TextEdit"]),
+    ));
+    let mount = mount_desktop(desktop.clone(), Access::ReadWrite);
+
+    // 1. Open `screen`, read 1 byte, then trigger Takeover synchronously via `TakeoverController`:
+    //    subsequent read at offset 1 must fail closed rather than leaking cached bytes.
+    let screen_fid = walk_path(&mount, "/mnt/desktop/screen").await.unwrap();
+    mount.open(screen_fid, OpenMode::Read).await.unwrap();
+    assert_eq!(mount.read(screen_fid, 0, 1).await.unwrap().len(), 1);
+    desktop.takeover_controller().trigger("hotkey");
+    assert_eq!(
+        mount.read(screen_fid, 1, 64).await.unwrap_err(),
+        ErrorCode::NoAccess
+    );
+    mount.clunk(screen_fid).await.unwrap();
+    desktop.release_takeover().await;
+
+    // 2. Open `apps/com.apple.TextEdit/snapshot`, read 1 byte, then engage OS secure input:
+    //    subsequent read at offset 1 must fail closed.
+    let snap_fid = walk_path(&mount, "/mnt/desktop/apps/com.apple.TextEdit/snapshot")
+        .await
+        .unwrap();
+    mount.open(snap_fid, OpenMode::Read).await.unwrap();
+    assert_eq!(mount.read(snap_fid, 0, 1).await.unwrap().len(), 1);
+    platform.set_secure_input_active(true);
+    assert_eq!(
+        mount.read(snap_fid, 1, 64).await.unwrap_err(),
+        ErrorCode::NoAccess
+    );
+    mount.clunk(snap_fid).await.unwrap();
+    platform.set_secure_input_active(false);
+
+    // 3. Open `apps/com.apple.TextEdit/snapshot`, read 1 byte, then revoke app via `disallow_app`:
+    //    subsequent read at offset 1 must fail closed.
+    let revoke_fid = walk_path(&mount, "/mnt/desktop/apps/com.apple.TextEdit/snapshot")
+        .await
+        .unwrap();
+    mount.open(revoke_fid, OpenMode::Read).await.unwrap();
+    assert_eq!(mount.read(revoke_fid, 0, 1).await.unwrap().len(), 1);
+    assert!(desktop.disallow_app("com.apple.TextEdit").await);
+    assert_eq!(
+        mount.read(revoke_fid, 1, 64).await.unwrap_err(),
+        ErrorCode::NoAccess
+    );
+    mount.clunk(revoke_fid).await.unwrap();
+}

@@ -58,6 +58,11 @@ impl AppAllowlist {
         self.entries.clear();
     }
 
+    /// Whether the allowlist currently contains zero entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Whether `app_id` or optional `bundle_id` is explicitly allowlisted.
     pub fn allows(&self, app_id: &str, bundle_id: Option<&str>) -> bool {
         if self.entries.is_empty() {
