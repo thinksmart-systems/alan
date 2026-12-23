@@ -181,6 +181,15 @@ impl Board {
     pub fn extent(&self) -> f32 {
         self.start(0).max(self.viewport)
     }
+    /// Position and width on the Dock, including desktops that fit exactly.
+    pub fn dock_viewport(&self, offset: f32, track: f32) -> Option<(f32, f32)> {
+        if self.overview || self.active.is_none() {
+            return None;
+        }
+        let extent = self.extent();
+        let width = track * (self.viewport / extent);
+        Some(((track * (offset / extent)).clamp(0., track - width), width))
+    }
     pub fn reveal(&self, id: Id, x: f32) -> f32 {
         let Some(t) = self.tile(id) else { return 0. };
         let left = self.start(id) - self.gap();
@@ -217,6 +226,24 @@ mod tests {
     use super::*;
     fn agent(key: &str) -> Target {
         Target::Agent(key.into(), "/agent/42".into())
+    }
+    #[test]
+    fn dock_outline_tracks_single_split_scrolled_and_fitted_windows() {
+        let mut b = Board::default();
+        assert_eq!(b.dock_viewport(0., 600.), None);
+        b.open(agent("one"), false);
+        assert_eq!(b.dock_viewport(0., 600.), Some((0., 600.)));
+        b.open(Target::Settings, false);
+        assert_eq!(b.dock_viewport(0., 600.), Some((0., 600.)));
+        let last = b.open(agent("two"), false);
+        let end = b.reveal(last, 0.);
+        let (left, width) = b.dock_viewport(end, 600.).expect("scrolled desktop");
+        assert!(left > 0. && width < 600.);
+        assert!((left + width - 600.).abs() < 0.001);
+        b.dismiss(last, true);
+        assert_eq!(b.dock_viewport(end, 600.), Some((0., 600.)));
+        b.overview = true;
+        assert_eq!(b.dock_viewport(0., 600.), None);
     }
     #[test]
     fn compact_windows_scroll_only_to_expose_the_focused_tile() {

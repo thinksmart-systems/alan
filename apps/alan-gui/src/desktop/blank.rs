@@ -387,10 +387,6 @@ pub(super) fn render(store: Store, id: Id) -> View {
     };
     let width = move || d.board.with(|b| b.tile(id).map_or(0., |t| b.width(t) - 2.));
     let height = signal(640f32);
-    // Window height less the system bar, tag, gutters and Dock.
-    let window_height =
-        move || height.get() + crate::BAR + 36. + 2. + 2. * d.board.with(|b| b.gap()) + 44.;
-    let plate_width = move || (window_height() * 0.17).min(174.);
     let title_size = move || (width() * 0.035).clamp(23., ts::HERO);
     const PROMPT: &str = "Describe a task, or type ! for a command…";
     let editor = element_ref();
@@ -422,7 +418,8 @@ pub(super) fn render(store: Store, id: Id) -> View {
     };
     let starter = move |icon: &'static str, name: &'static str, detail: &'static str| {
         row()
-            .h(px(43.))
+            .h(px(36.))
+            .rounded(px(R_SM))
             .px(px(4.))
             .cursor_pointer()
             .gap(px(12.))
@@ -506,16 +503,12 @@ pub(super) fn render(store: Store, id: Id) -> View {
                         .gap(px(0.))
                         .child(when(
                             move || height.get() > 430.,
-                            move || {
-                                rabbit()
-                                    .w(move || px(plate_width()))
-                                    .h(move || px(plate_width() * 1.248))
-                            },
+                            move || rabbit().w(px(84.)).h(px(105.)),
                         ))
                         .child(
                             view()
-                                .mt(px(16.))
-                                .mb(move || px((window_height() * 0.033).min(36.)))
+                                .mt(px(12.))
+                                .mb(move || px((height.get() * 0.028).min(24.)))
                                 .child(
                                     text("What are we working on?")
                                         .font_weight(FontWeight(590))
@@ -527,7 +520,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                         )
                         .child(actions),
                 )
-                .child(view().h(move || px((window_height() * 0.057).min(62.))))
+                .child(view().flex_1().min_h(px(20.)))
         })
         .child(crate::canvas::reading(
             crate::settings::memory::morning_brief_card(store, brief_domain),
@@ -629,7 +622,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                             Some(id),
                         ))
                         .child(
-                            send_control(
+                            crate::canvas::send_control(
                                 move || starting || draft().trim().is_empty(),
                                 move || {
                                     if starting {

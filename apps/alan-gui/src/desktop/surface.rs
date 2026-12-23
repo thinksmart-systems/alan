@@ -14,14 +14,14 @@ use nsh_ui_sdk::AgentViewExt;
 
 pub(super) fn tag_color(active: bool) -> Hsla {
     match (is_dark(), active) {
-        (false, true) => hex(0xd9f6f7),
-        (false, false) => hex(0xebefed),
-        (true, true) => hex(0x1e414c),
-        (true, false) => hex(0x242e3b),
+        (false, true) => hex(0xf8f9fc),
+        (false, false) => hex(0xffffff),
+        (true, true) => hex(0x2c3039),
+        (true, false) => hex(0x25272d),
     }
 }
 fn desk() -> Hsla {
-    hex(if is_dark() { 0x0f141e } else { 0xddded9 })
+    hex(if is_dark() { 0x14161b } else { 0xe5e8ee })
 }
 pub(crate) fn hint(label: impl IntoReactive<SharedString>) -> View {
     view()
@@ -204,9 +204,9 @@ pub(crate) fn bar(store: Store) -> View {
                     .w(px(43.))
                     .h(px(22.)),
                 )
-                .child(icon16(
+                .child(symbol(
                     include_str!("../../assets/iconmcp/chevron-down.path"),
-                    true,
+                    || hex(0xffffff),
                 )),
         )
         .child(super::menu::selection(store))
@@ -224,8 +224,12 @@ pub(crate) fn bar(store: Store) -> View {
 fn tag_button(label: &'static str, click: impl Fn() + 'static) -> View {
     view()
         .p(px(6.))
+        .rounded(px(R_SM))
         .cursor_pointer()
         .hover(|s| s.bg(ink::select()))
+        .accessible(true)
+        .role(AccessibilityRole::Button)
+        .label(label)
         .tooltip(hint(label))
         .on_press(click)
 }
@@ -252,17 +256,13 @@ fn tag(store: Store, id: Id) -> View {
     let mut bar = group(0)
         .child(
             row()
-                .w(px(21.))
-                .h_full()
+                .w(px(26.))
+                .ml(px(3.))
+                .h(px(26.))
+                .rounded(px(R_SM))
                 .justify_center()
                 .flex_shrink_0()
-                .bg(move || {
-                    if active(store, id) {
-                        hex(0x8fdde3)
-                    } else {
-                        ink::line()
-                    }
-                })
+                .hover(|s| s.bg(ink::select()))
                 .cursor_pointer()
                 .tooltip(hint("Drag to reorder"))
                 .on_press(move || store.activate(id))
@@ -272,16 +272,26 @@ fn tag(store: Store, id: Id) -> View {
                         store.activate(id);
                     }
                 })
-                .child(
-                    column()
-                        .gap(px(3.))
-                        .children((0..4).map(|_| view().w(px(9.)).h(px(1.)).bg(hex(0x365c70)))),
-                ),
+                .child(symbol(
+                    match initial {
+                        Target::Settings => include_str!("../../assets/iconmcp/settings.path"),
+                        Target::Namespace(_) | Target::Diff(_) => {
+                            include_str!("../../assets/iconmcp/file-code.path")
+                        }
+                        _ => include_str!("../../assets/iconmcp/message.path"),
+                    },
+                    move || {
+                        if active(store, id) {
+                            ink::accent()
+                        } else {
+                            ink::muted()
+                        }
+                    },
+                )),
         )
         .child(
             view()
-                .ml(px(5.))
-                .mr(px(7.))
+                .mr(px(3.))
                 .max_w(px(164.))
                 .cursor_pointer()
                 .tooltip(hint(move || description(store, &target(store, id))))
@@ -308,16 +318,14 @@ fn tag(store: Store, id: Id) -> View {
                     .letter_spacing(px(-0.13))
                     .truncate(),
                 ),
-        )
-        .child(when(
-            move || !standalone && !diff,
-            || view().w(px(1.)).h(px(14.)).bg(ink::line_strong),
-        ));
+        );
     if blank {
-        bar = bar.child(small("Draft").ml(px(5.)).text_color(ink::muted));
+        bar = bar
+            .child(view().w(px(1.)).h(px(14.)).bg(ink::line_strong))
+            .child(small("Draft").ml(px(5.)).text_color(ink::muted));
     }
     if ns || is_agent_like {
-        let mut stage_tabs = row().h_full().gap(px(0.));
+        let mut stage_tabs = segmented_bar().h(px(24.)).rounded(px(8.));
         if is_agent_like {
             stage_tabs = stage_tabs.agent_presence_target(ids::STAGE_TAB);
             for (label, tab) in [
@@ -368,13 +376,13 @@ fn tag(store: Store, id: Id) -> View {
                     move || vec![d.board.with(|b| b.tile(id).is_some_and(|t| t.zoom))],
                     |z| *z,
                     |z, _| {
-                        icon16(
+                        symbol(
                             if z.get() {
                                 include_str!("../../assets/iconmcp/split-editor.path")
                             } else {
                                 include_str!("../../assets/iconmcp/unfold-horizontal.path")
                             },
-                            false,
+                            ink::muted,
                         )
                     },
                 ))
@@ -389,56 +397,41 @@ fn tag(store: Store, id: Id) -> View {
                 },
                 move || store.close_view(id),
             )
-            .child(icon16(
+            .child(symbol(
                 include_str!("../../assets/iconmcp/close.path"),
-                false,
+                ink::muted,
             )),
         );
+    let hover = signal(false);
     row()
-        .h(px(35.))
+        .on_mouse_enter(move |_: &nsh_core::element::MouseEvent| hover.set(true))
+        .on_mouse_leave(move |_: &nsh_core::element::MouseEvent| hover.set(false))
+        .h(px(33.))
         .flex_shrink_0()
         .gap(px(0.))
         .bg(move || tag_color(active(store, id)))
         .child(leading)
         .child(view().flex_1())
-        .child(trailing)
+        .child(trailing.opacity(move || {
+            if active(store, id) || hover.get() {
+                1.0f32
+            } else {
+                0.0f32
+            }
+        }))
 }
 fn tag_tab(
     label: &'static str,
     selected: impl Fn() -> bool + Copy + 'static,
     on_press: impl Fn() + 'static,
 ) -> View {
-    column()
-        .h_full()
+    segment_view(label, selected)
+        .h(px(20.))
         .px(px(6.))
-        .justify_center()
-        .cursor_pointer()
+        .accessible(true)
+        .role(AccessibilityRole::Button)
+        .label(label)
         .on_press(on_press)
-        .child(
-            body(label)
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if selected() {
-                        ink::accent()
-                    } else {
-                        ink::muted()
-                    }
-                }),
-        )
-        .child(
-            view()
-                .absolute()
-                .bottom(px(0.))
-                .h(px(2.))
-                .w_full()
-                .bg(move || {
-                    if selected() {
-                        ink::accent()
-                    } else {
-                        ink::clear()
-                    }
-                }),
-        )
 }
 fn tile(store: Store, id: Id) -> View {
     let d = store.desktop;
@@ -593,13 +586,8 @@ fn tile(store: Store, id: Id) -> View {
         .w(move || px(d.board.with(|b| b.tile(id).map_or(0., |t| b.width(t)))))
         .overflow_hidden()
         .border_1()
-        .border_color(move || {
-            if active(store, id) {
-                ink::accent()
-            } else {
-                ink::line()
-            }
-        })
+        .border_color(ink::line)
+        .rounded(px(R_MD))
         .bg(move || {
             if matches!(target(store, id), Target::Namespace(_)) {
                 ink::card()
@@ -609,21 +597,7 @@ fn tile(store: Store, id: Id) -> View {
         })
         .child(tag(store, id))
         .child(divider_h())
-        .child(
-            view()
-                .flex()
-                .flex_row()
-                .flex_1()
-                .min_h(px(0.))
-                .child(view().w(px(7.)).bg(move || {
-                    if is_dark() {
-                        hex(0x414749)
-                    } else {
-                        hex(0xdddcc5)
-                    }
-                }))
-                .child(content),
-        )
+        .child(content)
         .child(
             view()
                 .absolute()
@@ -670,6 +644,13 @@ pub(crate) fn render(store: Store) -> View {
         })
     };
     let workspace = column()
+        .mx(px(6.))
+        .rounded(px(14.))
+        .shadow({
+            let mut inset = layer(0., 1., 2., 0., 0x0b162124);
+            inset.inset = true;
+            vec![inset]
+        })
         .flex_1()
         .min_h(px(0.))
         .bg(desk)
@@ -684,6 +665,7 @@ pub(crate) fn render(store: Store) -> View {
         .child(when(available, move || {
             scroll()
                 .horizontal()
+                .scrollbar(nsh_core::ScrollbarSetting::Hidden)
                 .element_ref(&belt)
                 .flex_1()
                 .min_w(px(0.))
@@ -711,7 +693,7 @@ pub(crate) fn render(store: Store) -> View {
                         column()
                             .items_center()
                             .gap(px(18.))
-                            .child(super::blank::rabbit().w(px(200.)).h(px(250.)))
+                            .child(super::blank::rabbit().w(px(128.)).h(px(160.)))
                             .child(
                                 row()
                                     .child(button("New chat", Tone::Primary, move || {
@@ -725,12 +707,14 @@ pub(crate) fn render(store: Store) -> View {
             },
         ));
     let drag = signal(None::<(f32, f32)>);
+    let viewport = computed(move || d.board.with(|b| b.dock_viewport(x.get(), map.get())));
     let axis = row()
         .relative()
         .gap(px(0.))
-        .h(px(32.))
+        .h(px(30.))
+        .rounded(px(7.))
         .flex_1()
-        .bg(desk)
+        .bg(ink::select)
         .overflow_hidden()
         .on_layout(move |bounds: &Bounds<Points>| {
             let w = bounds.size.width.0;
@@ -772,16 +756,17 @@ pub(crate) fn render(store: Store) -> View {
                 .absolute()
                 .top(px(0.))
                 .h_full()
-                .left(move || px(d.board.with(|b| map.get() * x.get() / b.extent())))
-                .w(move || px(d.board.with(|b| map.get() * b.viewport / b.extent())))
-                .border_2()
+                .left(move || px(viewport.get().unwrap_or_default().0))
+                .w(move || px(viewport.get().unwrap_or_default().1))
+                .border(px(1.5))
+                .rounded(px(7.))
                 .border_color(move || {
-                    if d.board
-                        .with(|b| b.extent() > b.viewport && b.active.is_some() && !b.overview)
-                    {
-                        ink::accent()
-                    } else {
+                    if viewport.get().is_none() {
                         ink::clear()
+                    } else if is_dark() {
+                        hex(0x91b1ff)
+                    } else {
+                        hex(0x4067c4)
                     }
                 })
                 .pointer_events(PointerEvents::None),
@@ -863,42 +848,45 @@ fn mini(store: Store, id: Id, map: Signal<f32>, hidden: bool) -> View {
     let blank = matches!(target(store, id), Target::Blank(_));
     let selected = move || active(store, id) && d.board.with(|b| b.visible().count() > 1);
     let mut panel = column()
-        .h(px(24.))
+        .rounded(px(5.))
+        .h(px(22.))
         .gap(px(0.))
         .bg(move || {
             if selected() {
-                ink::accent_wash()
+                if is_dark() {
+                    hex(0x253551)
+                } else {
+                    hex(0xdce6fd)
+                }
             } else {
-                ink::card()
+                ink::sidebar()
             }
         })
         .cursor_pointer()
         .border_1()
-        .border_color(move || {
-            if selected() {
-                ink::accent()
-            } else {
-                ink::line_strong()
-            }
-        })
+        .border_color(ink::line)
         .overflow_hidden()
         .tooltip(hint(move || description(store, &target(store, id))))
         .on_press(move || store.activate(id))
-        .child(view().h(px(5.)).bg(move || tag_color(active(store, id))))
-        .child(
-            view()
-                .absolute()
-                .w(px(4.))
-                .h_full()
-                .bg(move || if ns { ink::run() } else { ink::accent() })
-                .opacity(0.55),
-        )
-        .child(if blank {
+        .child(view().h(px(3.)).bg(ink::hover))
+        .child(if matches!(target(store, id), Target::Settings) {
+            row().justify_center().gap(px(3.)).mt(px(4.)).children(
+                [0xb9c1cf, 0x274fb7, 0x303540].map(|c| {
+                    view()
+                        .w(relative(0.11))
+                        .max_w(px(16.))
+                        .h(px(8.))
+                        .rounded(px(2.))
+                        .bg(hex(c))
+                }),
+            )
+        } else if blank {
             row().justify_center().mt(px(3.)).child(
                 view()
                     .h(px(10.))
                     .w(relative(0.28))
                     .max_w(px(125.))
+                    .rounded(px(3.))
                     .border_1()
                     .border_color(ink::line_strong),
             )
@@ -926,7 +914,7 @@ fn mini(store: Store, id: Id, map: Signal<f32>, hidden: bool) -> View {
                         .bottom(px(1.))
                         .w_full()
                         .h(px(4.))
-                        .bg(hex(0xfcf1ac)),
+                        .bg(ink::accent_border()),
                 )
             } else {
                 sketch.child(
@@ -948,6 +936,7 @@ fn mini(store: Store, id: Id, map: Signal<f32>, hidden: bool) -> View {
                 .bottom(px(4.))
                 .right(px(5.))
                 .w(px(5.))
+                .rounded(px(2.5))
                 .h(px(5.))
                 .bg(move || {
                     if let Target::Agent(k, p) = target(store, id)

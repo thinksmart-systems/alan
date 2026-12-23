@@ -33,9 +33,9 @@ pub mod ts {
 }
 
 /// Corner radius for controls (buttons, segments, chips, inputs).
-pub const R_SM: f32 = 0.0;
+pub const R_SM: f32 = 6.0;
 /// Corner radius for surfaces (cards, panels, composer, dialogs).
-pub const R_MD: f32 = 2.0;
+pub const R_MD: f32 = 9.0;
 
 static DARK_MODE: AtomicBool = AtomicBool::new(false);
 
@@ -83,30 +83,30 @@ pub mod ink {
     }
 
     pub fn window() -> Hsla {
-        pick(0xfbfaf4, 0x191f2a)
+        pick(0xffffff, 0x25272d)
     }
     pub fn sidebar() -> Hsla {
-        pick(0xebefed, 0x242e3b)
+        pick(0xf8f9fb, 0x202227)
     }
     /// Raised surface: cards, composer, popovers.
     pub fn card() -> Hsla {
-        pick(0xfffef9, 0x171c26)
+        pick(0xffffff, 0x2b2e34)
     }
     /// Inset rows, code and readouts.
     pub fn well() -> Hsla {
-        pick(0xeceeea, 0x222c3a)
+        pick(0xeff1f4, 0x30343d)
     }
     pub fn line() -> Hsla {
-        pick(0xd8d9d2, 0x343d4c)
+        pick(0xe2e5eb, 0x393d45)
     }
     pub fn line_strong() -> Hsla {
-        pick(0x9ea6b1, 0x4c596b)
+        pick(0xc6ccd5, 0x4c596b)
     }
     pub fn text() -> Hsla {
-        pick(0x172038, 0xedece2)
+        pick(0x222733, 0xe5e7ec)
     }
     pub fn muted() -> Hsla {
-        pick(0x626879, 0xa9b2c7)
+        pick(0x626b79, 0xacaeba)
     }
     pub fn faint() -> Hsla {
         pick(0x687287, 0x929aad)
@@ -160,7 +160,7 @@ pub mod ink {
     }
 }
 
-fn layer(x: f32, y: f32, blur: f32, spread: f32, color: u32) -> BoxShadow {
+pub(crate) fn layer(x: f32, y: f32, blur: f32, spread: f32, color: u32) -> BoxShadow {
     BoxShadow {
         offset_x: Points(x),
         offset_y: Points(y),
@@ -174,9 +174,9 @@ fn layer(x: f32, y: f32, blur: f32, spread: f32, color: u32) -> BoxShadow {
 /// Floating layers (palette, dialogs, popovers): one soft shadow.
 pub fn floating() -> Vec<BoxShadow> {
     if is_dark() {
-        vec![layer(0.0, 8.0, 24.0, -4.0, 0x00000080)]
+        vec![layer(0.0, 4.0, 12.0, -3.0, 0x00000055)]
     } else {
-        vec![layer(0.0, 8.0, 24.0, -4.0, 0x0000001f)]
+        vec![layer(0.0, 4.0, 12.0, -3.0, 0x00000019)]
     }
 }
 
@@ -189,11 +189,13 @@ pub fn draft_font(text: &str) -> &'static str {
 }
 
 // IconMCP paths stay on their native 16 pt grid. See assets/iconmcp/LICENSE.
-pub(crate) fn icon16(path: &'static str, inverse: bool) -> View {
+pub(crate) fn symbol(path: &'static str, tint: impl Fn() -> Hsla + 'static) -> View {
     view().flex_shrink_0().child(
         canvas(move || {
             Painter::new()
-                .stroke_color(if inverse { hex(0xffffff) } else { ink::text() })
+                .stroke_color(tint())
+                .line_cap(nsh_core::canvas::LineCap::Round)
+                .line_join(nsh_core::canvas::LineJoin::Round)
                 .line_width(1.25)
                 .stroke_svg(path)
         })
@@ -426,10 +428,7 @@ pub fn button_sized(
 
 /// Segmented control track.
 pub fn segmented_bar() -> View {
-    view()
-        .flex()
-        .flex_row()
-        .items_center()
+    row()
         .gap(px(2.0))
         .p(px(2.0))
         .h(px(28.0))
@@ -596,19 +595,21 @@ pub fn kbd(value: impl IntoReactive<SharedString>) -> View {
 pub fn composer_frame() -> View {
     column()
         .gap(px(0.))
+        .rounded(px(14.))
         .border_1()
         .border_color(ink::line)
+        .shadow(vec![layer(0., 1., 2., 0., 0x1625410b)])
         .bg(ink::card)
 }
 
 pub fn composer_text() -> View {
-    view().px(px(12.)).pt(px(9.)).pb(px(3.))
+    view().px(px(12.)).pt(px(8.)).pb(px(1.))
 }
 
 pub fn composer_tools() -> View {
     row()
-        .h(px(40.))
-        .pl(px(4.))
+        .h(px(36.))
+        .pl(px(7.))
         .pr(px(7.))
         .pb(px(6.))
         .gap(px(8.))
@@ -621,14 +622,15 @@ pub fn project_tool(
 ) -> View {
     row()
         .min_w(px(0.))
-        .h(px(30.))
+        .h(px(28.))
+        .rounded(px(R_SM))
         .px(px(6.))
         .gap(px(8.))
         .hover(|s| s.bg(ink::hover()))
         .cursor_pointer()
         .tooltip(crate::desktop::hint(move || format!("{} · {tip}", name())))
         .on_press(open)
-        .child(view().flex_shrink_0().child(glyph("M12 2v20M2 12h20")))
+        .child(view().flex_shrink_0().child(glyph("M12 4v16M4 12h16")))
         .child(body(name).min_w(px(0.)).truncate())
 }
 
@@ -685,7 +687,8 @@ pub fn model_tool(
                     .min_w(px(0.))
                     .max_w(px(284.))
                     .gap(px(6.))
-                    .h(px(30.))
+                    .h(px(28.))
+                    .rounded(px(R_SM))
                     .px(px(7.))
                     .hover(|s| s.bg(ink::hover()))
                     .cursor_pointer()
@@ -724,31 +727,6 @@ pub fn model_tool(
                 })
             },
         ))
-}
-
-pub fn send_control(
-    empty: impl Fn() -> bool + Copy + 'static,
-    tip: impl IntoReactive<SharedString>,
-) -> View {
-    row()
-        .w(px(32.))
-        .h(px(32.))
-        .justify_center()
-        .flex_shrink_0()
-        .bg(move || if empty() { ink::well() } else { ink::action() })
-        .cursor_pointer()
-        .hover(|s| s.opacity(0.86))
-        .tooltip(crate::desktop::hint(tip))
-        .child(
-            canvas(move || {
-                Painter::new()
-                    .stroke_color(if empty() { ink::muted() } else { hex(0xffffff) })
-                    .line_width(1.8)
-                    .stroke_svg("M9 16V2M2.5 8.5L9 2l6.5 6.5")
-            })
-            .w(px(18.))
-            .h(px(18.)),
-        )
 }
 
 /// Count badge for needs-you decisions (attention color).
@@ -828,12 +806,12 @@ pub fn theme_json(dark: bool) -> String {
     let (bg, fg, card, secondary, border, input, muted_fg, primary, accent_bg, destructive) =
         if dark {
             (
-                "#191f2a", "#edece2", "#171c26", "#242e3b", "#2c2c31", "#34343a", "#a9b2c7",
+                "#25272d", "#e5e7ec", "#2b2e34", "#202227", "#2c2c31", "#34343a", "#acaeba",
                 "#97baff", "#1d2747", "#ef4444",
             )
         } else {
             (
-                "#fbfaf4", "#222c3a", "#ffffff", "#ebefed", "#d8d9d2", "#9ea6b1", "#626879",
+                "#ffffff", "#30343d", "#ffffff", "#f8f9fb", "#e2e5eb", "#c6ccd5", "#626b79",
                 "#002fa7", "#e8eefd", "#dc2626",
             )
         };

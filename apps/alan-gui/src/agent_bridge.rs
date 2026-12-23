@@ -52,6 +52,7 @@ pub mod ids {
     pub const COMPOSER_STEER: &str = "alan.composer.steer";
     pub const COMPOSER_INTERRUPT: &str = "alan.composer.interrupt";
     pub const COMPOSER_CONTINUE_QUEUE: &str = "alan.composer.continue_queue";
+    pub const COMPOSER_SEND_POPOVER: &str = "alan.composer.send_popover";
     pub const COMPOSER_POSTURE_POPOVER: &str = "alan.composer.posture_popover";
     pub const MOUNT_PICKER_OPEN: &str = "alan.mount.picker_open";
     pub const MOUNT_PICKER_QUERY: &str = "alan.mount.picker_query";
