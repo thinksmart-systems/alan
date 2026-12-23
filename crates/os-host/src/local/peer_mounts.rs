@@ -221,6 +221,32 @@ impl PeerMountManager {
             .collect()
     }
 
+    pub(super) async fn unmount_for_peer(&self, selector: &str) -> usize {
+        let trimmed = selector.trim();
+        let entries: Vec<ActivePeerMount> = {
+            let mut guard = self.mounts.lock().await;
+            let keys: Vec<_> = guard
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.record.peer_id == trimmed || entry.record.device_label == trimmed
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            let entries: Vec<_> = keys.into_iter().filter_map(|k| guard.remove(&k)).collect();
+            for active in &entries {
+                for ns in &active.target_namespaces {
+                    ns.unmount(&active.record.mount_path);
+                }
+            }
+            entries
+        };
+        let count = entries.len();
+        for active in entries {
+            active.attached.disconnect().await;
+        }
+        count
+    }
+
     pub(super) async fn unmount_all(&self) {
         let entries: Vec<ActivePeerMount> = {
             let mut guard = self.mounts.lock().await;

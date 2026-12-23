@@ -205,16 +205,25 @@ async fn directional_peer_mount_reads_remote_tree_without_exposing_local_host() 
     assert_eq!(scoped.target_pid, Some(peer_a_root_pid));
     assert_eq!(a_cmd.list_peer_mounts().await.expect("list").len(), 2);
 
-    // Unmount both mounts and verify `/mnt/peer/studio` disappears from Peer A.
+    // Unmount targeted mount explicitly, then revoke Peer B on Peer A (outbound-only host)
+    // and verify the remaining host-scoped `/mnt/peer/studio` mount is immediately torn down.
     a_cmd
         .unmount_peer("studio-scoped", Some(peer_a_root_pid))
         .await
         .expect("unmount targeted peer mount");
+    assert_eq!(a_cmd.list_peer_mounts().await.expect("list").len(), 1);
     a_cmd
-        .unmount_peer("studio", None)
+        .revoke_remote_peer("studio-b")
         .await
-        .expect("unmount host peer mount");
-    assert!(a_cmd.list_peer_mounts().await.expect("list").is_empty());
+        .expect("revoke studio-b on outbound-only Peer A");
+    assert!(
+        a_cmd.list_peer_mounts().await.expect("list").is_empty(),
+        "revoking Peer B on Peer A must remove active /mnt/peer/* mounts"
+    );
+    assert!(
+        a_shell.ls("/mnt/peer/studio/agent/root").await.is_err(),
+        "revoking Peer B must disconnect and unmount /mnt/peer/studio for existing attachments"
+    );
 
     let a_local_after = LocalAttachment::new(peer_a_paths.clone())
         .connect()

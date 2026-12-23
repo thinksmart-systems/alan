@@ -436,6 +436,7 @@ impl AlanOsHost {
                                 write_local_response(&mut write, response).await
                             }
                             LocalRequest::RevokeRemotePeer { selector } => {
+                                let _ = peer_mounts.unmount_for_peer(&selector).await;
                                 let response = remote::handle_revoke_remote_peer(
                                     remote_server.as_ref(),
                                     boot_id,
