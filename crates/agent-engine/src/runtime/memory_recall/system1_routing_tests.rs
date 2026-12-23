@@ -387,15 +387,34 @@ async fn unbound_timeout_error_and_malformed_fail_open_to_bm25() {
     )
     .await;
     assert!(
-        out_unbound
-            .bundle
-            .as_deref()
-            .unwrap()
-            .contains("/memory/topics/bm25-match.md")
+        out_unbound.bundle.is_none(),
+        "active mode must omit unvetted BM25 fallback when system1 is unbound"
     );
     assert_eq!(
         out_unbound.rollout_event.unwrap()["fallback_reason"],
         "system1_unbound"
+    );
+
+    // Shadow mode still preserves deterministic BM25 unchanged when system1 is unbound
+    let shadow_cfg = memory_config(&memory_dir, MemoryRoutingMode::Shadow);
+    let out_shadow_unbound = resolve_turn_recall_bundle(
+        RoutedMemoryRecallRequest {
+            memory_config: &shadow_cfg,
+            user_input: Some(&user_input),
+            recent_messages: &[],
+            project_cwd: None,
+            memory_bootstrap_section: None,
+            system1: Some(&unbound),
+        },
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(
+        out_shadow_unbound
+            .bundle
+            .as_deref()
+            .unwrap()
+            .contains("/memory/topics/bm25-match.md")
     );
 
     // 2. Timeout exceeding routing_timeout_ms
@@ -425,11 +444,8 @@ async fn unbound_timeout_error_and_malformed_fail_open_to_bm25() {
     )
     .await;
     assert!(
-        out_timeout
-            .bundle
-            .as_deref()
-            .unwrap()
-            .contains("/memory/topics/bm25-match.md")
+        out_timeout.bundle.is_none(),
+        "active mode must omit unvetted BM25 fallback on timeout"
     );
     assert_eq!(
         out_timeout.rollout_event.unwrap()["fallback_reason"],
@@ -455,11 +471,8 @@ async fn unbound_timeout_error_and_malformed_fail_open_to_bm25() {
     )
     .await;
     assert!(
-        out_err
-            .bundle
-            .as_deref()
-            .unwrap()
-            .contains("/memory/topics/bm25-match.md")
+        out_err.bundle.is_none(),
+        "active mode must omit unvetted BM25 fallback on provider error"
     );
     assert_eq!(
         out_err.rollout_event.unwrap()["fallback_reason"],
@@ -503,11 +516,8 @@ async fn unbound_timeout_error_and_malformed_fail_open_to_bm25() {
     )
     .await;
     assert!(
-        out_malformed
-            .bundle
-            .as_deref()
-            .unwrap()
-            .contains("/memory/topics/bm25-match.md")
+        out_malformed.bundle.is_none(),
+        "active mode must omit unvetted BM25 fallback on malformed response"
     );
     assert_eq!(
         out_malformed.rollout_event.unwrap()["fallback_reason"],
@@ -655,7 +665,7 @@ async fn uncalibrated_evaluator_is_gated_by_default_and_applied_only_when_opted_
     let conn = bound_system1_connection(provider);
     let user_input = [ContentPart::text("Review staging deployment checklist")];
 
-    // Default: allow_uncalibrated_routing = false -> falls back to BM25
+    // Default: allow_uncalibrated_routing = false -> omits unvetted dynamic recall in active mode
     let cfg_default = memory_config(&memory_dir, MemoryRoutingMode::Active);
     let out_default = resolve_turn_recall_bundle(
         RoutedMemoryRecallRequest {
@@ -669,9 +679,10 @@ async fn uncalibrated_evaluator_is_gated_by_default_and_applied_only_when_opted_
         &CancellationToken::new(),
     )
     .await;
-    let bundle_default = out_default.bundle.expect("expected BM25 fallback bundle");
-    assert!(bundle_default.contains("/memory/topics/lexical.md"));
-    assert!(!bundle_default.contains("/memory/topics/semantic.md"));
+    assert!(
+        out_default.bundle.is_none(),
+        "active mode must omit dynamic recall when evaluator is uncalibrated without opt-in"
+    );
     let event_default = out_default.rollout_event.unwrap();
     assert_eq!(event_default["applied"], false);
     assert_eq!(event_default["calibration"], "uncalibrated");

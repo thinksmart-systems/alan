@@ -198,7 +198,12 @@ pub(crate) async fn resolve_turn_recall_bundle(
         &ordered_candidate_paths,
     );
     if candidates.is_empty() {
-        return (baseline_bundle, None);
+        let bundle = if memory_config.routing_mode == MemoryRoutingMode::Shadow {
+            baseline_bundle
+        } else {
+            None
+        };
+        return (bundle, None);
     }
 
     let Some(connection) = system1 else {
@@ -582,7 +587,7 @@ fn finalize_routed_response(
             if response.calibration == CalibrationKind::Uncalibrated
                 && !memory_config.allow_uncalibrated_routing
             {
-                (baseline_bundle, false, Some("uncalibrated_evaluator"))
+                (None, false, Some("uncalibrated_evaluator"))
             } else if abstained {
                 (None, true, None)
             } else {
@@ -652,7 +657,11 @@ fn fail_open_outcome(
         latency_ms,
         Some(fallback_reason),
     );
-    (baseline_bundle, Some(rollout_event))
+    let bundle = match mode {
+        MemoryRoutingMode::Active => None,
+        MemoryRoutingMode::Off | MemoryRoutingMode::Shadow => baseline_bundle,
+    };
+    (bundle, Some(rollout_event))
 }
 
 #[allow(
