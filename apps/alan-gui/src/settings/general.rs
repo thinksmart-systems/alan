@@ -3,12 +3,12 @@
 use std::path::PathBuf;
 
 use nsh_core::prelude::*;
-use nsh_ui_sdk::{AgentChoice, AgentViewExt, SelectParts, use_part};
+use nsh_ui_sdk::{AgentChoice, SelectParts, use_part};
 
 use crate::agent_bridge::ids;
 use crate::components::*;
 use crate::host_runner::{LaunchMode, Posture, resolve_alan_bin};
-use crate::state::{Store, ThemeMode};
+use crate::state::Store;
 use crate::update::{
     ALAN_GITHUB_URL, ALAN_RELEASES_URL, ALAN_WEBSITE_URL, ReleaseChannel, UpdatePolicy,
     open_external_url,
@@ -17,7 +17,6 @@ use crate::update::{
 use super::{page_header, page_shell, section_head, setting_row, status_pill};
 
 pub fn render(store: Store) -> View {
-    let theme_parts = use_part::<SelectParts>(ids::SETTINGS_THEME);
     let launch_parts = use_part::<SelectParts>(ids::SETTINGS_LAUNCH_MODE);
     let posture_parts = use_part::<SelectParts>(ids::SETTINGS_POSTURE);
     let resolved_cli = resolve_alan_bin();
@@ -42,33 +41,7 @@ pub fn render(store: Store) -> View {
         })
         .unwrap_or_else(|| "HOME is not set".into());
 
-    let theme_bar = {
-        let option = |label: &'static str, mode: ThemeMode, wire: &'static str| {
-            let active = move || store.theme.get() == mode;
-            if let Some(p) = &theme_parts {
-                p.bind_option(segment_view(label, active), wire, label)
-            } else {
-                segment(label, active, move || store.set_theme(mode))
-            }
-        };
-        let mut bar = segmented_bar()
-            .child(option("System", ThemeMode::System, "system"))
-            .child(option("Light", ThemeMode::Light, "light"))
-            .child(option("Dark", ThemeMode::Dark, "dark"));
-        if let Some(p) = &theme_parts {
-            bar = p.bind_group(bar);
-        }
-        bar.agent_presence_target(ids::SETTINGS_THEME)
-    };
-
-    let appearance_group = column()
-        .gap(px(0.0))
-        .child(section_head("Appearance", None))
-        .child(setting_row(
-            "Theme",
-            "System follows macOS. Motion follows the Reduce Motion accessibility setting.",
-            theme_bar,
-        ));
+    let appearance_group = super::look::appearance(store);
 
     let launch_bar = {
         let mut bar = segmented_bar()

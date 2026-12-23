@@ -7,7 +7,8 @@ pub(crate) fn menu(store: Store, name: &'static str) -> View {
         row()
             .gap(px(12.))
             .px(px(11.))
-            .h(px(31.))
+            .h(px(30.))
+            .rounded(px(R_SM))
             .cursor_pointer()
             .hover(|s| s.bg(ink::accent_wash()))
             .on_press(move || {
@@ -35,7 +36,13 @@ pub(crate) fn menu(store: Store, name: &'static str) -> View {
         .border_1()
         .border_color(ink::line_strong)
         .shadow(floating());
-    let list = list.left(px(80.));
+    let list = list.rounded(px(R_MD)).left(move || {
+        px(if name == "Ask" {
+            80.
+        } else {
+            ((store.window_width.get() - 252.) / 2.).max(0.)
+        })
+    });
     let list = match name {
         "Ask" => namespace::reference::destinations(store, list),
         "Window" => list
@@ -129,19 +136,21 @@ pub(super) fn selection(store: Store) -> View {
                                 .px(px(7.))
                                 .gap(px(8.))
                                 .cursor_pointer()
-                                .hover(|s| s.bg(hexa(0xffffff20)))
+                                .hover(move |s| s.bg(store.desktop.frame_hover()))
                                 .tooltip(hint("Add reference to the original draft   ⌘↩"))
                                 .on_press(move || store.ask_alan())
                                 .child(
-                                    styled("Ask Alan", ts::BODY, 18., hex(0xffffff))
-                                        .font_weight(FontWeight::MEDIUM),
+                                    styled("Ask Alan", ts::BODY, 18., move || {
+                                        store.desktop.on_frame()
+                                    })
+                                    .font_weight(FontWeight::MEDIUM),
                                 )
                                 .child(
                                     styled(
                                         move || file().flatten().unwrap_or_default(),
                                         ts::SMALL,
                                         18.,
-                                        hexa(0xffffffce),
+                                        move || store.desktop.on_frame(),
                                     )
                                     .tabular_nums(),
                                 ),
@@ -151,7 +160,7 @@ pub(super) fn selection(store: Store) -> View {
                                 .h(px(30.))
                                 .px(px(5.))
                                 .cursor_pointer()
-                                .hover(|s| s.bg(hexa(0xffffff20)))
+                                .hover(move |s| s.bg(store.desktop.frame_hover()))
                                 .on_press(move || {
                                     store
                                         .desktop
@@ -160,7 +169,7 @@ pub(super) fn selection(store: Store) -> View {
                                 })
                                 .child(symbol(
                                     include_str!("../../assets/iconmcp/chevron-down.path"),
-                                    || hex(0xffffff),
+                                    move || store.desktop.on_frame(),
                                 )),
                         )
                 },
@@ -169,58 +178,77 @@ pub(super) fn selection(store: Store) -> View {
     ))
 }
 
+fn monitor_label(s: super::agents_monitor::MonitorSummary) -> String {
+    let needs = if s.needs_you == 1 {
+        "needs you"
+    } else {
+        "need you"
+    };
+    match (s.needs_you, s.running) {
+        (0, 0) if s.total == 0 => "Agents".into(),
+        (0, 0) if s.held_or_paused > 0 => format!("{} paused", s.held_or_paused),
+        (0, 0) => format!("{} live", s.total),
+        (0, r) => format!("{r} running"),
+        (n, 0) => format!("{n} {needs}"),
+        (n, r) => format!("{n} {needs}  ·  {r} running"),
+    }
+}
+
 pub(super) fn agents_monitor_capsule(store: Store) -> View {
-    let summary = move || {
+    let summary = computed(move || {
         store
             .instances
             .with(|list| super::agents_monitor::summarize(list))
-    };
-    view()
+    });
+    let d = store.desktop;
+    row()
         .cursor_pointer()
-        .h(px(30.))
-        .px(px(8.))
-        .justify_center()
+        .h(px(28.))
+        .px(px(7.))
+        .gap(px(6.))
+        .rounded(px(7.))
         .bg(move || {
-            if store.desktop.agents_monitor.get() {
-                hexa(0xffffff30)
+            if d.agents_monitor.get() {
+                d.frame_hover()
             } else {
                 ink::clear()
             }
         })
-        .hover(|s| s.bg(hexa(0xffffff20)))
-        .tooltip(super::hint(move || summary().tooltip_text()))
+        .hover(move |s| s.bg(d.frame_hover()))
+        .accessible(true)
+        .role(AccessibilityRole::Button)
+        .label(move || summary.get().tooltip_text())
+        .tooltip(hint(move || summary.get().tooltip_text()))
         .on_press(move || store.toggle_agents_monitor())
+        .child(symbol(
+            include_str!("../../assets/iconmcp/activity.path"),
+            move || {
+                if summary.get().needs_you > 0 {
+                    if d.look().klein {
+                        hex(0xffdb91)
+                    } else {
+                        ink::wait()
+                    }
+                } else if d.look().klein {
+                    d.on_frame()
+                } else {
+                    ink::accent()
+                }
+            },
+        ))
         .child(
             styled(
-                move || {
-                    let s = summary();
-                    if s.needs_you > 0 {
-                        format!("◆  {}", s.needs_you)
-                    } else if s.external > 0 {
-                        format!("⚡  {}", s.external)
-                    } else if s.running > 0 {
-                        format!("●  {}", s.running)
-                    } else if s.total > 0 {
-                        format!("◎  {}", s.total)
-                    } else {
-                        "Agents".into()
-                    }
-                },
+                move || monitor_label(summary.get()),
                 ts::BODY,
                 19.,
-                move || {
-                    let s = summary();
-                    if s.needs_you > 0 {
-                        hex(0xfff1ac)
-                    } else if s.external > 0 {
-                        hex(0x9ef0b8)
-                    } else {
-                        hex(0xffffff)
-                    }
-                },
+                move || d.on_frame(),
             )
             .tabular_nums(),
         )
+        .child(symbol(
+            include_str!("../../assets/iconmcp/chevron-down.path"),
+            move || d.on_frame(),
+        ))
 }
 
 pub(super) fn update_pill(store: Store) -> View {
@@ -236,7 +264,7 @@ pub(super) fn update_pill(store: Store) -> View {
                 .h(px(30.))
                 .px(px(8.))
                 .justify_center()
-                .hover(|s| s.bg(hexa(0xffffff20)))
+                .hover(move |s| s.bg(store.desktop.frame_hover()))
                 .tooltip(super::hint(move || store.update_pill_tooltip()))
                 .on_press(move || {
                     let (applied, applying, deferred, has_notice) =
@@ -288,9 +316,119 @@ pub(super) fn update_pill(store: Store) -> View {
                         let ready = store
                             .update
                             .with(|st| st.applied_version.is_some() && !st.pending_auto_restart);
-                        hex(if ready { 0x9ef0b8 } else { 0xfff1ac })
+                        if store.desktop.look().klein {
+                            store.desktop.on_frame()
+                        } else if ready {
+                            ink::run()
+                        } else {
+                            ink::accent()
+                        }
                     },
                 ))
         },
     ))
+}
+
+pub(crate) fn monitor_left() -> Points {
+    px(nsh_core::element::desktop::title_bar().left.0.max(76.) + 6.)
+}
+
+pub(crate) fn bar(store: Store) -> View {
+    let d = store.desktop;
+
+    let now = || chrono::Local::now().format("%H:%M").to_string();
+    let clock = signal(now());
+    drop(spawn(async move {
+        loop {
+            let seconds = chrono::Local::now().timestamp().rem_euclid(60);
+            nsh_core::element::timer(std::time::Duration::from_secs((60 - seconds) as u64)).await;
+            clock.set(now());
+        }
+    }));
+    row()
+        .relative()
+        .h(px(crate::BAR))
+        .flex_shrink_0()
+        .pl(monitor_left)
+        .pr(px(14.))
+        .gap(px(8.))
+        .bg(move || d.frame())
+        .child(agents_monitor_capsule(store))
+        .child(selection(store))
+        .child(view().flex_1().h_full().window_drag(true))
+        .child(update_pill(store))
+        .child(
+            row()
+                .w(px(29.))
+                .h(px(28.))
+                .justify_center()
+                .rounded(px(7.))
+                .cursor_pointer()
+                .accessible(true)
+                .role(AccessibilityRole::Button)
+                .label("Settings")
+                .tooltip(hint("Settings   ⌘,"))
+                .hover(move |s| s.bg(d.frame_hover()))
+                .on_press(move || store.open_settings())
+                .child(symbol(
+                    include_str!("../../assets/iconmcp/settings.path"),
+                    move || d.on_frame(),
+                )),
+        )
+        .child(when(
+            move || store.window_width.get() > 620.,
+            move || {
+                text(move || clock.get())
+                    .text_size(px(ts::BODY))
+                    .tabular_nums()
+                    .text_color(move || d.on_frame())
+            },
+        ))
+        .child(
+            row()
+                .absolute()
+                .left(move || px((store.window_width.get() - 57.) / 2.))
+                .top(px(5.))
+                .h(px(30.))
+                .w(px(57.))
+                .accessible(true)
+                .role(AccessibilityRole::Button)
+                .label("Alan menu")
+                .justify_center()
+                .rounded(px(7.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(d.frame_hover()))
+                .on_press(move || {
+                    d.menu
+                        .update(|m| *m = (*m != Some("Alan")).then_some("Alan"))
+                })
+                .child(
+                    canvas(move || {
+                        Painter::new()
+                            .fill_color(d.on_frame())
+                            .fill_svg(include_str!("alan.path"))
+                    })
+                    .w(px(43.))
+                    .h(px(22.)),
+                ),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::agents_monitor::MonitorSummary, monitor_label};
+    #[test]
+    fn monitor_keeps_running_count_while_a_decision_is_pending() {
+        let mut s = MonitorSummary {
+            total: 3,
+            needs_you: 1,
+            external: 1,
+            running: 2,
+            ..Default::default()
+        };
+        assert_eq!(monitor_label(s), "1 needs you  ·  2 running");
+        s.needs_you = 0;
+        assert_eq!(monitor_label(s), "2 running");
+        assert_eq!(monitor_label(MonitorSummary::default()), "Agents");
+    }
 }

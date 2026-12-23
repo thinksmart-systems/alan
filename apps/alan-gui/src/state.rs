@@ -551,6 +551,7 @@ impl Store {
             .with_untracked(|st| st.policy.as_str().to_string());
         crate::prefs::save(&crate::prefs::GuiPrefs {
             last_project_key: selected,
+            look: untracked(|| self.desktop.look()),
             theme: Some(self.theme.get_untracked().to_wire().to_string()),
             default_mode: Some(self.default_mode.get_untracked().to_wire().to_string()),
             default_posture: Some(self.default_posture.get_untracked().to_wire().to_string()),
@@ -567,6 +568,7 @@ impl Store {
 
     pub fn set_theme(&self, mode: ThemeMode) {
         self.theme.set(mode);
+        self.desktop.apply_look(|look| look.klein = false);
         self.persist_prefs();
     }
 

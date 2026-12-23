@@ -7,7 +7,7 @@ use crate::{
     state::{Link, StageTab, Store, preview},
 };
 use nsh_core::{
-    element::{PanEvent, ScrollEvent, desktop::title_bar},
+    element::{PanEvent, ScrollEvent},
     prelude::*,
 };
 use nsh_ui_sdk::AgentViewExt;
@@ -164,61 +164,6 @@ pub(super) fn owns_canvas(store: Store, id: Id) -> bool {
                     .find(|tile| tile.target == t)
                     .is_some_and(|first| first.id == id)
         })
-}
-
-pub(crate) fn bar(store: Store) -> View {
-    let d = store.desktop;
-
-    let now = || chrono::Local::now().format("%H:%M").to_string();
-    let clock = signal(now());
-    drop(spawn(async move {
-        loop {
-            let seconds = chrono::Local::now().timestamp().rem_euclid(60);
-            nsh_core::element::timer(std::time::Duration::from_secs((60 - seconds) as u64)).await;
-            clock.set(now());
-        }
-    }));
-    row()
-        .h(px(crate::BAR))
-        .flex_shrink_0()
-        .pl(move || px(title_bar().left.0.max(76.) + 8.))
-        .pr(px(16.))
-        .gap(px(8.))
-        .bg(|| hex(if is_dark() { 0x08216a } else { 0x002fa7 }))
-        .child(
-            row()
-                .gap(px(6.))
-                .cursor_pointer()
-                .on_press(move || {
-                    d.menu
-                        .update(|m| *m = (*m != Some("Alan")).then_some("Alan"))
-                })
-                .child(
-                    // Go Medium, 22 pt, tracking -1.1 pt. Outline the four glyphs
-                    // from website/public/fonts/Go-Medium.woff2 for a stable wordmark.
-                    canvas(|| {
-                        Painter::new()
-                            .fill_color(hex(0xffffff))
-                            .fill_svg(include_str!("alan.path"))
-                    })
-                    .w(px(43.))
-                    .h(px(22.)),
-                )
-                .child(symbol(
-                    include_str!("../../assets/iconmcp/chevron-down.path"),
-                    || hex(0xffffff),
-                )),
-        )
-        .child(super::menu::selection(store))
-        .child(view().flex_1().h_full().window_drag(true))
-        .child(super::menu::update_pill(store))
-        .child(super::menu::agents_monitor_capsule(store))
-        .child(
-            text(move || clock.get())
-                .text_size(px(ts::BODY))
-                .tabular_nums()
-                .text_color(hex(0xffffff)),
-        )
 }
 
 fn tag_button(label: &'static str, click: impl Fn() + 'static) -> View {
@@ -406,14 +351,14 @@ fn tag(store: Store, id: Id) -> View {
     row()
         .on_mouse_enter(move |_: &nsh_core::element::MouseEvent| hover.set(true))
         .on_mouse_leave(move |_: &nsh_core::element::MouseEvent| hover.set(false))
-        .h(px(33.))
+        .h(move || px(d.tag_height()))
         .flex_shrink_0()
         .gap(px(0.))
         .bg(move || tag_color(active(store, id)))
         .child(leading)
         .child(view().flex_1())
         .child(trailing.opacity(move || {
-            if active(store, id) || hover.get() {
+            if active(store, id) || d.look().always_show_controls || hover.get() {
                 1.0f32
             } else {
                 0.0f32
@@ -714,7 +659,7 @@ pub(crate) fn render(store: Store) -> View {
         .h(px(30.))
         .rounded(px(7.))
         .flex_1()
-        .bg(ink::select)
+        .bg(move || d.frame_hover())
         .overflow_hidden()
         .on_layout(move |bounds: &Bounds<Points>| {
             let w = bounds.size.width.0;
@@ -763,6 +708,8 @@ pub(crate) fn render(store: Store) -> View {
                 .border_color(move || {
                     if viewport.get().is_none() {
                         ink::clear()
+                    } else if d.look().klein {
+                        hex(0xffffff)
                     } else if is_dark() {
                         hex(0x91b1ff)
                     } else {
@@ -772,23 +719,27 @@ pub(crate) fn render(store: Store) -> View {
                 .pointer_events(PointerEvents::None),
         );
     let dock = row()
-        .h(px(44.))
+        .h(px(40.))
         .flex_shrink_0()
         .px(px(4.))
-        .gap(px(6.))
-        .bg(ink::window)
+        .gap(px(4.))
         .child(
             row()
-                .w(px(36.))
-                .h(px(36.))
+                .w(px(34.))
+                .h(px(32.))
+                .rounded(px(7.))
                 .justify_center()
                 .cursor_pointer()
-                .hover(|s| s.bg(ink::accent_wash()))
+                .hover(move |s| s.bg(d.frame_hover()))
+                .accessible(true)
+                .role(AccessibilityRole::Button)
+                .label("Quick Open")
                 .tooltip(hint("Quick Open   ⌘K"))
                 .on_press(move || store.quick(""))
                 .agent_presence_target(ids::PALETTE_OPEN)
-                .child(glyph(
-                    "M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l6 6",
+                .child(symbol(
+                    include_str!("../../assets/iconmcp/search.path"),
+                    move || d.on_frame(),
                 )),
         )
         .child(axis)
@@ -807,19 +758,28 @@ pub(crate) fn render(store: Store) -> View {
         ))
         .child(
             row()
-                .w(px(36.))
-                .h(px(36.))
+                .w(px(34.))
+                .h(px(32.))
+                .rounded(px(7.))
                 .justify_center()
                 .cursor_pointer()
+                .accessible(true)
+                .role(AccessibilityRole::Button)
+                .label("Show or restore desktop")
                 .tooltip(hint("Show or restore desktop   ⌘0"))
                 .on_press(move || store.toggle_desktop())
-                .child(glyph("M2 4h20v14H2zM9 21h6m-3-3v3")),
+                .hover(move |s| s.bg(d.frame_hover()))
+                .child(symbol(
+                    include_str!("../../assets/iconmcp/monitor.path"),
+                    move || d.on_frame(),
+                )),
         );
     column()
         .flex_1()
         .min_w(px(0.))
         .gap(px(0.))
         .relative()
+        .bg(move || d.frame())
         .child(workspace)
         .child(dock)
         .child(when(

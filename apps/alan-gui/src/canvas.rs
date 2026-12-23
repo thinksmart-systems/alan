@@ -295,7 +295,7 @@ pub fn render(store: Store) -> View {
 /// Read-only projection for a second Agent tile when another Agent tile owns
 /// the live composer; preserves full messages and composer geometry on blur.
 pub(crate) fn sibling_view(
-    _store: Store,
+    store: Store,
     messages: impl Fn() -> Vec<Message> + Copy + 'static,
     status: impl Fn() -> String + Copy + 'static,
     draft: impl Fn() -> String + Copy + 'static,
@@ -303,12 +303,13 @@ pub(crate) fn sibling_view(
     activate: impl Fn() + Copy + 'static,
 ) -> View {
     let empty_draft = move || draft().trim().is_empty();
+    let draft_height = move || store.desktop.composer_height(&draft());
     let composer_mirror = reading(
         column().gap(px(4.)).pb(px(4.)).child(
             composer_frame()
                 .child(
                     composer_text().child(
-                        view().h(px(40.)).overflow_hidden().child(
+                        view().h(draft_height).overflow_hidden().child(
                             text(move || {
                                 let v = draft();
                                 if v.is_empty() {

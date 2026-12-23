@@ -9,9 +9,19 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Look {
+    pub klein: bool,
+    pub gap: Option<u8>,
+    pub compact: bool,
+    pub always_show_controls: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GuiPrefs {
+    pub look: Look,
     pub last_project_key: Option<String>,
     pub theme: Option<String>,
     pub default_mode: Option<String>,
@@ -24,6 +34,7 @@ pub struct GuiPrefs {
 impl Default for GuiPrefs {
     fn default() -> Self {
         Self {
+            look: Look::default(),
             last_project_key: None,
             theme: None,
             default_mode: None,
@@ -104,6 +115,12 @@ mod tests {
         assert_eq!(load_from_path(&path), GuiPrefs::default());
 
         let expected = GuiPrefs {
+            look: Look {
+                klein: true,
+                compact: true,
+                gap: Some(8),
+                always_show_controls: true,
+            },
             last_project_key: Some("proj-123".into()),
             theme: Some("dark".into()),
             default_mode: Some("ephemeral".into()),

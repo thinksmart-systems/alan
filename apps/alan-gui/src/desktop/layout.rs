@@ -50,6 +50,7 @@ pub(super) struct Board {
     pub active: Option<Id>,
     pub overview: bool,
     pub viewport: f32,
+    pub look: crate::prefs::Look,
     serial: Id,
 }
 
@@ -60,6 +61,7 @@ impl Default for Board {
             active: None,
             overview: false,
             viewport: 1280.,
+            look: Default::default(),
             serial: 0,
         }
     }
@@ -135,7 +137,11 @@ impl Board {
         }
     }
     pub fn gap(&self) -> f32 {
-        if self.viewport <= 850. { 4. } else { 6. }
+        match self.look.gap {
+            Some(n @ (4 | 6 | 8)) => f32::from(n),
+            _ if self.look.compact || self.viewport <= 850. => 4.,
+            _ => 6.,
+        }
     }
     pub fn width(&self, t: &Tile) -> f32 {
         let max = (self.viewport - 2. * self.gap()).max(1.);

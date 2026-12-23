@@ -4,6 +4,7 @@
 mod custom_endpoint;
 mod general;
 mod integrations;
+mod look;
 mod mcp;
 pub(crate) mod memory;
 pub(crate) mod routing;
@@ -360,7 +361,15 @@ pub fn render_rail(store: Store) -> View {
     }
 
     column()
-        .w(px(184.0))
+        .w(move || {
+            px(if store.desktop.settings_width() < 500. {
+                140.
+            } else if store.desktop.settings_width() < 700. {
+                150.
+            } else {
+                172.
+            })
+        })
         .h_full()
         .flex_shrink_0()
         .gap(px(0.0))
@@ -476,9 +485,9 @@ pub(super) fn page_shell(content: View) -> View {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .px(px(32.0))
-                    .py(px(32.0))
-                    .child(content.w_full().max_w(px(720.0)).gap(px(24.0))),
+                    .px(px(20.0))
+                    .py(px(20.0))
+                    .child(content.w_full().max_w(px(660.0)).gap(px(16.0))),
             ),
         )
 }
@@ -533,12 +542,13 @@ fn setting_line(
     control: View,
 ) -> View {
     row()
-        .py(px(12.0))
-        .gap(px(24.0))
+        .flex_wrap()
+        .py(px(10.0))
+        .gap(px(12.0))
         .child(
             column()
                 .flex_1()
-                .min_w(px(0.0))
+                .min_w(px(140.0))
                 .gap(px(2.0))
                 .child(label)
                 .child(small(subtitle)),

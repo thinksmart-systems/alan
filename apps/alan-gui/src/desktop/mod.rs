@@ -5,6 +5,7 @@ mod blank;
 pub(crate) use blank::empty_conversation;
 pub(crate) mod delegation;
 mod layout;
+mod look;
 mod menu;
 mod namespace;
 mod surface;
@@ -13,11 +14,11 @@ use crate::model::MountChip;
 use crate::state::{Instance, StageTab, Store};
 pub(crate) use layout::Target;
 use layout::{Board, Id};
-pub(crate) use menu::menu;
+pub(crate) use menu::{bar, menu, monitor_left};
 use nsh_core::prelude::*;
 use nsh_ui_sdk::AgentChoice;
 use std::collections::{HashMap, VecDeque};
-pub(crate) use surface::{bar, render};
+pub(crate) use surface::render;
 pub(crate) use welcome::fetch as fetch_catalog;
 
 #[derive(Default, Clone, PartialEq)]
