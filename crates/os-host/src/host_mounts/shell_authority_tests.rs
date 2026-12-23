@@ -391,12 +391,14 @@ async fn active_package_scripts_execute_read_only_in_seatbelt_without_workspace_
 
     let fixture = tempfile::tempdir().unwrap();
     let project = fixture.path().join("project");
-    let active_scripts = fixture
-        .path()
-        .join("pkg-store/active-audit/skills/audit/scripts");
-    let dormant_scripts = fixture
-        .path()
-        .join("pkg-store/catalog-only/skills/dormant/scripts");
+    // Landlock permits ambient /tmp; keep the package store fixture outside /tmp so
+    // Linux Landlock enforces read-only confinement just like macOS Seatbelt.
+    let pkg_store = tempfile::Builder::new()
+        .prefix(".alan-pkg-scripts-test-")
+        .tempdir_in(std::env::var_os("HOME").unwrap())
+        .unwrap();
+    let active_scripts = pkg_store.path().join("active-audit/skills/audit/scripts");
+    let dormant_scripts = pkg_store.path().join("catalog-only/skills/dormant/scripts");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::create_dir_all(&active_scripts).unwrap();
     std::fs::create_dir_all(&dormant_scripts).unwrap();
