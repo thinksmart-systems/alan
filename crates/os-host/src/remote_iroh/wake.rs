@@ -179,6 +179,8 @@ pub struct WakeDispatchOutcome {
     pub failed: usize,
     /// True when wake dispatch is opted out (`config.enabled == false`).
     pub skipped_disabled: bool,
+    /// Mobile peer IDs that successfully received this wake signal during this call.
+    pub delivered_peers: Vec<String>,
 }
 
 #[derive(Default)]
@@ -265,6 +267,16 @@ impl HostWakeDispatcher {
         signal: &WakeSignal,
         now: Instant,
     ) -> Result<WakeDispatchOutcome> {
+        let empty = std::collections::HashSet::new();
+        self.dispatch_at_excluding(signal, now, &empty).await
+    }
+
+    async fn dispatch_at_excluding(
+        &self,
+        signal: &WakeSignal,
+        now: Instant,
+        already_delivered: &std::collections::HashSet<String>,
+    ) -> Result<WakeDispatchOutcome> {
         if !self.config.enabled {
             return Ok(WakeDispatchOutcome {
                 skipped_disabled: true,
@@ -277,6 +289,9 @@ impl HostWakeDispatcher {
         let mut outcome = WakeDispatchOutcome::default();
 
         for peer in mobile_peers {
+            if already_delivered.contains(&peer.peer_id) {
+                continue;
+            }
             let (Some(apns_token), Some(wake_secret)) = (peer.apns_token, peer.wake_secret) else {
                 continue;
             };
@@ -316,6 +331,7 @@ impl HostWakeDispatcher {
                 Ok(()) => {
                     self.record_sent(&peer.peer_id, signal.kind, &signal.request_id, now);
                     outcome.sent += 1;
+                    outcome.delivered_peers.push(peer.peer_id);
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -395,8 +411,12 @@ pub fn spawn_host_wake_observer(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let shell = alan_shell::Shell::new(root_transport);
-        let mut seen: std::collections::HashSet<(String, WakeTriggerKind, String)> =
-            std::collections::HashSet::new();
+        // Track delivered mobile peer IDs per `(agent_id, kind, item_id)` so a single
+        // failing peer never causes already-notified phones to receive repeated alerts.
+        let mut delivered: HashMap<
+            (String, WakeTriggerKind, String),
+            std::collections::HashSet<String>,
+        > = HashMap::new();
         let mut tick = tokio::time::interval(poll_interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -409,7 +429,7 @@ pub fn spawn_host_wake_observer(
                     continue;
                 }
                 _ = tick.tick() => {
-                    poll_agent_namespace_for_wakes(&shell, &dispatcher, &mut seen).await;
+                    poll_agent_namespace_for_wakes(&shell, &dispatcher, &mut delivered).await;
                 }
             }
         }
@@ -419,7 +439,7 @@ pub fn spawn_host_wake_observer(
 async fn poll_agent_namespace_for_wakes(
     shell: &alan_shell::Shell,
     dispatcher: &HostWakeDispatcher,
-    seen: &mut std::collections::HashSet<(String, WakeTriggerKind, String)>,
+    delivered: &mut HashMap<(String, WakeTriggerKind, String), std::collections::HashSet<String>>,
 ) {
     let Ok(agents_raw) = shell.ls("/agent").await else {
         return;
@@ -437,7 +457,7 @@ async fn poll_agent_namespace_for_wakes(
             &agent_id,
             "requests",
             WakeTriggerKind::Yield,
-            seen,
+            delivered,
             &mut active_now,
         )
         .await;
@@ -447,13 +467,13 @@ async fn poll_agent_namespace_for_wakes(
             &agent_id,
             "proposals",
             WakeTriggerKind::Proposal,
-            seen,
+            delivered,
             &mut active_now,
         )
         .await;
     }
 
-    seen.retain(|entry| active_now.contains(entry));
+    delivered.retain(|entry, _| active_now.contains(entry));
 }
 
 async fn scan_agent_subdir(
@@ -462,7 +482,7 @@ async fn scan_agent_subdir(
     agent_id: &str,
     subdir: &str,
     kind: WakeTriggerKind,
-    seen: &mut std::collections::HashSet<(String, WakeTriggerKind, String)>,
+    delivered: &mut HashMap<(String, WakeTriggerKind, String), std::collections::HashSet<String>>,
     active_now: &mut std::collections::HashSet<(String, WakeTriggerKind, String)>,
 ) {
     let dir_path = format!("/agent/{agent_id}/{subdir}");
@@ -494,28 +514,33 @@ async fn scan_agent_subdir(
         }
         let key = (agent_id.to_string(), kind, item_id.to_string());
         active_now.insert(key.clone());
-        if !seen.contains(&key) {
-            let res = match kind {
-                WakeTriggerKind::Yield => dispatcher.dispatch_blocking_yield(item_id).await,
-                WakeTriggerKind::Proposal => dispatcher.dispatch_proposal(item_id).await,
-            };
-            match res {
-                Ok(outcome) => {
-                    // Only mark as delivered when no target was suppressed by cooldown
-                    // or failed transiently; otherwise leave unseen so subsequent polls
-                    // retry once the cooldown expires or the bridge recovers.
-                    if outcome.debounced == 0 && outcome.failed == 0 {
-                        seen.insert(key);
-                    }
+        let already = delivered.entry(key).or_default();
+        // Qualify the opaque handle with `agent_id:` so coinciding AgentFS-local IDs
+        // (e.g. `r0` across two Workstreams) stay distinct in debounce and mobile focus.
+        let qualified_id = format!("{agent_id}:{item_id}");
+        let signal = match kind {
+            WakeTriggerKind::Yield => WakeSignal::blocking_yield(&qualified_id),
+            WakeTriggerKind::Proposal => WakeSignal::proposal(&qualified_id),
+        };
+        let Ok(signal) = signal else {
+            continue;
+        };
+        match dispatcher
+            .dispatch_at_excluding(&signal, Instant::now(), already)
+            .await
+        {
+            Ok(outcome) => {
+                for peer_id in outcome.delivered_peers {
+                    already.insert(peer_id);
                 }
-                Err(error) => {
-                    tracing::debug!(
-                        %error,
-                        agent_id = %agent_id,
-                        item_id = %item_id,
-                        "host wake observer skipped non-dispatchable event"
-                    );
-                }
+            }
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    agent_id = %agent_id,
+                    item_id = %item_id,
+                    "host wake observer skipped non-dispatchable event"
+                );
             }
         }
     }

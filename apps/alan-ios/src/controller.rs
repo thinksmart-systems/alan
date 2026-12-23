@@ -31,6 +31,7 @@ pub enum UiAction {
     PairViaQr,
     Refresh,
     UpdateYieldDraft {
+        agent_path: String,
         request_id: String,
         draft: String,
     },
@@ -93,7 +94,7 @@ pub struct AlanIosController {
     active_tab: MobileTab,
     focused_yield_id: Option<String>,
     pairing_token_draft: String,
-    yield_drafts: BTreeMap<String, String>,
+    yield_drafts: BTreeMap<(String, String), String>,
     guidance_drafts: BTreeMap<String, String>,
     capture_draft: String,
     selected_capture_agent: Option<String>,
@@ -387,9 +388,13 @@ impl AlanIosController {
     }
 
     /// Return the currently focused Yield card (if present in the latest `aP` snapshot).
+    /// Supports both `<agent_id>:<request_id>` qualified wake handles and bare `<request_id>`.
     pub fn focused_yield(&self) -> Option<&YieldCard> {
         let target_id = self.focused_yield_id.as_deref()?;
-        self.snapshot.yields.iter().find(|y| y.id == target_id)
+        self.snapshot
+            .yields
+            .iter()
+            .find(|y| yield_matches_focus(y, target_id))
     }
 
     /// Resolve a pending Yield card over `aP`, gating human-only approvals / Host Mount
@@ -589,8 +594,12 @@ impl AlanIosController {
                     ))
                 }
             }
-            UiAction::UpdateYieldDraft { request_id, draft } => {
-                self.yield_drafts.insert(request_id, draft);
+            UiAction::UpdateYieldDraft {
+                agent_path,
+                request_id,
+                draft,
+            } => {
+                self.yield_drafts.insert((agent_path, request_id), draft);
                 Ok(())
             }
             UiAction::ResolveYield {
@@ -603,7 +612,7 @@ impl AlanIosController {
                     .await
                     .map(|_| ());
                 if res.is_ok() {
-                    self.yield_drafts.remove(&request_id);
+                    self.yield_drafts.remove(&(agent_path, request_id));
                     let _ = self.refresh().await;
                 }
                 res
@@ -696,4 +705,18 @@ fn is_stale_lease_error(err: &anyhow::Error) -> bool {
         || msg.contains("expired")
         || msg.contains("revoked")
         || msg.contains("lease attachment rejected")
+}
+
+/// Match a Yield card against either a qualified `<agent_id>:<request_id>` wake handle
+/// or a bare `<request_id>`.
+pub fn yield_matches_focus(card: &YieldCard, target_id: &str) -> bool {
+    if let Some((agent_id, req_id)) = target_id.split_once(':') {
+        let card_agent_id = card
+            .agent_path
+            .strip_prefix("/agent/")
+            .unwrap_or(&card.agent_path);
+        card_agent_id == agent_id && card.id == req_id
+    } else {
+        card.id == target_id
+    }
 }

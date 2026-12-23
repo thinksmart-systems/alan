@@ -646,12 +646,12 @@ async fn host_wake_observer_dispatches_blocking_yield_and_proposal_from_agent_na
         calls
             .iter()
             .any(|c| c.payload.kind == WakeTriggerKind::Yield
-                && c.payload.request_id == "req_live_99")
+                && c.payload.request_id == "100:req_live_99")
     );
     assert!(
         calls
             .iter()
             .any(|c| c.payload.kind == WakeTriggerKind::Proposal
-                && c.payload.request_id == "prop_live_7")
+                && c.payload.request_id == "100:prop_live_7")
     );
 }

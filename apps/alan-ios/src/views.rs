@@ -27,7 +27,7 @@ pub struct MobileUiState {
     pub focused_yield_id: Option<String>,
     pub snapshot: MobileSnapshot,
     pub pairing_token_draft: String,
-    pub yield_drafts: BTreeMap<String, String>,
+    pub yield_drafts: BTreeMap<(String, String), String>,
     pub guidance_drafts: BTreeMap<String, String>,
     pub capture_draft: String,
     pub selected_capture_agent: Option<String>,
@@ -138,7 +138,7 @@ pub fn status_header(state: &MobileUiState, on_action: &ActionCallback) -> View 
 pub fn yields_view(
     yields: &[YieldCard],
     focused_yield_id: Option<&str>,
-    yield_drafts: &BTreeMap<String, String>,
+    yield_drafts: &BTreeMap<(String, String), String>,
     on_action: &ActionCallback,
 ) -> View {
     let mut list = vstack().w_full().gap(px(12.0)).p(px(16.0));
@@ -149,7 +149,8 @@ pub fn yields_view(
     }
 
     for card in yields {
-        let is_focused = focused_yield_id == Some(card.id.as_str());
+        let is_focused = focused_yield_id
+            .is_some_and(|target| crate::controller::yield_matches_focus(card, target));
         let border_color = if is_focused {
             rgb(0x3B82F6)
         } else {
@@ -223,8 +224,10 @@ pub fn yields_view(
             container = container.child(actions);
         }
         if card.accepts_free_text() {
-            let current_draft = yield_drafts.get(&card.id).cloned().unwrap_or_default();
+            let draft_key = (card.agent_path.clone(), card.id.clone());
+            let current_draft = yield_drafts.get(&draft_key).cloned().unwrap_or_default();
             let draft_cb = Arc::clone(on_action);
+            let draft_agent = card.agent_path.clone();
             let draft_req_id = card.id.clone();
             let submit_cb = Arc::clone(on_action);
             let submit_agent = card.agent_path.clone();
@@ -240,6 +243,7 @@ pub fn yields_view(
                             .value(current_draft)
                             .on_change(move |next: &str| {
                                 draft_cb(UiAction::UpdateYieldDraft {
+                                    agent_path: draft_agent.clone(),
                                     request_id: draft_req_id.clone(),
                                     draft: next.to_owned(),
                                 });
