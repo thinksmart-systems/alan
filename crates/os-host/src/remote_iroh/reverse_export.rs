@@ -189,21 +189,45 @@ pub(super) async fn handle_reverse_export_stream(
         }
     };
 
-    send.write_all(b"ok\n").await?;
-    send.flush().await?;
-
     let imported = Arc::new(ImportedFileServer::new(reader, send));
     let transport = InProcessTransport::new(Arc::clone(&imported) as Arc<dyn FileServer>);
+    // Hold the writer lock across mount installation so `"ok\n"` (or `"err ..."`) is
+    // strictly ordered before any `aP` request frames AND the mount is guaranteed live
+    // before the client observes success.
+    let mut writer_guard = imported.lock_writer().await;
     let mut mount = match service
         .mount_reverse_export(&provenance, lease_id, &clean_name, access, transport)
         .await
     {
         Ok(mount) => mount,
-        Err(_) => {
+        Err(code) => {
+            if let Some(send) = writer_guard.as_mut() {
+                let _ = send.write_all(format!("err {code:?}\n").as_bytes()).await;
+                let _ = send.finish();
+            }
+            drop(writer_guard);
             imported.close().await;
             return Ok(());
         }
     };
+
+    let ack_result: Result<()> = match writer_guard.as_mut() {
+        Some(send) => match send.write_all(b"ok\n").await {
+            Ok(()) => send.flush().await.map_err(anyhow::Error::from),
+            Err(error) => Err(error.into()),
+        },
+        None => Err(anyhow::anyhow!(
+            "reverse-export writer closed before acknowledgement"
+        )),
+    };
+    drop(writer_guard);
+    if let Err(error) = ack_result {
+        imported.close().await;
+        service
+            .unmount_reverse_export(&mount.lease_id, &mount.name, Some(mount.mount_gen))
+            .await;
+        return Err(error);
+    }
 
     tokio::select! {
         biased;

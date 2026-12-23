@@ -512,6 +512,12 @@ where
         self.closed.load(Ordering::Acquire)
     }
 
+    /// Acquire the underlying writer to send a stream preamble before any `aP`
+    /// request frames are emitted.
+    pub async fn lock_writer(&self) -> tokio::sync::MutexGuard<'_, Option<W>> {
+        self.writer.lock().await
+    }
+
     /// Explicitly close and disable the underlying imported `aP` stream,
     /// failing all in-flight and future calls even if callers still retain
     /// clones of this server or open fids.
@@ -538,7 +544,11 @@ where
         };
 
         let write_result = {
-            let mut writer_guard = self.writer.lock().await;
+            let mut writer_guard = tokio::select! {
+                biased;
+                () = self.closed() => return Err(ErrorCode::Io),
+                guard = self.writer.lock() => guard,
+            };
             if self.closed.load(Ordering::Acquire) {
                 Err(WireError::Closed)
             } else if let Some(writer) = writer_guard.as_mut() {
@@ -548,7 +558,11 @@ where
                     pending: Arc::clone(&self.pending),
                     completed: false,
                 };
-                let result = write_tagged_request_frame(writer, tag, &request).await;
+                let result = tokio::select! {
+                    biased;
+                    () = self.closed() => Err(WireError::Closed),
+                    res = write_tagged_request_frame(writer, tag, &request) => res,
+                };
                 guard.completed = result.is_ok();
                 result
             } else {
