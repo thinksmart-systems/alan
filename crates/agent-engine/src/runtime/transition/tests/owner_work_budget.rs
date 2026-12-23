@@ -584,7 +584,8 @@ async fn deadline_settled_first_validation_result_is_not_current_authority_after
             generation.clone(),
         )
         .await;
-        state.core_config.task_budget.execution_seconds = std::num::NonZeroU64::new(1).unwrap();
+        state.core_config.task_budget.execution_seconds =
+            Some(std::num::NonZeroU64::new(1).unwrap());
         let input = control("Which crate defines HostDirFs?");
         state.machine.accept_submission(input.id.clone());
         let observed = Arc::new(tokio::sync::Notify::new());

@@ -23,8 +23,10 @@ pub use inheritance::TaskBudgetBinding;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TaskBudgetLimits {
-    /// Active execution time; waiting for a user does not consume this allowance.
-    pub execution_seconds: NonZeroU64,
+    /// Optional active execution time cap; `None` means no time limit.
+    /// Waiting for a user does not consume this allowance.
+    #[serde(default)]
+    pub execution_seconds: Option<NonZeroU64>,
     /// Maximum admitted Tool calls, including rejected attempts.
     pub tool_calls: NonZeroU64,
     /// Maximum admitted model requests, including retries and review.
@@ -34,7 +36,7 @@ pub struct TaskBudgetLimits {
 impl Default for TaskBudgetLimits {
     fn default() -> Self {
         Self {
-            execution_seconds: NonZeroU64::MIN.saturating_add(1800 - 1),
+            execution_seconds: None,
             tool_calls: NonZeroU64::MIN.saturating_add(256 - 1),
             model_calls: NonZeroU64::MIN.saturating_add(128 - 1),
         }
@@ -42,11 +44,14 @@ impl Default for TaskBudgetLimits {
 }
 
 impl TaskBudgetLimits {
-    fn milliseconds(&self) -> Result<u64> {
+    pub(crate) fn milliseconds(&self) -> Result<Option<u64>> {
         self.execution_seconds
-            .get()
-            .checked_mul(1000)
-            .context("task execution budget is too large")
+            .map(|secs| {
+                secs.get()
+                    .checked_mul(1000)
+                    .context("task execution budget is too large")
+            })
+            .transpose()
     }
 }
 
@@ -257,8 +262,10 @@ impl TaskBudget {
         {
             // A wall clock cannot reconstruct a lost monotonic interval. Charge
             // the remaining time rather than silently reset it after a crash.
-            snapshot.elapsed_millis = snapshot.elapsed_millis.max(snapshot.limits.milliseconds()?);
-            snapshot.recovered_time_upper_bound = true;
+            if let Some(limit_ms) = snapshot.limits.milliseconds()? {
+                snapshot.elapsed_millis = snapshot.elapsed_millis.max(limit_ms);
+                snapshot.recovered_time_upper_bound = true;
+            }
             snapshot.phase = Phase::Paused;
             snapshot.descendants_active = false;
         }
@@ -323,7 +330,9 @@ impl TaskBudget {
         if next.phase != Phase::Running || (descendant && next.foreground_complete) {
             bail!("task budget is not running");
         }
-        if next.elapsed_millis >= next.limits.milliseconds()? {
+        if let Some(limit_ms) = next.limits.milliseconds()?
+            && next.elapsed_millis >= limit_ms
+        {
             return Err(Exhausted {
                 dimension: Dimension::Time,
             }
@@ -348,7 +357,7 @@ impl TaskBudget {
         self.persist(&mut state, next).await
     }
 
-    async fn remaining_time_local(&self, descendant: bool) -> Result<Duration> {
+    async fn remaining_time_local(&self, descendant: bool) -> Result<Option<Duration>> {
         let state = self.state.lock().await;
         anyhow::ensure!(
             !self.process_stop.is_cancelled(),
@@ -361,17 +370,17 @@ impl TaskBudget {
         if next.phase != Phase::Running || (descendant && next.foreground_complete) {
             bail!("task budget is not running");
         }
-        let remaining = next
-            .limits
-            .milliseconds()?
-            .saturating_sub(next.elapsed_millis);
+        let Some(limit_ms) = next.limits.milliseconds()? else {
+            return Ok(None);
+        };
+        let remaining = limit_ms.saturating_sub(next.elapsed_millis);
         if remaining == 0 {
             return Err(Exhausted {
                 dimension: Dimension::Time,
             }
             .into());
         }
-        Ok(Duration::from_millis(remaining))
+        Ok(Some(Duration::from_millis(remaining)))
     }
 
     pub(crate) async fn resume(&self) -> Result<()> {
@@ -483,8 +492,9 @@ impl TaskBudget {
                 .and_then(NonZeroU64::new)
                 .context("task budget extension overflow")
         };
-        next.limits.execution_seconds =
-            add(next.limits.execution_seconds, additional.execution_seconds)?;
+        if let Some(old) = next.limits.execution_seconds {
+            next.limits.execution_seconds = Some(add(old, additional.execution_seconds)?);
+        }
         next.limits.tool_calls = add(next.limits.tool_calls, additional.tool_calls)?;
         next.limits.model_calls = add(next.limits.model_calls, additional.model_calls)?;
         next.limits.milliseconds()?;
@@ -524,8 +534,9 @@ impl TaskBudget {
                 .and_then(NonZeroU64::new)
                 .context("task budget extension overflow")
         };
-        next.limits.execution_seconds =
-            add(next.limits.execution_seconds, additional.execution_seconds)?;
+        if let Some(old) = next.limits.execution_seconds {
+            next.limits.execution_seconds = Some(add(old, additional.execution_seconds)?);
+        }
         next.limits.tool_calls = add(next.limits.tool_calls, additional.tool_calls)?;
         next.limits.model_calls = add(next.limits.model_calls, additional.model_calls)?;
         next.limits.milliseconds()?;
@@ -563,7 +574,12 @@ impl TaskBudget {
                     Ok(_) => Err(error),
                 }
             }
-            _ = tokio::time::sleep(remaining) => {
+            _ = async {
+                match remaining {
+                    Some(dur) => tokio::time::sleep(dur).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
                 cancel.cancel();
                 let inherited = self.ancestor_time_error().await;
                 let settled = future.await;
@@ -616,12 +632,22 @@ pub(crate) fn recover(events: &[EventRecord]) -> Result<Option<Snapshot>> {
                 prior.phase != Phase::Completed || next == *prior,
                 "completed task budget changed after settlement"
             );
+            let time_shrank = matches!(
+                (
+                    prior.limits.execution_seconds,
+                    next.limits.execution_seconds
+                ),
+                (None, Some(_))
+            ) || matches!(
+                (prior.limits.execution_seconds, next.limits.execution_seconds),
+                (Some(p), Some(n)) if n < p
+            );
             if next.tool_calls < prior.tool_calls
                 || next.parent_tasks != prior.parent_tasks
                 || (prior.foreground_complete && !next.foreground_complete)
                 || next.model_calls < prior.model_calls
                 || next.elapsed_millis < prior.elapsed_millis
-                || next.limits.execution_seconds < prior.limits.execution_seconds
+                || time_shrank
                 || next.limits.tool_calls < prior.limits.tool_calls
                 || next.limits.model_calls < prior.limits.model_calls
             {

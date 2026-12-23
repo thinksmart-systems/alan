@@ -157,9 +157,12 @@ pub(in crate::runtime) async fn revalidate_live_task_budget(
         return Ok(());
     };
     let snapshot = budget.snapshot().await;
-    let time_limit_ms = snapshot.limits.execution_seconds.get().saturating_mul(1000);
+    let time_exhausted = snapshot
+        .limits
+        .execution_seconds
+        .is_some_and(|secs| snapshot.elapsed_millis >= secs.get().saturating_mul(1000));
     if matches!(snapshot.phase, Phase::Paused | Phase::Completed)
-        || snapshot.elapsed_millis >= time_limit_ms
+        || time_exhausted
         || snapshot.tool_calls > snapshot.limits.tool_calls.get()
         || snapshot.model_calls >= snapshot.limits.model_calls.get()
     {

@@ -47,6 +47,7 @@ fn state(machine: AgentMachine) -> RuntimeLoopState {
     );
     let root = InProcessTransport::new(Arc::new(MountFs::new(namespace)));
     let mut config = crate::Config::default();
+    config.task_budget.execution_seconds = Some(NonZeroU64::new(1800).unwrap());
     config.task_budget.model_calls = NonZeroU64::new(1).unwrap();
     RuntimeLoopState {
         machine,
@@ -131,7 +132,7 @@ async fn budget_confirmation_labels_recovered_time_and_zero_addition() {
 #[tokio::test]
 async fn extension_covers_cleanup_overrun_without_refunding_spent_time() {
     let mut state = state(AgentMachine::new());
-    state.core_config.task_budget.execution_seconds = NonZeroU64::new(1).unwrap();
+    state.core_config.task_budget.execution_seconds = Some(NonZeroU64::new(1).unwrap());
     begin(&mut state).await.unwrap();
     state
         .machine
@@ -143,7 +144,7 @@ async fn extension_covers_cleanup_overrun_without_refunding_spent_time() {
         .unwrap();
     tokio::time::pause();
     tokio::time::advance(std::time::Duration::from_millis(3800)).await;
-    state.core_config.task_budget.execution_seconds = NonZeroU64::new(5).unwrap();
+    state.core_config.task_budget.execution_seconds = Some(NonZeroU64::new(5).unwrap());
     pause(
         &mut state,
         &Exhausted {
@@ -190,6 +191,7 @@ async fn extension_covers_cleanup_overrun_without_refunding_spent_time() {
             .unwrap()
             .remaining_time()
             .await
+            .unwrap()
             .unwrap()
             >= std::time::Duration::from_secs(5)
     );

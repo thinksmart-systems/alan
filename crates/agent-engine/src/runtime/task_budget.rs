@@ -34,18 +34,22 @@ fn extension(
     limits: &crate::TaskBudgetLimits,
     owner: Option<&crate::agent_machine::owner_work::Snapshot>,
 ) -> Result<Extension> {
-    let time_limit = spent.limits.execution_seconds.get().saturating_mul(1000);
+    let time_extension = match spent.limits.milliseconds()? {
+        Some(time_limit) if spent.elapsed_millis >= time_limit => spent
+            .elapsed_millis
+            .saturating_sub(time_limit)
+            .div_ceil(1000)
+            .checked_add(
+                limits
+                    .execution_seconds
+                    .or(spent.limits.execution_seconds)
+                    .map_or(1800, std::num::NonZeroU64::get),
+            )
+            .context("task budget time extension overflow")?,
+        _ => 0,
+    };
     let mut additional = Extension {
-        execution_seconds: if spent.elapsed_millis >= time_limit {
-            spent
-                .elapsed_millis
-                .saturating_sub(time_limit)
-                .div_ceil(1000)
-                .checked_add(limits.execution_seconds.get())
-                .context("task budget time extension overflow")?
-        } else {
-            0
-        },
+        execution_seconds: time_extension,
         tool_calls: if spent.tool_calls >= spent.limits.tool_calls.get() {
             limits.tool_calls.get()
         } else {
@@ -107,15 +111,22 @@ fn confirmation_summary(
     } else {
         ""
     };
+    let time_used = match spent.limits.execution_seconds {
+        Some(max) => format!(
+            "{}.{:03}/{}s{time_note}",
+            spent.elapsed_millis / 1000,
+            spent.elapsed_millis % 1000,
+            max
+        ),
+        None => format!(
+            "{}.{:03}s{time_note}",
+            spent.elapsed_millis / 1000,
+            spent.elapsed_millis % 1000
+        ),
+    };
     format!(
-        "{title}\nUsed: time {}.{:03}/{}s{time_note}; tools {}/{}; models {}/{}\n{proposal}",
-        spent.elapsed_millis / 1000,
-        spent.elapsed_millis % 1000,
-        spent.limits.execution_seconds,
-        spent.tool_calls,
-        spent.limits.tool_calls,
-        spent.model_calls,
-        spent.limits.model_calls,
+        "{title}\nUsed: time {time_used}; tools {}/{}; models {}/{}\n{proposal}",
+        spent.tool_calls, spent.limits.tool_calls, spent.model_calls, spent.limits.model_calls,
     )
 }
 
@@ -184,7 +195,10 @@ pub(crate) fn to_ui_snapshot(
     UiBudgetSnapshot {
         version: alan_agent_protocol::UI_SURFACE_VERSION,
         elapsed_secs: snapshot.elapsed_millis / 1000,
-        max_secs: snapshot.limits.execution_seconds.get(),
+        max_secs: snapshot
+            .limits
+            .execution_seconds
+            .map_or(0, std::num::NonZeroU64::get),
         tool_calls: snapshot.tool_calls,
         max_tool_calls: snapshot.limits.tool_calls.get(),
         model_calls: snapshot.model_calls,
@@ -202,7 +216,9 @@ pub(crate) fn default_ui_snapshot(
     UiBudgetSnapshot {
         version: alan_agent_protocol::UI_SURFACE_VERSION,
         elapsed_secs: 0,
-        max_secs: limits.execution_seconds.get(),
+        max_secs: limits
+            .execution_seconds
+            .map_or(0, std::num::NonZeroU64::get),
         tool_calls: 0,
         max_tool_calls: limits.tool_calls.get(),
         model_calls: 0,
@@ -419,7 +435,10 @@ pub(super) fn compute_extension(
                 ..Extension::default()
             },
             crate::agent_machine::task_budget::Dimension::Time => Extension {
-                execution_seconds: limits.execution_seconds.get(),
+                execution_seconds: limits
+                    .execution_seconds
+                    .or(snapshot.limits.execution_seconds)
+                    .map_or(1800, std::num::NonZeroU64::get),
                 ..Extension::default()
             },
         };
@@ -702,7 +721,7 @@ mod ui_budget_tests {
     #[test]
     fn default_and_active_ui_snapshots_project_task_budget_fields() {
         let limits = crate::TaskBudgetLimits {
-            execution_seconds: NonZeroU64::new(1800).unwrap(),
+            execution_seconds: Some(NonZeroU64::new(1800).unwrap()),
             tool_calls: NonZeroU64::new(256).unwrap(),
             model_calls: NonZeroU64::new(128).unwrap(),
         };
@@ -789,7 +808,7 @@ mod ui_budget_tests {
         );
         let files = env.agent_files();
         let limits = crate::TaskBudgetLimits {
-            execution_seconds: NonZeroU64::new(900).unwrap(),
+            execution_seconds: Some(NonZeroU64::new(900).unwrap()),
             tool_calls: NonZeroU64::new(120).unwrap(),
             model_calls: NonZeroU64::new(30).unwrap(),
         };

@@ -780,12 +780,18 @@ fn usage_lines(i: &crate::state::Instance) -> (Vec<UsageLine>, Vec<UsageLine>) {
     if let Some(b) = &i.snap.budget {
         limits.push(UsageLine {
             label: "Run time",
-            value: format!(
-                "{} / {}",
-                compact_secs(b.elapsed_secs),
-                compact_secs(b.max_secs)
-            ),
-            ratio: ratio(b.elapsed_secs, b.max_secs),
+            value: if b.max_secs > 0 {
+                format!(
+                    "{} / {}",
+                    compact_secs(b.elapsed_secs),
+                    compact_secs(b.max_secs)
+                )
+            } else {
+                compact_secs(b.elapsed_secs)
+            },
+            ratio: (b.max_secs > 0)
+                .then(|| ratio(b.elapsed_secs, b.max_secs))
+                .flatten(),
         });
         limits.push(UsageLine {
             label: "Tool calls",
