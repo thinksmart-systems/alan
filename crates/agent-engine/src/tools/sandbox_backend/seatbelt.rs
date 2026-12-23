@@ -113,6 +113,37 @@ fn seatbelt_profile_with_network_rule(
             }
         }
     }
+    let canonical_writables: Vec<PathBuf> = writable_roots
+        .iter()
+        .map(|root| PathBuf::from(canonical_string(root)))
+        .collect();
+    let read_deny_write_blocks = ordered_read_denies
+        .iter()
+        .map(|target| {
+            let quoted = sbpl_quote(target);
+            let target_path = Path::new(target);
+            let nested_exceptions = canonical_writables
+                .iter()
+                .filter(|writable| writable.starts_with(target_path) && writable.as_path() != target_path)
+                .map(|writable| format!("(require-not (subpath {}))", sbpl_quote(&writable.display().to_string())))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut rule = if nested_exceptions.is_empty() {
+                format!("(deny file-write* file-clone file-link (literal {quoted}) (subpath {quoted}))\n")
+            } else {
+                format!(
+                    "(deny file-write* file-clone file-link (require-all (require-any (literal {quoted}) (subpath {quoted})) {nested_exceptions}))\n"
+                )
+            };
+            if emitted_read_denies.get(target).copied().unwrap_or(false) {
+                let regex = sbpl_regex_prefix(target);
+                rule.push_str(&format!(
+                    "(deny file-write* file-clone file-link (regex {regex}))\n"
+                ));
+            }
+            rule
+        })
+        .collect::<String>();
     let read_denies = ordered_read_denies
         .into_iter()
         .map(|target| {
@@ -141,6 +172,7 @@ fn seatbelt_profile_with_network_rule(
          {read_denies}\
          (deny file-write*)\n\
          {write_allows}\n\
+         {read_deny_write_blocks}\
          (allow file-write-data (literal \"/dev/null\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))\n"
     )
 }
@@ -159,13 +191,15 @@ pub(crate) fn seatbelt_staged_workspace_read_allows(staged_roots: &[PathBuf]) ->
 }
 
 /// Enforce Layer 2 filename-pattern redaction at the macOS Seatbelt kernel
-/// boundary (`file-read-data`) within granted Host Mount roots and any
-/// symlinked directory/file targets reachable from them.
+/// boundary (`file-read-data`, `file-write*`, `file-clone`, `file-link`) within
+/// granted Host Mount roots, ambient writable temp roots, and any symlinked
+/// directory/file targets reachable from them.
 ///
-/// Denies reading `.env`, `.env.*` (excluding `.env.example`, `.env.sample`,
-/// `.env.template`), `*.pem`, `*.key`, `*.p12`, and `*credentials*.json`
-/// while preserving directory listings / `stat` (`file-read-metadata`) and
-/// leaving system TLS certificates outside granted roots unaffected.
+/// Denies reading, renaming, linking, or cloning `.env`, `.env.*` (excluding
+/// `.env.example`, `.env.sample`, `.env.template`), `*.pem`, `*.key`, `*.p12`,
+/// and `*credentials*.json` while preserving directory listings / `stat`
+/// (`file-read-metadata`) and leaving system TLS certificates outside granted
+/// roots unaffected.
 pub(crate) fn seatbelt_layer2_secret_read_denies(
     roots: &[PathBuf],
     read_denylist: &[PathBuf],
@@ -180,8 +214,19 @@ pub(crate) fn seatbelt_layer2_secret_read_denies(
     )?;
     let mut emitted_subpaths = std::collections::BTreeSet::new();
     let mut emitted_literals = std::collections::BTreeSet::new();
+    let mut emitted_unlink_locks = std::collections::BTreeSet::new();
     let mut rules = String::new();
-    let subpath_roots = roots.iter().chain(
+    let mut ambient_temp_roots = vec![
+        PathBuf::from("/tmp"),
+        PathBuf::from("/private/tmp"),
+        PathBuf::from("/private/var/folders"),
+    ];
+    if let Ok(tmpdir) = std::env::var("TMPDIR")
+        && !tmpdir.is_empty()
+    {
+        ambient_temp_roots.push(PathBuf::from(tmpdir.trim_end_matches('/')));
+    }
+    let subpath_roots = roots.iter().chain(ambient_temp_roots.iter()).chain(
         targets
             .external_symlink_dirs
             .iter()
@@ -194,7 +239,7 @@ pub(crate) fn seatbelt_layer2_secret_read_denies(
             }
             let quoted = sbpl_quote(&canonical);
             rules.push_str(&format!(
-                "(deny file-read-data (require-all (subpath {quoted}) (require-any \
+                "(deny file-read-data file-write* file-clone file-link (require-all (subpath {quoted}) (require-any \
                  (require-all (regex #\"/\\.[eE][nN][vV](\\.[^/]+)?$\") \
                  (require-not (regex #\"/\\.[eE][nN][vV]\\.([eE][xX][aA][mM][pP][lL][eE]|[sS][aA][mM][pP][lL][eE]|[tT][eE][mM][pP][lL][aA][tT][eE])$\"))) \
                  (regex #\"/[^/]*\\.([pP][eE][mM]|[kK][eE][yY]|[pP]12)$\") \
@@ -202,6 +247,11 @@ pub(crate) fn seatbelt_layer2_secret_read_denies(
             ));
         }
     }
+    let canonical_writables: Vec<PathBuf> = writable_roots
+        .iter()
+        .chain(ambient_temp_roots.iter())
+        .map(|root| PathBuf::from(canonical_string(root)))
+        .collect();
     for secret_file in targets
         .literal_secret_files
         .iter()
@@ -212,7 +262,34 @@ pub(crate) fn seatbelt_layer2_secret_read_denies(
                 continue;
             }
             let quoted = sbpl_quote(&canonical);
-            rules.push_str(&format!("(deny file-read-data (literal {quoted}))\n"));
+            rules.push_str(&format!(
+                "(deny file-read-data file-write* file-clone file-link (literal {quoted}))\n"
+            ));
+        }
+        // If a secret-named symlink targets a plain-named file inside a writable
+        // directory, also deny renaming ancestor directories above that target so
+        // `mv sub sub2 && cat sub2/plain.txt` cannot move it off its literal rule.
+        let target_name_is_layer2 = secret_file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(SandboxSpec::is_layer2_secret_filename);
+        if !target_name_is_layer2 {
+            let mut ancestor = secret_file.parent();
+            while let Some(dir) = ancestor {
+                let inside_writable = canonical_writables
+                    .iter()
+                    .any(|writable| dir.starts_with(writable) && dir != writable.as_path());
+                if !inside_writable {
+                    break;
+                }
+                for canonical in read_deny_target_strings(dir) {
+                    if emitted_unlink_locks.insert(canonical.clone()) {
+                        let quoted = sbpl_quote(&canonical);
+                        rules.push_str(&format!("(deny file-write-unlink (literal {quoted}))\n"));
+                    }
+                }
+                ancestor = dir.parent();
+            }
         }
     }
     Ok(rules)

@@ -392,22 +392,33 @@ fn seatbelt_enforces_layer2_secret_read_data_redaction_while_keeping_readdir_and
         canonical_repo.join("ext_env_alias"),
     )
     .unwrap();
+    let plain_dir = canonical_repo.join("nested_plain");
+    std::fs::create_dir_all(&plain_dir).unwrap();
     std::fs::write(
-        canonical_repo.join("plain_backing.txt"),
+        plain_dir.join("plain_backing.txt"),
         "SECRET_VIA_SYMLINK=1\n",
     )
     .unwrap();
     std::os::unix::fs::symlink(
-        canonical_repo.join("plain_backing.txt"),
+        plain_dir.join("plain_backing.txt"),
         canonical_repo.join(".env.linked"),
     )
     .unwrap();
+    let sub_with_env = canonical_repo.join("sub_with_env");
+    std::fs::create_dir_all(&sub_with_env).unwrap();
+    std::fs::write(sub_with_env.join(".env"), "SUB_ENV_SECRET=1\n").unwrap();
+    let cargo_dir = canonical_repo.join(".cargo");
+    std::fs::create_dir_all(&cargo_dir).unwrap();
+    std::fs::write(cargo_dir.join("credentials.toml"), "CARGO_TOKEN=1\n").unwrap();
+    let escape_tmp = tempfile::tempdir().unwrap();
+    let canonical_escape_tmp = std::fs::canonicalize(escape_tmp.path()).unwrap();
 
-    let mut profile = seatbelt_profile(std::slice::from_ref(&canonical_repo), &[], false);
+    let denylist = SandboxSpec::sensitive_read_denylist_for_home(&canonical_repo);
+    let mut profile = seatbelt_profile(std::slice::from_ref(&canonical_repo), &denylist, false);
     profile.push_str(
         &seatbelt_layer2_secret_read_denies(
             std::slice::from_ref(&canonical_repo),
-            &[],
+            &denylist,
             std::slice::from_ref(&canonical_repo),
             &[],
         )
@@ -436,7 +447,7 @@ fn seatbelt_enforces_layer2_secret_read_data_redaction_while_keeping_readdir_and
     assert!(ext_listing.status.success());
     assert!(String::from_utf8_lossy(&ext_listing.stdout).contains(".env"));
 
-    // Template & ordinary files remain readable (including inside symlinked external dirs).
+    // Template, ordinary, and newly created files remain readable and writable.
     for (name, expected) in [
         (".env.example", b"EXAMPLE_OK=1\n".as_slice()),
         (".env.sample", b"SAMPLE_OK=1\n".as_slice()),
@@ -449,6 +460,12 @@ fn seatbelt_enforces_layer2_secret_read_data_redaction_while_keeping_readdir_and
         assert!(out.status.success(), "{name} must remain readable");
         assert_eq!(out.stdout, expected);
     }
+    let roundtrip = run(format!(
+        "echo hi > '{0}/new_out.txt' && cat '{0}/new_out.txt'",
+        canonical_repo.display()
+    ));
+    assert!(roundtrip.status.success());
+    assert_eq!(roundtrip.stdout, b"hi\n");
 
     // All Layer 2 secret patterns — including external directory symlinks,
     // external file symlinks, and secret-named symlinks — fail at the kernel.
@@ -470,5 +487,46 @@ fn seatbelt_enforces_layer2_secret_read_data_redaction_while_keeping_readdir_and
             "Seatbelt must deny reading Layer 2 file {blocked}"
         );
         assert!(out.stdout.is_empty());
+    }
+
+    // Rename, hardlink, APFS clone, parent-dir move to temp, and Layer 1 rename
+    // laundering attempts must all fail at the Seatbelt kernel boundary.
+    for launder_cmd in [
+        format!(
+            "mv '{0}/.env' '{0}/renamed.txt' && cat '{0}/renamed.txt'",
+            canonical_repo.display()
+        ),
+        format!(
+            "ln '{0}/.env' '{0}/hardlink.txt' && cat '{0}/hardlink.txt'",
+            canonical_repo.display()
+        ),
+        format!(
+            "cp -c '{0}/.env' '{0}/cloned.txt' && cat '{0}/cloned.txt'",
+            canonical_repo.display()
+        ),
+        format!(
+            "mv '{0}/sub_with_env' '{1}/escaped_sub' && cat '{1}/escaped_sub/.env'",
+            canonical_repo.display(),
+            canonical_escape_tmp.display()
+        ),
+        format!(
+            "mv '{0}/nested_plain' '{0}/nested_moved' && cat '{0}/nested_moved/plain_backing.txt'",
+            canonical_repo.display()
+        ),
+        format!(
+            "mv '{0}/.cargo/credentials.toml' '{0}/.cargo/renamed.toml' && cat '{0}/.cargo/renamed.toml'",
+            canonical_repo.display()
+        ),
+    ] {
+        let out = run(launder_cmd.clone());
+        assert!(
+            !out.status.success(),
+            "Seatbelt must block secret laundering command: {launder_cmd}"
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "Seatbelt leaked output for laundering command `{launder_cmd}`: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
     }
 }
