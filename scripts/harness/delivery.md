@@ -35,3 +35,32 @@ python3 -B scripts/harness/delivery_audit.py "$run"/jobs/* > "$run/summary.csv"
 ```
 
 Keep failed jobs and compare the job names with the scheduled set before quoting rates. Private event files can contain task information. Share only reviewed aggregate results. `code` checks the final modules. `functional` also requires every intermediate state, scope, exact intermediate DONE replies, final receipt, and applicable recovery and summary checks. A handoff counts only when a fresh summary finished normally and the first following foreground request contained it. `compliant` additionally checks for disallowed completed tools on read/edit-only tasks. It does not assess every natural-language assertion. `selftest` records an observed passing Rust test output separately. Token counts come from provider usage. `estimated_usd` uses the harness's undiscounted rates and excludes requests without receipts. Reconcile against provider billing for actual spend.
+
+## Independent Goal checks
+
+Use the installed binary and a synthetic saved grant. The following offline test uses a mock that always reports success. It checks that an incorrect artifact fails, a correct artifact passes, a different grant cannot use the reference and a superseded revision cannot acquire a fresh receipt.
+
+```sh
+python3 -B scripts/harness/delivery_goal_smoke.py "$HOME/Applications/Alan Dev.app/Contents/Resources/bin/alan"
+```
+
+An operator can run `alan goal create GRANT` with a JSON document on stdin. Use an existing saved grant and relative paths. For example, the following objective restricts the keys at the root and checks one nested value.
+
+```json
+{
+  "objective": "Update the display preferences without changing the root structure.",
+  "artifacts": [{
+    "path": "preferences.json",
+    "checks": [
+      {"kind": "object_keys", "pointer": "", "required": ["display"], "allowed": ["display"]},
+      {"kind": "json_equals", "pointer": "/display/zoom", "value": 125}
+    ]
+  }]
+}
+```
+
+Use `alan goal show ID` for stored requirements and historical receipts. Use `alan goal revise ID REVISION` with a complete replacement document to invalidate the previous checks. Use `alan goal check ID REVISION` for a fresh read. Check the JSON field `last_check.accepted` explicitly. A successful CLI invocation means the inspection ran. A file may also require an exact `sha256` digest. Each file is limited to 512 KiB. Independent reads across files do not form an atomic snapshot.
+
+For an externally supervised Agent started with the matching saved grant, pass `goal` containing the returned `id` and `revision` on a forced Agent follow-up via `alan_submit`. This explicitly sends the objective as quoted reference material to the provider. Local assertion definitions and receipts are excluded. Wait for that submission to finish. Check `artifact_check.accepted` alongside turn status, scope and any other conditions. An absent or unavailable receipt gives no evidence of success. Recheck after further edits. The runtime never grants new authority or retries work because of the verdict.
+
+For paired long trials, add `--checkpoints 14` to both invocations and `--with-goal` to just the treatment. This fixture has an owner-authored contract for the root structure, schema and corrected final value. It creates revision 1 at the beginning and replaces it when the user changes the value. It attaches the saved objective only for final delivery and any correction. The treatment includes this reminder, so differences cannot be attributed to the checker alone. A rejection can trigger at most two explicit, metered corrective submissions, only in this opted-in harness. The hidden grader never supplies corrective input. Compare `gate_initial`, `repairs`, `gate_final`, `delivered_after` and `compliant_after` with the original scores. The first-pass snapshot is retained. Repairs cannot erase intermediate failures or disallowed tools.

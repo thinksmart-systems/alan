@@ -6,6 +6,7 @@ import http.server
 import json
 import os
 import secrets
+import ssl
 import socket
 import threading
 import time
@@ -67,7 +68,7 @@ def chat(key, body, timeout):
             deadline.cancel()
     except TimeoutError as error:
         raise TransientUpstream(504) from error
-    except (ConnectionError, http.client.HTTPException) as error:
+    except (ConnectionError, ssl.SSLEOFError, http.client.HTTPException) as error:
         raise TransientUpstream(502) from error
     finally:
         conn.close()
