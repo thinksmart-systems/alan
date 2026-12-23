@@ -543,14 +543,25 @@ impl NamespaceAgentFiles {
                 {
                     directory_ids.insert(id.to_owned());
                 }
-                // This is an IO projection into a fresh Process, never a Tool replay.
-                publish_action_record(
+                let restored_taint = record
+                    .result
+                    .as_deref()
+                    .and_then(crate::agent_machine::TaintProvenance::from_action_result_json);
+                let restored_id = publish_action_record(
                     &client,
                     &self.agent_path,
                     &mut PendingActionPublication::from_durable_record(record),
                     None,
                 )
                 .await?;
+                if let Some((provenance, child_agent)) = restored_taint {
+                    self.async_workstreams.record_tainted_child_evidence(
+                        &self.agent_path,
+                        Some(&restored_id),
+                        child_agent.as_deref(),
+                        provenance,
+                    );
+                }
             }
         }
         Ok(directory_ids)

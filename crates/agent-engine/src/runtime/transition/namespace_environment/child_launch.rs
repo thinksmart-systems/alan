@@ -30,6 +30,8 @@ impl NamespaceChildLaunch {
                 submission_controls: Default::default(),
                 metrics: None,
                 action_recorder: None,
+                async_workstreams: crate::runtime::async_workstreams::AsyncWorkstreamRegistry::new(
+                ),
             },
             super::NamespaceProcessFiles {
                 root: self.process_files.root.clone(),

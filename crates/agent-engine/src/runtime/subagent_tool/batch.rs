@@ -450,7 +450,7 @@ where
                 &child_mount_targets,
             )
             .await;
-            if child_taint.is_tainted() {
+            let propagated_taint = child_taint.is_tainted().then(|| {
                 let subagent_label = slot
                     .kind
                     .request
@@ -475,9 +475,10 @@ where
                     runtime.agent_files.agent_path(),
                     slot.action_id.as_deref(),
                     child_agent_path,
-                    propagated,
+                    propagated.clone(),
                 );
-            }
+                propagated
+            });
             if let Some(pause) = child_result.pause.as_ref()
                 && let Some(inherited) = pause.inherited.clone()
             {
@@ -552,6 +553,7 @@ where
                     &slot.kind,
                     &slot.label,
                     &child_result,
+                    propagated_taint.as_ref(),
                 )
                 .await;
                 return Ok(VirtualToolOutcome::EndTurn);
@@ -563,6 +565,7 @@ where
                 &slot.kind,
                 &slot.label,
                 &child_result,
+                propagated_taint.as_ref(),
             )
             .await;
             let updated_workstream = finalize_tracked_workstream(
@@ -642,6 +645,7 @@ where
                 &slot.kind,
                 &slot.label,
                 &failed_child,
+                None,
             )
             .await;
             let updated_workstream = finalize_tracked_workstream(
@@ -685,6 +689,7 @@ where
                     &slot.kind,
                     &slot.label,
                     &failed,
+                    None,
                 )
                 .await;
             }

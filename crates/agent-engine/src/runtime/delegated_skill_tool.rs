@@ -360,14 +360,6 @@ where
             };
             match child_result {
                 Ok(mut child_result) => {
-                    // Settle before returning a budget pause or cancellation.
-                    let output_reference = persist_delegated_child_evidence(
-                        &runtime.agent_files,
-                        &request,
-                        &child_result,
-                        action_id.as_deref(),
-                    )
-                    .await;
                     let mount_targets: Vec<String> = request
                         .host_mounts
                         .iter()
@@ -379,6 +371,21 @@ where
                         &mount_targets,
                     )
                     .await;
+                    let propagated_taint = child_taint.is_tainted().then(|| {
+                        crate::agent_machine::TaintProvenance::tainted_subagent(
+                            &request.skill_id,
+                            child_taint.provenance(),
+                        )
+                    });
+                    // Settle before returning a budget pause or cancellation.
+                    let output_reference = persist_delegated_child_evidence(
+                        &runtime.agent_files,
+                        &request,
+                        &child_result,
+                        action_id.as_deref(),
+                        propagated_taint.as_ref(),
+                    )
+                    .await;
                     let effective_action_id = action_id.as_deref().or_else(|| {
                         output_reference
                             .as_ref()
@@ -387,11 +394,7 @@ where
                             .map(|(_, id)| id)
                             .filter(|id| !id.is_empty() && !id.contains('/'))
                     });
-                    let propagated_taint = child_taint.is_tainted().then(|| {
-                        let propagated = crate::agent_machine::TaintProvenance::tainted_subagent(
-                            &request.skill_id,
-                            child_taint.provenance(),
-                        );
+                    if let Some(propagated) = propagated_taint.as_ref() {
                         let derived_child_agent = child_result
                             .process_path
                             .strip_prefix("/proc/")
@@ -408,8 +411,7 @@ where
                             child_agent_path,
                             propagated.clone(),
                         );
-                        propagated
-                    });
+                    }
                     // Remember which child request to reconnect once its
                     // ancestor extends; the child cannot observe that itself.
                     if let Some(pause) = child_result.pause.as_ref()

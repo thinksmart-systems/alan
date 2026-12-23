@@ -122,6 +122,19 @@ impl TaintProvenance {
             format!("{} ({})", self.kind.as_str(), self.source)
         }
     }
+
+    /// Decode persisted child taint provenance and optional `child_agent_path` from a durable
+    /// `agent_action_v1` `result` JSON payload during rollout recovery.
+    pub(crate) fn from_action_result_json(result: &str) -> Option<(Self, Option<String>)> {
+        let value = serde_json::from_str::<serde_json::Value>(result).ok()?;
+        let provenance =
+            serde_json::from_value::<Self>(value.get("taint_provenance")?.clone()).ok()?;
+        let child_agent_path = value
+            .get("child_agent_path")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        Some((provenance, child_agent_path))
+    }
 }
 
 /// Persisted coarse-grained taint state for one Agent Machine continuity context.

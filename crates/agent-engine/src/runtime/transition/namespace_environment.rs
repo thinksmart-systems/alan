@@ -262,6 +262,7 @@ pub(crate) struct NamespaceAgentFiles {
     submission_controls: Arc<std::sync::Mutex<std::collections::HashMap<String, InputControls>>>,
     metrics: Option<crate::runtime::metrics::Sink>,
     action_recorder: Option<crate::rollout::RolloutRecorder>,
+    async_workstreams: super::super::async_workstreams::AsyncWorkstreamRegistry,
 }
 
 impl NamespaceAgentFiles {
@@ -598,6 +599,7 @@ impl NamespaceRuntimeEnvironment {
             submission_controls: Arc::clone(&self.submission_controls),
             metrics: self.metrics.clone(),
             action_recorder: self.action_recorder.clone(),
+            async_workstreams: self.async_workstreams.clone(),
         }
     }
 

@@ -323,8 +323,7 @@ impl AsyncWorkstreamRegistry {
         items
     }
 
-    /// Record retained evidence path prefixes belonging to a tainted child run so reading
-    /// that retained output later (even after `reset-taint`) re-taints the parent context.
+    /// Record retained evidence path prefixes for a tainted child run so later reads re-taint.
     pub(in crate::runtime) fn record_tainted_child_evidence(
         &self,
         parent_agent_path: &str,
@@ -332,10 +331,7 @@ impl AsyncWorkstreamRegistry {
         child_agent_path: Option<&str>,
         provenance: crate::agent_machine::TaintProvenance,
     ) {
-        let mut state = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         push_tainted_evidence_prefixes(
             &mut state.tainted_evidence_prefixes,
             parent_agent_path,
@@ -350,20 +346,17 @@ impl AsyncWorkstreamRegistry {
         &self,
         path: &str,
     ) -> Option<crate::agent_machine::TaintProvenance> {
-        let state = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let trimmed = path.trim_end_matches('/');
         state
             .tainted_evidence_prefixes
             .iter()
             .find_map(|(prefix, prov)| {
-                let matches = trimmed == prefix
+                (trimmed == prefix
                     || trimmed
                         .strip_prefix(prefix.as_str())
-                        .is_some_and(|rest| rest.starts_with('/'));
-                matches.then(|| prov.clone())
+                        .is_some_and(|rest| rest.starts_with('/')))
+                .then(|| prov.clone())
             })
     }
 
@@ -563,21 +556,23 @@ impl AsyncWorkstreamRegistry {
                 &child_mount_targets,
             )
             .await;
-            if child_taint.is_tainted() {
+            let propagated_taint = if child_taint.is_tainted() {
                 registry.record_active_child_taint(
                     &task_entry_id,
                     parent_agent_files.agent_path(),
                     action_id.as_deref(),
                     &child_taint,
-                );
-            }
-
+                )
+            } else {
+                None
+            };
             let output_reference = finalize_action_record(
                 &parent_agent_files,
                 action_id.as_deref(),
                 &kind,
                 &label,
                 &result,
+                propagated_taint.as_ref(),
             )
             .await;
 
@@ -658,12 +653,12 @@ impl AsyncWorkstreamRegistry {
         parent_agent_path: &str,
         action_id: Option<&str>,
         context_taint: &crate::agent_machine::ContextTaintState,
-    ) {
+    ) -> Option<crate::agent_machine::TaintProvenance> {
         let mut state = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some((label, child_agent_path)) = state.active.get_mut(entry_id).map(|entry| {
+        let (label, child_agent_path) = state.active.get_mut(entry_id).map(|entry| {
             entry.info.context_tainted = true;
             entry.info.taint_provenance = context_taint.provenance.clone();
             let label = entry
@@ -672,9 +667,7 @@ impl AsyncWorkstreamRegistry {
                 .clone()
                 .unwrap_or_else(|| entry.info.role.clone());
             (label, entry.info.agent_path.clone())
-        }) else {
-            return;
-        };
+        })?;
         let propagated = crate::agent_machine::TaintProvenance::tainted_subagent(
             &label,
             context_taint.provenance(),
@@ -686,6 +679,7 @@ impl AsyncWorkstreamRegistry {
             Some(child_agent_path.as_str()),
             &propagated,
         );
+        Some(propagated)
     }
 
     fn mark_terminal(

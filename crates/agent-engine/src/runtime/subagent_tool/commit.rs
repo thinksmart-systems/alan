@@ -50,6 +50,7 @@ pub(in crate::runtime) async fn finalize_action_record(
     kind: &PreparedSubagent,
     label: &str,
     result: &ChildRuntimeResult,
+    taint_provenance: Option<&crate::agent_machine::TaintProvenance>,
 ) -> Option<crate::skills::DelegatedSkillOutputRef> {
     let action_id = action_id?;
     let redacted = redact_durable_evidence_text(&result.output_text);
@@ -88,6 +89,9 @@ pub(in crate::runtime) async fn finalize_action_record(
     }
     if let Some(error) = result.error_message.as_deref() {
         doc["error"] = json!(error);
+    }
+    if let Some(provenance) = taint_provenance {
+        doc["taint_provenance"] = json!(provenance);
     }
     let tool_name = format!("subagent:{}", kind.request.role);
     let mut record = NamespaceActionRecord::new(tool_name, state_label)

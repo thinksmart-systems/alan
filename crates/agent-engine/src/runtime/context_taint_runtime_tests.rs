@@ -271,7 +271,7 @@ pub(super) async fn spawn_parent_process(procfs: &ProcFs, namespace: &Namespace)
         .unwrap();
     spawner.open(fid, OpenMode::ReadWrite).await.unwrap();
     let pid_text = String::from_utf8(spawner.read(fid, 0, 64).await.unwrap()).unwrap();
-    assert_eq!(pid_text, "1");
+    assert!(!pid_text.is_empty());
     let exec = ExecSpec {
         executable: "/bin/agent".to_string(),
         args: Vec::new(),

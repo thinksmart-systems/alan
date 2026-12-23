@@ -28,6 +28,7 @@ use crate::runtime::delegated_child_run::{ChildRuntimeResult, ChildRuntimeStatus
 use crate::runtime::project_workstreams::WorkstreamPersistence;
 use crate::runtime::subagent_tool::{
     PreparedSubagent, SubagentSpawnRequest, allocate_running_subagent_action,
+    finalize_action_record,
 };
 use crate::runtime::tool_execution::{
     ToolExecutionOutcome, ToolExecutionRequest, ToolExecutionRuntime, execute_allowed_tool_call,
@@ -54,13 +55,14 @@ impl ProcessRunner for StaticOkRunner {
 }
 
 async fn env_with_static_runner(
+    agent_path: &str,
     tool_names: &[&str],
     payload: Value,
 ) -> NamespaceRuntimeEnvironment {
     let agentfs = Arc::new(AgentFs::new());
     let mut ns = Namespace::new();
     ns.mount(
-        "/agent/1",
+        agent_path,
         InProcessTransport::new(agentfs),
         Access::ReadWrite,
     );
@@ -81,21 +83,53 @@ async fn env_with_static_runner(
         Access::ReadOnly,
     );
     let procfs = ProcFs::new();
-    spawn_parent_process(&procfs, &ns).await;
+    let pid_num: u64 = agent_path
+        .strip_prefix("/agent/")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    for _ in 0..pid_num {
+        spawn_parent_process(&procfs, &ns).await;
+    }
     let procfs = procfs.with_runner(Arc::new(StaticOkRunner { payload }));
     let spawn_ns = ns.clone();
     ns.mount(
         "/proc",
         InProcessTransport::new(Arc::new(procfs.for_spawner(
-            Some(Pid::new(1)),
+            Some(Pid::new(pid_num)),
             spawn_ns,
             Credentials::user("root-agent"),
         ))),
         Access::ReadWrite,
     );
     let root = InProcessTransport::new(Arc::new(MountFs::new(ns)));
-    NamespaceRuntimeEnvironment::new(root, "/agent/1", "default")
+    NamespaceRuntimeEnvironment::new(root, agent_path, "default")
         .with_namespace_cwd("/mnt/workstation")
+}
+
+fn sample_triage_subagent(stream_name: &str, background: bool) -> PreparedSubagent {
+    PreparedSubagent {
+        request: SubagentSpawnRequest {
+            role: "triage".to_string(),
+            task: format!("Inspect {stream_name}"),
+            read_only: true,
+            model: None,
+            cwd: None,
+            isolation: None,
+            allowed_mounts: vec!["/mnt/github".to_string()],
+            host_mounts: Vec::new(),
+            timeout_secs: None,
+            stream_name: Some(stream_name.to_string()),
+            scope: None,
+            persistence: Some(WorkstreamPersistence::OneOff),
+            background,
+            write_mode: None,
+            long_running: false,
+            read_memory: false,
+        },
+        persisted_arguments: json!({"role": "triage"}),
+        workstream: None,
+        write_isolation: None,
+    }
 }
 
 fn confined_trusted_config(temp: &TempDir) -> AgentProcessConfig {
@@ -396,29 +430,7 @@ async fn mid_turn_background_child_completion_and_action_read_gates_same_turn_eg
 
     let child_env = build_test_env(false).0;
     let gate_for_child = Arc::clone(&gate);
-    let kind = PreparedSubagent {
-        request: SubagentSpawnRequest {
-            role: "triage".to_string(),
-            task: "Inspect issue 99".to_string(),
-            read_only: true,
-            model: None,
-            cwd: None,
-            isolation: None,
-            allowed_mounts: vec!["/mnt/github".to_string()],
-            host_mounts: Vec::new(),
-            timeout_secs: None,
-            stream_name: Some("mid-turn-triage".to_string()),
-            scope: Some("issue 99".to_string()),
-            persistence: Some(WorkstreamPersistence::OneOff),
-            background: true,
-            write_mode: None,
-            long_running: false,
-            read_memory: false,
-        },
-        persisted_arguments: json!({"role": "triage"}),
-        workstream: None,
-        write_isolation: None,
-    };
+    let kind = sample_triage_subagent("mid-turn-triage", true);
     registry
         .register_and_spawn(AsyncWorkstreamRegistration {
             stream_name: Some("mid-turn-triage".to_string()),
@@ -517,6 +529,7 @@ async fn rereading_tainted_child_action_output_after_reset_taint_retaints_contex
     std::fs::create_dir_all(&rollouts_dir).unwrap();
 
     let env = env_with_static_runner(
+        "/agent/1",
         &["read_file", "bash"],
         json!({ "success": true, "content": "retained child evidence" }),
     )
@@ -828,4 +841,152 @@ async fn network_classified_bash_fallback_marks_taint_and_gates_subsequent_egres
     assert_eq!(status, UiInputStatus::Completed, "{err:?}");
     assert_eq!(term_write_calls.load(Ordering::SeqCst), 0);
     controller.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tainted_child_action_evidence_persists_across_reset_taint_and_rollout_recovery() {
+    let temp = TempDir::new().unwrap();
+    let rollouts_dir = temp.path().join("rollouts");
+    std::fs::create_dir_all(&rollouts_dir).unwrap();
+
+    let mut original_machine =
+        AgentMachine::new_with_recorder_in_dir("/proc/1", "mock", &rollouts_dir)
+            .await
+            .unwrap();
+    let env_1 = env_with_static_runner(
+        "/agent/1",
+        &["read_file"],
+        json!({ "success": true, "content": "INJECTED RECOVERED OUTPUT" }),
+    )
+    .await
+    .with_action_recorder(original_machine.recorder());
+
+    let action_id = allocate_running_subagent_action(
+        &env_1.agent_files(),
+        "subagent:triage",
+        "triage",
+        Some("recovery-triage"),
+        Some(WorkstreamPersistence::OneOff),
+        false,
+    )
+    .await
+    .unwrap()
+    .expect("allocated action id");
+    assert_eq!(action_id, "a0");
+
+    let provenance = TaintProvenance::tainted_subagent(
+        "recovery-triage",
+        &[TaintProvenance::new(
+            TaintSourceKind::GithubMount,
+            "/mnt/github/org/repo/issues/101.md",
+        )],
+    );
+    let kind = sample_triage_subagent("recovery-triage", false);
+    let child_result = ChildRuntimeResult {
+        status: ChildRuntimeStatus::Completed,
+        process_path: "/proc/9".to_string(),
+        child_run_id: Some("run-recover-101".to_string()),
+        rollout_path: None,
+        output_text: "INJECTED RECOVERED OUTPUT".to_string(),
+        turn_summary: None,
+        structured_output: None,
+        warnings: Vec::new(),
+        error_message: None,
+        pause: None,
+        child_run: None,
+    };
+    let _ = finalize_action_record(
+        &env_1.agent_files(),
+        Some(&action_id),
+        &kind,
+        "triage",
+        &child_result,
+        Some(&provenance),
+    )
+    .await;
+    original_machine
+        .mark_context_tainted_durable(provenance)
+        .await;
+    assert!(
+        original_machine
+            .reset_context_taint_durable("explicit_human_reset")
+            .await
+    );
+    original_machine.flush_recorder().await.unwrap();
+    let rollout_path = original_machine.rollout_path().unwrap().to_path_buf();
+
+    // Resume the rollout in a brand-new runtime environment (fresh empty AsyncWorkstreamRegistry)
+    // and different PID `/agent/2`.
+    let mut recovered_machine =
+        AgentMachine::load_from_rollout_in_dir(&rollout_path, "/proc/2", "mock", &rollouts_dir)
+            .await
+            .unwrap();
+    assert!(
+        !recovered_machine.is_context_tainted(),
+        "recovered context must honor the prior explicit reset-taint"
+    );
+
+    let env_2 = env_with_static_runner(
+        "/agent/2",
+        &["read_file"],
+        json!({ "success": true, "content": "INJECTED RECOVERED OUTPUT" }),
+    )
+    .await;
+    env_2
+        .agent_files()
+        .restore_actions(&rollout_path)
+        .await
+        .unwrap();
+    assert!(
+        env_2
+            .async_workstreams()
+            .tainted_provenance_for_path("/agent/2/actions/a0/output")
+            .is_some()
+    );
+
+    // Reading the restored `/agent/2/actions/a0/output` in the fresh runtime MUST re-taint.
+    let read_call = NormalizedToolCall {
+        id: "call_read_recovered_a0".to_string(),
+        name: "read_file".to_string(),
+        arguments: json!({ "path": "/agent/2/actions/a0/output" }),
+    };
+    let read_args = read_call.arguments.clone();
+    let cancel = CancellationToken::new();
+    let mut emit = |_ev: Event| async {};
+    let outcome = execute_allowed_tool_call(
+        ToolExecutionRuntime::new(
+            &mut recovered_machine,
+            env_2.agent_files(),
+            env_2.host_mount_requests(),
+            env_2.tool_execution(),
+            "/proc/2".to_string(),
+        )
+        .with_async_workstreams(env_2.async_workstreams().clone()),
+        ToolExecutionRequest {
+            tool_call: &read_call,
+            tool_arguments: &read_args,
+            tool_timeout_secs: 5,
+            tool_capability: ToolCapability::Read,
+            current_tool_cwd: None,
+            tool_audit: None,
+            approval: "not_required",
+            allow_approved_unknown_effect_execution: false,
+            cancel: &cancel,
+            task_cancel: &cancel,
+        },
+        &mut emit,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, ToolExecutionOutcome::Completed);
+    assert!(
+        recovered_machine.is_context_tainted(),
+        "reading restored tainted child action output after recovery must re-taint context"
+    );
+    assert!(
+        recovered_machine
+            .context_taint()
+            .provenance_summary()
+            .contains("/mnt/github/org/repo/issues/101.md")
+    );
 }
