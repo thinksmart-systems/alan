@@ -97,6 +97,17 @@ impl SystemStorePaths {
         Ok(self.root.join("workspaces"))
     }
 
+    /// Root directory for managed persistent Local VM Workstations (`System Store/workstations/`).
+    pub fn workstations(&self) -> Result<PathBuf> {
+        Ok(self.root.join("workstations"))
+    }
+
+    /// Managed directory for one named persistent Local VM Workstation (`System Store/workstations/<name>/`).
+    pub fn workstation(&self, name: &str) -> Result<PathBuf> {
+        validate_store_segment("workstation name", name)?;
+        Ok(self.workstations()?.join(name))
+    }
+
     /// Instance-scoped CoW workspace staging directory (`System Store/workspaces/<instance_id>/`).
     pub fn instance_workspaces(&self, instance_id: &str) -> Result<PathBuf> {
         validate_store_segment("workspace instance id", instance_id)?;
@@ -340,5 +351,20 @@ mod tests {
         );
         assert!(store.app_state("../escape").is_err());
         assert!(store.app_state("").is_err());
+    }
+
+    #[test]
+    fn workstation_paths_live_inside_system_store_and_validate_segment() {
+        let store = SystemStorePaths::from_data_dir(Path::new("/data")).unwrap();
+        assert_eq!(
+            store.workstations().unwrap(),
+            store.root.join("workstations")
+        );
+        assert_eq!(
+            store.workstation("default").unwrap(),
+            store.root.join("workstations/default")
+        );
+        assert!(store.workstation("../escape").is_err());
+        assert!(store.workstation("").is_err());
     }
 }

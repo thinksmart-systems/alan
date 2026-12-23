@@ -12,8 +12,8 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub(super) const STATUS_VERSION: u16 = 2;
-pub(super) const LOCAL_ATTACHMENT_PROTOCOL_VERSION: u16 = 4;
+pub(crate) const STATUS_VERSION: u16 = 2;
+pub(crate) const LOCAL_ATTACHMENT_PROTOCOL_VERSION: u16 = 4;
 pub(super) const LOCAL_PROCESSLESS_ATTACHMENT_PROTOCOL_VERSION: u16 = 2;
 pub(super) const LOCAL_PROJECT_MOUNT_PROTOCOL_VERSION: u16 = 4;
 pub(super) const LEGACY_LOCAL_ATTACHMENT_PROTOCOL_VERSION: u16 = 1;
@@ -122,7 +122,7 @@ impl HostEndpointPaths {
         Ok(paths)
     }
 
-    pub(super) fn prepare_private_root(&self) -> Result<()> {
+    pub(crate) fn prepare_private_root(&self) -> Result<()> {
         if let Some(parent) = self.root.parent() {
             if !parent.exists() {
                 std::fs::create_dir_all(parent)
@@ -323,12 +323,12 @@ fn legacy_local_attachment_protocol_version() -> u16 {
     LEGACY_LOCAL_ATTACHMENT_PROTOCOL_VERSION
 }
 
-pub(super) struct SingletonLock {
+pub(crate) struct SingletonLock {
     file: File,
 }
 
 impl SingletonLock {
-    pub(super) fn acquire(path: &Path) -> Result<Self> {
+    pub(crate) fn acquire(path: &Path) -> Result<Self> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -363,7 +363,7 @@ impl Drop for SingletonLock {
     }
 }
 
-pub(super) fn write_status(path: &Path, status: &HostStatus) -> Result<()> {
+pub(crate) fn write_status(path: &Path, status: &HostStatus) -> Result<()> {
     let temporary = path.with_extension(format!("tmp.{}", std::process::id()));
     let mut file = OpenOptions::new()
         .write(true)
@@ -379,7 +379,7 @@ pub(super) fn write_status(path: &Path, status: &HostStatus) -> Result<()> {
     verify_owned_private_file(path, false)
 }
 
-pub(super) fn remove_stale_owned_file(path: &Path) -> Result<()> {
+pub(crate) fn remove_stale_owned_file(path: &Path) -> Result<()> {
     let Some(metadata) = std::fs::symlink_metadata(path).ok() else {
         return Ok(());
     };
@@ -419,7 +419,7 @@ fn ensure_private_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn remove_owned_file(path: &Path) {
+pub(crate) fn remove_owned_file(path: &Path) {
     if let Ok(metadata) = std::fs::symlink_metadata(path)
         && !metadata.file_type().is_symlink()
         && metadata.uid() == current_uid()
@@ -428,7 +428,7 @@ pub(super) fn remove_owned_file(path: &Path) {
     }
 }
 
-pub(super) fn verify_owned_private_file(path: &Path, socket: bool) -> Result<()> {
+pub(crate) fn verify_owned_private_file(path: &Path, socket: bool) -> Result<()> {
     let metadata = std::fs::symlink_metadata(path)?;
     ensure!(
         !metadata.file_type().is_symlink(),
@@ -477,7 +477,7 @@ fn validate_absolute_path(label: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn current_uid() -> u32 {
+pub(crate) fn current_uid() -> u32 {
     // SAFETY: geteuid has no preconditions.
     unsafe { libc::geteuid() }
 }

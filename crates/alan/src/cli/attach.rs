@@ -137,8 +137,17 @@ pub struct AttachArgs {
     #[arg(long, requires = "list")]
     pub json: bool,
     /// Attach remotely over Iroh `aP` to a paired peer (device label or Ed25519 `NodeId`).
-    #[arg(long, value_name = "PEER", conflicts_with_all = ["runtime_dir", "boot_id", "list"])]
+    #[arg(long, value_name = "PEER", conflicts_with_all = ["runtime_dir", "boot_id", "list", "workstation"])]
     pub remote: Option<String>,
+    /// Attach over `aP` to a running Local Persistent VM Workstation (defaults to `default`).
+    #[arg(
+        long,
+        value_name = "NAME",
+        num_args = 0..=1,
+        default_missing_value = "default",
+        conflicts_with_all = ["remote", "runtime_dir", "boot_id", "list"]
+    )]
+    pub workstation: Option<String>,
     /// Optional existing Remote Attachment Lease ID to reattach without creating a new entry process.
     #[arg(long, value_name = "LEASE_ID", requires = "remote")]
     pub lease: Option<String>,
@@ -364,7 +373,12 @@ pub async fn run(args: AttachArgs) -> Result<()> {
             attached.disconnect().await;
             return run_result;
         }
-        let paths = resolve_runtime_paths(args.runtime_dir.as_deref())?;
+        let paths = if let Some(ws_name) = args.workstation.as_deref() {
+            alan_os_host::workstation_vm::WorkstationVmManager::detect()?
+                .running_endpoint_paths(ws_name)?
+        } else {
+            resolve_runtime_paths(args.runtime_dir.as_deref())?
+        };
         let (attached, normalized_agent) =
             connect_for_attach(paths.clone(), &agent_path, args.boot_id).await?;
         let mut config = alan_tui::FileBackedRunConfig::new(attached.root, normalized_agent);
@@ -878,5 +892,35 @@ mod tests {
 
         let _ = shutdown_tx.send(());
         server.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn attach_workstation_flag_defaults_and_conflicts_with_remote() {
+        use crate::cli::dispatch::{Cli, Commands};
+        use clap::Parser;
+
+        let default_ws = Cli::try_parse_from(["alan", "attach", "--workstation"]).unwrap();
+        let Some(Commands::Attach(args)) = default_ws.command else {
+            panic!("expected attach subcommand");
+        };
+        assert_eq!(args.workstation.as_deref(), Some("default"));
+
+        let named_ws = Cli::try_parse_from(["alan", "attach", "--workstation", "dev-vm"]).unwrap();
+        let Some(Commands::Attach(args)) = named_ws.command else {
+            panic!("expected attach subcommand");
+        };
+        assert_eq!(args.workstation.as_deref(), Some("dev-vm"));
+
+        assert!(
+            Cli::try_parse_from([
+                "alan",
+                "attach",
+                "--workstation",
+                "dev",
+                "--remote",
+                "studio"
+            ])
+            .is_err()
+        );
     }
 }

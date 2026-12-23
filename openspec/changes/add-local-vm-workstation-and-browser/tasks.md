@@ -1,8 +1,8 @@
 ## 1. Persistent Local VM Workstation Backend (`crates/os-host`)
-- [ ] 1.1 Generalize the ADR-0067 `AppleContainerBackend` / `LibkrunBackend` substrate to support a persistent dual-volume `Workstation Host` VM (managed sparse private virtual disk + `aP` over `vsock`).
-- [ ] 1.2 Implement Workstation VM lifecycle and storage operations (`boot`, `stop`, `snapshot`, `rollback`, `reset`) in `crates/os-host` and CLI (`alan workstation ...`) without storing VM images inside host project directories.
-- [ ] 1.3 Wire the optional host-side Two-Layer Secret Guard read-only projection into the VM Workstation and verify host repo changes still require reviewed promotion.
-- [ ] 1.4 Add integration tests covering snapshot/rollback isolation, Secret Guard enforcement across the VM boundary, and reviewed patch promotion.
+- [x] 1.1 Generalize the ADR-0067 `AppleContainerBackend` / `LibkrunBackend` substrate to support a persistent dual-volume `Workstation Host` VM (managed sparse private virtual disk + `aP` over `vsock`).
+- [x] 1.2 Implement Workstation VM lifecycle and storage operations (`boot`, `stop`, `snapshot`, `rollback`, `reset`) in `crates/os-host` and CLI (`alan workstation ...`) without storing VM images inside host project directories.
+- [x] 1.3 Wire the optional host-side Two-Layer Secret Guard read-only projection into the VM Workstation and verify host repo changes still require reviewed promotion.
+- [x] 1.4 Add integration tests covering snapshot/rollback isolation, Secret Guard enforcement across the VM boundary, and reviewed patch promotion.
 
 ## 2. `/mnt/browser` FileServer (`browser-fileserver`)
 - [x] 2.1 Implement the isolated persistent Chromium CDP-to-`aP` FileServer (`/srv/browser` -> `/mnt/browser`) exporting `status`, commit-on-clunk `ctl`, `tabs/<id>/{meta.json,url,snapshot.txt,screenshot.png,act,events}`, and `downloads/`.

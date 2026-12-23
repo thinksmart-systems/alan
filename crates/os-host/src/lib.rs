@@ -17,6 +17,7 @@ pub mod paths;
 pub mod remote_iroh;
 pub mod reset;
 mod secret_store;
+pub mod workstation_vm;
 
 pub use alan_service_manager::{
     CATALOG_MOUNT_PATH, COMPANION_TERM_MOUNT_PATH, CompanionExportHandle, CompanionMountRequest,

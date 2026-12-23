@@ -21,7 +21,7 @@ use super::{NativeHostMountExport, canonical_host_path};
 /// Reject any native host directory that matches or lies inside a Layer 1
 /// structural exclusion path (checking both lexical and canonical forms so
 /// symlinks pointing into Layer 1 directories fail closed).
-pub(super) fn ensure_host_path_not_layer1_excluded(
+pub(crate) fn ensure_host_path_not_layer1_excluded(
     host_path: &Path,
     denylist: &[PathBuf],
 ) -> Result<()> {

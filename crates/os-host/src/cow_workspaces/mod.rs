@@ -234,6 +234,15 @@ impl CowWorkspaceManager {
             .map(WorkspaceRecord::summary)
     }
 
+    pub(crate) fn workspace_tree_path(&self, workspace_ref: &WorkspaceRef) -> Option<PathBuf> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .workspaces
+            .get(workspace_ref)
+            .map(|record| record.tree_path.clone())
+    }
+
     pub(crate) fn existing_flushed_patch_name(&self, workspace_ref: &str) -> Option<String> {
         let system_store = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -545,7 +554,7 @@ impl CowWorkspaceManager {
         self.sync_authorized(id, provenance, expected, || Ok(()))
     }
 
-    fn sync_authorized(
+    pub(crate) fn sync_authorized(
         &self,
         id: &WorkspaceRef,
         provenance: &IntentProvenance,

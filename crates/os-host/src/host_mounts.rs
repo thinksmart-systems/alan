@@ -17,7 +17,9 @@ mod text_projection;
 pub mod workstation;
 
 pub use secret_guard::approve_secret_read_override;
-pub(crate) use secret_guard::{native_export, native_export_workspace};
+pub(crate) use secret_guard::{
+    ensure_host_path_not_layer1_excluded, native_export, native_export_workspace,
+};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

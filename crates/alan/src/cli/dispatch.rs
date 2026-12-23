@@ -10,6 +10,7 @@ use super::{
     about, attach, connection, doctor, fileserver_browser, fileserver_desktop, fileserver_gdrive,
     fileserver_github, goal, host, host_serve, login, man, mcp_serve, memory, ns, project, q,
     remote, reset, routing, rpc, skill_authoring, skills, skills_list, trust, update, workflow,
+    workstation,
 };
 
 /// Top-level `alan` command-line interface.
@@ -144,6 +145,8 @@ pub enum Commands {
     Attach(attach::AttachArgs),
     /// Manage remote pairing, peers, and revocation
     Remote(remote::RemoteArgs),
+    /// Local VM workstation
+    Workstation(workstation::WorkstationArgs),
     /// Execute file-native `aP` namespace operations on a live Alan instance
     Ns(ns::NsArgs),
     /// Run the strict LF-only JSONL external control protocol over stdio
@@ -649,6 +652,7 @@ pub fn uses_product_stores(command: Option<&Commands>) -> bool {
                 | Some(Commands::Login { .. })
                 | Some(Commands::Reset(_))
                 | Some(Commands::Remote(_))
+                | Some(Commands::Workstation(_))
                 | Some(Commands::Q(_))
                 | Some(Commands::Memory(_))
                 | Some(Commands::Project(_))
@@ -703,6 +707,7 @@ pub async fn dispatch_subcommand(command: Commands) -> Result<Option<LegacyState
         Commands::Reset(args) => reset::run(args)?,
         Commands::Attach(args) => attach::run(args).await?,
         Commands::Remote(args) => remote::run(args).await?,
+        Commands::Workstation(args) => workstation::run(args).await?,
         Commands::Ns(args) => ns::run(args).await?,
         Commands::Rpc(args) => rpc::run_rpc(args).await?,
         Commands::McpServe(args) => mcp_serve::run_mcp_serve(args).await?,
