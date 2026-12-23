@@ -667,7 +667,7 @@ pub(super) fn composer(store: Store) -> View {
             .auto_focus(true)
             .multiline(true)
             .submit_behavior(SubmitBehavior::Submit)
-            .h(px(40.))
+            .h(move || store.draft.with(|text| store.desktop.composer_height(text)))
             .font_family(move || draft_font(&store.draft.get()))
             .text_size(px(ts::READING))
             .placeholder(move || {

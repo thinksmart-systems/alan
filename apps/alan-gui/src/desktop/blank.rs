@@ -542,7 +542,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                             input()
                                 .multiline(true)
                                 .placeholder(PROMPT)
-                                .h(px(40.))
+                                .h(move || d.composer_height(&draft()))
                                 .font_family(move || draft_font(&draft()))
                                 .text_size(px(ts::READING))
                                 .text_color(ink::text)
@@ -564,7 +564,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                         } else {
                             composer_text().child(
                                 view()
-                                    .h(px(40.))
+                                    .h(move || d.composer_height(&draft()))
                                     .overflow_hidden()
                                     .on_press(move || store.activate(id))
                                     .child(

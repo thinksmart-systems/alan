@@ -44,7 +44,7 @@ mod workstream_form;
 pub(crate) use shell_controls::handle_escape;
 pub(crate) use shell_controls::{
     register_confirm_action_control, register_confirm_quit_control, register_open_prompt_control,
-    register_yield_and_topbar_controls, shortcuts, yield_bar,
+    register_yield_and_topbar_controls, shortcuts, yield_notification,
 };
 
 use agent_bridge::ids;
@@ -147,6 +147,10 @@ pub fn App() -> impl IntoElement {
         .or_else(|| saved_prefs.theme.as_deref().map(state::parse_theme_mode))
         .unwrap_or_default();
     store.theme.set(initial_theme);
+    store.desktop.apply_look(|look| {
+        *look = saved_prefs.look;
+        look.klein &= initial_theme == ThemeMode::Light;
+    });
     if let Some(mode) = saved_prefs
         .default_mode
         .as_deref()
@@ -362,16 +366,6 @@ fn mount_picker_overlay(store: Store) -> View {
 
 fn workbench_root(store: Store) -> View {
     let presence = use_agent_presence();
-    let workspace = move || {
-        column()
-            .gap(px(0.))
-            .flex_1()
-            .min_w(px(0.0))
-            .min_h(px(0.0))
-            .child(yield_bar(store))
-            .child(desktop::render(store))
-    };
-
     column()
         .relative()
         .gap(px(0.))
@@ -393,7 +387,8 @@ fn workbench_root(store: Store) -> View {
                 .flex_row()
                 .flex_1()
                 .min_h(px(0.0))
-                .child(workspace())
+                .child(desktop::render(store))
+                .child(yield_notification(store))
                 .child(each(
                     move || store.desktop.menu.get().into_iter().collect::<Vec<_>>(),
                     |name| *name,

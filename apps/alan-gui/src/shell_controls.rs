@@ -500,9 +500,17 @@ pub(crate) fn shortcuts(store: Store) {
     );
 }
 
-/// Global `36px` orange `Needs You` Yield Bar directly below the topbar, shown
-/// only when cross-project or active blocking Yields exist.
-pub(crate) fn yield_bar(store: Store) -> View {
+/// A non-modal continuation of the Agents control. Dismissal hides only the
+/// current set of requests. New requests and explicit Inspect reopen the card.
+pub(crate) fn yield_notification(store: Store) -> View {
+    let dismissed = signal(Vec::<String>::new());
+    let pending = computed(move || {
+        store
+            .background_attention()
+            .iter()
+            .map(state::Attention::identity)
+            .collect::<Vec<_>>()
+    });
     let yield_current_parts = use_part::<StatusParts>(ids::YIELD_CURRENT);
     let yield_prev_parts = use_part::<ButtonParts>(ids::YIELD_PREV);
     let yield_next_parts = use_part::<ButtonParts>(ids::YIELD_NEXT);
@@ -511,8 +519,14 @@ pub(crate) fn yield_bar(store: Store) -> View {
     let yield_inspect_parts = use_part::<DisclosureParts>(ids::YIELD_INSPECT_OPEN);
     let yield_jump_parts = use_part::<ButtonParts>(ids::YIELD_JUMP);
 
-    view().child(when(
-        move || !store.settings_open.get() && !store.background_attention().is_empty(),
+    let notification = when(
+        move || {
+            pending.with(|ids| {
+                !ids.is_empty()
+                    && (store.yield_inspect_open.get()
+                        || dismissed.with(|hidden| ids.iter().any(|id| !hidden.contains(id))))
+            })
+        },
         move || {
             let bound_btn = |parts: &Option<ButtonParts>,
                              label: &'static str,
@@ -549,19 +563,33 @@ pub(crate) fn yield_bar(store: Store) -> View {
                 }
             });
 
-            let mut bar = view()
-                .h(px(40.0))
-                .px(px(16.0))
-                .bg(ink::warn_wash)
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(components::status_dot(8.0, ink::wait))
+            let heading = row()
+                .gap(px(7.))
+                .h(px(28.))
+                .child(components::status_dot(7., ink::wait))
                 .child(
-                    small("Needs you")
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ink::wait),
+                    text(move || {
+                        store
+                            .current_yield()
+                            .map(|(_, _, att)| {
+                                if store.yield_inspect_open.get() {
+                                    format!("{} · {}", att.instance_label, att.agent)
+                                } else {
+                                    format!(
+                                        "{} · {}",
+                                        att.instance_label,
+                                        preview(&att.request.title, 64)
+                                    )
+                                }
+                            })
+                            .unwrap_or_default()
+                    })
+                    .text_size(px(components::ts::BODY))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ink::text)
+                    .flex_1()
+                    .truncate()
+                    .min_w(px(0.0)),
                 )
                 .child(when(move || store.attention().len() > 1, {
                     move || {
@@ -584,30 +612,33 @@ pub(crate) fn yield_bar(store: Store) -> View {
                     }
                 }))
                 .child(
-                    text(move || {
-                        store
-                            .current_yield()
-                            .map(|(_, _, att)| {
-                                format!(
-                                    "{} · {}",
-                                    att.instance_label,
-                                    preview(&att.request.title, 64)
-                                )
-                            })
-                            .unwrap_or_default()
-                    })
-                    .text_size(px(components::ts::BODY))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(ink::text)
-                    .truncate()
-                    .min_w(px(0.0)),
-                )
-                .child(view().flex_1())
+                    row()
+                        .w(px(26.))
+                        .h(px(26.))
+                        .justify_center()
+                        .rounded(px(R_SM))
+                        .accessible(true)
+                        .role(AccessibilityRole::Button)
+                        .label("Dismiss notification")
+                        .cursor_pointer()
+                        .hover(|s| s.bg(ink::hover()))
+                        .on_press(move || {
+                            dismissed.set(pending.get_untracked());
+                            store.yield_inspect_open.set(false);
+                        })
+                        .child(symbol(
+                            include_str!("../assets/iconmcp/close.path"),
+                            ink::muted,
+                        )),
+                );
+            let actions = row()
+                .gap(px(5.))
                 .child(when(
                     move || {
-                        store
-                            .current_yield()
-                            .is_some_and(|(_, _, a)| a.request.kind == RequestKind::Confirmation)
+                        !store.yield_inspect_open.get()
+                            && store.current_yield().is_some_and(|(_, _, a)| {
+                                a.request.kind == RequestKind::Confirmation
+                            })
                     },
                     {
                         let yield_approve_parts = yield_approve_parts.clone();
@@ -650,9 +681,17 @@ pub(crate) fn yield_bar(store: Store) -> View {
                         }
                     },
                 ))
+                .child(view().flex_1())
                 .child(inspect_btn)
                 .child(jump_btn)
                 .child(kbd("⌘J"));
+            let mut bar = column()
+                .px(px(10.))
+                .pt(px(6.))
+                .pb(px(10.))
+                .gap(px(6.))
+                .child(heading)
+                .child(actions);
             if let Some(st) = &yield_current_parts {
                 bar = st.bind_status(bar);
             }
@@ -660,7 +699,7 @@ pub(crate) fn yield_bar(store: Store) -> View {
             let inspect_panel = when(move || store.yield_inspect_open.get(), {
                 let yield_inspect_parts = yield_inspect_parts.clone();
                 move || {
-                    let list = view().child(each(
+                    let list = scroll().max_h(px(396.)).child(each(
                         move || {
                             store
                                 .current_yield()
@@ -671,23 +710,10 @@ pub(crate) fn yield_bar(store: Store) -> View {
                         {
                             move |item: ReadSignal<state::Attention>, _| {
                                 let att = item.get();
-                                let mut box_col = column()
-                                    .px(px(14.0))
-                                    .py(px(10.0))
-                                    .gap(px(8.0))
-                                    .bg(ink::card)
-                                    .child(
-                                        row()
-                                            .gap(px(8.0))
-                                            .child(
-                                                body(att.request.title.clone())
-                                                    .font_weight(FontWeight::SEMIBOLD),
-                                            )
-                                            .child(view().flex_1())
-                                            .child(path(format!(
-                                                "{} · {}",
-                                                att.instance_label, att.agent
-                                            ))),
+                                let mut box_col =
+                                    column().px(px(14.0)).py(px(10.0)).gap(px(8.0)).child(
+                                        body(att.request.title.clone())
+                                            .font_weight(FontWeight::SEMIBOLD),
                                     );
                                 if let Some(detail) = att.request.detail.clone() {
                                     box_col = box_col.child(small(detail));
@@ -712,11 +738,18 @@ pub(crate) fn yield_bar(store: Store) -> View {
                 }
             });
 
-            column()
-                .gap(px(0.0))
+            card()
+                .w(px(376.))
+                .rounded(px(11.))
+                .border_color(ink::line_strong)
+                .shadow(floating())
                 .child(bar)
                 .child(inspect_panel)
-                .child(divider_h())
         },
-    ))
+    );
+    view()
+        .absolute()
+        .left(crate::desktop::monitor_left)
+        .top(px(0.))
+        .child(notification)
 }
