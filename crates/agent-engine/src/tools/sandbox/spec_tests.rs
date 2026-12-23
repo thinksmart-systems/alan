@@ -775,7 +775,7 @@ async fn sandbox_list_dir_hides_layer1_and_read_redacts_layer2_secret_files() {
                 "cat innocent.txt",
                 "cat .cargo/$(printf 'credentials.toml')",
                 "cat .cargo/$(printf 'credentials.bak')",
-                "cat .ssh/$(printf 'id_ed25519')",
+                "cat $(printf '.ssh/id_ed25519')",
             ] {
                 let res = landlock_sandbox
                     .exec_with_timeout_and_capability(
