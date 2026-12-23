@@ -519,8 +519,16 @@ fn tile(store: Store, id: Id) -> View {
                 .flex_1()
                 .min_w(px(0.))
                 .min_h(px(0.))
-                .child(crate::settings::render_rail(store))
-                .child(divider_v())
+                .child(when(
+                    move || !crate::settings::routing::compact(store),
+                    move || {
+                        row()
+                            .h_full()
+                            .gap(px(0.))
+                            .child(crate::settings::render_rail(store))
+                            .child(divider_v())
+                    },
+                ))
                 .child(
                     view()
                         .flex()

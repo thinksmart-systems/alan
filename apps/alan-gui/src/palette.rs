@@ -140,6 +140,8 @@ pub enum Command {
     OpenMountPicker,
     OpenSettings,
     Models,
+    Accounts,
+    Pools,
     CheckUpdates,
     SelectProject(String),
     Focus(String),
@@ -421,11 +423,9 @@ pub fn items(store: Store) -> Vec<Item> {
             Command::OpenDrawer(DrawerTab::Usage),
         ),
         ("Open settings", "⌘,", Command::OpenSettings),
-        (
-            "Models & Accounts",
-            "Jev · System 1 · System 2",
-            Command::Models,
-        ),
+        ("Models", "Jev · System 1 · System 2", Command::Models),
+        ("Accounts", "Connect · Jev · Sign in", Command::Accounts),
+        ("Pools", "Routing · Fallback", Command::Pools),
     ] {
         out.push(Item {
             label: label.into(),
@@ -563,6 +563,8 @@ pub(crate) fn run(store: Store, command: &Command) {
             store.open_mount_picker();
         }
         Command::OpenSettings => store.open_settings(),
+        Command::Accounts => store.open_settings_tab(crate::state::SettingsTab::Accounts),
+        Command::Pools => store.open_settings_tab(crate::state::SettingsTab::Pools),
         Command::Models => store.open_settings_tab(crate::state::SettingsTab::Routing),
         Command::CheckUpdates => {
             store.open_settings_tab(crate::state::SettingsTab::General);

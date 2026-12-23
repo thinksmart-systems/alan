@@ -146,7 +146,8 @@ fn account_name(id: &str) -> String {
 }
 
 fn eligible(account: &Value, role: &str) -> bool {
-    account["credential"] != "unset" && (account["provider"] != "typesafe" || role == "system1")
+    account["credential"] != "unset"
+        && (account["provider"] != "typesafe" || matches!(role, "system1" | "member"))
 }
 
 fn use_for(store: Store, r: &RoutingOverview, choice: Selection) -> View {
@@ -433,13 +434,82 @@ fn models(store: Store) -> View {
             .child(view().flex_1())
             .child(value)
             .child(dropdown_chevron(true));
-        page = page
-            .child(hairline())
-            .child(chooser(store, role, selected, trigger));
+        page =
+            page.child(hairline())
+                .child(chooser(store, role, selected, trigger, move |choice| {
+                    save_role(store, role, choice)
+                }));
     }
     page.child(hairline())
 }
 
 pub fn render(store: Store) -> View {
-    super::page_shell(column().child(models(store)).child(accounts::render(store)))
+    let tab = store.settings_tab;
+    let mut content = column().gap(px(0.)).flex_1().min_h(px(0.));
+    content = content.child(when(
+        move || compact(store),
+        move || {
+            let mut nav = row()
+                .px(px(5.))
+                .gap(px(2.))
+                .h(px(35.))
+                .bg(ink::sidebar)
+                .child(
+                    view()
+                        .p(px(6.))
+                        .cursor_pointer()
+                        .child(glyph("M15 5L8 12L15 19"))
+                        .on_press(move || store.open_settings_tab(SettingsTab::General)),
+                );
+            for (key, title) in [
+                (SettingsTab::Routing, "Models"),
+                (SettingsTab::Accounts, "Accounts"),
+                (SettingsTab::Pools, "Pools"),
+            ] {
+                nav = nav.child(
+                    row()
+                        .gap(px(5.))
+                        .px(px(7.))
+                        .h(px(30.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(ink::hover()))
+                        .child(symbol(title))
+                        .child(body(title).text_color(move || {
+                            if tab.get() == key {
+                                ink::accent()
+                            } else {
+                                ink::muted()
+                            }
+                        }))
+                        .on_press(move || store.open_settings_tab(key)),
+                );
+            }
+            nav
+        },
+    ));
+    content.child(
+        scroll().flex_1().min_h(px(0.)).child(
+            column().items_center().w_full().p(px(19.)).child(
+                column()
+                    .gap(px(0.))
+                    .max_w(px(690.))
+                    .w_full()
+                    .child(dynamic(move || match tab.get() {
+                        SettingsTab::Accounts => accounts::render(store),
+                        SettingsTab::Pools => pools::render(store),
+                        _ => models(store),
+                    }))
+                    .child(when(
+                        move || store.cli_busy.get(),
+                        || small("Working…").mt(px(10.)),
+                    )),
+            ),
+        ),
+    )
+}
+pub(crate) fn compact(store: Store) -> bool {
+    matches!(
+        store.settings_tab.get(),
+        SettingsTab::Routing | SettingsTab::Accounts | SettingsTab::Pools
+    ) && store.desktop.settings_width() < 620.
 }

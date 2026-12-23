@@ -1,4 +1,4 @@
-//! Choose the model or pool for a saved role.
+//! Choose a role target or a model to add to a pool.
 use super::*;
 
 use nsh_core::element::input;
@@ -21,14 +21,16 @@ fn targets(
         ids.push(id);
         entries.extend(account_models(r, account, catalogs));
     }
-    for pool in &r.pools {
-        if pool_available(pool, &ids)
-            && let Some(id) = pool["id"].as_str()
-        {
-            entries.push(Selection {
-                target: format!("pools/{id}"),
-                effort: None,
-            })
+    if role != "member" {
+        for pool in &r.pools {
+            if pool_available(pool, &ids)
+                && let Some(id) = pool["id"].as_str()
+            {
+                entries.push(Selection {
+                    target: format!("pools/{id}"),
+                    effort: None,
+                })
+            }
         }
     }
     let query = query.trim().to_lowercase();
@@ -59,6 +61,7 @@ pub(super) fn chooser(
     role: &'static str,
     current: impl Fn() -> Option<Selection> + Copy + 'static,
     trigger: View,
+    apply: impl Fn(Selection) + Copy + 'static,
 ) -> View {
     let anchor = element_ref();
     let opened = signal(false);
@@ -80,6 +83,7 @@ pub(super) fn chooser(
             let status = signal(String::new());
             let manual = signal(None::<String>);
             let scope = match role {
+                "member" => "Add to pool",
                 "system1" => "System 1 · Quick checks",
                 "system2" => "System 2 · Second opinion",
                 _ => "Default · New conversations",
@@ -102,6 +106,11 @@ pub(super) fn chooser(
                         .child(glyph("M5 5l14 14M19 5 5 19")),
                 );
             let choose = move |mut choice: Selection| {
+                if role == "member" {
+                    apply(choice);
+                    close();
+                    return;
+                }
                 choice.effort = checked
                     .get_untracked()
                     .filter(|s| s.target == choice.target)
@@ -177,7 +186,8 @@ pub(super) fn chooser(
                                 .into_iter()
                                 .find(|p| p["id"] == choice.target.trim_start_matches("pools/"))
                         }) {
-                            panel = panel.child(scroll().max_h(px(160.)).child(pools::routes(&p)));
+                            panel = panel
+                                .child(scroll().max_h(px(160.)).child(pools::routes(&p, None)));
                         }
                         let action = match role {
                             "system1" => "Set System 1",
@@ -191,7 +201,7 @@ pub(super) fn chooser(
                                     .child(button("Back", Tone::Quiet, move || selected.set(None)))
                                     .child(view().flex_1())
                                     .child(button(action, Tone::Primary, move || {
-                                        save_role(store, role, choice.clone());
+                                        apply(choice.clone());
                                         close()
                                     })),
                             );
@@ -231,7 +241,11 @@ pub(super) fn chooser(
                         .min_w(px(0.))
                         .auto_focus(true)
                         .value(move || query.get())
-                        .placeholder("Find a pool, model or account…")
+                        .placeholder(if role == "member" {
+                            "Find a model or account…"
+                        } else {
+                            "Find a pool, model or account…"
+                        })
                         .text_size(px(13.))
                         .text_color(ink::text)
                         .placeholder_color(ink::muted())
@@ -366,6 +380,24 @@ pub(super) fn chooser(
                         }
                         list
                     });
+                    let mut footer = row().px(px(4.)).h(px(38.)).child(button(
+                        "＋ Connect account",
+                        Tone::Quiet,
+                        move || {
+                            close();
+                            store.open_settings_tab(SettingsTab::Accounts)
+                        },
+                    ));
+                    if role != "member" {
+                        footer = footer.child(view().flex_1()).child(button(
+                            "Manage pools",
+                            Tone::Quiet,
+                            move || {
+                                close();
+                                store.open_settings_tab(SettingsTab::Pools)
+                            },
+                        ))
+                    }
                     column()
                         .gap(px(0.))
                         .child(
@@ -382,6 +414,7 @@ pub(super) fn chooser(
                             move || small(move || status.get()).mx(px(12.)),
                         ))
                         .child(hairline())
+                        .child(footer)
                 }));
             nsh_core::element::overlay()
                 .anchor(&anchor)
@@ -397,7 +430,7 @@ pub(super) fn chooser(
 }
 
 #[test]
-fn saved_roles_filter_decision_models_and_find_pool_targets() {
+fn one_catalog_keeps_decision_accounts_out_of_chat_and_pools_out_of_members() {
     use serde_json::json;
     let r = RoutingOverview {
         accounts: vec![
@@ -419,6 +452,7 @@ fn saved_roles_filter_decision_models_and_find_pool_targets() {
         targets(&r, "system2", &[], "chatgpt astra")[0].target,
         choice.target
     );
+    assert_eq!(targets(&r, "member", &[], "").len(), 2);
     assert_eq!(
         targets(&r, "system1", &[], "checks")[0].target,
         "pools/checks"

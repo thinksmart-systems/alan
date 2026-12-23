@@ -45,6 +45,15 @@ pub(crate) struct Desktop {
 }
 
 impl Desktop {
+    pub(crate) fn settings_width(&self) -> f32 {
+        self.board.with(|b| {
+            b.tiles
+                .iter()
+                .find(|t| t.target == Target::Settings)
+                .map_or(b.viewport, |t| b.width(t))
+        })
+    }
+
     fn measure_tag(self, id: Id, side: usize, width: f32) {
         let width = width.ceil();
         if width > 0.
