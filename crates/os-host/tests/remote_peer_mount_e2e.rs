@@ -224,6 +224,18 @@ async fn directional_peer_mount_reads_remote_tree_without_exposing_local_host() 
         a_shell.ls("/mnt/peer/studio/agent/root").await.is_err(),
         "revoking Peer B must disconnect and unmount /mnt/peer/studio for existing attachments"
     );
+    assert!(
+        a_cmd
+            .mount_peer(MountPeerRequest {
+                peer: "studio-b".to_string(),
+                alias: Some("studio".to_string()),
+                target_pid: None,
+                relays: Vec::new(),
+            })
+            .await
+            .is_err(),
+        "revoking Peer B on outbound-only Peer A must also remove it from Host Store allowlist"
+    );
 
     let a_local_after = LocalAttachment::new(peer_a_paths.clone())
         .connect()

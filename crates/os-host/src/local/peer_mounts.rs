@@ -239,8 +239,11 @@ impl PeerMountManager {
             .collect()
     }
 
-    pub(super) async fn unmount_for_peer(&self, selector: &str) -> usize {
+    pub(super) async fn unmount_for_peer(&self, selector: &str) -> Result<Option<String>> {
         let trimmed = selector.trim();
+        let removed = self.resolve_store()?.remove_peer(trimmed)?;
+        let removed_peer_id = removed.as_ref().map(|r| r.peer_id.clone());
+        let removed_label = removed.as_ref().map(|r| r.device_label.as_str());
         let entries: Vec<ActivePeerMount> = {
             let mut guard = self.state.lock().await;
             guard.revocation_gen = guard.revocation_gen.saturating_add(1);
@@ -248,7 +251,10 @@ impl PeerMountManager {
                 .mounts
                 .iter()
                 .filter(|(_, entry)| {
-                    entry.record.peer_id == trimmed || entry.record.device_label == trimmed
+                    entry.record.peer_id == trimmed
+                        || entry.record.device_label == trimmed
+                        || removed_peer_id.as_deref() == Some(entry.record.peer_id.as_str())
+                        || removed_label == Some(entry.record.device_label.as_str())
                 })
                 .map(|(k, _)| k.clone())
                 .collect();
@@ -263,11 +269,10 @@ impl PeerMountManager {
             }
             entries
         };
-        let count = entries.len();
         for active in entries {
             active.attached.disconnect().await;
         }
-        count
+        Ok(removed_peer_id)
     }
 
     pub(super) async fn unmount_all(&self) {
