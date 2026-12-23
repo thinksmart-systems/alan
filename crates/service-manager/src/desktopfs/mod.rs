@@ -17,6 +17,8 @@ pub mod platform;
 pub mod platform_macos;
 pub mod policy;
 #[cfg(test)]
+mod security_tests;
+#[cfg(test)]
 mod tests;
 mod tree;
 pub mod types;
@@ -32,9 +34,10 @@ use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::sync::{Mutex, watch};
 
 pub use nsh_bridge::{
-    DEFAULT_NSH_IPC_TIMEOUT, MAX_NSH_IPC_LINE_BYTES, MemoryNshAgentBridge, NshAgentBridge,
-    NshAppDiscoveryManifest, NshBridgeEndpoint, RecordedNshAction, UnixNshAgentBridge,
-    build_nsh_act_params, extract_nsh_confirm_challenge, extract_ui_elements_from_nsh_snapshot,
+    DEFAULT_NSH_IPC_TIMEOUT, MAX_NSH_IPC_LINE_BYTES, MemoryNshAgentBridge, NshActEvaluation,
+    NshAgentBridge, NshAppDiscoveryManifest, NshBridgeEndpoint, RecordedNshAction,
+    UnixNshAgentBridge, build_nsh_act_params, evaluate_nsh_act_result,
+    extract_ui_elements_from_nsh_snapshot, redact_nsh_confirm_tokens,
 };
 pub use platform::{
     DesktopPlatform, MemoryDesktopPlatform, RecordedAccessibilityAction,
@@ -74,7 +77,7 @@ pub const DESKTOP_MOUNT_PATH: &str = "/mnt/desktop";
 pub struct DesktopFs {
     platform: Arc<dyn DesktopPlatform>,
     nsh_bridge: Arc<dyn NshAgentBridge>,
-    state: Mutex<FsState>,
+    state: Arc<Mutex<FsState>>,
     takeover: TakeoverController,
     overlay_tx: watch::Sender<OverlayState>,
     yields_tx: watch::Sender<Vec<DesktopYieldRequirement>>,
@@ -94,7 +97,7 @@ impl DesktopFs {
         Self {
             platform,
             nsh_bridge,
-            state: Mutex::new(initial_state),
+            state: Arc::new(Mutex::new(initial_state)),
             takeover: TakeoverController::new(),
             overlay_tx,
             yields_tx,
@@ -207,12 +210,14 @@ impl DesktopFs {
                 .pending_yields
                 .remove(yield_id)
                 .ok_or(ErrorCode::NotFound)?;
+            let confirm_token = state.pending_confirm_tokens.remove(yield_id);
             state.approved_yields.insert(
                 yield_id.to_string(),
                 ApprovedYieldGrant {
                     app_key: normalize_app_key(&req.app_id),
                     action_fingerprint: req.action_fingerprint.clone(),
                     kind: req.kind,
+                    confirm_token,
                 },
             );
             state.bump(&Node::Status);
@@ -231,6 +236,7 @@ impl DesktopFs {
                 .pending_yields
                 .remove(yield_id)
                 .ok_or(ErrorCode::NotFound)?;
+            state.pending_confirm_tokens.remove(yield_id);
             state.approved_yields.remove(yield_id);
             state.bump(&Node::Status);
             let pending = state.pending_yields.values().cloned().collect::<Vec<_>>();

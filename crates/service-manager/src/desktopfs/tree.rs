@@ -108,6 +108,8 @@ pub(super) struct ApprovedYieldGrant {
     pub(super) app_key: String,
     pub(super) action_fingerprint: String,
     pub(super) kind: DesktopYieldKind,
+    /// Server-held `nsh-agent/0.3` confirmToken injected only after Host `approve_yield`.
+    pub(super) confirm_token: Option<String>,
 }
 
 /// Parameters for registering a new pending human Yield requirement.
@@ -129,6 +131,7 @@ pub(super) struct FsState {
     pub(super) overlay: OverlayState,
     pub(super) active_actuations: usize,
     pub(super) pending_yields: BTreeMap<String, DesktopYieldRequirement>,
+    pub(super) pending_confirm_tokens: BTreeMap<String, String>,
     pub(super) approved_yields: BTreeMap<String, ApprovedYieldGrant>,
     pub(super) last_receipts: BTreeMap<String, DesktopActionReceipt>,
     pub(super) nsh_bridges_discovered: Vec<String>,
@@ -163,6 +166,7 @@ impl FsState {
             },
             active_actuations: 0,
             pending_yields: BTreeMap::new(),
+            pending_confirm_tokens: BTreeMap::new(),
             approved_yields: BTreeMap::new(),
             last_receipts: BTreeMap::new(),
             nsh_bridges_discovered: Vec::new(),
@@ -232,17 +236,32 @@ impl FsState {
     }
 
     /// Record or reuse a pending Yield requirement for `(kind, app_id, action_fingerprint)`.
+    ///
+    /// Any server-side `confirm_token` is retained privately in `pending_confirm_tokens` and
+    /// never exposed in the public [`DesktopYieldRequirement`].
     pub(super) fn register_pending_yield(
         &mut self,
         draft: PendingYieldDraft,
     ) -> DesktopYieldRequirement {
-        if let Some(existing) = self.pending_yields.values().find(|y| {
-            y.kind == draft.kind
-                && normalize_app_key(&y.app_id) == normalize_app_key(&draft.app_id)
-                && y.action_fingerprint == draft.action_fingerprint
-                && y.confirm_token == draft.confirm_token
-        }) {
-            return existing.clone();
+        let confirm_required =
+            draft.kind == DesktopYieldKind::ConfirmTokenRequired || draft.confirm_token.is_some();
+        if let Some(existing_id) = self
+            .pending_yields
+            .values()
+            .find(|y| {
+                y.kind == draft.kind
+                    && normalize_app_key(&y.app_id) == normalize_app_key(&draft.app_id)
+                    && y.action_fingerprint == draft.action_fingerprint
+            })
+            .map(|y| y.yield_id.clone())
+        {
+            if let Some(tok) = draft.confirm_token.as_ref() {
+                self.pending_confirm_tokens
+                    .insert(existing_id.clone(), tok.clone());
+            }
+            if let Some(existing) = self.pending_yields.get(&existing_id) {
+                return existing.clone();
+            }
         }
         self.next_yield_seq = self.next_yield_seq.saturating_add(1);
         let yield_id = format!("desktop-yield-{}", self.next_yield_seq);
@@ -254,9 +273,12 @@ impl FsState {
             reason: draft.reason,
             action_summary: draft.action_summary,
             action_fingerprint: draft.action_fingerprint,
-            confirm_token: draft.confirm_token,
+            confirm_token_required: confirm_required,
             created_at: Utc::now().to_rfc3339(),
         };
+        if let Some(tok) = draft.confirm_token {
+            self.pending_confirm_tokens.insert(yield_id.clone(), tok);
+        }
         self.pending_yields.insert(yield_id, req.clone());
         self.bump(&Node::Status);
         req
@@ -270,10 +292,8 @@ impl FsState {
         app_id: &str,
         action_fingerprint: &str,
         expected_kind: DesktopYieldKind,
-    ) -> bool {
-        let Some(id) = approval_id.map(str::trim).filter(|s| !s.is_empty()) else {
-            return false;
-        };
+    ) -> Option<ApprovedYieldGrant> {
+        let id = approval_id.map(str::trim).filter(|s| !s.is_empty())?;
         let app_key = normalize_app_key(app_id);
         let matches = self.approved_yields.get(id).is_some_and(|grant| {
             grant.app_key == app_key
@@ -281,11 +301,11 @@ impl FsState {
                 && grant.kind == expected_kind
         });
         if matches {
-            self.approved_yields.remove(id);
+            let grant = self.approved_yields.remove(id);
             self.bump(&Node::Status);
-            true
+            grant
         } else {
-            false
+            None
         }
     }
 

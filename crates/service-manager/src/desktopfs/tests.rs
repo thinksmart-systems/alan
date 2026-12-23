@@ -231,34 +231,70 @@ async fn prefers_nsh_agent_semantic_bridge_over_accessibility_and_enforces_confi
         .unwrap();
     assert_eq!(platform.recorded_accessibility_actions().len(), 1);
 
-    // 3. `nsh-agent/0.3` two-phase confirmToken challenge routes to human Yield instead of bypassing.
+    // 3. `nsh-agent/0.3` two-phase confirmToken challenge routes to Host human Yield,
+    //    NEVER leaks the raw confirmToken into agent-readable status/receipts, and injects
+    //    `steps[i].confirmToken` strictly after Host `approve_yield` is consumed.
     bridge.require_confirm_token("alan-gui", "tok-once-99");
     let err = write_and_clunk(&mount, "/mnt/desktop/apps/alan-gui/act", &act_payload)
         .await
         .unwrap_err();
     assert_eq!(err, ErrorCode::NoAccess);
-    let receipt: DesktopActionReceipt = serde_json::from_slice(
-        &read_path(&mount, "/mnt/desktop/apps/alan-gui/act")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let raw_receipt = read_path(&mount, "/mnt/desktop/apps/alan-gui/act")
+        .await
+        .unwrap();
+    let raw_receipt_text = String::from_utf8(raw_receipt.clone()).unwrap();
+    assert!(
+        !raw_receipt_text.contains("tok-once-99"),
+        "raw confirmToken leaked into agent-readable receipt: {raw_receipt_text}"
+    );
+    let raw_status_text =
+        String::from_utf8(read_path(&mount, "/mnt/desktop/status").await.unwrap()).unwrap();
+    assert!(
+        !raw_status_text.contains("tok-once-99"),
+        "raw confirmToken leaked into /mnt/desktop/status: {raw_status_text}"
+    );
+
+    let receipt: DesktopActionReceipt = serde_json::from_slice(&raw_receipt).unwrap();
     assert_eq!(receipt.outcome, DesktopActionOutcome::YieldRequired);
     let yreq = receipt.yield_request.expect("confirm yield");
     assert_eq!(yreq.kind, DesktopYieldKind::ConfirmTokenRequired);
-    assert_eq!(yreq.confirm_token.as_deref(), Some("tok-once-99"));
+    assert!(yreq.confirm_token_required);
 
-    let confirmed_payload = serde_json::to_vec(&json!({
+    // An untrusted agent supplying a forged `confirm_token` field fails deserialization closed.
+    let forged_payload = serde_json::to_vec(&json!({
         "action": "setValue",
         "target_ref": "alan.stage.tab",
         "value": "tape",
         "confirm_token": "tok-once-99"
     }))
     .unwrap();
+    assert_eq!(
+        write_and_clunk(&mount, "/mnt/desktop/apps/alan-gui/act", &forged_payload)
+            .await
+            .unwrap_err(),
+        ErrorCode::BadRequest
+    );
+
+    // After explicit Host approval, retrying with `human_yield_approval_id` injects per-step
+    // `confirmToken` into canonical `params["steps"][0]["confirmToken"]`.
+    desktop.approve_yield(&yreq.yield_id).await.unwrap();
+    let confirmed_payload = serde_json::to_vec(&json!({
+        "action": "setValue",
+        "target_ref": "alan.stage.tab",
+        "value": "tape",
+        "human_yield_approval_id": yreq.yield_id,
+    }))
+    .unwrap();
     write_and_clunk(&mount, "/mnt/desktop/apps/alan-gui/act", &confirmed_payload)
         .await
         .unwrap();
-    assert_eq!(bridge.recorded_actions().len(), 2);
+    let recorded = bridge.recorded_actions();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[1].params["steps"][0]["confirmToken"],
+        json!("tok-once-99")
+    );
+    assert!(recorded[1].params.get("confirmToken").is_none());
 }
 
 #[tokio::test]
@@ -404,23 +440,26 @@ async fn sensitive_surfaces_and_tainted_context_gate_behind_single_use_human_yie
     let platform = Arc::new(MemoryDesktopPlatform::new());
     let bridge = Arc::new(MemoryNshAgentBridge::new());
 
-    for (id, name, pid) in [
-        ("com.apple.systempreferences", "System Settings", 301),
-        ("com.apple.keychainaccess", "Keychain Access", 302),
-        ("com.1password.1password", "1Password", 303),
-        ("com.apple.Terminal", "Terminal", 304),
-        ("com.apple.TextEdit", "TextEdit", 305),
-    ] {
+    for (idx, (id, name, pid, wid)) in [
+        ("com.apple.systempreferences", "System Settings", 301, 51),
+        ("com.apple.keychainaccess", "Keychain Access", 302, 52),
+        ("com.1password.1password", "1Password", 303, 53),
+        ("com.apple.Terminal", "Terminal", 304, 54),
+        ("com.apple.TextEdit", "TextEdit", 305, 50),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         platform.seed_app(sample_app(id, Some(id), name, pid));
+        let title = if id == "com.apple.TextEdit" {
+            "Enter Password to Unlock Document"
+        } else {
+            name
+        };
+        let mut win = sample_window(wid, id, Some(id), name, title, wid == 50);
+        win.bounds.x = 100 + (idx as i32) * 900;
+        platform.seed_window(win);
     }
-    platform.seed_window(sample_window(
-        50,
-        "com.apple.TextEdit",
-        Some("com.apple.TextEdit"),
-        "TextEdit",
-        "Enter Password to Unlock Document",
-        true,
-    ));
 
     let desktop = Arc::new(DesktopFs::new(
         platform.clone(),
@@ -454,7 +493,7 @@ async fn sensitive_surfaces_and_tainted_context_gate_behind_single_use_human_yie
     assert_eq!(platform.accessibility_snapshot_calls(), 0);
 
     // 2. System Settings, Keychain, 1Password, Terminal, and security dialog all gate `act` to Yield.
-    let click_req = json!({ "action": "click", "point": { "x": 50, "y": 50 } });
+    let click_req = json!({ "action": "click", "point": { "x": 150, "y": 150 } });
     let click_bytes = serde_json::to_vec(&click_req).unwrap();
     for app_id in [
         "com.apple.systempreferences",
@@ -513,7 +552,7 @@ async fn sensitive_surfaces_and_tainted_context_gate_behind_single_use_human_yie
     // Retrying the exact approved action succeeds once.
     let approved_click = serde_json::to_vec(&json!({
         "action": "click",
-        "point": { "x": 50, "y": 50 },
+        "point": { "x": 150, "y": 150 },
         "human_yield_approval_id": yield_id,
     }))
     .unwrap();
@@ -546,6 +585,14 @@ async fn sensitive_surfaces_and_tainted_context_gate_behind_single_use_human_yie
         Some("com.apple.TextEdit"),
         "TextEdit",
         401,
+    ));
+    clean_platform.seed_window(sample_window(
+        402,
+        "com.apple.TextEdit",
+        Some("com.apple.TextEdit"),
+        "TextEdit",
+        "Report.txt",
+        true,
     ));
     let tainted_desktop = Arc::new(DesktopFs::new(
         clean_platform.clone(),
@@ -580,7 +627,7 @@ async fn sensitive_surfaces_and_tainted_context_gate_behind_single_use_human_yie
         .unwrap();
     let approved_tainted = serde_json::to_vec(&json!({
         "action": "click",
-        "point": { "x": 50, "y": 50 },
+        "point": { "x": 150, "y": 150 },
         "human_yield_approval_id": t_yield.yield_id,
     }))
     .unwrap();
@@ -689,6 +736,14 @@ async fn takeover_halts_in_flight_actuation_immediately_and_hides_overlay() {
         Some("com.apple.TextEdit"),
         "TextEdit",
         601,
+    ));
+    platform.seed_window(sample_window(
+        602,
+        "com.apple.TextEdit",
+        Some("com.apple.TextEdit"),
+        "TextEdit",
+        "Draft.txt",
+        true,
     ));
     platform.set_action_delay(Some(Duration::from_secs(30)));
 

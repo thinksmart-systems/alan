@@ -93,9 +93,15 @@ pub trait NshAgentBridge: Send + Sync {
     ) -> Result<Value, DesktopBackendError>;
 }
 
-/// Convert a [`DesktopActionRequest`] into an `nsh-agent/0.3` `act` JSON parameter object.
-pub fn build_nsh_act_params(request: &DesktopActionRequest) -> Result<Value, ErrorCode> {
-    let steps: Vec<Value> = if !request.steps.is_empty() {
+/// Convert a [`DesktopActionRequest`] into canonical `nsh-agent/0.3` `act` JSON parameters.
+///
+/// When a Host-approved two-phase `confirm_token` is supplied by [`super::DesktopFs`], it is
+/// injected **inside each step** (`steps[i].confirmToken`) per canonical `nsh-agent/0.3`.
+pub fn build_nsh_act_params(
+    request: &DesktopActionRequest,
+    injected_confirm_token: Option<&str>,
+) -> Result<Value, ErrorCode> {
+    let mut steps: Vec<Value> = if !request.steps.is_empty() {
         request
             .steps
             .iter()
@@ -129,45 +135,167 @@ pub fn build_nsh_act_params(request: &DesktopActionRequest) -> Result<Value, Err
         })]
     };
 
-    let mut obj = serde_json::Map::new();
-    obj.insert("steps".to_string(), Value::Array(steps));
-    if let Some(token) = request.confirm_token.as_deref() {
-        obj.insert("confirmToken".to_string(), Value::String(token.to_string()));
+    if let Some(token) = injected_confirm_token {
+        for step in &mut steps {
+            if let Some(map) = step.as_object_mut() {
+                map.insert("confirmToken".to_string(), Value::String(token.to_string()));
+            }
+        }
     }
-    Ok(Value::Object(obj))
+
+    Ok(json!({ "steps": steps }))
 }
 
-/// Detect whether an `nsh-agent/0.3` `act` response demands two-phase `confirmToken` confirmation.
-pub fn extract_nsh_confirm_challenge(result: &Value) -> Option<(Option<String>, String)> {
-    let confirm_required = result
+/// Outcome of evaluating a canonical `nsh-agent/0.3` `act` response payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NshActEvaluation {
+    /// Every step succeeded (`ok == true`).
+    Succeeded,
+    /// One or more steps require two-phase confirmation / approval.
+    ConfirmRequired {
+        confirm_token: Option<String>,
+        reason: String,
+    },
+    /// Action failed or was denied by the target `nsh-agent/0.3` bridge.
+    Failed { code: ErrorCode, reason: String },
+}
+
+fn is_confirm_error_code(code: &str) -> bool {
+    matches!(
+        code,
+        "confirmation-required"
+            | "confirmation_required"
+            | "confirm-required"
+            | "confirm_required"
+            | "pending-approval"
+            | "pending_approval"
+    )
+}
+
+fn map_nsh_error_code(err: &str) -> ErrorCode {
+    match err {
+        "denied" | "forbidden" | "unauthorized" | "policy-denied" => ErrorCode::NoAccess,
+        "not-found" | "not_found" => ErrorCode::NotFound,
+        "invalid-request" | "bad-request" | "invalid-args" => ErrorCode::BadRequest,
+        _ => ErrorCode::Io,
+    }
+}
+
+/// Evaluate a canonical `nsh-agent/0.3` `act` result envelope (`{ ok, results: [...] }`).
+pub fn evaluate_nsh_act_result(result: &Value) -> NshActEvaluation {
+    // 1. Inspect canonical per-step `results[*]` array first.
+    if let Some(results) = result.get("results").and_then(Value::as_array) {
+        for step in results {
+            let step_ok = step.get("ok").and_then(Value::as_bool).unwrap_or(true);
+            let step_err = step.get("error").and_then(Value::as_str);
+            let step_token = step
+                .get("confirmToken")
+                .or_else(|| step.get("confirm_token"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let step_detail = step
+                .get("detail")
+                .or_else(|| step.get("message"))
+                .or_else(|| step.get("prompt"))
+                .and_then(Value::as_str);
+            if step_err.is_some_and(is_confirm_error_code) || (!step_ok && step_token.is_some()) {
+                let reason = step_detail
+                    .or(step_err)
+                    .unwrap_or(
+                        "nsh-agent/0.3 step requires explicit two-phase confirmation approval",
+                    )
+                    .to_string();
+                return NshActEvaluation::ConfirmRequired {
+                    confirm_token: step_token,
+                    reason,
+                };
+            }
+            if !step_ok {
+                let err_code = step_err.unwrap_or("act-failed");
+                let reason = step_detail
+                    .map(|d| format!("{err_code}: {d}"))
+                    .unwrap_or_else(|| err_code.to_string());
+                return NshActEvaluation::Failed {
+                    code: map_nsh_error_code(err_code),
+                    reason,
+                };
+            }
+        }
+    }
+
+    // 2. Inspect top-level confirmation/error indicators.
+    let top_confirm = result
         .get("confirmRequired")
         .and_then(Value::as_bool)
         .unwrap_or(false)
         || result
             .get("status")
             .and_then(Value::as_str)
-            .is_some_and(|s| s == "confirm_required" || s == "confirm-required")
+            .is_some_and(is_confirm_error_code)
         || result
             .get("error")
-            .and_then(|e| e.get("code"))
+            .and_then(|e| e.get("code").or(Some(e)))
             .and_then(Value::as_str)
-            .is_some_and(|c| c == "confirm-required" || c == "confirm_required");
-    if !confirm_required {
-        return None;
+            .is_some_and(is_confirm_error_code);
+    if top_confirm {
+        let token = result
+            .get("confirmToken")
+            .or_else(|| result.get("confirm_token"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let reason = result
+            .get("detail")
+            .or_else(|| result.get("message"))
+            .or_else(|| result.get("prompt"))
+            .or_else(|| result.get("error").and_then(|e| e.get("message")))
+            .and_then(Value::as_str)
+            .unwrap_or("nsh-agent/0.3 action requires explicit two-phase confirmToken approval")
+            .to_string();
+        return NshActEvaluation::ConfirmRequired {
+            confirm_token: token,
+            reason,
+        };
     }
-    let token = result
-        .get("confirmToken")
-        .or_else(|| result.get("confirm_token"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let reason = result
-        .get("message")
-        .or_else(|| result.get("prompt"))
-        .or_else(|| result.get("error").and_then(|e| e.get("message")))
-        .and_then(Value::as_str)
-        .unwrap_or("nsh-agent/0.3 action requires explicit two-phase confirmToken approval")
-        .to_string();
-    Some((token, reason))
+
+    if result.get("ok").and_then(Value::as_bool) == Some(false) {
+        let err_code = result
+            .get("error")
+            .and_then(|e| e.get("code").or(Some(e)))
+            .and_then(Value::as_str)
+            .unwrap_or("act-failed");
+        let reason = result
+            .get("detail")
+            .or_else(|| result.get("message"))
+            .or_else(|| result.get("error").and_then(|e| e.get("message")))
+            .and_then(Value::as_str)
+            .unwrap_or(err_code)
+            .to_string();
+        return NshActEvaluation::Failed {
+            code: map_nsh_error_code(err_code),
+            reason,
+        };
+    }
+
+    NshActEvaluation::Succeeded
+}
+
+/// Recursively redact minted `confirmToken` fields before surfacing results in agent-readable receipts.
+pub fn redact_nsh_confirm_tokens(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut clean = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if k == "confirmToken" || k == "confirm_token" {
+                    clean.insert(k.clone(), Value::String("[REDACTED]".to_string()));
+                } else {
+                    clean.insert(k.clone(), redact_nsh_confirm_tokens(v));
+                }
+            }
+            Value::Object(clean)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(redact_nsh_confirm_tokens).collect()),
+        other => other.clone(),
+    }
 }
 
 /// Normalize an `nsh-agent/0.3` `snapshot` JSON document into [`DesktopUiElement`] entries.
@@ -435,7 +563,10 @@ fn read_verified_app_manifest(path: &Path) -> Option<NshBridgeEndpoint> {
     }
     let raw = std::fs::read(path).ok()?;
     let doc: NshAppDiscoveryManifest = serde_json::from_slice(&raw).ok()?;
-    if doc.uid != euid || !doc.protocol.starts_with(NSH_AGENT_PROTOCOL_PREFIX) {
+    if doc.uid != euid
+        || !doc.protocol.starts_with(NSH_AGENT_PROTOCOL_PREFIX)
+        || !is_pid_alive(doc.pid)
+    {
         return None;
     }
     let sock_meta = std::fs::symlink_metadata(&doc.socket).ok()?;
@@ -449,6 +580,30 @@ fn read_verified_app_manifest(path: &Path) -> Option<NshBridgeEndpoint> {
         pid: Some(doc.pid),
         boot_id: doc.boot_id,
     })
+}
+
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
 }
 
 #[cfg(not(unix))]
@@ -623,13 +778,25 @@ impl NshAgentBridge for MemoryNshAgentBridge {
             .lock()
             .map_err(|_| DesktopBackendError::new(ErrorCode::Io, "memory bridge poisoned"))?;
         if let Some(required_token) = guard.confirm_tokens.get(&key).cloned() {
-            let supplied = params.get("confirmToken").and_then(Value::as_str);
-            if supplied != Some(required_token.as_str()) {
+            let steps = params
+                .get("steps")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let all_confirmed = !steps.is_empty()
+                && steps.iter().all(|step| {
+                    step.get("confirmToken").and_then(Value::as_str)
+                        == Some(required_token.as_str())
+                });
+            if !all_confirmed {
                 return Ok(json!({
                     "ok": false,
-                    "confirmRequired": true,
-                    "confirmToken": required_token,
-                    "message": format!("two-phase confirmToken required for `{}`", endpoint.app_id),
+                    "results": [{
+                        "ok": false,
+                        "error": "confirmation-required",
+                        "detail": format!("two-phase confirmToken required for `{}`", endpoint.app_id),
+                        "confirmToken": required_token,
+                    }]
                 }));
             }
         }
@@ -641,6 +808,6 @@ impl NshAgentBridge for MemoryNshAgentBridge {
             .act_responses
             .get(&key)
             .cloned()
-            .unwrap_or_else(|| json!({ "ok": true, "driver": NSH_AGENT_PROTOCOL_PREFIX })))
+            .unwrap_or_else(|| json!({ "ok": true, "results": [{ "ok": true }] })))
     }
 }

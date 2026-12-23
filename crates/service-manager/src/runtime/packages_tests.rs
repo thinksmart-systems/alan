@@ -115,6 +115,7 @@ fn prepare_fileserver_launch_grant_gates_desktop_fileserver_env_by_package_ident
         None,
         None,
     );
+    assert!(!denied.allow_local_unix_sockets);
     assert!(
         !denied.runtime_env.contains_key("ALAN_DESKTOPFS_ALLOW_APPS"),
         "third-party package must not inherit desktop-fileserver allowlist env"
@@ -124,6 +125,10 @@ fn prepare_fileserver_launch_grant_gates_desktop_fileserver_env_by_package_ident
             .runtime_env
             .contains_key("ALAN_DESKTOPFS_NSH_DISCOVERY_DIRS"),
         "third-party package must not inherit desktop-fileserver discovery dir env"
+    );
+    assert!(
+        !denied.runtime_env.contains_key("ALAN_DESKTOPFS_TAINTED"),
+        "third-party package must not inherit desktop-fileserver tainted env"
     );
 }
 

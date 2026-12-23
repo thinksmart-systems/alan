@@ -2,33 +2,121 @@
 //! for [`super::DesktopFs`].
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use alan_ap::ErrorCode;
 use base64::Engine;
 use chrono::Utc;
 use serde_json::Value;
+use tokio::sync::{Mutex, watch};
 
 use super::DesktopFs;
 use super::nsh_bridge::{
-    NshBridgeEndpoint, build_nsh_act_params, extract_nsh_confirm_challenge,
-    extract_ui_elements_from_nsh_snapshot,
+    NshActEvaluation, NshBridgeEndpoint, build_nsh_act_params, evaluate_nsh_act_result,
+    extract_ui_elements_from_nsh_snapshot, redact_nsh_confirm_tokens,
 };
+use super::platform::DesktopPlatform;
 use super::policy::{
     AppCtlCommand, SensitiveSurfaceMatch, TopCtlCommand, action_fingerprint,
     classify_sensitive_app, classify_sensitive_window, normalize_app_key, parse_app_ctl,
     parse_top_ctl, snapshot_fingerprint, valid_app_id,
 };
-use super::tree::{Node, PendingYieldDraft, encode_pretty_json};
+use super::tree::{FsState, Node, PendingYieldDraft, encode_pretty_json};
 use super::types::{
     DesktopActionOutcome, DesktopActionReceipt, DesktopActionRequest, DesktopAppDriver,
-    DesktopAppRecord, DesktopBackendError, DesktopScreenPayload, DesktopSnapshot,
-    DesktopWindowInfo, DesktopYieldKind, MAX_SCREEN_CAPTURE_BYTES,
+    DesktopAppRecord, DesktopBackendError, DesktopPoint, DesktopScreenPayload, DesktopSnapshot,
+    DesktopWindowInfo, DesktopYieldKind, MAX_SCREEN_CAPTURE_BYTES, OverlayState,
+    TakeoverController,
 };
+
+/// Drop-safe RAII guard ensuring `active_actuations` and click-through `overlay.visible`
+/// never leak even if an actuation future is dropped or timed out mid-await.
+struct ActuationOverlayGuard {
+    state: Arc<Mutex<FsState>>,
+    platform: Arc<dyn DesktopPlatform>,
+    overlay_tx: watch::Sender<OverlayState>,
+    takeover: TakeoverController,
+    active: bool,
+}
+
+impl ActuationOverlayGuard {
+    fn arm(fs: &DesktopFs) -> Self {
+        Self {
+            state: Arc::clone(&fs.state),
+            platform: Arc::clone(&fs.platform),
+            overlay_tx: fs.overlay_tx.clone(),
+            takeover: fs.takeover.clone(),
+            active: true,
+        }
+    }
+
+    async fn finish(mut self) {
+        self.active = false;
+        let ended = self
+            .state
+            .lock()
+            .await
+            .end_actuation_overlay(self.takeover.is_active());
+        self.overlay_tx.send_replace(ended.clone());
+        let _ = self.platform.sync_overlay(&ended).await;
+    }
+}
+
+impl Drop for ActuationOverlayGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if let Ok(mut guard) = self.state.try_lock() {
+            let ended = guard.end_actuation_overlay(true);
+            self.overlay_tx.send_replace(ended.clone());
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let platform = Arc::clone(&self.platform);
+                handle.spawn(async move {
+                    let _ = platform.sync_overlay(&ended).await;
+                });
+            }
+            return;
+        }
+        // Fallback if state mutex was contended at drop time: immediately hide overlay on the
+        // watch channel and finish state decrement asynchronously on the active runtime.
+        let mut hidden = self.overlay_tx.borrow().clone();
+        hidden.visible = false;
+        hidden.click_through = true;
+        hidden.active_app_id = None;
+        hidden.active_action = None;
+        hidden.cursor_target = None;
+        hidden.generation = hidden.generation.saturating_add(1);
+        self.overlay_tx.send_replace(hidden);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let state = Arc::clone(&self.state);
+            let platform = Arc::clone(&self.platform);
+            let overlay_tx = self.overlay_tx.clone();
+            handle.spawn(async move {
+                let ended = state.lock().await.end_actuation_overlay(true);
+                overlay_tx.send_replace(ended.clone());
+                let _ = platform.sync_overlay(&ended).await;
+            });
+        }
+    }
+}
+
+fn window_belongs_to_app(win: &DesktopWindowInfo, app: &DesktopAppRecord) -> bool {
+    let app_key = normalize_app_key(&app.id);
+    normalize_app_key(&win.app_id) == app_key
+        || app
+            .bundle_id
+            .as_deref()
+            .zip(win.bundle_id.as_deref())
+            .is_some_and(|(a, b)| normalize_app_key(a) == normalize_app_key(b))
+}
 
 impl DesktopFs {
     pub(super) async fn resolve_discovered_apps(
         &self,
     ) -> Result<(Vec<DesktopAppRecord>, BTreeMap<String, NshBridgeEndpoint>), ErrorCode> {
+        let nsh_endpoints = self.nsh_bridge.discover_all().await;
         let platform_apps = match self.platform.list_apps().await {
             Ok(apps) => apps,
             Err(err) => {
@@ -36,11 +124,13 @@ impl DesktopFs {
                     .lock()
                     .await
                     .record_error(format!("list_apps failed: {err}"));
-                return Err(err.code);
+                if nsh_endpoints.is_empty() {
+                    return Err(err.code);
+                }
+                Vec::new()
             }
         };
         let windows = self.platform.list_windows().await.unwrap_or_default();
-        let nsh_endpoints = self.nsh_bridge.discover_all().await;
 
         let mut bridge_by_key: BTreeMap<String, NshBridgeEndpoint> = BTreeMap::new();
         let mut bridge_ids = Vec::with_capacity(nsh_endpoints.len());
@@ -82,15 +172,7 @@ impl DesktopFs {
                     .map(|m| m.kind.as_str().to_string());
             app.active_window_count = windows
                 .iter()
-                .filter(|w| {
-                    w.visible
-                        && (normalize_app_key(&w.app_id) == key
-                            || app
-                                .bundle_id
-                                .as_deref()
-                                .zip(w.bundle_id.as_deref())
-                                .is_some_and(|(a, b)| normalize_app_key(a) == normalize_app_key(b)))
-                })
+                .filter(|w| w.visible && window_belongs_to_app(w, &app))
                 .count();
             merged.insert(key, app);
         }
@@ -210,23 +292,32 @@ impl DesktopFs {
                 .record_error("screen capture suspended: OS secure input is active");
             return Err(ErrorCode::NoAccess);
         }
-        let all_windows = self.platform.list_windows().await.unwrap_or_default();
-        if let Some(focused) = all_windows.iter().find(|w| w.focused && w.visible) {
-            if let Some(sensitive) = classify_sensitive_app(
-                &focused.app_id,
-                focused.bundle_id.as_deref(),
-                &focused.app_name,
-            ) && sensitive.kind.gates_snapshot()
-            {
+        // Fail closed when window enumeration fails; never capture an uninspected desktop.
+        let all_windows = match self.platform.list_windows().await {
+            Ok(windows) => windows,
+            Err(err) => {
                 self.state.lock().await.record_error(format!(
-                    "screen capture blocked while sensitive credential app `{}` is focused",
-                    focused.app_id
+                    "screen capture failed closed: unable to inspect visible windows ({err})"
                 ));
                 return Err(ErrorCode::NoAccess);
             }
-            if let Some(sensitive) = classify_sensitive_window(&focused.title) {
+        };
+        // Check EVERY visible window (not just focused) so background Keychain/password-manager
+        // windows or elevated auth sheets are never captured into `/mnt/desktop/screen`.
+        for win in all_windows.iter().filter(|w| w.visible) {
+            if let Some(sensitive) =
+                classify_sensitive_app(&win.app_id, win.bundle_id.as_deref(), &win.app_name)
+                && sensitive.kind.gates_snapshot()
+            {
                 self.state.lock().await.record_error(format!(
-                    "screen capture blocked while sensitive dialog is focused: {}",
+                    "screen capture blocked while sensitive credential app `{}` is visible",
+                    win.app_id
+                ));
+                return Err(ErrorCode::NoAccess);
+            }
+            if let Some(sensitive) = classify_sensitive_window(&win.title) {
+                self.state.lock().await.record_error(format!(
+                    "screen capture blocked while sensitive dialog is visible: {}",
                     sensitive.reason
                 ));
                 return Err(ErrorCode::NoAccess);
@@ -266,6 +357,13 @@ impl DesktopFs {
     }
 
     pub(super) async fn read_app_snapshot(&self, app_id: &str) -> Result<Vec<u8>, ErrorCode> {
+        if self.takeover.is_active() {
+            self.state
+                .lock()
+                .await
+                .record_error("snapshot rejected: Takeover halt is active");
+            return Err(ErrorCode::NoAccess);
+        }
         if self.refresh_secure_input().await? {
             self.state
                 .lock()
@@ -274,10 +372,11 @@ impl DesktopFs {
             return Err(ErrorCode::NoAccess);
         }
         let (app, bridge) = self.resolve_allowlisted_app(app_id).await?;
-        if let Some(sensitive) =
+        let sensitive_snapshot =
             classify_sensitive_app(&app.id, app.bundle_id.as_deref(), &app.display_name)
-            && sensitive.kind.gates_snapshot()
-        {
+                .filter(|m| m.kind.gates_snapshot())
+                .or(self.check_target_window_sensitivity(&app, None).await?);
+        if let Some(sensitive) = sensitive_snapshot {
             let fp = snapshot_fingerprint(&app.id);
             let approved = self.state.lock().await.consume_any_approved_yield(
                 &app.id,
@@ -312,7 +411,7 @@ impl DesktopFs {
             .await
             .unwrap_or_default()
             .into_iter()
-            .filter(|w| normalize_app_key(&w.app_id) == normalize_app_key(&app.id))
+            .filter(|w| window_belongs_to_app(w, &app))
             .collect();
 
         // Always prefer `nsh-agent/0.3` semantic bridge over Accessibility scraping.
@@ -375,7 +474,7 @@ impl DesktopFs {
             driver,
             outcome: DesktopActionOutcome::YieldRequired,
             yield_request: Some(yield_req.clone()),
-            result: raw_result,
+            result: raw_result.map(|v| redact_nsh_confirm_tokens(&v)),
             message: reason.clone(),
             completed_at: Utc::now().to_rfc3339(),
         };
@@ -403,7 +502,7 @@ impl DesktopFs {
             driver,
             outcome,
             yield_request: None,
-            result,
+            result: result.map(|v| redact_nsh_confirm_tokens(&v)),
             message: message.clone(),
             completed_at: Utc::now().to_rfc3339(),
         };
@@ -414,6 +513,54 @@ impl DesktopFs {
         } else {
             state.record_error(message);
         }
+    }
+
+    async fn validate_coordinate_point(
+        &self,
+        app: &DesktopAppRecord,
+        window_id: Option<u64>,
+        point: DesktopPoint,
+    ) -> Result<(), (ErrorCode, String)> {
+        let windows = self.platform.list_windows().await.map_err(|err| {
+            (
+                ErrorCode::NoAccess,
+                format!("coordinate click failed closed: unable to verify window bounds ({err})"),
+            )
+        })?;
+        for win in windows.iter().filter(|w| w.visible) {
+            if !win.bounds.contains(point) {
+                continue;
+            }
+            if !window_belongs_to_app(win, app)
+                && (classify_sensitive_app(&win.app_id, win.bundle_id.as_deref(), &win.app_name)
+                    .is_some()
+                    || classify_sensitive_window(&win.title).is_some())
+            {
+                return Err((
+                    ErrorCode::NoAccess,
+                    format!(
+                        "coordinate ({}, {}) intersects sensitive window `{}` owned by `{}`",
+                        point.x, point.y, win.title, win.app_id
+                    ),
+                ));
+            }
+        }
+        let target_contains = windows.iter().any(|win| {
+            win.visible
+                && window_belongs_to_app(win, app)
+                && window_id.is_none_or(|wanted| win.window_id == wanted)
+                && win.bounds.contains(point)
+        });
+        if !target_contains {
+            return Err((
+                ErrorCode::NoAccess,
+                format!(
+                    "coordinate ({}, {}) is outside visible window bounds of allowlisted app `{}`",
+                    point.x, point.y, app.id
+                ),
+            ));
+        }
+        Ok(())
     }
 
     pub(super) async fn execute_app_action(
@@ -469,7 +616,7 @@ impl DesktopFs {
         let sensitive_match =
             classify_sensitive_app(&app.id, app.bundle_id.as_deref(), &app.display_name).or(self
                 .check_target_window_sensitivity(&app, request.window_id)
-                .await);
+                .await?);
         let is_tainted = self.state.lock().await.context_tainted;
         if let Some(sensitive) = sensitive_match {
             let approved = self.state.lock().await.consume_approved_yield(
@@ -478,7 +625,7 @@ impl DesktopFs {
                 &fingerprint,
                 DesktopYieldKind::SensitiveSurface,
             );
-            if !approved {
+            if approved.is_none() {
                 return Err(self
                     .record_yield_gate(
                         req_id,
@@ -503,7 +650,7 @@ impl DesktopFs {
                 &fingerprint,
                 DesktopYieldKind::TaintedContext,
             );
-            if !approved {
+            if approved.is_none() {
                 let reason = format!(
                     "context_tainted is active: mutating `{}` requires single-action human Yield confirmation",
                     app.id
@@ -527,25 +674,56 @@ impl DesktopFs {
             }
         }
 
-        // 5. Acquire Takeover cancellation signal and display click-through overlay while acting.
+        // 5. Coordinate-click bounds enforcement (prevent clicking outside allowlisted windows).
+        if !route_via_nsh
+            && let Some(point) = request.point
+            && let Err((code, reason)) = self
+                .validate_coordinate_point(&app, request.window_id, point)
+                .await
+        {
+            self.record_terminal_receipt(
+                req_id,
+                &app.id,
+                driver,
+                DesktopActionOutcome::Denied,
+                None,
+                reason,
+            )
+            .await;
+            return Err(code);
+        }
+
+        // 6. Consume any server-side Host-approved two-phase `confirmToken` grant for nsh-agent/0.3.
+        let injected_confirm_token = if route_via_nsh {
+            self.state
+                .lock()
+                .await
+                .consume_approved_yield(
+                    request.human_yield_approval_id.as_deref(),
+                    &app.id,
+                    &fingerprint,
+                    DesktopYieldKind::ConfirmTokenRequired,
+                )
+                .and_then(|grant| grant.confirm_token)
+        } else {
+            None
+        };
+
+        // 7. Acquire Takeover cancellation signal and display drop-safe click-through overlay.
         let mut cancel_signal = self.takeover.begin_signal()?;
         let active_overlay = self.state.lock().await.begin_actuation_overlay(
             &app.id,
             &action_summary,
             request.point,
         );
+        let overlay_guard = ActuationOverlayGuard::arm(self);
         self.publish_overlay(active_overlay).await;
 
         let exec_result = if route_via_nsh && let Some(endpoint) = bridge {
-            let params = match build_nsh_act_params(&request) {
+            let params = match build_nsh_act_params(&request, injected_confirm_token.as_deref()) {
                 Ok(params) => params,
                 Err(code) => {
-                    let ended = self
-                        .state
-                        .lock()
-                        .await
-                        .end_actuation_overlay(self.takeover.is_active());
-                    self.publish_overlay(ended).await;
+                    overlay_guard.finish().await;
                     return Err(code);
                 }
             };
@@ -574,12 +752,7 @@ impl DesktopFs {
             }
         };
 
-        let ended_overlay = self
-            .state
-            .lock()
-            .await
-            .end_actuation_overlay(self.takeover.is_active());
-        self.publish_overlay(ended_overlay).await;
+        overlay_guard.finish().await;
 
         if self.takeover.is_active() || cancel_signal.is_cancelled() {
             self.takeover.record_cancelled_action();
@@ -598,23 +771,43 @@ impl DesktopFs {
 
         match exec_result {
             Ok(value) => {
-                if let Some((confirm_token, reason)) = extract_nsh_confirm_challenge(&value) {
-                    return Err(self
-                        .record_yield_gate(
-                            req_id,
-                            driver,
-                            PendingYieldDraft {
-                                kind: DesktopYieldKind::ConfirmTokenRequired,
-                                app_id: app.id.clone(),
-                                bundle_id: app.bundle_id.clone(),
+                if route_via_nsh {
+                    match evaluate_nsh_act_result(&value) {
+                        NshActEvaluation::ConfirmRequired {
+                            confirm_token,
+                            reason,
+                        } => {
+                            return Err(self
+                                .record_yield_gate(
+                                    req_id,
+                                    driver,
+                                    PendingYieldDraft {
+                                        kind: DesktopYieldKind::ConfirmTokenRequired,
+                                        app_id: app.id.clone(),
+                                        bundle_id: app.bundle_id.clone(),
+                                        reason,
+                                        action_summary,
+                                        action_fingerprint: fingerprint,
+                                        confirm_token,
+                                    },
+                                    Some(value),
+                                )
+                                .await);
+                        }
+                        NshActEvaluation::Failed { code, reason } => {
+                            self.record_terminal_receipt(
+                                req_id,
+                                &app.id,
+                                driver,
+                                DesktopActionOutcome::Denied,
+                                Some(value),
                                 reason,
-                                action_summary,
-                                action_fingerprint: fingerprint,
-                                confirm_token,
-                            },
-                            Some(value),
-                        )
-                        .await);
+                            )
+                            .await;
+                            return Err(code);
+                        }
+                        NshActEvaluation::Succeeded => {}
+                    }
                 }
                 self.record_terminal_receipt(
                     req_id,
@@ -646,17 +839,18 @@ impl DesktopFs {
         &self,
         app: &DesktopAppRecord,
         window_id: Option<u64>,
-    ) -> Option<SensitiveSurfaceMatch> {
-        let windows = self.platform.list_windows().await.ok()?;
-        let app_key = normalize_app_key(&app.id);
+    ) -> Result<Option<SensitiveSurfaceMatch>, ErrorCode> {
+        let windows = match self.platform.list_windows().await {
+            Ok(windows) => windows,
+            Err(err) => {
+                self.state.lock().await.record_error(format!(
+                    "window sensitivity check failed closed: unable to list windows ({err})"
+                ));
+                return Err(ErrorCode::NoAccess);
+            }
+        };
         for win in windows {
-            let belongs = normalize_app_key(&win.app_id) == app_key
-                || app
-                    .bundle_id
-                    .as_deref()
-                    .zip(win.bundle_id.as_deref())
-                    .is_some_and(|(a, b)| normalize_app_key(a) == normalize_app_key(b));
-            if !belongs {
+            if !window_belongs_to_app(&win, app) {
                 continue;
             }
             if window_id.is_some_and(|wanted| win.window_id != wanted) {
@@ -666,10 +860,10 @@ impl DesktopFs {
                 continue;
             }
             if let Some(matched) = classify_sensitive_window(&win.title) {
-                return Some(matched);
+                return Ok(Some(matched));
             }
         }
-        None
+        Ok(None)
     }
 
     pub(super) async fn commit_top_ctl(&self, bytes: &[u8]) -> Result<(), ErrorCode> {
@@ -723,7 +917,6 @@ impl DesktopFs {
                     steps: Vec::new(),
                     point: None,
                     window_id: None,
-                    confirm_token: None,
                     human_yield_approval_id: None,
                     reason: Some("focus via apps/<id>/ctl".to_string()),
                 };

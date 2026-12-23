@@ -64,10 +64,10 @@ const out = [];
 for (let i = 0; i < apps.count; i++) {
   const app = apps.objectAtIndex(i);
   if (app.activationPolicy !== $.NSApplicationActivationPolicyRegular) continue;
-  const bundle = app.bundleIdentifier ? ObjC.unwrap(app.bundleIdentifier) : null;
-  const name = app.localizedName ? ObjC.unwrap(app.localizedName) : (bundle || 'unknown');
-  const id = bundle || name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
-  out.push({ id, bundle_id: bundle, display_name: name, pid: Number(app.processIdentifier) });
+  const bundle = app.bundleIdentifier ? (ObjC.unwrap(app.bundleIdentifier) || null) : null;
+  const name = app.localizedName ? (ObjC.unwrap(app.localizedName) || bundle || 'unknown') : (bundle || 'unknown');
+  const id = bundle || String(name).toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
+  out.push({ id, bundle_id: bundle, display_name: String(name), pid: Number(app.processIdentifier) });
 }
 JSON.stringify(out);
 "#;
@@ -79,31 +79,38 @@ const byPid = {};
 const running = $.NSWorkspace.sharedWorkspace.runningApplications;
 for (let i = 0; i < running.count; i++) {
   const a = running.objectAtIndex(i);
+  const b = a.bundleIdentifier ? (ObjC.unwrap(a.bundleIdentifier) || null) : null;
   byPid[Number(a.processIdentifier)] = {
-    bundle: a.bundleIdentifier ? ObjC.unwrap(a.bundleIdentifier) : null,
+    bundle: b,
     active: Boolean(a.active),
   };
 }
-const raw = ObjC.deepUnwrap($.CGWindowListCopyWindowInfo(1 | 16, 0)) || [];
+const cfArr = $.CGWindowListCopyWindowInfo(1 | 16, 0);
+const raw = cfArr ? (ObjC.deepUnwrap(ObjC.castRefToObject(cfArr)) || []) : [];
 const out = [];
 for (const w of raw) {
-  if (Number(w.kCGWindowLayer || 0) !== 0) continue;
+  // Keep layer >= 0 so elevated-layer auth/Touch ID modals (`SecurityAgent`,
+  // `LocalAuthenticationUIAgent`) remain visible to sensitive-surface detection.
+  if (Number(w.kCGWindowLayer || 0) < 0) continue;
+  const b = w.kCGWindowBounds || {};
+  const width = Math.max(0, Math.round(Number(b.Width || 0)));
+  const height = Math.max(0, Math.round(Number(b.Height || 0)));
+  if (width === 0 || height === 0) continue;
   const pid = Number(w.kCGWindowOwnerPID || 0);
   const info = byPid[pid] || { bundle: null, active: false };
   const owner = String(w.kCGWindowOwnerName || 'unknown');
   const appId = info.bundle || owner.toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
-  const b = w.kCGWindowBounds || {};
   out.push({
     window_id: Number(w.kCGWindowNumber || 0),
     app_id: appId,
-    bundle_id: info.bundle,
+    bundle_id: info.bundle || null,
     app_name: owner,
     title: String(w.kCGWindowName || ''),
     bounds: {
       x: Math.round(Number(b.X || 0)),
       y: Math.round(Number(b.Y || 0)),
-      width: Math.max(0, Math.round(Number(b.Width || 0))),
-      height: Math.max(0, Math.round(Number(b.Height || 0))),
+      width: width,
+      height: height,
     },
     focused: Boolean(info.active),
     visible: Boolean(w.kCGWindowIsOnscreen !== false),
@@ -182,9 +189,10 @@ function run(argv) {
   if ((req.action === 'click' || req.action === 'press') && req.point) {
     proc.frontmost = true;
     const wins = proc.windows();
-    if (wins.length > 0) {
-      se.click({ at: [req.point.x, req.point.y] });
+    if (!wins || wins.length === 0) {
+      throw new Error('target application has no visible window');
     }
+    se.click({ at: [req.point.x, req.point.y] });
     return JSON.stringify({ ok: true, action: req.action });
   }
   throw new Error('unsupported macOS Accessibility action: ' + req.action);
@@ -291,6 +299,7 @@ impl MacOsDesktopPlatform {
 #[derive(Deserialize)]
 struct RawMacApp {
     id: String,
+    #[serde(default)]
     bundle_id: Option<String>,
     display_name: String,
     pid: u32,
@@ -300,11 +309,15 @@ struct RawMacApp {
 struct RawMacWindow {
     window_id: u64,
     app_id: String,
+    #[serde(default)]
     bundle_id: Option<String>,
     app_name: String,
+    #[serde(default)]
     title: String,
     bounds: DesktopBounds,
+    #[serde(default)]
     focused: bool,
+    #[serde(default)]
     visible: bool,
 }
 

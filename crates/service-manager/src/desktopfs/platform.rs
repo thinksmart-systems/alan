@@ -147,6 +147,7 @@ pub struct RecordedAccessibilityAction {
 struct MemoryPlatformState {
     apps: BTreeMap<String, DesktopAppRecord>,
     windows: Vec<DesktopWindowInfo>,
+    list_windows_error: Option<DesktopBackendError>,
     snapshots: BTreeMap<String, Vec<DesktopUiElement>>,
     screen_capture: Option<DesktopScreenCapture>,
     overlay_history: Vec<OverlayState>,
@@ -210,6 +211,13 @@ impl MemoryDesktopPlatform {
     pub fn seed_accessibility_elements(&self, app_id: &str, elements: Vec<DesktopUiElement>) {
         if let Ok(mut guard) = self.state.lock() {
             guard.snapshots.insert(normalize_app_key(app_id), elements);
+        }
+    }
+
+    /// Inject a simulated `list_windows()` error to verify fail-closed behavior.
+    pub fn set_list_windows_error(&self, err: Option<DesktopBackendError>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.list_windows_error = err;
         }
     }
 
@@ -279,6 +287,9 @@ impl DesktopPlatform for MemoryDesktopPlatform {
             .state
             .lock()
             .map_err(|_| DesktopBackendError::new(ErrorCode::Io, "memory platform poisoned"))?;
+        if let Some(err) = guard.list_windows_error.clone() {
+            return Err(err);
+        }
         Ok(guard.windows.clone())
     }
 

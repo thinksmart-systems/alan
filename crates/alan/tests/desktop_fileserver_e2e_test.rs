@@ -53,52 +53,14 @@ async fn desktop_fileserver_package_and_unix_nsh_agent_bridge_over_framed_ap() {
     assert_eq!(record.exports.len(), 1);
     assert_eq!(record.exports[0].skill_id, "desktop-setup");
 
-    // 1b. Launch the real `alan __fileserver-desktop` binary via `FileserverManager`
-    //     and confirm `/srv/desktop` -> `/mnt/desktop` serves `/mnt/desktop/status` cleanly.
-    let srvfs = Arc::new(SrvFs::new());
-    let fs_manager = FileserverManager::new(packages.clone(), srvfs.clone());
-    let alan_bin = std::fs::canonicalize(env!("CARGO_BIN_EXE_alan")).unwrap();
-    let alan_bin_dir = alan_bin.parent().unwrap().to_path_buf();
-    let grant = FileserverLaunchGrant::new("desktop-fileserver")
-        .with_mount_access(Access::ReadOnly)
-        .with_host_mounts(vec![SandboxHostMount {
-            namespace_path: PathBuf::from("/host/alan-bin"),
-            host_path: alan_bin_dir,
-            access: ReifiedMountAccess::ReadOnly,
-        }])
-        .with_runtime_env(std::collections::BTreeMap::from([
-            ("ALAN_BIN".to_string(), alan_bin.display().to_string()),
-            (
-                "ALAN_DESKTOPFS_ALLOW_APPS".to_string(),
-                "com.apple.TextEdit".to_string(),
-            ),
-        ]));
-    let started = fs_manager.start(grant).await.unwrap();
-    assert_eq!(started.service_id, DESKTOP_SRV_HANDLE);
-    assert_eq!(started.srv_path, "/srv/desktop");
-    assert_eq!(started.mount_path, DESKTOP_MOUNT_PATH);
-    assert!(started.running);
-
-    let mut live_ns = Namespace::new();
-    fs_manager
-        .mount_into_namespace(DESKTOP_SRV_HANDLE, &mut live_ns, Access::ReadOnly)
-        .await
-        .unwrap();
-    let live_shell = Shell::new(InProcessTransport::new(Arc::new(MountFs::new(live_ns))));
-    let live_status: DesktopStatusSnapshot =
-        serde_json::from_slice(&live_shell.cat("/mnt/desktop/status").await.unwrap()).unwrap();
-    assert_eq!(live_status.allowlisted_apps, vec!["com.apple.textedit"]);
-    assert!(live_status.overlay.click_through);
-    assert!(!live_status.takeover.active);
-    fs_manager.stop(DESKTOP_SRV_HANDLE).await.unwrap();
-
     // 2. Stand up a real Unix domain socket mock `nsh-agent/0.3` server + `app.json`.
     let dir = tempfile::Builder::new()
         .prefix("alan-nsh-e2e-")
         .tempdir_in("/tmp")
         .unwrap();
-    let socket_path = dir.path().join("control.sock");
-    let app_json_path = dir.path().join("app.json");
+    let canonical_dir = std::fs::canonicalize(dir.path()).unwrap();
+    let socket_path = canonical_dir.join("control.sock");
+    let app_json_path = canonical_dir.join("app.json");
     let listener = UnixListener::bind(&socket_path).unwrap();
     let manifest = NshAppDiscoveryManifest {
         app_id: "alan-gui".to_string(),
@@ -149,6 +111,7 @@ async fn desktop_fileserver_package_and_unix_nsh_agent_bridge_over_framed_ap() {
                         "ok": true,
                         "result": {
                             "ok": true,
+                            "results": [{ "ok": true }],
                             "echo_params": req.get("params").cloned().unwrap_or(Value::Null)
                         }
                     }),
@@ -166,9 +129,113 @@ async fn desktop_fileserver_package_and_unix_nsh_agent_bridge_over_framed_ap() {
         }
     });
 
-    // 3. Wire DesktopFs over framed aP stdio duplex pipes -> ImportedFileServer -> MountFs -> Shell.
+    // 3. Launch the real Seatbelt/sandbox-confined `alan __fileserver-desktop` subprocess via
+    //    `FileserverManager` with `allow_local_unix_sockets = true` and prove it discovers
+    //    and connects to the live Unix-socket `nsh-agent/0.3` server end-to-end.
+    let srvfs = Arc::new(SrvFs::new());
+    let fs_manager = FileserverManager::new(packages.clone(), srvfs.clone());
+    let alan_bin = std::fs::canonicalize(env!("CARGO_BIN_EXE_alan")).unwrap();
+    let alan_bin_dir = alan_bin.parent().unwrap().to_path_buf();
+    let grant = FileserverLaunchGrant::new("desktop-fileserver")
+        .with_mount_access(Access::ReadWrite)
+        .with_allow_local_unix_sockets(true)
+        .with_host_mounts(vec![
+            SandboxHostMount {
+                namespace_path: PathBuf::from("/host/alan-bin"),
+                host_path: alan_bin_dir,
+                access: ReifiedMountAccess::ReadOnly,
+            },
+            SandboxHostMount {
+                namespace_path: PathBuf::from("/host/desktop-nsh-0"),
+                host_path: canonical_dir.clone(),
+                access: ReifiedMountAccess::ReadOnly,
+            },
+        ])
+        .with_runtime_env(std::collections::BTreeMap::from([
+            ("ALAN_BIN".to_string(), alan_bin.display().to_string()),
+            (
+                "ALAN_DESKTOPFS_ALLOW_APPS".to_string(),
+                "alan-gui".to_string(),
+            ),
+            (
+                "ALAN_DESKTOPFS_NSH_DISCOVERY_DIRS".to_string(),
+                canonical_dir.display().to_string(),
+            ),
+        ]));
+    let started = fs_manager.start(grant).await.unwrap();
+    assert_eq!(started.service_id, DESKTOP_SRV_HANDLE);
+    assert_eq!(started.srv_path, "/srv/desktop");
+    assert_eq!(started.mount_path, DESKTOP_MOUNT_PATH);
+    assert!(started.running);
+
+    let mut live_ns = Namespace::new();
+    fs_manager
+        .mount_into_namespace(DESKTOP_SRV_HANDLE, &mut live_ns, Access::ReadWrite)
+        .await
+        .unwrap();
+    let live_shell = Shell::new(InProcessTransport::new(Arc::new(MountFs::new(live_ns))));
+    let live_status: DesktopStatusSnapshot =
+        serde_json::from_slice(&live_shell.cat("/mnt/desktop/status").await.unwrap()).unwrap();
+    assert_eq!(live_status.allowlisted_apps, vec!["alan-gui"]);
+    assert_eq!(live_status.nsh_bridges_discovered, vec!["alan-gui"]);
+    assert!(live_status.overlay.click_through);
+    assert!(!live_status.takeover.active);
+
+    let live_meta: DesktopAppRecord = serde_json::from_slice(
+        &live_shell
+            .cat("/mnt/desktop/apps/alan-gui/meta.json")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(live_meta.driver, DesktopAppDriver::NshAgent);
+
+    assert!(
+        !live_status.secure_input_active,
+        "confined desktop-fileserver unexpectedly reported secure_input_active (last_error={:?})",
+        live_status.last_error
+    );
+    assert!(
+        live_status.last_error.is_none(),
+        "unexpected confined desktop-fileserver error: {:?}",
+        live_status.last_error
+    );
+
+    let live_snap: DesktopSnapshot = serde_json::from_slice(
+        &live_shell
+            .cat("/mnt/desktop/apps/alan-gui/snapshot")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(live_snap.driver, DesktopAppDriver::NshAgent);
+    assert_eq!(live_snap.elements.len(), 1);
+    assert_eq!(live_snap.elements[0].ref_id, "alan.composer.submit");
+
+    let act_body = serde_json::to_vec(&json!({
+        "action": "press",
+        "target_ref": "alan.composer.submit"
+    }))
+    .unwrap();
+    live_shell
+        .write("/mnt/desktop/apps/alan-gui/act", &act_body)
+        .await
+        .unwrap();
+    let live_receipt: DesktopActionReceipt = serde_json::from_slice(
+        &live_shell
+            .cat("/mnt/desktop/apps/alan-gui/act")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(live_receipt.outcome, DesktopActionOutcome::Completed);
+    assert_eq!(live_receipt.driver, DesktopAppDriver::NshAgent);
+    fs_manager.stop(DESKTOP_SRV_HANDLE).await.unwrap();
+
+    // 4. Deterministic framed aP wire round-trip (independent of host secure-input state)
+    //    exercising UnixNshAgentBridge, allowlist denial, and Takeover halt.
     let platform = Arc::new(MemoryDesktopPlatform::new());
-    let nsh_bridge = Arc::new(UnixNshAgentBridge::new(vec![dir.path().to_path_buf()]));
+    let nsh_bridge = Arc::new(UnixNshAgentBridge::new(vec![canonical_dir]));
     let desktop = Arc::new(DesktopFs::new(
         platform.clone(),
         nsh_bridge,
@@ -198,15 +265,6 @@ async fn desktop_fileserver_package_and_unix_nsh_agent_bridge_over_framed_ap() {
     let entries = shell.ls("/mnt/desktop").await.unwrap();
     assert_eq!(entries, vec!["status", "ctl", "windows", "screen", "apps"]);
 
-    let meta: DesktopAppRecord = serde_json::from_slice(
-        &shell
-            .cat("/mnt/desktop/apps/alan-gui/meta.json")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(meta.driver, DesktopAppDriver::NshAgent);
-
     let snap: DesktopSnapshot = serde_json::from_slice(
         &shell
             .cat("/mnt/desktop/apps/alan-gui/snapshot")
@@ -234,8 +292,6 @@ async fn desktop_fileserver_package_and_unix_nsh_agent_bridge_over_framed_ap() {
     assert_eq!(receipt.outcome, DesktopActionOutcome::Completed);
     assert_eq!(receipt.driver, DesktopAppDriver::NshAgent);
 
-    // Unallowlisted app fails closed across framed aP wire (MountFs union walk reports NotFound
-    // while DesktopFs records the explicit allowlist denial in /mnt/desktop/status).
     assert_eq!(
         shell
             .cat("/mnt/desktop/apps/com.example.blocked/meta.json")
@@ -253,7 +309,6 @@ async fn desktop_fileserver_package_and_unix_nsh_agent_bridge_over_framed_ap() {
         "expected allowlist denial diagnostic in status: {after_blocked:?}"
     );
 
-    // Takeover via /mnt/desktop/ctl halts further actuation immediately.
     shell
         .write("/mnt/desktop/ctl", b"takeover e2e halt\n")
         .await

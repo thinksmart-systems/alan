@@ -63,6 +63,22 @@ pub struct DesktopBounds {
     pub height: u32,
 }
 
+impl DesktopBounds {
+    /// Whether `point` falls inside `[x, x + width) x [y, y + height)`.
+    pub fn contains(&self, point: DesktopPoint) -> bool {
+        if self.width == 0 || self.height == 0 {
+            return false;
+        }
+        let px = i64::from(point.x);
+        let py = i64::from(point.y);
+        let left = i64::from(self.x);
+        let top = i64::from(self.y);
+        let right = left.saturating_add(i64::from(self.width));
+        let bottom = top.saturating_add(i64::from(self.height));
+        px >= left && px < right && py >= top && py < bottom
+    }
+}
+
 /// 2D screen coordinate in logical desktop points.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopPoint {
@@ -199,8 +215,6 @@ pub struct DesktopActionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub confirm_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub human_yield_approval_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -250,11 +264,6 @@ impl DesktopActionRequest {
                 return Err(ErrorCode::BadRequest);
             }
         }
-        if let Some(token) = self.confirm_token.as_deref()
-            && (token.trim().is_empty() || token.len() > 512 || token.contains('\0'))
-        {
-            return Err(ErrorCode::BadRequest);
-        }
         if let Some(approval) = self.human_yield_approval_id.as_deref()
             && (approval.trim().is_empty() || approval.len() > 128 || approval.contains('\0'))
         {
@@ -290,6 +299,8 @@ pub enum DesktopYieldKind {
 }
 
 /// Pending human Yield requirement surfaced in `/mnt/desktop/status` and action receipts.
+///
+/// Raw two-phase `confirmToken` values stay strictly server-side and are never serialized here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopYieldRequirement {
     pub yield_id: String,
@@ -300,8 +311,8 @@ pub struct DesktopYieldRequirement {
     pub reason: String,
     pub action_summary: String,
     pub action_fingerprint: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub confirm_token: Option<String>,
+    #[serde(default)]
+    pub confirm_token_required: bool,
     pub created_at: String,
 }
 
@@ -576,7 +587,7 @@ impl TakeoverController {
             return Err(ErrorCode::NoAccess);
         }
         Ok(DesktopCancelSignal {
-            rx,
+            rx: Some(rx),
             start_gen: current.cancel_gen,
         })
     }
@@ -585,28 +596,36 @@ impl TakeoverController {
 /// Per-actuation cancellation signal tied to a [`TakeoverController`] generation.
 #[derive(Clone)]
 pub struct DesktopCancelSignal {
-    rx: watch::Receiver<CancelSnapshot>,
+    rx: Option<watch::Receiver<CancelSnapshot>>,
     start_gen: u64,
 }
 
 impl DesktopCancelSignal {
-    /// Construct an already-inactive detached signal for tests or standalone platform calls.
+    /// Construct a detached signal that never fires (for non-actuation probes).
     pub fn never() -> Self {
-        let (_tx, rx) = watch::channel(CancelSnapshot::default());
-        Self { rx, start_gen: 0 }
+        Self {
+            rx: None,
+            start_gen: 0,
+        }
     }
 
     /// Whether Takeover or cancellation has already fired since this actuation began.
     pub fn is_cancelled(&self) -> bool {
-        let snap = *self.rx.borrow();
+        let Some(rx) = self.rx.as_ref() else {
+            return false;
+        };
+        let snap = *rx.borrow();
         snap.takeover_active || snap.cancel_gen != self.start_gen
     }
 
     /// Resolves immediately as soon as Takeover or explicit cancellation fires.
     pub async fn cancelled(&mut self) {
+        let Some(rx) = self.rx.as_mut() else {
+            std::future::pending::<()>().await;
+            return;
+        };
         let start_gen = self.start_gen;
-        let _ = self
-            .rx
+        let _ = rx
             .wait_for(|snap| snap.takeover_active || snap.cancel_gen != start_gen)
             .await;
     }
