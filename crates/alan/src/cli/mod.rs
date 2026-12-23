@@ -7,6 +7,7 @@ pub(crate) mod connection_setup;
 pub(crate) mod custom_endpoint;
 pub mod dispatch;
 pub mod doctor;
+pub mod fileserver_desktop;
 pub mod fileserver_gdrive;
 pub mod fileserver_github;
 pub mod goal;

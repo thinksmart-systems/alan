@@ -616,12 +616,58 @@ pub fn prepare_fileserver_launch_grant(
         }
     }
 
+    let mut allow_local_unix_sockets = false;
+    if service_id == "desktop" && package_id == "desktop-fileserver" {
+        for key in [
+            "ALAN_DESKTOPFS_ALLOW_APPS",
+            "ALAN_DESKTOPFS_ALLOW_FULL_SCREEN",
+            "ALAN_DESKTOPFS_TAINTED",
+        ] {
+            if let Some(val) = std::env::var(key)
+                .ok()
+                .filter(|v| !v.trim().is_empty() && !v.contains(['\0', '\n', '\r']))
+            {
+                runtime_env.insert(key.to_string(), val);
+            }
+        }
+        if let Some(raw_dirs) = std::env::var("ALAN_DESKTOPFS_NSH_DISCOVERY_DIRS")
+            .ok()
+            .filter(|val| !val.trim().is_empty() && !val.contains(['\0', '\n', '\r']))
+        {
+            let mut canonical_dirs = Vec::new();
+            for (idx, raw) in std::env::split_paths(&raw_dirs).enumerate() {
+                if raw.is_dir() {
+                    let canonical = canonical_or_owned(&raw);
+                    push_dir_mount(
+                        &mut host_mounts,
+                        &format!("/host/desktop-nsh-{idx}"),
+                        &canonical,
+                        ReifiedMountAccess::ReadOnly,
+                        false,
+                    );
+                    canonical_dirs.push(canonical);
+                }
+            }
+            if let Ok(joined) = std::env::join_paths(&canonical_dirs)
+                && let Some(val) = joined.to_str()
+                && !val.is_empty()
+            {
+                allow_local_unix_sockets = true;
+                runtime_env.insert(
+                    "ALAN_DESKTOPFS_NSH_DISCOVERY_DIRS".to_string(),
+                    val.to_string(),
+                );
+            }
+        }
+    }
+
     let allow_host_gh_token =
         package_id == "github-fileserver" && service_id == "github" && allow_network;
 
     FileserverLaunchGrant::new(package_id)
         .with_mount_access(access.into_kernel_access())
         .with_allow_network(allow_network)
+        .with_allow_local_unix_sockets(allow_local_unix_sockets)
         .with_allow_host_gh_token(allow_host_gh_token)
         .with_trust_posture(trust_posture)
         .with_host_mounts(host_mounts)

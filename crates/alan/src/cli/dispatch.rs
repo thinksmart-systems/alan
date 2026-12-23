@@ -7,9 +7,9 @@ use std::path::PathBuf;
 
 pub use super::routing::{AccountAction, PoolAction, RoleAction};
 use super::{
-    about, attach, connection, doctor, fileserver_gdrive, fileserver_github, goal, host,
-    host_serve, login, man, mcp_serve, memory, ns, project, q, remote, reset, routing, rpc,
-    skill_authoring, skills, skills_list, trust, update, workflow,
+    about, attach, connection, doctor, fileserver_desktop, fileserver_gdrive, fileserver_github,
+    goal, host, host_serve, login, man, mcp_serve, memory, ns, project, q, remote, reset, routing,
+    rpc, skill_authoring, skills, skills_list, trust, update, workflow,
 };
 
 /// Top-level `alan` command-line interface.
@@ -157,6 +157,9 @@ pub enum Commands {
     /// Serve the Google Drive aP file server over stdio
     #[command(name = "__fileserver-gdrive", hide = true)]
     FileserverGdrive(fileserver_gdrive::FileserverGdriveArgs),
+    /// Serve the Desktop Accessibility / nsh-agent aP file server over stdio
+    #[command(name = "__fileserver-desktop", hide = true)]
+    FileserverDesktop(fileserver_desktop::FileserverDesktopArgs),
 }
 
 /// Execution mode selected for bare `alan` (without subcommands).
@@ -702,6 +705,7 @@ pub async fn dispatch_subcommand(command: Commands) -> Result<Option<LegacyState
         Commands::McpServe(args) => mcp_serve::run_mcp_serve(args).await?,
         Commands::FileserverGithub(args) => fileserver_github::run(args).await?,
         Commands::FileserverGdrive(args) => fileserver_gdrive::run(args).await?,
+        Commands::FileserverDesktop(args) => fileserver_desktop::run(args).await?,
     }
     Ok(None)
 }

@@ -41,6 +41,7 @@ pub struct FileserverLaunchGrant {
     pub expected_service_id: Option<String>,
     pub mount_access: Access,
     pub allow_network: bool,
+    pub allow_local_unix_sockets: bool,
     pub allow_host_gh_token: bool,
     pub host_mounts: Vec<SandboxHostMount>,
     pub runtime_env: BTreeMap<String, String>,
@@ -55,6 +56,7 @@ impl FileserverLaunchGrant {
             expected_service_id: None,
             mount_access: Access::ReadOnly,
             allow_network: false,
+            allow_local_unix_sockets: false,
             allow_host_gh_token: false,
             host_mounts: Vec::new(),
             runtime_env: BTreeMap::new(),
@@ -71,6 +73,12 @@ impl FileserverLaunchGrant {
     /// Authorize outbound network inside the OS sandbox (only effective if manifest allows it).
     pub fn with_allow_network(mut self, allow_network: bool) -> Self {
         self.allow_network = allow_network;
+        self
+    }
+
+    /// Authorize local AF_UNIX outbound connections (for stdio fileservers talking to local IPC sockets).
+    pub fn with_allow_local_unix_sockets(mut self, allow_local_unix_sockets: bool) -> Self {
+        self.allow_local_unix_sockets = allow_local_unix_sockets;
         self
     }
 
@@ -735,10 +743,11 @@ fn prepare_confined_command(
         .map(|mount| mount.host_path.clone())
         .collect();
     let is_unix_socket = socket_path.is_some();
+    let needs_local_unix = is_unix_socket || grant.allow_local_unix_sockets;
     let sandbox = Sandbox::from_spec(spec.clone())
         .with_trust_posture(grant.trust_posture)
         .with_staged_workspace_roots(package_roots);
-    let mut command = if is_unix_socket && !allow_network {
+    let mut command = if needs_local_unix && !allow_network {
         sandbox.build_confined_unix_socket_program_command(executable, args, runtime_dir)?
     } else {
         sandbox.build_confined_program_command(executable, args, runtime_dir, allow_network)?
