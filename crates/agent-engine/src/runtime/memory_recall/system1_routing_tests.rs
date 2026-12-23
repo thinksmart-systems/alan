@@ -369,8 +369,7 @@ async fn unbound_timeout_error_and_malformed_fail_open_to_bm25() {
     let user_input = [ContentPart::text(
         "How do we configure jemalloc benchmarks?",
     )];
-    let mut cfg = memory_config(&memory_dir, MemoryRoutingMode::Active);
-    cfg.routing_timeout_ms = 120;
+    let cfg = memory_config(&memory_dir, MemoryRoutingMode::Active);
 
     // 1. Unbound /mnt/llm/system1
     let unbound = unbound_system1_connection();
@@ -418,6 +417,8 @@ async fn unbound_timeout_error_and_malformed_fail_open_to_bm25() {
     );
 
     // 2. Timeout exceeding routing_timeout_ms
+    let mut timeout_cfg = cfg.clone();
+    timeout_cfg.routing_timeout_ms = 120;
     let slow_provider = MockRoutingProvider::new(
         CalibrationKind::Calibrated,
         Arc::new(|req| {
@@ -433,7 +434,7 @@ async fn unbound_timeout_error_and_malformed_fail_open_to_bm25() {
     let slow_conn = bound_system1_connection(slow_provider);
     let out_timeout = resolve_turn_recall_bundle(
         RoutedMemoryRecallRequest {
-            memory_config: &cfg,
+            memory_config: &timeout_cfg,
             user_input: Some(&user_input),
             recent_messages: &[],
             project_cwd: None,
