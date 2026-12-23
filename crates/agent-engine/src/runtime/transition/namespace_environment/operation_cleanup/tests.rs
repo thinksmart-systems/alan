@@ -507,11 +507,27 @@ async fn panicked_cleanup_is_reported_as_uncertain() {
     assert!(cleanup.finish().await.is_err());
 }
 
+#[test]
+fn fallback_requires_correlated_terminal_generation() {
+    let mut status = serde_json::json!({
+        "version": 1, "generation": "g1", "status": "error",
+        "progress": { "terminal": true }
+    });
+    assert!(terminal_generation(&status, "g1"));
+    assert!(!terminal_generation(&status, "g2"));
+    status["progress"]["terminal"] = false.into();
+    assert!(!terminal_generation(&status, "g1"));
+    status["progress"]["terminal"] = true.into();
+    status["status"] = "running".into();
+    assert!(!terminal_generation(&status, "g1"));
+    assert!(!terminal_generation(&serde_json::Value::Null, "g1"));
+}
+
 #[tokio::test]
 async fn already_terminal_model_operation_is_confirmed_without_reviving_it() {
     let llmfs = Arc::new(alan_llmfs::LlmFs::new());
     llmfs.register_connection("default", Box::new(alan_llm::MockLlmProvider::new()));
-    let client = NamespaceClient::new(InProcessTransport::new(llmfs));
+    let client = NamespaceClient::new(InProcessTransport::new(llmfs.clone()));
     let id = client
         .clone_via_open("/connections/default/clone")
         .await
@@ -542,6 +558,31 @@ async fn already_terminal_model_operation_is_confirmed_without_reviving_it() {
     .unwrap();
     let cleanup = NamespaceOperationCleanup::default();
     drop(armed(&cleanup, client, format!("{base}/ctl"), b"abort"));
+    cleanup.finish().await.unwrap();
+
+    // A provider failure can race a completed generation. A terminal
+    // status makes an unnecessary, potentially blocking abort avoidable.
+    let server = Arc::new(ControlFs {
+        inner: llmfs,
+        control_fids: Default::default(),
+        held_file: "ctl",
+        hold_read: false,
+        cancel_on_data: None,
+        entered: Notify::new(),
+        release: Notify::new(),
+        walks: AtomicUsize::new(0),
+        fail: false,
+        panic: false,
+    });
+    let client = NamespaceClient::new(InProcessTransport::new(server.clone()));
+    let cleanup = NamespaceOperationCleanup::default();
+    let mut lease = armed(&cleanup, client, format!("{base}/ctl"), b"abort");
+    let failed: Result<()> = Err(anyhow::Error::new(crate::retry::GenerationCause::new(
+        "stream_error:unknown",
+    )));
+    let error = lease.retire_on_error(failed).await.unwrap_err();
+    assert!(crate::retry::is_retryable(&error));
+    assert!(!error.is::<NamespaceOperationUncertainty>());
     cleanup.finish().await.unwrap();
 }
 
@@ -843,4 +884,39 @@ async fn normal_tool_cancellation_retains_pid_and_uncertainty_when_control_ackno
     );
     assert_eq!(server.walks.load(Ordering::SeqCst), walks);
     assert!(environment.operation_cleanup.finish().await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_during_shared_cooldown_never_retires_an_unallocated_generation() {
+    use super::super::generation::start_generation_controlled;
+    let fs = Arc::new(alan_llmfs::LlmFs::new());
+    fs.register_account(
+        "local",
+        None,
+        None,
+        None,
+        None,
+        vec![("m".into(), Box::new(alan_llm::MockLlmProvider::new()))],
+    );
+    fs.record_cooldown(
+        "local",
+        alan_llm::ProviderFailureKind::UpstreamUnavailable,
+        Duration::from_secs(30),
+        "test",
+    );
+    let client = NamespaceClient::new(InProcessTransport::new(fs.clone()));
+    let cleanup = NamespaceOperationCleanup::default();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let base = "/accounts/local/call/m";
+    let request = start_generation_controlled(&client, base, b"{}", &cleanup, 180, &cancel);
+    tokio::pin!(request);
+    tokio::select! {
+        result = &mut request => panic!("expected admission wait: {result:?}"),
+        _ = tokio::time::sleep(Duration::from_secs(1)) => cancel.cancel(),
+    }
+    let error = request.await.unwrap_err();
+    assert!(error.to_string().contains("cancelled"));
+    cleanup.check_admission().unwrap();
+    cleanup.finish().await.unwrap();
+    assert!(fs.active_cooldowns().contains_key("local"));
 }

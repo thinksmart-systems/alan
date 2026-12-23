@@ -449,7 +449,16 @@ impl NamespaceClient {
             self.walk_to(path).await.context(CloneNotOpened)?,
         );
         let read = async {
-            self.open(fid.fid(), OpenMode::ReadWrite).await?;
+            // A dial-time rejection never allocated an operation. Preserve
+            // uncertainty for lost replies and for any error after open.
+            if let Err(error) = self.open(fid.fid(), OpenMode::ReadWrite).await {
+                return Err(match error.downcast_ref::<ErrorCode>() {
+                    Some(ErrorCode::NoAccess | ErrorCode::RateLimited) => {
+                        error.context(CloneNotOpened)
+                    }
+                    _ => error,
+                });
+            }
             let id = String::from_utf8(self.read_at(fid.fid(), 0, 128).await?)
                 .with_context(|| format!("{path} returned non-utf8 id"))?;
             *retained = Some(id);

@@ -957,3 +957,31 @@ async fn fallback_rechecks_candidate_health_after_the_first_attempt() {
         ["control", "cooldown"]
     );
 }
+
+#[tokio::test]
+async fn meter_wait_hint_requires_a_temporary_block_without_live_fallback() {
+    use alan_llm::ProviderFailureKind::{AuthFailed, UpstreamUnavailable};
+    let fs = pool_fs(ok_provider(), ok_provider(), false);
+    let account = ["accounts", "acc1", "call", "m1", "meter"];
+    let pool = ["pools", "coding", "meter"];
+    let delay = Duration::from_secs(30);
+    fs.record_cooldown("acc1", UpstreamUnavailable, delay, "test");
+    let direct = read_status(&fs, &account, Fid::new(1)).await;
+    assert!(
+        direct["retry_after_secs"]
+            .as_u64()
+            .is_some_and(|s| (1..=31).contains(&s))
+    );
+    let ready = read_status(&fs, &pool, Fid::new(2)).await;
+    assert!(ready["retry_after_secs"].is_null());
+    fs.record_cooldown("acc2", AuthFailed, delay, "test");
+    let blocked = read_status(&fs, &pool, Fid::new(3)).await;
+    assert!(blocked["retry_after_secs"].as_u64().is_some());
+    let auth = read_status(
+        &fs,
+        &["accounts", "acc2", "call", "m1", "meter"],
+        Fid::new(4),
+    )
+    .await;
+    assert!(auth["retry_after_secs"].is_null());
+}

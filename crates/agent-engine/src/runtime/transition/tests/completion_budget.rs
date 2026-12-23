@@ -163,10 +163,10 @@ pub(super) async fn held_descendant(
 }
 
 #[tokio::test]
-async fn answer_fallback_and_cancel_completion_waits_for_descendant_cleanup() {
+async fn answer_empty_response_and_cancel_completion_waits_for_descendant_cleanup() {
     for (name, answer, interrupt) in [
         ("answer", "parent completed", false),
-        ("fallback", "", false),
+        ("empty", "", false),
         ("cancel", "unused", true),
     ] {
         let mut state = runtime_state_with_provider(DelayedMockProvider::new(
@@ -213,10 +213,20 @@ async fn answer_fallback_and_cancel_completion_waits_for_descendant_cleanup() {
         })
         .await
         .unwrap();
-        result.unwrap();
+        if answer.is_empty() {
+            assert!(result.unwrap_err().to_string().contains("empty response"));
+        } else {
+            result.unwrap();
+        }
         assert!(child.await.unwrap().is_err());
         assert_eq!(early, 0, "{name}: completion preceded child cleanup");
-        assert_eq!(completions.load(Ordering::SeqCst), 1, "{name}");
+        // An exhausted empty response ends in a failed input. Descendant
+        // cleanup must still finish, without a successful completion event.
+        assert_eq!(
+            completions.load(Ordering::SeqCst),
+            usize::from(!answer.is_empty()),
+            "{name}"
+        );
         let snapshot = budget.snapshot().await;
         assert!(!snapshot.descendants_active);
         assert_eq!(

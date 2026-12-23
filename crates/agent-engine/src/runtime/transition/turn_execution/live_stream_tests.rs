@@ -25,7 +25,7 @@ async fn test_agent_files() -> (NamespaceAgentFiles, Shell) {
 #[tokio::test]
 async fn short_text_deltas_stream_to_io_output_immediately() {
     let (files, shell) = test_agent_files().await;
-    let stream = LiveTurnStream::new(files, true);
+    let stream = LiveTurnStream::new(files, true, 8192);
 
     let mut p1 = stream.plan_event(Event::TextDelta {
         chunk: "Hello ".to_string(),
@@ -56,7 +56,7 @@ async fn short_text_deltas_stream_to_io_output_immediately() {
 #[tokio::test]
 async fn thinking_deltas_publish_streaming_then_complete_on_first_text() {
     let (files, shell) = test_agent_files().await;
-    let stream = LiveTurnStream::new(files, true);
+    let stream = LiveTurnStream::new(files, true, 8192);
 
     let mut p1 = stream.plan_event(Event::ThinkingDelta {
         chunk: "Checking files".to_string(),
@@ -113,7 +113,7 @@ async fn thinking_deltas_publish_streaming_then_complete_on_first_text() {
 #[tokio::test]
 async fn structured_draft_waits_for_validation_even_when_long() {
     let (files, shell) = test_agent_files().await;
-    let stream = LiveTurnStream::new(files, false);
+    let stream = LiveTurnStream::new(files, false, 8192);
     let mut plan = stream.plan_event(Event::TextDelta {
         chunk: "invalid".repeat(100),
         is_final: false,

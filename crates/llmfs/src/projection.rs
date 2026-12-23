@@ -270,15 +270,56 @@ fn callable_capabilities_doc(shared: &Shared, callable: &Callable) -> Result<Str
     })))
 }
 
+// A role mount exposes only the callable. Return a duration, never the
+// account's identity, diagnostics or credentials, to the waiting Process.
+fn temporary_cooldown(shared: &Shared, account: &str) -> Option<u64> {
+    if !shared.account(account)?.enabled() {
+        return None;
+    }
+    let entry = shared.cooldowns.active(account)?;
+    match entry.kind {
+        alan_llm::ProviderFailureKind::RateLimited
+        | alan_llm::ProviderFailureKind::UpstreamUnavailable => Some(
+            entry
+                .remaining_secs(std::time::Instant::now())
+                .saturating_add(1),
+        ),
+        _ => None,
+    }
+}
+
 fn callable_meter_doc(shared: &Shared, callable: &Callable) -> Result<String, ErrorCode> {
     if let Some(connection) = single_connection(shared, callable) {
-        return Ok(connection.meter_doc(&callable.display_name()));
+        let delay = callable
+            .account()
+            .and_then(|account| temporary_cooldown(shared, account));
+        return Ok(connection.meter_doc(&callable.display_name(), delay));
     }
     let Callable::Pool(name) = callable else {
         return Err(ErrorCode::NotFound);
     };
     let pool = shared.pool(name).ok_or(ErrorCode::NotFound)?;
     let (_, ordered) = crate::generation::pool_exec::order_pool(&pool, shared, false);
+    let rules = pool.rules();
+    let delay = if ordered.is_empty() {
+        rules
+            .candidates
+            .iter()
+            .filter(|candidate| {
+                rules.allow_cross_model_fallback
+                    || Some(candidate.model.as_str()) == rules.primary_model()
+            })
+            .filter(|candidate| {
+                shared
+                    .account(&candidate.account)
+                    .and_then(|account| account.call(&candidate.model))
+                    .is_some_and(|connection| connection.generation_supported)
+            })
+            .filter_map(|candidate| temporary_cooldown(shared, &candidate.account))
+            .min()
+    } else {
+        None
+    };
     let candidates: Vec<serde_json::Value> = ordered
         .eligible
         .iter()
@@ -294,6 +335,7 @@ fn callable_meter_doc(shared: &Shared, callable: &Callable) -> Result<String, Er
         "connection": callable.display_name(),
         "pool": pool.name,
         "candidates": candidates,
+        "retry_after_secs": delay,
         "meter": pool.meter.snapshot(),
     })))
 }

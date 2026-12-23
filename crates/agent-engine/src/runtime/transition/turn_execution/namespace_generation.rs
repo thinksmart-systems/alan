@@ -58,6 +58,10 @@ impl NamespaceTurnGeneration {
     ///
     /// A transient failure is retried only while nothing has reached `io/output`: streamed text
     /// cannot be retracted, so a failure after output started is reported instead.
+    ///
+    /// An upstream success that carries neither body text nor tool calls is not a completion
+    /// either. Normal stops are retried under the same attempt budget and backoff, and reported once that
+    /// budget is exhausted.
     pub(super) async fn generate<E, F>(
         &self,
         generation: &NamespaceGeneration,
@@ -90,6 +94,7 @@ impl NamespaceTurnGeneration {
                     }
                 }
             };
+            let started = std::time::Instant::now();
             let result = generation
                 .generate_with_text_events_controlled(
                     &attempt_request,
@@ -99,24 +104,51 @@ impl NamespaceTurnGeneration {
                 )
                 .await;
 
-            match result {
-                Ok((response, _saw_text_events)) => return Ok(response),
-                Err(error) => {
-                    if live.text_visible()
-                        || !crate::retry::is_retryable(&error)
-                        || attempt >= max_retries
-                    {
-                        return Err(error);
+            // An upstream success with neither body text nor tool calls is not a completion. It
+            // is retried under the same budget and backoff as a transient failure, but never once
+            // text has reached `io/output` or the turn was cancelled.
+            let (error, retryable) = match result {
+                Ok((response, _saw_text_events)) => {
+                    live.record_generation(
+                        response.usage.as_ref(),
+                        started.elapsed().as_millis() as u64,
+                    )
+                    .await;
+                    if !is_empty_completion(&response) {
+                        return Ok(response);
                     }
-                    last_error = Some(error);
-                    live.apply(live.plan_retry()).await;
-                    generation.wait_before_retry(attempt + 1, cancel).await?;
+                    (
+                        anyhow::anyhow!(
+                            "LLM returned an empty response with no body text and no tool calls"
+                        ),
+                        matches!(
+                            response.finish_reason.as_deref(),
+                            None | Some("stop" | "STOP" | "end_turn" | "completed")
+                        ),
+                    )
                 }
+                Err(error) => {
+                    let retryable = crate::retry::is_retryable(&error);
+                    (error, retryable)
+                }
+            };
+
+            if live.text_visible() || !retryable || attempt >= max_retries {
+                return Err(error);
             }
+            last_error = Some(error);
+            live.apply(live.plan_retry()).await;
+            generation.wait_before_retry(attempt + 1, cancel).await?;
         }
 
         Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Max retries exceeded")))
     }
+}
+
+/// Whether an upstream success carries no user-visible body at all: blank body text and no tool
+/// calls. Reasoning-only output counts as empty, because nothing can be delivered from it.
+fn is_empty_completion(response: &crate::llm::GenerationResponse) -> bool {
+    response.content.trim().is_empty() && response.tool_calls.is_empty()
 }
 
 fn neutralize_namespace_capabilities(

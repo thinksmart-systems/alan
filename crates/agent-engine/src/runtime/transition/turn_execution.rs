@@ -590,7 +590,11 @@ where
             debug!("Streaming mode requested; generation uses request/response file semantics");
         }
         let llm_request_timeout_secs = state.runtime_config.llm_request_timeout_secs;
-        let live = LiveTurnStream::new(agent_files.clone(), active_response_schema.is_none());
+        let live = LiveTurnStream::new(
+            agent_files.clone(),
+            active_response_schema.is_none(),
+            u64::from(context_window_tokens),
+        );
         let request_start = Instant::now();
         let response = match Box::pin(generation.generate(
             &llm_generation,
@@ -640,13 +644,8 @@ where
                 return Err(anyhow::anyhow!(message));
             }
         };
-        let generation_ms = request_start.elapsed().as_millis() as u64;
         live.check()?;
 
-        agent_files.observe(crate::runtime::metrics::Observation::generation(
-            response.usage.as_ref(),
-            u64::from(context_window_tokens),
-        ));
         if let Some(usage) = response.usage {
             if let Ok(prompt_tokens) = usize::try_from(usage.prompt_tokens) {
                 state.machine.record_prompt_budget_anchor(
@@ -667,13 +666,6 @@ where
                 reasoning_tokens = ?usage.reasoning_tokens,
                 "LLM usage"
             );
-            usage_surface::record(
-                &agent_files,
-                &usage,
-                u64::from(context_window_tokens),
-                generation_ms,
-            )
-            .await;
         }
         crate::runtime::task_budget::publish_state(state).await;
 
@@ -812,62 +804,6 @@ where
                 }
             }
             continue;
-        }
-
-        if response.content.is_empty() {
-            let fallback_text = "I apologize, but I couldn't generate a response.";
-            // Persist fallback output (and any reasoning metadata) to tape so
-            // subsequent turns can reference what the assistant actually emitted.
-            state.machine.add_assistant_message_with_reasoning(
-                fallback_text,
-                response.thinking.as_deref(),
-                response.thinking_signature.as_deref(),
-                &response.redacted_thinking,
-            );
-            agent_files
-                .write_assistant_output(fallback_text)
-                .await
-                .context("write namespace fallback assistant output")?;
-            writer
-                .append_record(
-                    "assistant",
-                    fallback_text,
-                    state.machine.current_submission_id(),
-                    state.machine.related_submission_ids(),
-                )
-                .await
-                .context("write namespace fallback turn tape state")?;
-            let memory_runtime = turn_memory_runtime(state);
-            finalize_turn_memory_best_effort(
-                memory_runtime,
-                FinalizeTurnMemoryRequest {
-                    surfaces_refreshed: false,
-                    surfaces_context: "fallback-turn-completed",
-                    promotion_context: "after fallback turn",
-                },
-            )
-            .await;
-            emit(Event::TextDelta {
-                chunk: fallback_text.to_string(),
-                is_final: true,
-            })
-            .await;
-            if check_turn_cancelled(
-                &mut state.machine,
-                &agent_files,
-                &host_mount_requests,
-                emit,
-                cancel,
-            )
-            .await?
-            {
-                return Ok(TurnExecutionOutcome::Finished);
-            }
-            emit(Event::TurnCompleted {
-                summary: Some("Turn completed with empty response fallback".to_string()),
-            })
-            .await;
-            return Ok(TurnExecutionOutcome::Finished);
         }
 
         let memory_runtime = turn_memory_runtime(state);

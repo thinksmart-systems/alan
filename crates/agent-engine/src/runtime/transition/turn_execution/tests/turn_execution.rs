@@ -64,97 +64,122 @@ async fn test_run_turn_quotes_tool_and_network_limitations_verbatim() {
     );
 }
 
-#[tokio::test]
-async fn test_run_turn_empty_response_fallback() {
-    // Provider returns empty content
-    let mut state = create_test_state_with_provider(ContentMockProvider::new(""));
-    let cancel = CancellationToken::new();
+pub(super) fn scripted_reply(text: &str) -> GenerationResponse {
+    GenerationResponse {
+        content: text.into(),
+        thinking: Some("internal reasoning".into()),
+        thinking_signature: None,
+        redacted_thinking: Vec::new(),
+        tool_calls: vec![],
+        usage: None,
+        finish_reason: Some("stop".into()),
+        warnings: Vec::new(),
+        provider_response_id: None,
+        provider_response_status: None,
+    }
+}
 
-    let mut events = vec![];
-    let mut emit = |event: Event| {
-        events.push(event);
-        async {}
-    };
-
-    let result = run_turn_with_cancel(
-        &mut state,
-        TurnRunKind::NewTurn,
-        Some(vec![ContentPart::text("Test input")]),
-        &mut emit,
-        &cancel,
-        None,
-    )
-    .await;
-
-    assert!(result.is_ok());
-
-    // Check for empty response fallback
-    let has_fallback = events.iter().any(|e| {
-        matches!(e, Event::TurnCompleted { summary } if summary.as_deref() == Some("Turn completed with empty response fallback"))
-    });
-    assert!(has_fallback, "Expected empty response fallback");
-
-    let assistant_messages: Vec<_> = state
-        .machine
-        .messages()
-        .iter()
-        .filter(|m| matches!(m, crate::agent_machine::Message::Assistant { .. }))
-        .collect();
-    assert_eq!(
-        assistant_messages.len(),
-        1,
-        "Expected fallback assistant message"
-    );
-    assert_eq!(
-        assistant_messages[0].non_thinking_text_content(),
-        "I apologize, but I couldn't generate a response."
-    );
+fn metered_reply(text: &str, reason: &str) -> GenerationResponse {
+    GenerationResponse {
+        finish_reason: Some(reason.to_owned()),
+        usage: Some(alan_llm::TokenUsage {
+            prompt_tokens: 7,
+            completion_tokens: 2,
+            total_tokens: 9,
+            cost_usd: Some(0.125),
+            ..Default::default()
+        }),
+        ..scripted_reply(text)
+    }
 }
 
 #[tokio::test]
-async fn test_run_turn_empty_content_with_thinking_persists_reasoning() {
-    let mut state = create_test_state_with_provider(
-        ContentMockProvider::new("").with_thinking("internal reasoning"),
+async fn test_run_turn_empty_response_recovers_once() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let provider = SequenceMockProvider::new(
+        vec![
+            metered_reply("", "STOP"),
+            metered_reply("Delivered", "stop"),
+        ],
+        calls.clone(),
     );
-    let cancel = CancellationToken::new();
-
-    let mut events = vec![];
-    let mut emit = |event: Event| {
-        events.push(event);
-        async {}
-    };
-
+    let mut state = create_test_state_with_provider(provider);
+    let mut events = Vec::new();
     let result = run_turn_with_cancel(
         &mut state,
         TurnRunKind::NewTurn,
         Some(vec![ContentPart::text("Test input")]),
-        &mut emit,
-        &cancel,
+        &mut |event| {
+            events.push(event);
+            async {}
+        },
+        &CancellationToken::new(),
         None,
     )
     .await;
-
-    assert!(result.is_ok());
-    assert!(matches!(result.unwrap(), TurnExecutionOutcome::Finished));
-
-    let assistant_messages: Vec<_> = state
+    assert!(result.is_ok(), "{:?}", result.err());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::TurnCompleted { .. }))
+            .count(),
+        1
+    );
+    let replies: Vec<_> = state
         .machine
         .messages()
         .iter()
         .filter(|m| matches!(m, crate::agent_machine::Message::Assistant { .. }))
+        .map(|m| m.non_thinking_text_content())
         .collect();
-    assert_eq!(
-        assistant_messages.len(),
-        1,
-        "Expected a single assistant message"
+    assert_eq!(replies, ["Delivered"]);
+    let usage = state.agent_files().read_ui_usage_snapshot().await.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (14, 4));
+    assert_eq!(usage.session_cost_usd, Some(0.25));
+    assert_eq!(usage.context_tokens, 7);
+}
+
+#[tokio::test]
+async fn test_run_turn_empty_response_exhaustion_never_fabricates_delivery() {
+    let attempts = u64::from(crate::retry::DEFAULT_MAX_RETRIES) + 1;
+    let mut state = create_test_state_with_provider(SequenceMockProvider::new(
+        (0..attempts).map(|_| metered_reply("", "stop")).collect(),
+        Arc::new(AtomicUsize::new(0)),
+    ));
+    let mut events = Vec::new();
+    let result = run_turn_with_cancel(
+        &mut state,
+        TurnRunKind::NewTurn,
+        Some(vec![ContentPart::text("Test input")]),
+        &mut |event| {
+            events.push(event);
+            async {}
+        },
+        &CancellationToken::new(),
+        None,
+    )
+    .await;
+    let usage = state.agent_files().read_ui_usage_snapshot().await.unwrap();
+    assert_eq!(usage.input_tokens, 7 * attempts);
+    assert_eq!(usage.session_output_tokens, 2 * attempts);
+    assert_eq!(usage.cost_usd, Some(0.125 * attempts as f64));
+    assert!(
+        result
+            .err()
+            .is_some_and(|e| e.to_string().contains("empty response"))
     );
-    assert_eq!(
-        assistant_messages[0].thinking_content().as_deref(),
-        Some("internal reasoning")
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::TurnCompleted { .. }))
     );
-    assert_eq!(
-        assistant_messages[0].non_thinking_text_content(),
-        "I apologize, but I couldn't generate a response."
+    assert!(
+        !state
+            .machine
+            .messages()
+            .iter()
+            .any(|m| matches!(m, crate::agent_machine::Message::Assistant { .. }))
     );
 }
 
@@ -424,17 +449,23 @@ async fn test_run_turn_with_cancel() {
 
 #[tokio::test]
 async fn test_run_turn_with_update_plan_tool() {
-    let mut state = create_test_state_with_provider(ToolCallMockProvider::new(
-        vec![ToolCall {
-            id: Some("call_1".to_string()),
-            name: "update_plan".to_string(),
-            arguments: json!({
-                "explanation": "Test plan",
-                "items": [{"id": "1", "content": "Step 1", "status": "in_progress"}]
-            }),
-        }],
-        "", // No content, just tool call
+    // A tool-only generation is valid. A blank subsequent stop must
+    // retry generation without replaying the accepted plan update.
+    let mut tool = scripted_reply("");
+    tool.tool_calls = vec![ToolCall {
+        id: Some("call_1".to_string()),
+        name: "update_plan".to_string(),
+        arguments: json!({
+            "explanation": "Test plan",
+            "items": [{"id": "1", "content": "Step 1", "status": "in_progress"}]
+        }),
+    }];
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut state = create_test_state_with_provider(SequenceMockProvider::new(
+        vec![tool, scripted_reply(""), scripted_reply("Plan updated")],
+        calls.clone(),
     ));
+    state.core_config.memory.enabled = false;
     let cancel = CancellationToken::new();
 
     let mut events = vec![];
@@ -454,6 +485,7 @@ async fn test_run_turn_with_update_plan_tool() {
     .await;
 
     assert!(result.is_ok());
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
 
     assert_eq!(
         events
