@@ -24,7 +24,8 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use super::transport::{RemoteAttachedNamespace, read_stream_header};
+use super::read_stream_header;
+use super::transport::RemoteAttachedNamespace;
 
 /// Client-side handle to an active `/mnt/term/<name>` reverse export stream.
 ///

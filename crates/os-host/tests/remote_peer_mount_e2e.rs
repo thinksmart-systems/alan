@@ -98,6 +98,15 @@ async fn directional_peer_mount_reads_remote_tree_without_exposing_local_host() 
         .issue_remote_pair_token(60, Some("studio-b".to_string()))
         .await
         .expect("issue pairing token on Peer B");
+    assert!(
+        !token.direct_addrs.is_empty()
+            && token
+                .direct_addrs
+                .iter()
+                .all(|raw| raw.starts_with("127.0.0.1:")),
+        "IrohRelayConfig::Disabled must bind strictly to 127.0.0.1 (got {:?})",
+        token.direct_addrs
+    );
     IrohRemoteClient::pair_with_token(
         &peer_a_store,
         &token,

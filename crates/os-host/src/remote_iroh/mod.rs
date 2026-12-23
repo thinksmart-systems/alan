@@ -11,8 +11,25 @@ pub mod store;
 pub mod transport;
 pub mod wake;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use iroh::{RelayMode, RelayUrl};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
+const MAX_STREAM_HEADER_BYTES: usize = 512;
+
+pub(super) async fn read_stream_header<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+) -> Result<String> {
+    let mut line = String::new();
+    let mut limited = reader.take(MAX_STREAM_HEADER_BYTES as u64);
+    let read = limited
+        .read_line(&mut line)
+        .await
+        .context("read stream header line")?;
+    ensure!(read > 0, "remote stream closed before header");
+    ensure!(line.ends_with('\n'), "stream header exceeded max length");
+    Ok(line.trim().to_string())
+}
 
 /// ALPN for raw `aP` remote attachment streams over Iroh QUIC.
 pub const ALPN_AP_V1: &[u8] = b"alan/ap/1";
