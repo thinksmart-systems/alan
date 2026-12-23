@@ -82,16 +82,19 @@ pub(crate) fn resolve_candidates(
     shared: &Shared,
     account: Option<&str>,
     kind: OperationKind,
-) -> Vec<ResolvedCandidate> {
+) -> (Vec<ResolvedCandidate>, Option<FallbackEvidence>) {
     match target {
-        Target::Connection(connection) => vec![ResolvedCandidate {
-            candidate: Candidate::new(
-                account.unwrap_or_default(),
-                connection.model.clone().unwrap_or_default(),
-            ),
-            connection: connection.clone(),
-        }],
-        Target::Pool(pool) => pool_candidates(pool, shared, kind).unwrap_or_default(),
+        Target::Connection(connection) => (
+            vec![ResolvedCandidate {
+                candidate: Candidate::new(
+                    account.unwrap_or_default(),
+                    connection.model.clone().unwrap_or_default(),
+                ),
+                connection: connection.clone(),
+            }],
+            None,
+        ),
+        Target::Pool(pool) => pool_candidates_with_fallback(pool, shared, kind).unwrap_or_default(),
     }
 }
 
@@ -100,10 +103,36 @@ pub(crate) fn pool_candidates(
     shared: &Shared,
     kind: OperationKind,
 ) -> Result<Vec<ResolvedCandidate>, ErrorCode> {
+    pool_candidates_with_fallback(pool, shared, kind).map(|(candidates, _)| candidates)
+}
+
+fn pool_candidates_with_fallback(
+    pool: &crate::pools::Pool,
+    shared: &Shared,
+    kind: OperationKind,
+) -> Result<(Vec<ResolvedCandidate>, Option<FallbackEvidence>), ErrorCode> {
     let (_, ordered) = order_pool(pool, shared, kind == OperationKind::Decision);
     if ordered.is_empty() {
         return Err(ErrorCode::NoAccess);
     }
+    let primary_exclusion = pool.rules().candidates.first().and_then(|primary| {
+        if shared
+            .affinity
+            .pin_of(&pool.name)
+            .is_some_and(|pin| pin != primary.account)
+        {
+            return None;
+        }
+        ordered
+            .excluded
+            .iter()
+            .find(|(c, reason)| c == primary && matches!(reason.as_str(), "cooldown" | "disabled"))
+            .map(|(_, reason)| FallbackEvidence {
+                from_account: primary.account.clone(),
+                from_model: primary.model.clone(),
+                reason: reason.clone(),
+            })
+    });
     let candidates: Vec<_> = ordered
         .eligible
         .into_iter()
@@ -118,11 +147,11 @@ pub(crate) fn pool_candidates(
     if candidates.is_empty() {
         return Err(ErrorCode::Unsupported);
     }
-    Ok(candidates)
+    Ok((candidates, primary_exclusion))
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct FallbackEvidence {
+pub(crate) struct FallbackEvidence {
     pub from_account: String,
     pub from_model: String,
     pub reason: String,
@@ -131,10 +160,19 @@ pub(super) struct FallbackEvidence {
 #[derive(Default)]
 pub(super) struct Attempts {
     current: Option<Candidate>,
+    initial_fallback: Option<FallbackEvidence>,
     first_failure: Option<FallbackEvidence>,
 }
 
 impl Attempts {
+    pub(super) fn with_initial_fallback(initial_fallback: Option<FallbackEvidence>) -> Self {
+        Self {
+            current: None,
+            initial_fallback,
+            first_failure: None,
+        }
+    }
+
     pub(super) fn started(&self) -> bool {
         self.current.is_some()
     }
@@ -151,49 +189,17 @@ impl Attempts {
         });
     }
 
-    /// Honest fallback provenance: only recorded when an earlier candidate failed
-    /// pre-stream or the pool's primary candidate was excluded (cooling/disabled).
-    pub(super) fn fallback_for(
-        &self,
-        operation: &Generation,
-        served: &Candidate,
-    ) -> Option<FallbackEvidence> {
-        if let Some(fb) = &self.first_failure
-            && (fb.from_account != served.account || fb.from_model != served.model)
-        {
-            return Some(fb.clone());
-        }
-        let Target::Pool(pool) = operation.target() else {
-            return None;
+    /// Honest fallback provenance: recorded from either a live pre-stream failure
+    /// or the primary candidate exclusion captured at candidate-resolution time.
+    pub(super) fn fallback_for(&self, served: &Candidate) -> Option<FallbackEvidence> {
+        let different = |fb: &&FallbackEvidence| {
+            fb.from_account != served.account || fb.from_model != served.model
         };
-        let rules = pool.rules();
-        let primary = rules.candidates.first()?;
-        if primary == served {
-            return None;
-        }
-        let shared = operation.shared();
-        if shared
-            .affinity
-            .pin_of(&pool.name)
-            .is_some_and(|pin| pin != primary.account)
-        {
-            return None;
-        }
-        let reason = if shared.cooldowns.is_cooling(&primary.account) {
-            "cooldown"
-        } else if shared
-            .account(&primary.account)
-            .is_none_or(|account| !account.enabled() || account.call(&primary.model).is_none())
-        {
-            "disabled"
-        } else {
-            return None;
-        };
-        Some(FallbackEvidence {
-            from_account: primary.account.clone(),
-            from_model: primary.model.clone(),
-            reason: reason.to_string(),
-        })
+        self.first_failure
+            .as_ref()
+            .filter(different)
+            .or_else(|| self.initial_fallback.as_ref().filter(different))
+            .cloned()
     }
 
     pub(super) fn start(&mut self, operation: &Generation, resolved: &ResolvedCandidate) {

@@ -127,8 +127,9 @@ pub(super) async fn stream_pool(
 ) -> Result<(), ErrorCode> {
     let target = Target::Pool(pool);
     let shared = generation.shared();
-    let candidates = resolve_candidates(&target, shared, None, generation.kind());
-    let mut attempts = Attempts::default();
+    let (candidates, initial_fallback) =
+        resolve_candidates(&target, shared, None, generation.kind());
+    let mut attempts = Attempts::with_initial_fallback(initial_fallback);
     let mut claimed = false;
     for resolved in candidates {
         if !resolved.is_live(&generation) {
@@ -165,7 +166,7 @@ pub(super) async fn stream_pool(
             StartOutcome::Started { rx, first } => {
                 let _guard = generation.finalize.lock().await;
                 if !generation.is_terminal() {
-                    let fallback = attempts.fallback_for(&generation, &resolved.candidate);
+                    let fallback = attempts.fallback_for(&resolved.candidate);
                     resolved.select(&generation, None, None, fallback);
                     spawn_drain(rx, first.map(|chunk| *chunk), generation.clone());
                 }
@@ -450,5 +451,60 @@ mod tests {
         assert_eq!(doc["provenance"]["fallback_from_account"], "primary");
         assert_eq!(doc["provenance"]["fallback_from_model"], "m1");
         assert_eq!(doc["provenance"]["fallback_reason"], "rate_limited");
+    }
+
+    #[test]
+    fn fallback_exclusion_captured_at_resolution_survives_cooldown_expiry() {
+        let fs = crate::LlmFs::new();
+        fs.register_account(
+            "primary",
+            None,
+            None,
+            None,
+            None,
+            vec![("m1".into(), Box::new(MockLlmProvider::new()))],
+        );
+        fs.register_account(
+            "backup",
+            None,
+            None,
+            None,
+            None,
+            vec![("m2".into(), Box::new(MockLlmProvider::new()))],
+        );
+        fs.register_pool(
+            "s1",
+            PoolRules::new(
+                PoolStrategy::Ordered,
+                vec![
+                    Candidate::new("primary", "m1"),
+                    Candidate::new("backup", "m2"),
+                ],
+            )
+            .with_cross_model_fallback(true),
+        );
+        fs.shared.cooldowns.record(
+            "primary",
+            alan_llm::ProviderFailureKind::RateLimited,
+            std::time::Duration::from_secs(60),
+            "429",
+        );
+        let pool = fs.shared.pool("s1").unwrap();
+        let (candidates, initial_fallback) = resolve_candidates(
+            &Target::Pool(pool),
+            &fs.shared,
+            None,
+            crate::connection::OperationKind::Generation,
+        );
+        assert_eq!(candidates.len(), 1);
+        // Simulate cooldown expiring while the backup candidate is in flight.
+        fs.shared.cooldowns.clear("primary");
+        let attempts = Attempts::with_initial_fallback(initial_fallback);
+        let fb = attempts
+            .fallback_for(&candidates[0].candidate)
+            .expect("captured cooldown exclusion must survive cooldown expiry");
+        assert_eq!(fb.from_account, "primary");
+        assert_eq!(fb.from_model, "m1");
+        assert_eq!(fb.reason, "cooldown");
     }
 }

@@ -167,7 +167,7 @@ pub(super) async fn commit(buf: Vec<u8>, operation: Arc<Generation>) -> Result<(
         .account
         .clone()
         .unwrap_or_else(|| operation.display_name());
-    let candidates = resolve_candidates(
+    let (candidates, initial_fallback) = resolve_candidates(
         operation.target(),
         operation.shared(),
         Some(&account),
@@ -175,7 +175,7 @@ pub(super) async fn commit(buf: Vec<u8>, operation: Arc<Generation>) -> Result<(
     );
     let expires = tokio::time::Instant::now() + deadline;
     tokio::spawn(async move {
-        let mut attempts = Attempts::default();
+        let mut attempts = Attempts::with_initial_fallback(initial_fallback);
         for resolved in candidates {
             if !resolved.is_live(&operation) {
                 continue;
@@ -231,7 +231,7 @@ pub(super) async fn commit(buf: Vec<u8>, operation: Arc<Generation>) -> Result<(
                     return;
                 }
             };
-            let fallback = attempts.fallback_for(&operation, &resolved.candidate);
+            let fallback = attempts.fallback_for(&resolved.candidate);
             publish_result(&operation, &request, response, &resolved, fallback).await;
             return;
         }
