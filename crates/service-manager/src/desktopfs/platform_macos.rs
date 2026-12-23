@@ -253,6 +253,7 @@ function run(argv) {
     const cfArr = $.CGWindowListCopyWindowInfo(1 | 16, 0);
     const rawWins = cfArr ? (ObjC.deepUnwrap(ObjC.castRefToObject(cfArr)) || []) : [];
     let topmostPid = null;
+    let topmostWindowId = null;
     for (const w of rawWins) {
       if (Number(w.kCGWindowLayer || 0) < 0) continue;
       if (w.kCGWindowIsOnscreen === false) continue;
@@ -269,12 +270,18 @@ function run(argv) {
         req.point.y < y + height
       ) {
         topmostPid = Number(w.kCGWindowOwnerPID || 0);
+        topmostWindowId = Number(w.kCGWindowNumber || 0);
         break;
       }
     }
     if (topmostPid !== req.pid) {
       throw new Error(
         'coordinate click blocked: topmost onscreen window at point belongs to another process'
+      );
+    }
+    if (req.window_id !== null && req.window_id !== undefined && topmostWindowId !== Number(req.window_id)) {
+      throw new Error(
+        'coordinate click blocked: topmost onscreen window does not match requested window_id'
       );
     }
     se.click({ at: [req.point.x, req.point.y] });
@@ -587,12 +594,25 @@ impl DesktopPlatform for MacOsDesktopPlatform {
                 format!("application `{}` has no active PID", app.id),
             )
         })?;
+        // JXA `type_text` / `focus` / ref-based actions cannot enforce a CoreGraphics `window_id`
+        // directly; reject non-coordinate requests naming `window_id` fail-closed instead of
+        // silently dispatching input to whichever window happens to be frontmost.
+        if request.window_id.is_some() && request.point.is_none() {
+            return Err(DesktopBackendError::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "macOS Accessibility action `{}` cannot enforce window_id without coordinates; omit window_id after focusing the desired window or use an nsh-agent/0.3 bridge",
+                    request.action
+                ),
+            ));
+        }
         let arg = json!({
             "pid": pid,
             "action": request.action,
             "text": request.text,
             "point": request.point,
             "target_ref": request.target_ref,
+            "window_id": request.window_id,
         })
         .to_string();
         let raw = self.run_jxa(JXA_AX_ACT, Some(&arg), cancel).await?;
@@ -656,5 +676,40 @@ mod tests {
         assert!(JXA_AX_ACT.contains("AXRaise"));
         assert!(JXA_AX_ACT.contains("CGWindowListCopyWindowInfo"));
         assert!(JXA_AX_ACT.contains("kCGWindowOwnerPID"));
+        assert!(JXA_AX_ACT.contains("kCGWindowNumber"));
+    }
+
+    #[tokio::test]
+    async fn macos_accessibility_rejects_window_targeted_text_input_fail_closed() {
+        let platform = MacOsDesktopPlatform::new();
+        let app = DesktopAppRecord {
+            id: "com.apple.TextEdit".to_string(),
+            bundle_id: Some("com.apple.TextEdit".to_string()),
+            display_name: "TextEdit".to_string(),
+            pid: Some(4242),
+            driver: DesktopAppDriver::Accessibility,
+            nsh_protocol: None,
+            allowlisted: true,
+            sensitive_surface: None,
+            active_window_count: 2,
+        };
+        let req = DesktopActionRequest {
+            action: "type_text".to_string(),
+            target_ref: None,
+            text: Some("hello".to_string()),
+            value: None,
+            args: Vec::new(),
+            steps: Vec::new(),
+            point: None,
+            window_id: Some(901),
+            human_yield_approval_id: None,
+            human_yield_approval_ids: Vec::new(),
+            reason: None,
+        };
+        let err = platform
+            .accessibility_act(&app, &req, DesktopCancelSignal::never())
+            .await
+            .expect_err("window_id on macOS type_text must fail closed");
+        assert_eq!(err.code, ErrorCode::Unsupported);
     }
 }

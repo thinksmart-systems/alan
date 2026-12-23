@@ -136,7 +136,7 @@ impl DesktopFs {
             let mut state = self.state.lock().await;
             let removed = state.allowlist.remove(app_id);
             if removed {
-                state.invalidate_observation_fids();
+                state.invalidate_observation_fids(true);
             }
             state.bump(&Node::AppsDir);
             state.bump(&Node::WindowsDir);
@@ -163,7 +163,7 @@ impl DesktopFs {
         let list = next.list();
         let mut state = self.state.lock().await;
         state.allowlist = next;
-        state.invalidate_observation_fids();
+        state.invalidate_observation_fids(true);
         state.bump(&Node::AppsDir);
         state.bump(&Node::WindowsDir);
         state.bump(&Node::Status);
@@ -184,7 +184,7 @@ impl DesktopFs {
         let _gen = self.takeover.trigger(reason_str.clone());
         let overlay = {
             let mut state = self.state.lock().await;
-            state.invalidate_observation_fids();
+            state.invalidate_observation_fids(false);
             state.record_error(format!("takeover active: {reason_str}"));
             state.hide_overlay_for_takeover()
         };
@@ -479,26 +479,55 @@ impl FileServer for DesktopFs {
             return Ok(slice_bytes(&bytes, offset, count));
         }
 
-        let (need_refresh, read_revoked) = {
+        let start_takeover_gen = self.takeover.generation();
+        let (need_refresh, read_revoked, start_obs_gen, start_allow_gen) = {
             let mut state = self.state.lock().await;
+            let obs_gen = state.observation_gen;
+            let allow_gen = state.allowlist_gen;
             let f = state.fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
             if offset == 0 {
                 f.read_revoked = false;
             }
-            (offset == 0 || f.read_snapshot.is_none(), f.read_revoked)
+            (
+                offset == 0 || f.read_snapshot.is_none(),
+                f.read_revoked,
+                obs_gen,
+                allow_gen,
+            )
         };
         if read_revoked {
             return Err(ErrorCode::NoAccess);
         }
+        let revoked_during_read = |state: &FsState| -> bool {
+            let live_capture_revoked = node.is_live_capture()
+                && (self.takeover.is_active()
+                    || self.takeover.generation() != start_takeover_gen
+                    || state.observation_gen != start_obs_gen
+                    || state.secure_input_active);
+            let allowlist_revoked =
+                node.is_allowlist_scoped() && state.allowlist_gen != start_allow_gen;
+            live_capture_revoked || allowlist_revoked
+        };
         if need_refresh {
             let bytes = self.computed_bytes(&node).await?;
             let mut state = self.state.lock().await;
+            // Revalidate observation authority AFTER async capture completes so concurrent
+            // `disallow_app`, `set_allowlist`, Takeover, or secure input during capture
+            // never installs or returns captured bytes.
+            if revoked_during_read(&state) {
+                if let Some(f) = state.fids.get_mut(&fid) {
+                    f.read_snapshot = None;
+                    f.read_revoked = true;
+                }
+                return Err(ErrorCode::NoAccess);
+            }
             if let Some(f) = state.fids.get_mut(&fid) {
+                let slice = slice_bytes(&bytes, offset, count);
                 f.read_snapshot = Some(bytes);
                 f.read_revoked = false;
-            } else {
-                return Err(ErrorCode::NotFound);
+                return Ok(slice);
             }
+            return Err(ErrorCode::NotFound);
         } else if let Err(code) = self.revalidate_cached_read(&node).await {
             let mut state = self.state.lock().await;
             if let Some(f) = state.fids.get_mut(&fid) {
@@ -508,6 +537,9 @@ impl FileServer for DesktopFs {
             return Err(code);
         }
         let state = self.state.lock().await;
+        if revoked_during_read(&state) {
+            return Err(ErrorCode::NoAccess);
+        }
         let f = state.fids.get(&fid).ok_or(ErrorCode::NotFound)?;
         if f.read_revoked {
             return Err(ErrorCode::NoAccess);
@@ -604,4 +636,80 @@ pub async fn serve_stdio(server: Arc<DesktopFs>) -> Result<(), WireError> {
     let stdin = BufReader::new(tokio::io::stdin());
     let stdout = tokio::io::stdout();
     serve_io(server, stdin, stdout).await
+}
+
+#[cfg(test)]
+mod read_revocation_tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn revoking_app_while_initial_screen_capture_is_in_flight_fails_closed() {
+        let platform = Arc::new(MemoryDesktopPlatform::new());
+        platform.seed_app(DesktopAppRecord {
+            id: "com.apple.TextEdit".to_string(),
+            bundle_id: Some("com.apple.TextEdit".to_string()),
+            display_name: "TextEdit".to_string(),
+            pid: Some(801),
+            driver: DesktopAppDriver::Accessibility,
+            nsh_protocol: None,
+            allowlisted: false,
+            sensitive_surface: None,
+            active_window_count: 1,
+        });
+        platform.seed_window(DesktopWindowInfo {
+            window_id: 801,
+            app_id: "com.apple.TextEdit".to_string(),
+            bundle_id: Some("com.apple.TextEdit".to_string()),
+            app_name: "TextEdit".to_string(),
+            title: "SecretDraft.txt".to_string(),
+            bounds: DesktopBounds {
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 300,
+            },
+            focused: true,
+            visible: true,
+            driver: DesktopAppDriver::Accessibility,
+        });
+        platform.set_capture_screen_delay(Some(Duration::from_millis(80)));
+
+        let desktop = Arc::new(DesktopFs::new(
+            platform.clone(),
+            Arc::new(MemoryNshAgentBridge::new()),
+            DesktopFsConfig::new().with_allowlisted_apps(["com.apple.TextEdit"]),
+        ));
+        let fid = Fid::new(42);
+        desktop
+            .walk(Fid::ROOT, fid, &["screen".to_string()])
+            .await
+            .unwrap();
+        desktop.open(fid, OpenMode::Read).await.unwrap();
+
+        let desktop_bg = desktop.clone();
+        let read_task = tokio::spawn(async move { desktop_bg.read(fid, 0, 4096).await });
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            platform.wait_for_capture_screen_start(),
+        )
+        .await
+        .expect("screen capture entered backend wait");
+
+        // Revoke the app while `capture_screen` is mid-flight (after pre-capture checks passed).
+        assert!(desktop.disallow_app("com.apple.TextEdit").await);
+        let err = read_task
+            .await
+            .expect("read task joined")
+            .expect_err("revocation during capture must reject captured bytes");
+        assert_eq!(err, ErrorCode::NoAccess);
+        // Subsequent nonzero-offset read must also fail closed (no snapshot installed).
+        assert_eq!(
+            desktop.read(fid, 1, 64).await.unwrap_err(),
+            ErrorCode::NoAccess
+        );
+        desktop.clunk(fid).await.unwrap();
+    }
 }

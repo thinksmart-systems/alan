@@ -168,6 +168,7 @@ struct MemoryPlatformState {
     accessibility_snapshot_calls: usize,
     action_delay: Option<Duration>,
     secure_input_probe_delay: Option<Duration>,
+    capture_screen_delay: Option<Duration>,
 }
 
 /// Deterministic in-memory [`DesktopPlatform`] for cross-platform automated tests.
@@ -178,6 +179,7 @@ pub struct MemoryDesktopPlatform {
     cancel_calls: Arc<AtomicUsize>,
     in_flight_started: Arc<tokio::sync::Notify>,
     secure_input_probe_started: Arc<tokio::sync::Notify>,
+    capture_screen_started: Arc<tokio::sync::Notify>,
 }
 
 impl Default for MemoryDesktopPlatform {
@@ -206,6 +208,7 @@ impl MemoryDesktopPlatform {
             cancel_calls: Arc::new(AtomicUsize::new(0)),
             in_flight_started: Arc::new(tokio::sync::Notify::new()),
             secure_input_probe_started: Arc::new(tokio::sync::Notify::new()),
+            capture_screen_started: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -288,6 +291,18 @@ impl MemoryDesktopPlatform {
         self.secure_input_probe_started.notified().await;
     }
 
+    /// Set an artificial delay inside `capture_screen` to test in-flight observation revocation.
+    pub fn set_capture_screen_delay(&self, delay: Option<Duration>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.capture_screen_delay = delay;
+        }
+    }
+
+    /// Wait until an in-flight `capture_screen` call has entered its backend wait.
+    pub async fn wait_for_capture_screen_start(&self) {
+        self.capture_screen_started.notified().await;
+    }
+
     /// Recorded Accessibility actions that completed without cancellation.
     pub fn recorded_accessibility_actions(&self) -> Vec<RecordedAccessibilityAction> {
         self.state
@@ -347,6 +362,11 @@ impl DesktopPlatform for MemoryDesktopPlatform {
         &self,
         window_id: Option<u64>,
     ) -> Result<DesktopScreenCapture, DesktopBackendError> {
+        let delay = self.state.lock().ok().and_then(|g| g.capture_screen_delay);
+        if let Some(delay) = delay {
+            self.capture_screen_started.notify_waiters();
+            tokio::time::sleep(delay).await;
+        }
         let mut guard = self
             .state
             .lock()

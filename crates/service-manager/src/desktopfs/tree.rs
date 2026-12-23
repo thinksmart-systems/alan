@@ -131,6 +131,24 @@ impl Node {
             _ => MAX_CTL_BYTES,
         }
     }
+
+    pub(super) fn is_live_capture(&self) -> bool {
+        matches!(self, Node::Screen | Node::AppSnapshot(_))
+    }
+
+    pub(super) fn is_allowlist_scoped(&self) -> bool {
+        matches!(
+            self,
+            Node::Screen
+                | Node::WindowsDir
+                | Node::WindowInfo(_)
+                | Node::AppsDir
+                | Node::AppDir(_)
+                | Node::AppMeta(_)
+                | Node::AppSnapshot(_)
+                | Node::AppAct(_)
+        )
+    }
 }
 
 pub(super) struct DesktopFid {
@@ -232,6 +250,8 @@ pub(super) struct FsState {
     pub(super) next_yield_seq: u64,
     pub(super) next_request_seq: u64,
     pub(super) snapshot_revision: u64,
+    pub(super) observation_gen: u64,
+    pub(super) allowlist_gen: u64,
     versions: VersionTable,
     pub(super) fids: HashMap<Fid, DesktopFid>,
 }
@@ -269,6 +289,8 @@ impl FsState {
             next_yield_seq: 0,
             next_request_seq: 0,
             snapshot_revision: 0,
+            observation_gen: 0,
+            allowlist_gen: 0,
             versions: VersionTable::new(),
             fids: HashMap::new(),
         }
@@ -500,23 +522,24 @@ impl FsState {
         }
     }
 
-    /// Invalidate cached read snapshots on all open observation fids (screen, window info,
-    /// app metadata/snapshots/receipts) so partial reads at nonzero offsets cannot bypass
-    /// allowlist revocation, Takeover, or OS secure input.
-    pub(super) fn invalidate_observation_fids(&mut self) {
+    /// Bump revocation generations and invalidate cached read snapshots on open observation
+    /// fids so both in-flight captures and nonzero-offset partial reads fail closed.
+    ///
+    /// When `allowlist_changed` is false (Takeover / secure input), live capture fids
+    /// (`screen`, `apps/<id>/snapshot`) are invalidated while action receipts (`apps/<id>/act`)
+    /// remain readable so callers can inspect why an action was halted or suspended.
+    pub(super) fn invalidate_observation_fids(&mut self, allowlist_changed: bool) {
+        self.observation_gen = self.observation_gen.saturating_add(1);
+        if allowlist_changed {
+            self.allowlist_gen = self.allowlist_gen.saturating_add(1);
+        }
         for fid in self.fids.values_mut() {
-            if matches!(
-                fid.node,
-                Node::Screen
-                    | Node::WindowsDir
-                    | Node::WindowInfo(_)
-                    | Node::AppsDir
-                    | Node::AppDir(_)
-                    | Node::AppMeta(_)
-                    | Node::AppSnapshot(_)
-                    | Node::AppAct(_)
-            ) && fid.read_snapshot.take().is_some()
-            {
+            let affected = if allowlist_changed {
+                fid.node.is_allowlist_scoped()
+            } else {
+                fid.node.is_live_capture()
+            };
+            if affected && fid.read_snapshot.take().is_some() {
                 fid.read_revoked = true;
             }
         }
@@ -528,7 +551,7 @@ impl FsState {
             || (secure_input_active && self.overlay.visible);
         self.secure_input_active = secure_input_active;
         if secure_input_active {
-            self.invalidate_observation_fids();
+            self.invalidate_observation_fids(false);
             self.overlay.visible = false;
             self.overlay.click_through = true;
             self.overlay.suspended_for_secure_input = true;
