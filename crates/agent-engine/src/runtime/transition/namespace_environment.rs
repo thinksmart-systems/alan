@@ -41,6 +41,8 @@ use std::{
 use alan_ap::InProcessTransport;
 use anyhow::Result;
 
+type InputControls = (Option<String>, Option<alan_agent_protocol::ReasoningEffort>);
+
 /// Configuration for one namespace-native Agent Process turn driver.
 #[derive(Debug, Clone)]
 pub struct NamespaceTurnRuntimeConfig {
@@ -213,9 +215,7 @@ pub struct NamespaceRuntimeEnvironment {
     smart_auto_extensions_enabled: Arc<std::sync::atomic::AtomicBool>,
     submission_response_schemas:
         Arc<std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>>,
-    submission_reasoning_efforts: Arc<
-        std::sync::Mutex<std::collections::HashMap<String, alan_agent_protocol::ReasoningEffort>>,
-    >,
+    submission_controls: Arc<std::sync::Mutex<std::collections::HashMap<String, InputControls>>>,
     metrics: Option<crate::runtime::metrics::Sink>,
     action_recorder: Option<crate::rollout::RolloutRecorder>,
     child_run_registry: super::super::child_runs::ChildRunRegistry,
@@ -259,9 +259,7 @@ pub(crate) struct NamespaceAgentFiles {
     control_offset: Arc<AtomicU64>,
     submission_response_schemas:
         Arc<std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>>,
-    submission_reasoning_efforts: Arc<
-        std::sync::Mutex<std::collections::HashMap<String, alan_agent_protocol::ReasoningEffort>>,
-    >,
+    submission_controls: Arc<std::sync::Mutex<std::collections::HashMap<String, InputControls>>>,
     metrics: Option<crate::runtime::metrics::Sink>,
     action_recorder: Option<crate::rollout::RolloutRecorder>,
 }
@@ -443,9 +441,7 @@ impl NamespaceRuntimeEnvironment {
             submission_response_schemas: Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
-            submission_reasoning_efforts: Arc::new(std::sync::Mutex::new(
-                std::collections::HashMap::new(),
-            )),
+            submission_controls: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             metrics: None,
             action_recorder: None,
             child_run_registry: super::super::child_runs::ChildRunRegistry::default(),
@@ -575,25 +571,21 @@ impl NamespaceRuntimeEnvironment {
             .remove(submission_id)
     }
 
-    pub(crate) fn submission_reasoning_effort(
-        &self,
-        submission_id: &str,
-    ) -> Option<alan_agent_protocol::ReasoningEffort> {
-        self.submission_reasoning_efforts
+    pub(crate) fn submission_controls(&self, submission_id: &str) -> InputControls {
+        self.submission_controls
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(submission_id)
-            .copied()
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub(crate) fn take_submission_reasoning_effort(
         &self,
         submission_id: &str,
     ) -> Option<alan_agent_protocol::ReasoningEffort> {
-        self.submission_reasoning_efforts
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(submission_id)
+        self.agent_files()
+            .take_submission_reasoning_effort(submission_id)
     }
 
     pub(crate) fn agent_files(&self) -> NamespaceAgentFiles {
@@ -603,7 +595,7 @@ impl NamespaceRuntimeEnvironment {
             input_offset: Arc::clone(&self.input_offset),
             control_offset: Arc::clone(&self.control_offset),
             submission_response_schemas: Arc::clone(&self.submission_response_schemas),
-            submission_reasoning_efforts: Arc::clone(&self.submission_reasoning_efforts),
+            submission_controls: Arc::clone(&self.submission_controls),
             metrics: self.metrics.clone(),
             action_recorder: self.action_recorder.clone(),
         }

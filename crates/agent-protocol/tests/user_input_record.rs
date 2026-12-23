@@ -91,3 +91,32 @@ fn submission_intent_round_trips_and_legacy_submissions_default_to_agent() {
     let legacy: Submission = serde_json::from_value(value).unwrap();
     assert_eq!(legacy.intent, InputIntent::Agent);
 }
+
+#[test]
+fn only_generation_inputs_can_choose_an_account_model_or_named_pool() {
+    let mut record = UserInputRecord::new(InputIntent::Agent, InputMode::FollowUp, "review");
+    for target in ["work::vendor/model", "pools/review"] {
+        record.model_selection = Some(target.into());
+        let encoded = record.encode_payload().unwrap();
+        assert_eq!(
+            UserInputRecord::decode_payload(&encoded).unwrap().as_ref(),
+            Some(&record)
+        );
+    }
+    for target in [
+        "review",
+        "::model",
+        "work::",
+        "pools/",
+        "pools/review/clone",
+    ] {
+        record.model_selection = Some(target.into());
+        assert!(record.encode_payload().is_err());
+    }
+    record.model_selection = Some("pools/review".into());
+    record.mode = InputMode::Steer;
+    assert!(record.encode_payload().is_err());
+    record.mode = InputMode::FollowUp;
+    record.intent = InputIntent::Command;
+    assert!(record.encode_payload().is_err());
+}

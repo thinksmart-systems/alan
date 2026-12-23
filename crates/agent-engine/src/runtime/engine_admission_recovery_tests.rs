@@ -218,6 +218,9 @@ struct RecoveryAuthority {
 #[async_trait]
 impl ConnectionAuthority for RecoveryAuthority {
     async fn capture(&self, model: Option<&str>) -> anyhow::Result<CapturedCallable> {
+        if model == Some("pools/review") {
+            return Ok(self.a.clone());
+        }
         anyhow::ensure!(model.is_none(), "PRIVATE_CATALOG_ERROR /private/catalog");
         Ok(self.b.clone())
     }
@@ -518,7 +521,8 @@ async fn admitted_followup_input_persists_submission_reasoning_effort_across_rec
         alan_kernel::Access::ReadWrite,
     );
     let root = InProcessTransport::new(Arc::new(alan_kernel::MountFs::new(ns)));
-    let env = NamespaceRuntimeEnvironment::new(root.clone(), "/agent/1", "chatgpt");
+    let env = NamespaceRuntimeEnvironment::new(root.clone(), "/agent/1", "chatgpt")
+        .with_default_generation_role();
     let callable = CapturedCallable {
         identity: CallableIdentity {
             profile: "chatgpt-main".into(),
@@ -531,8 +535,11 @@ async fn admitted_followup_input_persists_submission_reasoning_effort_across_rec
         connection: "chatgpt".into(),
         config: core.clone(),
     };
+    let mut pool = callable.clone();
+    pool.identity.profile = "review".into();
+    pool.identity.provider = "pool".into();
     let authority = Arc::new(RecoveryAuthority {
-        a: callable.clone(),
+        a: pool,
         b: callable,
         available: true,
         restored: Arc::new(Mutex::new(Vec::new())),
@@ -554,8 +561,10 @@ async fn admitted_followup_input_persists_submission_reasoning_effort_across_rec
         .await
         .unwrap();
 
-    let record = UserInputRecord::new(InputIntent::Agent, InputMode::FollowUp, "queued follow-up")
-        .with_reasoning_effort(Some(ReasoningEffort::High));
+    let mut record =
+        UserInputRecord::new(InputIntent::Agent, InputMode::FollowUp, "queued follow-up")
+            .with_reasoning_effort(Some(ReasoningEffort::High));
+    record.model_selection = Some("pools/review".into());
     let payload = record.encode_payload().unwrap();
     let shell = alan_shell::Shell::new(root);
     shell.write("/agent/1/io/input", &payload).await.unwrap();
@@ -600,6 +609,8 @@ async fn admitted_followup_input_persists_submission_reasoning_effort_across_rec
     let queue_rc = recovered.input_queue();
     let queue = queue_rc.lock().unwrap();
     let recovered_binding = queue.bindings.get(&input.id).unwrap();
+    assert_eq!(recovered_binding.callable_binding.profile, "review");
+    assert!(queue.confirmed_binding.is_none());
     assert_eq!(
         recovered_binding.request_controls.reasoning_effort(),
         Some(ReasoningEffort::High)

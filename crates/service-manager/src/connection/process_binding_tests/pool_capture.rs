@@ -369,6 +369,14 @@ async fn root_can_switch_into_and_out_of_pools_and_child_processes_cannot() {
     let mut captured_pool = root.capture(Some("pools/coding")).await.unwrap();
     assert_eq!(captured_pool.identity.profile, "coding");
     assert_eq!(captured_pool.identity.provider, "pool");
+    // A chat may capture and recover this pool without changing the default.
+    let restored = root.restore(&captured_pool.identity).await.unwrap();
+    assert_eq!(restored.identity, captured_pool.identity);
+    assert!(child.restore(&captured_pool.identity).await.is_err());
+    assert_eq!(
+        bindings.read_roles().unwrap().default.unwrap().target,
+        "accounts/legacy/call/gpt-5.4"
+    );
     root.persist_selection(&mut captured_pool).await;
     assert_eq!(
         bindings.read_roles().unwrap().default.unwrap().target,
@@ -406,6 +414,25 @@ async fn root_can_switch_into_and_out_of_pools_and_child_processes_cannot() {
         bindings.read_roles().unwrap().default.unwrap().target,
         "accounts/legacy/call/gpt-5.4"
     );
+
+    // Losing the unrelated default must not orphan either explicit input target.
+    let direct = root.capture(Some("routed::gpt-5.4")).await.unwrap();
+    let llmfs = service.shared_llmfs().await.unwrap();
+    assert!(llmfs.unregister_account("legacy"));
+    assert!(root.capture_initial().await.unwrap().is_none());
+    assert!(root.capture(Some("gpt-5.4")).await.is_err());
+    assert_eq!(
+        root.restore(&direct.identity).await.unwrap().identity,
+        direct.identity
+    );
+    assert_eq!(
+        root.restore(&captured_pool.identity)
+            .await
+            .unwrap()
+            .identity,
+        captured_pool.identity
+    );
+    assert!(child.restore(&captured_pool.identity).await.is_err());
 }
 
 #[tokio::test]

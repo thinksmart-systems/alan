@@ -58,6 +58,9 @@ pub struct UserInputRecord {
     /// Optional per-turn JSON Schema constraining the assistant output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_schema: Option<serde_json::Value>,
+    /// Account::model or pools/id for this input only. Validated by Process authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_selection: Option<String>,
     /// Optional per-turn reasoning/thinking effort override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
@@ -77,6 +80,7 @@ impl UserInputRecord {
             body: body.into(),
             parts: Vec::new(),
             response_schema: None,
+            model_selection: None,
             reasoning_effort: None,
         }
     }
@@ -106,6 +110,22 @@ impl UserInputRecord {
         }
         if uuid::Uuid::parse_str(&self.submission_id).is_err() {
             return Err("user input submission_id must be a UUID");
+        }
+        if let Some(target) = &self.model_selection {
+            let valid = match target.strip_prefix("pools/") {
+                Some(pool) => !pool.is_empty() && !pool.contains('/'),
+                None => target
+                    .split_once("::")
+                    .is_some_and(|(a, m)| !a.trim().is_empty() && !m.trim().is_empty()),
+            };
+            if !valid
+                || self.intent == InputIntent::Command
+                || self.mode == InputMode::Steer
+                || target.trim() != target
+                || target.chars().any(char::is_control)
+            {
+                return Err("invalid input model selection");
+            }
         }
         if self.body.trim().is_empty() && self.parts.is_empty() {
             return Err("user input body is empty");

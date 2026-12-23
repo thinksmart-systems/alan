@@ -220,22 +220,26 @@ impl ProcessConnection {
         &self,
         identity: &CallableIdentity,
     ) -> Result<CapturedCallable> {
-        let current = self
-            .capture_initial()
-            .await?
-            .context("default generation role is unavailable")?;
-        if &current.identity == identity {
-            return Ok(current);
-        }
-        ensure!(
-            current.identity.provider != "pool",
-            "admitted generation pool is unavailable"
-        );
+        let current = match self.capture_initial().await? {
+            Some(current) if &current.identity == identity => return Ok(current),
+            _ if identity.provider == "pool" => {
+                let pool = self
+                    .capture_role_selection(&format!("pools/{}", identity.profile))
+                    .await?;
+                ensure!(
+                    &pool.identity == identity,
+                    "admitted generation pool is unavailable"
+                );
+                return Ok(pool);
+            }
+            current => current,
+        };
         let expected = identity
             .revision
             .strip_prefix("default-account:")
             .map(|rev| rev.split(":effort=").next().unwrap_or(rev))
             .or_else(|| {
+                let current = current.as_ref()?;
                 (identity.profile == current.identity.profile
                     && identity.model == current.identity.model)
                     .then_some(identity.revision.as_str())
@@ -341,27 +345,27 @@ impl ProcessConnection {
                 .context("generation pool is unavailable");
         }
         let (profile, model) = parse_profile_model_selection(raw);
-        let current = self
-            .capture_initial()
-            .await?
-            .context("default generation role is unavailable")?;
-        if !self.allow_profile_switch {
-            ensure!(
-                current.identity.provider != "pool",
-                "model selection is controlled by the bound generation pool"
-            );
-        }
+        let current = self.capture_initial().await?;
         let profile = match profile {
-            Some(profile) => profile,
-            None if current.identity.provider == "pool" => {
-                anyhow::bail!("select an account::model to switch out of a pool");
+            Some(profile) if self.allow_profile_switch => profile,
+            _ => {
+                let current = current
+                    .as_ref()
+                    .context("default generation role is unavailable")?;
+                if self.allow_profile_switch && current.identity.provider == "pool" {
+                    anyhow::bail!("select an account::model to switch out of a pool");
+                }
+                ensure!(
+                    current.identity.provider != "pool",
+                    "model selection is controlled by the bound generation pool"
+                );
+                ensure!(
+                    profile.is_none_or(|p| p == current.identity.profile),
+                    "profile switch is outside Process authority"
+                );
+                &current.identity.profile
             }
-            None => &current.identity.profile,
         };
-        ensure!(
-            self.allow_profile_switch || profile == current.identity.profile,
-            "profile switch is outside Process authority"
-        );
         let selected = self
             .service
             .capture_model(profile, Some(model), &self.namespace)

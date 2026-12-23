@@ -27,7 +27,7 @@ impl NamespaceChildLaunch {
                 input_offset: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 control_offset: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 submission_response_schemas: Default::default(),
-                submission_reasoning_efforts: Default::default(),
+                submission_controls: Default::default(),
                 metrics: None,
                 action_recorder: None,
             },
