@@ -8,13 +8,13 @@
 #![allow(unsafe_code, reason = "POSIX dirfd syscalls for hostfs")]
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 mod policy;
+mod secret_guard;
 
 pub use policy::HostDirPolicy;
+pub use secret_guard::{MAX_SINGLE_USE_SECRET_READ_BYTES, is_layer2_secret_filename};
 
 use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
 use std::ffi::CString;
-use std::hash::{Hash, Hasher};
 use std::io::{Read as _, SeekFrom, Write as _};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -22,11 +22,14 @@ use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
 
-use alan_ap::{ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, Qid, Stat};
-use async_trait::async_trait;
+use alan_ap::{ErrorCode, Fid, FileKind, Offset, OpenMode, Qid, Stat};
 use policy::directory_listing;
+use secret_guard::{
+    ActiveSecretRead, SingleUseSecretReads, authorize_open_read_layer2, authorize_read_layer2,
+    map_create_error, map_open_error, map_remove_error, qid_path, qid_path_for_rel,
+    qid_path_from_stat, qid_version_from_duration, slice, validate_name, validate_rel,
+};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 const MAX_BUFFERED_FILE_BYTES: usize = 64 * 1024 * 1024;
@@ -53,9 +56,12 @@ pub struct HostDirFs {
     state: Mutex<HostDirState>,
 }
 
-struct HostDirState {
+type FidKey = (Option<u64>, Fid);
+
+pub(crate) struct HostDirState {
     active: bool,
-    fids: HashMap<Fid, HostFid>,
+    fids: HashMap<FidKey, HostFid>,
+    pub(crate) secret_reads: SingleUseSecretReads,
 }
 
 struct HostFid {
@@ -65,10 +71,11 @@ struct HostFid {
     write_buf: Vec<u8>,
     wrote: bool,
     write_failed: bool,
+    secret_read_permit: Option<ActiveSecretRead>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct HostFileIdentity {
+pub(crate) struct HostFileIdentity {
     dev: u64,
     ino: u64,
     mtime: i64,
@@ -77,7 +84,7 @@ struct HostFileIdentity {
 }
 
 impl HostFileIdentity {
-    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+    pub(crate) fn from_metadata(metadata: &std::fs::Metadata) -> Self {
         Self {
             dev: metadata.dev(),
             ino: metadata.ino(),
@@ -104,6 +111,7 @@ impl HostDirFs {
             state: Mutex::new(HostDirState {
                 active: true,
                 fids: HashMap::new(),
+                secret_reads: SingleUseSecretReads::default(),
             }),
         })
     }
@@ -123,9 +131,10 @@ impl HostDirFs {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.active = false;
         state.fids.clear();
+        state.secret_reads.clear();
     }
 
-    fn live_state(&self) -> Result<MutexGuard<'_, HostDirState>, ErrorCode> {
+    pub(crate) fn live_state(&self) -> Result<MutexGuard<'_, HostDirState>, ErrorCode> {
         let state = self.state.lock().map_err(|_| ErrorCode::Io)?;
         if !state.active {
             return Err(ErrorCode::NoAccess);
@@ -155,16 +164,20 @@ impl HostDirFs {
         self.access
     }
 
-    fn rel_for_fid(fids: &HashMap<Fid, HostFid>, fid: Fid) -> Result<Vec<String>, ErrorCode> {
+    fn rel_for_fid(
+        fids: &HashMap<FidKey, HostFid>,
+        caller_id: Option<u64>,
+        fid: Fid,
+    ) -> Result<Vec<String>, ErrorCode> {
         if fid == Fid::ROOT {
             return Ok(Vec::new());
         }
-        fids.get(&fid)
+        fids.get(&(caller_id, fid))
             .map(|fid| fid.rel.clone())
             .ok_or(ErrorCode::NotFound)
     }
 
-    fn existing_handle(&self, rel: &[String]) -> Result<HostHandle, ErrorCode> {
+    pub(crate) fn existing_handle(&self, rel: &[String]) -> Result<HostHandle, ErrorCode> {
         open_existing_handle(&self.root_dir, rel, libc::O_RDONLY)
     }
 
@@ -220,7 +233,7 @@ impl HostDirFs {
         qid_for_entry_stat(&stat)
     }
 
-    fn entry_kind_for_rel(&self, rel: &[String]) -> Result<HostEntryKind, ErrorCode> {
+    pub(crate) fn entry_kind_for_rel(&self, rel: &[String]) -> Result<HostEntryKind, ErrorCode> {
         validate_rel(rel)?;
         if rel.is_empty() {
             return Ok(HostEntryKind::Dir);
@@ -230,15 +243,20 @@ impl HostDirFs {
     }
 }
 
-#[async_trait]
-impl FileServer for HostDirFs {
-    async fn walk(&self, fid: Fid, newfid: Fid, names: &[String]) -> Result<Qid, ErrorCode> {
+impl HostDirFs {
+    pub(crate) async fn walk_for_caller(
+        &self,
+        caller_id: Option<u64>,
+        fid: Fid,
+        newfid: Fid,
+        names: &[String],
+    ) -> Result<Qid, ErrorCode> {
         let mut state = self.live_state()?;
         let fids = &mut state.fids;
-        if newfid == Fid::ROOT || fids.contains_key(&newfid) {
+        if newfid == Fid::ROOT || fids.contains_key(&(caller_id, newfid)) {
             return Err(ErrorCode::BadRequest);
         }
-        let mut rel = Self::rel_for_fid(fids, fid)?;
+        let mut rel = Self::rel_for_fid(fids, caller_id, fid)?;
         let base = self.existing_handle(&rel)?;
         if !names.is_empty() && !base.is_dir() {
             return Err(ErrorCode::NotDirectory);
@@ -256,7 +274,7 @@ impl FileServer for HostDirFs {
             Err(error) => return Err(error),
         };
         fids.insert(
-            newfid,
+            (caller_id, newfid),
             HostFid {
                 rel,
                 mode: None,
@@ -264,12 +282,18 @@ impl FileServer for HostDirFs {
                 write_buf: Vec::new(),
                 wrote: false,
                 write_failed: false,
+                secret_read_permit: None,
             },
         );
         Ok(qid)
     }
 
-    async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
+    pub(crate) async fn open_for_caller(
+        &self,
+        caller_id: Option<u64>,
+        fid: Fid,
+        mode: OpenMode,
+    ) -> Result<Qid, ErrorCode> {
         if matches!(
             mode,
             OpenMode::Write | OpenMode::WriteExclusive | OpenMode::ReadWrite
@@ -278,8 +302,14 @@ impl FileServer for HostDirFs {
             return Err(ErrorCode::NoAccess);
         }
         let mut state = self.live_state()?;
-        let fids = &mut state.fids;
-        let rel = Self::rel_for_fid(fids, fid)?;
+        let rel = Self::rel_for_fid(&state.fids, caller_id, fid)?;
+        if state
+            .fids
+            .get(&(caller_id, fid))
+            .is_some_and(|fid_state| fid_state.mode.is_some())
+        {
+            return Err(ErrorCode::BadRequest);
+        }
         self.policy.check_read(&rel)?;
         if matches!(
             mode,
@@ -289,9 +319,12 @@ impl FileServer for HostDirFs {
         }
         let mut write_seed = None;
         let mut write_identity = None;
+        let mut secret_read_permit = None;
         let qid = match mode {
             OpenMode::Read => {
-                let handle = self.existing_handle(&rel)?;
+                let (handle, permit) =
+                    authorize_open_read_layer2(self, &mut state, caller_id, &rel)?;
+                secret_read_permit = permit;
                 self.qid_for_metadata(&handle.metadata)?
             }
             OpenMode::Write | OpenMode::WriteExclusive => match self.entry_kind_for_rel(&rel)? {
@@ -305,6 +338,11 @@ impl FileServer for HostDirFs {
                 }
             },
             OpenMode::ReadWrite => {
+                if self.policy.is_layer2_redacted(&rel)
+                    && self.entry_kind_for_rel(&rel)? == HostEntryKind::File
+                {
+                    return Err(ErrorCode::SecretRedacted);
+                }
                 let handle = self.existing_handle(&rel)?;
                 let qid = self.qid_for_metadata(&handle.metadata)?;
                 if qid.kind == FileKind::Dir {
@@ -320,12 +358,10 @@ impl FileServer for HostDirFs {
                 qid
             }
         };
-        if let Some(fid_state) = fids.get_mut(&fid) {
-            if fid_state.mode.is_some() {
-                return Err(ErrorCode::BadRequest);
-            }
+        if let Some(fid_state) = state.fids.get_mut(&(caller_id, fid)) {
             fid_state.mode = Some(mode);
             fid_state.write_identity = write_identity;
+            fid_state.secret_read_permit = secret_read_permit;
             if let Some(seed) = write_seed {
                 fid_state.write_buf = seed;
             }
@@ -333,11 +369,17 @@ impl FileServer for HostDirFs {
         Ok(qid)
     }
 
-    async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
-        let (rel, handle) = {
+    pub(crate) async fn read_for_caller(
+        &self,
+        caller_id: Option<u64>,
+        fid: Fid,
+        offset: Offset,
+        count: u32,
+    ) -> Result<Vec<u8>, ErrorCode> {
+        let (rel, handle, read_count) = {
             let state = self.live_state()?;
-            let rel = Self::rel_for_fid(&state.fids, fid)?;
-            let open = state.fids.get(&fid);
+            let rel = Self::rel_for_fid(&state.fids, caller_id, fid)?;
+            let open = state.fids.get(&(caller_id, fid));
             if let Some(entry) = open
                 && !matches!(entry.mode, Some(OpenMode::Read | OpenMode::ReadWrite))
             {
@@ -348,37 +390,54 @@ impl FileServer for HostDirFs {
             if handle.metadata.is_file() && count as usize > MAX_BUFFERED_FILE_BYTES {
                 return Err(ErrorCode::BadRequest);
             }
+            let effective_count = authorize_read_layer2(
+                &self.policy,
+                &rel,
+                &handle.metadata,
+                open.and_then(|entry| entry.secret_read_permit),
+                offset,
+                count,
+            )?;
             if let Some(writer) = open.filter(|entry| entry.wrote) {
                 let identity = writer.write_identity.ok_or(ErrorCode::BadRequest)?;
                 ensure_same_file_identity(&handle.metadata, identity)?;
-                return Ok(slice(&writer.write_buf, offset, count));
+                return Ok(slice(&writer.write_buf, offset, effective_count));
             }
-            (rel, handle)
+            (rel, handle, effective_count)
         };
         if handle.metadata.is_dir() {
             let bytes = directory_listing(handle.file, &rel, &self.policy)?;
-            return Ok(slice(&bytes, offset, count));
+            return Ok(slice(&bytes, offset, read_count));
         }
         if !handle.metadata.is_file() {
             return Err(ErrorCode::Unsupported);
+        }
+        if read_count == 0 {
+            return Ok(Vec::new());
         }
         let mut file = tokio::fs::File::from_std(handle.file);
         file.seek(SeekFrom::Start(offset))
             .await
             .map_err(|_| ErrorCode::Io)?;
-        let mut bytes = vec![0; count as usize];
+        let mut bytes = vec![0; read_count as usize];
         let read = file.read(&mut bytes).await.map_err(|_| ErrorCode::Io)?;
         bytes.truncate(read);
         Ok(bytes)
     }
 
-    async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
+    pub(crate) async fn write_for_caller(
+        &self,
+        caller_id: Option<u64>,
+        fid: Fid,
+        offset: Offset,
+        data: &[u8],
+    ) -> Result<u32, ErrorCode> {
         if !self.access.writable() {
             return Err(ErrorCode::NoAccess);
         }
         let mut state = self.live_state()?;
         let fids = &mut state.fids;
-        let fid_state = fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
+        let fid_state = fids.get_mut(&(caller_id, fid)).ok_or(ErrorCode::NotFound)?;
         if !matches!(
             fid_state.mode,
             Some(OpenMode::Write | OpenMode::WriteExclusive | OpenMode::ReadWrite)
@@ -424,9 +483,13 @@ impl FileServer for HostDirFs {
         Ok(data.len() as u32)
     }
 
-    async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
+    pub(crate) async fn stat_for_caller(
+        &self,
+        caller_id: Option<u64>,
+        fid: Fid,
+    ) -> Result<Stat, ErrorCode> {
         let state = self.live_state()?;
-        let rel = Self::rel_for_fid(&state.fids, fid)?;
+        let rel = Self::rel_for_fid(&state.fids, caller_id, fid)?;
         self.policy.check_read(&rel)?;
 
         if rel.is_empty() {
@@ -446,7 +509,9 @@ impl FileServer for HostDirFs {
         let kind = entry_kind_from_stat(&stat)?;
         let qid = qid_for_entry_stat(&stat)?;
         let length = match kind {
-            HostEntryKind::File if let Some(writer) = state.fids.get(&fid).filter(|f| f.wrote) => {
+            HostEntryKind::File
+                if let Some(writer) = state.fids.get(&(caller_id, fid)).filter(|f| f.wrote) =>
+            {
                 let identity = writer.write_identity.ok_or(ErrorCode::BadRequest)?;
                 ensure_same_file_identity(&self.existing_handle(&rel)?.metadata, identity)?;
                 writer.write_buf.len() as u64
@@ -469,8 +534,9 @@ impl FileServer for HostDirFs {
         })
     }
 
-    async fn create(
+    pub(crate) async fn create_for_caller(
         &self,
+        caller_id: Option<u64>,
         fid: Fid,
         newfid: Fid,
         name: &str,
@@ -481,10 +547,10 @@ impl FileServer for HostDirFs {
         }
         let mut state = self.live_state()?;
         let fids = &mut state.fids;
-        if newfid == Fid::ROOT || fids.contains_key(&newfid) {
+        if newfid == Fid::ROOT || fids.contains_key(&(caller_id, newfid)) {
             return Err(ErrorCode::BadRequest);
         }
-        let parent_rel = Self::rel_for_fid(fids, fid)?;
+        let parent_rel = Self::rel_for_fid(fids, caller_id, fid)?;
         validate_name(name)?;
         self.policy.check_create(&parent_rel, name)?;
         let parent = self.parent_handle(&parent_rel, name)?;
@@ -500,7 +566,7 @@ impl FileServer for HostDirFs {
         let handle = self.existing_handle(&rel)?;
         let qid = self.qid_for_metadata(&handle.metadata)?;
         fids.insert(
-            newfid,
+            (caller_id, newfid),
             HostFid {
                 rel,
                 mode: None,
@@ -508,12 +574,17 @@ impl FileServer for HostDirFs {
                 write_buf: Vec::new(),
                 wrote: false,
                 write_failed: false,
+                secret_read_permit: None,
             },
         );
         Ok(qid)
     }
 
-    async fn remove(&self, fid: Fid) -> Result<(), ErrorCode> {
+    pub(crate) async fn remove_for_caller(
+        &self,
+        caller_id: Option<u64>,
+        fid: Fid,
+    ) -> Result<(), ErrorCode> {
         if fid == Fid::ROOT {
             return Err(ErrorCode::Unsupported);
         }
@@ -522,20 +593,24 @@ impl FileServer for HostDirFs {
         }
         let mut state = self.live_state()?;
         let fids = &mut state.fids;
-        let rel = Self::rel_for_fid(fids, fid)?;
+        let rel = Self::rel_for_fid(fids, caller_id, fid)?;
         self.policy.check_write(&rel)?;
         remove_entry(&self.root_dir, &rel)?;
-        fids.remove(&fid);
+        fids.remove(&(caller_id, fid));
         Ok(())
     }
 
-    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+    pub(crate) async fn clunk_for_caller(
+        &self,
+        caller_id: Option<u64>,
+        fid: Fid,
+    ) -> Result<(), ErrorCode> {
         let mut state = self.live_state()?;
         if fid == Fid::ROOT {
             return Ok(());
         }
         let fids = &mut state.fids;
-        let fid_state = fids.remove(&fid).ok_or(ErrorCode::NotFound)?;
+        let fid_state = fids.remove(&(caller_id, fid)).ok_or(ErrorCode::NotFound)?;
         if fid_state.wrote && !fid_state.write_failed {
             self.policy.check_write(&fid_state.rel)?;
             let identity = fid_state.write_identity.ok_or(ErrorCode::BadRequest)?;
@@ -550,29 +625,9 @@ impl FileServer for HostDirFs {
     }
 }
 
-fn validate_rel(rel: &[String]) -> Result<(), ErrorCode> {
-    for name in rel {
-        validate_name(name)?;
-    }
-    Ok(())
-}
-
-fn validate_name(name: &str) -> Result<(), ErrorCode> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\n')
-        || name.contains('\0')
-    {
-        return Err(ErrorCode::BadRequest);
-    }
-    Ok(())
-}
-
-struct HostHandle {
-    file: std::fs::File,
-    metadata: std::fs::Metadata,
+pub(crate) struct HostHandle {
+    pub(crate) file: std::fs::File,
+    pub(crate) metadata: std::fs::Metadata,
 }
 
 impl HostHandle {
@@ -719,7 +774,7 @@ fn rename_child(parent_fd: RawFd, from: &str, to: &str) -> Result<(), ErrorCode>
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HostEntryKind {
+pub(crate) enum HostEntryKind {
     Dir,
     File,
     Symlink,
@@ -837,36 +892,6 @@ fn c_name(name: &str) -> Result<CString, ErrorCode> {
     CString::new(name).map_err(|_| ErrorCode::BadRequest)
 }
 
-fn map_open_error(error: std::io::Error) -> ErrorCode {
-    match error.raw_os_error() {
-        Some(code) if code == libc::ENOENT => ErrorCode::NotFound,
-        Some(code) if code == libc::ENOTDIR => ErrorCode::NotDirectory,
-        Some(code) if code == libc::ELOOP => ErrorCode::NoAccess,
-        Some(code) if code == libc::EACCES || code == libc::EPERM => ErrorCode::NoAccess,
-        _ => ErrorCode::Io,
-    }
-}
-
-fn map_create_error(error: std::io::Error) -> ErrorCode {
-    match error.raw_os_error() {
-        Some(code) if code == libc::EEXIST => ErrorCode::BadRequest,
-        Some(code) if code == libc::ENOENT => ErrorCode::NotFound,
-        Some(code) if code == libc::ENOTDIR => ErrorCode::NotDirectory,
-        Some(code) if code == libc::ELOOP => ErrorCode::NoAccess,
-        Some(code) if code == libc::EACCES || code == libc::EPERM => ErrorCode::NoAccess,
-        _ => ErrorCode::Io,
-    }
-}
-
-fn map_remove_error(error: std::io::Error) -> ErrorCode {
-    match error.raw_os_error() {
-        Some(code) if code == libc::ENOENT => ErrorCode::NotFound,
-        Some(code) if code == libc::ENOTDIR => ErrorCode::NotDirectory,
-        Some(code) if code == libc::EACCES || code == libc::EPERM => ErrorCode::NoAccess,
-        _ => ErrorCode::Io,
-    }
-}
-
 fn read_file_for_write_seed(file: std::fs::File) -> Result<Vec<u8>, ErrorCode> {
     let mut limited = file.take(MAX_BUFFERED_FILE_BYTES as u64 + 1);
     let mut bytes = Vec::new();
@@ -960,39 +985,6 @@ fn create_replacement_temp_file(
         }
     }
     Err(ErrorCode::Io)
-}
-
-fn qid_path(metadata: &std::fs::Metadata) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    metadata.dev().hash(&mut hasher);
-    metadata.ino().hash(&mut hasher);
-    hasher.finish()
-}
-
-fn qid_path_from_stat(stat: &libc::stat) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    stat.st_dev.hash(&mut hasher);
-    stat.st_ino.hash(&mut hasher);
-    hasher.finish()
-}
-
-fn qid_path_for_rel(rel: &[String]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    rel.hash(&mut hasher);
-    hasher.finish()
-}
-
-fn qid_version_from_duration(duration: Duration) -> u32 {
-    let mut hasher = DefaultHasher::new();
-    duration.as_secs().hash(&mut hasher);
-    duration.subsec_nanos().hash(&mut hasher);
-    hasher.finish() as u32
-}
-
-fn slice(bytes: &[u8], offset: Offset, count: u32) -> Vec<u8> {
-    let start = (offset as usize).min(bytes.len());
-    let end = bytes.len().min(start + count as usize);
-    bytes[start..end].to_vec()
 }
 
 #[cfg(test)]

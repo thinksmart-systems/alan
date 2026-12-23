@@ -227,6 +227,8 @@ pub enum HostMountAction {
         request_id: String,
         host_path: PathBuf,
     },
+    /// Approve one explicit single-use Layer 2 secret file read override
+    ApproveSecretRead { request_id: String },
     /// Apply a reviewed Workstream change to its original project
     Promote {
         workspace: String,
@@ -744,6 +746,12 @@ async fn dispatch_host(action: HostAction) -> Result<Option<LegacyStateAction>> 
                         .await?;
                     println!("grant_id: {}", grant.id);
                     println!("namespace_path: {}", grant.namespace_path);
+                }
+                HostMountAction::ApproveSecretRead { request_id } => {
+                    let _ = alan_os_host::HostCommandPlane::new(paths)
+                        .approve_secret_read_override(&request_id)
+                        .await?;
+                    println!("Approved single-use read override for request {request_id}.");
                 }
                 HostMountAction::Promote {
                     workspace,

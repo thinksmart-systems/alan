@@ -159,6 +159,30 @@ pub struct ReifiedCargoConfigInput {
     pub digest: Option<String>,
 }
 
+/// Whether a secret-guard mask inside a reified namespace covers a directory or file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReifiedSecretMaskKind {
+    Directory,
+    File,
+}
+
+impl ReifiedSecretMaskKind {
+    /// Stable shell argument label for the Linux reified setup script.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Directory => "dir",
+            Self::File => "file",
+        }
+    }
+}
+
+/// Path masked inside the reified namespace for Layer 1 exclusions or Layer 2 secrets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReifiedSecretMask {
+    pub path: PathBuf,
+    pub kind: ReifiedSecretMaskKind,
+}
+
 /// Pure plan consumed by the future Linux namespace runner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReifiedNamespacePlan {
@@ -169,6 +193,8 @@ pub struct ReifiedNamespacePlan {
     pub command_path: String,
     /// Projected read-only active package `scripts/` roots translated into the reified view.
     pub package_script_roots: Vec<PathBuf>,
+    /// Layer 1 exclusions and Layer 2 secret files masked inside mounted trees.
+    pub secret_masks: Vec<ReifiedSecretMask>,
     /// Host-inspected Rust inputs; neither agent state nor mount authority.
     pub rustup: Option<ReifiedRustupEnvironment>,
     pub scratch_tmp: ReifiedScratchTmpMount,
@@ -273,6 +299,47 @@ impl ReifiedNamespacePlan {
                 translate_host_path_with_mounts(&declared_host_mounts, &canonical)
             })
             .collect();
+        let mut raw_secret_masks = Vec::with_capacity(input.secret_masks.len());
+        for mask in input.secret_masks {
+            validate_absolute_path(&mask.path, "secret mask")?;
+            let canonical = canonicalize_existing_host_path(&mask.path);
+            for namespace_path in
+                translate_all_host_paths_with_mounts(&declared_host_mounts, &canonical)
+            {
+                raw_secret_masks.push(ReifiedSecretMask {
+                    path: namespace_path,
+                    kind: mask.kind,
+                });
+            }
+        }
+        raw_secret_masks.sort_by(|a, b| {
+            let kind_rank = |kind| match kind {
+                ReifiedSecretMaskKind::Directory => 0u8,
+                ReifiedSecretMaskKind::File => 1u8,
+            };
+            a.path
+                .components()
+                .count()
+                .cmp(&b.path.components().count())
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| kind_rank(a.kind).cmp(&kind_rank(b.kind)))
+        });
+        let mut masked_dirs = std::collections::BTreeSet::new();
+        let mut seen_masks = std::collections::BTreeSet::new();
+        let mut secret_masks = Vec::with_capacity(raw_secret_masks.len());
+        for mask in raw_secret_masks {
+            if masked_dirs
+                .iter()
+                .any(|dir: &PathBuf| mask.path.starts_with(dir))
+                || !seen_masks.insert(mask.path.clone())
+            {
+                continue;
+            }
+            if mask.kind == ReifiedSecretMaskKind::Directory {
+                masked_dirs.insert(mask.path.clone());
+            }
+            secret_masks.push(mask);
+        }
 
         Ok(Self {
             declared_host_mounts,
@@ -281,6 +348,7 @@ impl ReifiedNamespacePlan {
             argv: input.argv,
             command_path: input.command_path,
             package_script_roots,
+            secret_masks,
             rustup: input.rustup,
             scratch_tmp: ReifiedScratchTmpMount {
                 namespace_path: input.scratch_tmp_namespace_path,
@@ -357,6 +425,8 @@ pub struct ReifiedNamespacePlanInput {
     pub argv: Vec<String>,
     pub command_path: String,
     pub package_script_roots: Vec<PathBuf>,
+    /// Host paths masked inside mounted trees (Layer 1 exclusions and Layer 2 secrets).
+    pub secret_masks: Vec<ReifiedSecretMask>,
     /// Optional Host inspection passed to the native runner without Host IO in plan derivation.
     pub rustup: Option<ReifiedRustupEnvironment>,
     pub network: NetworkPosture,
@@ -406,6 +476,7 @@ impl ReifiedNamespacePlanInput {
             argv,
             command_path: LINUX_REIFIED_COMMAND_PATH.to_string(),
             package_script_roots: Vec::new(),
+            secret_masks: Vec::new(),
             rustup: None,
             network,
             execution_substrate,
@@ -423,6 +494,12 @@ impl ReifiedNamespacePlanInput {
     /// `ALAN_PACKAGE_SCRIPTS`.
     pub fn with_package_script_roots(mut self, roots: Vec<PathBuf>) -> Self {
         self.package_script_roots = roots;
+        self
+    }
+
+    /// Mask Layer 1 exclusions and Layer 2 secret files inside mounted trees.
+    pub fn with_secret_masks(mut self, masks: Vec<ReifiedSecretMask>) -> Self {
+        self.secret_masks = masks;
         self
     }
 
@@ -499,6 +576,26 @@ pub enum ReifiedNamespacePlanError {
     },
     #[error("cwd is outside the reified host mount view: {cwd:?}")]
     CwdOutsideView { cwd: PathBuf },
+}
+
+fn translate_all_host_paths_with_mounts(
+    mounts: &[ReifiedHostMount],
+    host_path: &Path,
+) -> Vec<PathBuf> {
+    if !host_path.is_absolute() || contains_parent_component(host_path) {
+        return Vec::new();
+    }
+    mounts
+        .iter()
+        .filter_map(|mount| {
+            let suffix = host_path.strip_prefix(&mount.host_path).ok()?;
+            if suffix.as_os_str().is_empty() {
+                Some(mount.namespace_path.clone())
+            } else {
+                Some(mount.namespace_path.join(suffix))
+            }
+        })
+        .collect()
 }
 
 pub(super) fn translate_host_path_with_mounts(

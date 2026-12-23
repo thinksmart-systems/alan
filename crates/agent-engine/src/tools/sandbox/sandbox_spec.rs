@@ -93,13 +93,23 @@ impl SandboxSpec {
         }
     }
 
-    /// Build the default sensitive-read denylist from the current user's home
-    /// directory. If the host home cannot be detected, keep the list empty
-    /// rather than guessing.
+    /// Build the default Layer 1 sensitive-read denylist from the current user's
+    /// home directory and platform data directory (Alan `Host Store` and
+    /// `System Store`). If neither can be detected, keep the list empty rather
+    /// than guessing.
     pub fn default_sensitive_read_denylist() -> Vec<PathBuf> {
-        dirs::home_dir()
+        let mut paths = dirs::home_dir()
             .map(|home| Self::sensitive_read_denylist_for_home(&home))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(data_dir) = dirs::data_dir() {
+            for store in ["Host Store", "System Store"] {
+                let candidate = data_dir.join("Alan").join(store);
+                if !paths.iter().any(|existing| candidate.starts_with(existing)) {
+                    paths.push(candidate);
+                }
+            }
+        }
+        paths
     }
 
     /// Compute the sensitive-read denylist for a single explicit Host Mount,
@@ -113,40 +123,58 @@ impl SandboxSpec {
         )
     }
 
-    /// Derive sensitive read-deny paths from an explicit home directory.
+    /// Derive Layer 1 structural exclusion paths from an explicit home directory.
+    ///
+    /// Excludes the full `~/Library` subtree (covering Keychains, browser vaults,
+    /// Mail, Messages, Group Containers, and macOS Alan stores), CLI credential
+    /// trees (`.ssh`, `.aws`, `.azure`, `.gnupg`, `.kube`, `.config/gh`,
+    /// `.config/gcloud`, `.docker`, `.cargo/credentials`, `.cargo/credentials.toml`,
+    /// `.npmrc`, `.netrc`, `.pypirc`), legacy dot-store directories (`.alan`,
+    /// `.alan-dev`), and default XDG Alan `Host Store` / `System Store`.
     pub fn sensitive_read_denylist_for_home(home_dir: &Path) -> Vec<PathBuf> {
-        let mut paths = [".alan", ".alan-dev"]
-            .into_iter()
-            .map(|name| home_dir.join(name))
-            .collect::<Vec<_>>();
+        [
+            ".alan",
+            ".alan-dev",
+            ".ssh",
+            ".aws",
+            ".azure",
+            ".cargo/credentials",
+            ".cargo/credentials.toml",
+            ".config/gcloud",
+            ".config/gh",
+            ".docker",
+            ".gnupg",
+            ".kube",
+            ".local/share/Alan/Host Store",
+            ".local/share/Alan/System Store",
+            ".netrc",
+            ".npmrc",
+            ".pypirc",
+            "Library",
+        ]
+        .into_iter()
+        .map(|relative| home_dir.join(relative))
+        .collect()
+    }
 
-        paths.extend(
-            [
-                ".ssh",
-                ".aws",
-                ".azure",
-                ".config/gcloud",
-                ".config/gh",
-                ".docker",
-                ".gnupg",
-                ".kube",
-                ".netrc",
-                ".npmrc",
-                ".pypirc",
-                "Library/Keychains",
-                "Library/Safari",
-                "Library/Application Support/Arc",
-                "Library/Application Support/BraveSoftware",
-                "Library/Application Support/Chromium",
-                "Library/Application Support/Firefox",
-                "Library/Application Support/Google/Chrome",
-                "Library/Application Support/com.apple.Safari",
-            ]
-            .into_iter()
-            .map(|relative| home_dir.join(relative)),
-        );
-
-        paths
+    /// Return `true` when `name` matches a Layer 2 secret filename pattern:
+    /// `.env`, `.env.*` (excluding `.env.example`, `.env.sample`, `.env.template`),
+    /// `*.pem`, `*.key`, `*.p12`, or `*credentials*.json`.
+    pub fn is_layer2_secret_filename(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        if lower == ".env" {
+            return true;
+        }
+        if lower.starts_with(".env.") {
+            return !matches!(
+                lower.as_str(),
+                ".env.example" | ".env.sample" | ".env.template"
+            );
+        }
+        if lower.ends_with(".pem") || lower.ends_with(".key") || lower.ends_with(".p12") {
+            return true;
+        }
+        lower.ends_with(".json") && lower.contains("credentials")
     }
 
     pub(super) fn exclude_explicit_mounts_from_read_denylist(mut self) -> Self {

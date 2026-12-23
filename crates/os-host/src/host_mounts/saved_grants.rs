@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alan_agent_engine::GitPushDelegationScope;
+use alan_agent_engine::tools::SandboxSpec;
 use alan_kernel::Pid;
 use alan_service_manager::{HostMountAccess, HostMountGrantRecord, HostMountService};
 use anyhow::{Context, Result, ensure};
@@ -21,6 +22,7 @@ use serde::{Deserialize, Serialize};
 mod directory_identity;
 
 use super::native_export_checked;
+use super::secret_guard::ensure_host_path_not_layer1_excluded;
 
 const STORE_VERSION: u32 = 1;
 
@@ -111,6 +113,10 @@ impl SavedProjectGrantStore {
         validate_git_push_rules(&git_push_rules)?;
 
         let root = inspect_non_symlink_directory(host_path)?;
+        ensure_host_path_not_layer1_excluded(
+            &root.path,
+            &SandboxSpec::default_sensitive_read_denylist(),
+        )?;
         let canonical_path = root.path;
         let label = label
             .map(str::trim)

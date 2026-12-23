@@ -158,6 +158,17 @@ impl EmbeddedAlan {
         )
     }
 
+    /// Approve one explicit single-use, non-persistent Layer 2 secret file read
+    /// override for a pending request without creating a standing delegation.
+    pub fn approve_secret_read_override(&self, request_id: &str) -> Result<HostMountGrantRecord> {
+        ensure!(
+            self.host_mounts_enabled,
+            "Host Mounts are disabled on this EmbeddedAlan instance"
+        );
+        let host_mount = self.manager().host_mount();
+        crate::host_mounts::approve_secret_read_override(&host_mount, request_id, "embedded-host")
+    }
+
     /// Cleanly stop the embedded Alan instance and its Service Manager.
     pub async fn shutdown(mut self) -> Result<()> {
         if let Some(manager) = self.manager.take() {

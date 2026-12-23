@@ -210,6 +210,21 @@ while [ "$mount_count" -gt 0 ]; do
   mount_count=$((mount_count - 1))
 done
 
+secret_file_mask="$1"; shift
+secret_mask_count="$1"; shift
+while [ "$secret_mask_count" -gt 0 ]; do
+  mask_kind="$1"; shift
+  mask_ns="$1"; shift
+  mask_target="${root}${mask_ns}"
+  if [ "$mask_kind" = "dir" ]; then
+    "$mount_bin" -t tmpfs -o ro,mode=000 tmpfs "$mask_target" || fail "mask secret dir ${mask_ns}"
+  else
+    "$mount_bin" --bind "$secret_file_mask" "$mask_target" || fail "mask secret file ${mask_ns}"
+    readonly_tree "$mask_target" || fail "remount secret file mask ${mask_ns} read-only"
+  fi
+  secret_mask_count=$((secret_mask_count - 1))
+done
+
 substrate_count="$1"; shift
 while [ "$substrate_count" -gt 0 ]; do
   namespace_path="$1"; shift

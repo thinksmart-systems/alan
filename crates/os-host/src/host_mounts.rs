@@ -5,22 +5,28 @@
 
 #[path = "host_mounts/saved_grants.rs"]
 pub mod saved_grants;
+#[path = "host_mounts/secret_guard.rs"]
+mod secret_guard;
 #[path = "host_mounts/shell_sandbox.rs"]
 mod shell_sandbox;
 #[path = "host_mounts/text_projection.rs"]
 mod text_projection;
 
+pub use secret_guard::approve_secret_read_override;
+pub(crate) use secret_guard::{native_export, native_export_workspace};
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use alan_agent_engine::tools::{PROTECTED_SUBPATHS, Sandbox, SandboxSpec, ToolExecutionAdapter};
-use alan_ap::InProcessTransport;
-use alan_hostfs::{HostDirAccess, HostDirFs, HostDirPolicy};
+use alan_agent_engine::tools::{Sandbox, SandboxSpec, ToolExecutionAdapter};
+use alan_ap::{ErrorCode, InProcessTransport};
+use alan_hostfs::HostDirFs;
 use alan_service_manager::{
     HostMountAccess, HostMountExport, HostMountExportAdapter, HostMountGrantRecord,
     HostMountService, HostMountToolProjection, PackageScriptProjection,
 };
 use anyhow::{Context, Result};
+use secret_guard::native_export_checked;
 use shell_sandbox::{longest_host_mount, longest_namespace_mount, normalize_tool_namespace_path};
 
 /// Native Host adapter. This is the only component that turns a raw Host path
@@ -32,6 +38,7 @@ struct NativeHostMountExport {
     tree: Arc<HostDirFs>,
     host_path: PathBuf,
     maximum_access: HostMountAccess,
+    staged_workspace: bool,
 }
 
 impl std::fmt::Debug for NativeHostMountExport {
@@ -55,12 +62,33 @@ impl HostMountExport for NativeHostMountExport {
         InProcessTransport::new(self.tree.clone())
     }
 
+    fn file_tree_for_process(&self, pid: u64) -> InProcessTransport {
+        InProcessTransport::new(self.tree.scoped_for_caller(pid))
+    }
+
     fn revoke(&self) {
         self.tree.revoke();
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn is_layer1_excluded(&self, relative_path: &[String]) -> bool {
+        self.tree.is_layer1_excluded(relative_path)
+    }
+
+    fn is_layer2_redacted(&self, relative_path: &[String]) -> bool {
+        self.tree.is_layer2_redacted(relative_path)
+    }
+
+    fn grant_single_use_secret_read(
+        &self,
+        pid: u64,
+        relative_path: &[String],
+    ) -> Result<(), ErrorCode> {
+        self.tree
+            .grant_single_use_secret_read_for_caller(pid, relative_path)
     }
 }
 
@@ -69,6 +97,7 @@ struct NativeToolMount {
     namespace_path: PathBuf,
     host_path: PathBuf,
     access: HostMountAccess,
+    staged_workspace: bool,
 }
 
 #[derive(Debug)]
@@ -260,6 +289,7 @@ impl HostMountExportAdapter for NativeHostMountExportAdapter {
                     namespace_path: projection.namespace_path.clone(),
                     host_path: export.host_path.clone(),
                     access: projection.access,
+                    staged_workspace: export.staged_workspace,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -298,6 +328,11 @@ impl HostMountExportAdapter for NativeHostMountExportAdapter {
         let mut projection_mounts = mounts.clone();
         projection_mounts.extend(package_script_mounts.iter().cloned());
         let sandbox_mounts = shell_sandbox::sandbox_host_mounts(&mounts);
+        let staged_workspace_roots = mounts
+            .iter()
+            .filter(|mount| mount.staged_workspace)
+            .map(|mount| mount.host_path.clone())
+            .collect::<Vec<_>>();
         let shell_sandbox =
             shell_sandbox::build_shell_sandbox_for_mount(&mounts, &package_script_mounts, selected);
         Ok(Arc::new(NativeToolExecutionAdapter {
@@ -306,7 +341,8 @@ impl HostMountExportAdapter for NativeHostMountExportAdapter {
             projection_mounts,
             namespace_cwd,
             cwd,
-            sandbox: Sandbox::from_spec(SandboxSpec::from_host_mounts(&sandbox_mounts)),
+            sandbox: Sandbox::from_spec(SandboxSpec::from_host_mounts(&sandbox_mounts))
+                .with_staged_workspace_roots(staged_workspace_roots),
             shell_sandbox,
         }))
     }
@@ -320,6 +356,10 @@ pub fn approve_host_mount(
     provenance: impl Into<String>,
     actor: impl Into<String>,
 ) -> Result<HostMountGrantRecord> {
+    anyhow::ensure!(
+        service.pending_secret_read_override(request_id).is_none(),
+        "single-use Layer 2 secret read override `{request_id}` must be approved via approve_secret_read_override"
+    );
     let request = service
         .pending_request(request_id)
         .with_context(|| format!("unknown Host Mount request `{request_id}`"))?;
@@ -335,53 +375,6 @@ pub fn approve_host_mount(
         }
     };
     service.approve_export(request_id, export, provenance, actor)
-}
-
-pub(crate) fn native_export(
-    namespace_path: &str,
-    host_path: &Path,
-    access: HostMountAccess,
-) -> Result<Arc<dyn HostMountExport>> {
-    native_export_checked(namespace_path, host_path, access, None)
-}
-
-fn native_export_checked(
-    namespace_path: &str,
-    host_path: &Path,
-    access: HostMountAccess,
-    validated: Option<&std::fs::File>,
-) -> Result<Arc<dyn HostMountExport>> {
-    let access_mode = match access {
-        HostMountAccess::ReadOnly => HostDirAccess::ReadOnly,
-        HostMountAccess::ReadWrite => HostDirAccess::ReadWrite,
-    };
-    let host_path = canonical_host_path(host_path)?;
-    let policy = HostDirPolicy::for_host_mount(
-        &host_path,
-        &SandboxSpec::read_denylist_for_mount(&host_path),
-        PROTECTED_SUBPATHS,
-    );
-    let tree = Arc::new(
-        HostDirFs::new(&host_path, access_mode)
-            .map(|fs| fs.with_policy(policy))
-            .with_context(|| {
-                format!(
-                    "failed to export host directory {} at {namespace_path}",
-                    host_path.display()
-                )
-            })?,
-    );
-    if let Some(directory) = validated {
-        anyhow::ensure!(
-            tree.root_matches(&directory.metadata()?),
-            "saved grant directory changed before activation"
-        );
-    }
-    Ok(Arc::new(NativeHostMountExport {
-        tree,
-        host_path,
-        maximum_access: access,
-    }))
 }
 
 pub(crate) fn native_export_host_path(export: &dyn HostMountExport) -> Option<PathBuf> {

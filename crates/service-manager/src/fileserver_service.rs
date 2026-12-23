@@ -7,10 +7,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use alan_agent_engine::TrustPosture;
-use alan_agent_engine::tools::{
-    ReifiedMountAccess, Sandbox, SandboxBackendKind, SandboxHostMount, SandboxSpec, detect_backend,
-    seatbelt_profile,
-};
+use alan_agent_engine::tools::{ReifiedMountAccess, Sandbox, SandboxHostMount, SandboxSpec};
 use alan_ap::{Fid, FileServer, ImportedFileServer, InProcessTransport, WireTransportClient};
 use alan_kernel::{Access, LiveNamespace, Namespace, SrvFs};
 use anyhow::{Context, Result, bail, ensure};
@@ -729,26 +726,21 @@ fn prepare_confined_command(
         FileserverTransportSpec::Stdio { args, env, .. } => (args.as_slice(), Some(env)),
         FileserverTransportSpec::UnixSocket { .. } => (&[][..], None),
     };
+    // Installed package content lives under macOS `~/Library/Application Support/Alan/System Store/packages/`.
+    // Re-allow reading only this package's own read-only tree while keeping surrounding `~/Library` denied.
+    let package_roots: Vec<PathBuf> = spec
+        .host_mounts
+        .iter()
+        .filter(|mount| mount.namespace_path == Path::new("/lib/pkg"))
+        .map(|mount| mount.host_path.clone())
+        .collect();
     let is_unix_socket = socket_path.is_some();
-    let mut command = if is_unix_socket
-        && !allow_network
-        && !grant.trust_posture.is_unsandboxed_host_account()
-        && detect_backend() == SandboxBackendKind::Seatbelt
-    {
-        // Seatbelt `(deny network*)` rejects AF_UNIX bind/connect unless `(local unix)` is granted.
-        let mut profile = seatbelt_profile(&spec.writable_roots, &spec.read_denylist, false);
-        profile = profile.replacen(
-            "(deny network*)\n",
-            "(deny network*)\n(allow network-bind (local unix))\n(allow network-inbound (local unix))\n(allow network-outbound (local unix))\n",
-            1,
-        );
-        profile.push_str(&seatbelt_read_only_rules(spec));
-        let mut cmd = Command::new("/usr/bin/sandbox-exec");
-        cmd.arg("-p").arg(profile).arg(executable).args(args);
-        cmd.current_dir(runtime_dir);
-        cmd
+    let sandbox = Sandbox::from_spec(spec.clone())
+        .with_trust_posture(grant.trust_posture)
+        .with_staged_workspace_roots(package_roots);
+    let mut command = if is_unix_socket && !allow_network {
+        sandbox.build_confined_unix_socket_program_command(executable, args, runtime_dir)?
     } else {
-        let sandbox = Sandbox::from_spec(spec.clone()).with_trust_posture(grant.trust_posture);
         sandbox.build_confined_program_command(executable, args, runtime_dir, allow_network)?
     };
 
@@ -779,37 +771,6 @@ fn prepare_confined_command(
     #[cfg(unix)]
     command.process_group(0);
     Ok(command)
-}
-
-fn seatbelt_read_only_rules(spec: &SandboxSpec) -> String {
-    let esc = |p: &Path| {
-        fs_canonical_or_owned(p)
-            .display()
-            .to_string()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-    };
-    spec.readable_roots
-        .iter()
-        .filter(|root| !spec.writable_roots.contains(root))
-        .map(|root| {
-            let ex: Vec<_> = spec
-                .writable_roots
-                .iter()
-                .filter(|w| w.starts_with(root))
-                .map(|w| format!("(require-not (subpath \"{}\"))", esc(w)))
-                .collect();
-            if ex.is_empty() {
-                format!("(deny file-write* (subpath \"{}\"))\n", esc(root))
-            } else {
-                format!(
-                    "(deny file-write* (require-all (subpath \"{}\") {}))\n",
-                    esc(root),
-                    ex.join(" ")
-                )
-            }
-        })
-        .collect()
 }
 
 const BAD_ENV: &[&str] = &[

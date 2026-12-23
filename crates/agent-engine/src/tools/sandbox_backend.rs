@@ -16,6 +16,7 @@
 //! tooling is present, otherwise the path-guard fallback (under which bash must
 //! not auto-run — the policy escalates it).
 
+mod landlock_rules;
 mod seatbelt;
 
 use std::fmt;
@@ -26,10 +27,14 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+pub(crate) use landlock_rules::collect_reified_secret_masks;
+#[cfg(target_os = "linux")]
+pub(crate) use landlock_rules::plan_landlock_fs;
 pub use seatbelt::seatbelt_profile;
 pub(crate) use seatbelt::{
     read_denylist_excluding_writable_roots, seatbelt_host_mount_exclusions,
-    seatbelt_profile_for_loopback_proxy, seatbelt_read_only,
+    seatbelt_layer2_secret_read_denies, seatbelt_profile_for_loopback_proxy, seatbelt_read_only,
+    seatbelt_staged_workspace_read_allows,
 };
 
 /// Available sandbox enforcement backends, in order of strength.
@@ -795,16 +800,28 @@ fn landlock_available() -> bool {
     false
 }
 
-/// Apply a Landlock ruleset to the current (child) process: allow reads
-/// everywhere, restrict writes to writable roots and temp directories, and deny
-/// all outbound/listening TCP network access (Landlock ABI v4, best-effort).
+/// Apply a Landlock ruleset to the current (child) process: enforce Layer 1
+/// `read_denylist` exclusions and Layer 2 filename-pattern redaction across
+/// writable roots, restrict writes to writable roots and temp directories, and
+/// deny all outbound/listening TCP network access (Landlock ABI v4, best-effort).
 ///
 /// Intended to run in a `pre_exec` hook so it confines the spawned shell, not
 /// the host Process. Returns an `io::Error` (fail-closed) when enforcement fails.
-#[cfg(target_os = "linux")]
-pub fn apply_landlock(
+#[cfg(all(target_os = "linux", test))]
+pub(crate) fn apply_landlock(
     writable_roots: &[PathBuf],
     read_denylist: &[PathBuf],
+    allow_network: bool,
+) -> std::io::Result<()> {
+    let plan =
+        landlock_rules::plan_landlock_fs(writable_roots, writable_roots, read_denylist, &[])?;
+    apply_landlock_plan(&plan, allow_network)
+}
+
+/// Apply a precomputed [`landlock_rules::LandlockFsPlan`] inside a `pre_exec` hook.
+#[cfg(target_os = "linux")]
+pub(crate) fn apply_landlock_plan(
+    plan: &landlock_rules::LandlockFsPlan,
     allow_network: bool,
 ) -> std::io::Result<()> {
     use landlock::{
@@ -819,32 +836,7 @@ pub fn apply_landlock(
     // `CompatLevel::BestEffort` degrades gracefully on older kernels.
     let fs_abi = ABI::V5;
     let net_abi = ABI::V4;
-    // Landlock's allow-list model cannot express a read denylist while reads are
-    // otherwise allowed everywhere. P1 threads the value for signature stability.
-    let _ = read_denylist;
-
-    let mut writable = writable_roots.to_vec();
-    for extra in [
-        "/tmp",
-        "/var/tmp",
-        // Standard writable device files must stay writable so ordinary commands
-        // (e.g. `echo > /dev/null`) are not broken by confinement. Block-device
-        // writes are denied earlier by the policy red line, not here.
-        "/dev/null",
-        "/dev/zero",
-        "/dev/full",
-        "/dev/tty",
-        "/dev/random",
-        "/dev/urandom",
-    ] {
-        writable.push(std::path::PathBuf::from(extra));
-    }
-    if let Ok(tmpdir) = std::env::var("TMPDIR")
-        && !tmpdir.is_empty()
-    {
-        writable.push(std::path::PathBuf::from(tmpdir));
-    }
-    writable.retain(|path| path.exists());
+    let write_no_read = (AccessFs::from_write(fs_abi) & !AccessFs::Refer) | AccessFs::ReadDir;
 
     let to_io = |err| std::io::Error::other(format!("landlock enforcement failed: {err}"));
     // Best-effort: on kernels without Landlock network support the net handling
@@ -860,15 +852,37 @@ pub fn apply_landlock(
             .handle_access(AccessNet::from_all(net_abi))
             .map_err(to_io)?;
     }
-    ruleset
-        .create()
-        .map_err(to_io)?
-        .add_rules(path_beneath_rules(["/"], AccessFs::from_read(fs_abi)))
-        .map_err(to_io)?
-        .add_rules(path_beneath_rules(&writable, AccessFs::from_all(fs_abi)))
-        .map_err(to_io)?
-        .restrict_self()
-        .map_err(to_io)?;
+    let mut created = ruleset.create().map_err(to_io)?;
+    if !plan.read_full.is_empty() {
+        created = created
+            .add_rules(path_beneath_rules(
+                &plan.read_full,
+                AccessFs::from_read(fs_abi),
+            ))
+            .map_err(to_io)?;
+    }
+    if !plan.read_dir_only.is_empty() {
+        created = created
+            .add_rules(path_beneath_rules(&plan.read_dir_only, AccessFs::ReadDir))
+            .map_err(to_io)?;
+    }
+    if !plan.write_full.is_empty() {
+        created = created
+            .add_rules(path_beneath_rules(
+                &plan.write_full,
+                AccessFs::from_all(fs_abi),
+            ))
+            .map_err(to_io)?;
+    }
+    if !plan.write_without_read_file.is_empty() {
+        created = created
+            .add_rules(path_beneath_rules(
+                &plan.write_without_read_file,
+                write_no_read,
+            ))
+            .map_err(to_io)?;
+    }
+    created.restrict_self().map_err(to_io)?;
     Ok(())
 }
 

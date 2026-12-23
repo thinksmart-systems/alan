@@ -222,7 +222,9 @@ fn test_reified_backend_preserves_native_paths_and_script_body() {
     );
 
     let plan = crate::tools::reified_namespace::ReifiedNamespacePlan::derive(
-        sandbox.reified_namespace_input_for_command(&script, temp.path(), false),
+        sandbox
+            .reified_namespace_input_for_command(&script, temp.path(), false)
+            .unwrap(),
     )
     .unwrap();
 
@@ -323,7 +325,9 @@ fn reified_namespace_plan_carries_package_script_roots_into_path_and_env() {
     .with_package_script_roots(vec![canonical_scripts.clone()]);
 
     let plan = crate::tools::reified_namespace::ReifiedNamespacePlan::derive(
-        sandbox.reified_namespace_input_for_command("check_out.py", &canonical_project, false),
+        sandbox
+            .reified_namespace_input_for_command("check_out.py", &canonical_project, false)
+            .unwrap(),
     )
     .unwrap();
 

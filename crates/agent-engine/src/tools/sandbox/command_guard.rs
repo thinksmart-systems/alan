@@ -74,18 +74,17 @@ impl Sandbox {
             }
         }
 
-        let mut expects_redirection_target = false;
+        let mut redirection_operator: Option<&str> = None;
         for token in &tokens {
             let role = token_path_role(trimmed, token);
             let token = &token.decoded;
-            if expects_redirection_target {
-                self.validate_redirection_target(token, cwd)?;
-                expects_redirection_target = false;
+            if let Some(operator) = redirection_operator.take() {
+                self.validate_redirection_target(token, cwd, operator)?;
                 continue;
             }
 
             if is_file_redirection_operator(token) {
-                expects_redirection_target = true;
+                redirection_operator = Some(token.as_str());
                 continue;
             }
 
@@ -142,15 +141,41 @@ impl Sandbox {
         Ok(())
     }
 
+    pub(super) fn ensure_path_not_layer2_secret(&self, path: &Path, action: &str) -> Result<()> {
+        if self.trust_posture.is_unsandboxed_host_account() {
+            return Ok(());
+        }
+        let resolved = self.normalized_path(path);
+        let redacted_name = [path, resolved.as_path()]
+            .into_iter()
+            .find_map(|candidate| {
+                let name = candidate.file_name()?.to_str()?;
+                super::SandboxSpec::is_layer2_secret_filename(name).then_some(name.to_string())
+            });
+        if let Some(name) = redacted_name {
+            return Err(anyhow!(
+                "secret-redacted: {action} on '{name}' requires explicit single-use human confirmation"
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn ensure_path_not_read_denied(&self, path: &Path, action: &str) -> Result<()> {
-        let resolved_path = self.normalized_path(path);
+        let resolved_path = self.resolved_path_with_existing_parents(path);
+        let lexical_path = lexically_normalize_path(&if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.primary_host_root().join(path)
+        });
         for deny_path in &self.spec.read_denylist {
-            let canonical_deny = self
-                .canonicalize(deny_path)
-                .unwrap_or_else(|_| lexically_normalize_path(deny_path));
-            let normalized_deny = lexically_normalize_path(deny_path);
-            if resolved_path.starts_with(&canonical_deny)
-                || resolved_path.starts_with(&normalized_deny)
+            let wildcard = super::is_cargo_credentials_deny_path(deny_path);
+            let deny_variants = super::comparable_path_variants(deny_path);
+            let matched = deny_variants.iter().any(|deny| {
+                super::path_matches_read_deny_entry(&resolved_path, deny, wildcard)
+                    || super::path_matches_read_deny_entry(&lexical_path, deny, wildcard)
+            });
+            if matched
+                && !self.staged_workspace_exempts_ancestor(&resolved_path, &deny_variants, wildcard)
             {
                 return Err(anyhow!(
                     "Sandbox backend {} blocks {} under sensitive read-deny path: {}",
@@ -161,6 +186,29 @@ impl Sandbox {
             }
         }
         Ok(())
+    }
+
+    fn staged_workspace_exempts_ancestor(
+        &self,
+        resolved_path: &Path,
+        deny_variants: &[PathBuf],
+        wildcard: bool,
+    ) -> bool {
+        self.staged_workspace_roots
+            .iter()
+            .chain(&self.package_script_roots)
+            .any(|workspace_root| {
+                let ws_variants = super::comparable_path_variants(workspace_root);
+                let path_in_ws = ws_variants
+                    .iter()
+                    .any(|ws| super::path_matches_read_deny_entry(resolved_path, ws, false));
+                let deny_is_ancestor = ws_variants.iter().any(|ws| {
+                    deny_variants
+                        .iter()
+                        .any(|deny| super::path_matches_read_deny_entry(ws, deny, wildcard))
+                });
+                path_in_ws && deny_is_ancestor
+            })
     }
 
     fn protected_subpath_component(&self, path: &Path) -> Option<&'static str> {
@@ -287,12 +335,28 @@ impl Sandbox {
             } else {
                 self.ensure_path_not_multiply_linked(&validation_path, "process path reference")?;
             }
+            if !self.active_backend().is_os_enforced() {
+                self.ensure_path_not_layer2_secret(&validation_path, "process path reference")?;
+            }
+        } else if !self.active_backend().is_os_enforced() {
+            let candidate = cwd.join(token);
+            if super::SandboxSpec::is_layer2_secret_filename(token)
+                || std::fs::symlink_metadata(&candidate).is_ok()
+            {
+                self.ensure_path_not_read_denied(&candidate, "process path reference")?;
+                self.ensure_path_not_layer2_secret(&candidate, "process path reference")?;
+            }
         }
 
         Ok(())
     }
 
-    pub(super) fn validate_redirection_target(&self, token: &str, cwd: &Path) -> Result<()> {
+    pub(super) fn validate_redirection_target(
+        &self,
+        token: &str,
+        cwd: &Path,
+        operator: &str,
+    ) -> Result<()> {
         if token.is_empty() {
             return Err(anyhow!("Command ends with an incomplete redirection"));
         }
@@ -321,6 +385,12 @@ impl Sandbox {
         }
         self.ensure_path_not_protected(&validation_path, "process path reference")?;
         self.ensure_path_not_multiply_linked(&validation_path, "process path reference")?;
+        if matches!(operator, "<" | "<>") {
+            self.ensure_path_not_read_denied(&validation_path, "process path reference")?;
+            if !self.active_backend().is_os_enforced() {
+                self.ensure_path_not_layer2_secret(&validation_path, "process path reference")?;
+            }
+        }
         Ok(())
     }
 
@@ -420,6 +490,9 @@ impl Sandbox {
         self.ensure_path_not_protected(literal_path, "process path reference")?;
         if read_only_command {
             self.ensure_path_not_read_denied(literal_path, "process path reference")?;
+        }
+        if !self.active_backend().is_os_enforced() {
+            self.ensure_path_not_layer2_secret(literal_path, "process path reference")?;
         }
         Ok(())
     }

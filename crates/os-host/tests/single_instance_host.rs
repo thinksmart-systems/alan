@@ -304,3 +304,196 @@ async fn concurrent_workstreams_inside_one_host_isolate_mounts_from_root_and_sib
     shutdown.cancel();
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn host_command_plane_approves_single_use_layer2_secret_read_override() {
+    use alan_ap::{ErrorCode, Fid, InProcessTransport, OpenMode, Request, Response};
+    use alan_kernel::{LiveNamespace, MountFs, Namespace, Pid};
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let endpoint_root = dir.path().join("run");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join(".env"), "API_TOKEN=command-plane-secret\n").unwrap();
+    std::fs::write(project.join("private.key"), "PRIVATE_KEY\n").unwrap();
+
+    let paths = HostEndpointPaths::from_endpoint_dir(&endpoint_root).unwrap();
+    let host = AlanOsHost::boot(ephemeral_config(HostOwnerKind::Cli), paths.clone())
+        .await
+        .unwrap();
+    let host_mount_service = host.host_mount_service();
+
+    let shutdown = CancellationToken::new();
+    let shutdown_req = shutdown.clone();
+    let server =
+        tokio::spawn(async move { host.serve_until(shutdown_req.cancelled_owned()).await });
+
+    let pid = 42_u64;
+    let ns = LiveNamespace::new(Namespace::new());
+    host_mount_service.register_process(Pid::new(pid), ns.clone());
+    let hm = InProcessTransport::new(host_mount_service.file_server_for_process(pid));
+
+    let submit_request = |namespace_path: &'static str| {
+        let hm = hm.clone();
+        async move {
+            hm.call(Request::Walk {
+                fid: Fid::ROOT,
+                newfid: Fid::new(1),
+                names: vec!["requests".into(), "clone".into()],
+            })
+            .await
+            .unwrap();
+            hm.call(Request::Open {
+                fid: Fid::new(1),
+                mode: OpenMode::ReadWrite,
+            })
+            .await
+            .unwrap();
+            let Response::Read { data } = hm
+                .call(Request::Read {
+                    fid: Fid::new(1),
+                    offset: 0,
+                    count: 128,
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("expected request id");
+            };
+            let request_id = String::from_utf8(data).unwrap();
+            let doc = serde_json::to_vec(&serde_json::json!({
+                "namespace_path": namespace_path,
+                "access": "read_only",
+                "reason": "command plane secret override test",
+            }))
+            .unwrap();
+            hm.call(Request::Write {
+                fid: Fid::new(1),
+                offset: 0,
+                data: doc,
+            })
+            .await
+            .unwrap();
+            hm.call(Request::Clunk { fid: Fid::new(1) }).await.unwrap();
+            request_id
+        }
+    };
+
+    let command_plane = HostCommandPlane::new(paths.clone());
+
+    // 1. Mount `/mnt/project` through the live HostCommandPlane.
+    let dir_req_id = submit_request("/mnt/project").await;
+    let project_grant = command_plane
+        .approve_host_mount(&dir_req_id, project.clone())
+        .await
+        .unwrap();
+
+    let root = InProcessTransport::new(std::sync::Arc::new(MountFs::from_live_namespace(ns)));
+
+    // 2. `.env` fails open with SecretRedacted by default.
+    root.call(Request::Walk {
+        fid: Fid::ROOT,
+        newfid: Fid::new(10),
+        names: vec!["mnt".into(), "project".into(), ".env".into()],
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        root.call(Request::Open {
+            fid: Fid::new(10),
+            mode: OpenMode::Read,
+        })
+        .await,
+        Err(ErrorCode::SecretRedacted)
+    );
+    root.call(Request::Clunk { fid: Fid::new(10) })
+        .await
+        .unwrap();
+
+    // 3. Request single-use Layer 2 override for `/mnt/project/.env`.
+    let secret_req_id = submit_request("/mnt/project/.env").await;
+    assert!(
+        host_mount_service
+            .pending_secret_read_override(&secret_req_id)
+            .is_some()
+    );
+
+    // Regular directory approval refuses the Layer 2 secret override and leaves it pending.
+    assert!(
+        command_plane
+            .approve_host_mount(&secret_req_id, project.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        host_mount_service
+            .pending_secret_read_override(&secret_req_id)
+            .is_some()
+    );
+
+    // 4. Approve through the live HostCommandPlane single-use override endpoint.
+    let approved = command_plane
+        .approve_secret_read_override(&secret_req_id)
+        .await
+        .unwrap();
+    assert_eq!(approved.id, project_grant.id);
+    assert_eq!(
+        Shell::new(hm.clone()).ls("/grants").await.unwrap(),
+        vec![project_grant.id]
+    );
+
+    // 5. First read of `.env` succeeds once.
+    root.call(Request::Walk {
+        fid: Fid::ROOT,
+        newfid: Fid::new(11),
+        names: vec!["mnt".into(), "project".into(), ".env".into()],
+    })
+    .await
+    .unwrap();
+    root.call(Request::Open {
+        fid: Fid::new(11),
+        mode: OpenMode::Read,
+    })
+    .await
+    .unwrap();
+    let Response::Read { data } = root
+        .call(Request::Read {
+            fid: Fid::new(11),
+            offset: 0,
+            count: 256,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected .env read bytes");
+    };
+    assert_eq!(data, b"API_TOKEN=command-plane-secret\n");
+    root.call(Request::Clunk { fid: Fid::new(11) })
+        .await
+        .unwrap();
+
+    // 6. Second read of `.env` and sibling `private.key` both fail closed as SecretRedacted.
+    for (fid_num, name) in [(12, ".env"), (13, "private.key")] {
+        let fid = Fid::new(fid_num);
+        root.call(Request::Walk {
+            fid: Fid::ROOT,
+            newfid: fid,
+            names: vec!["mnt".into(), "project".into(), name.into()],
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            root.call(Request::Open {
+                fid,
+                mode: OpenMode::Read,
+            })
+            .await,
+            Err(ErrorCode::SecretRedacted),
+            "{name} must stay SecretRedacted"
+        );
+        root.call(Request::Clunk { fid }).await.unwrap();
+    }
+
+    shutdown.cancel();
+    server.await.unwrap().unwrap();
+}

@@ -99,6 +99,7 @@ mod tests {
             host_path: host.into(),
             namespace_path: namespace.into(),
             access: HostMountAccess::ReadWrite,
+            staged_workspace: false,
         }
     }
 

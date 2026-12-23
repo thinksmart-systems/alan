@@ -191,3 +191,342 @@ fn seatbelt_isolates_inactive_grants_even_inside_temporary_storage() {
         }
     }
 }
+
+#[test]
+fn seatbelt_profile_mirrors_layer1_home_exclusions_and_staged_workspace_carveout() {
+    let home = Path::new("/Users/alice");
+    let denylist = SandboxSpec::sensitive_read_denylist_for_home(home);
+    let writable_roots = vec![home.join("Developer/project")];
+    let profile = seatbelt_profile(&writable_roots, &denylist, false);
+
+    for expected in [
+        "/Users/alice/Library",
+        "/Users/alice/.ssh",
+        "/Users/alice/.aws",
+        "/Users/alice/.azure",
+        "/Users/alice/.gnupg",
+        "/Users/alice/.kube",
+        "/Users/alice/.config/gh",
+        "/Users/alice/.config/gcloud",
+        "/Users/alice/.docker",
+        "/Users/alice/.cargo/credentials",
+        "/Users/alice/.cargo/credentials.toml",
+        "/Users/alice/.npmrc",
+        "/Users/alice/.netrc",
+        "/Users/alice/.pypirc",
+        "/Users/alice/.alan",
+        "/Users/alice/.alan-dev",
+        "/Users/alice/.local/share/Alan/Host Store",
+        "/Users/alice/.local/share/Alan/System Store",
+    ] {
+        assert!(
+            profile.contains(&format!(
+                "(deny file-read* (literal \"{expected}\") (subpath \"{expected}\"))"
+            )),
+            "Seatbelt profile missing Layer 1 deny for {expected}"
+        );
+    }
+
+    assert!(profile.contains("(deny file-read* (regex #\"^/[uU][sS][eE][rR][sS]/[aA][lL][iI][cC][eE]/\\.[cC][aA][rR][gG][oO]/[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]\"))"));
+
+    let staged = home.join("Library/Application Support/Alan/System Store/workspaces/1/ws/tree");
+    let allows = seatbelt_staged_workspace_read_allows(std::slice::from_ref(&staged));
+    assert!(allows.contains(&format!(
+        "(allow file-read* (subpath \"{}\"))",
+        staged.display()
+    )));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seatbelt_enforces_layer1_library_and_cargo_credentials_on_macos() {
+    if !super::super::seatbelt_available() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let canonical_home = std::fs::canonicalize(home.path()).unwrap();
+    std::fs::create_dir_all(canonical_home.join("Library/Keychains")).unwrap();
+    std::fs::write(
+        canonical_home.join("Library/Keychains/login.keychain"),
+        "SECRET_KEYCHAIN",
+    )
+    .unwrap();
+    std::fs::create_dir_all(canonical_home.join(".cargo")).unwrap();
+    std::fs::write(
+        canonical_home.join(".cargo/credentials.toml"),
+        "CARGO_SECRET",
+    )
+    .unwrap();
+    std::fs::write(
+        canonical_home.join(".cargo/credentials.bak"),
+        "CARGO_BAK_SECRET",
+    )
+    .unwrap();
+    std::fs::write(canonical_home.join(".cargo/config.toml"), "CARGO_CFG_OK").unwrap();
+    std::fs::write(canonical_home.join("public.txt"), "PUBLIC_OK").unwrap();
+
+    // Pass uncanonicalized `home.path()` to verify existing-parent canonicalization (`/var` -> `/private/var`).
+    let denylist = SandboxSpec::sensitive_read_denylist_for_home(home.path());
+    let profile = seatbelt_profile(std::slice::from_ref(&canonical_home), &denylist, false);
+
+    let run = |script: String| {
+        std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &profile, "/bin/sh", "-c", &script])
+            .output()
+            .unwrap()
+    };
+
+    let public = run(format!(
+        "cat '{}'",
+        canonical_home.join("public.txt").display()
+    ));
+    if !public.status.success() {
+        return; // Restricted runner cannot invoke sandbox-exec.
+    }
+    assert_eq!(public.stdout, b"PUBLIC_OK");
+    let cargo_cfg = run(format!(
+        "cat '{}'",
+        canonical_home.join(".cargo/config.toml").display()
+    ));
+    assert!(cargo_cfg.status.success());
+    assert_eq!(cargo_cfg.stdout, b"CARGO_CFG_OK");
+
+    for blocked in [
+        canonical_home.join("Library/Keychains/login.keychain"),
+        canonical_home.join(".cargo/credentials.toml"),
+        canonical_home.join(".cargo/credentials.bak"),
+        canonical_home.join(".cargo/Credentials.bak"),
+        canonical_home.join(".CARGO/CREDENTIALS.TOML"),
+    ] {
+        let out = run(format!("cat '{}'", blocked.display()));
+        assert!(
+            !out.status.success(),
+            "Seatbelt must block reading {}",
+            blocked.display()
+        );
+        assert!(out.stdout.is_empty());
+    }
+
+    // Symlinked `~/.cargo -> ~/dotfiles/cargo_home` must preserve the `.cargo/credentials*`
+    // wildcard regex on the canonical target path too.
+    let sym_home = tempfile::tempdir().unwrap();
+    let canonical_sym_home = std::fs::canonicalize(sym_home.path()).unwrap();
+    let real_cargo_dir = canonical_sym_home.join("dotfiles/cargo_home");
+    std::fs::create_dir_all(&real_cargo_dir).unwrap();
+    std::fs::write(real_cargo_dir.join("credentials.bak"), "SYMLINK_CARGO_BAK").unwrap();
+    std::fs::write(real_cargo_dir.join("config.toml"), "SYMLINK_CFG_OK").unwrap();
+    std::os::unix::fs::symlink(&real_cargo_dir, canonical_sym_home.join(".cargo")).unwrap();
+
+    let sym_denylist = SandboxSpec::sensitive_read_denylist_for_home(sym_home.path());
+    let sym_profile = seatbelt_profile(
+        std::slice::from_ref(&canonical_sym_home),
+        &sym_denylist,
+        false,
+    );
+    let sym_blocked = std::process::Command::new("/usr/bin/sandbox-exec")
+        .args([
+            "-p",
+            &sym_profile,
+            "/bin/sh",
+            "-c",
+            &format!("cat '{}'", real_cargo_dir.join("credentials.bak").display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !sym_blocked.status.success(),
+        "Seatbelt must block credentials.bak through symlinked .cargo directory"
+    );
+    assert!(sym_blocked.stdout.is_empty());
+    let sym_allowed = std::process::Command::new("/usr/bin/sandbox-exec")
+        .args([
+            "-p",
+            &sym_profile,
+            "/bin/sh",
+            "-c",
+            &format!("cat '{}'", real_cargo_dir.join("config.toml").display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(sym_allowed.status.success());
+    assert_eq!(sym_allowed.stdout, b"SYMLINK_CFG_OK");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seatbelt_enforces_layer2_secret_read_data_redaction_while_keeping_readdir_and_templates() {
+    if !super::super::seatbelt_available() {
+        return;
+    }
+    let repo = tempfile::tempdir().unwrap();
+    let canonical_repo = std::fs::canonicalize(repo.path()).unwrap();
+    std::fs::write(canonical_repo.join(".env"), "ENV_SECRET=1\n").unwrap();
+    std::fs::write(canonical_repo.join(".env.local"), "LOCAL_SECRET=2\n").unwrap();
+    std::fs::write(canonical_repo.join(".env.example"), "EXAMPLE_OK=1\n").unwrap();
+    std::fs::write(canonical_repo.join(".env.sample"), "SAMPLE_OK=1\n").unwrap();
+    std::fs::write(canonical_repo.join(".env.template"), "TEMPLATE_OK=1\n").unwrap();
+    std::fs::write(canonical_repo.join("private.key"), "PRIVATE_KEY\n").unwrap();
+    std::fs::write(canonical_repo.join("cert.pem"), "CERT_PEM\n").unwrap();
+    std::fs::write(canonical_repo.join("bundle.p12"), "BUNDLE_P12\n").unwrap();
+    std::fs::write(
+        canonical_repo.join("gcp_credentials.json"),
+        "{\"secret\":true}\n",
+    )
+    .unwrap();
+    std::fs::write(canonical_repo.join("config.json"), "{\"public\":true}\n").unwrap();
+    std::os::unix::fs::symlink(
+        canonical_repo.join(".env"),
+        canonical_repo.join("innocent.txt"),
+    )
+    .unwrap();
+
+    let external = tempfile::tempdir().unwrap();
+    let canonical_external = std::fs::canonicalize(external.path()).unwrap();
+    std::fs::write(canonical_external.join(".env"), "EXT_SECRET=9\n").unwrap();
+    std::fs::write(canonical_external.join(".env.example"), "EXT_EXAMPLE=1\n").unwrap();
+    std::fs::write(canonical_external.join("safe.txt"), "EXT_SAFE\n").unwrap();
+    std::os::unix::fs::symlink(&canonical_external, canonical_repo.join("linked")).unwrap();
+    std::os::unix::fs::symlink(&canonical_repo, canonical_external.join("cycle_back")).unwrap();
+    std::os::unix::fs::symlink(
+        canonical_external.join(".env"),
+        canonical_repo.join("ext_env_alias"),
+    )
+    .unwrap();
+    let plain_dir = canonical_repo.join("nested_plain");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+    std::fs::write(
+        plain_dir.join("plain_backing.txt"),
+        "SECRET_VIA_SYMLINK=1\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        plain_dir.join("plain_backing.txt"),
+        canonical_repo.join(".env.linked"),
+    )
+    .unwrap();
+    let sub_with_env = canonical_repo.join("sub_with_env");
+    std::fs::create_dir_all(&sub_with_env).unwrap();
+    std::fs::write(sub_with_env.join(".env"), "SUB_ENV_SECRET=1\n").unwrap();
+    let cargo_dir = canonical_repo.join(".cargo");
+    std::fs::create_dir_all(&cargo_dir).unwrap();
+    std::fs::write(cargo_dir.join("credentials.toml"), "CARGO_TOKEN=1\n").unwrap();
+    let escape_tmp = tempfile::tempdir().unwrap();
+    let canonical_escape_tmp = std::fs::canonicalize(escape_tmp.path()).unwrap();
+
+    let denylist = SandboxSpec::sensitive_read_denylist_for_home(&canonical_repo);
+    let mut profile = seatbelt_profile(std::slice::from_ref(&canonical_repo), &denylist, false);
+    profile.push_str(
+        &seatbelt_layer2_secret_read_denies(
+            std::slice::from_ref(&canonical_repo),
+            &denylist,
+            std::slice::from_ref(&canonical_repo),
+            &[],
+        )
+        .unwrap(),
+    );
+
+    let run = |script: String| {
+        std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &profile, "/bin/sh", "-c", &script])
+            .output()
+            .unwrap()
+    };
+
+    // Directory listing still shows Layer 2 secret filenames (including via symlinked dirs).
+    let listing = run(format!("ls -a '{}'", canonical_repo.display()));
+    if !listing.status.success() {
+        return; // Restricted runner cannot invoke sandbox-exec.
+    }
+    let listing_text = String::from_utf8_lossy(&listing.stdout);
+    assert!(listing_text.contains(".env"));
+    assert!(listing_text.contains("private.key"));
+    let ext_listing = run(format!(
+        "ls -a '{}'",
+        canonical_repo.join("linked").display()
+    ));
+    assert!(ext_listing.status.success());
+    assert!(String::from_utf8_lossy(&ext_listing.stdout).contains(".env"));
+
+    // Template, ordinary, and newly created files remain readable and writable.
+    for (name, expected) in [
+        (".env.example", b"EXAMPLE_OK=1\n".as_slice()),
+        (".env.sample", b"SAMPLE_OK=1\n".as_slice()),
+        (".env.template", b"TEMPLATE_OK=1\n".as_slice()),
+        ("config.json", b"{\"public\":true}\n".as_slice()),
+        ("linked/.env.example", b"EXT_EXAMPLE=1\n".as_slice()),
+        ("linked/safe.txt", b"EXT_SAFE\n".as_slice()),
+    ] {
+        let out = run(format!("cat '{}'", canonical_repo.join(name).display()));
+        assert!(out.status.success(), "{name} must remain readable");
+        assert_eq!(out.stdout, expected);
+    }
+    let roundtrip = run(format!(
+        "echo hi > '{0}/new_out.txt' && cat '{0}/new_out.txt'",
+        canonical_repo.display()
+    ));
+    assert!(roundtrip.status.success());
+    assert_eq!(roundtrip.stdout, b"hi\n");
+
+    // All Layer 2 secret patterns — including external directory symlinks,
+    // external file symlinks, and secret-named symlinks — fail at the kernel.
+    for blocked in [
+        ".env",
+        ".env.local",
+        "private.key",
+        "cert.pem",
+        "bundle.p12",
+        "gcp_credentials.json",
+        "innocent.txt",
+        "linked/.env",
+        "ext_env_alias",
+        ".env.linked",
+    ] {
+        let out = run(format!("cat '{}'", canonical_repo.join(blocked).display()));
+        assert!(
+            !out.status.success(),
+            "Seatbelt must deny reading Layer 2 file {blocked}"
+        );
+        assert!(out.stdout.is_empty());
+    }
+
+    // Rename, hardlink, APFS clone, parent-dir move to temp, and Layer 1 rename
+    // laundering attempts must all fail at the Seatbelt kernel boundary.
+    for launder_cmd in [
+        format!(
+            "mv '{0}/.env' '{0}/renamed.txt' && cat '{0}/renamed.txt'",
+            canonical_repo.display()
+        ),
+        format!(
+            "ln '{0}/.env' '{0}/hardlink.txt' && cat '{0}/hardlink.txt'",
+            canonical_repo.display()
+        ),
+        format!(
+            "cp -c '{0}/.env' '{0}/cloned.txt' && cat '{0}/cloned.txt'",
+            canonical_repo.display()
+        ),
+        format!(
+            "mv '{0}/sub_with_env' '{1}/escaped_sub' && cat '{1}/escaped_sub/.env'",
+            canonical_repo.display(),
+            canonical_escape_tmp.display()
+        ),
+        format!(
+            "mv '{0}/nested_plain' '{0}/nested_moved' && cat '{0}/nested_moved/plain_backing.txt'",
+            canonical_repo.display()
+        ),
+        format!(
+            "mv '{0}/.cargo/credentials.toml' '{0}/.cargo/renamed.toml' && cat '{0}/.cargo/renamed.toml'",
+            canonical_repo.display()
+        ),
+    ] {
+        let out = run(launder_cmd.clone());
+        assert!(
+            !out.status.success(),
+            "Seatbelt must block secret laundering command: {launder_cmd}"
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "Seatbelt leaked output for laundering command `{launder_cmd}`: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}

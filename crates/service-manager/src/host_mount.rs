@@ -22,11 +22,18 @@ mod authority;
 mod delegation;
 mod file_server;
 mod guest;
+mod secret_guard;
 
 pub use authority::{PackageScriptProjection, UnavailableHostMountExportAdapter};
+pub use secret_guard::SecretReadOverrideRequest;
 
 use delegation::{ensure_no_ambient_child_projections, resolve_child_delegations};
 use file_server::{HostMountEventStreams, HostMountFs};
+use secret_guard::{
+    SecretReadOverrideTarget, classify_request_secret_guard, concise_terminal_reason,
+    default_label, namespace_paths_strictly_overlap, validate_mount_namespace_path,
+    validate_request,
+};
 
 const RESERVED_MOUNT_NAMESPACE_ROOTS: &[&str] = &[
     "connections",
@@ -60,9 +67,31 @@ impl HostMountAccess {
 /// native Tool authority, but it never receives or stores the raw Host path.
 pub trait HostMountExport: std::fmt::Debug + Send + Sync {
     fn file_tree(&self) -> InProcessTransport;
+    /// Return a Process-scoped transport for `pid` so fids and single-use Layer 2
+    /// secret read permits remain isolated to the authorized Process.
+    fn file_tree_for_process(&self, _pid: u64) -> InProcessTransport {
+        self.file_tree()
+    }
     /// Invalidate all exported fids and discard buffered writes before returning.
     fn revoke(&self);
     fn as_any(&self) -> &dyn Any;
+    /// Whether `relative_path` falls under a Layer 1 structural exclusion on this export.
+    fn is_layer1_excluded(&self, _relative_path: &[String]) -> bool {
+        false
+    }
+    /// Whether `relative_path` is redacted under Layer 2 filename-pattern rules.
+    fn is_layer2_redacted(&self, _relative_path: &[String]) -> bool {
+        false
+    }
+    /// Grant one bounded, non-persistent single-use read override for one Layer 2 file
+    /// bound strictly to `pid`.
+    fn grant_single_use_secret_read(
+        &self,
+        _pid: u64,
+        _relative_path: &[String],
+    ) -> Result<(), ErrorCode> {
+        Err(ErrorCode::Unsupported)
+    }
 }
 
 /// One service-owned projection passed opaquely back to its Host adapter.
@@ -195,6 +224,7 @@ struct RequestState {
     decision_in_progress: bool,
     grant: Option<String>,
     error: Option<String>,
+    secret_override: Option<SecretReadOverrideTarget>,
 }
 
 #[derive(Clone)]
@@ -293,7 +323,7 @@ impl HostMountService {
         for projection in delegated {
             namespace.replace_mount(
                 &projection.target,
-                projection.export.file_tree(),
+                projection.export.file_tree_for_process(pid.as_u64()),
                 projection.access.kernel(),
             );
             state
@@ -452,6 +482,10 @@ impl HostMountService {
             request.status == HostMountStatus::Pending && !request.decision_in_progress,
             "Host Mount request `{request_id}` is already settled or being settled"
         );
+        ensure!(
+            request.secret_override.is_none(),
+            "single-use Layer 2 secret read override `{request_id}` cannot be approved as a Host Mount grant"
+        );
         request.decision_in_progress = true;
         Ok(request.request.clone())
     }
@@ -571,7 +605,11 @@ impl HostMountService {
                 });
             }
         }
-        namespace.replace_mount(&namespace_path, export.file_tree(), access.kernel());
+        namespace.replace_mount(
+            &namespace_path,
+            export.file_tree_for_process(pid.as_u64()),
+            access.kernel(),
+        );
         let grant = state
             .grants
             .get_mut(grant_id)
@@ -639,18 +677,44 @@ impl HostMountService {
     }
 
     fn enqueue(&self, request: HostMountRequest) -> Result<String> {
+        self.enqueue_with_code(request).map_err(|(_, err)| err)
+    }
+
+    fn enqueue_with_code(
+        &self,
+        request: HostMountRequest,
+    ) -> std::result::Result<String, (ErrorCode, anyhow::Error)> {
         let mut request = request;
-        validate_request(&request)?;
+        validate_request(&request).map_err(|err| (ErrorCode::BadRequest, err))?;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let secret_override = match classify_request_secret_guard(&state, &request) {
+            Ok(target) => target,
+            Err((code, err)) => {
+                let audit_id = if request.id.is_empty() {
+                    request.namespace_path.clone()
+                } else {
+                    request.id.clone()
+                };
+                audit(
+                    &mut state,
+                    "reject_secret_guard",
+                    &audit_id,
+                    "secret-guard".to_string(),
+                    vec![request.requesting_pid],
+                );
+                return Err((code, err));
+            }
+        };
         if request.id.is_empty() {
             state.next_id += 1;
             request.id = format!("grant-{}", state.next_id);
         }
-        ensure!(
-            !state.requests.contains_key(&request.id) && !state.grants.contains_key(&request.id),
-            "duplicate Host Mount id `{}`",
-            request.id
-        );
+        if state.requests.contains_key(&request.id) || state.grants.contains_key(&request.id) {
+            return Err((
+                ErrorCode::BadRequest,
+                anyhow::anyhow!("duplicate Host Mount id `{}`", request.id),
+            ));
+        }
         let id = request.id.clone();
         state.requests.insert(
             id.clone(),
@@ -660,6 +724,7 @@ impl HostMountService {
                 decision_in_progress: false,
                 grant: None,
                 error: None,
+                secret_override,
             },
         );
         audit(
@@ -707,7 +772,7 @@ impl HostMountService {
             reason: document.reason.trim().to_string(),
             requesting_pid,
         };
-        self.enqueue(request).map_err(|_| ErrorCode::BadRequest)?;
+        self.enqueue_with_code(request).map_err(|(code, _)| code)?;
         Ok(())
     }
 
@@ -901,70 +966,6 @@ impl HostMountService {
         bytes.push(b'\n');
         self.events.append_for_many(affected_processes, &bytes);
     }
-}
-
-fn validate_request(request: &HostMountRequest) -> Result<()> {
-    ensure!(
-        !request.label.trim().is_empty(),
-        "Host Mount label is empty"
-    );
-    validate_mount_namespace_path(&request.namespace_path)?;
-    ensure!(
-        request.requesting_pid > 0,
-        "requesting PID must be positive"
-    );
-    ensure!(
-        !request.reason.trim().is_empty(),
-        "Host Mount reason is empty"
-    );
-    Ok(())
-}
-
-fn validate_mount_namespace_path(path: &str) -> Result<()> {
-    ensure!(
-        path == path.trim(),
-        "Host Mount namespace path is not normalized"
-    );
-    let suffix = path
-        .strip_prefix("/mnt/")
-        .context("Host Mount namespace path must be below /mnt")?;
-    let components = suffix.split('/').collect::<Vec<_>>();
-    ensure!(
-        !components.is_empty()
-            && components
-                .iter()
-                .all(|component| !component.is_empty() && !matches!(*component, "." | "..")),
-        "Host Mount namespace path is not normalized"
-    );
-    ensure!(
-        !RESERVED_MOUNT_NAMESPACE_ROOTS.contains(&components[0]),
-        "Host Mount namespace path targets a reserved mount root"
-    );
-    Ok(())
-}
-
-fn namespace_paths_strictly_overlap(left: &str, right: &str) -> bool {
-    left != right
-        && (std::path::Path::new(left).starts_with(right)
-            || std::path::Path::new(right).starts_with(left))
-}
-
-fn default_label(namespace_path: &str) -> String {
-    namespace_path
-        .rsplit('/')
-        .find(|component| !component.is_empty())
-        .unwrap_or("Host Mount")
-        .to_string()
-}
-
-fn concise_terminal_reason(reason: &str) -> String {
-    let trimmed = reason.trim();
-    let concise = if trimmed.is_empty() {
-        "Host Mount request was not approved"
-    } else {
-        trimmed
-    };
-    concise.chars().take(512).collect()
 }
 
 fn audit(

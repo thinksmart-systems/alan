@@ -11,6 +11,7 @@ pub(super) enum ConfinedNetworkMode {
     Deny,
     AllowAll,
     LoopbackProxyPort(u16),
+    LocalUnixOnly,
 }
 
 impl Sandbox {
@@ -52,6 +53,24 @@ impl Sandbox {
             &os_args,
             cwd,
             ConfinedNetworkMode::LoopbackProxyPort(proxy_port),
+            self.active_backend(),
+        )
+    }
+
+    /// Build a confined command with network denied except local AF_UNIX sockets
+    /// (used for local Unix-socket File-Server Services under macOS Seatbelt).
+    pub fn build_confined_unix_socket_program_command(
+        &self,
+        program: &Path,
+        args: &[String],
+        cwd: &Path,
+    ) -> Result<tokio::process::Command> {
+        let os_args = args.iter().map(OsString::from).collect::<Vec<_>>();
+        self.build_confined_argv_with_network(
+            program,
+            &os_args,
+            cwd,
+            ConfinedNetworkMode::LocalUnixOnly,
             self.active_backend(),
         )
     }
@@ -125,7 +144,44 @@ impl Sandbox {
                             proxy_port,
                         )
                     }
+                    ConfinedNetworkMode::LocalUnixOnly => {
+                        // Seatbelt `(deny network*)` rejects AF_UNIX bind/connect unless `(local unix)` is granted.
+                        super::super::sandbox_backend::seatbelt_profile(
+                            &self.spec.writable_roots,
+                            &self.spec.read_denylist,
+                            false,
+                        )
+                        .replacen(
+                            "(deny network*)\n",
+                            "(deny network*)\n(allow network-bind (local unix))\n(allow network-inbound (local unix))\n(allow network-outbound (local unix))\n",
+                            1,
+                        )
+                    }
                 };
+                profile.push_str(
+                    &super::super::sandbox_backend::seatbelt_staged_workspace_read_allows(
+                        &self.staged_workspace_roots,
+                    ),
+                );
+                profile.push_str(
+                    &super::super::sandbox_backend::seatbelt_staged_workspace_read_allows(
+                        &self.package_script_roots,
+                    ),
+                );
+                let mut layer2_roots = self.spec.readable_roots.clone();
+                layer2_roots.extend(self.spec.writable_roots.iter().cloned());
+                layer2_roots.extend(self.staged_workspace_roots.iter().cloned());
+                let mut exempt_roots = self.staged_workspace_roots.clone();
+                exempt_roots.extend(self.package_script_roots.iter().cloned());
+                profile.push_str(
+                    &super::super::sandbox_backend::seatbelt_layer2_secret_read_denies(
+                        &layer2_roots,
+                        &self.spec.read_denylist,
+                        &self.spec.writable_roots,
+                        &exempt_roots,
+                    )
+                    .map_err(|err| anyhow!("failed to build Seatbelt secret-guard rules: {err}"))?,
+                );
                 profile.push_str(&super::super::sandbox_backend::seatbelt_read_only(
                     &self.spec,
                 ));
@@ -147,20 +203,29 @@ impl Sandbox {
             #[cfg(target_os = "linux")]
             SandboxBackendKind::Landlock => {
                 use std::os::unix::process::CommandExt;
-                let writable_roots = self.spec.writable_roots.clone();
-                let read_denylist = self.spec.read_denylist.clone();
-                let allow_network = !matches!(network_mode, ConfinedNetworkMode::Deny);
+                let mut readable_roots = self.spec.readable_roots.clone();
+                readable_roots.extend(self.staged_workspace_roots.iter().cloned());
+                readable_roots.extend(self.package_script_roots.iter().cloned());
+                let mut exempt_roots = self.staged_workspace_roots.clone();
+                exempt_roots.extend(self.package_script_roots.iter().cloned());
+                let plan = super::super::sandbox_backend::plan_landlock_fs(
+                    &readable_roots,
+                    &self.spec.writable_roots,
+                    &self.spec.read_denylist,
+                    &exempt_roots,
+                )
+                .map_err(|err| anyhow!("failed to build Landlock secret-guard plan: {err}"))?;
+                let allow_network = !matches!(
+                    network_mode,
+                    ConfinedNetworkMode::Deny | ConfinedNetworkMode::LocalUnixOnly
+                );
                 let mut command = std::process::Command::new(program);
                 command.args(args);
                 // SAFETY: pre_exec runs in the forked child before exec; it only
-                // applies a Landlock ruleset (no shared-state mutation).
+                // applies the precomputed Landlock ruleset (no shared-state mutation).
                 unsafe {
                     command.pre_exec(move || {
-                        super::super::sandbox_backend::apply_landlock(
-                            &writable_roots,
-                            &read_denylist,
-                            allow_network,
-                        )
+                        super::super::sandbox_backend::apply_landlock_plan(&plan, allow_network)
                     });
                 }
                 tokio::process::Command::from(command)

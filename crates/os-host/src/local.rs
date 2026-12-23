@@ -64,6 +64,9 @@ enum LocalRequest {
         request_id: String,
         host_path: PathBuf,
     },
+    ApproveSecretReadOverride {
+        request_id: String,
+    },
     MountProject(project_mount::ProjectMountRequest),
     OpenSession(sessions::OpenSessionRequest),
     CloseSession {
@@ -351,6 +354,22 @@ impl AlanOsHost {
                                     &request_id,
                                     &host_path,
                                     "native-command-plane",
+                                    "local-user",
+                                );
+                                write_local_response(
+                                    &mut write,
+                                    LocalResponse {
+                                        grant: result.as_ref().ok().cloned(),
+                                        error: result.err().map(|error| error.to_string()),
+                                        ..LocalResponse::empty(boot_id)
+                                    },
+                                )
+                                .await
+                            }
+                            LocalRequest::ApproveSecretReadOverride { request_id } => {
+                                let result = crate::host_mounts::approve_secret_read_override(
+                                    &host_mount,
+                                    &request_id,
                                     "local-user",
                                 );
                                 write_local_response(

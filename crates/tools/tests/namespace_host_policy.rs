@@ -326,3 +326,199 @@ async fn host_mount_protected_subpath_writes_rejected_by_write_and_edit_tools() 
         "pub fn hi() {}\n"
     );
 }
+
+#[tokio::test]
+async fn two_layer_secret_guard_enforces_layer1_hiding_and_layer2_redaction_across_file_tools() {
+    let home = TempDir::new().unwrap();
+    std::fs::create_dir_all(
+        home.path()
+            .join("Library/Application Support/Alan/Host Store"),
+    )
+    .unwrap();
+    std::fs::write(
+        home.path()
+            .join("Library/Application Support/Alan/Host Store/auth.json"),
+        "SECRET_HOST_STORE\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(home.path().join(".cargo")).unwrap();
+    std::fs::write(
+        home.path().join(".cargo/credentials.toml"),
+        "SECRET_CARGO_TOKEN\n",
+    )
+    .unwrap();
+    std::fs::write(home.path().join(".cargo/config.toml"), "PUBLIC_CARGO_CFG\n").unwrap();
+    std::fs::create_dir_all(home.path().join("repo")).unwrap();
+    std::fs::write(home.path().join("repo/.env"), "SECRET_ENV_VALUE=42\n").unwrap();
+    std::fs::write(
+        home.path().join("repo/.env.example"),
+        "PUBLIC_ENV_EXAMPLE=1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.path().join("repo/.env.sample"),
+        "PUBLIC_ENV_SAMPLE=1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.path().join("repo/.env.template"),
+        "PUBLIC_ENV_TEMPLATE=1\n",
+    )
+    .unwrap();
+    std::fs::write(home.path().join("repo/private.key"), "SECRET_PRIVATE_KEY\n").unwrap();
+    std::fs::write(home.path().join("repo/cert.pem"), "SECRET_CERT_PEM\n").unwrap();
+    std::fs::write(home.path().join("repo/bundle.p12"), "SECRET_P12\n").unwrap();
+    std::fs::write(
+        home.path().join("repo/gcp_credentials.json"),
+        "{\"secret\":\"SECRET_GCP_CRED\"}\n",
+    )
+    .unwrap();
+
+    let denylist = SandboxSpec::sensitive_read_denylist_for_home(home.path());
+    let policy = HostDirPolicy::for_host_mount(home.path(), &denylist, PROTECTED_SUBPATHS);
+    let host_fs = Arc::new(
+        HostDirFs::new(home.path(), HostDirAccess::ReadWrite)
+            .unwrap()
+            .with_policy(policy),
+    );
+
+    let mut ns = Namespace::new();
+    ns.mount(
+        "/mnt/workstation",
+        InProcessTransport::new(host_fs.clone()),
+        Access::ReadOnly,
+    );
+    let view = Arc::new(
+        MountFs::new(ns).with_read_only_prefixes(TOOL_READ_ONLY_SYSTEM_PREFIXES.iter().copied()),
+    );
+    let ctx = tool_ctx_with_view("/mnt/workstation", view);
+
+    // 1. Layer 1 (`Library`, `.cargo/credentials.toml`) are omitted from list_dir and denied on read_file.
+    let root_list = ListDirTool::new()
+        .execute(json!({"path": "/mnt/workstation"}), &ctx)
+        .await
+        .unwrap();
+    let root_names: Vec<&str> = root_list["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap())
+        .collect();
+    assert!(!root_names.contains(&"Library"));
+    assert!(root_names.contains(&".cargo"));
+    assert!(root_names.contains(&"repo"));
+
+    let cargo_list = ListDirTool::new()
+        .execute(json!({"path": "/mnt/workstation/.cargo"}), &ctx)
+        .await
+        .unwrap();
+    let cargo_names: Vec<&str> = cargo_list["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(cargo_names, vec!["config.toml"]);
+
+    // 2. Layer 2 files stay visible in list_dir.
+    let repo_list = ListDirTool::new()
+        .execute(json!({"path": "/mnt/workstation/repo"}), &ctx)
+        .await
+        .unwrap();
+    let repo_names: Vec<&str> = repo_list["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap())
+        .collect();
+    for expected in [
+        ".env",
+        ".env.example",
+        ".env.sample",
+        ".env.template",
+        "private.key",
+        "cert.pem",
+        "bundle.p12",
+        "gcp_credentials.json",
+    ] {
+        assert!(
+            repo_names.contains(&expected),
+            "list_dir missing {expected}"
+        );
+    }
+
+    // 3. Template files read normally; Layer 2 secret files fail read_file with `secret-redacted`.
+    for (file, expected_text) in [
+        (".env.example", "PUBLIC_ENV_EXAMPLE=1"),
+        (".env.sample", "PUBLIC_ENV_SAMPLE=1"),
+        (".env.template", "PUBLIC_ENV_TEMPLATE=1"),
+    ] {
+        let read = ReadFileTool::new()
+            .execute(
+                json!({"path": format!("/mnt/workstation/repo/{file}")}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(read["content"].as_str().unwrap().contains(expected_text));
+    }
+
+    for filename in [
+        ".env",
+        "private.key",
+        "cert.pem",
+        "bundle.p12",
+        "gcp_credentials.json",
+    ] {
+        let err = ReadFileTool::new()
+            .execute(
+                json!({"path": format!("/mnt/workstation/repo/{filename}")}),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("secret-redacted"),
+            "{filename} should fail with secret-redacted, got: {err}"
+        );
+    }
+
+    // 4. grep across /mnt/workstation never leaks Layer 1 or Layer 2 secrets.
+    let grepped = GrepTool::new()
+        .execute(
+            json!({
+                "pattern": "SECRET_",
+                "path": "/mnt/workstation",
+                "respect_gitignore": false
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(grepped["total"], 0);
+
+    // 5. Explicit single-use override allows ONE read_file on `.env` only, then returns secret-redacted again.
+    host_fs
+        .grant_single_use_secret_read(&["repo".into(), ".env".into()])
+        .unwrap();
+    let approved_read = ReadFileTool::new()
+        .execute(json!({"path": "/mnt/workstation/repo/.env"}), &ctx)
+        .await
+        .unwrap();
+    assert!(
+        approved_read["content"]
+            .as_str()
+            .unwrap()
+            .contains("SECRET_ENV_VALUE=42")
+    );
+    let second_read_err = ReadFileTool::new()
+        .execute(json!({"path": "/mnt/workstation/repo/.env"}), &ctx)
+        .await
+        .unwrap_err();
+    assert!(second_read_err.to_string().contains("secret-redacted"));
+    let sibling_err = ReadFileTool::new()
+        .execute(json!({"path": "/mnt/workstation/repo/private.key"}), &ctx)
+        .await
+        .unwrap_err();
+    assert!(sibling_err.to_string().contains("secret-redacted"));
+}

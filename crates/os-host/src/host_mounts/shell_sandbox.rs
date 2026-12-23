@@ -85,6 +85,7 @@ pub(super) fn validate_package_script_projections(
                 namespace_path: ns.clone(),
                 host_path: canonical,
                 access: HostMountAccess::ReadOnly,
+                staged_workspace: false,
             });
         }
     }
@@ -197,9 +198,19 @@ pub(super) fn build_shell_sandbox_for_mount(
         })
         .map(|mount| mount.host_path.clone())
         .collect();
+    let staged_workspace_roots = mounts
+        .iter()
+        .filter(|mount| {
+            mount.staged_workspace
+                && (mount.namespace_path == selected.namespace_path
+                    || mount.access == HostMountAccess::ReadOnly)
+        })
+        .map(|mount| mount.host_path.clone())
+        .collect();
     Sandbox::from_spec(SandboxSpec::from_host_mounts(&shell_mounts))
         .with_excluded_host_roots(excluded_roots)
         .with_package_script_roots(package_script_roots)
+        .with_staged_workspace_roots(staged_workspace_roots)
 }
 
 pub(super) fn resolve_shell_execution_for_directory(

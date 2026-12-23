@@ -60,7 +60,7 @@ pub use fileserver_service::{FileserverLaunchGrant, FileserverManager, Fileserve
 pub use host_mount::{
     HostMountAccess, HostMountExport, HostMountExportAdapter, HostMountGrantRecord,
     HostMountRequest, HostMountService, HostMountStatus, HostMountToolProjection,
-    PackageScriptProjection, UnavailableHostMountExportAdapter,
+    PackageScriptProjection, SecretReadOverrideRequest, UnavailableHostMountExportAdapter,
 };
 pub use local_entry::LocalEntryService;
 pub use package::{

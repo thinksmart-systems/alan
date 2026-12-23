@@ -91,11 +91,69 @@ fn seatbelt_profile_with_network_rule(
         .collect::<Vec<_>>()
         .join("\n");
     let read_denylist = read_denylist_excluding_writable_roots(read_denylist, writable_roots);
-    let read_denies = read_denylist
+    // Preserve wildcard metadata from each original deny entry before canonicalizing
+    // symlinks (e.g. `~/.cargo -> ~/dotfiles/cargo_home`) so `.cargo/credentials*`
+    // still emits a regex rule on the resolved target path.
+    let mut emitted_read_denies = std::collections::BTreeMap::<String, bool>::new();
+    let mut ordered_read_denies = Vec::new();
+    for path in &read_denylist {
+        let wildcard = is_cargo_credentials_deny_path(path);
+        for target in read_deny_target_strings(path) {
+            let entry_wildcard = wildcard || is_cargo_credentials_deny_path(Path::new(&target));
+            match emitted_read_denies.entry(target.clone()) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(entry_wildcard);
+                    ordered_read_denies.push(target);
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    if entry_wildcard {
+                        *slot.get_mut() = true;
+                    }
+                }
+            }
+        }
+    }
+    let canonical_writables: Vec<PathBuf> = writable_roots
         .iter()
-        .map(|path| {
-            let path = sbpl_quote(&canonical_string(path));
-            format!("(deny file-read* (literal {path}) (subpath {path}))\n")
+        .map(|root| PathBuf::from(canonical_string(root)))
+        .collect();
+    let read_deny_write_blocks = ordered_read_denies
+        .iter()
+        .map(|target| {
+            let quoted = sbpl_quote(target);
+            let target_path = Path::new(target);
+            let nested_exceptions = canonical_writables
+                .iter()
+                .filter(|writable| writable.starts_with(target_path) && writable.as_path() != target_path)
+                .map(|writable| format!("(require-not (subpath {}))", sbpl_quote(&writable.display().to_string())))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut rule = if nested_exceptions.is_empty() {
+                format!("(deny file-write* file-clone file-link (literal {quoted}) (subpath {quoted}))\n")
+            } else {
+                format!(
+                    "(deny file-write* file-clone file-link (require-all (require-any (literal {quoted}) (subpath {quoted})) {nested_exceptions}))\n"
+                )
+            };
+            if emitted_read_denies.get(target).copied().unwrap_or(false) {
+                let regex = sbpl_regex_prefix(target);
+                rule.push_str(&format!(
+                    "(deny file-write* file-clone file-link (regex {regex}))\n"
+                ));
+            }
+            rule
+        })
+        .collect::<String>();
+    let read_denies = ordered_read_denies
+        .into_iter()
+        .map(|target| {
+            let quoted = sbpl_quote(&target);
+            let mut rule = format!("(deny file-read* (literal {quoted}) (subpath {quoted}))\n");
+            if emitted_read_denies.get(&target).copied().unwrap_or(false) {
+                let regex = sbpl_regex_prefix(&target);
+                rule.push_str(&format!("(deny file-read* (regex {regex}))\n"));
+            }
+            rule
         })
         .collect::<String>();
     // NOTE: we do NOT kernel-deny the protected subpaths (`.git`/`.alan`/
@@ -114,8 +172,177 @@ fn seatbelt_profile_with_network_rule(
          {read_denies}\
          (deny file-write*)\n\
          {write_allows}\n\
+         {read_deny_write_blocks}\
          (allow file-write-data (literal \"/dev/null\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))\n"
     )
+}
+
+/// Re-allow reading explicitly Host-staged CoW workspace trees located under
+/// System Store `workspaces/` while keeping all surrounding `~/Library` and
+/// `System Store` paths denied.
+pub(crate) fn seatbelt_staged_workspace_read_allows(staged_roots: &[PathBuf]) -> String {
+    staged_roots
+        .iter()
+        .map(|root| {
+            let root = sbpl_quote(&canonical_string(root));
+            format!("(allow file-read* (subpath {root}))\n")
+        })
+        .collect()
+}
+
+/// Enforce Layer 2 filename-pattern redaction at the macOS Seatbelt kernel
+/// boundary (`file-read-data`, `file-write*`, `file-clone`, `file-link`) within
+/// granted Host Mount roots, ambient writable temp roots, and any symlinked
+/// directory/file targets reachable from them.
+///
+/// Denies reading, renaming, linking, or cloning `.env`, `.env.*` (excluding
+/// `.env.example`, `.env.sample`, `.env.template`), `*.pem`, `*.key`, `*.p12`,
+/// and `*credentials*.json` while preserving directory listings / `stat`
+/// (`file-read-metadata`) and leaving system TLS certificates outside granted
+/// roots unaffected.
+pub(crate) fn seatbelt_layer2_secret_read_denies(
+    roots: &[PathBuf],
+    read_denylist: &[PathBuf],
+    writable_roots: &[PathBuf],
+    exempt_read_roots: &[PathBuf],
+) -> std::io::Result<String> {
+    let targets = super::landlock_rules::collect_layer2_seatbelt_targets(
+        roots,
+        read_denylist,
+        writable_roots,
+        exempt_read_roots,
+    )?;
+    let mut emitted_subpaths = std::collections::BTreeSet::new();
+    let mut emitted_literals = std::collections::BTreeSet::new();
+    let mut emitted_unlink_locks = std::collections::BTreeSet::new();
+    let mut rules = String::new();
+    let mut ambient_temp_roots = vec![
+        PathBuf::from("/tmp"),
+        PathBuf::from("/private/tmp"),
+        PathBuf::from("/private/var/folders"),
+    ];
+    if let Ok(tmpdir) = std::env::var("TMPDIR")
+        && !tmpdir.is_empty()
+    {
+        ambient_temp_roots.push(PathBuf::from(tmpdir.trim_end_matches('/')));
+    }
+    let subpath_roots = roots.iter().chain(ambient_temp_roots.iter()).chain(
+        targets
+            .external_symlink_dirs
+            .iter()
+            .filter(|dir| !is_system_tls_cert_prefix(dir)),
+    );
+    for root in subpath_roots {
+        for canonical in read_deny_target_strings(root) {
+            if !emitted_subpaths.insert(canonical.clone()) {
+                continue;
+            }
+            let quoted = sbpl_quote(&canonical);
+            rules.push_str(&format!(
+                "(deny file-read-data file-write* file-clone file-link (require-all (subpath {quoted}) (require-any \
+                 (require-all (regex #\"/\\.[eE][nN][vV](\\.[^/]+)?$\") \
+                 (require-not (regex #\"/\\.[eE][nN][vV]\\.([eE][xX][aA][mM][pP][lL][eE]|[sS][aA][mM][pP][lL][eE]|[tT][eE][mM][pP][lL][aA][tT][eE])$\"))) \
+                 (regex #\"/[^/]*\\.([pP][eE][mM]|[kK][eE][yY]|[pP]12)$\") \
+                 (regex #\"/[^/]*[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS][^/]*\\.[jJ][sS][oO][nN]$\"))))\n"
+            ));
+        }
+    }
+    let canonical_writables: Vec<PathBuf> = writable_roots
+        .iter()
+        .chain(ambient_temp_roots.iter())
+        .map(|root| PathBuf::from(canonical_string(root)))
+        .collect();
+    for secret_file in targets
+        .literal_secret_files
+        .iter()
+        .filter(|path| !is_system_tls_cert_path(path))
+    {
+        for canonical in read_deny_target_strings(secret_file) {
+            if !emitted_literals.insert(canonical.clone()) {
+                continue;
+            }
+            let quoted = sbpl_quote(&canonical);
+            rules.push_str(&format!(
+                "(deny file-read-data file-write* file-clone file-link (literal {quoted}))\n"
+            ));
+        }
+        // If a secret-named symlink targets a plain-named file inside a writable
+        // directory, also deny renaming ancestor directories above that target so
+        // `mv sub sub2 && cat sub2/plain.txt` cannot move it off its literal rule.
+        let target_name_is_layer2 = secret_file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(SandboxSpec::is_layer2_secret_filename);
+        if !target_name_is_layer2 {
+            emit_ancestor_unlink_locks(
+                secret_file,
+                &canonical_writables,
+                &mut emitted_unlink_locks,
+                &mut rules,
+            );
+        }
+    }
+    for unscannable in targets
+        .unscannable_dirs
+        .iter()
+        .filter(|path| !is_system_tls_cert_prefix(path))
+    {
+        for canonical in read_deny_target_strings(unscannable) {
+            if !emitted_literals.insert(canonical.clone()) {
+                continue;
+            }
+            let quoted = sbpl_quote(&canonical);
+            rules.push_str(&format!(
+                "(deny file-read* file-write* file-clone file-link (literal {quoted}) (subpath {quoted}))\n"
+            ));
+        }
+        emit_ancestor_unlink_locks(
+            unscannable,
+            &canonical_writables,
+            &mut emitted_unlink_locks,
+            &mut rules,
+        );
+    }
+    Ok(rules)
+}
+
+fn emit_ancestor_unlink_locks(
+    path: &Path,
+    canonical_writables: &[PathBuf],
+    emitted_unlink_locks: &mut std::collections::BTreeSet<String>,
+    rules: &mut String,
+) {
+    let mut ancestor = path.parent();
+    while let Some(dir) = ancestor {
+        let inside_writable = canonical_writables
+            .iter()
+            .any(|writable| dir.starts_with(writable) && dir != writable.as_path());
+        if !inside_writable {
+            break;
+        }
+        for canonical in read_deny_target_strings(dir) {
+            if emitted_unlink_locks.insert(canonical.clone()) {
+                let quoted = sbpl_quote(&canonical);
+                rules.push_str(&format!("(deny file-write-unlink (literal {quoted}))\n"));
+            }
+        }
+        ancestor = dir.parent();
+    }
+}
+
+fn is_system_tls_cert_prefix(path: &Path) -> bool {
+    const SYSTEM_TLS_ROOTS: &[&str] = &["/etc/ssl", "/private/etc/ssl", "/System/Library/OpenSSL"];
+    SYSTEM_TLS_ROOTS.iter().any(|sys_root| {
+        let sys_path = Path::new(sys_root);
+        sys_path.starts_with(path) || path.starts_with(sys_path)
+    })
+}
+
+fn is_system_tls_cert_path(path: &Path) -> bool {
+    const SYSTEM_TLS_ROOTS: &[&str] = &["/etc/ssl", "/private/etc/ssl", "/System/Library/OpenSSL"];
+    SYSTEM_TLS_ROOTS
+        .iter()
+        .any(|sys_root| path.starts_with(Path::new(sys_root)))
 }
 
 /// Deny inactive grant backing while preserving authority inside active roots.
@@ -167,6 +394,98 @@ fn read_deny_matches_any_writable_root(deny_path: &Path, writable_roots: &[PathB
 /// Quote a path for inclusion in an SBPL literal/subpath form.
 fn sbpl_quote(path: &str) -> String {
     format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+pub(super) fn is_cargo_credentials_deny_path(path: &Path) -> bool {
+    let mut parts = path
+        .components()
+        .rev()
+        .filter_map(|component| match component {
+            Component::Normal(part) => part.to_str(),
+            _ => None,
+        });
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(file), Some(dir))
+            if file.eq_ignore_ascii_case("credentials") && dir.eq_ignore_ascii_case(".cargo")
+    )
+}
+
+/// Format an anchored, ASCII-case-folded SBPL POSIX ERE literal matching
+/// `prefix*` (e.g. `.cargo/credentials*`). SBPL `(regex ...)` is case-sensitive
+/// even on case-insensitive macOS APFS, so ASCII letters are folded as `[aA]`.
+fn sbpl_regex_prefix(prefix: &str) -> String {
+    let mut escaped = String::with_capacity(prefix.len() * 4 + 8);
+    escaped.push_str("#\"^");
+    for ch in prefix.chars() {
+        if ch.is_ascii_alphabetic() {
+            escaped.push('[');
+            escaped.push(ch.to_ascii_lowercase());
+            escaped.push(ch.to_ascii_uppercase());
+            escaped.push(']');
+        } else {
+            if matches!(
+                ch,
+                '\\' | '.'
+                    | '+'
+                    | '*'
+                    | '?'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '^'
+                    | '$'
+                    | '|'
+                    | '"'
+            ) {
+                escaped.push('\\');
+            }
+            escaped.push(ch);
+        }
+    }
+    escaped.push('"');
+    escaped
+}
+
+/// Collect canonicalized read-deny target path strings, including existing-parent
+/// symlink resolution (e.g. `/var` -> `/private/var` on macOS when the target leaf
+/// does not exist yet) without dropping the uncanonicalized form.
+fn read_deny_target_strings(path: &Path) -> Vec<String> {
+    let mut targets = vec![canonical_string(path)];
+    if let Some(resolved) = canonicalize_with_existing_parents(path) {
+        let resolved_str = resolved.display().to_string();
+        if !targets.contains(&resolved_str) {
+            targets.push(resolved_str);
+        }
+    }
+    targets
+}
+
+fn canonicalize_with_existing_parents(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    if let Ok(resolved) = std::fs::canonicalize(path) {
+        return Some(resolved);
+    }
+    let mut tail = Vec::new();
+    let mut current = path;
+    while let Some(parent) = current.parent() {
+        if let Some(name) = current.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut canonical_parent) = std::fs::canonicalize(parent) {
+            for part in tail.into_iter().rev() {
+                canonical_parent.push(part);
+            }
+            return Some(canonical_parent);
+        }
+        current = parent;
+    }
+    None
 }
 
 /// Resolve a path to its canonical (symlink-free) string, falling back to the

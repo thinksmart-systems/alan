@@ -141,7 +141,7 @@ impl View {
             .block_on(wire.call(op))
             .map_err(|error| match error {
                 ErrorCode::NotFound => Errno::ENOENT,
-                ErrorCode::NoAccess => Errno::EACCES,
+                ErrorCode::NoAccess | ErrorCode::SecretRedacted => Errno::EACCES,
                 ErrorCode::NotDirectory => Errno::ENOTDIR,
                 ErrorCode::IsDirectory => Errno::EISDIR,
                 ErrorCode::BadRequest => Errno::EINVAL,
