@@ -376,9 +376,6 @@ pub(super) fn popover_card(child: impl IntoElement) -> View {
 
 pub(super) fn composer(store: Store) -> View {
     let draft_parts = use_part::<InputParts>(ids::COMPOSER_DRAFT);
-    let submit_parts = use_part::<ButtonParts>(ids::COMPOSER_SUBMIT);
-    let steer_parts = use_part::<ButtonParts>(ids::COMPOSER_STEER);
-    let interrupt_parts = use_part::<ButtonParts>(ids::COMPOSER_INTERRUPT);
     let input_ref = draft_parts
         .as_ref()
         .map_or_else(element_ref, InputParts::input_ref);
@@ -402,7 +399,7 @@ pub(super) fn composer(store: Store) -> View {
             .with_focused(|i| i.snap.activity == Activity::Running)
             .unwrap_or(false)
     });
-    let is_cmd = move || store.draft.get().trim_start().starts_with('!');
+    let is_cmd = move || store.draft.with(|s| s.trim_start().starts_with('!'));
 
     on_key_with(
         "mod+enter",
@@ -415,14 +412,7 @@ pub(super) fn composer(store: Store) -> View {
             if modal_or_substage_active(store) {
                 return;
             }
-            let draft = store.draft.get_untracked();
-            if run_local_slash_command(store, &draft) {
-                return;
-            }
-            let is_running = store
-                .with_focused_untracked(|i| i.snap.activity == Activity::Running)
-                .unwrap_or(false);
-            store.submit(is_running);
+            send::keyboard(store, true);
         },
     );
 
@@ -669,7 +659,7 @@ pub(super) fn composer(store: Store) -> View {
         );
     }
 
-    let submit_action = move || submit_composer_or_slash(store);
+    let frame = element_ref();
     let draft_input = {
         let inp = input()
             .on_focus(move || editing.set(true))
@@ -682,77 +672,19 @@ pub(super) fn composer(store: Store) -> View {
             .text_size(px(ts::READING))
             .placeholder(move || {
                 if running.get() {
-                    "Follow up ↩   ·   Steer ⌘↩"
+                    "Message Alan…"
                 } else {
                     "Ask Alan, or type / for actions…"
                 }
             })
             .caret_color(ink::accent())
             .value(move || store.draft.get())
-            .on_submit(move |_: &str| submit_action());
+            .on_submit(move |_: &str| send::keyboard(store, false));
         if let Some(p) = &draft_parts {
             p.bind_text_input(inp)
         } else {
             inp.element_ref(&input_ref)
                 .on_change(move |v: &str| store.draft.set(v.to_string()))
-        }
-    };
-
-    let run_controls = {
-        move |(is_running, has_text): (bool, bool)| {
-            let bound = |parts: &Option<ButtonParts>, control: View, fallback: fn(Store)| {
-                if let Some(p) = parts {
-                    p.bind_trigger_with_presence(control)
-                } else {
-                    control.on_press(move || fallback(store))
-                }
-            };
-            if is_running {
-                let mut controls = row().gap(px(4.));
-                if has_text {
-                    controls = controls
-                        .child(bound(
-                            &submit_parts,
-                            button_sized_view("Follow up", Tone::Quiet, BtnSize::Xs)
-                                .tooltip(crate::desktop::hint("Follow up after this turn  ↩")),
-                            submit_composer_or_slash,
-                        ))
-                        .child(bound(
-                            &steer_parts,
-                            button_sized_view("Steer", Tone::Quiet, BtnSize::Xs)
-                                .tooltip(crate::desktop::hint("Steer the current turn  ⌘↩")),
-                            |s| s.submit(true),
-                        ));
-                }
-                controls.child(bound(
-                    &interrupt_parts,
-                    row()
-                        .w(px(32.))
-                        .h(px(32.))
-                        .bg(ink::text)
-                        .justify_center()
-                        .cursor_pointer()
-                        .tooltip(crate::desktop::hint("Stop  Esc"))
-                        .child(view().w(px(10.)).h(px(10.)).bg(ink::card)),
-                    |s| s.interrupt(),
-                ))
-            } else {
-                let send = send_control(
-                    move || !has_text,
-                    move || {
-                        if is_cmd() {
-                            "Run command  ↩"
-                        } else {
-                            "Send  ↩"
-                        }
-                    },
-                );
-                if has_text {
-                    bound(&submit_parts, send, submit_composer_or_slash)
-                } else {
-                    send
-                }
-            }
         }
     };
 
@@ -798,6 +730,7 @@ pub(super) fn composer(store: Store) -> View {
         ))
         .child(
             composer_frame()
+                .element_ref(&frame)
                 .on_file_drop(move |ev: &FileDropEvent| {
                     handle_dropped_files(store, &ev.uris);
                 })
@@ -816,17 +749,7 @@ pub(super) fn composer(store: Store) -> View {
                             move || store.open_mount_picker(),
                         ))
                         .child(view().flex_1())
-                        .child(when(
-                            move || !running.get() || store.draft.with(|s| s.trim().is_empty()),
-                            move || model_tool(store, is_cmd, None),
-                        ))
-                        .child(view().flex_shrink_0().child(each(
-                            move || {
-                                vec![(running.get(), store.draft.with(|s| !s.trim().is_empty()))]
-                            },
-                            |r: &(bool, bool)| *r,
-                            move |r, _| run_controls(r.get()),
-                        ))),
+                        .child(send::controls(store, move || running.get(), is_cmd, frame)),
                 ),
         )
         .child(

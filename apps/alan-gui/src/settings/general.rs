@@ -138,6 +138,38 @@ pub fn render(store: Store) -> View {
         bar
     };
 
+    let mut enter = segmented_bar();
+    for (label, steer) in [("Follow up", false), ("Steer", true)] {
+        let selected = move || store.steer_on_return.get() == steer;
+        enter = enter.child(
+            segment(label, selected, move || {
+                store.steer_on_return.set(steer);
+                store.persist_prefs();
+            })
+            .accessible(true)
+            .role(AccessibilityRole::Option)
+            .label(format!("Return while running, {label}"))
+            .accessibility_state(move || AccessibilityState {
+                selected: selected(),
+                ..Default::default()
+            }),
+        );
+    }
+    let shortcuts = column()
+        .gap(px(0.))
+        .child(section_head("Keyboard shortcuts", None))
+        .child(setting_row(
+            "Return while running",
+            move || {
+                if store.steer_on_return.get() {
+                    "⌘↩  Follow up     ⇧↩  New line"
+                } else {
+                    "⌘↩  Steer     ⇧↩  New line"
+                }
+            },
+            enter,
+        ));
+
     let defaults_group = column()
         .gap(px(0.0))
         .child(section_head("New projects", None))
@@ -298,10 +330,11 @@ pub fn render(store: Store) -> View {
         column()
             .child(page_header(
                 "General",
-                "Appearance, defaults for new projects, updates, and the command line.",
+                "Appearance, keyboard shortcuts, project defaults and updates.",
                 view(),
             ))
             .child(appearance_group)
+            .child(shortcuts)
             .child(defaults_group)
             .child(updates_group)
             .child(cli_group),

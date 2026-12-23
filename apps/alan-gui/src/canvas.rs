@@ -32,7 +32,7 @@ use crate::{tactile, tape_view};
 
 const READING: f32 = 776.0;
 
-fn submit_composer_or_slash(store: Store) {
+fn submit_composer_or_slash(store: Store, steer: bool) {
     let draft = store.draft.get_untracked();
     if !draft.trim().is_empty() {
         let domain = store.active_memory_domain();
@@ -43,7 +43,7 @@ fn submit_composer_or_slash(store: Store) {
     if run_local_slash_command(store, &draft) {
         return;
     }
-    store.submit(false);
+    store.submit(steer);
 }
 
 /// Registers Composer, Mount Chip, and Stage Editor semantic controls.
@@ -180,11 +180,7 @@ pub(crate) fn register_canvas_controls(store: Store) {
             .section("Composer")
             .confirm(prompt)
             .on_ui_press(move || {
-                if steer {
-                    store.submit(true);
-                } else {
-                    submit_composer_or_slash(store);
-                }
+                submit_composer_or_slash(store, steer);
                 Ok(())
             }),
         );
@@ -375,7 +371,7 @@ pub fn reading(child: impl IntoElement) -> View {
         .flex()
         .flex_row()
         .justify_center()
-        .px(px(20.0))
+        .px(px(14.0))
         .child(
             view()
                 .flex_1()
@@ -946,8 +942,10 @@ pub(crate) use message::{message_row, usage_readout};
 
 mod composer;
 mod handoff;
+mod send;
 use composer::*;
 use handoff::*;
+pub(crate) use send::send_control;
 
 #[cfg(test)]
 mod tests;

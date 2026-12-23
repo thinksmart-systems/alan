@@ -134,6 +134,7 @@ pub fn App() -> impl IntoElement {
     let store = Store::new();
     let saved_prefs = prefs::load();
     store.last_saved_project.set(saved_prefs.last_project_key);
+    store.steer_on_return.set(saved_prefs.steer_on_return);
     store.reopen_on_launch.set(saved_prefs.reopen_on_launch);
     let initial_theme = LAUNCH_THEME
         .get()

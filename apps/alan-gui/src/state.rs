@@ -387,6 +387,7 @@ pub struct Store {
     pub(crate) idle_update_timer: Stored<(u64, bool)>,
     pub default_mode: Signal<LaunchMode>,
     pub default_posture: Signal<Posture>,
+    pub steer_on_return: Signal<bool>,
     pub reopen_on_launch: Signal<bool>,
     pub(crate) restore_slots: Signal<HashMap<String, crate::session_restore::RestoreSlotState>>,
     pub(crate) restoring_inflight: Signal<usize>,
@@ -477,6 +478,7 @@ impl Store {
             idle_update_timer: stored((0, false)),
             default_mode: signal(LaunchMode::default()),
             default_posture: signal(Posture::Governed),
+            steer_on_return: signal(false),
             reopen_on_launch: signal(true),
             restore_slots: signal(HashMap::new()),
             restoring_inflight: signal(0),
@@ -552,6 +554,7 @@ impl Store {
             theme: Some(self.theme.get_untracked().to_wire().to_string()),
             default_mode: Some(self.default_mode.get_untracked().to_wire().to_string()),
             default_posture: Some(self.default_posture.get_untracked().to_wire().to_string()),
+            steer_on_return: self.steer_on_return.get_untracked(),
             reopen_on_launch: self.reopen_on_launch.get_untracked(),
             update_policy: Some(update_policy),
         });

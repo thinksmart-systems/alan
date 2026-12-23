@@ -225,13 +225,17 @@ fn request(text: String, pending: Option<&'static str>, external: bool) -> View 
             .min_w(px(0.))
             .px(px(13.))
             .py(px(6.))
-            .bg(ink::accent_wash)
+            .rounded(px(13.))
+            .bg(ink::well)
             .child(when(
                 move || external,
                 || {
                     row()
                         .gap(px(5.))
-                        .child(icon16(include_str!("../../assets/iconmcp/bot.path"), false))
+                        .child(symbol(
+                            include_str!("../../assets/iconmcp/bot.path"),
+                            ink::muted,
+                        ))
                         .child(author("External agent", ink::accent))
                 },
             ))

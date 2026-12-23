@@ -1,0 +1,291 @@
+//! One primary action per draft. Keyboard preferences never change pointer actions.
+use super::*;
+use crate::desktop::hint;
+
+pub(crate) fn send_control(
+    empty: impl Fn() -> bool + Copy + 'static,
+    tip: impl IntoReactive<SharedString>,
+) -> View {
+    row()
+        .w(px(28.))
+        .h(px(28.))
+        .rounded(px(8.))
+        .justify_center()
+        .flex_shrink_0()
+        .bg(move || if empty() { ink::well() } else { ink::action() })
+        .cursor_pointer()
+        .hover(|s| s.opacity(0.86))
+        .tooltip(hint(tip))
+        .child(send_arrow(move || {
+            if empty() { ink::muted() } else { hex(0xffffff) }
+        }))
+}
+
+fn send_arrow(tint: impl Fn() -> Hsla + 'static) -> impl IntoElement {
+    canvas(move || {
+        Painter::new()
+            .stroke_color(tint())
+            .line_cap(nsh_core::canvas::LineCap::Round)
+            .line_join(nsh_core::canvas::LineJoin::Round)
+            .line_width(1.7)
+            .stroke_svg("M9 15V3M3.5 8.5L9 3l5.5 5.5")
+    })
+    .w(px(18.))
+    .h(px(18.))
+}
+
+fn should_steer(running: bool, command: bool, steer_on_return: bool) -> bool {
+    running && (command != steer_on_return)
+}
+
+pub(super) fn keyboard(store: Store, command: bool) {
+    let running = store
+        .with_focused_untracked(|i| i.snap.activity == Activity::Running)
+        .unwrap_or(false);
+    let steer = should_steer(running, command, store.steer_on_return.get_untracked());
+    submit_composer_or_slash(store, steer);
+}
+
+fn bind(parts: &Option<ButtonParts>, view: View, action: impl Fn() + 'static) -> View {
+    if let Some(parts) = parts {
+        parts.bind_trigger_with_presence(view)
+    } else {
+        view.on_press(action)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Action {
+    Empty,
+    Send,
+    Stop,
+    FollowUp,
+    Command,
+}
+
+fn action(running: bool, draft: &str) -> Action {
+    match (running, draft.trim()) {
+        (false, "") => Action::Empty,
+        (true, "") => Action::Stop,
+        (false, _) => Action::Send,
+        (true, text) if text.starts_with('!') => Action::Command,
+        (true, _) => Action::FollowUp,
+    }
+}
+
+// The chevron occupies the same area as Stop. A second click on the send
+// arrow after the draft clears must never land on the interrupt target.
+const STOP_SIZE: f32 = 28.;
+
+fn stop_mark() -> View {
+    view()
+        .w(px(10.))
+        .h(px(10.))
+        .rounded(px(2.5))
+        .bg(ink::accent)
+}
+
+pub(super) fn controls(
+    store: Store,
+    running: impl Fn() -> bool + Copy + 'static,
+    command: impl Fn() -> bool + Copy + 'static,
+    frame: nsh_core::element::ElementRef,
+) -> View {
+    let submit = use_part::<ButtonParts>(ids::COMPOSER_SUBMIT);
+    let steer = use_part::<ButtonParts>(ids::COMPOSER_STEER);
+    let interrupt = use_part::<ButtonParts>(ids::COMPOSER_INTERRUPT);
+    let current = computed(move || store.draft.with(|draft| action(running(), draft)));
+    row()
+        .gap(px(8.))
+        .min_w(px(0.))
+        .child(when(
+            move || matches!(current.get(), Action::Empty | Action::Send | Action::Stop),
+            move || model_tool(store, command, None),
+        ))
+        .child(each(
+            move || vec![current.get()],
+            |state: &Action| *state,
+            move |state, _| match state.get() {
+                Action::Stop => bind(
+                    &interrupt,
+                    row()
+                        .w(px(STOP_SIZE))
+                        .h(px(STOP_SIZE))
+                        .flex_shrink_0()
+                        .rounded(px(8.))
+                        .bg(ink::accent_wash)
+                        .justify_center()
+                        .hover(|s| s.bg(ink::select()))
+                        .cursor_pointer()
+                        .tooltip(hint("Stop  Esc"))
+                        .child(stop_mark()),
+                    move || store.interrupt(),
+                ),
+                Action::FollowUp | Action::Command => split_send(
+                    store,
+                    frame,
+                    state.get() == Action::FollowUp,
+                    &submit,
+                    &steer,
+                    &interrupt,
+                ),
+                Action::Empty => send_control(|| true, "Send  ↩"),
+                Action::Send => bind(
+                    &submit,
+                    send_control(
+                        || false,
+                        move || {
+                            if command() {
+                                "Run command  ↩"
+                            } else {
+                                "Send  ↩"
+                            }
+                        },
+                    ),
+                    move || submit_composer_or_slash(store, false),
+                ),
+            },
+        ))
+}
+
+fn split_send(
+    store: Store,
+    frame: nsh_core::element::ElementRef,
+    can_steer: bool,
+    submit: &Option<ButtonParts>,
+    steer: &Option<ButtonParts>,
+    interrupt: &Option<ButtonParts>,
+) -> View {
+    let open = signal(false);
+    let parts = use_popover_parts(
+        PopoverPartsConfig::from_signal(ids::COMPOSER_SEND_POPOVER, "More actions", open)
+            .section("Composer"),
+    );
+    let primary = row()
+        .w(px(32.))
+        .h(px(28.))
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(hexa(0xffffff1f)))
+        .active(|s| s.bg(hexa(0x00000020)))
+        .tooltip(hint(move || {
+            if !can_steer {
+                "Run command  ↩"
+            } else if store.steer_on_return.get() {
+                "Follow up  ⌘↩"
+            } else {
+                "Follow up  ↩"
+            }
+        }))
+        .child(send_arrow(|| hex(0xffffff)));
+    let trigger = parts.bind_trigger(
+        row()
+            .w(px(STOP_SIZE))
+            .h(px(28.))
+            .justify_center()
+            .cursor_pointer()
+            .bg(move || {
+                if open.get() {
+                    hexa(0xffffff25)
+                } else {
+                    ink::clear()
+                }
+            })
+            .hover(|s| s.bg(hexa(0xffffff25)))
+            .active(|s| s.bg(hexa(0x00000020)))
+            .tooltip(hint("More actions"))
+            .child(symbol(
+                include_str!("../../assets/iconmcp/chevron-down.path"),
+                || hex(0xffffff),
+            )),
+    );
+    let steer = steer.clone();
+    let interrupt = interrupt.clone();
+    row()
+        .gap(px(0.))
+        .h(px(28.))
+        .rounded(px(8.))
+        .bg(ink::action)
+        .flex_shrink_0()
+        .overflow_hidden()
+        .child(bind(submit, primary, move || {
+            submit_composer_or_slash(store, false)
+        }))
+        .child(view().w(px(1.)).h(px(14.)).bg(hexa(0xffffff52)))
+        .child(trigger)
+        .child(when(
+            move || open.get(),
+            move || {
+                let mut menu = card().w(px(196.)).p(px(4.)).shadow(floating());
+                if can_steer {
+                    let item = column()
+                        .gap(px(1.))
+                        .px(px(9.))
+                        .py(px(7.))
+                        .rounded(px(R_SM))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(ink::accent_wash()))
+                        .child(
+                            row()
+                                .child(body("Steer").font_weight(FontWeight::MEDIUM))
+                                .child(view().flex_1())
+                                .child(
+                                    kbd(move || {
+                                        if store.steer_on_return.get() {
+                                            "↩"
+                                        } else {
+                                            "⌘↩"
+                                        }
+                                    })
+                                    .rounded(px(4.)),
+                                ),
+                        )
+                        .child(small("Guide the current turn."));
+                    menu = menu
+                        .child(bind(&steer, item, move || {
+                            submit_composer_or_slash(store, true)
+                        }))
+                        .child(hairline().my(px(3.)));
+                }
+                let stop = row()
+                    .h(px(29.))
+                    .px(px(9.))
+                    .rounded(px(R_SM))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(ink::hover()))
+                    .child(body("Stop").font_weight(FontWeight::MEDIUM))
+                    .child(view().flex_1())
+                    .child(stop_mark().bg(ink::muted));
+                menu = menu.child(bind(&interrupt, stop, move || store.interrupt()));
+                nsh_core::element::overlay()
+                    .anchor(&frame)
+                    .placement(nsh_core::overlay::Placement::Top)
+                    .align(nsh_core::overlay::Align::End)
+                    .offset(px(6.))
+                    .margin(px(8.))
+                    .on_press_outside(move |_: &Point<Points>| open.set(false))
+                    .on_cancel(move || open.set(false))
+                    .child(parts.bind_content(menu))
+            },
+        ))
+}
+
+#[test]
+fn running_turn_replaces_stop_with_send_until_the_draft_clears() {
+    assert_eq!(action(false, ""), Action::Empty);
+    assert_eq!(action(false, "hello"), Action::Send);
+    assert_eq!(action(true, "  \n"), Action::Stop);
+    assert_eq!(action(true, "one more thing"), Action::FollowUp);
+    assert_eq!(action(true, "  !pwd"), Action::Command);
+    assert_eq!(action(true, ""), Action::Stop);
+}
+
+#[test]
+fn return_and_command_return_swap_only_during_a_run() {
+    for preference in [false, true] {
+        assert_eq!(should_steer(true, false, preference), preference);
+        assert_eq!(should_steer(true, true, preference), !preference);
+        assert!(!should_steer(false, false, preference));
+        assert!(!should_steer(false, true, preference));
+    }
+}

@@ -16,6 +16,7 @@ pub struct GuiPrefs {
     pub theme: Option<String>,
     pub default_mode: Option<String>,
     pub default_posture: Option<String>,
+    pub steer_on_return: bool,
     pub reopen_on_launch: bool,
     pub update_policy: Option<String>,
 }
@@ -27,6 +28,7 @@ impl Default for GuiPrefs {
             theme: None,
             default_mode: None,
             default_posture: None,
+            steer_on_return: false,
             reopen_on_launch: true,
             update_policy: None,
         }
@@ -106,6 +108,7 @@ mod tests {
             theme: Some("dark".into()),
             default_mode: Some("ephemeral".into()),
             default_posture: Some("smart".into()),
+            steer_on_return: true,
             reopen_on_launch: false,
             update_policy: Some("auto_when_idle".into()),
         };
@@ -122,6 +125,7 @@ mod tests {
         let legacy = load_from_path(&path);
         assert_eq!(legacy.last_project_key.as_deref(), Some("p"));
         assert_eq!(legacy.theme.as_deref(), Some("light"));
+        assert!(!legacy.steer_on_return);
         assert!(legacy.reopen_on_launch);
         assert_eq!(legacy.update_policy, None);
 

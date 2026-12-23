@@ -158,9 +158,9 @@ pub(super) fn selection(store: Store) -> View {
                                         .menu
                                         .update(|m| *m = (*m != Some("Ask")).then_some("Ask"))
                                 })
-                                .child(icon16(
+                                .child(symbol(
                                     include_str!("../../assets/iconmcp/chevron-down.path"),
-                                    true,
+                                    || hex(0xffffff),
                                 )),
                         )
                 },
