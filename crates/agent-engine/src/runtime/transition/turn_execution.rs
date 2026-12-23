@@ -23,6 +23,10 @@ use super::{
     orchestrate_tool_batch_internal, turn_memory_runtime,
 };
 
+// Static guidance only. User history stays in its original context, never
+// interpolated into these instructions or treated as renewed authorization.
+const CHECKPOINT_REVIEW: &str = "After compaction, reconcile the current request with the original scope and later corrections. A changed value does not change its destination. Before writing, check the exact target, parent and allowed changes. Before replying, compare the observed result with each requirement for this stage. Respect tool limits and the exact reply format. Never replay completed actions.";
+
 mod accepted_output;
 mod live_stream;
 mod mid_turn_compaction;
@@ -299,8 +303,14 @@ where
         &tools,
         active_response_schema.as_ref(),
     );
+    let review_overhead = |machine: &crate::agent_machine::AgentMachine| {
+        machine.tape_summary().map_or(0, |_| {
+            mid_turn_compaction::estimate_runtime_system_instruction_tokens(CHECKPOINT_REVIEW)
+        })
+    };
     if !should_skip_auto_compaction_for_responses_continuation(state) {
         let additional_prompt_tokens = definition_tokens
+            + review_overhead(&state.machine)
             + estimate_pending_turn_prompt_tokens(
                 user_input_for_skills.as_deref(),
                 turn_recall_bundle.as_deref(),
@@ -483,11 +493,12 @@ where
                 service_instruction.as_deref(),
             );
         if follow_up {
+            let overhead = request_overhead_tokens + review_overhead(&state.machine);
             Box::pin(maybe_compact_mid_turn_if_needed(
                 state,
                 emit,
                 cancel,
-                request_overhead_tokens,
+                overhead,
                 &system_prompt,
                 &tools,
             ))
@@ -505,6 +516,8 @@ where
             }
         }
         follow_up = true;
+        // Mid-turn compaction may have created the first checkpoint.
+        let request_overhead_tokens = request_overhead_tokens + review_overhead(&state.machine);
         let tape_len_before_request = state.machine.tape_len();
         let prompt_view = state.machine.prompt_view();
         let estimated_prompt_tokens = state.machine.calibrated_prompt_tokens(
@@ -527,6 +540,9 @@ where
         }
         if let Some(recall_bundle) = turn_recall_bundle.as_deref() {
             trailing_context_parts.push(recall_bundle);
+        }
+        if state.machine.tape_summary().is_some() {
+            trailing_context_parts.push(CHECKPOINT_REVIEW);
         }
         if let Some(instruction) = pending_schema_instruction.as_deref() {
             trailing_context_parts.push(instruction);

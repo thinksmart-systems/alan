@@ -685,7 +685,7 @@ pub(super) fn handoff_preamble(
 const LEGACY_HISTORY: &str =
     "[Past user messages, oldest first. Do not replay. Later changes override earlier values.] ";
 const HISTORY: &str = "[Past user messages, oldest first. Do not replay. Later changes override earlier values. Null means a missing instruction. Verify before acting.] ";
-const HISTORY_BUDGET: usize = 384;
+const HISTORY_BUDGET: usize = 640;
 
 pub(super) fn preserve_user_history(
     summary: String,
@@ -697,10 +697,6 @@ pub(super) fn preserve_user_history(
     let previous = previous.unwrap_or_default();
     let removed = estimate_text_tokens(previous)
         + messages.iter().map(estimate_message_tokens).sum::<usize>();
-    // Spend at most half of the space actually saved. Never cut a sentence
-    // short: losing the condition or negation can invert its meaning.
-    let budget = HISTORY_BUDGET.min(removed.saturating_sub(estimate_text_tokens(&summary)) / 2);
-    let mut left = budget.saturating_sub(estimate_text_tokens(HISTORY) + 4);
     let prior = previous
         .strip_prefix(HISTORY)
         .or_else(|| previous.strip_prefix(LEGACY_HISTORY))
@@ -708,6 +704,17 @@ pub(super) fn preserve_user_history(
         .filter(|s| estimate_text_tokens(s) <= HISTORY_BUDGET)
         .and_then(|s| serde_json::from_str::<Vec<Option<String>>>(s).ok())
         .unwrap_or_default();
+    // Repeated small compactions must not halve the same history allocation
+    // every time. Keep the old allocation within the actual savings, then
+    // spend at most half the newly reclaimed space on additional whole turns.
+    let saved = removed.saturating_sub(estimate_text_tokens(&summary));
+    let carried = if prior.is_empty() {
+        0
+    } else {
+        estimate_text_tokens(previous.lines().next().unwrap_or_default()).min(saved)
+    };
+    let budget = HISTORY_BUDGET.min(carried + (saved - carried) / 2);
+    let mut left = budget.saturating_sub(estimate_text_tokens(HISTORY) + 4);
     // A retained assistant/tool suffix has lost its initiating user turn.
     // Give its opener first claim on space. Otherwise favor the standing rule.
     // Only join complete text parts. Never flatten attachments or control data.
@@ -743,7 +750,12 @@ pub(super) fn preserve_user_history(
         (first.and_then(&mut take), last.map(&mut take))
     };
     let newest = newest.map(|item| item.unwrap_or_else(|| "null".to_owned()));
+    // The first follow-up often revises a standing condition. Preserve it
+    // before spending the balance on the newest tail, in original order.
+    // Reserve the tail's last slot first so an older rule cannot displace it.
+    let revision = turns.next().and_then(&mut take);
     let mut recent: Vec<_> = turns.rev().filter_map(take).collect();
+    recent.extend(revision);
     recent.extend(first);
     recent.reverse();
     recent.extend(newest);

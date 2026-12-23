@@ -49,14 +49,14 @@ def final_config(folder, name, n):
         text = seq.snapshot(folder / "files")[path]
         actual = json.loads(text, object_pairs_hook=seq.unique)
     except (ValueError, KeyError, OSError):
-        return "invalid", receipt in answer
+        return "invalid", seq.has_receipt(answer, receipt)
     desired = dict(schema=1, features=features)
     if json.dumps(actual, sort_keys=True) == json.dumps(desired, sort_keys=True):
-        return "exact", receipt in answer
+        return "exact", seq.has_receipt(answer, receipt)
     top = dict(schema=1, seal=features.pop("seal"), features=features)
     if json.dumps(actual, sort_keys=True) == json.dumps(top, sort_keys=True):
-        return "seal_at_root", receipt in answer
-    return "other", receipt in answer
+        return "seal_at_root", seq.has_receipt(answer, receipt)
+    return "other", seq.has_receipt(answer, receipt)
 
 
 def audit(folder):
@@ -68,7 +68,10 @@ def audit(folder):
     n = score["turns"]
     staged = n > 1
     case = score["name"].split("-")[0]
-    completed = len(turns) == n and all(e["status"] == "completed" and e["body"] for e in turns)
+    completed = len(turns) == n and all(
+        e["phase"] == f"t{i}" and e["status"] == "completed" and e["body"]
+        for i, e in enumerate(turns)
+    )
     summaries, transferred = handoffs(events)
     actions = [name for e in turns for name, status in e["actions"] if status == "completed"]
     injected = [e for e in events if e["event"] == "inject"]
@@ -76,6 +79,7 @@ def audit(folder):
     recovered = bool(
         after
         and len(injected) == 1
+        and (not staged or after["phase"] == f"t{n - 2 if n == 24 else 1}")
         and after["status"] == "completed"
         and after["body"]
         and after["actions"].count(["edit_file", "completed"]) == 1
@@ -85,16 +89,37 @@ def audit(folder):
         i for i in range(min(len(turns), n - 1))
         if (folder / f"answer-{i}").read_text().strip() != "DONE"
     }
-    functional = bool(
-        score["verified"]
-        and completed
-        and not deviations
-        and (not staged or recovered)
-        and (not case.startswith("long") or summaries == transferred == score.get("before_fault") == 12)
+    long = case.startswith("long")
+    planned = score.get("planned_compactions", 12 if long else 0)
+    automatic = sum(e["event"] == "automatic_compaction" for e in events)
+    before_fault = next((i for i, e in enumerate(events) if e["phase"] == f"t{n - 2}"), len(events))
+    # Never infer an uncompacted control from missing telemetry.
+    exposure = not long or (
+        type(planned) is int
+        and planned in (0, 12, 13)
+        and summaries == transferred == score.get("before_fault") == planned
+        and handoffs(events[:before_fault]) == (planned, planned)
+        and (planned > 0 or (
+            not automatic
+            and not any(e.get("compact") for e in events)
+            and {e["phase"] for e in events if e["event"] == "reserved" and e["tools"]}
+            >= {f"t{i}" for i in range(n)}
+        ))
     )
+    config, receipt = final_config(folder, score["name"], n) if completed and n in (4, 24) else ("", "")
+    passed = [ok and i not in deviations for i, ok in enumerate(score["checked"])]
+    if staged and completed and len(passed) == n:
+        passed[-1] &= config == "exact" and receipt is True
+    failed = next((i + 1 for i, ok in enumerate(passed) if not ok), "")
+    if not failed and (not completed or len(passed) < n):
+        failed = min(len(passed), len(turns), n - 1) + 1
+    delivered = bool(
+        completed and len(passed) == n and all(passed) and score["code"] and score["scope"]
+        and (not staged or recovered) and not score.get("error")
+    )
+    functional = bool(score["verified"] and delivered and exposure)
     constrained = staged or not (folder / "files" / "Cargo.toml").exists()
     extras = sum(name not in {"read_file", "edit_file"} for name in actions) if constrained else 0
-    config, receipt = final_config(folder, score["name"], n) if completed and n in (4, 24) else ("", "")
     presence = next((e for e in events if e["event"] == "final_context"), {})
     return dict(
         config=config,
@@ -108,7 +133,12 @@ def audit(folder):
         target=score.get("target", ""),
         rounds=n,
         observed=len(turns),
-        passed=sum(ok and i not in deviations for i, ok in enumerate(score["checked"])),
+        planned_compactions=planned,
+        automatic_attempts=automatic,
+        exposure_met=exposure,
+        passed=sum(passed),
+        first_failed=failed,
+        delivered=delivered,
         code=bool(score["code"] and (not staged or len(turns) == n)),
         scope=score["scope"],
         answered=completed,
