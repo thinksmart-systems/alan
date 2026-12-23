@@ -1,4 +1,6 @@
 use super::*;
+use crate::submissions::prepare_submission_payload;
+use alan_agent_protocol::{InputIntent, InputMode};
 use std::path::PathBuf;
 
 #[tokio::test]
@@ -314,6 +316,31 @@ async fn first_input_rechecks_root_and_never_uses_an_alternate_agent() {
         .unwrap();
     assert_eq!(record.intent, InputIntent::Command);
     assert_eq!(record.model_selection, None);
+}
+
+#[tokio::test]
+async fn scoped_first_input_uses_the_starting_tiles_pool_after_focus_moves() {
+    let session = test_session().await;
+    let first = Intent::SubmitScoped {
+        model: Some(crate::submissions::Selection {
+            target: "pools/review".into(),
+            effort: None,
+        }),
+        key: session.boot_id.clone(),
+        agent: "/agent/7".into(),
+        body: "review".into(),
+        steer: false,
+        mounts: vec![],
+    };
+    assert!(matches!(
+        execute(&session, "/agent/9", first).await,
+        Update::InputWritten { .. }
+    ));
+    let bytes = session.shell.cat("/agent/7/io/input").await.unwrap();
+    let record = alan_agent_protocol::UserInputRecord::decode_payload(&bytes)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.model_selection.as_deref(), Some("pools/review"));
 }
 
 #[tokio::test]

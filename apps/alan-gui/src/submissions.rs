@@ -3,6 +3,7 @@
 use crate::{
     client::Snapshot,
     components::*,
+    model::{MountChip, format_prompt_with_mounts, parse_submission_intent},
     state::{Link, Store},
 };
 use alan_ap::ErrorCode;
@@ -16,7 +17,41 @@ pub struct Selection {
     pub effort: Option<alan_agent_protocol::ReasoningEffort>,
 }
 
+pub(crate) fn prepare_submission_payload(
+    raw_body: &str,
+    steer: bool,
+    resolved_mounts: &[MountChip],
+) -> Result<(InputIntent, InputMode, String), &'static str> {
+    let (intent, parsed_body) = parse_submission_intent(raw_body)?;
+    let mode = if steer && intent != InputIntent::Command {
+        InputMode::Steer
+    } else {
+        InputMode::FollowUp
+    };
+    let effective_body = if intent == InputIntent::Command {
+        parsed_body
+    } else {
+        format_prompt_with_mounts(&parsed_body, resolved_mounts)
+    };
+    Ok((intent, mode, effective_body))
+}
+
 impl crate::client::Session {
+    pub(crate) async fn submit_draft(
+        &self,
+        agent: &str,
+        body: &str,
+        steer: bool,
+        mounts: &[MountChip],
+        model: Option<Selection>,
+    ) -> anyhow::Result<InputWrite> {
+        let (intent, mode, payload) =
+            prepare_submission_payload(body, steer, mounts).map_err(anyhow::Error::msg)?;
+        let mut write = self.submit(agent, intent, &payload, mode, model).await?;
+        write.preview = crate::state::preview(body, 80);
+        Ok(write)
+    }
+
     /// Submit one prompt or explicit command exactly as the terminal composer does.
     pub async fn submit(
         &self,

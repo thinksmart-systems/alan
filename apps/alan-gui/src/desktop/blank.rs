@@ -765,15 +765,22 @@ mod tests {
             assert!(store.ask_from_view(id).is_err());
             assert_eq!(store.finish_blank(id, None, None), None);
             assert_eq!(d.blank_text.get()[&id], "!ls");
+            let pool = crate::submissions::Selection {
+                target: "pools/review".into(),
+                effort: None,
+            };
+            d.set_tile_model(id, Some(pool.clone()));
             d.board.update(|b| b.tiles[1].starting = true);
             store.new_unbound_view();
             let fresh = store.focus_view();
             assert!(fresh["environment"].is_null());
             assert_eq!(
-                store.finish_blank(id, Some("new"), None),
+                store.finish_blank(id, Some("new"), Some("/agent/17")),
                 Some(("!ls".into(), false))
             );
             assert_eq!(store.finish_blank(id, Some("new"), None), None);
+            assert_eq!(d.chat_model("new", "/agent/17"), Some(pool));
+            assert_eq!(d.tile_model(None), None);
             assert_eq!(store.focus_view(), fresh);
             let board = d.board.get();
             assert_eq!(board.tiles.len(), 3);
