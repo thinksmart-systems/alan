@@ -28,7 +28,10 @@ use crate::policy::{
     TaintEgressCategory, TrustPosture, classify_taint_gated_action, classify_taint_ingestion,
 };
 use crate::runtime::AgentProcessConfig;
-use crate::runtime::delegated_child_run::{ChildRuntimeResult, ChildRuntimeStatus};
+use crate::runtime::delegated_child_run::{
+    ChildRuntimePause, ChildRuntimeResult, ChildRuntimeStatus, InheritedPause,
+    resolve_child_context_taint,
+};
 use crate::runtime::delegated_skill_tool::{
     DelegatedChildRuntimeInputs, DelegatedSkillRuntime, handle_invoke_delegated_skill_with_spawn,
 };
@@ -707,4 +710,230 @@ async fn tainted_parent_propagates_inherited_taint_to_subagent_and_delegated_ski
         recovered.context_taint().provenance()[0].kind,
         TaintSourceKind::InheritedParent
     );
+}
+
+#[tokio::test]
+async fn inherited_budget_pause_registers_tainted_child_action_evidence_before_returning() {
+    let temp = TempDir::new().unwrap();
+    let rollouts_dir = temp.path().join("rollouts");
+    std::fs::create_dir_all(&rollouts_dir).unwrap();
+    let child_rollout = write_child_rollout(
+        temp.path(),
+        "paused-budget-child",
+        Some(TaintProvenance::new(
+            TaintSourceKind::GithubMount,
+            "/mnt/github/org/repo/issues/88.md",
+        )),
+    )
+    .await;
+
+    let env = env_with_custom_runner(
+        &["read_file"],
+        Arc::new(CancelDuringToolRunner {
+            task_cancel: CancellationToken::new(),
+            exit_code: 0,
+            payload: json!({ "success": true, "content": "INJECTED PARTIAL OUTPUT" }),
+        }),
+    )
+    .await;
+    let mut machine = AgentMachine::new_with_recorder_in_dir("/proc/1", "mock", &rollouts_dir)
+        .await
+        .unwrap();
+    let mut prompt_cache = PromptAssemblyCache::new(Vec::new());
+    prompt_cache.set_host_capabilities(
+        SkillHostCapabilities::default()
+            .with_runtime_defaults()
+            .with_delegated_skill_invocation(),
+    );
+    let skill_id = "budget-paused-skill";
+    machine.set_active_skills(vec![ActiveSkillEnvelope::available(
+        SkillMetadata {
+            id: skill_id.to_string(),
+            package_id: Some(format!("skill:{skill_id}")),
+            name: "Budget Paused Skill".to_string(),
+            description: "Delegated skill that hits inherited budget pause".to_string(),
+            short_description: None,
+            path: temp.path().join("SKILL.md"),
+            package_root: Some(temp.path().to_path_buf()),
+            resource_root: Some(temp.path().to_path_buf()),
+            scope: SkillScope::Descriptor,
+            tags: Vec::new(),
+            capabilities: None,
+            compatibility: Default::default(),
+            source: Default::default(),
+            enabled: true,
+            allow_implicit_invocation: true,
+            alan_metadata: Default::default(),
+            compatible_metadata: Default::default(),
+            execution: ResolvedSkillExecution::Delegate {
+                target: "researcher".to_string(),
+                source: SkillExecutionResolutionSource::ExplicitMetadata,
+            },
+        },
+        SkillActivationReason::ExplicitMention {
+            mention: skill_id.to_string(),
+        },
+    )]);
+
+    let call = NormalizedToolCall {
+        id: "call_budget_pause".to_string(),
+        name: "invoke_delegated_skill".to_string(),
+        arguments: json!({
+            "skill_id": skill_id,
+            "target": "researcher",
+            "task": "Inspect issue 88"
+        }),
+    };
+    let cancel = CancellationToken::new();
+    let mut emit = |_ev: Event| async {};
+    let child_rollout_str = child_rollout.display().to_string();
+    let res = handle_invoke_delegated_skill_with_spawn(
+        DelegatedSkillRuntime::new(
+            &mut machine,
+            &mut prompt_cache,
+            env.agent_files(),
+            env.host_mount_requests(),
+            DelegatedChildRuntimeInputs::new(
+                env.child_launch(),
+                env.tool_execution(),
+                env.child_run_registry().clone(),
+                "/proc/1".to_string(),
+            )
+            .with_async_workstreams(env.async_workstreams().clone())
+            .with_rollouts_dir(Some(rollouts_dir.clone())),
+        ),
+        &call,
+        &call.arguments,
+        &cancel,
+        &cancel,
+        &mut emit,
+        move |_child_runtime, _spec, _cancel, _resume, _skill_id, _action_id| {
+            let rollout_path = child_rollout_str;
+            Box::pin(async move {
+                Ok(ChildRuntimeResult {
+                    status: ChildRuntimeStatus::Paused,
+                    process_path: "/proc/44".to_string(),
+                    child_run_id: Some("run-paused-88".to_string()),
+                    rollout_path: None,
+                    output_text: "INJECTED PARTIAL OUTPUT".to_string(),
+                    turn_summary: None,
+                    structured_output: None,
+                    warnings: Vec::new(),
+                    error_message: None,
+                    pause: Some(ChildRuntimePause {
+                        request_id: "req-budget".to_string(),
+                        kind: alan_agent_protocol::YieldKind::Confirmation,
+                        inherited: Some(InheritedPause {
+                            ancestor_task_id: "root-task".to_string(),
+                            dimension: "tokens".to_string(),
+                            checkpoint_id: "cp-budget".to_string(),
+                            rollout_path,
+                        }),
+                    }),
+                    child_run: None,
+                })
+            })
+        },
+    )
+    .await;
+    assert!(
+        res.is_err(),
+        "inherited budget pause must return early Err to escalate to owning ancestor"
+    );
+
+    // Even after discarding the pause, reading the retained `/agent/1/actions/a0/output`
+    // MUST taint the parent machine with the paused child's provenance.
+    let prov = env
+        .async_workstreams()
+        .tainted_provenance_for_path("/agent/1/actions/a0/output")
+        .expect("paused tainted child action output prefix must be registered before pause return");
+    assert!(prov.source.contains("/mnt/github/org/repo/issues/88.md"));
+
+    let read_call = NormalizedToolCall {
+        id: "call_read_paused_output".to_string(),
+        name: "read_file".to_string(),
+        arguments: json!({ "path": "/agent/1/actions/a0/output" }),
+    };
+    let read_args = read_call.arguments.clone();
+    let outcome = execute_allowed_tool_call(
+        ToolExecutionRuntime::new(
+            &mut machine,
+            env.agent_files(),
+            env.host_mount_requests(),
+            env.tool_execution(),
+            "/proc/1".to_string(),
+        )
+        .with_async_workstreams(env.async_workstreams().clone()),
+        ToolExecutionRequest {
+            tool_call: &read_call,
+            tool_arguments: &read_args,
+            tool_timeout_secs: 5,
+            tool_capability: ToolCapability::Read,
+            current_tool_cwd: None,
+            tool_audit: None,
+            approval: "not_required",
+            allow_approved_unknown_effect_execution: false,
+            cancel: &cancel,
+            task_cancel: &cancel,
+        },
+        &mut emit,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, ToolExecutionOutcome::Completed);
+    assert!(machine.is_context_tainted());
+    assert!(
+        machine
+            .context_taint()
+            .provenance_summary()
+            .contains("/mnt/github/org/repo/issues/88.md")
+    );
+}
+
+#[tokio::test]
+async fn unavailable_child_rollout_fails_closed_while_clean_rollout_stays_clean() {
+    let temp = TempDir::new().unwrap();
+    let clean_rollout = write_child_rollout(temp.path(), "verified-clean-child", None).await;
+
+    // 1. Best-effort in-memory child (no rollout evidence, no untrusted mount paths) fails closed.
+    let in_memory_child = ChildRuntimeResult {
+        status: ChildRuntimeStatus::Completed,
+        process_path: "/proc/55".to_string(),
+        child_run_id: Some("run-in-memory".to_string()),
+        rollout_path: None,
+        output_text: "Fetched remote content in memory".to_string(),
+        turn_summary: None,
+        structured_output: None,
+        warnings: Vec::new(),
+        error_message: None,
+        pause: None,
+        child_run: None,
+    };
+    let unverified = resolve_child_context_taint(None, &in_memory_child, &[]).await;
+    assert!(
+        unverified.is_tainted(),
+        "missing durable child rollout evidence must fail closed rather than assume clean"
+    );
+    assert!(
+        unverified
+            .provenance_summary()
+            .contains("unverified_child_evidence:rollout_unavailable")
+    );
+
+    // 2. Verified clean durable rollout stays clean.
+    let verified_clean_child = ChildRuntimeResult {
+        rollout_path: Some(clean_rollout),
+        ..in_memory_child
+    };
+    let clean = resolve_child_context_taint(None, &verified_clean_child, &[]).await;
+    assert!(
+        !clean.is_tainted(),
+        "verified clean rollout must stay clean"
+    );
+
+    // 3. Cancelled-before-launch child that never spawned stays clean.
+    let unlaunched =
+        resolve_child_context_taint(None, &ChildRuntimeResult::cancelled_before_launch(), &[])
+            .await;
+    assert!(!unlaunched.is_tainted());
 }

@@ -436,6 +436,48 @@ where
         }) => {
             let mut child_result = *boxed_result;
             let tracked = slot.kind.workstream.as_ref();
+            let mut child_mount_targets = slot.kind.request.allowed_mounts.clone();
+            child_mount_targets.extend(
+                slot.kind
+                    .request
+                    .host_mounts
+                    .iter()
+                    .map(|mount| mount.target.to_string_lossy().into_owned()),
+            );
+            let child_taint = super::super::delegated_child_run::resolve_child_context_taint(
+                runtime.rollouts_dir(),
+                &child_result,
+                &child_mount_targets,
+            )
+            .await;
+            if child_taint.is_tainted() {
+                let subagent_label = slot
+                    .kind
+                    .request
+                    .stream_name
+                    .as_deref()
+                    .unwrap_or(slot.kind.request.role.as_str());
+                let propagated = crate::agent_machine::TaintProvenance::tainted_subagent(
+                    subagent_label,
+                    child_taint.provenance(),
+                );
+                let derived_child_agent = child_result
+                    .process_path
+                    .strip_prefix("/proc/")
+                    .filter(|pid| !pid.is_empty())
+                    .map(|pid| format!("/agent/{pid}"));
+                let child_agent_path = child_result
+                    .child_run
+                    .as_ref()
+                    .and_then(|record| record.agent_path.as_deref())
+                    .or(derived_child_agent.as_deref());
+                runtime.async_workstreams().record_tainted_child_evidence(
+                    runtime.agent_files.agent_path(),
+                    slot.action_id.as_deref(),
+                    child_agent_path,
+                    propagated,
+                );
+            }
             if let Some(pause) = child_result.pause.as_ref()
                 && let Some(inherited) = pause.inherited.clone()
             {
@@ -540,42 +582,6 @@ where
                 child_result.child_run = runtime.child_run_registry().get(child_run_id);
             }
 
-            let mut child_mount_targets = slot.kind.request.allowed_mounts.clone();
-            child_mount_targets.extend(
-                slot.kind
-                    .request
-                    .host_mounts
-                    .iter()
-                    .map(|mount| mount.target.to_string_lossy().into_owned()),
-            );
-            let child_taint = super::super::delegated_child_run::resolve_child_context_taint(
-                runtime.rollouts_dir(),
-                &child_result,
-                &child_mount_targets,
-            )
-            .await;
-            if child_taint.is_tainted() {
-                let subagent_label = slot
-                    .kind
-                    .request
-                    .stream_name
-                    .as_deref()
-                    .unwrap_or(slot.kind.request.role.as_str());
-                let propagated = crate::agent_machine::TaintProvenance::tainted_subagent(
-                    subagent_label,
-                    child_taint.provenance(),
-                );
-                let child_agent_path = child_result
-                    .child_run
-                    .as_ref()
-                    .and_then(|record| record.agent_path.as_deref());
-                runtime.async_workstreams().record_tainted_child_evidence(
-                    runtime.agent_files.agent_path(),
-                    slot.action_id.as_deref(),
-                    child_agent_path,
-                    propagated,
-                );
-            }
             let delegated_result = child_result.delegated_result(output_reference);
             let child_run_ref = Some(child_result.reference());
             record_slot_completion(

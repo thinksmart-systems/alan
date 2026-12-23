@@ -388,15 +388,26 @@ fn truncate_text_with_suffix(text: &str, max_chars: usize, suffix: &str) -> Stri
 
 /// Resolve whether a completed delegated child became tainted during execution.
 ///
-/// Inspects the child's verified durable rollout when available. If no readable rollout
-/// exists and the child held untrusted external mounts, fails closed by reporting taint
-/// for those mounts.
+/// Inspects the child's verified durable rollout when available (including the checkpoint
+/// rollout recorded on an inherited task-budget pause). If durable rollout evidence is
+/// unavailable for a child that executed or produced output (e.g., best-effort in-memory
+/// durability or an unreadable rollout), fails closed rather than inferring cleanliness from
+/// mount names alone.
 pub(in crate::runtime) async fn resolve_child_context_taint(
     rollouts_dir: Option<&std::path::Path>,
     result: &ChildRuntimeResult,
     allowed_mounts: &[String],
 ) -> crate::agent_machine::ContextTaintState {
-    let rollout_path = match result.rollout_path.clone() {
+    let direct_rollout = result.rollout_path.clone().or_else(|| {
+        result
+            .pause
+            .as_ref()
+            .and_then(|pause| pause.inherited.as_ref())
+            .map(|inherited| inherited.rollout_path.trim())
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+    });
+    let rollout_path = match direct_rollout {
         Some(path) => Some(path),
         None => super::subagent_tool::resolve_child_rollout(rollouts_dir, result).await,
     };
@@ -407,12 +418,26 @@ pub(in crate::runtime) async fn resolve_child_context_taint(
         return recovered;
     }
 
+    if result.process_path.is_empty()
+        && result.child_run_id.is_none()
+        && result.output_text.trim().is_empty()
+        && result.structured_output.is_none()
+    {
+        return crate::agent_machine::ContextTaintState::default();
+    }
+
     let mut fallback = crate::agent_machine::ContextTaintState::default();
     for mount in allowed_mounts {
         if let Some((kind, normalized)) = crate::policy::classify_untrusted_mount_path(mount) {
             fallback
                 .record_provenance(crate::agent_machine::TaintProvenance::new(kind, normalized));
         }
+    }
+    if !fallback.is_tainted() {
+        fallback.record_provenance(crate::agent_machine::TaintProvenance::new(
+            crate::agent_machine::TaintSourceKind::TaintedSubagent,
+            "unverified_child_evidence:rollout_unavailable",
+        ));
     }
     fallback
 }
