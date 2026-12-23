@@ -1,0 +1,12 @@
+{
+  "name": "alan-apns-wake-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-account, stateless, content-free APNs wake bridge for Alan Anywhere (ADR-0072 M3)",
+  "scripts": {
+    "test": "node --test test/worker.test.ts",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  }
+}

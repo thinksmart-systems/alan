@@ -146,6 +146,7 @@ fn peer(id: &str, label: &str, path: &str) -> RemotePeerProvenance {
         peer_id: id.to_string(),
         device_label: label.to_string(),
         transport_path: path.to_string(),
+        role: super::PeerRole::Standard,
     }
 }
 

@@ -136,7 +136,11 @@ pub(crate) async fn run_with_store(store: &RemoteHostStore, args: RemoteArgs) ->
             Ok(())
         }
         RemoteAction::Peers { json } => {
-            let peers = store.list_peers()?;
+            let peers: Vec<_> = store
+                .list_peers()?
+                .into_iter()
+                .map(|peer| peer.redacted())
+                .collect();
             let local_node_id = store.node_id()?.to_string();
             if json {
                 let payload = serde_json::json!({
@@ -151,9 +155,13 @@ pub(crate) async fn run_with_store(store: &RemoteHostStore, args: RemoteArgs) ->
                 } else {
                     for peer in &peers {
                         let relay = peer.relay_url.as_deref().unwrap_or("default");
+                        let role = match peer.role {
+                            alan_os_host::remote_iroh::PeerRole::Standard => "standard",
+                            alan_os_host::remote_iroh::PeerRole::OwnerMobile => "owner_mobile",
+                        };
                         println!(
-                            "  {}  {}  (relay={}, paired={})",
-                            peer.device_label, peer.peer_id, relay, peer.paired_at
+                            "  {}  {}  (role={}, relay={}, paired={})",
+                            peer.device_label, peer.peer_id, role, relay, peer.paired_at
                         );
                     }
                 }
@@ -190,7 +198,7 @@ pub(crate) async fn run_with_store(store: &RemoteHostStore, args: RemoteArgs) ->
 
             if json {
                 let payload = serde_json::json!({
-                    "revoked_peer": removed,
+                    "revoked_peer": removed.as_ref().map(|r| r.redacted()),
                     "live_revocation": live_report,
                     "live_host_warning": live_host_warning,
                 });

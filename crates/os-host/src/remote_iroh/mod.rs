@@ -8,6 +8,7 @@ pub mod pairing;
 pub mod sleep_guard;
 pub mod store;
 pub mod transport;
+pub mod wake;
 
 use anyhow::{Context, Result};
 use iroh::{RelayMode, RelayUrl};
@@ -117,9 +118,16 @@ pub use alan_service_manager::{
     RemoteLeaseStatus, RemoteNamespaceAttachment, RemotePeerProvenance, RemoteRevocationSignal,
     RemoteTransportRevocationHook, RevocationReport,
 };
-pub use pairing::{PairRequest, PairResponse, PairingToken, PendingPairingRegistry};
+pub use pairing::{
+    MobilePairingCredentials, PairRequest, PairResponse, PairingToken, PendingPairingRegistry,
+};
 pub use sleep_guard::{SleepAssertionGuard, SleepAssertionStatus};
-pub use store::{PairedPeerRecord, RemoteHostConfig, RemoteHostStore};
+pub use store::{PairedPeerRecord, PeerRole, RemoteHostConfig, RemoteHostStore};
 pub use transport::{
     IrohRemoteClient, IrohRemoteServer, RemoteAttachedNamespace, RemoteHostOffline,
+};
+pub use wake::{
+    ApnsEnvironment, DEFAULT_WAKE_BRIDGE_URL, DEFAULT_WAKE_DEBOUNCE_SECS,
+    DEFAULT_WAKE_OBSERVER_POLL, HostWakeDispatcher, WAKE_GENERIC_TITLE, WakeBridgePayload,
+    WakeDispatchConfig, WakeDispatchOutcome, WakeSignal, WakeTriggerKind, spawn_host_wake_observer,
 };

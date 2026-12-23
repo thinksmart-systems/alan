@@ -208,6 +208,7 @@ impl RemoteBootstrapFileServer {
                 peer_id: "local-inspection".to_string(),
                 device_label: "local".to_string(),
                 transport_path: "in-process".to_string(),
+                role: super::PeerRole::Standard,
             },
         }
     }

@@ -146,6 +146,10 @@ fn peer_store_serializes_concurrent_revoke_and_touch_without_restoring_revoked_p
             direct_addrs: Vec::new(),
             paired_at: "2026-12-22T00:00:00Z".to_string(),
             last_seen_at: None,
+            role: alan_os_host::remote_iroh::PeerRole::Standard,
+            apns_token: None,
+            wake_secret: None,
+            wake_bridge_url: None,
         })
         .expect("upsert peer");
 

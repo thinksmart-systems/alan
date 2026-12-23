@@ -13,9 +13,9 @@ mod tests;
 mod types;
 
 pub use types::{
-    RemoteAccessConfig, RemoteBootstrapRequest, RemoteHandoffReceipt, RemoteLeaseMetadata,
-    RemoteLeaseStatus, RemoteNamespaceAttachment, RemotePeerProvenance, RemoteRevocationSignal,
-    RemoteTransportRevocationHook, RevocationReport,
+    PeerRole, RemoteAccessConfig, RemoteBootstrapRequest, RemoteHandoffReceipt,
+    RemoteLeaseMetadata, RemoteLeaseStatus, RemoteNamespaceAttachment, RemotePeerProvenance,
+    RemoteRevocationSignal, RemoteTransportRevocationHook, RevocationReport,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,6 +79,7 @@ pub(crate) struct LeaseEntry {
     pub(crate) peer_id: String,
     pub(crate) device_label: String,
     pub(crate) transport_path: String,
+    pub(crate) role: PeerRole,
     pub(crate) status: RemoteLeaseStatus,
     pub(crate) ttl: Duration,
     pub(crate) expires_at_instant: Instant,
@@ -98,6 +99,7 @@ impl LeaseEntry {
             peer_id: self.peer_id.clone(),
             device_label: self.device_label.clone(),
             transport_path: self.transport_path.clone(),
+            role: self.role,
             status: self.status,
             expires_at: self.expires_at_utc.to_rfc3339(),
         }
@@ -260,6 +262,7 @@ impl RemoteAccessService {
         let attachment_gen = lease.attachment_gen;
         lease.device_label = peer.device_label.clone();
         lease.transport_path = peer.transport_path.clone();
+        lease.role = peer.role;
         lease.expires_at_instant = now + lease.ttl;
         lease.expires_at_utc = now_utc + chrono::Duration::from_std(lease.ttl).unwrap_or_default();
         Ok(RemoteNamespaceAttachment {
@@ -786,6 +789,7 @@ impl RemoteAccessService {
                             peer_id: peer.peer_id,
                             device_label: peer.device_label,
                             transport_path: peer.transport_path,
+                            role: peer.role,
                             status: RemoteLeaseStatus::Active,
                             ttl,
                             expires_at_instant,

@@ -1,0 +1,884 @@
+//! Behavior-driven headless tests for `apps/alan-ios` (ADR-0072 M3).
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test assertions and fixture setup"
+)]
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use alan_agent_protocol::{InputIntent, InputMode, UserInputRecord};
+use alan_ap::reference::MemFs;
+use alan_ap::{Fid, FileKind, FileServer, InProcessTransport};
+use alan_shell::Shell;
+use anyhow::Result;
+use async_trait::async_trait;
+
+use crate::ap_model::WorkstreamActivity;
+use crate::controller::{AlanIosController, MobileTab, YieldCommitOutcome};
+use crate::platform_ios::{
+    AppLifecycleEvent, BiometricDecision, CONTENT_FREE_WAKE_TITLE, HostStubPlatform, WakeKind,
+    parse_apns_user_info,
+};
+use crate::remote_client::{
+    MobilePairRequest, PairedHost, PairingToken, PeerRole, RemoteAttachment,
+    RemoteNamespaceConnector, TransportState,
+};
+
+struct InMemoryRemoteFixture {
+    fs: Arc<MemFs>,
+    peer_id: String,
+    host_label: String,
+    lease_id: String,
+    entry_pid: u64,
+    bootstrap_count: AtomicUsize,
+    reattach_count: AtomicUsize,
+    suspend_count: Arc<AtomicUsize>,
+    recorded_pair_requests: Mutex<Vec<MobilePairRequest>>,
+    recorded_reattach_leases: Mutex<Vec<Option<String>>>,
+}
+
+impl InMemoryRemoteFixture {
+    async fn new(peer_id: &str) -> Arc<Self> {
+        let fs = Arc::new(MemFs::writable());
+        let tree: &[(u64, u64, &str, FileKind)] = &[
+            (0, 10, "mnt", FileKind::Dir),
+            (10, 11, "service-manager", FileKind::Dir),
+            (11, 12, "units", FileKind::Dir),
+            (12, 13, "root-agent", FileKind::Dir),
+            (13, 14, "pid", FileKind::File),
+            (10, 15, "work", FileKind::Dir),
+            (15, 16, "catalog", FileKind::File),
+            (0, 20, "agent", FileKind::Dir),
+            // Personal root agent (/agent/100)
+            (20, 21, "100", FileKind::Dir),
+            (21, 22, "machine", FileKind::Dir),
+            (22, 23, "status", FileKind::File),
+            (22, 24, "ctl", FileKind::File),
+            (21, 25, "io", FileKind::Dir),
+            (25, 26, "input", FileKind::File),
+            (25, 27, "output", FileKind::File),
+            (21, 28, "requests", FileKind::Dir),
+            // Project workstream (/agent/200)
+            (20, 30, "200", FileKind::Dir),
+            (30, 31, "machine", FileKind::Dir),
+            (31, 32, "status", FileKind::File),
+            (31, 33, "ctl", FileKind::File),
+            (31, 34, "delegation", FileKind::File),
+            (30, 35, "io", FileKind::Dir),
+            (35, 36, "input", FileKind::File),
+            (35, 37, "output", FileKind::File),
+            (30, 38, "requests", FileKind::Dir),
+            // Pending human-only Host Mount grant Yield (r7) on /agent/200
+            (38, 39, "r7", FileKind::Dir),
+            (39, 40, "kind", FileKind::File),
+            (39, 41, "prompt", FileKind::File),
+            (39, 42, "options", FileKind::File),
+            (39, 43, "diff", FileKind::File),
+            (39, 44, "response", FileKind::File),
+            (39, 45, "status", FileKind::File),
+        ];
+        for &(parent, fid, name, kind) in tree {
+            let parent_fid = if parent == 0 {
+                Fid::ROOT
+            } else {
+                Fid::new(parent)
+            };
+            fs.create(parent_fid, Fid::new(fid), name, kind)
+                .await
+                .unwrap();
+        }
+        for &(_, fid, _, _) in tree {
+            fs.clunk(Fid::new(fid)).await.unwrap();
+        }
+
+        let shell = Shell::new(InProcessTransport::new(
+            Arc::clone(&fs) as Arc<dyn FileServer>
+        ));
+        shell
+            .write("/mnt/service-manager/units/root-agent/pid", b"100")
+            .await
+            .unwrap();
+        let catalog = serde_json::json!({
+            "version": 1,
+            "boot_id": "boot-1",
+            "root_pid": 100,
+            "project_key": "alan",
+            "active": [{
+                "root_pid": 100,
+                "child_pid": 200,
+                "child_run_id": "run-200",
+                "running": true,
+                "stream_name": "Alan iOS M3",
+                "role": "Builder"
+            }]
+        });
+        shell
+            .write("/mnt/work/catalog", &serde_json::to_vec(&catalog).unwrap())
+            .await
+            .unwrap();
+        shell
+            .write("/agent/100/machine/status", br#"{"state":"idle"}"#)
+            .await
+            .unwrap();
+        shell
+            .write("/agent/200/machine/status", br#"{"state":"running"}"#)
+            .await
+            .unwrap();
+        shell
+            .write("/agent/200/machine/delegation", b"active 42")
+            .await
+            .unwrap();
+        shell
+            .write("/agent/200/io/output", b"turn-1: compiled\n")
+            .await
+            .unwrap();
+        shell
+            .write("/agent/200/requests/r7/kind", b"host_mount_grant")
+            .await
+            .unwrap();
+        shell
+            .write(
+                "/agent/200/requests/r7/prompt",
+                b"Grant read-write Host Mount for project repo?",
+            )
+            .await
+            .unwrap();
+        shell
+            .write(
+                "/agent/200/requests/r7/options",
+                br#"{"title":"Approve Host Mount","human_only":true,"options":["approve","reject"],"details":{"capability":"host_mount:rw"}}"#,
+            )
+            .await
+            .unwrap();
+        shell
+            .write(
+                "/agent/200/requests/r7/diff",
+                b"+ mount /mnt/project (read_write)\n",
+            )
+            .await
+            .unwrap();
+        shell
+            .write("/agent/200/requests/r7/status", b"pending")
+            .await
+            .unwrap();
+
+        Arc::new(Self {
+            fs,
+            peer_id: peer_id.to_string(),
+            host_label: "Morris Mac Studio".to_string(),
+            lease_id: "lease-ios-99".to_string(),
+            entry_pid: 100,
+            bootstrap_count: AtomicUsize::new(0),
+            reattach_count: AtomicUsize::new(0),
+            suspend_count: Arc::new(AtomicUsize::new(0)),
+            recorded_pair_requests: Mutex::new(Vec::new()),
+            recorded_reattach_leases: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn shell(&self) -> Shell {
+        Shell::new(InProcessTransport::new(
+            Arc::clone(&self.fs) as Arc<dyn FileServer>
+        ))
+    }
+}
+
+#[async_trait]
+impl RemoteNamespaceConnector for InMemoryRemoteFixture {
+    async fn provision_wake_secret(
+        &self,
+        _apns_token: &str,
+        _wake_bridge_url: &str,
+    ) -> Result<Option<String>> {
+        Ok(Some(
+            "wk1.fixturenonce123456.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+        ))
+    }
+
+    async fn pair(
+        &self,
+        _device_key_seed: [u8; 32],
+        token: &PairingToken,
+        request: MobilePairRequest,
+    ) -> Result<PairedHost> {
+        self.recorded_pair_requests
+            .lock()
+            .unwrap()
+            .push(request.clone());
+        Ok(PairedHost {
+            peer_id: token.host_node_id.clone(),
+            host_label: self.host_label.clone(),
+            relay_url: token.relay_hint.clone(),
+            direct_addrs: token.direct_addrs.clone(),
+            wake_bridge_url: request.wake_bridge_url,
+        })
+    }
+
+    async fn attach(
+        &self,
+        _device_key_seed: [u8; 32],
+        host: &PairedHost,
+        reattach_lease_id: Option<&str>,
+    ) -> Result<RemoteAttachment> {
+        anyhow::ensure!(
+            host.peer_id == self.peer_id,
+            "unexpected host peer_id `{}` (expected `{}`)",
+            host.peer_id,
+            self.peer_id
+        );
+        self.recorded_reattach_leases
+            .lock()
+            .unwrap()
+            .push(reattach_lease_id.map(str::to_string));
+        if reattach_lease_id.is_some() {
+            self.reattach_count.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.bootstrap_count.fetch_add(1, Ordering::SeqCst);
+        }
+        let suspend_counter = Arc::clone(&self.suspend_count);
+        Ok(RemoteAttachment::new(
+            host.peer_id.clone(),
+            self.lease_id.clone(),
+            self.entry_pid,
+            "relay".to_string(),
+            self.shell(),
+            Some(Box::new(move || {
+                suspend_counter.fetch_add(1, Ordering::SeqCst);
+            })),
+        ))
+    }
+}
+
+fn paired_host_for(peer_id: &str) -> PairedHost {
+    PairedHost {
+        peer_id: peer_id.to_string(),
+        host_label: "Morris Mac Studio".to_string(),
+        relay_url: None,
+        direct_addrs: Vec::new(),
+        wake_bridge_url: Some("https://wake.alan.example/v1/wake".to_string()),
+    }
+}
+
+#[tokio::test]
+async fn foreground_return_recovers_lease_and_resumes_offsets_without_replay() {
+    let fixture = InMemoryRemoteFixture::new("host-node-1").await;
+    let platform = Arc::new(HostStubPlatform::default());
+    let mut ctrl = AlanIosController::new(
+        platform,
+        Arc::clone(&fixture) as Arc<dyn RemoteNamespaceConnector>,
+        "Morris iPhone",
+        Some("https://wake.alan.example/v1/wake".to_string()),
+    );
+    ctrl.set_paired_host(paired_host_for("host-node-1"));
+
+    // Initial foreground connect bootstraps lease and reads turn-1 output.
+    let snap1 = ctrl.connect_or_reattach().await.unwrap();
+    let ws200 = snap1
+        .workstreams
+        .iter()
+        .find(|w| w.agent_path == "/agent/200")
+        .unwrap();
+    assert_eq!(ws200.new_output_delta, "turn-1: compiled\n");
+    assert_eq!(ws200.stream_offset, 17);
+    assert_eq!(fixture.bootstrap_count.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.reattach_count.load(Ordering::SeqCst), 0);
+
+    // iOS backgrounds the app: transport suspends cleanly, lease_id and offsets stay intact.
+    ctrl.handle_lifecycle(AppLifecycleEvent::DidEnterBackground)
+        .await
+        .unwrap();
+    assert_eq!(fixture.suspend_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        ctrl.session().transport_state,
+        TransportState::Suspended {
+            lease_id: "lease-ios-99".to_string()
+        }
+    );
+
+    // While backgrounded, the Mac appends turn-2 output.
+    fixture
+        .shell()
+        .write(
+            "/agent/200/io/output",
+            b"turn-1: compiled\nturn-2: tests green\n",
+        )
+        .await
+        .unwrap();
+
+    // iOS returns to foreground: reattaches existing lease_id and reads ONLY new bytes.
+    ctrl.handle_lifecycle(AppLifecycleEvent::DidBecomeActive)
+        .await
+        .unwrap();
+    assert_eq!(fixture.bootstrap_count.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.reattach_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fixture.recorded_reattach_leases.lock().unwrap().as_slice(),
+        &[None, Some("lease-ios-99".to_string())]
+    );
+
+    let ws200_after = ctrl
+        .snapshot()
+        .workstreams
+        .iter()
+        .find(|w| w.agent_path == "/agent/200")
+        .unwrap();
+    assert_eq!(ws200_after.new_output_delta, "turn-2: tests green\n");
+    assert!(!ws200_after.new_output_delta.contains("turn-1"));
+}
+
+#[tokio::test]
+async fn faceid_cancellation_sends_zero_writes_and_keeps_yield_pending() {
+    let fixture = InMemoryRemoteFixture::new("host-node-2").await;
+    let platform = Arc::new(HostStubPlatform::default());
+    platform.set_biometric_decision(BiometricDecision::Cancelled);
+
+    let mut ctrl = AlanIosController::new(
+        Arc::clone(&platform) as Arc<dyn crate::platform_ios::PlatformIos>,
+        Arc::clone(&fixture) as Arc<dyn RemoteNamespaceConnector>,
+        "Morris iPhone",
+        None,
+    );
+    ctrl.set_paired_host(paired_host_for("host-node-2"));
+    ctrl.connect_or_reattach().await.unwrap();
+
+    // Tapping Approve triggers FaceID; cancelling MUST send zero writes and keep Yield pending.
+    let outcome = ctrl
+        .submit_yield_decision("/agent/200", "r7", "approve")
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        YieldCommitOutcome::BlockedByBiometric {
+            request_id: "r7".to_string(),
+            reason: "cancelled".to_string(),
+        }
+    );
+    assert_eq!(platform.recorded_biometric_prompts().len(), 1);
+    let written = fixture
+        .shell()
+        .cat("/agent/200/requests/r7/response")
+        .await
+        .unwrap();
+    assert!(
+        written.is_empty(),
+        "cancelled biometrics must never write requests/<id>/response"
+    );
+
+    // Confirming FaceID commits exact owner JSON over aP.
+    platform.set_biometric_decision(BiometricDecision::Confirmed {
+        attestation_id: "faceid-ok-1".to_string(),
+    });
+    let confirmed = ctrl
+        .submit_yield_decision("/agent/200", "r7", "approve")
+        .await
+        .unwrap();
+    assert_eq!(
+        confirmed,
+        YieldCommitOutcome::Committed {
+            request_id: "r7".to_string(),
+            answer: "approve".to_string(),
+        }
+    );
+    let response_bytes = fixture
+        .shell()
+        .cat("/agent/200/requests/r7/response")
+        .await
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(response_bytes).unwrap(),
+        r#"{"choice":"approve"}"#
+    );
+}
+
+#[tokio::test]
+async fn apns_wake_deep_link_routes_to_yield_card_and_loads_diff_over_ap() {
+    let fixture = InMemoryRemoteFixture::new("host-node-3").await;
+    let platform = Arc::new(HostStubPlatform::default());
+    let mut ctrl = AlanIosController::new(
+        platform,
+        Arc::clone(&fixture) as Arc<dyn RemoteNamespaceConnector>,
+        "Morris iPhone",
+        None,
+    );
+    ctrl.set_paired_host(paired_host_for("host-node-3"));
+    ctrl.set_active_tab(MobileTab::Workstreams);
+
+    // Content-free APNs userInfo matching M3 Section 1 wire contract.
+    let apns_payload = serde_json::json!({
+        "aps": {
+            "alert": { "title": CONTENT_FREE_WAKE_TITLE },
+            "sound": "default",
+            "interruption-level": "time-sensitive",
+            "mutable-content": 0
+        },
+        "alan": {
+            "version": 1,
+            "kind": "yield",
+            "peer_id": "host-node-3",
+            "request_id": "r7"
+        }
+    })
+    .to_string();
+
+    let link = ctrl.handle_wake_notification(&apns_payload).await.unwrap();
+    assert_eq!(link.kind, WakeKind::Yield);
+    assert_eq!(link.peer_id, "host-node-3");
+    assert_eq!(link.request_id, "r7");
+    assert_eq!(ctrl.active_tab(), MobileTab::Yields);
+    assert_eq!(ctrl.focused_yield_id(), Some("r7"));
+
+    let card = ctrl
+        .focused_yield()
+        .expect("focused Yield card loaded over aP");
+    assert_eq!(card.title, "Approve Host Mount");
+    assert!(card.requires_biometric);
+    assert_eq!(
+        card.diff_preview.as_deref(),
+        Some("+ mount /mnt/project (read_write)\n")
+    );
+
+    // Reject non-content-free APNs title to uphold zero-plaintext wake invariant.
+    let bad_payload = serde_json::json!({
+        "aps": { "alert": { "title": "Leaked repo diff" } },
+        "alan": { "version": 1, "kind": "yield", "peer_id": "host-node-3", "request_id": "r7" }
+    })
+    .to_string();
+    assert!(parse_apns_user_info(&bad_payload).is_err());
+}
+
+#[tokio::test]
+async fn workstream_guidance_interrupt_and_takeover_write_owner_contracts() {
+    let fixture = InMemoryRemoteFixture::new("host-node-4").await;
+    let platform = Arc::new(HostStubPlatform::default());
+    let mut ctrl = AlanIosController::new(
+        platform,
+        Arc::clone(&fixture) as Arc<dyn RemoteNamespaceConnector>,
+        "Morris iPhone",
+        None,
+    );
+    ctrl.set_paired_host(paired_host_for("host-node-4"));
+    ctrl.connect_or_reattach().await.unwrap();
+
+    let ws200 = ctrl
+        .snapshot()
+        .workstreams
+        .iter()
+        .find(|w| w.agent_path == "/agent/200")
+        .unwrap();
+    assert_eq!(ws200.title, "Alan iOS M3");
+    assert_eq!(ws200.activity, WorkstreamActivity::Running);
+
+    // Brief Guidance -> InputMode::Steer in io/input.
+    let sub_id = ctrl
+        .send_workstream_guidance("/agent/200", "Focus on unit tests first")
+        .await
+        .unwrap();
+    let input_raw = fixture.shell().cat("/agent/200/io/input").await.unwrap();
+    let decoded = UserInputRecord::decode_payload(&input_raw)
+        .unwrap()
+        .expect("structured UserInputRecord");
+    assert_eq!(decoded.submission_id, sub_id);
+    assert_eq!(decoded.mode, InputMode::Steer);
+    assert_eq!(decoded.intent, InputIntent::Agent);
+    assert_eq!(decoded.body, "Focus on unit tests first");
+
+    // Takeover -> `takeover <rev>` in machine/ctl (matching AgentFS AgentRootView::write).
+    ctrl.takeover_workstream("/agent/200").await.unwrap();
+    let ctl_takeover = fixture.shell().cat("/agent/200/machine/ctl").await.unwrap();
+    assert_eq!(String::from_utf8(ctl_takeover).unwrap(), "takeover 42");
+
+    // Interrupt -> `interrupt` in machine/ctl.
+    ctrl.interrupt_workstream("/agent/200").await.unwrap();
+    let ctl_interrupt = fixture.shell().cat("/agent/200/machine/ctl").await.unwrap();
+    assert_eq!(String::from_utf8(ctl_interrupt).unwrap(), "interrupt");
+}
+
+#[tokio::test]
+async fn quick_capture_voice_and_text_dispatch_to_authorized_workstream_only() {
+    let fixture = InMemoryRemoteFixture::new("host-node-5").await;
+    let platform = Arc::new(HostStubPlatform::default());
+    platform.set_voice_transcript(Some("Run cargo clippy on alan-ios".to_string()));
+
+    let mut ctrl = AlanIosController::new(
+        Arc::clone(&platform) as Arc<dyn crate::platform_ios::PlatformIos>,
+        Arc::clone(&fixture) as Arc<dyn RemoteNamespaceConnector>,
+        "Morris iPhone",
+        None,
+    );
+    ctrl.set_paired_host(paired_host_for("host-node-5"));
+    ctrl.connect_or_reattach().await.unwrap();
+
+    // Voice dictation fills Quick Capture draft and focuses Capture tab.
+    let transcript = ctrl.dictate_quick_capture().unwrap();
+    assert_eq!(transcript.as_deref(), Some("Run cargo clippy on alan-ios"));
+    assert_eq!(ctrl.active_tab(), MobileTab::Capture);
+    assert_eq!(ctrl.capture_draft(), "Run cargo clippy on alan-ios");
+
+    // Dispatch into authorized project Workstream (/agent/200).
+    let draft = ctrl.capture_draft().to_string();
+    let sub_id = ctrl
+        .submit_quick_capture("/agent/200", &draft)
+        .await
+        .unwrap();
+    assert!(ctrl.capture_draft().is_empty());
+
+    let raw_input = fixture.shell().cat("/agent/200/io/input").await.unwrap();
+    let record = UserInputRecord::decode_payload(&raw_input)
+        .unwrap()
+        .expect("UserInputRecord payload");
+    assert_eq!(record.submission_id, sub_id);
+    assert_eq!(record.mode, InputMode::FollowUp);
+    assert_eq!(record.body, "Run cargo clippy on alan-ios");
+
+    // Unauthorized/non-existent Workstream target is rejected fail-closed.
+    assert!(
+        ctrl.submit_quick_capture("/agent/999", "Unauthorized target")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn qr_pairing_sends_owner_mobile_fields_and_redacts_secrets_in_debug() {
+    let host_key = iroh::SecretKey::from_bytes(&[7u8; 32]);
+    let host_node_id = host_key.public().to_string();
+    let one_time_secret = "a".repeat(48);
+    let raw_qr = format!("alan-pair-v1:{host_node_id}:{one_time_secret}:");
+
+    let fixture = InMemoryRemoteFixture::new(&host_node_id).await;
+    let platform = Arc::new(HostStubPlatform::default());
+    let apns_hex = "0123456789abcdef".repeat(4); // 64 hex chars
+    platform.set_qr_payload(Some(raw_qr));
+    platform.set_apns_token(Some(apns_hex.clone()));
+
+    let mut ctrl = AlanIosController::new(
+        platform,
+        Arc::clone(&fixture) as Arc<dyn RemoteNamespaceConnector>,
+        "Morris iPhone",
+        Some("https://wake.alan.example/v1/wake".to_string()),
+    );
+
+    let paired = ctrl.pair_via_qr().await.unwrap();
+    assert_eq!(paired.peer_id, host_node_id);
+
+    let recorded = fixture.recorded_pair_requests.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    let req = &recorded[0];
+    assert_eq!(req.role, PeerRole::OwnerMobile);
+    assert_eq!(req.apns_token.as_deref(), Some(apns_hex.as_str()));
+    let wake_secret = req.wake_secret.as_deref().expect("wake_secret generated");
+    assert!(wake_secret.len() >= 32);
+    assert_eq!(
+        req.wake_bridge_url.as_deref(),
+        Some("https://wake.alan.example/v1/wake")
+    );
+
+    // Wire JSON matches M3 Section 1 schema (`role: "owner_mobile"`).
+    let wire: serde_json::Value = serde_json::to_value(req).unwrap();
+    assert_eq!(wire["role"], "owner_mobile");
+    assert_eq!(wire["apns_token"], apns_hex);
+    assert_eq!(wire["wake_secret"], wake_secret);
+    assert_eq!(wire["wake_bridge_url"], "https://wake.alan.example/v1/wake");
+
+    // Secrets are redacted in Debug formatting.
+    let debug_str = format!("{req:?}");
+    assert!(!debug_str.contains(&one_time_secret));
+    assert!(!debug_str.contains(&apns_hex));
+    assert!(!debug_str.contains(wake_secret));
+}
+
+#[test]
+fn persisted_device_key_is_reused_across_reloads_with_0600_permissions() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("unix time")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("alan-ios-key-test-{unique}"));
+    let key_path = dir.join("device_key");
+
+    let first = crate::platform_ios::load_or_create_persisted_device_key(&key_path)
+        .expect("create persistent device key");
+    let second = crate::platform_ios::load_or_create_persisted_device_key(&key_path)
+        .expect("reload persistent device key");
+    assert_eq!(
+        first, second,
+        "paired device key must remain identical across calls and app launches"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key_path)
+            .expect("key metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "persisted device key must be 0600");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn controller_ui_action_dispatch_drives_pairing_yields_and_capture() {
+    let host_node_id = iroh::SecretKey::generate().public().to_string();
+    let fixture = InMemoryRemoteFixture::new(&host_node_id).await;
+    let raw_qr = format!("alan-pair-v1:{host_node_id}:{}:", "b".repeat(48));
+
+    let platform = Arc::new(HostStubPlatform::new([0x33; 32]));
+    platform.set_qr_payload(Some(raw_qr));
+    platform.set_voice_transcript(Some("Check mobile wake bridge".to_string()));
+
+    let mut controller = AlanIosController::new(platform, fixture, "Morris iPhone", None);
+
+    // Pair + connect via UiAction::PairViaQr populates live MobileUiState.
+    let paired_state = controller
+        .handle_action(crate::controller::UiAction::PairViaQr)
+        .await;
+    assert_eq!(paired_state.host_label, "Morris Mac Studio");
+    assert_eq!(paired_state.snapshot.yields.len(), 1);
+    assert!(!paired_state.snapshot.workstreams.is_empty());
+
+    // Editable draft via UiAction::UpdateCaptureDraft + voice + submit works end-to-end.
+    let typed_state = controller
+        .handle_action(crate::controller::UiAction::UpdateCaptureDraft(
+            "Typed task: ".to_string(),
+        ))
+        .await;
+    assert_eq!(typed_state.capture_draft, "Typed task: ");
+
+    let voice_state = controller
+        .handle_action(crate::controller::UiAction::CaptureVoice)
+        .await;
+    assert_eq!(voice_state.active_tab, MobileTab::Capture);
+    assert_eq!(
+        voice_state.capture_draft,
+        "Typed task:  Check mobile wake bridge"
+    );
+
+    let submitted_state = controller
+        .handle_action(crate::controller::UiAction::SubmitCapture)
+        .await;
+    assert!(submitted_state.capture_draft.is_empty());
+    assert!(
+        submitted_state
+            .status_banner
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Dispatched")
+    );
+
+    // Lifecycle background/foreground and notification tap forward through UiAction.
+    let bg_state = controller
+        .handle_action(crate::controller::UiAction::Lifecycle(
+            AppLifecycleEvent::DidEnterBackground,
+        ))
+        .await;
+    assert!(matches!(
+        bg_state.transport_state,
+        TransportState::Suspended { .. }
+    ));
+
+    let fg_state = controller
+        .handle_action(crate::controller::UiAction::Lifecycle(
+            AppLifecycleEvent::WillEnterForeground,
+        ))
+        .await;
+    assert!(matches!(
+        fg_state.transport_state,
+        TransportState::Connected { .. }
+    ));
+}
+
+#[test]
+fn yield_card_exposes_structured_question_options_and_free_text_flag() {
+    let structured = crate::ap_model::YieldCard::from_files(
+        "/agent/200",
+        "q1",
+        "input",
+        "Pick env",
+        r#"{"title":"Pick env","questions":[{"id":"env","prompt":"Env?","kind":"single_select","options":[{"value":"staging","label":"Staging"},{"value":"prod","label":"Prod"}]}]}"#,
+        None,
+    );
+    assert_eq!(structured.quick_answers(), vec!["staging", "prod"]);
+    assert!(!structured.accepts_free_text());
+
+    let free_text = crate::ap_model::YieldCard::from_files(
+        "/agent/200",
+        "q2",
+        "input",
+        "Enter commit note",
+        r#"{"title":"Enter commit note","questions":[{"id":"note","prompt":"Note?","kind":"text"}]}"#,
+        None,
+    );
+    assert!(free_text.quick_answers().is_empty());
+    assert!(free_text.answerable_here());
+    assert!(free_text.accepts_free_text());
+
+    let unsupported_form = crate::ap_model::YieldCard::from_files(
+        "/agent/200",
+        "q3",
+        "input",
+        "Multi-question form",
+        r#"{"title":"Setup","questions":[{"id":"a","prompt":"A?","kind":"text"},{"id":"b","prompt":"B?","kind":"text"}]}"#,
+        None,
+    );
+    assert!(!unsupported_form.answerable_here());
+    assert!(!unsupported_form.accepts_free_text());
+}
+
+#[tokio::test]
+async fn ap_model_parses_plain_machine_status_and_filters_control_and_answered_requests() {
+    assert_eq!(
+        WorkstreamActivity::parse(b"idle\n"),
+        WorkstreamActivity::Idle
+    );
+    assert_eq!(
+        WorkstreamActivity::parse(b"running\n"),
+        WorkstreamActivity::Running
+    );
+    assert_eq!(
+        WorkstreamActivity::parse(b"paused\n"),
+        WorkstreamActivity::Paused
+    );
+    assert_eq!(
+        WorkstreamActivity::parse(b"waiting\n"),
+        WorkstreamActivity::Paused
+    );
+
+    let fs = Arc::new(MemFs::writable());
+    let tree: &[(u64, u64, &str, FileKind)] = &[
+        (0, 10, "agent", FileKind::Dir),
+        (10, 11, "100", FileKind::Dir),
+        (11, 12, "machine", FileKind::Dir),
+        (12, 13, "status", FileKind::File),
+        (11, 14, "requests", FileKind::Dir),
+        (14, 15, "clone", FileKind::File),
+        (14, 16, "events", FileKind::File),
+        (14, 17, "r_answered", FileKind::Dir),
+        (17, 18, "status", FileKind::File),
+        (14, 19, "r_closed", FileKind::Dir),
+        (19, 20, "status", FileKind::File),
+        (14, 21, "r_live", FileKind::Dir),
+        (21, 22, "kind", FileKind::File),
+        (21, 23, "prompt", FileKind::File),
+        (21, 24, "status", FileKind::File),
+    ];
+    for &(parent, fid, name, kind) in tree {
+        let parent_fid = if parent == 0 {
+            Fid::ROOT
+        } else {
+            Fid::new(parent)
+        };
+        fs.create(parent_fid, Fid::new(fid), name, kind)
+            .await
+            .expect("create node");
+    }
+    let shell = Shell::new(InProcessTransport::new(fs));
+    for (path, bytes) in [
+        ("/agent/100/machine/status", b"running\n".as_slice()),
+        ("/agent/100/requests/r_answered/status", b"answered\n"),
+        ("/agent/100/requests/r_closed/status", b"closed\n"),
+        ("/agent/100/requests/r_live/kind", b"confirmation\n"),
+        ("/agent/100/requests/r_live/prompt", b"Approve?\n"),
+        ("/agent/100/requests/r_live/status", b"pending\n"),
+    ] {
+        shell.write(path, bytes).await.expect("write fixture file");
+    }
+
+    let client = crate::ap_model::MobileApClient::new(shell);
+    let mut offsets = std::collections::HashMap::new();
+    let snap = client
+        .refresh_snapshot(&mut offsets)
+        .await
+        .expect("refresh snapshot");
+    assert_eq!(snap.workstreams[0].activity, WorkstreamActivity::Running);
+    let yield_ids: Vec<&str> = snap.yields.iter().map(|y| y.id.as_str()).collect();
+    assert_eq!(
+        yield_ids,
+        vec!["r_live"],
+        "control files (clone, events) and answered/closed requests must be excluded"
+    );
+}
+
+#[tokio::test]
+async fn expired_lease_on_foreground_return_recovers_with_fresh_bootstrap() {
+    struct ExpiringLeaseConnector {
+        inner: Arc<InMemoryRemoteFixture>,
+        expired_once: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl RemoteNamespaceConnector for ExpiringLeaseConnector {
+        async fn provision_wake_secret(
+            &self,
+            apns_token: &str,
+            wake_bridge_url: &str,
+        ) -> Result<Option<String>> {
+            self.inner
+                .provision_wake_secret(apns_token, wake_bridge_url)
+                .await
+        }
+
+        async fn pair(
+            &self,
+            device_key_seed: [u8; 32],
+            token: &PairingToken,
+            request: MobilePairRequest,
+        ) -> Result<PairedHost> {
+            self.inner.pair(device_key_seed, token, request).await
+        }
+
+        async fn attach(
+            &self,
+            device_key_seed: [u8; 32],
+            host: &PairedHost,
+            reattach_lease_id: Option<&str>,
+        ) -> Result<RemoteAttachment> {
+            if reattach_lease_id.is_some() && !self.expired_once.swap(true, Ordering::SeqCst) {
+                anyhow::bail!("lease `lease-expired` not reattachable: NotFound");
+            }
+            self.inner
+                .attach(device_key_seed, host, reattach_lease_id)
+                .await
+        }
+    }
+
+    let host_node_id = iroh::SecretKey::generate().public().to_string();
+    let inner = InMemoryRemoteFixture::new(&host_node_id).await;
+    let connector = Arc::new(ExpiringLeaseConnector {
+        inner: Arc::clone(&inner),
+        expired_once: std::sync::atomic::AtomicBool::new(false),
+    });
+    let platform = Arc::new(HostStubPlatform::new([0x44; 32]));
+    let mut controller = AlanIosController::new(platform, connector, "Morris iPhone", None);
+    controller.set_paired_host(PairedHost {
+        peer_id: host_node_id,
+        host_label: "Morris Mac Studio".to_string(),
+        relay_url: None,
+        direct_addrs: Vec::new(),
+        wake_bridge_url: None,
+    });
+
+    controller
+        .connect_or_reattach()
+        .await
+        .expect("initial attach");
+    controller
+        .handle_lifecycle(AppLifecycleEvent::DidEnterBackground)
+        .await
+        .expect("suspend");
+    // Foreground return hits expired lease error, clears stale lease_id, and recovers cleanly.
+    controller
+        .handle_lifecycle(AppLifecycleEvent::WillEnterForeground)
+        .await
+        .expect("recover from expired lease");
+    assert!(matches!(
+        controller.session().transport_state,
+        TransportState::Connected { .. }
+    ));
+    assert_eq!(inner.bootstrap_count.load(Ordering::SeqCst), 2);
+}

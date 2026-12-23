@@ -14,6 +14,33 @@ const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(300);
 const MIN_LEASE_TTL: Duration = Duration::from_secs(1);
 const MAX_LEASE_TTL: Duration = Duration::from_secs(86_400);
 
+/// Authorization role of a paired remote peer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerRole {
+    /// Standard remote peer (e.g., another Mac). Cannot resolve ADR-0071 human-only Yields.
+    #[default]
+    Standard,
+    /// Hardware-key + biometric owner mobile device (`alan-ios`).
+    /// Permitted to resolve ADR-0071 human-only Yields after local biometric confirmation.
+    OwnerMobile,
+}
+
+impl PeerRole {
+    /// Whether this peer role holds Owner Human authority for ADR-0071 human-only Yields.
+    pub fn can_resolve_human_only_yield(self) -> bool {
+        matches!(self, Self::OwnerMobile)
+    }
+
+    /// Canonical snake_case role label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::OwnerMobile => "owner_mobile",
+        }
+    }
+}
+
 /// Verified remote peer identity and transport provenance supplied by the
 /// authenticated byte transport (for example, Iroh TLS 1.3 Ed25519 `NodeId`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,6 +48,16 @@ pub struct RemotePeerProvenance {
     pub peer_id: String,
     pub device_label: String,
     pub transport_path: String,
+    /// Authorized role from the local Host Store allowlist (`standard` or `owner_mobile`).
+    #[serde(default)]
+    pub role: PeerRole,
+}
+
+impl RemotePeerProvenance {
+    /// Whether this authenticated remote peer holds Owner Human authority for ADR-0071 human-only Yields.
+    pub fn is_owner_mobile(&self) -> bool {
+        self.role.can_resolve_human_only_yield()
+    }
 }
 
 /// Optional request document written to `new/<id>/request` before handoff.
@@ -77,6 +114,8 @@ pub struct RemoteLeaseMetadata {
     pub peer_id: String,
     pub device_label: String,
     pub transport_path: String,
+    #[serde(default)]
+    pub role: PeerRole,
     pub status: RemoteLeaseStatus,
     pub expires_at: String,
 }
