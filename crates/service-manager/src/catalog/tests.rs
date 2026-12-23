@@ -277,3 +277,180 @@ async fn resolve_workstation_target_translates_catalog_entries_and_rejects_layer
         Ok(None)
     );
 }
+
+#[tokio::test]
+async fn host_mount_blocks_shadowing_reserved_catalog_mount_root() {
+    use alan_agent_engine::{SpawnHostMount, SpawnMountAccess};
+    use alan_ap::{Request, Response};
+
+    let (_, host_mount) = build_test_catalog(Vec::new(), false);
+    let export: Arc<dyn HostMountExport> = Arc::new(StubWorkstationExport { hints: Vec::new() });
+
+    // Direct grant targeting `/mnt/catalog` (or a child path) fails closed.
+    assert!(
+        host_mount
+            .grant_direct_with_scopes(
+                Pid::new(10),
+                "shadow".into(),
+                "Shadow".into(),
+                MOUNT_PATH.into(),
+                crate::HostMountAccess::ReadOnly,
+                Arc::clone(&export),
+                "test",
+                Vec::new(),
+            )
+            .is_err()
+    );
+
+    // Agent request via `/mnt/host-mount/requests/clone` targeting `/mnt/catalog` fails closed.
+    let hm = InProcessTransport::new(host_mount.file_server_for_process(10));
+    hm.call(Request::Walk {
+        fid: Fid::ROOT,
+        newfid: Fid::new(1),
+        names: vec!["requests".into(), "clone".into()],
+    })
+    .await
+    .unwrap();
+    hm.call(Request::Open {
+        fid: Fid::new(1),
+        mode: OpenMode::ReadWrite,
+    })
+    .await
+    .unwrap();
+    let Response::Read { data: req_id_bytes } = hm
+        .call(Request::Read {
+            fid: Fid::new(1),
+            offset: 0,
+            count: 128,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected clone id");
+    };
+    let req_id = String::from_utf8(req_id_bytes).unwrap();
+    let doc = serde_json::to_vec(&serde_json::json!({
+        "namespace_path": "/mnt/catalog",
+        "access": "read_only",
+        "reason": "attempt to shadow system catalog",
+    }))
+    .unwrap();
+    hm.call(Request::Write {
+        fid: Fid::new(1),
+        offset: 0,
+        data: doc,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        hm.call(Request::Clunk { fid: Fid::new(1) }).await,
+        Err(ErrorCode::BadRequest)
+    );
+    assert!(host_mount.request_snapshot(&req_id).is_none());
+
+    // Even with a valid active parent grant, child delegation targeting `/mnt/catalog` fails closed.
+    host_mount
+        .grant_direct_with_scopes(
+            Pid::new(10),
+            "proj".into(),
+            "Project".into(),
+            "/mnt/proj".into(),
+            crate::HostMountAccess::ReadOnly,
+            export,
+            "test",
+            Vec::new(),
+        )
+        .unwrap();
+    let child_ns = LiveNamespace::new(Namespace::new());
+    let child_mounts = vec![SpawnHostMount {
+        grant: "proj".to_string(),
+        target: std::path::PathBuf::from(MOUNT_PATH),
+        access: SpawnMountAccess::ReadOnly,
+    }];
+    assert!(
+        host_mount
+            .register_child_process(Pid::new(11), Pid::new(10), child_ns, &child_mounts)
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn narrowed_workstation_root_allows_legitimate_library_repo() {
+    #[derive(Debug)]
+    struct NarrowedDeveloperExport;
+
+    impl HostMountExport for NarrowedDeveloperExport {
+        fn file_tree(&self) -> InProcessTransport {
+            InProcessTransport::new(Arc::new(alan_ap::reference::MemFs::empty()))
+        }
+        fn revoke(&self) {}
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn is_layer1_excluded(&self, relative_path: &[String]) -> bool {
+            relative_path
+                .first()
+                .is_some_and(|first| first == "secret-vault")
+        }
+        fn discover_workstation_repositories(&self) -> Vec<CatalogWorkstationRepoHint> {
+            vec![
+                CatalogWorkstationRepoHint {
+                    relative_path: vec!["library".into()],
+                    markers: vec!["cargo".into(), "git".into()],
+                },
+                CatalogWorkstationRepoHint {
+                    relative_path: vec!["secret-vault".into()],
+                    markers: vec!["git".into()],
+                },
+            ]
+        }
+    }
+
+    let host_mount = HostMountService::unavailable();
+    host_mount.register_process(Pid::new(20), LiveNamespace::new(Namespace::new()));
+    host_mount
+        .project_workstation_read_root(Pid::new(20), Arc::new(NarrowedDeveloperExport))
+        .unwrap();
+
+    let packages = PackageService::in_memory();
+    let fileserver_manager = Arc::new(FileserverManager::new(
+        Arc::clone(&packages),
+        Arc::new(SrvFs::new()),
+    ));
+    let manager_state = Arc::new(tokio::sync::Mutex::new(ManagerState::new(
+        BootManifest::system().unwrap(),
+    )));
+    let catalog = CatalogService::new(
+        host_mount,
+        fileserver_manager,
+        packages,
+        manager_state,
+        LiveNamespace::new(Namespace::new()),
+        Weak::new(),
+        Weak::new(),
+    );
+
+    let (_, repos) = catalog.repositories().await;
+    assert_eq!(repos.len(), 1);
+    assert_eq!(repos[0].id, "library");
+    assert_eq!(repos[0].workstation_path, "/mnt/workstation/library");
+
+    let resolved = catalog
+        .resolve_workstation_target("/mnt/workstation/library")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resolved.relative_path, vec!["library"]);
+    assert_eq!(
+        catalog
+            .resolve_workstation_target("/mnt/workstation/secret-vault")
+            .await,
+        Err(ErrorCode::NoAccess)
+    );
+    assert_eq!(
+        catalog
+            .resolve_workstation_target("/mnt/workstation/library/.alan/state")
+            .await,
+        Err(ErrorCode::NoAccess)
+    );
+}

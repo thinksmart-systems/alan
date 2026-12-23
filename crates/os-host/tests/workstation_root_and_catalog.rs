@@ -71,6 +71,13 @@ fn create_synthetic_workstation_home() -> tempfile::TempDir {
     .unwrap();
     std::fs::write(home.join("Developer/beta/index.js"), "export default 1;\n").unwrap();
 
+    std::fs::create_dir_all(home.join("Developer/library/.git")).unwrap();
+    std::fs::write(
+        home.join("Developer/library/Cargo.toml"),
+        "[package]\nname = \"library\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+
     std::fs::create_dir_all(home.join("Developer/secret-vault/.git")).unwrap();
     std::fs::write(home.join("Developer/secret-vault/secret.txt"), "VAULT\n").unwrap();
 
@@ -540,6 +547,7 @@ async fn workstation_read_root_supports_narrowing_extra_denylist_and_disabling()
     let entries = root_shell.ls(WORKSTATION_MOUNT_PATH).await.unwrap();
     assert!(entries.iter().any(|entry| entry == "alpha"));
     assert!(entries.iter().any(|entry| entry == "beta"));
+    assert!(entries.iter().any(|entry| entry == "library"));
     assert!(!entries.iter().any(|entry| entry == "notes"));
     assert!(!entries.iter().any(|entry| entry == "secret-vault"));
 
@@ -556,7 +564,32 @@ async fn workstation_read_root_supports_narrowing_extra_denylist_and_disabling()
         .iter()
         .map(|repo| repo.id.as_str())
         .collect();
-    assert_eq!(ids, vec!["alpha", "beta"]);
+    assert_eq!(ids, vec!["alpha", "beta", "library"]);
+    let narrowed_catalog = narrowed_manager.catalog();
+    let resolved_library = narrowed_catalog
+        .resolve_workstation_target("/mnt/catalog/repos/library")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        resolved_library.workstation_path,
+        "/mnt/workstation/library"
+    );
+    assert_eq!(
+        narrowed_catalog
+            .resolve_workstation_target("/mnt/workstation/library")
+            .await
+            .unwrap()
+            .unwrap()
+            .relative_path,
+        vec!["library"]
+    );
+    assert_eq!(
+        narrowed_catalog
+            .resolve_workstation_target("/mnt/workstation/secret-vault")
+            .await,
+        Err(ErrorCode::NoAccess)
+    );
     narrowed_manager.shutdown().await.unwrap();
 
     // Disable `/mnt/workstation` completely.

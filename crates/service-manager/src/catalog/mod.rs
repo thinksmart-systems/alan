@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 
 use crate::agent_runtime::AgentRuntimeService;
 use crate::control_fs::{ManagerState, UnitStatus};
-use crate::host_mount::is_structural_layer1_namespace_components;
+use crate::host_mount::is_unambiguous_layer1_relative_components;
 use crate::runtime::embed_mounts::RESERVED_MNT_ROOTS;
 use crate::{
     CatalogWorkstationRepoHint, FileserverManager, HostMountService, LocalEntryService,
@@ -591,10 +591,8 @@ fn is_workstation_rel_layer1(rel: &[String]) -> bool {
     if rel.is_empty() {
         return false;
     }
-    let mut components = Vec::with_capacity(rel.len() + 1);
-    components.push("workstation");
-    components.extend(rel.iter().map(String::as_str));
-    is_structural_layer1_namespace_components(&components)
+    let components: Vec<&str> = rel.iter().map(String::as_str).collect();
+    is_unambiguous_layer1_relative_components(&components)
 }
 
 fn format_workstation_path(rel: &[String]) -> String {

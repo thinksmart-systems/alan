@@ -26,7 +26,7 @@ mod workstation;
 
 pub use authority::{PackageScriptProjection, UnavailableHostMountExportAdapter};
 pub use secret_guard::SecretReadOverrideRequest;
-pub(crate) use secret_guard::is_structural_layer1_namespace_components;
+pub(crate) use secret_guard::is_unambiguous_layer1_relative_components;
 pub use workstation::{
     CatalogWorkstationRepoHint, WORKSTATION_GRANT_ID, WORKSTATION_GRANT_LABEL,
     WORKSTATION_GRANT_PROVENANCE, WORKSTATION_MOUNT_PATH,
@@ -42,6 +42,7 @@ use secret_guard::{
 use workstation::audit;
 
 const RESERVED_MOUNT_NAMESPACE_ROOTS: &[&str] = &[
+    "catalog",
     "connections",
     "host-mount",
     "llm",
