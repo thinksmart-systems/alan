@@ -92,6 +92,21 @@ pub unsafe extern "C" fn alan_ios_on_notification_tap(json_ptr: *const std::ffi:
     }
 }
 
+/// C-ABI entrypoint invoked by iOS `UIApplicationDelegate`
+/// `didRegisterForRemoteNotificationsWithDeviceToken` with the raw APNs device token bytes.
+///
+/// # Safety
+/// When `ptr` is non-null, `ptr` must point to `len` valid readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn alan_ios_on_apns_token_registered(ptr: *const u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `ptr` points to `len` valid readable bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let _ = crate::platform_ios::record_registered_apns_token(bytes);
+}
+
 fn build_default_platform() -> Arc<dyn PlatformIos> {
     #[cfg(target_os = "ios")]
     {

@@ -522,7 +522,13 @@ async fn scan_agent_subdir(
                 .to_ascii_lowercase();
             if matches!(
                 status.as_str(),
-                "resolved" | "completed" | "cancelled" | "canceled" | "closed" | "rejected"
+                "answered"
+                    | "resolved"
+                    | "completed"
+                    | "cancelled"
+                    | "canceled"
+                    | "closed"
+                    | "rejected"
             ) {
                 continue;
             }

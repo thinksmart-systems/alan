@@ -6,7 +6,7 @@
 //! supplies the real device implementation.
 
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -211,6 +211,32 @@ pub fn load_or_create_persisted_device_key(path: &std::path::Path) -> Result<[u8
     Ok(seed)
 }
 
+static REGISTERED_APNS_TOKEN: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn registered_apns_token_slot() -> &'static Mutex<Option<String>> {
+    REGISTERED_APNS_TOKEN.get_or_init(|| Mutex::new(None))
+}
+
+/// Record the raw APNs device token delivered by iOS `UIApplicationDelegate`
+/// `didRegisterForRemoteNotificationsWithDeviceToken` so the live platform adapter
+/// supplies it during `owner_mobile` pairing.
+pub fn record_registered_apns_token(raw_token_bytes: &[u8]) -> Result<String> {
+    let hex_token = validate_apns_token(&hex::encode(raw_token_bytes))?;
+    let mut guard = registered_apns_token_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(hex_token.clone());
+    Ok(hex_token)
+}
+
+/// Read the latest APNs device token recorded by native iOS registration callbacks.
+pub fn current_registered_apns_token() -> Option<String> {
+    registered_apns_token_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
 /// Default per-device private key file path inside Application Support (outside any repo).
 pub fn default_device_key_path() -> std::path::PathBuf {
     default_app_support_dir().join("device_key")
@@ -307,7 +333,7 @@ impl IosPlatformAdapter {
 
     /// Invoked by UIApplicationDelegate `didRegisterForRemoteNotificationsWithDeviceToken`.
     pub fn on_apns_token_registered(&self, raw_token_bytes: &[u8]) -> Result<()> {
-        let hex_token = validate_apns_token(&hex::encode(raw_token_bytes))?;
+        let hex_token = record_registered_apns_token(raw_token_bytes)?;
         let mut guard = self
             .cached_apns_token
             .lock()
@@ -378,15 +404,42 @@ impl PlatformIos for IosPlatformAdapter {
     }
 
     fn register_apns_token(&self) -> Result<Option<String>> {
+        if let Some(token) = current_registered_apns_token() {
+            let mut guard = self
+                .cached_apns_token
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(token.clone());
+            return Ok(Some(token));
+        }
+        request_ios_remote_notification_registration();
         let guard = self
             .cached_apns_token
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Ok(guard.clone())
+        Ok(guard.clone().or_else(current_registered_apns_token))
     }
 
     fn capture_voice_transcript(&self) -> Result<Option<String>> {
         Ok(None)
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn request_ios_remote_notification_registration() {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+
+    let Some(app_cls) = AnyClass::get(c"UIApplication") else {
+        return;
+    };
+    // SAFETY: `UIApplication.sharedApplication` and `registerForRemoteNotifications`
+    // are standard UIKit APIs on iOS; null checks guard against early launch states.
+    unsafe {
+        let shared: *mut AnyObject = msg_send![app_cls, sharedApplication];
+        if !shared.is_null() {
+            let _: () = msg_send![shared, registerForRemoteNotifications];
+        }
     }
 }
 

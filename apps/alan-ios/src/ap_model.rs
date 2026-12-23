@@ -33,13 +33,18 @@ pub enum WorkstreamActivity {
 
 impl WorkstreamActivity {
     pub fn parse(bytes: &[u8]) -> Self {
-        let state = serde_json::from_slice::<Value>(bytes)
-            .ok()
-            .and_then(|v| v.get("state").and_then(Value::as_str).map(str::to_string));
-        match state.as_deref() {
-            Some("idle") => Self::Idle,
-            Some("running") => Self::Running,
-            Some("paused") => Self::Paused,
+        let json_state = serde_json::from_slice::<Value>(bytes).ok().and_then(|v| {
+            v.get("state")
+                .or_else(|| v.get("status"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+        });
+        let raw_state = json_state
+            .unwrap_or_else(|| String::from_utf8_lossy(bytes).trim().to_ascii_lowercase());
+        match raw_state.as_str() {
+            "idle" | "ready" => Self::Idle,
+            "running" | "working" | "thinking" | "executing" => Self::Running,
+            "paused" | "waiting" | "yielding" | "blocked" => Self::Paused,
             _ => Self::Unknown,
         }
     }
@@ -562,19 +567,29 @@ impl MobileApClient {
         };
         let mut ids: Vec<String> = entries
             .into_iter()
-            .filter(|name| is_valid_request_id(name))
+            .filter(|name| {
+                !matches!(name.as_str(), "clone" | "events") && is_valid_request_id(name)
+            })
             .collect();
         ids.sort();
 
         let mut out = Vec::new();
         for id in ids {
             let base = format!("{req_dir}/{id}");
-            // Skip already-resolved requests if the owner reports a terminal status.
+            // Skip already-resolved requests matching AgentFS's terminal-status contract.
             if let Ok(status_bytes) = self.shell.cat(&format!("{base}/status")).await {
-                let status = String::from_utf8_lossy(&status_bytes).trim().to_string();
+                let status = String::from_utf8_lossy(&status_bytes)
+                    .trim()
+                    .to_ascii_lowercase();
                 if matches!(
                     status.as_str(),
-                    "resolved" | "completed" | "cancelled" | "rejected"
+                    "answered"
+                        | "closed"
+                        | "resolved"
+                        | "completed"
+                        | "cancelled"
+                        | "canceled"
+                        | "rejected"
                 ) {
                     continue;
                 }

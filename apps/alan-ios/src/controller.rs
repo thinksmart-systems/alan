@@ -241,11 +241,28 @@ impl AlanIosController {
         let existing_lease = self.session.lease_id.clone();
         self.session.transport_state = TransportState::Connecting;
 
-        match self
+        let attach_attempt = self
             .connector
             .attach(device_key, &host, existing_lease.as_deref())
-            .await
-        {
+            .await;
+
+        // If a previously saved lease expired or was evicted while backgrounded beyond
+        // the lease TTL, clear the stale lease ID and bootstrap a fresh attachment once
+        // (caller-held stream offsets remain intact so no work is replayed).
+        let final_attempt = match attach_attempt {
+            Ok(attached) => Ok(attached),
+            Err(err) if existing_lease.is_some() && is_stale_lease_error(&err) => {
+                tracing::info!(
+                    error = %err,
+                    "saved remote attachment lease expired; bootstrapping a fresh lease"
+                );
+                self.session.lease_id = None;
+                self.connector.attach(device_key, &host, None).await
+            }
+            Err(err) => Err(err),
+        };
+
+        match final_attempt {
             Ok(attached) => {
                 self.session.peer_id = Some(attached.peer_id.clone());
                 self.session.lease_id = Some(attached.lease_id.clone());
@@ -612,4 +629,15 @@ impl AlanIosController {
             .context("not connected to remote Alan host")?;
         Ok(MobileApClient::new(attached.shell.clone()))
     }
+}
+
+fn is_stale_lease_error(err: &anyhow::Error) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("not reattachable")
+        || msg.contains("notfound")
+        || msg.contains("not found")
+        || msg.contains("noaccess")
+        || msg.contains("expired")
+        || msg.contains("revoked")
+        || msg.contains("lease attachment rejected")
 }

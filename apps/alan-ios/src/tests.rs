@@ -718,3 +718,156 @@ fn yield_card_exposes_structured_question_options_and_free_text_flag() {
     assert!(free_text.quick_answers().is_empty());
     assert!(free_text.accepts_free_text());
 }
+
+#[tokio::test]
+async fn ap_model_parses_plain_machine_status_and_filters_control_and_answered_requests() {
+    assert_eq!(
+        WorkstreamActivity::parse(b"idle\n"),
+        WorkstreamActivity::Idle
+    );
+    assert_eq!(
+        WorkstreamActivity::parse(b"running\n"),
+        WorkstreamActivity::Running
+    );
+    assert_eq!(
+        WorkstreamActivity::parse(b"paused\n"),
+        WorkstreamActivity::Paused
+    );
+    assert_eq!(
+        WorkstreamActivity::parse(b"waiting\n"),
+        WorkstreamActivity::Paused
+    );
+
+    let fs = Arc::new(MemFs::writable());
+    let tree: &[(u64, u64, &str, FileKind)] = &[
+        (0, 10, "agent", FileKind::Dir),
+        (10, 11, "100", FileKind::Dir),
+        (11, 12, "machine", FileKind::Dir),
+        (12, 13, "status", FileKind::File),
+        (11, 14, "requests", FileKind::Dir),
+        (14, 15, "clone", FileKind::File),
+        (14, 16, "events", FileKind::File),
+        (14, 17, "r_answered", FileKind::Dir),
+        (17, 18, "status", FileKind::File),
+        (14, 19, "r_closed", FileKind::Dir),
+        (19, 20, "status", FileKind::File),
+        (14, 21, "r_live", FileKind::Dir),
+        (21, 22, "kind", FileKind::File),
+        (21, 23, "prompt", FileKind::File),
+        (21, 24, "status", FileKind::File),
+    ];
+    for &(parent, fid, name, kind) in tree {
+        let parent_fid = if parent == 0 {
+            Fid::ROOT
+        } else {
+            Fid::new(parent)
+        };
+        fs.create(parent_fid, Fid::new(fid), name, kind)
+            .await
+            .expect("create node");
+    }
+    let shell = Shell::new(InProcessTransport::new(fs));
+    for (path, bytes) in [
+        ("/agent/100/machine/status", b"running\n".as_slice()),
+        ("/agent/100/requests/r_answered/status", b"answered\n"),
+        ("/agent/100/requests/r_closed/status", b"closed\n"),
+        ("/agent/100/requests/r_live/kind", b"confirmation\n"),
+        ("/agent/100/requests/r_live/prompt", b"Approve?\n"),
+        ("/agent/100/requests/r_live/status", b"pending\n"),
+    ] {
+        shell.write(path, bytes).await.expect("write fixture file");
+    }
+
+    let client = crate::ap_model::MobileApClient::new(shell);
+    let mut offsets = std::collections::HashMap::new();
+    let snap = client
+        .refresh_snapshot(&mut offsets)
+        .await
+        .expect("refresh snapshot");
+    assert_eq!(snap.workstreams[0].activity, WorkstreamActivity::Running);
+    let yield_ids: Vec<&str> = snap.yields.iter().map(|y| y.id.as_str()).collect();
+    assert_eq!(
+        yield_ids,
+        vec!["r_live"],
+        "control files (clone, events) and answered/closed requests must be excluded"
+    );
+}
+
+#[tokio::test]
+async fn expired_lease_on_foreground_return_recovers_with_fresh_bootstrap() {
+    struct ExpiringLeaseConnector {
+        inner: Arc<InMemoryRemoteFixture>,
+        expired_once: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl RemoteNamespaceConnector for ExpiringLeaseConnector {
+        async fn provision_wake_secret(
+            &self,
+            apns_token: &str,
+            wake_bridge_url: &str,
+        ) -> Result<String> {
+            self.inner
+                .provision_wake_secret(apns_token, wake_bridge_url)
+                .await
+        }
+
+        async fn pair(
+            &self,
+            device_key_seed: [u8; 32],
+            token: &PairingToken,
+            request: MobilePairRequest,
+        ) -> Result<PairedHost> {
+            self.inner.pair(device_key_seed, token, request).await
+        }
+
+        async fn attach(
+            &self,
+            device_key_seed: [u8; 32],
+            host: &PairedHost,
+            reattach_lease_id: Option<&str>,
+        ) -> Result<RemoteAttachment> {
+            if reattach_lease_id.is_some() && !self.expired_once.swap(true, Ordering::SeqCst) {
+                anyhow::bail!("lease `lease-expired` not reattachable: NotFound");
+            }
+            self.inner
+                .attach(device_key_seed, host, reattach_lease_id)
+                .await
+        }
+    }
+
+    let host_node_id = iroh::SecretKey::generate().public().to_string();
+    let inner = InMemoryRemoteFixture::new(&host_node_id).await;
+    let connector = Arc::new(ExpiringLeaseConnector {
+        inner: Arc::clone(&inner),
+        expired_once: std::sync::atomic::AtomicBool::new(false),
+    });
+    let platform = Arc::new(HostStubPlatform::new([0x44; 32]));
+    let mut controller = AlanIosController::new(platform, connector, "Morris iPhone", None);
+    controller.set_paired_host(PairedHost {
+        peer_id: host_node_id,
+        host_label: "Morris Mac Studio".to_string(),
+        relay_url: None,
+        direct_addrs: Vec::new(),
+        wake_bridge_url: None,
+    });
+
+    controller
+        .connect_or_reattach()
+        .await
+        .expect("initial attach");
+    controller
+        .handle_lifecycle(AppLifecycleEvent::DidEnterBackground)
+        .await
+        .expect("suspend");
+    // Foreground return hits expired lease error, clears stale lease_id, and recovers cleanly.
+    controller
+        .handle_lifecycle(AppLifecycleEvent::WillEnterForeground)
+        .await
+        .expect("recover from expired lease");
+    assert!(matches!(
+        controller.session().transport_state,
+        TransportState::Connected { .. }
+    ));
+    assert_eq!(inner.bootstrap_count.load(Ordering::SeqCst), 2);
+}
