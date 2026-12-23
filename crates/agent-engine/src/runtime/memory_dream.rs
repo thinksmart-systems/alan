@@ -24,6 +24,7 @@ use crate::rollout::{
 mod engine;
 pub mod hygiene;
 pub mod reflection;
+mod reflection_cluster;
 pub mod reflection_judge;
 mod reflection_scripts;
 pub(super) use engine::run_deferred_dream_action;
@@ -41,6 +42,7 @@ pub use reflection::{
     load_reflection_proposal, load_reflection_proposals, load_rollout_items_for_proposals,
     persist_reflection_proposals, revert_applied_reflection,
 };
+use reflection_cluster::render_pending_reflection_keys_section;
 pub use reflection_judge::{
     BlindJudgeVerdict, BlindJudgeWinner, DEFAULT_BLIND_JUDGE_MAX_CONTROL_FRAMES,
     DEFAULT_BLIND_JUDGE_MAX_FAILURE_FRAMES, filter_proposals_with_blind_llm_judge,

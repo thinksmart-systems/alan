@@ -140,25 +140,28 @@ pub struct DecisionPointEvalDelta {
     pub proposed_passed: bool,
 }
 
+/// Intermediate bucket accumulated during cross-rollout reflection aggregation.
+#[derive(Default)]
+pub(super) struct ReflectionBucket {
+    pub(super) rollouts: BTreeSet<String>,
+    pub(super) summary: String,
+    pub(super) unified_diff: Option<String>,
+    pub(super) dimension: Option<ReflectionDimension>,
+    pub(super) experience: Option<TransferableExperience>,
+    pub(super) companion_scripts: Vec<ProposedSkillScript>,
+}
+
 /// Aggregate raw reflection candidates across rollouts, enforcing the
 /// cross-rollout recurrence gate (`min_distinct_rollouts`), secret redaction,
-/// and safe relative target-path validation.
+/// safe relative target-path validation, and conservative canonical-token
+/// clustering fallback when `pattern_key`s drift across distinct rollouts.
 pub fn aggregate_recurring_reflections(
     candidates: &[DreamAnalyzedReflection],
     min_distinct_rollouts: usize,
 ) -> Vec<DreamReflectionProposal> {
     let min_rollouts = min_distinct_rollouts.max(1);
-    #[derive(Default)]
-    struct Bucket {
-        rollouts: BTreeSet<String>,
-        summary: String,
-        unified_diff: Option<String>,
-        dimension: Option<ReflectionDimension>,
-        experience: Option<TransferableExperience>,
-        companion_scripts: Vec<ProposedSkillScript>,
-    }
-
-    let mut buckets: BTreeMap<(ReflectionTargetKind, String, String), Bucket> = BTreeMap::new();
+    let mut buckets: BTreeMap<(ReflectionTargetKind, String, String), ReflectionBucket> =
+        BTreeMap::new();
 
     for candidate in candidates {
         let rollout_id = candidate.evidence_rollout.trim();
@@ -220,9 +223,11 @@ pub fn aggregate_recurring_reflections(
         }
     }
 
+    let clustered = super::reflection_cluster::cluster_reflection_buckets(buckets);
+
     let created_at = Utc::now().to_rfc3339();
     let mut proposals = Vec::new();
-    for ((target_kind, target_path, pattern_key), bucket) in buckets {
+    for ((target_kind, target_path, pattern_key), bucket) in clustered {
         if bucket.rollouts.len() < min_rollouts {
             continue;
         }
