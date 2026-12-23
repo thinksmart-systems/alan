@@ -20,7 +20,6 @@ async-trait = "0.1"
 hex = "0.4"
 iroh = { version = "1.7", default-features = false, features = ["tls-ring", "fast-apple-datapath"] }
 nsh-core = "=0.10.0"
-nsh-base = "=0.10.0"
 nsh-ui-sdk = { git = "https://github.com/realmorrisliu/nsh-ui-sdk.git", tag = "v0.17.0", features = ["tracing"] }
 rand = "0.10"
 serde = { version = "1", features = ["derive"] }
