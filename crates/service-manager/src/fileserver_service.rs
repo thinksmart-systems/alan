@@ -729,6 +729,14 @@ fn prepare_confined_command(
         FileserverTransportSpec::Stdio { args, env, .. } => (args.as_slice(), Some(env)),
         FileserverTransportSpec::UnixSocket { .. } => (&[][..], None),
     };
+    // Installed package content lives under macOS `~/Library/Application Support/Alan/System Store/packages/`.
+    // Re-allow reading only this package's own read-only tree while keeping surrounding `~/Library` denied.
+    let package_roots: Vec<PathBuf> = spec
+        .host_mounts
+        .iter()
+        .filter(|mount| mount.namespace_path == Path::new("/lib/pkg"))
+        .map(|mount| mount.host_path.clone())
+        .collect();
     let is_unix_socket = socket_path.is_some();
     let mut command = if is_unix_socket
         && !allow_network
@@ -742,13 +750,25 @@ fn prepare_confined_command(
             "(deny network*)\n(allow network-bind (local unix))\n(allow network-inbound (local unix))\n(allow network-outbound (local unix))\n",
             1,
         );
+        for pkg_root in &package_roots {
+            let canonical_pkg = fs_canonical_or_owned(pkg_root)
+                .display()
+                .to_string()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"");
+            profile.push_str(&format!(
+                "(allow file-read* (subpath \"{canonical_pkg}\"))\n"
+            ));
+        }
         profile.push_str(&seatbelt_read_only_rules(spec));
         let mut cmd = Command::new("/usr/bin/sandbox-exec");
         cmd.arg("-p").arg(profile).arg(executable).args(args);
         cmd.current_dir(runtime_dir);
         cmd
     } else {
-        let sandbox = Sandbox::from_spec(spec.clone()).with_trust_posture(grant.trust_posture);
+        let sandbox = Sandbox::from_spec(spec.clone())
+            .with_trust_posture(grant.trust_posture)
+            .with_staged_workspace_roots(package_roots);
         sandbox.build_confined_program_command(executable, args, runtime_dir, allow_network)?
     };
 

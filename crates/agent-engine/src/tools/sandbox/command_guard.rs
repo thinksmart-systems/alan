@@ -172,18 +172,21 @@ impl Sandbox {
         resolved_path: &Path,
         deny_variants: &[PathBuf],
     ) -> bool {
-        self.staged_workspace_roots.iter().any(|workspace_root| {
-            let ws_variants = super::comparable_path_variants(workspace_root);
-            let path_in_ws = ws_variants
-                .iter()
-                .any(|ws| super::path_matches_read_deny_entry(resolved_path, ws));
-            let deny_is_ancestor = ws_variants.iter().any(|ws| {
-                deny_variants
+        self.staged_workspace_roots
+            .iter()
+            .chain(&self.package_script_roots)
+            .any(|workspace_root| {
+                let ws_variants = super::comparable_path_variants(workspace_root);
+                let path_in_ws = ws_variants
                     .iter()
-                    .any(|deny| super::path_matches_read_deny_entry(ws, deny))
-            });
-            path_in_ws && deny_is_ancestor
-        })
+                    .any(|ws| super::path_matches_read_deny_entry(resolved_path, ws));
+                let deny_is_ancestor = ws_variants.iter().any(|ws| {
+                    deny_variants
+                        .iter()
+                        .any(|deny| super::path_matches_read_deny_entry(ws, deny))
+                });
+                path_in_ws && deny_is_ancestor
+            })
     }
 
     fn protected_subpath_component(&self, path: &Path) -> Option<&'static str> {
