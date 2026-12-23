@@ -8,7 +8,7 @@ use std::sync::Arc;
 use alan_agent_engine::tools::SandboxSpec;
 use alan_agent_engine::{AgentProcessConfig, LlmClient, ToolRegistry};
 use alan_ap::{
-    ErrorCode, Fid, FileKind, ImportedFileServer, InProcessTransport, OpenMode, Request,
+    ErrorCode, Fid, FileKind, ImportedFileServer, InProcessTransport, OpenMode, Request, Response,
 };
 use alan_llm::MockLlmProvider;
 use alan_service_manager::HostMountAccess;
@@ -289,6 +289,27 @@ async fn optional_host_projection_enforces_two_layer_secret_guard_and_read_only_
         write,
     )));
     let vm_shell = Shell::new(vm_ap.clone());
+
+    // Verify both `/mnt` and `/agent/self` walk and stat as directories (required by `alan-guest-mount`).
+    for (fid_id, names) in [
+        (5, vec!["mnt".to_string()]),
+        (6, vec!["agent".to_string(), "self".to_string()]),
+    ] {
+        let fid = Fid::new(fid_id);
+        vm_ap
+            .call(Request::Walk {
+                fid: Fid::ROOT,
+                newfid: fid,
+                names: names.clone(),
+            })
+            .await
+            .unwrap();
+        let Response::Stat { stat } = vm_ap.call(Request::Stat { fid }).await.unwrap() else {
+            panic!("expected Stat for {names:?}");
+        };
+        assert_eq!(stat.qid.kind, FileKind::Dir, "{names:?} must be Dir");
+        vm_ap.call(Request::Clunk { fid }).await.unwrap();
+    }
 
     // Ordinary files and `.env.example` are readable read-only.
     assert_eq!(

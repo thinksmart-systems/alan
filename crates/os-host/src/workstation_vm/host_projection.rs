@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use alan_agent_engine::tools::{PROTECTED_SUBPATHS, SandboxSpec};
+use alan_ap::reference::MemFs;
 use alan_ap::{FileServer, InProcessTransport, export_file_server};
 use alan_hostfs::{HostDirAccess, HostDirFs, HostDirPolicy};
 use alan_kernel::{Access, LiveNamespace, MountFs, Namespace};
@@ -136,6 +137,16 @@ impl GuardedHostProjection {
         namespace.mount(
             &config.mount_point,
             InProcessTransport::new(tree.clone()),
+            Access::ReadOnly,
+        );
+        // `alan-guest-mount` walks and stats both `/mnt` and `/agent/self` on startup before
+        // spawning Guest FUSE workers (`crates/guest-mount/src/linux.rs`).
+        namespace.mount(
+            "/agent/self",
+            InProcessTransport::new(Arc::new(MemFs::with_read_only_file(
+                "placement",
+                b"local_vm\n",
+            ))),
             Access::ReadOnly,
         );
 

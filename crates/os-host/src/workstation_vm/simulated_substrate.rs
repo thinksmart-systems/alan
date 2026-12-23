@@ -45,8 +45,8 @@ impl VmSubstrate for SimulatedVmSubstrate {
 
     async fn start(&self, spec: &VmLaunchSpec) -> Result<VmInstanceHandle> {
         ensure!(
-            spec.personal_data_dir.is_dir() && spec.disk_image_path.is_file(),
-            "simulated VM requires provisioned private disk and personal data dir"
+            spec.personal_dir.is_dir() && spec.disk_image_path.is_file(),
+            "simulated VM requires provisioned private disk and personal dir"
         );
         self.running
             .lock()
@@ -69,13 +69,13 @@ impl VmSubstrate for SimulatedVmSubstrate {
             .cloned()
             .with_context(|| format!("simulated VM `{}` is not running", handle.vm_id))?;
 
-        let personal = spec.personal_data_dir.join("personal");
+        let personal = &spec.personal_dir;
         let trimmed = command.trim();
         if let Some(rest) = trimmed.strip_prefix("write ") {
             let (rel, content) = rest
                 .split_once(' ')
                 .context("simulated `write <rel> <content>` requires path and content")?;
-            let target = safe_relative_target(&personal, rel)?;
+            let target = safe_relative_target(personal, rel)?;
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -87,7 +87,7 @@ impl VmSubstrate for SimulatedVmSubstrate {
             });
         }
         if let Some(rel) = trimmed.strip_prefix("read ") {
-            let target = safe_relative_target(&personal, rel.trim())?;
+            let target = safe_relative_target(personal, rel.trim())?;
             let data = std::fs::read_to_string(&target)?;
             return Ok(VmExecOutput {
                 exit_code: 0,
@@ -97,7 +97,7 @@ impl VmSubstrate for SimulatedVmSubstrate {
         }
         if trimmed == "wipe-personal" {
             if personal.exists() {
-                for entry in std::fs::read_dir(&personal)? {
+                for entry in std::fs::read_dir(personal)? {
                     let entry = entry?;
                     let path = entry.path();
                     if path.is_dir() {

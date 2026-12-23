@@ -72,8 +72,15 @@ pub struct VmLaunchSpec {
     pub vm_id: String,
     pub runtime_dir: PathBuf,
     pub disk_image_path: PathBuf,
-    pub personal_data_dir: PathBuf,
+    /// Persistent personal directory (`disk/data/personal/`), mounted 1:1 at `/personal` in guest
+    /// and `/mnt/personal` over `aP`.
+    pub personal_dir: PathBuf,
+    /// Persistent tool cache directory (`disk/data/cache/`).
+    pub cache_dir: PathBuf,
+    /// Persistent browser profile directory (`disk/data/browser-profile/`).
+    pub browser_profile_dir: PathBuf,
     pub projection_ap_socket: Option<PathBuf>,
+    pub projection_mount_point: Option<String>,
     pub cpus: u8,
     pub memory_mib: u32,
     pub network_enabled: bool,
@@ -276,17 +283,27 @@ impl VmSubstrate for AppleContainerSubstrate {
         let cli = Self::resolve_verified_cli()?;
         self.verify_runtime_and_image(&cli)?;
 
-        let data_dir = spec
-            .personal_data_dir
+        let personal_dir = spec
+            .personal_dir
             .to_str()
-            .context("invalid workstation personal data path")?;
+            .context("invalid workstation personal directory path")?;
+        let cache_dir = spec
+            .cache_dir
+            .to_str()
+            .context("invalid workstation cache directory path")?;
+        let browser_dir = spec
+            .browser_profile_dir
+            .to_str()
+            .context("invalid workstation browser profile directory path")?;
         let image_dir = spec
             .disk_image_path
             .parent()
             .and_then(Path::to_str)
             .context("invalid workstation disk image directory")?;
         ensure!(
-            !data_dir.contains([':', ',']) && !image_dir.contains([':', ',']),
+            [personal_dir, cache_dir, browser_dir, image_dir]
+                .iter()
+                .all(|p| !p.contains([':', ','])),
             "unsupported colon or comma in workstation volume path"
         );
 
@@ -310,7 +327,12 @@ impl VmSubstrate for AppleContainerSubstrate {
             .args(["create", "--name", &spec.vm_id])
             .args(["--cpus", &spec.cpus.to_string()])
             .args(["--memory", &format!("{}M", spec.memory_mib)])
-            .args(["--volume", &format!("{data_dir}:/personal")])
+            .args(["--volume", &format!("{personal_dir}:/personal")])
+            .args(["--volume", &format!("{cache_dir}:/var/lib/alan-cache")])
+            .args([
+                "--volume",
+                &format!("{browser_dir}:/var/lib/alan-browser-profile"),
+            ])
             .args(["--volume", &format!("{image_dir}:/var/lib/alan-disk")])
             .args(["--workdir", "/personal"]);
         if !spec.network_enabled {
@@ -383,15 +405,30 @@ impl VmSubstrate for AppleContainerSubstrate {
             );
         }
 
-        // Confirm live guest execution before reporting the VM booted.
+        // Confirm live guest execution (and FUSE host projection mount when enabled) before
+        // reporting the VM booted.
         let handle = VmInstanceHandle {
             backend: VmBackendKind::AppleContainer,
             vm_id: spec.vm_id.clone(),
             pid: None,
             detail: format!("apple/container persistent VM `{}`", spec.vm_id),
         };
-        let verify = self.exec(&handle, "test -d /personal").await;
-        if !matches!(verify, Ok(ref out) if out.exit_code == 0) {
+        let readiness_cmd = match (&spec.projection_ap_socket, &spec.projection_mount_point) {
+            (Some(_), Some(mount_point)) => {
+                format!("test -d /personal && test -d '{mount_point}'")
+            }
+            _ => "test -d /personal".to_string(),
+        };
+        let mut ready = false;
+        for _ in 0..20 {
+            if matches!(self.exec(&handle, &readiness_cmd).await, Ok(ref out) if out.exit_code == 0)
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        if !ready {
             let _ = self.stop(&handle).await;
             let _ = self.delete(&spec.vm_id).await;
             bail!("Apple container VM started but failed guest readiness verification");
@@ -576,7 +613,18 @@ impl VmSubstrate for LibkrunKvmSubstrate {
             let _ = std::fs::remove_dir_all(&rootfs);
         }
         std::fs::create_dir_all(&rootfs)?;
-        for sub in ["bin", "dev", "proc", "sys", "tmp", "run", "etc", "personal"] {
+        for sub in [
+            "bin",
+            "dev",
+            "proc",
+            "sys",
+            "tmp",
+            "run",
+            "etc",
+            "personal",
+            "var/lib/alan-cache",
+            "var/lib/alan-browser-profile",
+        ] {
             std::fs::create_dir_all(rootfs.join(sub))?;
         }
         let busybox = rootfs.join("bin/busybox");
@@ -604,7 +652,9 @@ impl VmSubstrate for LibkrunKvmSubstrate {
                 LIBKRUN_PERSISTENT_BOOTSTRAP_PY,
             ])
             .arg(&rootfs)
-            .arg(&spec.personal_data_dir)
+            .arg(&spec.personal_dir)
+            .arg(&spec.cache_dir)
+            .arg(&spec.browser_profile_dir)
             .arg(&spec.disk_image_path)
             .arg(spec.cpus.to_string())
             .arg(spec.memory_mib.to_string());
@@ -757,18 +807,19 @@ impl VmSubstrate for LibkrunKvmSubstrate {
 #[cfg(target_os = "linux")]
 const LIBKRUN_GUEST_BOOT_SH: &str = r#"set -e
 /bin/busybox --install -s /bin
-mount -t virtiofs personal /personal 2>/dev/null || true
+mount -t virtiofs personal /personal
+mount -t virtiofs alan_cache /var/lib/alan-cache
+mount -t virtiofs alan_browser /var/lib/alan-browser-profile
 exec /mount "$1"
 "#;
 
 #[cfg(target_os = "linux")]
-const LIBKRUN_GUEST_AGENT_LOOP_SH: &str = r#"set -e
-cd /personal
+const LIBKRUN_GUEST_AGENT_LOOP_SH: &str = r#"cd /personal || exit 1
 printf 'alan-workstation-ready\n'
 while IFS="$(printf '\t')" read -r sentinel cmd; do
     [ -z "$sentinel" ] && continue
-    /bin/sh -c "$cmd" 2>&1
-    rc=$?
+    rc=0
+    /bin/sh -c "$cmd" 2>&1 || rc=$?
     printf '%s:%d\n' "$sentinel" "$rc"
 done
 "#;
@@ -782,15 +833,17 @@ def checked(r):
     return r
 checked(lib.krun_set_log_level(1))
 ctx = checked(lib.krun_create_ctx())
-checked(lib.krun_set_vm_config(ctx, int(sys.argv[4]), int(sys.argv[5])))
+checked(lib.krun_set_vm_config(ctx, int(sys.argv[6]), int(sys.argv[7])))
 checked(lib.krun_disable_implicit_vsock(ctx))
 checked(lib.krun_set_root(ctx, os.fsencode(sys.argv[1])))
 checked(lib.krun_add_virtiofs(ctx, b"personal", os.fsencode(sys.argv[2])))
-checked(lib.krun_add_disk(ctx, b"alandisk", os.fsencode(sys.argv[3]), False))
+checked(lib.krun_add_virtiofs(ctx, b"alan_cache", os.fsencode(sys.argv[3])))
+checked(lib.krun_add_virtiofs(ctx, b"alan_browser", os.fsencode(sys.argv[4])))
+checked(lib.krun_add_disk(ctx, b"alandisk", os.fsencode(sys.argv[5]), False))
 mode = b"--offline"
-if len(sys.argv) >= 7:
+if len(sys.argv) >= 9:
     checked(lib.krun_add_vsock(ctx, 0))
-    checked(lib.krun_add_vsock_port(ctx, 9100, os.fsencode(sys.argv[6])))
+    checked(lib.krun_add_vsock_port(ctx, 9100, os.fsencode(sys.argv[8])))
     mode = b"--vsock"
 args = (c.c_char_p * 4)(b"sh", b"/boot.sh", mode, None)
 env = (c.c_char_p * 2)(b"PATH=/bin", None)
