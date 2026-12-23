@@ -74,7 +74,7 @@ struct HostFid {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct HostFileIdentity {
+pub(crate) struct HostFileIdentity {
     dev: u64,
     ino: u64,
     mtime: i64,
@@ -83,7 +83,7 @@ struct HostFileIdentity {
 }
 
 impl HostFileIdentity {
-    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+    pub(crate) fn from_metadata(metadata: &std::fs::Metadata) -> Self {
         Self {
             dev: metadata.dev(),
             ino: metadata.ino(),

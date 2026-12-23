@@ -463,7 +463,7 @@ async fn two_layer_secret_guard_enforces_layer1_hiding_and_layer2_redaction_acro
         assert!(read["content"].as_str().unwrap().contains(expected_text));
     }
 
-    for secret in [
+    for filename in [
         ".env",
         "private.key",
         "cert.pem",
@@ -472,14 +472,14 @@ async fn two_layer_secret_guard_enforces_layer1_hiding_and_layer2_redaction_acro
     ] {
         let err = ReadFileTool::new()
             .execute(
-                json!({"path": format!("/mnt/workstation/repo/{secret}")}),
+                json!({"path": format!("/mnt/workstation/repo/{filename}")}),
                 &ctx,
             )
             .await
             .unwrap_err();
         assert!(
             err.to_string().contains("secret-redacted"),
-            "{secret} should fail with secret-redacted, got: {err}"
+            "{filename} should fail with secret-redacted, got: {err}"
         );
     }
 

@@ -744,11 +744,10 @@ async fn dispatch_host(action: HostAction) -> Result<Option<LegacyStateAction>> 
                     println!("namespace_path: {}", grant.namespace_path);
                 }
                 HostMountAction::ApproveSecretRead { request_id } => {
-                    let grant = alan_os_host::HostCommandPlane::new(paths)
-                        .approve_secret_read_override(request_id)
+                    let _ = alan_os_host::HostCommandPlane::new(paths)
+                        .approve_secret_read_override(&request_id)
                         .await?;
-                    println!("grant_id: {}", grant.id);
-                    println!("namespace_path: {}", grant.namespace_path);
+                    println!("Approved single-use read override for request {request_id}.");
                 }
                 HostMountAction::Promote {
                     workspace,

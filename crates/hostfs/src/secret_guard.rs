@@ -15,7 +15,10 @@ use std::time::Duration;
 use alan_ap::{ErrorCode, Offset};
 
 use crate::policy::component_matches;
-use crate::{HostDirFs, HostDirPolicy, HostDirState, HostEntryKind, HostHandle, validate_rel};
+use crate::{
+    HostDirFs, HostDirPolicy, HostDirState, HostEntryKind, HostFileIdentity, HostHandle,
+    validate_rel,
+};
 
 /// Hard upper bound for one human-approved single-use Layer 2 secret read (1 MiB).
 pub const MAX_SINGLE_USE_SECRET_READ_BYTES: u64 = 1024 * 1024;
@@ -43,8 +46,7 @@ pub fn is_layer2_secret_filename(name: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SingleUseSecretPermit {
     rel: Vec<String>,
-    dev: u64,
-    ino: u64,
+    identity: HostFileIdentity,
 }
 
 /// Volatile in-memory permits for explicit single-use Layer 2 file reads.
@@ -57,10 +59,10 @@ pub(crate) struct SingleUseSecretReads {
 }
 
 impl SingleUseSecretReads {
-    pub(crate) fn grant(&mut self, rel: Vec<String>, dev: u64, ino: u64) {
+    pub(crate) fn grant(&mut self, rel: Vec<String>, identity: HostFileIdentity) {
         self.permits
             .retain(|existing| !rel_matches(&existing.rel, &rel));
-        self.permits.push(SingleUseSecretPermit { rel, dev, ino });
+        self.permits.push(SingleUseSecretPermit { rel, identity });
     }
 
     pub(crate) fn has_permit(&self, rel: &[String]) -> bool {
@@ -79,10 +81,9 @@ impl SingleUseSecretReads {
             .iter()
             .position(|permit| rel_matches(&permit.rel, rel))?;
         let permit = self.permits.swap_remove(index);
-        if metadata.is_file() && metadata.dev() == permit.dev && metadata.ino() == permit.ino {
+        if metadata.is_file() && HostFileIdentity::from_metadata(metadata) == permit.identity {
             Some(ActiveSecretRead {
-                dev: permit.dev,
-                ino: permit.ino,
+                identity: permit.identity,
                 max_bytes: MAX_SINGLE_USE_SECRET_READ_BYTES,
             })
         } else {
@@ -98,14 +99,13 @@ impl SingleUseSecretReads {
 /// Single-use read override bound to one already-opened `HostFid`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ActiveSecretRead {
-    dev: u64,
-    ino: u64,
+    identity: HostFileIdentity,
     max_bytes: u64,
 }
 
 impl ActiveSecretRead {
     pub(crate) fn matches_metadata(self, metadata: &std::fs::Metadata) -> bool {
-        metadata.is_file() && metadata.dev() == self.dev && metadata.ino() == self.ino
+        metadata.is_file() && HostFileIdentity::from_metadata(metadata) == self.identity
     }
 
     pub(crate) fn bounded_read_count(self, offset: Offset, count: u32) -> u32 {
@@ -140,9 +140,10 @@ impl HostDirFs {
         if !handle.metadata.is_file() {
             return Err(ErrorCode::BadRequest);
         }
-        state
-            .secret_reads
-            .grant(rel.to_vec(), handle.metadata.dev(), handle.metadata.ino());
+        state.secret_reads.grant(
+            rel.to_vec(),
+            HostFileIdentity::from_metadata(&handle.metadata),
+        );
         Ok(())
     }
 }
@@ -508,10 +509,12 @@ mod tests {
             Err(ErrorCode::NoAccess)
         );
 
-        // Replacing the file inode between approval and open invalidates the permit.
+        // Replacing the file between approval and open invalidates the permit (even under
+        // Linux filesystems that immediately reuse unlinked inodes).
         fs.grant_single_use_secret_read(&[".env".into()]).unwrap();
-        std::fs::remove_file(root.join(".env")).unwrap();
-        std::fs::write(root.join(".env"), "SWAPPED=2\n").unwrap();
+        let replacement = root.join(".env.replacement");
+        std::fs::write(&replacement, "SWAPPED_SECRET_CONTENT=2\n").unwrap();
+        std::fs::rename(&replacement, root.join(".env")).unwrap();
         fs.walk(Fid::ROOT, Fid::new(3), &[".env".into()])
             .await
             .unwrap();
