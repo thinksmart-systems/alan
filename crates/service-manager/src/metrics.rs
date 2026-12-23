@@ -123,9 +123,44 @@ pub(crate) struct Hub {
     members: Members,
 }
 
+/// Logical summary of one tracked Agent Process / Workstream row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorkstreamMetricSummary {
+    pub pid: u64,
+    pub parent_pid: Option<u64>,
+    pub name: Option<String>,
+    pub state: String,
+    pub active: bool,
+}
+
 impl Hub {
     pub fn client(&self) -> InProcessTransport {
         self.boot.transport()
+    }
+
+    pub(crate) fn workstream_snapshots(&self) -> Vec<WorkstreamMetricSummary> {
+        let state = self.boot.0.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .rows
+            .iter()
+            .map(|row| {
+                let state_str = if row.active {
+                    serde_json::to_value(row.state)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .unwrap_or_else(|| "idle".to_string())
+                } else {
+                    "exited".to_string()
+                };
+                WorkstreamMetricSummary {
+                    pid: row.pid,
+                    parent_pid: row.parent_pid,
+                    name: row.name.clone(),
+                    state: state_str,
+                    active: row.active,
+                }
+            })
+            .collect()
     }
 
     pub fn owns(&self, parent: u64, mount: &Resolved) -> bool {
@@ -184,7 +219,11 @@ impl Hub {
                 && s.bytes()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
         });
-        process.emit(Update::Start(Row::new(pid, name.map(str::to_owned))));
+        process.emit(Update::Start(Row::new(
+            pid,
+            parent,
+            name.map(str::to_owned),
+        )));
         process
     }
 }

@@ -11,6 +11,8 @@ mod secret_guard;
 mod shell_sandbox;
 #[path = "host_mounts/text_projection.rs"]
 mod text_projection;
+#[path = "host_mounts/workstation.rs"]
+pub mod workstation;
 
 pub use secret_guard::approve_secret_read_override;
 pub(crate) use secret_guard::{native_export, native_export_workspace};
@@ -18,12 +20,12 @@ pub(crate) use secret_guard::{native_export, native_export_workspace};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use alan_agent_engine::tools::{Sandbox, SandboxSpec, ToolExecutionAdapter};
+use alan_agent_engine::tools::{Sandbox, ToolExecutionAdapter};
 use alan_ap::{ErrorCode, InProcessTransport};
 use alan_hostfs::HostDirFs;
 use alan_service_manager::{
-    HostMountAccess, HostMountExport, HostMountExportAdapter, HostMountGrantRecord,
-    HostMountService, HostMountToolProjection, PackageScriptProjection,
+    CatalogWorkstationRepoHint, HostMountAccess, HostMountExport, HostMountExportAdapter,
+    HostMountGrantRecord, HostMountService, HostMountToolProjection, PackageScriptProjection,
 };
 use anyhow::{Context, Result};
 use secret_guard::native_export_checked;
@@ -39,6 +41,9 @@ struct NativeHostMountExport {
     host_path: PathBuf,
     maximum_access: HostMountAccess,
     staged_workspace: bool,
+    workstation_read_root: bool,
+    workstation_is_default_home: bool,
+    extra_read_denylist: Vec<PathBuf>,
 }
 
 impl std::fmt::Debug for NativeHostMountExport {
@@ -90,6 +95,17 @@ impl HostMountExport for NativeHostMountExport {
         self.tree
             .grant_single_use_secret_read_for_caller(pid, relative_path)
     }
+
+    fn discover_workstation_repositories(&self) -> Vec<CatalogWorkstationRepoHint> {
+        if !self.workstation_read_root || !self.root_is_current() {
+            return Vec::new();
+        }
+        workstation::discover_repositories_under_root(
+            &self.host_path,
+            self.workstation_is_default_home,
+            |rel| self.tree.is_layer1_excluded(rel),
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +114,8 @@ struct NativeToolMount {
     host_path: PathBuf,
     access: HostMountAccess,
     staged_workspace: bool,
+    workstation_read_root: bool,
+    extra_read_denylist: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -290,10 +308,12 @@ impl HostMountExportAdapter for NativeHostMountExportAdapter {
                     host_path: export.host_path.clone(),
                     access: projection.access,
                     staged_workspace: export.staged_workspace,
+                    workstation_read_root: export.workstation_read_root,
+                    extra_read_denylist: export.extra_read_denylist.clone(),
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        validate_native_tool_mounts(&mounts)?;
+        shell_sandbox::validate_native_tool_mounts(&mounts)?;
         let mut requested_namespace_cwd =
             normalize_tool_namespace_path(requested_namespace_cwd.to_path_buf())?;
         // Explicit cd may name native backing. Select its namespace grant before
@@ -327,7 +347,7 @@ impl HostMountExportAdapter for NativeHostMountExportAdapter {
             shell_sandbox::validate_package_script_projections(package_scripts)?;
         let mut projection_mounts = mounts.clone();
         projection_mounts.extend(package_script_mounts.iter().cloned());
-        let sandbox_mounts = shell_sandbox::sandbox_host_mounts(&mounts);
+        let sandbox_spec = shell_sandbox::sandbox_spec_for_mounts(&mounts);
         let staged_workspace_roots = mounts
             .iter()
             .filter(|mount| mount.staged_workspace)
@@ -341,7 +361,7 @@ impl HostMountExportAdapter for NativeHostMountExportAdapter {
             projection_mounts,
             namespace_cwd,
             cwd,
-            sandbox: Sandbox::from_spec(SandboxSpec::from_host_mounts(&sandbox_mounts))
+            sandbox: Sandbox::from_spec(sandbox_spec)
                 .with_staged_workspace_roots(staged_workspace_roots),
             shell_sandbox,
         }))
@@ -385,33 +405,8 @@ pub(crate) fn native_export_host_path(export: &dyn HostMountExport) -> Option<Pa
         .map(|native| native.host_path.clone())
 }
 
-fn validate_native_tool_mounts(mounts: &[NativeToolMount]) -> Result<()> {
-    for (index, left) in mounts.iter().enumerate() {
-        for right in mounts.iter().skip(index + 1) {
-            anyhow::ensure!(
-                !(left.namespace_path.starts_with(&right.namespace_path)
-                    || right.namespace_path.starts_with(&left.namespace_path)),
-                "overlapping Host Mount projections are not supported: {} and {}",
-                left.namespace_path.display(),
-                right.namespace_path.display()
-            );
-            if left.access != right.access {
-                anyhow::ensure!(
-                    !host_paths_overlap(&left.host_path, &right.host_path),
-                    "read-only and read-write Host Mount projections overlap native backing"
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn canonical_host_path(path: &Path) -> Result<PathBuf> {
     Ok(std::fs::canonicalize(path)?)
-}
-
-fn host_paths_overlap(left: &Path, right: &Path) -> bool {
-    left.starts_with(right) || right.starts_with(left)
 }
 
 #[cfg(test)]

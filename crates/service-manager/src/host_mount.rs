@@ -2,7 +2,6 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU32, Ordering},
 };
-use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
     any::Any,
     collections::BTreeMap,
@@ -23,9 +22,15 @@ mod delegation;
 mod file_server;
 mod guest;
 mod secret_guard;
+mod workstation;
 
 pub use authority::{PackageScriptProjection, UnavailableHostMountExportAdapter};
 pub use secret_guard::SecretReadOverrideRequest;
+pub(crate) use secret_guard::is_structural_layer1_namespace_components;
+pub use workstation::{
+    CatalogWorkstationRepoHint, WORKSTATION_GRANT_ID, WORKSTATION_GRANT_LABEL,
+    WORKSTATION_GRANT_PROVENANCE, WORKSTATION_MOUNT_PATH,
+};
 
 use delegation::{ensure_no_ambient_child_projections, resolve_child_delegations};
 use file_server::{HostMountEventStreams, HostMountFs};
@@ -34,6 +39,7 @@ use secret_guard::{
     default_label, namespace_paths_strictly_overlap, validate_mount_namespace_path,
     validate_request,
 };
+use workstation::audit;
 
 const RESERVED_MOUNT_NAMESPACE_ROOTS: &[&str] = &[
     "connections",
@@ -91,6 +97,10 @@ pub trait HostMountExport: std::fmt::Debug + Send + Sync {
         _relative_path: &[String],
     ) -> Result<(), ErrorCode> {
         Err(ErrorCode::Unsupported)
+    }
+    /// Discover logical Workstation repositories beneath this export without exposing raw Host paths.
+    fn discover_workstation_repositories(&self) -> Vec<CatalogWorkstationRepoHint> {
+        Vec::new()
     }
 }
 
@@ -776,7 +786,7 @@ impl HostMountService {
         Ok(())
     }
 
-    pub(super) fn generation(&self) -> u32 {
+    pub(crate) fn generation(&self) -> u32 {
         self.generation.load(Ordering::Acquire)
     }
 
@@ -966,25 +976,6 @@ impl HostMountService {
         bytes.push(b'\n');
         self.events.append_for_many(affected_processes, &bytes);
     }
-}
-
-fn audit(
-    state: &mut State,
-    action: &str,
-    grant_id: &str,
-    actor: String,
-    affected_processes: Vec<u64>,
-) {
-    state.audit.push(AuditRecord {
-        action: action.to_string(),
-        grant_id: grant_id.to_string(),
-        actor,
-        timestamp_ms: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-        affected_processes,
-    });
 }
 
 #[cfg(test)]

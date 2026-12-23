@@ -8,6 +8,7 @@ use crate::BootUnit;
 /// Mount segments under `/mnt/` owned by Alan OS system services and reserved
 /// against caller-supplied overrides.
 pub(crate) const RESERVED_MNT_ROOTS: &[&str] = &[
+    "catalog",
     "connections",
     "host-mount",
     "llm",
@@ -115,6 +116,8 @@ mod tests {
     fn caller_mnt_mounts_rejects_reserved_roots() {
         for reserved in [
             "/mnt",
+            "/mnt/catalog",
+            "/mnt/catalog/repos",
             "/mnt/connections",
             "/mnt/host-mount",
             "/mnt/llm",

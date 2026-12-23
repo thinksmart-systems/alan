@@ -14,6 +14,9 @@ use alan_service_manager::{
 };
 use anyhow::{Context, Result, bail};
 
+#[path = "boot/workstation.rs"]
+mod workstation;
+
 use crate::paths::{HostStorePaths, SystemStorePaths};
 use crate::{SecretStore, apply_profile_to_config};
 
@@ -23,6 +26,8 @@ pub struct HostBootConfig {
     // Captured at product construction. Resolve the memory audience only
     // after the invocation's project and ephemeral flags are final.
     product_store: Option<SystemStorePaths>,
+    host_store: Option<HostStorePaths>,
+    workstation_read_root: workstation::WorkstationReadRootBootMode,
     /// Keep this invocation's Root rollout out of `metadata/root-rollout`.
     pub ephemeral_rollout: bool,
     /// Skip writing `metadata/root-rollout` while keeping normal memory, context, and `--resume`.
@@ -310,6 +315,7 @@ impl HostBootConfig {
         let installation_access =
             Arc::new(crate::installation::InstallationPaths::detect()?.access()?);
         let global_system_store = SystemStorePaths::detect()?;
+        let is_canonical_state = app_state_store.is_none();
         let state_store = app_state_store.unwrap_or_else(|| global_system_store.clone());
         let host_store = HostStorePaths::detect()?;
         let namespace = Namespace::new();
@@ -337,12 +343,18 @@ impl HostBootConfig {
         let secret_store = SecretStore::from_directory(&host_store.credentials)?;
         let llm_factory = Arc::new(ProductLlmClientFactory {
             credentials_dir: host_store.credentials.clone(),
-            managed_auth: Some(host_store.managed_auth),
+            managed_auth: Some(host_store.managed_auth.clone()),
             _installation_access: Some(installation_access),
         });
 
         Ok(Self {
             product_store: Some(state_store),
+            host_store: Some(host_store),
+            workstation_read_root: if is_canonical_state {
+                workstation::WorkstationReadRootBootMode::CanonicalHostConfig
+            } else {
+                workstation::WorkstationReadRootBootMode::Disabled
+            },
             service_manager: ServiceManagerConfig {
                 process,
                 resume_root,
@@ -364,6 +376,7 @@ impl HostBootConfig {
                 workspace_isolation_port: Some(cow_runtime.isolation_adapter().clone()),
                 boot_manifest: None,
                 remote_access_enabled: false,
+                workstation_read_root: None,
             },
             ephemeral_rollout: false,
             no_resume_update: false,
@@ -408,6 +421,8 @@ impl HostBootConfig {
         config.host_mount_adapter = Arc::new(crate::host_mounts::NativeHostMountExportAdapter);
         Self {
             product_store: None,
+            host_store: None,
+            workstation_read_root: workstation::WorkstationReadRootBootMode::Disabled,
             service_manager: config,
             ephemeral_rollout: false,
             no_resume_update: false,
@@ -660,6 +675,13 @@ impl HostBootConfig {
         if let Some(store) = self.product_store.as_ref() {
             bind_product_memory(store, &mut self.service_manager)?;
         }
+        self.service_manager.workstation_read_root = workstation::prepare_workstation_read_root(
+            &self.workstation_read_root,
+            self.owner_kind,
+            self.ephemeral_rollout,
+            self.host_store.as_ref(),
+            self.product_store.as_ref(),
+        )?;
         let saved_grants = std::mem::take(&mut self.saved_grants);
         let store_path = self.saved_grant_store_path.take();
         let cow_runtime = self.cow_runtime.take();

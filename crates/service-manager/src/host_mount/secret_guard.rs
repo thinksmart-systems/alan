@@ -177,7 +177,7 @@ fn find_enclosing_projection(
 }
 
 /// Match canonical Layer 1 structural exclusion paths expressed under `/mnt/...`.
-pub(super) fn is_structural_layer1_namespace_components(components: &[&str]) -> bool {
+pub(crate) fn is_structural_layer1_namespace_components(components: &[&str]) -> bool {
     if components.is_empty() {
         return false;
     }

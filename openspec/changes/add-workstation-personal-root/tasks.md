@@ -5,9 +5,9 @@
 - [x] 1.4 Add unit and property tests (`crates/hostfs/tests/policy_proptest.rs`) covering Layer 1 hiding/denial, symlink escapes, Layer 2 listing visibility + `secret-redacted` reads, and single-file override non-persistence.
 
 ## 2. Workstation Read Root & `/mnt/catalog` (`crates/os-host` & `crates/service-manager`)
-- [ ] 2.1 Auto-mount the configured Workstation Read Root (default `$HOME`, configurable to narrow or disable) read-only at `/mnt/workstation` for `Personal` Root on canonical Workstation Host boot while keeping `--isolated`/`--ephemeral` runs default-invisible.
-- [ ] 2.2 Implement the read-only `/mnt/catalog` FileServer indexing known Workstation repositories, mounted FileServers, installed services, and Workstream summaries with logical identifiers only (zero raw Host paths).
-- [ ] 2.3 Verify `Personal` Root writes stay bounded to Personal Memory and scratch while `/mnt/workstation` rejects mutations fail-closed.
+- [x] 2.1 Auto-mount the configured Workstation Read Root (default `$HOME`, configurable to narrow or disable) read-only at `/mnt/workstation` for `Personal` Root on canonical Workstation Host boot while keeping `--isolated`/`--ephemeral` runs default-invisible.
+- [x] 2.2 Implement the read-only `/mnt/catalog` FileServer indexing known Workstation repositories, mounted FileServers, installed services, and Workstream summaries with logical identifiers only (zero raw Host paths).
+- [x] 2.3 Verify `Personal` Root writes stay bounded to Personal Memory and scratch while `/mnt/workstation` rejects mutations fail-closed.
 
 ## 3. Zero-Prompt JIT Read-Only Leases (`crates/service-manager` & `crates/os-host`)
 - [ ] 3.1 Extend `request_mount` and `HostMountService` to recognize logical `/mnt/catalog` and `/mnt/workstation` targets and immediately project lifecycle-bound read-only leases (including Guest FUSE read-only projection for Tier A MicroVM) for user-initiated Workstreams without emitting a human Yield.
