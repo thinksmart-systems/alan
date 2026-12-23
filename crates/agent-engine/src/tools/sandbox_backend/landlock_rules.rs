@@ -245,11 +245,23 @@ fn collect_reified_secret_masks_with_limit(
             continue;
         }
         if meta.is_dir() {
-            // Do not over-mount an ancestor directory of an explicit exempt root.
+            // If an explicit exempt root resides beneath this excluded ancestor
+            // (e.g. `System Store/packages/<pkg>/scripts` under `System Store`),
+            // split the ancestor so every private sibling remains masked while
+            // leaving only the exempt subtree open.
+            if canonical_exempt.contains(path) {
+                continue;
+            }
             if canonical_exempt
                 .iter()
                 .any(|exempt| exempt.starts_with(path))
             {
+                split_reified_dir_around_exempt(
+                    path,
+                    &canonical_mounts,
+                    &canonical_exempt,
+                    &mut raw_masks,
+                )?;
                 continue;
             }
             raw_masks.push(ReifiedSecretMask {
@@ -264,21 +276,28 @@ fn collect_reified_secret_masks_with_limit(
         }
     }
 
-    // Sort shortest paths first and prune any mask nested beneath an already
-    // masked directory (mounting inside an empty tmpfs over-mount would fail).
+    // Sort shortest paths first (directories before files on ties) and prune
+    // any mask nested beneath an already masked directory.
     raw_masks.sort_by(|a, b| {
+        let kind_rank = |kind| match kind {
+            ReifiedSecretMaskKind::Directory => 0u8,
+            ReifiedSecretMaskKind::File => 1u8,
+        };
         a.path
             .components()
             .count()
             .cmp(&b.path.components().count())
             .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| kind_rank(a.kind).cmp(&kind_rank(b.kind)))
     });
     let mut masked_dirs = BTreeSet::new();
+    let mut seen_paths = BTreeSet::new();
     let mut pruned = Vec::with_capacity(raw_masks.len());
     for mask in raw_masks {
         if masked_dirs
             .iter()
             .any(|dir: &PathBuf| mask.path.starts_with(dir))
+            || !seen_paths.insert(mask.path.clone())
         {
             continue;
         }
@@ -290,19 +309,100 @@ fn collect_reified_secret_masks_with_limit(
     Ok(pruned)
 }
 
+fn split_reified_dir_around_exempt(
+    excluded_ancestor: &Path,
+    canonical_mounts: &BTreeSet<PathBuf>,
+    canonical_exempt: &BTreeSet<PathBuf>,
+    out: &mut Vec<ReifiedSecretMask>,
+) -> io::Result<()> {
+    let mut stack = vec![excluded_ancestor.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!(
+                        "cannot split excluded reified ancestor '{}' around exempt root: {err}",
+                        dir.display()
+                    ),
+                ));
+            }
+        };
+        for entry_res in entries {
+            let entry = entry_res.map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!(
+                        "cannot enumerate excluded reified ancestor '{}': {err}",
+                        dir.display()
+                    ),
+                )
+            })?;
+            let child = entry.path();
+            let file_type = entry.file_type()?;
+            if canonical_exempt.contains(&child) {
+                continue;
+            }
+            if file_type.is_dir() {
+                if canonical_exempt
+                    .iter()
+                    .any(|exempt| exempt.starts_with(&child))
+                {
+                    stack.push(child);
+                } else {
+                    out.push(ReifiedSecretMask {
+                        path: child,
+                        kind: ReifiedSecretMaskKind::Directory,
+                    });
+                }
+            } else if file_type.is_file() {
+                out.push(ReifiedSecretMask {
+                    path: child,
+                    kind: ReifiedSecretMaskKind::File,
+                });
+            } else if file_type.is_symlink()
+                && let Ok(target) = std::fs::canonicalize(&child)
+                && is_path_covered_by(&target, canonical_mounts)
+                && !is_path_covered_by(&target, canonical_exempt)
+                && !canonical_exempt
+                    .iter()
+                    .any(|exempt| exempt.starts_with(&target))
+            {
+                if target.is_dir() {
+                    out.push(ReifiedSecretMask {
+                        path: target,
+                        kind: ReifiedSecretMaskKind::Directory,
+                    });
+                } else if target.is_file() {
+                    out.push(ReifiedSecretMask {
+                        path: target,
+                        kind: ReifiedSecretMaskKind::File,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Layer 2 targets discovered for macOS Seatbelt kernel rules when granted
-/// roots contain symlinks pointing to external directories or secret targets.
+/// roots contain symlinks pointing to external directories, secret targets,
+/// or unscannable (e.g. execute-only) directories.
 #[derive(Debug, Default)]
 pub(super) struct Layer2SeatbeltTargets {
     /// Canonical directory-symlink targets discovered outside the initial scan roots.
     pub external_symlink_dirs: BTreeSet<PathBuf>,
     /// Canonical secret files discovered via symlinks or inside external symlink dirs.
     pub literal_secret_files: BTreeSet<PathBuf>,
+    /// Canonical directories that could not be enumerated (fail-closed exclusion).
+    pub unscannable_dirs: BTreeSet<PathBuf>,
 }
 
-/// Discover external directory-symlink targets and symlink-resolved Layer 2
-/// secret files for macOS Seatbelt, using the same cycle-tracked and
-/// entry-budgeted scanner as Linux Landlock.
+/// Discover external directory-symlink targets, symlink-resolved Layer 2
+/// secret files, and unscannable directories for macOS Seatbelt, using the
+/// same cycle-tracked and entry-budgeted scanner as Linux Landlock.
 pub(super) fn collect_layer2_seatbelt_targets(
     roots: &[PathBuf],
     read_denylist: &[PathBuf],
@@ -319,6 +419,7 @@ pub(super) fn collect_layer2_seatbelt_targets(
     Ok(Layer2SeatbeltTargets {
         external_symlink_dirs: exclusions.external_symlink_dirs,
         literal_secret_files: exclusions.seatbelt_literal_secrets,
+        unscannable_dirs: exclusions.unscannable_dirs,
     })
 }
 
@@ -327,6 +428,7 @@ struct SecretExclusions {
     combined: BTreeSet<PathBuf>,
     external_symlink_dirs: BTreeSet<PathBuf>,
     seatbelt_literal_secrets: BTreeSet<PathBuf>,
+    unscannable_dirs: BTreeSet<PathBuf>,
 }
 
 fn collect_secret_exclusions(
@@ -352,6 +454,7 @@ fn collect_secret_exclusions(
     let mut layer2 = BTreeSet::new();
     let mut external_symlink_dirs = BTreeSet::new();
     let mut seatbelt_literal_secrets = BTreeSet::new();
+    let mut unscannable_dirs = BTreeSet::new();
     let initial_roots = canonical_existing_set(layer2_scan_roots);
     let deduped_roots = deduplicate_ancestor_roots(initial_roots.clone());
     let mut visited_dirs = BTreeSet::new();
@@ -384,16 +487,31 @@ fn collect_secret_exclusions(
             {
                 continue;
             }
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    // An execute-only (e.g. mode 0111) or otherwise unlistable
+                    // directory may conceal secrets reachable by exact path.
+                    // Exclude the unscannable directory fail-closed.
+                    layer2.insert(dir.clone());
+                    unscannable_dirs.insert(dir);
+                    continue;
+                }
             };
-            for entry in entries.flatten() {
+            for entry_res in entries {
+                let Ok(entry) = entry_res else {
+                    layer2.insert(dir.clone());
+                    unscannable_dirs.insert(dir);
+                    break;
+                };
                 scanned += 1;
                 if scanned > max_scan_entries {
                     return Err(scan_limit_error(max_scan_entries));
                 }
                 let path = entry.path();
                 let Ok(file_type) = entry.file_type() else {
+                    layer2.insert(path);
                     continue;
                 };
                 if file_type.is_dir() {
@@ -445,6 +563,7 @@ fn collect_secret_exclusions(
         combined,
         external_symlink_dirs,
         seatbelt_literal_secrets,
+        unscannable_dirs,
     })
 }
 
@@ -465,10 +584,21 @@ fn collect_cargo_credentials_wildcard_matches(deny_path: &Path, out: &mut BTreeS
         }
     }
     for dir in parent_dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                // Fail closed: an unlistable `.cargo` directory may still hold
+                // `credentials*` reachable by exact path.
+                insert_existing_path_and_target(&dir, out);
+                continue;
+            }
         };
-        for entry in entries.flatten() {
+        for entry_res in entries {
+            let Ok(entry) = entry_res else {
+                insert_existing_path_and_target(&dir, out);
+                break;
+            };
             if entry
                 .file_name()
                 .as_encoded_bytes()
@@ -627,296 +757,5 @@ fn scan_limit_error(max_scan_entries: usize) -> io::Error {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::symlink;
-
-    #[test]
-    fn landlock_plan_splits_read_only_secrets_and_keeps_clean_writable_root_unsplit() {
-        let root = tempfile::tempdir().unwrap();
-        let anchor = std::fs::canonicalize(root.path()).unwrap();
-        let home = anchor.join("home").join("alice");
-        let ro_repo = home.join("ro_repo");
-        let work_repo = home.join("work_repo");
-        let src = ro_repo.join("src");
-        let ssh = home.join(".ssh");
-        let cargo_target = home.join("dotfiles").join("cargo_home");
-        let etc_ssl = anchor.join("etc").join("ssl");
-        let tmp = anchor.join("tmp");
-
-        std::fs::create_dir_all(&src).unwrap();
-        std::fs::create_dir_all(&work_repo).unwrap();
-        std::fs::create_dir_all(&ssh).unwrap();
-        std::fs::create_dir_all(&cargo_target).unwrap();
-        std::fs::create_dir_all(&etc_ssl).unwrap();
-        std::fs::create_dir_all(&tmp).unwrap();
-
-        std::fs::write(ssh.join("id_ed25519"), "SSH-KEY").unwrap();
-        std::fs::write(cargo_target.join("config.toml"), "ok = true\n").unwrap();
-        std::fs::write(cargo_target.join("credentials.toml"), "token = 'secret'\n").unwrap();
-        std::fs::write(cargo_target.join("credentials.bak"), "backup = 'secret'\n").unwrap();
-        symlink(&cargo_target, home.join(".cargo")).unwrap();
-
-        std::fs::write(ro_repo.join(".env"), "API_KEY=secret\n").unwrap();
-        std::fs::write(ro_repo.join(".env.example"), "API_KEY=placeholder\n").unwrap();
-        std::fs::write(ro_repo.join("private.key"), "PRIVATE KEY\n").unwrap();
-        std::fs::write(src.join("main.rs"), "fn main() {}\n").unwrap();
-        // Symlink inside clean writable repo pointing to external .env must NOT leak .env
-        // and still keeps work_repo itself unsplit for newly created files.
-        symlink(ro_repo.join(".env"), work_repo.join("alias.txt")).unwrap();
-        symlink(&ro_repo, home.join("repo_link")).unwrap();
-        // System TLS cert outside granted roots must remain untouched.
-        std::fs::write(etc_ssl.join("ca-bundle.pem"), "CERT\n").unwrap();
-
-        let denylist = SandboxSpec::sensitive_read_denylist_for_home(&home);
-        let plan = plan_landlock_fs_anchored(
-            &anchor,
-            &[ro_repo.clone(), work_repo.clone()],
-            std::slice::from_ref(&work_repo),
-            std::slice::from_ref(&tmp),
-            &denylist,
-            &[],
-            MAX_LAYER2_SCAN_ENTRIES,
-        )
-        .unwrap();
-
-        // Layer 1 & Layer 2 secrets are never granted full read or write rules.
-        for forbidden in [
-            ssh,
-            cargo_target.join("credentials.toml"),
-            cargo_target.join("credentials.bak"),
-            ro_repo.join(".env"),
-            ro_repo.join("private.key"),
-            home.join("repo_link"),
-            home.join(".cargo"),
-        ] {
-            assert!(
-                !plan.read_full.contains(&forbidden),
-                "unexpected read_full on {}",
-                forbidden.display()
-            );
-            assert!(
-                !plan.write_full.contains(&forbidden),
-                "unexpected write_full on {}",
-                forbidden.display()
-            );
-        }
-
-        // Split read-only ancestors receive read_dir_only (no ReadFile).
-        assert!(plan.read_dir_only.contains(&anchor));
-        assert!(plan.read_dir_only.contains(&home));
-        assert!(plan.read_dir_only.contains(&ro_repo));
-        assert!(plan.read_dir_only.contains(&cargo_target));
-
-        // Clean writable root receives full unsplit write_full so newly created
-        // files (and O_RDWR opens) remain readable immediately.
-        assert!(plan.write_full.contains(&work_repo));
-        assert!(!plan.write_without_read_file.contains(&work_repo));
-
-        // Safe siblings and subdirs keep full access, and /etc/ssl stays readable.
-        assert!(
-            plan.read_full
-                .contains(&etc_ssl.parent().unwrap().to_path_buf())
-        );
-        assert!(plan.read_full.contains(&cargo_target.join("config.toml")));
-        assert!(plan.read_full.contains(&ro_repo.join(".env.example")));
-        assert!(plan.read_full.contains(&src));
-        assert!(plan.write_full.contains(&tmp));
-    }
-
-    #[test]
-    fn landlock_plan_fails_closed_when_writable_root_contains_secret() {
-        let root = tempfile::tempdir().unwrap();
-        let anchor = std::fs::canonicalize(root.path()).unwrap();
-        let repo = anchor.join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::write(repo.join(".env"), "API_KEY=secret\n").unwrap();
-
-        let err = plan_landlock_fs_anchored(
-            &anchor,
-            std::slice::from_ref(&repo),
-            std::slice::from_ref(&repo),
-            &[],
-            &[],
-            &[],
-            MAX_LAYER2_SCAN_ENTRIES,
-        )
-        .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
-        assert!(
-            err.to_string()
-                .contains("Landlock cannot enforce Two-Layer Secret Guard on writable root"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn landlock_plan_respects_read_only_root_under_tmp_and_exempt_package_root() {
-        let root = tempfile::tempdir().unwrap();
-        let anchor = std::fs::canonicalize(root.path()).unwrap();
-        let tmp = anchor.join("tmp");
-        let ro_mount = tmp.join("ro_workspace");
-        let sibling_tmp = tmp.join("scratch");
-        let system_store = anchor
-            .join("home")
-            .join("alice")
-            .join(".local")
-            .join("share")
-            .join("Alan")
-            .join("System Store");
-        let pkg_root = system_store.join("packages").join("github-fileserver");
-        let other_store = system_store.join("other-secrets");
-
-        std::fs::create_dir_all(&ro_mount).unwrap();
-        std::fs::create_dir_all(&sibling_tmp).unwrap();
-        std::fs::create_dir_all(&pkg_root).unwrap();
-        std::fs::create_dir_all(&other_store).unwrap();
-
-        std::fs::write(ro_mount.join("readme.md"), "hi\n").unwrap();
-        std::fs::write(ro_mount.join(".env"), "SECRET=1\n").unwrap();
-        std::fs::write(pkg_root.join("run.sh"), "#!/bin/sh\n").unwrap();
-        std::fs::write(other_store.join("secret.txt"), "nope\n").unwrap();
-
-        let plan = plan_landlock_fs_anchored(
-            &anchor,
-            std::slice::from_ref(&ro_mount),
-            &[],
-            std::slice::from_ref(&tmp),
-            std::slice::from_ref(&system_store),
-            std::slice::from_ref(&pkg_root),
-            MAX_LAYER2_SCAN_ENTRIES,
-        )
-        .unwrap();
-
-        // ro_mount under /tmp must NOT receive any write rules, while sibling_tmp stays writable.
-        assert!(plan.write_without_read_file.contains(&tmp));
-        assert!(plan.write_full.contains(&sibling_tmp));
-        assert!(!plan.write_full.contains(&ro_mount));
-        assert!(!plan.write_without_read_file.contains(&ro_mount));
-        assert!(!plan.write_full.contains(&ro_mount.join("readme.md")));
-        assert!(plan.read_full.contains(&ro_mount.join("readme.md")));
-        assert!(!plan.read_full.contains(&ro_mount.join(".env")));
-
-        // Exempt package root is readable while surrounding System Store remains denied.
-        assert!(plan.read_full.contains(&pkg_root));
-        assert!(!plan.read_full.contains(&system_store));
-        assert!(!plan.read_full.contains(&other_store));
-    }
-
-    #[test]
-    fn landlock_plan_fails_closed_when_scan_limit_exceeded() {
-        let root = tempfile::tempdir().unwrap();
-        let anchor = std::fs::canonicalize(root.path()).unwrap();
-        for idx in 0..8 {
-            std::fs::write(anchor.join(format!("file_{idx}.txt")), "ok").unwrap();
-        }
-        let err = plan_landlock_fs_anchored(
-            &anchor,
-            std::slice::from_ref(&anchor),
-            std::slice::from_ref(&anchor),
-            &[],
-            &[],
-            &[],
-            3,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("failing closed"));
-    }
-
-    #[test]
-    fn landlock_plan_scans_external_directory_symlinks_handles_cycles_and_utf8_cargo_names() {
-        let root = tempfile::tempdir().unwrap();
-        let anchor = std::fs::canonicalize(root.path()).unwrap();
-        let home = anchor.join("home").join("alice");
-        let work_repo = home.join("work_repo");
-        let external = anchor.join("external_secrets");
-        let cargo_dir = home.join(".cargo");
-
-        std::fs::create_dir_all(&work_repo).unwrap();
-        std::fs::create_dir_all(&external).unwrap();
-        std::fs::create_dir_all(&cargo_dir).unwrap();
-
-        std::fs::write(external.join(".env"), "EXT_SECRET=1\n").unwrap();
-        std::fs::write(external.join("safe.txt"), "ok\n").unwrap();
-        // Directory symlink escaping the granted root, plus a cycle back to work_repo.
-        symlink(&external, work_repo.join("linked")).unwrap();
-        symlink(&work_repo, external.join("cycle_back")).unwrap();
-        // Unicode filename whose 11th byte lands inside multibyte 'é' must not panic.
-        let unicode_file = cargo_dir.join("0123456789é");
-        std::fs::write(&unicode_file, "harmless\n").unwrap();
-        std::fs::write(cargo_dir.join("credentials.toml"), "secret\n").unwrap();
-
-        let denylist = SandboxSpec::sensitive_read_denylist_for_home(&home);
-        let plan = plan_landlock_fs_anchored(
-            &anchor,
-            std::slice::from_ref(&work_repo),
-            std::slice::from_ref(&work_repo),
-            &[],
-            &denylist,
-            &[],
-            MAX_LAYER2_SCAN_ENTRIES,
-        )
-        .unwrap();
-
-        assert!(plan.write_full.contains(&work_repo));
-        assert!(!plan.read_full.contains(&external));
-        assert!(!plan.read_full.contains(&external.join(".env")));
-        assert!(plan.read_dir_only.contains(&external));
-        assert!(plan.read_full.contains(&external.join("safe.txt")));
-        assert!(plan.read_full.contains(&unicode_file));
-        assert!(!plan.read_full.contains(&cargo_dir.join("credentials.toml")));
-    }
-
-    #[test]
-    fn reified_secret_masks_prune_nested_entries_and_skip_symlinks() {
-        let root = tempfile::tempdir().unwrap();
-        let home = std::fs::canonicalize(root.path()).unwrap();
-        let ssh = home.join(".ssh");
-        let repo = home.join("repo");
-        std::fs::create_dir_all(&ssh).unwrap();
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::write(ssh.join("id_ed25519.pem"), "KEY").unwrap();
-        std::fs::write(repo.join(".env"), "SECRET=1").unwrap();
-        std::fs::write(repo.join(".env.example"), "EXAMPLE=1").unwrap();
-        std::fs::write(repo.join("real_hidden.txt"), "HIDDEN").unwrap();
-        symlink(
-            repo.join("real_hidden.txt"),
-            repo.join("app_credentials.json"),
-        )
-        .unwrap();
-
-        let denylist = SandboxSpec::sensitive_read_denylist_for_home(&home);
-        let masks =
-            collect_reified_secret_masks(std::slice::from_ref(&home), &denylist, &[], &[]).unwrap();
-
-        assert!(masks.contains(&ReifiedSecretMask {
-            path: ssh.clone(),
-            kind: ReifiedSecretMaskKind::Directory,
-        }));
-        // Nested file under masked .ssh dir is pruned so over-mounting never fails.
-        assert!(
-            !masks
-                .iter()
-                .any(|mask| mask.path == ssh.join("id_ed25519.pem"))
-        );
-        assert!(masks.contains(&ReifiedSecretMask {
-            path: repo.join(".env"),
-            kind: ReifiedSecretMaskKind::File,
-        }));
-        assert!(
-            !masks
-                .iter()
-                .any(|mask| mask.path == repo.join(".env.example"))
-        );
-        // Symlink itself is skipped while its real in-mount target IS masked.
-        assert!(
-            !masks
-                .iter()
-                .any(|mask| mask.path == repo.join("app_credentials.json"))
-        );
-        assert!(masks.contains(&ReifiedSecretMask {
-            path: repo.join("real_hidden.txt"),
-            kind: ReifiedSecretMaskKind::File,
-        }));
-    }
-}
+#[path = "landlock_rules_tests.rs"]
+mod tests;

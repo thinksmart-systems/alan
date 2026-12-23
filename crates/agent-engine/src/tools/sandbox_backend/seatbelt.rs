@@ -274,25 +274,60 @@ pub(crate) fn seatbelt_layer2_secret_read_denies(
             .and_then(|name| name.to_str())
             .is_some_and(SandboxSpec::is_layer2_secret_filename);
         if !target_name_is_layer2 {
-            let mut ancestor = secret_file.parent();
-            while let Some(dir) = ancestor {
-                let inside_writable = canonical_writables
-                    .iter()
-                    .any(|writable| dir.starts_with(writable) && dir != writable.as_path());
-                if !inside_writable {
-                    break;
-                }
-                for canonical in read_deny_target_strings(dir) {
-                    if emitted_unlink_locks.insert(canonical.clone()) {
-                        let quoted = sbpl_quote(&canonical);
-                        rules.push_str(&format!("(deny file-write-unlink (literal {quoted}))\n"));
-                    }
-                }
-                ancestor = dir.parent();
-            }
+            emit_ancestor_unlink_locks(
+                secret_file,
+                &canonical_writables,
+                &mut emitted_unlink_locks,
+                &mut rules,
+            );
         }
     }
+    for unscannable in targets
+        .unscannable_dirs
+        .iter()
+        .filter(|path| !is_system_tls_cert_prefix(path))
+    {
+        for canonical in read_deny_target_strings(unscannable) {
+            if !emitted_literals.insert(canonical.clone()) {
+                continue;
+            }
+            let quoted = sbpl_quote(&canonical);
+            rules.push_str(&format!(
+                "(deny file-read* file-write* file-clone file-link (literal {quoted}) (subpath {quoted}))\n"
+            ));
+        }
+        emit_ancestor_unlink_locks(
+            unscannable,
+            &canonical_writables,
+            &mut emitted_unlink_locks,
+            &mut rules,
+        );
+    }
     Ok(rules)
+}
+
+fn emit_ancestor_unlink_locks(
+    path: &Path,
+    canonical_writables: &[PathBuf],
+    emitted_unlink_locks: &mut std::collections::BTreeSet<String>,
+    rules: &mut String,
+) {
+    let mut ancestor = path.parent();
+    while let Some(dir) = ancestor {
+        let inside_writable = canonical_writables
+            .iter()
+            .any(|writable| dir.starts_with(writable) && dir != writable.as_path());
+        if !inside_writable {
+            break;
+        }
+        for canonical in read_deny_target_strings(dir) {
+            if emitted_unlink_locks.insert(canonical.clone()) {
+                let quoted = sbpl_quote(&canonical);
+                rules.push_str(&format!("(deny file-write-unlink (literal {quoted}))\n"));
+            }
+        }
+        ancestor = dir.parent();
+    }
 }
 
 fn is_system_tls_cert_prefix(path: &Path) -> bool {
