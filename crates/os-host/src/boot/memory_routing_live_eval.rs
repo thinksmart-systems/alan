@@ -376,18 +376,24 @@ async fn eval_live_system1_memory_routing() {
         let mut sem_h = 0usize;
         let mut mt_h = 0usize;
 
-        for (cat, exp_paths, bm25_fallback, scored) in &per_case_scores {
+        for (cat, exp_paths, _bm25_fallback, scored) in &per_case_scores {
             let exp: BTreeSet<&str> = exp_paths.iter().map(String::as_str).collect();
-            let chosen: Vec<&str> = match scored {
-                Some(entries) => entries
-                    .iter()
-                    .filter(|(_, s)| *s >= threshold)
-                    .take(4)
-                    .map(|(p, _)| p.as_str())
-                    .collect(),
-                // Match production fail-open behavior: evaluator errors/timeouts fall back to BM25.
-                None => bm25_fallback.iter().map(String::as_str).collect(),
+            let Some(entries) = scored else {
+                // Active mode omits dynamic recall on evaluator failure; do not count failures as
+                // successful negative abstentions (they remain counted in `neg_total` and `errors`).
+                if exp.is_empty() {
+                    neg_total += 1;
+                } else {
+                    expected += exp.len();
+                }
+                continue;
             };
+            let chosen: Vec<&str> = entries
+                .iter()
+                .filter(|(_, s)| *s >= threshold)
+                .take(4)
+                .map(|(p, _)| p.as_str())
+                .collect();
             if exp.is_empty() {
                 neg_total += 1;
                 if chosen.is_empty() {

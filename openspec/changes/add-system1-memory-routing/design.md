@@ -121,20 +121,21 @@ left at the calibrated default (`1_200` ms).
 
 #### Timeout, Cancellation, and Calibration Policy
 
-- **Fail-open on latency/error:** Memory routing is advisory and sits on the
-  turn TTFT path. Enforce a bounded per-turn timeout (`routing_timeout_ms`,
+- **Fail-open without context pollution on latency/error:** Memory routing is advisory
+  and sits on the turn TTFT path. Enforce a bounded per-turn timeout (`routing_timeout_ms`,
   default `1200` ms for native calibrated endpoints and `10000` ms default for
   generation-only sparse routing; explicit overrides are always honored) linked
   to the turn `CancellationToken`. On timeout, transport error, or malformed
-  response, fall back cleanly to the deterministic BM25 bundle without failing
-  or stalling the turn.
+  response, never block or fail the turn: in `active` mode, omit `## Runtime Recall Bundle`
+  (prefer empty over unvetted BM25 noise while keeping static `## Memory Store Bootstrap`
+  intact); in `shadow` mode, keep deterministic BM25 unchanged.
 - **Calibration awareness:** Native calibrated evaluators
   (`CalibrationKind::Calibrated`, e.g. TypeSafe `/v1/systemone`) incur zero
   output tokens and provide calibrated probabilities. Generation-only fallback
   (`CalibrationKind::Uncalibrated`) adds generation latency and output tokens,
   so `active` mode requires either a calibrated evaluator or an explicit
-  `allow_uncalibrated_routing = true` opt-in; otherwise uncalibrated bindings
-  stay diagnostic/shadow-only or fall back to deterministic BM25.
+  `allow_uncalibrated_routing = true` opt-in; otherwise `active` mode omits
+  dynamic recall (`fallback_reason = "uncalibrated_evaluator"`).
 
 #### Stage 3: Tail Injection & Redacted Telemetry
 

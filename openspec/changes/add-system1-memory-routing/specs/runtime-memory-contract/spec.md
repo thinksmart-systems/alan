@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
-### Requirement: System 1 pre-turn memory routing selects bounded candidates with abstention and fail-open fallback
-When System 1 memory routing is enabled, Alan SHALL score a bounded, namespace-scoped candidate pool via `/mnt/llm/system1/decide` in one batch `DecisionRequest` and inject winning excerpts at the turn tail without mutating the static bootstrap prefix. Routing SHALL support abstention and MUST fail open to deterministic recall on timeout, cancellation, or unavailability.
+### Requirement: System 1 pre-turn memory routing selects bounded candidates with abstention and non-blocking fail-open
+When System 1 memory routing is enabled, Alan SHALL score a bounded, namespace-scoped candidate pool via `/mnt/llm/system1/decide` in one batch `DecisionRequest` and inject winning excerpts at the turn tail without mutating the static bootstrap prefix. Routing SHALL support abstention and MUST fail open without blocking the turn on timeout, cancellation, or unavailability, omitting unvetted dynamic recall in `active` mode while preserving baseline recall in `shadow` mode.
 
 #### Scenario: System 1 selects semantically relevant memory missed by lexical match
 - **WHEN** `memory.routing_mode` is `active`, a calibrated `/mnt/llm/system1` evaluator is bound, and the user's request semantically matches a `topics/*.md` or recent `episodic/` file that has zero BM25 overlap
@@ -13,10 +13,10 @@ When System 1 memory routing is enabled, Alan SHALL score a bounded, namespace-s
 - **THEN** Alan injects no `## Runtime Recall Bundle` for that turn
 - **AND** Alan records an abstained `memory_recall_decision` rollout event
 
-#### Scenario: System 1 timeout or unavailability fails open to deterministic recall
-- **WHEN** `/mnt/llm/system1` is unbound, returns an error, returns a malformed decision response, or exceeds `routing_timeout_ms`
+#### Scenario: System 1 timeout or unavailability fails open without injecting unvetted recall
+- **WHEN** `memory.routing_mode` is `active` and `/mnt/llm/system1` is unbound, returns an error, returns a malformed decision response, or exceeds `routing_timeout_ms`
 - **THEN** Alan does not block or fail the turn
-- **AND** Alan falls back to deterministic BM25 pre-turn recall and records the fallback reason in rollout telemetry
+- **AND** Alan omits `## Runtime Recall Bundle` (keeping static `## Memory Store Bootstrap` intact without injecting unvetted BM25 hits) and records the fallback reason in rollout telemetry
 
 #### Scenario: Deterministic short-circuit skips System 1 for non-substantive turns
 - **WHEN** memory is disabled, `routing_mode` is `off`, the submission is a direct `!` command, or the candidate pool is empty
@@ -25,9 +25,9 @@ When System 1 memory routing is enabled, Alan SHALL score a bounded, namespace-s
 ### Requirement: System 1 memory routing enforces calibration, privacy, and authority boundaries
 Alan SHALL restrict System 1 memory routing to candidates already visible in the Process's authorized Memory Store, scrub candidate previews and turn context with `redact_secret_tokens` before calling `/mnt/llm/system1/decide`, and keep memory routing advice strictly non-authoritative. Generation-only (`Uncalibrated`) System 1 bindings SHALL NOT alter active recall selection unless explicitly opted in via configuration.
 
-#### Scenario: Uncalibrated evaluator does not alter active recall by default
+#### Scenario: Uncalibrated evaluator does not inject unvetted recall by default
 - **WHEN** `memory.routing_mode` is `active`, `allow_uncalibrated_routing` is `false`, and `/mnt/llm/system1` resolves to an `Uncalibrated` generation-only evaluator
-- **THEN** Alan falls back to deterministic BM25 recall rather than applying uncalibrated active selection
+- **THEN** Alan omits `## Runtime Recall Bundle` rather than applying uncalibrated active selection or falling back to unvetted BM25 hits
 
 #### Scenario: Redacted shadow evaluation compares System 1 against deterministic recall
 - **WHEN** `memory.routing_mode` is `shadow`
