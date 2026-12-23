@@ -20,7 +20,10 @@ pub mod host_projection;
 #[cfg(any(test, feature = "test-utils"))]
 mod simulated_substrate;
 pub mod substrate;
+mod substrate_linux;
 
+#[cfg(test)]
+mod execution_tests;
 #[cfg(test)]
 mod tests;
 
@@ -459,6 +462,7 @@ impl WorkstationVmManager {
             personal_dir: layout.personal_dir.clone(),
             cache_dir: layout.cache_dir.clone(),
             browser_profile_dir: layout.browser_profile_dir.clone(),
+            rootfs_dir: layout.rootfs_dir.clone(),
             projection_ap_socket: projection.as_ref().map(|p| p.socket_path().to_path_buf()),
             projection_mount_point: projection.as_ref().map(|p| p.mount_point().to_string()),
             cpus: config.cpus,
@@ -492,8 +496,8 @@ impl WorkstationVmManager {
             endpoint_paths,
             ws_state_store,
             &config.name,
-            handle.backend,
-            &handle.vm_id,
+            self.substrate.clone(),
+            handle.clone(),
             &layout.personal_dir,
             projection.as_ref(),
             boot_override,
@@ -724,8 +728,9 @@ impl RunningWorkstationVm {
         self.manager.substrate.exec(handle, command).await
     }
 
-    /// Quiesce both `/mnt/personal` `aP` writes and the guest VM, then take an atomic CoW
-    /// snapshot of the private persistent disk volume.
+    /// Drain `/mnt/personal` `aP` writes and VM `bash` tool execution, flush and suspend the
+    /// guest VM for the entire clone window, take an atomic CoW snapshot of `disk/`, and always
+    /// resume the guest afterward (including on snapshot errors).
     pub async fn snapshot(
         &self,
         snapshot_id: &str,
@@ -740,12 +745,29 @@ impl RunningWorkstationVm {
             .ap_endpoint
             .as_ref()
             .context("workstation aP endpoint is not running")?;
-        // Drain all active `/mnt/personal` aP writes and block new mutations while cloning.
+        // Drain all active `/mnt/personal` aP writes and VM tool commands while cloning.
         let _personal_quiesce_guard = ap_endpoint.quiesce_personal().await;
-        self.manager.substrate.quiesce(handle).await?;
-        let record = self.layout.create_snapshot(snapshot_id, note)?;
-        update_last_snapshot(&self.layout.root, Some(record.id.clone()))?;
-        Ok(record)
+        // Flush and suspend guest execution so background writers cannot mutate `disk/` mid-clone.
+        self.manager.substrate.suspend_for_snapshot(handle).await?;
+        let snapshot_res = self
+            .layout
+            .create_snapshot(snapshot_id, note)
+            .and_then(|record| {
+                update_last_snapshot(&self.layout.root, Some(record.id.clone()))?;
+                Ok(record)
+            });
+        // Always resume the suspended guest before releasing the quiesce guard, even on errors.
+        let resume_res = self.manager.substrate.resume_after_snapshot(handle).await;
+        match (snapshot_res, resume_res) {
+            (Ok(record), Ok(())) => Ok(record),
+            (Err(snap_err), Ok(())) => Err(snap_err),
+            (Ok(_), Err(resume_err)) => {
+                Err(resume_err.context("snapshot created, but resuming suspended VM failed"))
+            }
+            (Err(snap_err), Err(resume_err)) => Err(snap_err.context(format!(
+                "additionally failed to resume suspended VM after snapshot error: {resume_err}"
+            ))),
+        }
     }
 
     /// Cleanly stop the VM, atomically roll back the private disk to `snapshot_id`, and reboot

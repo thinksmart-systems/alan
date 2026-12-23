@@ -35,6 +35,7 @@ const DISK_DATA_DIR: &str = "data";
 const PERSONAL_SUBDIR: &str = "personal";
 const CACHE_SUBDIR: &str = "cache";
 const BROWSER_PROFILE_SUBDIR: &str = "browser-profile";
+const ROOTFS_SUBDIR: &str = "rootfs";
 const SNAPSHOTS_DIR: &str = "snapshots";
 const SNAPSHOT_META_FILE: &str = "snapshot.json";
 const STAGING_DIR: &str = "staging";
@@ -102,6 +103,9 @@ pub struct WorkstationDiskLayout {
     pub personal_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub browser_profile_dir: PathBuf,
+    /// Persistent Linux KVM guest rootfs (`disk/data/rootfs/`), preserved across reboots and
+    /// captured/restored atomically by snapshots and rollbacks.
+    pub rootfs_dir: PathBuf,
     pub snapshots_dir: PathBuf,
     pub staging_dir: PathBuf,
     pub lock_path: PathBuf,
@@ -118,6 +122,7 @@ impl WorkstationDiskLayout {
             personal_dir: data_dir.join(PERSONAL_SUBDIR),
             cache_dir: data_dir.join(CACHE_SUBDIR),
             browser_profile_dir: data_dir.join(BROWSER_PROFILE_SUBDIR),
+            rootfs_dir: data_dir.join(ROOTFS_SUBDIR),
             snapshots_dir: workstation_root.join(SNAPSHOTS_DIR),
             staging_dir: workstation_root.join(STAGING_DIR),
             lock_path: workstation_root.join(LOCK_FILE),
@@ -159,6 +164,7 @@ impl WorkstationDiskLayout {
             ensure_private_dir(&self.personal_dir)?;
             ensure_private_dir(&self.cache_dir)?;
             ensure_private_dir(&self.browser_profile_dir)?;
+            ensure_private_dir(&self.rootfs_dir)?;
             if !self.image_path.exists() {
                 create_sparse_image(&self.image_path, disk_size_bytes)?;
             } else {
@@ -437,6 +443,7 @@ fn initialize_fresh_disk_tree(disk_dir: &Path, disk_size_bytes: u64) -> Result<(
     ensure_private_dir(&data_dir.join(PERSONAL_SUBDIR))?;
     ensure_private_dir(&data_dir.join(CACHE_SUBDIR))?;
     ensure_private_dir(&data_dir.join(BROWSER_PROFILE_SUBDIR))?;
+    ensure_private_dir(&data_dir.join(ROOTFS_SUBDIR))?;
     create_sparse_image(&image_dir.join(DISK_IMAGE_FILE), disk_size_bytes)?;
     Ok(())
 }

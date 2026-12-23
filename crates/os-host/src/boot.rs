@@ -404,6 +404,21 @@ impl HostBootConfig {
         self
     }
 
+    /// Replace a builtin Tool implementation and its catalog factory for this Host and all
+    /// child Processes spawned under it (e.g. routing `bash` into a Local VM Workstation).
+    pub(crate) fn with_tool_override<T>(mut self, tool: T) -> Self
+    where
+        T: alan_agent_engine::tools::Tool + Clone + 'static,
+    {
+        let name = tool.name().to_string();
+        let factory_tool = tool.clone();
+        self.service_manager.tools.register(tool);
+        self.service_manager
+            .tools
+            .register_tool_factory(&name, move || Box::new(factory_tool.clone()));
+        self
+    }
+
     /// Explicit test-only inputs. Product callers never select this implicitly.
     pub fn ephemeral(
         process: AgentProcessConfig,

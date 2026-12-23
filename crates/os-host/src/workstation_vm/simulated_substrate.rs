@@ -1,10 +1,11 @@
 //! Deterministic, hermetic VM substrate compiled ONLY under `test` / `feature = "test-utils"`.
 //!
-//! Operates strictly on the Workstation's managed private disk image and personal directory
-//! (zero ambient `$HOME` access) while exercising the real dual-volume lifecycle, real
-//! `AlanOsHost` `aP` attachment endpoint, and real `aP` host-projection socket boundary.
+//! Operates strictly on the Workstation's managed private disk image, persistent rootfs, and
+//! personal directory (zero ambient `$HOME` access) while exercising the real dual-volume
+//! lifecycle, real `AlanOsHost` `aP` attachment endpoint, VM-routed `bash` execution,
+//! suspend/resume snapshot quiescing, and real `aP` host-projection socket boundary.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -15,10 +16,19 @@ use super::substrate::{
     VmBackendKind, VmBackendProbe, VmExecOutput, VmInstanceHandle, VmLaunchSpec, VmSubstrate,
 };
 
+#[derive(Debug, Default)]
+struct SimulatedState {
+    running: HashMap<String, VmLaunchSpec>,
+    suspended: HashSet<String>,
+    recorded_commands: Vec<String>,
+    suspend_count: usize,
+    resume_count: usize,
+}
+
 /// Deterministic in-process VM substrate harness for CI and unit/integration tests.
 #[derive(Clone, Debug, Default)]
 pub struct SimulatedVmSubstrate {
-    running: Arc<Mutex<HashMap<String, VmLaunchSpec>>>,
+    state: Arc<Mutex<SimulatedState>>,
 }
 
 impl SimulatedVmSubstrate {
@@ -29,7 +39,35 @@ impl SimulatedVmSubstrate {
 
     /// Number of currently active simulated VMs (used by drop/cleanup regression tests).
     pub fn active_count(&self) -> usize {
-        self.running.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .running
+            .len()
+    }
+
+    /// Snapshot of all commands routed through `SimulatedVmSubstrate::exec`.
+    pub fn recorded_commands(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .recorded_commands
+            .clone()
+    }
+
+    /// Count of `(suspend_for_snapshot, resume_after_snapshot)` calls observed.
+    pub fn suspend_resume_counts(&self) -> (usize, usize) {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.suspend_count, guard.resume_count)
+    }
+
+    /// Whether `vm_id` is currently suspended for an online snapshot.
+    pub fn is_suspended(&self, vm_id: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .suspended
+            .contains(vm_id)
     }
 }
 
@@ -45,13 +83,14 @@ impl VmSubstrate for SimulatedVmSubstrate {
 
     async fn start(&self, spec: &VmLaunchSpec) -> Result<VmInstanceHandle> {
         ensure!(
-            spec.personal_dir.is_dir() && spec.disk_image_path.is_file(),
-            "simulated VM requires provisioned private disk and personal dir"
+            spec.personal_dir.is_dir()
+                && spec.rootfs_dir.is_dir()
+                && spec.disk_image_path.is_file(),
+            "simulated VM requires provisioned private disk, rootfs, and personal dir"
         );
-        self.running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(spec.vm_id.clone(), spec.clone());
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.suspended.remove(&spec.vm_id);
+        guard.running.insert(spec.vm_id.clone(), spec.clone());
         Ok(VmInstanceHandle {
             backend: VmBackendKind::Simulated,
             vm_id: spec.vm_id.clone(),
@@ -61,15 +100,24 @@ impl VmSubstrate for SimulatedVmSubstrate {
     }
 
     async fn exec(&self, handle: &VmInstanceHandle, command: &str) -> Result<VmExecOutput> {
-        let spec = self
-            .running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&handle.vm_id)
-            .cloned()
-            .with_context(|| format!("simulated VM `{}` is not running", handle.vm_id))?;
+        let spec = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            ensure!(
+                !guard.suspended.contains(&handle.vm_id),
+                "simulated VM `{}` is suspended for snapshot",
+                handle.vm_id
+            );
+            let spec = guard
+                .running
+                .get(&handle.vm_id)
+                .cloned()
+                .with_context(|| format!("simulated VM `{}` is not running", handle.vm_id))?;
+            guard.recorded_commands.push(command.to_string());
+            spec
+        };
 
         let personal = &spec.personal_dir;
+        let rootfs = &spec.rootfs_dir;
         let trimmed = command.trim();
         if let Some(rest) = trimmed.strip_prefix("write ") {
             let (rel, content) = rest
@@ -92,6 +140,44 @@ impl VmSubstrate for SimulatedVmSubstrate {
             return Ok(VmExecOutput {
                 exit_code: 0,
                 stdout: data,
+                stderr: String::new(),
+            });
+        }
+        if let Some(rest) = trimmed.strip_prefix("write-rootfs ") {
+            let (rel, content) = rest
+                .split_once(' ')
+                .context("simulated `write-rootfs <rel> <content>` requires path and content")?;
+            let target = safe_relative_target(rootfs, rel)?;
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&target, content.as_bytes())?;
+            return Ok(VmExecOutput {
+                exit_code: 0,
+                stdout: format!("wrote rootfs {rel}\n"),
+                stderr: String::new(),
+            });
+        }
+        if let Some(rel) = trimmed.strip_prefix("read-rootfs ") {
+            let target = safe_relative_target(rootfs, rel.trim())?;
+            let data = std::fs::read_to_string(&target)?;
+            return Ok(VmExecOutput {
+                exit_code: 0,
+                stdout: data,
+                stderr: String::new(),
+            });
+        }
+        if let Some(text) = trimmed.strip_prefix("echo ") {
+            return Ok(VmExecOutput {
+                exit_code: 0,
+                stdout: format!("{text}\n"),
+                stderr: String::new(),
+            });
+        }
+        if trimmed == "pwd" {
+            return Ok(VmExecOutput {
+                exit_code: 0,
+                stdout: "/personal\n".to_string(),
                 stderr: String::new(),
             });
         }
@@ -135,36 +221,51 @@ impl VmSubstrate for SimulatedVmSubstrate {
         bail!("unsupported simulated VM command `{trimmed}`")
     }
 
-    async fn quiesce(&self, handle: &VmInstanceHandle) -> Result<()> {
-        let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+    async fn suspend_for_snapshot(&self, handle: &VmInstanceHandle) -> Result<()> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(
-            running.contains_key(&handle.vm_id),
+            guard.running.contains_key(&handle.vm_id),
             "simulated VM `{}` is not running",
             handle.vm_id
         );
+        ensure!(
+            guard.suspended.insert(handle.vm_id.clone()),
+            "simulated VM `{}` is already suspended",
+            handle.vm_id
+        );
+        guard.suspend_count += 1;
+        Ok(())
+    }
+
+    async fn resume_after_snapshot(&self, handle: &VmInstanceHandle) -> Result<()> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        ensure!(
+            guard.running.contains_key(&handle.vm_id),
+            "simulated VM `{}` is not running",
+            handle.vm_id
+        );
+        guard.suspended.remove(&handle.vm_id);
+        guard.resume_count += 1;
         Ok(())
     }
 
     async fn stop(&self, handle: &VmInstanceHandle) -> Result<()> {
-        self.running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&handle.vm_id);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.suspended.remove(&handle.vm_id);
+        guard.running.remove(&handle.vm_id);
         Ok(())
     }
 
     fn stop_sync_on_drop(&self, handle: &VmInstanceHandle) {
-        self.running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&handle.vm_id);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.suspended.remove(&handle.vm_id);
+        guard.running.remove(&handle.vm_id);
     }
 
     async fn delete(&self, vm_id: &str) -> Result<()> {
-        self.running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(vm_id);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.suspended.remove(vm_id);
+        guard.running.remove(vm_id);
         Ok(())
     }
 }
@@ -177,7 +278,7 @@ fn safe_relative_target(root: &Path, rel: &str) -> Result<PathBuf> {
             && rel_path
                 .components()
                 .all(|c| matches!(c, std::path::Component::Normal(_))),
-        "simulated VM path must be a safe relative path inside /personal: `{rel}`"
+        "simulated VM path must be a safe relative path: `{rel}`"
     );
     Ok(root.join(rel_path))
 }
