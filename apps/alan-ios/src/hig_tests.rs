@@ -203,4 +203,32 @@ async fn ota_update_controller_detects_newer_version_and_opens_itms_services_url
             .unwrap_or_default()
             .contains("9.9.9")
     );
+
+    // begin_update_check publishes Checking immediately and deduplicates repeated taps.
+    let first_url = controller.begin_update_check();
+    assert_eq!(first_url.as_deref(), Some(DEFAULT_OTA_MANIFEST_URL));
+    assert_eq!(controller.update_status(), &UpdateStatus::Checking);
+    assert!(controller.begin_update_check().is_none());
+
+    // Installed bundle version override (--version packaging) prevents re-offering same/older bundle.
+    let mut packaged = AlanIosController::new(
+        Arc::clone(&platform) as Arc<dyn crate::platform_ios::PlatformIos>,
+        Arc::new(NoopConnector),
+        "Morris iPhone Air",
+        None,
+    )
+    .with_ota_manifest_url(DEFAULT_OTA_MANIFEST_URL)
+    .with_installed_version("0.2.0");
+    let manifest_020 = OtaManifest {
+        bundle_identifier: crate::APP_ID.to_string(),
+        bundle_version: "0.2.0".to_string(),
+        title: "Alan".to_string(),
+        ipa_url: "https://officelab.stonecat-goldeye.ts.net/alan-ios/alan-ios.ipa".to_string(),
+    };
+    assert_eq!(
+        packaged.apply_ota_manifest(&manifest_020).unwrap(),
+        UpdateStatus::UpToDate {
+            current_version: "0.2.0".to_string(),
+        }
+    );
 }

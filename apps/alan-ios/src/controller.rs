@@ -14,8 +14,8 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::ap_model::{CaptureTarget, MobileApClient, MobileSnapshot, YieldCard};
 use crate::ota_update::{
-    CURRENT_APP_VERSION, OtaManifest, UpdateStatus, build_itms_services_url,
-    configured_manifest_url, fetch_manifest, is_newer_version,
+    OtaManifest, UpdateStatus, build_itms_services_url, configured_manifest_url, fetch_manifest,
+    installed_app_version, is_newer_version,
 };
 use crate::platform_ios::{
     AppLifecycleEvent, BiometricDecision, BiometricPrompt, PlatformIos, WakeDeepLink,
@@ -65,6 +65,7 @@ pub enum UiAction {
     Lifecycle(AppLifecycleEvent),
     WakeNotification(String),
     CheckForUpdate,
+    UpdateCheckCompleted(std::result::Result<OtaManifest, String>),
     InstallUpdate,
 }
 
@@ -105,6 +106,7 @@ pub struct AlanIosController {
     capture_draft: String,
     selected_capture_agent: Option<String>,
     last_status: Option<String>,
+    installed_version: String,
     ota_manifest_url: String,
     update_status: UpdateStatus,
 }
@@ -135,6 +137,7 @@ impl AlanIosController {
             capture_draft: String::new(),
             selected_capture_agent: None,
             last_status: None,
+            installed_version: installed_app_version(),
             ota_manifest_url: configured_manifest_url(),
             update_status: UpdateStatus::Idle,
         }
@@ -143,6 +146,12 @@ impl AlanIosController {
     /// Override the OTA `manifest.plist` URL (useful for custom hosts and tests).
     pub fn with_ota_manifest_url(mut self, manifest_url: impl Into<String>) -> Self {
         self.ota_manifest_url = manifest_url.into();
+        self
+    }
+
+    /// Override the installed bundle version used for OTA comparisons (useful for tests).
+    pub fn with_installed_version(mut self, version: impl Into<String>) -> Self {
+        self.installed_version = version.into();
         self
     }
 
@@ -562,22 +571,49 @@ impl AlanIosController {
         Ok(sub_id)
     }
 
-    /// Evaluate a parsed OTA manifest against [`CURRENT_APP_VERSION`] and update controller state.
+    /// Transition into [`UpdateStatus::Checking`] and return the manifest URL to fetch,
+    /// or `None` if an update check is already in flight (deduplicating repeated taps).
+    pub fn begin_update_check(&mut self) -> Option<String> {
+        if self.update_status == UpdateStatus::Checking {
+            return None;
+        }
+        self.update_status = UpdateStatus::Checking;
+        self.last_status = Some("Checking for updates…".to_string());
+        Some(self.ota_manifest_url.clone())
+    }
+
+    /// Apply the result of an asynchronous OTA manifest fetch.
+    pub fn finish_update_check(
+        &mut self,
+        outcome: std::result::Result<OtaManifest, String>,
+    ) -> Result<UpdateStatus> {
+        match outcome {
+            Ok(manifest) => self.apply_ota_manifest(&manifest),
+            Err(err) => {
+                let message = format!("Update check failed: {err}");
+                self.update_status = UpdateStatus::Error(message.clone());
+                self.last_status = Some(message);
+                Err(anyhow!(err))
+            }
+        }
+    }
+
+    /// Evaluate a parsed OTA manifest against the installed bundle version and update controller state.
     pub fn apply_ota_manifest(&mut self, manifest: &OtaManifest) -> Result<UpdateStatus> {
-        let next = if is_newer_version(CURRENT_APP_VERSION, &manifest.bundle_version) {
+        let next = if is_newer_version(&self.installed_version, &manifest.bundle_version) {
             let install_url = build_itms_services_url(&self.ota_manifest_url)?;
             self.last_status = Some(format!(
                 "Update available: v{} (current v{})",
-                manifest.bundle_version, CURRENT_APP_VERSION
+                manifest.bundle_version, self.installed_version
             ));
             UpdateStatus::Available {
                 latest_version: manifest.bundle_version.clone(),
                 install_url,
             }
         } else {
-            self.last_status = Some(format!("Alan is up to date (v{CURRENT_APP_VERSION})"));
+            self.last_status = Some(format!("Alan is up to date (v{})", self.installed_version));
             UpdateStatus::UpToDate {
-                current_version: CURRENT_APP_VERSION.to_string(),
+                current_version: self.installed_version.clone(),
             }
         };
         self.update_status = next.clone();
@@ -586,16 +622,11 @@ impl AlanIosController {
 
     /// Fetch the configured OTA `manifest.plist` and check whether a newer build is available.
     pub async fn check_for_update(&mut self) -> Result<UpdateStatus> {
-        self.update_status = UpdateStatus::Checking;
-        match fetch_manifest(&self.ota_manifest_url).await {
-            Ok(manifest) => self.apply_ota_manifest(&manifest),
-            Err(err) => {
-                let message = format!("Update check failed: {err}");
-                self.update_status = UpdateStatus::Error(message.clone());
-                self.last_status = Some(message);
-                Err(err)
-            }
-        }
+        let Some(url) = self.begin_update_check() else {
+            return Ok(self.update_status.clone());
+        };
+        let outcome = fetch_manifest(&url).await.map_err(|err| err.to_string());
+        self.finish_update_check(outcome)
     }
 
     /// Trigger the native iOS `itms-services://` overwrite-install prompt for an available update.
@@ -757,6 +788,9 @@ impl AlanIosController {
                 self.handle_wake_notification(&raw_json).await.map(|_| ())
             }
             UiAction::CheckForUpdate => self.check_for_update().await.map(|_| ()),
+            UiAction::UpdateCheckCompleted(outcome) => {
+                self.finish_update_check(outcome).map(|_| ())
+            }
             UiAction::InstallUpdate => self.install_available_update().map(|_| ()),
         };
         if let Err(err) = result {

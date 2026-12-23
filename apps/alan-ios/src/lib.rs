@@ -20,10 +20,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use nsh_core::prelude::*;
 
 use crate::controller::{AlanIosController, MobileTab, UiAction};
-use crate::platform_ios::{
-    AppLifecycleEvent, PlatformIos, default_device_key_path, default_paired_host_path,
-    load_or_create_persisted_device_key,
-};
+use crate::platform_ios::{AppLifecycleEvent, PlatformIos, default_paired_host_path};
+#[cfg(not(target_os = "ios"))]
+use crate::platform_ios::{default_device_key_path, load_or_create_persisted_device_key};
 use crate::remote_client::IrohApConnector;
 use crate::views::{
     ActionCallback, MobileUiState, capture_view, effective_safe_area_insets, status_header,
@@ -153,6 +152,7 @@ pub fn spawn_controller_bridge(
     on_state: Arc<dyn Fn(MobileUiState) + Send + Sync>,
 ) -> ActionCallback {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiAction>();
+    let loop_tx = tx.clone();
     on_state(controller.ui_state());
 
     let _ = std::thread::Builder::new()
@@ -176,6 +176,19 @@ pub fn spawn_controller_bridge(
                             let Some(action) = maybe_action else {
                                 break;
                             };
+                            if matches!(action, UiAction::CheckForUpdate) {
+                                if let Some(url) = controller.begin_update_check() {
+                                    on_state(controller.ui_state());
+                                    let done_tx = loop_tx.clone();
+                                    tokio::spawn(async move {
+                                        let outcome = crate::ota_update::fetch_manifest(&url)
+                                            .await
+                                            .map_err(|err| err.to_string());
+                                        let _ = done_tx.send(UiAction::UpdateCheckCompleted(outcome));
+                                    });
+                                }
+                                continue;
+                            }
                             let next_state = controller.handle_action(action).await;
                             on_state(next_state);
                         }

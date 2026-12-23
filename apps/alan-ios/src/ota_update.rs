@@ -17,8 +17,60 @@ pub const DEFAULT_OTA_MANIFEST_URL: &str =
 /// Environment variable overriding [`DEFAULT_OTA_MANIFEST_URL`].
 pub const OTA_MANIFEST_URL_ENV: &str = "ALAN_IOS_OTA_MANIFEST_URL";
 
-/// Running app version compiled into this binary.
+/// Running app version compiled into this binary (fallback when no iOS Info.plist bundle exists).
 pub const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Return the installed app version: on iOS reads `CFBundleVersion` (or `CFBundleShortVersionString`)
+/// from `NSBundle.mainBundle.infoDictionary` so `--version` packaging overrides are respected,
+/// falling back to [`CURRENT_APP_VERSION`] on non-iOS hosts or when absent.
+pub fn installed_app_version() -> String {
+    #[cfg(target_os = "ios")]
+    {
+        if let Some(ver) = read_ios_bundle_version() {
+            return ver;
+        }
+    }
+    CURRENT_APP_VERSION.to_string()
+}
+
+#[cfg(target_os = "ios")]
+fn read_ios_bundle_version() -> Option<String> {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2_foundation::NSString;
+
+    let bundle_cls = AnyClass::get(c"NSBundle")?;
+    // SAFETY: `NSBundle.mainBundle` and `infoDictionary` are standard Foundation APIs.
+    let info: *mut AnyObject = unsafe {
+        let main_bundle: *mut AnyObject = msg_send![bundle_cls, mainBundle];
+        if main_bundle.is_null() {
+            return None;
+        }
+        msg_send![main_bundle, infoDictionary]
+    };
+    if info.is_null() {
+        return None;
+    }
+    for key in ["CFBundleVersion", "CFBundleShortVersionString"] {
+        let ns_key = NSString::from_str(key);
+        // SAFETY: `info` is a non-null NSDictionary; `objectForKey:` returns nullable NSString/NSObject.
+        let val: *mut AnyObject = unsafe { msg_send![info, objectForKey: &*ns_key] };
+        if val.is_null() {
+            continue;
+        }
+        // SAFETY: `UTF8String` on an NSString value in Info.plist returns a NUL-terminated UTF-8 C string.
+        let cstr_ptr: *const std::ffi::c_char = unsafe { msg_send![val, UTF8String] };
+        if !cstr_ptr.is_null()
+            && let Ok(raw) = unsafe { std::ffi::CStr::from_ptr(cstr_ptr) }.to_str()
+        {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
 
 /// Parsed fields from an Apple OTA `manifest.plist`.
 #[derive(Clone, Debug, PartialEq, Eq)]
