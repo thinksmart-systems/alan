@@ -243,19 +243,14 @@ impl PeerMountManager {
         let trimmed = selector.trim();
         let removed = self.resolve_store()?.remove_peer(trimmed)?;
         let removed_peer_id = removed.as_ref().map(|r| r.peer_id.clone());
-        let removed_label = removed.as_ref().map(|r| r.device_label.as_str());
+        let match_peer_id = removed_peer_id.as_deref().unwrap_or(trimmed);
         let entries: Vec<ActivePeerMount> = {
             let mut guard = self.state.lock().await;
             guard.revocation_gen = guard.revocation_gen.saturating_add(1);
             let keys: Vec<_> = guard
                 .mounts
                 .iter()
-                .filter(|(_, entry)| {
-                    entry.record.peer_id == trimmed
-                        || entry.record.device_label == trimmed
-                        || removed_peer_id.as_deref() == Some(entry.record.peer_id.as_str())
-                        || removed_label == Some(entry.record.device_label.as_str())
-                })
+                .filter(|(_, entry)| entry.record.peer_id == match_peer_id)
                 .map(|(k, _)| k.clone())
                 .collect();
             let entries: Vec<_> = keys
