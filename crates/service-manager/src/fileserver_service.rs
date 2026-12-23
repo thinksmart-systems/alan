@@ -734,19 +734,26 @@ fn prepare_confined_command(
         FileserverTransportSpec::Stdio { args, env, .. } => (args.as_slice(), Some(env)),
         FileserverTransportSpec::UnixSocket { .. } => (&[][..], None),
     };
-    // Installed package content lives under macOS `~/Library/Application Support/Alan/System Store/packages/`.
-    // Re-allow reading only this package's own read-only tree while keeping surrounding `~/Library` denied.
-    let package_roots: Vec<PathBuf> = spec
+    // Installed package content lives under macOS `~/Library/Application Support/Alan/System Store/packages/`,
+    // and isolated browser storage lives under `~/Library/Application Support/Alan/System Store/browser/`.
+    // Re-allow reading only those explicitly Host-mounted trees while keeping surrounding `~/Library`
+    // (including primary browsers and Keychains) and `Alan/Host Store` denied.
+    let staged_roots: Vec<PathBuf> = spec
         .host_mounts
         .iter()
-        .filter(|mount| mount.namespace_path == Path::new("/lib/pkg"))
+        .filter(|mount| {
+            matches!(
+                mount.namespace_path.to_str(),
+                Some("/lib/pkg" | "/host/browser-profile" | "/host/browser-downloads")
+            )
+        })
         .map(|mount| mount.host_path.clone())
         .collect();
     let is_unix_socket = socket_path.is_some();
     let needs_local_unix = is_unix_socket || grant.allow_local_unix_sockets;
     let sandbox = Sandbox::from_spec(spec.clone())
         .with_trust_posture(grant.trust_posture)
-        .with_staged_workspace_roots(package_roots);
+        .with_staged_workspace_roots(staged_roots);
     let mut command = if needs_local_unix && !allow_network {
         sandbox.build_confined_unix_socket_program_command(executable, args, runtime_dir)?
     } else {

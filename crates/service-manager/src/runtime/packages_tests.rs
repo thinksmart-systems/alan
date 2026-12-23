@@ -215,3 +215,94 @@ fn seed_preinstalled_packages_preserves_operator_installed_github_fileserver() {
     let record = service.resolve(GITHUB_FILESERVER_PACKAGE_ID).unwrap();
     assert_eq!(record.kind, PackageKind::Installed);
 }
+
+#[test]
+fn prepare_fileserver_launch_grant_isolates_browser_profile_and_requires_browser_identity() {
+    let granted = prepare_fileserver_launch_grant(
+        "browser-fileserver",
+        "browser",
+        FileserverMountAccess::ReadWrite,
+        true,
+        TrustPosture::Governed,
+        None,
+        None,
+    );
+    let profile_env = granted
+        .runtime_env
+        .get("ALAN_BROWSERFS_PROFILE_DIR")
+        .expect("browser-fileserver must set ALAN_BROWSERFS_PROFILE_DIR");
+    let downloads_env = granted
+        .runtime_env
+        .get("ALAN_BROWSERFS_DOWNLOADS_DIR")
+        .expect("browser-fileserver must set ALAN_BROWSERFS_DOWNLOADS_DIR");
+    assert!(
+        crate::browserfs::validate_isolated_profile_dir(Path::new(profile_env)).is_ok(),
+        "resolved browser profile dir must pass isolation guard: {profile_env}"
+    );
+    assert!(
+        crate::browserfs::validate_isolated_profile_dir(Path::new(downloads_env)).is_ok(),
+        "resolved browser downloads dir must pass isolation guard: {downloads_env}"
+    );
+    assert!(
+        granted.host_mounts.iter().any(|mount| {
+            mount.namespace_path == Path::new("/host/browser-profile")
+                && mount.access == ReifiedMountAccess::ReadWrite
+                && mount.host_path.is_dir()
+        }),
+        "expected existing ReadWrite /host/browser-profile mount in {:?}",
+        granted.host_mounts
+    );
+    assert!(
+        granted.host_mounts.iter().any(|mount| {
+            mount.namespace_path == Path::new("/host/browser-downloads")
+                && mount.access == ReifiedMountAccess::ReadWrite
+                && mount.host_path.is_dir()
+        }),
+        "expected existing ReadWrite /host/browser-downloads mount in {:?}",
+        granted.host_mounts
+    );
+
+    // Fresh installation with nonexistent nested default storage dirs MUST create both
+    // directories on the Host before confinement so Landlock/Seatbelt mount existing RW roots.
+    let fresh_home = tempfile::tempdir().unwrap();
+    let (fresh_profile, fresh_downloads) = crate::browserfs::cdp_ws::prepare_browser_storage_dirs(
+        None,
+        None,
+        Some(fresh_home.path()),
+        None,
+    )
+    .unwrap();
+    assert!(fresh_profile.is_dir(), "profile dir must be pre-created");
+    assert!(
+        fresh_downloads.is_dir(),
+        "downloads dir must be pre-created"
+    );
+
+    for (pkg, svc) in [
+        ("third-party-pack", "browser"),
+        ("browser-fileserver", "other"),
+    ] {
+        let denied = prepare_fileserver_launch_grant(
+            pkg,
+            svc,
+            FileserverMountAccess::ReadWrite,
+            true,
+            TrustPosture::Governed,
+            None,
+            None,
+        );
+        assert!(
+            !denied
+                .runtime_env
+                .contains_key("ALAN_BROWSERFS_PROFILE_DIR"),
+            "unexpected ALAN_BROWSERFS_PROFILE_DIR for ({pkg}, {svc})"
+        );
+        assert!(
+            !denied
+                .host_mounts
+                .iter()
+                .any(|m| m.namespace_path == Path::new("/host/browser-profile")),
+            "unexpected /host/browser-profile mount for ({pkg}, {svc})"
+        );
+    }
+}

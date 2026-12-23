@@ -5,9 +5,9 @@
 - [ ] 1.4 Add integration tests covering snapshot/rollback isolation, Secret Guard enforcement across the VM boundary, and reviewed patch promotion.
 
 ## 2. `/mnt/browser` FileServer (`browser-fileserver`)
-- [ ] 2.1 Implement the isolated persistent Chromium CDP-to-`aP` FileServer (`/srv/browser` -> `/mnt/browser`) exporting `status`, commit-on-clunk `ctl`, `tabs/<id>/{meta.json,url,snapshot.txt,screenshot.png,act,events}`, and `downloads/`.
+- [x] 2.1 Implement the isolated persistent Chromium CDP-to-`aP` FileServer (`/srv/browser` -> `/mnt/browser`) exporting `status`, commit-on-clunk `ctl`, `tabs/<id>/{meta.json,url,snapshot.txt,screenshot.png,act,events}`, and `downloads/`.
 - [ ] 2.2 Implement live human takeover Yield and viewport display in `Alan.app` for login, MFA, CAPTCHA, and payment steps without persisting credentials in Tape or rollout evidence.
-- [ ] 2.3 Implement the opt-in, per-domain/per-tab scoped primary browser bridge (protocol/extension relay only, zero `~/Library` cookie-file reads) with a persistent visible active indicator.
+- [x] 2.3 Implement the opt-in, per-domain/per-tab scoped primary browser bridge (protocol/extension relay only, zero `~/Library` cookie-file reads) with a persistent visible active indicator.
 - [ ] 2.4 Wire `/mnt/browser` reads into the Phase A `context_tainted` egress gate and enforce human Yield confirmation on high-impact form submissions, posts, and bridged-tab mutations.
 - [ ] 2.5 Add automated tests verifying isolated-profile operation, takeover Yield flow, default-off primary bridge scoping, and taint-gated submission blocking.
 

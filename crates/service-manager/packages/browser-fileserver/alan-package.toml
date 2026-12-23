@@ -1,0 +1,19 @@
+schema_version = 1
+kind = "fileserver"
+version = "0.1.0"
+description = "Workstation isolated persistent Chromium aP file-server package projecting /mnt/browser with human takeover and opt-in scoped primary browser bridge."
+
+[fileserver]
+id = "browser"
+description = "Mounts Workstation browser at /mnt/browser: isolated persistent Chromium profile, structured DOM/accessibility snapshots, live human takeover Yield for login/MFA/CAPTCHA/payment, and default-off scoped primary browser bridge."
+entrypoint = "bin/browserfs"
+allow_network = true
+network_domains = []
+timeout_secs = 30
+max_message_bytes = 1048576
+
+[fileserver.transport]
+type = "stdio"
+command = "bin/browserfs"
+args = []
+env = {}

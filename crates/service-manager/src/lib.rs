@@ -8,6 +8,7 @@
 mod agent_runtime;
 mod agent_work;
 mod boot_unit;
+pub mod browserfs;
 pub mod catalog;
 mod connection;
 mod connection_profile;
