@@ -616,6 +616,43 @@ pub fn prepare_fileserver_launch_grant(
         }
     }
 
+    if service_id == "desktop" && package_id == "desktop-fileserver" {
+        if let Some(allow_apps) = std::env::var("ALAN_DESKTOPFS_ALLOW_APPS")
+            .ok()
+            .filter(|val| !val.trim().is_empty() && !val.contains(['\0', '\n', '\r']))
+        {
+            runtime_env.insert("ALAN_DESKTOPFS_ALLOW_APPS".to_string(), allow_apps);
+        }
+        if let Some(raw_dirs) = std::env::var("ALAN_DESKTOPFS_NSH_DISCOVERY_DIRS")
+            .ok()
+            .filter(|val| !val.trim().is_empty() && !val.contains(['\0', '\n', '\r']))
+        {
+            let mut canonical_dirs = Vec::new();
+            for (idx, raw) in std::env::split_paths(&raw_dirs).enumerate() {
+                if raw.is_dir() {
+                    let canonical = canonical_or_owned(&raw);
+                    push_dir_mount(
+                        &mut host_mounts,
+                        &format!("/host/desktop-nsh-{idx}"),
+                        &canonical,
+                        ReifiedMountAccess::ReadOnly,
+                        false,
+                    );
+                    canonical_dirs.push(canonical);
+                }
+            }
+            if let Ok(joined) = std::env::join_paths(&canonical_dirs)
+                && let Some(val) = joined.to_str()
+                && !val.is_empty()
+            {
+                runtime_env.insert(
+                    "ALAN_DESKTOPFS_NSH_DISCOVERY_DIRS".to_string(),
+                    val.to_string(),
+                );
+            }
+        }
+    }
+
     let allow_host_gh_token =
         package_id == "github-fileserver" && service_id == "github" && allow_network;
 

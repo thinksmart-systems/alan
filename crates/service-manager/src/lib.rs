@@ -11,6 +11,7 @@ mod boot_unit;
 mod connection;
 mod connection_profile;
 mod control_fs;
+pub mod desktopfs;
 mod fileserver_service;
 mod flat_fs;
 pub mod gdrivefs;

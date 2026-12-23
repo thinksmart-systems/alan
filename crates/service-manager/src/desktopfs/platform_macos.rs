@@ -1,0 +1,523 @@
+//! Isolated macOS Accessibility, ScreenCapture, and Secure Keyboard Input adapter.
+//!
+//! Strictly compiled under `#[cfg(target_os = "macos")]` with zero `unsafe` Rust code:
+//! - App/window enumeration and `IsSecureEventInputEnabled()` run through JXA (`osascript -l JavaScript`)
+//!   passing structured JSON via `argv` (never interpolating untrusted strings into script source).
+//! - On-demand screenshots run through `/usr/sbin/screencapture -x -t png` (honoring macOS
+//!   Screen Recording TCC automatically).
+//! - Accessibility actuation respects macOS Accessibility TCC and races subprocess execution
+//!   against [`DesktopCancelSignal`] with `kill_on_drop(true)` for instant Takeover halt.
+
+use std::process::Stdio;
+use std::time::Duration;
+
+use alan_ap::ErrorCode;
+use async_trait::async_trait;
+use chrono::Utc;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::process::Command;
+
+use super::platform::DesktopPlatform;
+use super::types::{
+    DesktopActionRequest, DesktopAppDriver, DesktopAppRecord, DesktopBackendError, DesktopBounds,
+    DesktopCancelSignal, DesktopScreenCapture, DesktopSnapshot, DesktopUiElement,
+    DesktopWindowInfo, MAX_SCREEN_CAPTURE_BYTES, OverlayState,
+};
+
+const MACOS_CMD_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_JXA_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_JXA_STDERR_BYTES: usize = 64 * 1024;
+
+async fn read_bounded_pipe<R>(pipe: Option<R>, max_bytes: usize) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let Some(mut reader) = pipe else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match tokio::io::AsyncReadExt::read(&mut reader, &mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let remaining = max_bytes.saturating_sub(out.len());
+                if remaining > 0 {
+                    out.extend_from_slice(&buf[..n.min(remaining)]);
+                }
+            }
+        }
+    }
+    out
+}
+
+const JXA_SECURE_INPUT: &str = r#"
+ObjC.import('Carbon');
+JSON.stringify({ secure: Boolean($.IsSecureEventInputEnabled()) });
+"#;
+
+const JXA_LIST_APPS: &str = r#"
+ObjC.import('AppKit');
+const apps = $.NSWorkspace.sharedWorkspace.runningApplications;
+const out = [];
+for (let i = 0; i < apps.count; i++) {
+  const app = apps.objectAtIndex(i);
+  if (app.activationPolicy !== $.NSApplicationActivationPolicyRegular) continue;
+  const bundle = app.bundleIdentifier ? ObjC.unwrap(app.bundleIdentifier) : null;
+  const name = app.localizedName ? ObjC.unwrap(app.localizedName) : (bundle || 'unknown');
+  const id = bundle || name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
+  out.push({ id, bundle_id: bundle, display_name: name, pid: Number(app.processIdentifier) });
+}
+JSON.stringify(out);
+"#;
+
+const JXA_LIST_WINDOWS: &str = r#"
+ObjC.import('CoreGraphics');
+ObjC.import('AppKit');
+const byPid = {};
+const running = $.NSWorkspace.sharedWorkspace.runningApplications;
+for (let i = 0; i < running.count; i++) {
+  const a = running.objectAtIndex(i);
+  byPid[Number(a.processIdentifier)] = {
+    bundle: a.bundleIdentifier ? ObjC.unwrap(a.bundleIdentifier) : null,
+    active: Boolean(a.active),
+  };
+}
+const raw = ObjC.deepUnwrap($.CGWindowListCopyWindowInfo(1 | 16, 0)) || [];
+const out = [];
+for (const w of raw) {
+  if (Number(w.kCGWindowLayer || 0) !== 0) continue;
+  const pid = Number(w.kCGWindowOwnerPID || 0);
+  const info = byPid[pid] || { bundle: null, active: false };
+  const owner = String(w.kCGWindowOwnerName || 'unknown');
+  const appId = info.bundle || owner.toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
+  const b = w.kCGWindowBounds || {};
+  out.push({
+    window_id: Number(w.kCGWindowNumber || 0),
+    app_id: appId,
+    bundle_id: info.bundle,
+    app_name: owner,
+    title: String(w.kCGWindowName || ''),
+    bounds: {
+      x: Math.round(Number(b.X || 0)),
+      y: Math.round(Number(b.Y || 0)),
+      width: Math.max(0, Math.round(Number(b.Width || 0))),
+      height: Math.max(0, Math.round(Number(b.Height || 0))),
+    },
+    focused: Boolean(info.active),
+    visible: Boolean(w.kCGWindowIsOnscreen !== false),
+  });
+}
+JSON.stringify(out);
+"#;
+
+const JXA_AX_SNAPSHOT: &str = r#"
+function run(argv) {
+  const req = JSON.parse(argv[0]);
+  const se = Application('System Events');
+  const procs = se.applicationProcesses.whose({ unixId: req.pid })();
+  if (!procs || procs.length === 0) {
+    return JSON.stringify({ elements: [] });
+  }
+  const proc = procs[0];
+  const elements = [];
+  let idx = 0;
+  const wins = proc.windows();
+  for (let w = 0; w < wins.length && elements.length < 64; w++) {
+    const win = wins[w];
+    let title = '';
+    try { title = String(win.name() || ''); } catch (_) {}
+    elements.push({
+      ref_id: 'ax-win-' + w,
+      role: 'AXWindow',
+      label: title || null,
+      enabled: true,
+      focused: w === 0,
+      actions: ['focus'],
+    });
+    let ui = [];
+    try { ui = win.uiElements(); } catch (_) {}
+    for (let i = 0; i < ui.length && elements.length < 64; i++) {
+      const el = ui[i];
+      let role = 'AXUnknown';
+      let label = null;
+      let enabled = true;
+      try { role = String(el.role() || 'AXUnknown'); } catch (_) {}
+      try { label = el.title() || el.description() || el.name() || null; } catch (_) {}
+      try { enabled = Boolean(el.enabled()); } catch (_) {}
+      idx += 1;
+      elements.push({
+        ref_id: 'ax-el-' + idx,
+        role: role,
+        label: label ? String(label) : null,
+        enabled: enabled,
+        focused: false,
+        actions: ['press'],
+      });
+    }
+  }
+  return JSON.stringify({ elements });
+}
+"#;
+
+const JXA_AX_ACT: &str = r#"
+function run(argv) {
+  const req = JSON.parse(argv[0]);
+  const se = Application('System Events');
+  const procs = se.applicationProcesses.whose({ unixId: req.pid })();
+  if (!procs || procs.length === 0) {
+    throw new Error('target application process not found');
+  }
+  const proc = procs[0];
+  if (req.action === 'focus') {
+    proc.frontmost = true;
+    return JSON.stringify({ ok: true, action: 'focus' });
+  }
+  if (req.action === 'type_text' && typeof req.text === 'string') {
+    proc.frontmost = true;
+    se.keystroke(req.text);
+    return JSON.stringify({ ok: true, action: 'type_text' });
+  }
+  if ((req.action === 'click' || req.action === 'press') && req.point) {
+    proc.frontmost = true;
+    const wins = proc.windows();
+    if (wins.length > 0) {
+      se.click({ at: [req.point.x, req.point.y] });
+    }
+    return JSON.stringify({ ok: true, action: req.action });
+  }
+  throw new Error('unsupported macOS Accessibility action: ' + req.action);
+}
+"#;
+
+/// Isolated macOS desktop platform adapter (Accessibility + `screencapture` + Secure Input).
+#[derive(Debug, Default, Clone)]
+pub struct MacOsDesktopPlatform;
+
+impl MacOsDesktopPlatform {
+    /// Construct a new [`MacOsDesktopPlatform`].
+    pub fn new() -> Self {
+        Self
+    }
+
+    async fn run_jxa(
+        &self,
+        script: &str,
+        arg_json: Option<&str>,
+        mut cancel: DesktopCancelSignal,
+    ) -> Result<String, DesktopBackendError> {
+        if cancel.is_cancelled() {
+            return Err(DesktopBackendError::new(
+                ErrorCode::NoAccess,
+                "macOS desktop operation cancelled by Takeover",
+            ));
+        }
+        let mut cmd = Command::new("/usr/bin/osascript");
+        cmd.arg("-l")
+            .arg("JavaScript")
+            .arg("-e")
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(arg) = arg_json {
+            cmd.arg(arg);
+        }
+        let mut child = cmd.spawn().map_err(|err| {
+            DesktopBackendError::new(ErrorCode::Io, format!("spawn osascript: {err}"))
+        })?;
+        let stdout_task =
+            tokio::spawn(read_bounded_pipe(child.stdout.take(), MAX_JXA_STDOUT_BYTES));
+        let stderr_task =
+            tokio::spawn(read_bounded_pipe(child.stderr.take(), MAX_JXA_STDERR_BYTES));
+        let status_res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                let _ = child.kill().await;
+                stdout_task.abort();
+                stderr_task.abort();
+                return Err(DesktopBackendError::new(
+                    ErrorCode::NoAccess,
+                    "macOS Accessibility operation interrupted immediately by Takeover",
+                ));
+            }
+            timed = tokio::time::timeout(MACOS_CMD_TIMEOUT, child.wait()) => {
+                match timed {
+                    Ok(res) => res,
+                    Err(_) => {
+                        let _ = child.kill().await;
+                        stdout_task.abort();
+                        stderr_task.abort();
+                        return Err(DesktopBackendError::new(
+                            ErrorCode::Io,
+                            "macOS desktop command timed out",
+                        ));
+                    }
+                }
+            }
+        };
+        let status = status_res.map_err(|err| {
+            DesktopBackendError::new(ErrorCode::Io, format!("wait osascript: {err}"))
+        })?;
+        let stdout_bytes = stdout_task.await.unwrap_or_default();
+        let stderr_bytes = stderr_task.await.unwrap_or_default();
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
+            let code = if stderr.contains("not allowed assistive access")
+                || stderr.contains("Not authorized")
+                || stderr.contains("-1743")
+                || stderr.contains("-25211")
+            {
+                ErrorCode::NoAccess
+            } else {
+                ErrorCode::Io
+            };
+            return Err(DesktopBackendError::new(
+                code,
+                format!("macOS desktop command failed: {}", stderr.trim()),
+            ));
+        }
+        String::from_utf8(stdout_bytes).map_err(|err| {
+            DesktopBackendError::new(
+                ErrorCode::Io,
+                format!("invalid UTF-8 from osascript: {err}"),
+            )
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct RawMacApp {
+    id: String,
+    bundle_id: Option<String>,
+    display_name: String,
+    pid: u32,
+}
+
+#[derive(Deserialize)]
+struct RawMacWindow {
+    window_id: u64,
+    app_id: String,
+    bundle_id: Option<String>,
+    app_name: String,
+    title: String,
+    bounds: DesktopBounds,
+    focused: bool,
+    visible: bool,
+}
+
+#[derive(Deserialize)]
+struct RawSecureInput {
+    secure: bool,
+}
+
+#[derive(Deserialize)]
+struct RawAxSnapshot {
+    elements: Vec<DesktopUiElement>,
+}
+
+fn parse_png_dimensions(bytes: &[u8]) -> (u32, u32) {
+    // Standard PNG signature (8 bytes) + IHDR length (4) + "IHDR" (4) + width (4) + height (4).
+    if bytes.len() >= 24 && bytes[0..8] == [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a] {
+        let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return (width, height);
+    }
+    (0, 0)
+}
+
+#[async_trait]
+impl DesktopPlatform for MacOsDesktopPlatform {
+    fn platform_name(&self) -> &'static str {
+        "macos"
+    }
+
+    async fn list_apps(&self) -> Result<Vec<DesktopAppRecord>, DesktopBackendError> {
+        let raw = self
+            .run_jxa(JXA_LIST_APPS, None, DesktopCancelSignal::never())
+            .await?;
+        let parsed: Vec<RawMacApp> = serde_json::from_str(raw.trim()).map_err(|err| {
+            DesktopBackendError::new(ErrorCode::Io, format!("parse macOS app list: {err}"))
+        })?;
+        Ok(parsed
+            .into_iter()
+            .map(|app| DesktopAppRecord {
+                id: app.id,
+                bundle_id: app.bundle_id,
+                display_name: app.display_name,
+                pid: Some(app.pid),
+                driver: DesktopAppDriver::Accessibility,
+                nsh_protocol: None,
+                allowlisted: false,
+                sensitive_surface: None,
+                active_window_count: 0,
+            })
+            .collect())
+    }
+
+    async fn list_windows(&self) -> Result<Vec<DesktopWindowInfo>, DesktopBackendError> {
+        let raw = self
+            .run_jxa(JXA_LIST_WINDOWS, None, DesktopCancelSignal::never())
+            .await?;
+        let parsed: Vec<RawMacWindow> = serde_json::from_str(raw.trim()).map_err(|err| {
+            DesktopBackendError::new(ErrorCode::Io, format!("parse macOS window list: {err}"))
+        })?;
+        Ok(parsed
+            .into_iter()
+            .map(|w| DesktopWindowInfo {
+                window_id: w.window_id,
+                app_id: w.app_id,
+                bundle_id: w.bundle_id,
+                app_name: w.app_name,
+                title: w.title,
+                bounds: w.bounds,
+                focused: w.focused,
+                visible: w.visible,
+                driver: DesktopAppDriver::Accessibility,
+            })
+            .collect())
+    }
+
+    async fn capture_screen(&self) -> Result<DesktopScreenCapture, DesktopBackendError> {
+        let temp = tempfile::Builder::new()
+            .prefix("alan-desktop-screen-")
+            .suffix(".png")
+            .tempfile()
+            .map_err(|err| {
+                DesktopBackendError::new(
+                    ErrorCode::Io,
+                    format!("create temporary screenshot file: {err}"),
+                )
+            })?;
+        let path = temp.path().to_path_buf();
+        let output = tokio::time::timeout(
+            MACOS_CMD_TIMEOUT,
+            Command::new("/usr/sbin/screencapture")
+                .args(["-x", "-t", "png"])
+                .arg(&path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| DesktopBackendError::new(ErrorCode::Io, "screencapture timed out"))?
+        .map_err(|err| {
+            DesktopBackendError::new(ErrorCode::Io, format!("spawn screencapture: {err}"))
+        })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(DesktopBackendError::new(
+                ErrorCode::NoAccess,
+                format!("screencapture denied or failed: {}", stderr.trim()),
+            ));
+        }
+        let bytes = tokio::fs::read(&path).await.map_err(|err| {
+            DesktopBackendError::new(ErrorCode::Io, format!("read captured PNG: {err}"))
+        })?;
+        drop(temp);
+        if bytes.is_empty() || bytes.len() > MAX_SCREEN_CAPTURE_BYTES {
+            return Err(DesktopBackendError::new(
+                ErrorCode::Io,
+                format!(
+                    "captured screenshot size out of bounds ({} bytes)",
+                    bytes.len()
+                ),
+            ));
+        }
+        let (width, height) = parse_png_dimensions(&bytes);
+        Ok(DesktopScreenCapture {
+            format: "png".to_string(),
+            mime_type: "image/png".to_string(),
+            width,
+            height,
+            captured_at: Utc::now().to_rfc3339(),
+            bytes,
+        })
+    }
+
+    async fn accessibility_snapshot(
+        &self,
+        app: &DesktopAppRecord,
+    ) -> Result<DesktopSnapshot, DesktopBackendError> {
+        let pid = app.pid.ok_or_else(|| {
+            DesktopBackendError::new(
+                ErrorCode::NotFound,
+                format!("application `{}` has no active PID", app.id),
+            )
+        })?;
+        let arg = json!({ "pid": pid }).to_string();
+        let raw = self
+            .run_jxa(JXA_AX_SNAPSHOT, Some(&arg), DesktopCancelSignal::never())
+            .await?;
+        let parsed: RawAxSnapshot = serde_json::from_str(raw.trim()).map_err(|err| {
+            DesktopBackendError::new(ErrorCode::Io, format!("parse Accessibility tree: {err}"))
+        })?;
+        Ok(DesktopSnapshot {
+            app_id: app.id.clone(),
+            driver: DesktopAppDriver::Accessibility,
+            protocol: None,
+            captured_at: Utc::now().to_rfc3339(),
+            revision: 1,
+            windows: Vec::new(),
+            elements: parsed.elements,
+            nsh_snapshot: None,
+        })
+    }
+
+    async fn accessibility_act(
+        &self,
+        app: &DesktopAppRecord,
+        request: &DesktopActionRequest,
+        cancel: DesktopCancelSignal,
+    ) -> Result<Value, DesktopBackendError> {
+        let pid = app.pid.ok_or_else(|| {
+            DesktopBackendError::new(
+                ErrorCode::NotFound,
+                format!("application `{}` has no active PID", app.id),
+            )
+        })?;
+        let arg = json!({
+            "pid": pid,
+            "action": request.action,
+            "text": request.text,
+            "point": request.point,
+            "target_ref": request.target_ref,
+        })
+        .to_string();
+        let raw = self.run_jxa(JXA_AX_ACT, Some(&arg), cancel).await?;
+        serde_json::from_str(raw.trim()).map_err(|err| {
+            DesktopBackendError::new(ErrorCode::Io, format!("parse Accessibility result: {err}"))
+        })
+    }
+
+    async fn is_secure_input_active(&self) -> Result<bool, DesktopBackendError> {
+        let raw = self
+            .run_jxa(JXA_SECURE_INPUT, None, DesktopCancelSignal::never())
+            .await?;
+        let parsed: RawSecureInput = serde_json::from_str(raw.trim()).map_err(|err| {
+            DesktopBackendError::new(ErrorCode::Io, format!("parse secure-input probe: {err}"))
+        })?;
+        Ok(parsed.secure)
+    }
+
+    async fn sync_overlay(&self, state: &OverlayState) -> Result<(), DesktopBackendError> {
+        tracing::debug!(
+            enabled = state.enabled,
+            visible = state.visible,
+            click_through = state.click_through,
+            suspended_for_secure_input = state.suspended_for_secure_input,
+            active_app = ?state.active_app_id,
+            "desktopfs overlay state updated"
+        );
+        Ok(())
+    }
+
+    async fn cancel_pending_actuation(&self) -> Result<(), DesktopBackendError> {
+        tracing::info!("desktopfs macOS adapter cancelled pending actuation on Takeover");
+        Ok(())
+    }
+}

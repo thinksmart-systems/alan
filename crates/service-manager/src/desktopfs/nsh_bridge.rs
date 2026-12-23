@@ -1,0 +1,646 @@
+//! `nsh-agent/0.3` semantic bridge discovery and NDJSON IPC client for `desktopfs`.
+//!
+//! When an allowlisted app exposes an `nsh-agent/0.3` socket (for example `Alan.app`,
+//! `cadio`, `m3`, or `slowpage`), [`super::DesktopFs`] routes `apps/<id>/snapshot` and
+//! `apps/<id>/act` through this semantic bridge rather than Accessibility pixel scraping.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use alan_ap::ErrorCode;
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+#[cfg(unix)]
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
+use tokio::net::UnixStream;
+
+use super::policy::normalize_app_key;
+use super::types::{
+    DesktopActionRequest, DesktopBackendError, DesktopBounds, DesktopUiElement,
+    NSH_AGENT_PROTOCOL_PREFIX,
+};
+
+/// Maximum incoming NDJSON response size from an `nsh-agent/0.3` peer (1 MiB).
+pub const MAX_NSH_IPC_LINE_BYTES: usize = 1024 * 1024;
+/// Default connect/read/write timeout for one `nsh-agent/0.3` IPC round-trip.
+pub const DEFAULT_NSH_IPC_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Resolved live `nsh-agent/0.3` bridge endpoint for one application.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NshBridgeEndpoint {
+    pub app_id: String,
+    pub protocol: String,
+    pub socket_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
+}
+
+/// On-disk `app.json` discovery manifest emitted by `nsh-ui-sdk` / `Alan.app`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NshAppDiscoveryManifest {
+    pub app_id: String,
+    pub protocol: String,
+    pub pid: u32,
+    pub uid: u32,
+    #[serde(default)]
+    pub boot_id: Option<String>,
+    pub socket: PathBuf,
+    #[serde(default)]
+    pub viewport_socket: Option<PathBuf>,
+    #[serde(default)]
+    pub started_at: Option<u64>,
+}
+
+/// Pluggable semantic bridge client interface for `nsh-agent/0.3` applications.
+#[async_trait]
+pub trait NshAgentBridge: Send + Sync {
+    /// Discover all currently reachable `nsh-agent/0.3` bridge endpoints.
+    async fn discover_all(&self) -> Vec<NshBridgeEndpoint>;
+
+    /// Resolve an `nsh-agent/0.3` endpoint matching `app_id`, optional `bundle_id`, or `display_name`.
+    async fn discover_app(
+        &self,
+        app_id: &str,
+        bundle_id: Option<&str>,
+        display_name: &str,
+    ) -> Option<NshBridgeEndpoint> {
+        let targets = [
+            normalize_app_key(app_id),
+            bundle_id.map(normalize_app_key).unwrap_or_default(),
+            normalize_app_key(display_name),
+        ];
+        self.discover_all().await.into_iter().find(|ep| {
+            let ep_key = normalize_app_key(&ep.app_id);
+            targets.iter().any(|t| !t.is_empty() && t == &ep_key)
+        })
+    }
+
+    /// Fetch a structured `nsh-agent/0.3` semantic snapshot (`method = "snapshot"`).
+    async fn snapshot(&self, endpoint: &NshBridgeEndpoint) -> Result<Value, DesktopBackendError>;
+
+    /// Dispatch a structured `nsh-agent/0.3` semantic action (`method = "act"`).
+    async fn act(
+        &self,
+        endpoint: &NshBridgeEndpoint,
+        params: Value,
+    ) -> Result<Value, DesktopBackendError>;
+}
+
+/// Convert a [`DesktopActionRequest`] into an `nsh-agent/0.3` `act` JSON parameter object.
+pub fn build_nsh_act_params(request: &DesktopActionRequest) -> Result<Value, ErrorCode> {
+    let steps: Vec<Value> = if !request.steps.is_empty() {
+        request
+            .steps
+            .iter()
+            .map(|step| {
+                json!({
+                    "ref": step.target_ref,
+                    "action": step.action,
+                    "args": step.args,
+                })
+            })
+            .collect()
+    } else {
+        let target_ref = request.target_ref.as_deref().ok_or(ErrorCode::BadRequest)?;
+        let nsh_action = match request.action.as_str() {
+            "click" | "press" => "press",
+            "set_value" | "setValue" | "type_text" => "setValue",
+            other => other,
+        };
+        let mut args = request.args.clone();
+        if args.is_empty() {
+            if let Some(val) = request.value.clone() {
+                args.push(val);
+            } else if let Some(text) = request.text.clone() {
+                args.push(Value::String(text));
+            }
+        }
+        vec![json!({
+            "ref": target_ref,
+            "action": nsh_action,
+            "args": args,
+        })]
+    };
+
+    let mut obj = serde_json::Map::new();
+    obj.insert("steps".to_string(), Value::Array(steps));
+    if let Some(token) = request.confirm_token.as_deref() {
+        obj.insert("confirmToken".to_string(), Value::String(token.to_string()));
+    }
+    Ok(Value::Object(obj))
+}
+
+/// Detect whether an `nsh-agent/0.3` `act` response demands two-phase `confirmToken` confirmation.
+pub fn extract_nsh_confirm_challenge(result: &Value) -> Option<(Option<String>, String)> {
+    let confirm_required = result
+        .get("confirmRequired")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || result
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s == "confirm_required" || s == "confirm-required")
+        || result
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_str)
+            .is_some_and(|c| c == "confirm-required" || c == "confirm_required");
+    if !confirm_required {
+        return None;
+    }
+    let token = result
+        .get("confirmToken")
+        .or_else(|| result.get("confirm_token"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let reason = result
+        .get("message")
+        .or_else(|| result.get("prompt"))
+        .or_else(|| result.get("error").and_then(|e| e.get("message")))
+        .and_then(Value::as_str)
+        .unwrap_or("nsh-agent/0.3 action requires explicit two-phase confirmToken approval")
+        .to_string();
+    Some((token, reason))
+}
+
+/// Normalize an `nsh-agent/0.3` `snapshot` JSON document into [`DesktopUiElement`] entries.
+pub fn extract_ui_elements_from_nsh_snapshot(raw: &Value) -> Vec<DesktopUiElement> {
+    let Some(components) = raw.get("components").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(components.len());
+    for item in components {
+        let ref_id = item
+            .get("ref")
+            .or_else(|| item.get("state").and_then(|s| s.get("id")))
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if ref_id.is_empty() {
+            continue;
+        }
+        let role = item
+            .get("role")
+            .or_else(|| item.get("kind"))
+            .and_then(Value::as_str)
+            .unwrap_or("control")
+            .to_string();
+        let label = item
+            .get("label")
+            .or_else(|| item.get("name"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let value = item.get("value").or_else(|| item.get("state")).cloned();
+        let enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        let focused = item
+            .get("focused")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let bounds = item.get("bounds").and_then(|b| {
+            Some(DesktopBounds {
+                x: b.get("x")?.as_i64()?.try_into().ok()?,
+                y: b.get("y")?.as_i64()?.try_into().ok()?,
+                width: b.get("width")?.as_u64()?.try_into().ok()?,
+                height: b.get("height")?.as_u64()?.try_into().ok()?,
+            })
+        });
+        let actions = item
+            .get("actions")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(DesktopUiElement {
+            ref_id,
+            role,
+            label,
+            value,
+            enabled,
+            focused,
+            bounds,
+            actions,
+        });
+    }
+    out
+}
+
+/// Real Unix-domain-socket `nsh-agent/0.3` discovery and NDJSON client.
+///
+/// Only inspects explicitly configured discovery directories (never scans `$HOME` implicitly)
+/// and verifies same-UID ownership on Unix before connecting.
+pub struct UnixNshAgentBridge {
+    discovery_dirs: Vec<PathBuf>,
+    timeout: Duration,
+    next_req_id: AtomicU64,
+}
+
+impl UnixNshAgentBridge {
+    /// Construct a Unix socket bridge scanning only `discovery_dirs`.
+    pub fn new(discovery_dirs: Vec<PathBuf>) -> Self {
+        Self {
+            discovery_dirs,
+            timeout: DEFAULT_NSH_IPC_TIMEOUT,
+            next_req_id: AtomicU64::new(1),
+        }
+    }
+
+    /// Override the per-request IPC timeout.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    fn candidate_manifests(&self) -> Vec<PathBuf> {
+        let mut manifests = Vec::new();
+        for dir in &self.discovery_dirs {
+            let direct = dir.join("app.json");
+            if direct.is_file() {
+                manifests.push(direct);
+            }
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        let nested = path.join("app.json");
+                        if nested.is_file() {
+                            manifests.push(nested);
+                        }
+                    }
+                }
+            }
+        }
+        manifests.sort();
+        manifests.dedup();
+        manifests
+    }
+
+    #[cfg(unix)]
+    async fn send_ndjson_request(
+        &self,
+        endpoint: &NshBridgeEndpoint,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, DesktopBackendError> {
+        let req_num = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let req_id = format!("desktopfs-{req_num}");
+        let payload = json!({
+            "id": req_id,
+            "method": method,
+            "params": params,
+        });
+        let mut wire = serde_json::to_vec(&payload)
+            .map_err(|err| DesktopBackendError::new(ErrorCode::BadRequest, err.to_string()))?;
+        wire.push(b'\n');
+
+        let fut = async {
+            let stream = UnixStream::connect(&endpoint.socket_path)
+                .await
+                .map_err(|err| {
+                    DesktopBackendError::new(
+                        ErrorCode::Io,
+                        format!(
+                            "connect nsh-agent/0.3 socket `{}`: {err}",
+                            endpoint.socket_path.display()
+                        ),
+                    )
+                })?;
+            let (read_half, mut write_half) = stream.into_split();
+            write_half.write_all(&wire).await.map_err(|err| {
+                DesktopBackendError::new(
+                    ErrorCode::Io,
+                    format!("write nsh-agent/0.3 `{method}` request: {err}"),
+                )
+            })?;
+            write_half.flush().await.map_err(|err| {
+                DesktopBackendError::new(
+                    ErrorCode::Io,
+                    format!("flush nsh-agent/0.3 `{method}` request: {err}"),
+                )
+            })?;
+
+            let mut reader = BufReader::new(read_half);
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let available = reader.fill_buf().await.map_err(|err| {
+                    DesktopBackendError::new(
+                        ErrorCode::Io,
+                        format!("read nsh-agent/0.3 `{method}` response: {err}"),
+                    )
+                })?;
+                if available.is_empty() {
+                    break;
+                }
+                if let Some(pos) = available.iter().position(|b| *b == b'\n') {
+                    let take = pos + 1;
+                    if raw.len().saturating_add(take) > MAX_NSH_IPC_LINE_BYTES {
+                        return Err(DesktopBackendError::new(
+                            ErrorCode::Io,
+                            "nsh-agent/0.3 response exceeded 1 MiB limit",
+                        ));
+                    }
+                    raw.extend_from_slice(&available[..take]);
+                    reader.consume(take);
+                    break;
+                }
+                let take = available.len().min(buf.len());
+                if raw.len().saturating_add(take) > MAX_NSH_IPC_LINE_BYTES {
+                    return Err(DesktopBackendError::new(
+                        ErrorCode::Io,
+                        "nsh-agent/0.3 response exceeded 1 MiB limit",
+                    ));
+                }
+                buf[..take].copy_from_slice(&available[..take]);
+                raw.extend_from_slice(&buf[..take]);
+                reader.consume(take);
+            }
+            let resp: Value = serde_json::from_slice(&raw).map_err(|err| {
+                DesktopBackendError::new(
+                    ErrorCode::Io,
+                    format!("invalid nsh-agent/0.3 JSON response: {err}"),
+                )
+            })?;
+            let ok = resp.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            if ok {
+                Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+            } else {
+                let err_code = resp
+                    .get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("error");
+                let err_msg = resp
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("nsh-agent/0.3 bridge returned error");
+                if err_code == "confirm-required" || err_code == "confirm_required" {
+                    return Ok(resp);
+                }
+                let code = match err_code {
+                    "denied" | "forbidden" | "unauthorized" => ErrorCode::NoAccess,
+                    "invalid-request" | "bad-request" => ErrorCode::BadRequest,
+                    "not-found" => ErrorCode::NotFound,
+                    _ => ErrorCode::Io,
+                };
+                Err(DesktopBackendError::new(
+                    code,
+                    format!("nsh-agent/0.3 `{method}` failed ({err_code}): {err_msg}"),
+                ))
+            }
+        };
+
+        tokio::time::timeout(self.timeout, fut).await.map_err(|_| {
+            DesktopBackendError::new(ErrorCode::Io, format!("nsh-agent/0.3 `{method}` timed out"))
+        })?
+    }
+
+    #[cfg(not(unix))]
+    async fn send_ndjson_request(
+        &self,
+        _endpoint: &NshBridgeEndpoint,
+        _method: &str,
+        _params: Value,
+    ) -> Result<Value, DesktopBackendError> {
+        Err(DesktopBackendError::new(
+            ErrorCode::Unsupported,
+            "Unix domain socket nsh-agent/0.3 IPC is unavailable on this platform",
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn read_verified_app_manifest(path: &Path) -> Option<NshBridgeEndpoint> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let euid = current_euid();
+    if meta.uid() != euid {
+        return None;
+    }
+    let raw = std::fs::read(path).ok()?;
+    let doc: NshAppDiscoveryManifest = serde_json::from_slice(&raw).ok()?;
+    if doc.uid != euid || !doc.protocol.starts_with(NSH_AGENT_PROTOCOL_PREFIX) {
+        return None;
+    }
+    let sock_meta = std::fs::symlink_metadata(&doc.socket).ok()?;
+    if !sock_meta.file_type().is_socket() || sock_meta.uid() != euid {
+        return None;
+    }
+    Some(NshBridgeEndpoint {
+        app_id: doc.app_id,
+        protocol: doc.protocol,
+        socket_path: doc.socket,
+        pid: Some(doc.pid),
+        boot_id: doc.boot_id,
+    })
+}
+
+#[cfg(not(unix))]
+fn read_verified_app_manifest(_path: &Path) -> Option<NshBridgeEndpoint> {
+    None
+}
+
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    static CACHED_UID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CACHED_UID.get_or_init(|| {
+        std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .or_else(|_| std::process::Command::new("/usr/bin/id").arg("-u").output())
+            .ok()
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(u32::MAX)
+    })
+}
+
+#[async_trait]
+impl NshAgentBridge for UnixNshAgentBridge {
+    async fn discover_all(&self) -> Vec<NshBridgeEndpoint> {
+        let mut out = Vec::new();
+        for manifest_path in self.candidate_manifests() {
+            if let Some(ep) = read_verified_app_manifest(&manifest_path) {
+                out.push(ep);
+            }
+        }
+        out.sort_by(|a, b| a.app_id.cmp(&b.app_id));
+        out
+    }
+
+    async fn snapshot(&self, endpoint: &NshBridgeEndpoint) -> Result<Value, DesktopBackendError> {
+        self.send_ndjson_request(endpoint, "snapshot", json!({ "includeOffPage": false }))
+            .await
+    }
+
+    async fn act(
+        &self,
+        endpoint: &NshBridgeEndpoint,
+        params: Value,
+    ) -> Result<Value, DesktopBackendError> {
+        self.send_ndjson_request(endpoint, "act", params).await
+    }
+}
+
+/// Recorded `nsh-agent/0.3` action call captured by [`MemoryNshAgentBridge`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedNshAction {
+    pub app_id: String,
+    pub params: Value,
+}
+
+#[derive(Default)]
+struct MemoryNshState {
+    endpoints: BTreeMap<String, NshBridgeEndpoint>,
+    snapshots: BTreeMap<String, Value>,
+    act_responses: BTreeMap<String, Value>,
+    confirm_tokens: BTreeMap<String, String>,
+    recorded_actions: Vec<RecordedNshAction>,
+    snapshot_calls: usize,
+    action_delay: Option<Duration>,
+}
+
+/// Deterministic in-memory [`NshAgentBridge`] for automated tests on macOS and Linux CI.
+#[derive(Clone, Default)]
+pub struct MemoryNshAgentBridge {
+    state: Arc<Mutex<MemoryNshState>>,
+}
+
+impl MemoryNshAgentBridge {
+    /// Create an empty [`MemoryNshAgentBridge`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register a mock `nsh-agent/0.3` app with its semantic snapshot document.
+    pub fn register_app(&self, app_id: impl Into<String>, snapshot: Value) {
+        let app_id = app_id.into();
+        let key = normalize_app_key(&app_id);
+        let endpoint = NshBridgeEndpoint {
+            app_id,
+            protocol: NSH_AGENT_PROTOCOL_PREFIX.to_string(),
+            socket_path: PathBuf::from(format!("/mem/nsh/{key}.sock")),
+            pid: Some(4242),
+            boot_id: Some(format!("mem-{key}")),
+        };
+        if let Ok(mut guard) = self.state.lock() {
+            guard.endpoints.insert(key.clone(), endpoint);
+            guard.snapshots.insert(key, snapshot);
+        }
+    }
+
+    /// Require a specific two-phase `confirmToken` for `app_id` before executing `act`.
+    pub fn require_confirm_token(&self, app_id: &str, token: impl Into<String>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard
+                .confirm_tokens
+                .insert(normalize_app_key(app_id), token.into());
+        }
+    }
+
+    /// Configure a custom `act` result payload for `app_id`.
+    pub fn set_act_response(&self, app_id: &str, response: Value) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard
+                .act_responses
+                .insert(normalize_app_key(app_id), response);
+        }
+    }
+
+    /// Configure an artificial delay during `act` (used to verify immediate Takeover cancellation).
+    pub fn set_action_delay(&self, delay: Option<Duration>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.action_delay = delay;
+        }
+    }
+
+    /// Return all `act` requests routed through this semantic bridge.
+    pub fn recorded_actions(&self) -> Vec<RecordedNshAction> {
+        self.state
+            .lock()
+            .map(|g| g.recorded_actions.clone())
+            .unwrap_or_default()
+    }
+
+    /// Return how many `snapshot` calls were served by this semantic bridge.
+    pub fn snapshot_calls(&self) -> usize {
+        self.state.lock().map(|g| g.snapshot_calls).unwrap_or(0)
+    }
+}
+
+#[async_trait]
+impl NshAgentBridge for MemoryNshAgentBridge {
+    async fn discover_all(&self) -> Vec<NshBridgeEndpoint> {
+        self.state
+            .lock()
+            .map(|g| g.endpoints.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    async fn snapshot(&self, endpoint: &NshBridgeEndpoint) -> Result<Value, DesktopBackendError> {
+        let key = normalize_app_key(&endpoint.app_id);
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| DesktopBackendError::new(ErrorCode::Io, "memory bridge poisoned"))?;
+        guard.snapshot_calls = guard.snapshot_calls.saturating_add(1);
+        guard.snapshots.get(&key).cloned().ok_or_else(|| {
+            DesktopBackendError::new(
+                ErrorCode::NotFound,
+                format!("no mock nsh snapshot for `{}`", endpoint.app_id),
+            )
+        })
+    }
+
+    async fn act(
+        &self,
+        endpoint: &NshBridgeEndpoint,
+        params: Value,
+    ) -> Result<Value, DesktopBackendError> {
+        let key = normalize_app_key(&endpoint.app_id);
+        let delay = self.state.lock().ok().and_then(|g| g.action_delay);
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| DesktopBackendError::new(ErrorCode::Io, "memory bridge poisoned"))?;
+        if let Some(required_token) = guard.confirm_tokens.get(&key).cloned() {
+            let supplied = params.get("confirmToken").and_then(Value::as_str);
+            if supplied != Some(required_token.as_str()) {
+                return Ok(json!({
+                    "ok": false,
+                    "confirmRequired": true,
+                    "confirmToken": required_token,
+                    "message": format!("two-phase confirmToken required for `{}`", endpoint.app_id),
+                }));
+            }
+        }
+        guard.recorded_actions.push(RecordedNshAction {
+            app_id: endpoint.app_id.clone(),
+            params: params.clone(),
+        });
+        Ok(guard
+            .act_responses
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| json!({ "ok": true, "driver": NSH_AGENT_PROTOCOL_PREFIX })))
+    }
+}

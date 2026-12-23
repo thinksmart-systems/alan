@@ -4,9 +4,9 @@
 - [ ] 1.3 Wire Phase A `context_tainted` egress gating so any tainted `Personal` Root mutation on `/mnt/term/ui/<app>` requires single-action human Yield confirmation.
 
 ## 2. `/mnt/desktop` FileServer (`desktop-fileserver`)
-- [ ] 2.1 Implement `/srv/desktop` -> `/mnt/desktop` (`status`, `ctl`, `windows/`, `screen`, `apps/<id>/{meta.json,snapshot,act,ctl}`) with `nsh-agent/0.3` semantic bridge preference and isolated macOS Accessibility / ScreenCaptureKit platform adapter.
-- [ ] 2.2 Implement per-app allowlist enforcement, sensitive-surface guards (System Settings, Keychain Access, password managers, secure-input detection), click-through visual overlay, and immediate Takeover halt.
-- [ ] 2.3 Add automated tests covering `nsh-agent/0.3` routing, unallowlisted app rejection, sensitive-app human gating, and Takeover cancellation.
+- [x] 2.1 Implement `/srv/desktop` -> `/mnt/desktop` (`status`, `ctl`, `windows/`, `screen`, `apps/<id>/{meta.json,snapshot,act,ctl}`) with `nsh-agent/0.3` semantic bridge preference and isolated macOS Accessibility / ScreenCaptureKit platform adapter.
+- [x] 2.2 Implement per-app allowlist enforcement, sensitive-surface guards (System Settings, Keychain Access, password managers, secure-input detection), click-through visual overlay, and immediate Takeover halt.
+- [x] 2.3 Add automated tests covering `nsh-agent/0.3` routing, unallowlisted app rejection, sensitive-app human gating, and Takeover cancellation.
 
 ## 3. Primary-Mac Two-Tier Companion UI & Auto-Revocation (`apps/alan-gui`)
 - [ ] 3.1 Implement Tier 1 (one-click read-only `/mnt/term/selection` + `/mnt/term/screen`) and Tier 2 (per-app allowlist + TCC check for `/mnt/term/ui/<app>`) controls in `Alan.app`.

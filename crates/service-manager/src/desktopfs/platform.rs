@@ -1,0 +1,391 @@
+//! Platform adapter trait for OS Accessibility, screen capture, secure-input detection,
+//! visible click-through overlay hooks, and immediate actuation cancellation.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use alan_ap::ErrorCode;
+use async_trait::async_trait;
+use chrono::Utc;
+use serde_json::{Value, json};
+
+use super::policy::normalize_app_key;
+use super::types::{
+    DesktopActionRequest, DesktopAppDriver, DesktopAppRecord, DesktopBackendError,
+    DesktopCancelSignal, DesktopScreenCapture, DesktopSnapshot, DesktopUiElement,
+    DesktopWindowInfo, OverlayState,
+};
+
+/// Pluggable OS desktop backend isolated behind a clean async trait so Linux CI
+/// compiles and tests cleanly without macOS frameworks.
+#[async_trait]
+pub trait DesktopPlatform: Send + Sync {
+    /// Human-readable platform adapter identifier (for example `"macos"`, `"memory"`, `"unsupported"`).
+    fn platform_name(&self) -> &'static str;
+
+    /// Enumerate running desktop applications visible to the host adapter.
+    async fn list_apps(&self) -> Result<Vec<DesktopAppRecord>, DesktopBackendError>;
+
+    /// Enumerate visible desktop windows.
+    async fn list_windows(&self) -> Result<Vec<DesktopWindowInfo>, DesktopBackendError>;
+
+    /// Capture an on-demand screenshot (honoring OS Screen Recording permissions).
+    async fn capture_screen(&self) -> Result<DesktopScreenCapture, DesktopBackendError>;
+
+    /// Capture a structured Accessibility tree snapshot for `app`.
+    async fn accessibility_snapshot(
+        &self,
+        app: &DesktopAppRecord,
+    ) -> Result<DesktopSnapshot, DesktopBackendError>;
+
+    /// Execute an Accessibility GUI action on `app`, halting immediately when `cancel` fires.
+    async fn accessibility_act(
+        &self,
+        app: &DesktopAppRecord,
+        request: &DesktopActionRequest,
+        cancel: DesktopCancelSignal,
+    ) -> Result<Value, DesktopBackendError>;
+
+    /// Report whether OS secure input (password field / Touch ID / secure keyboard entry) is active.
+    async fn is_secure_input_active(&self) -> Result<bool, DesktopBackendError>;
+
+    /// Synchronize click-through visible presence overlay state with the platform host.
+    async fn sync_overlay(&self, state: &OverlayState) -> Result<(), DesktopBackendError>;
+
+    /// Abort any pending OS-level input events immediately upon Takeover.
+    async fn cancel_pending_actuation(&self) -> Result<(), DesktopBackendError>;
+}
+
+/// Cross-platform fallback when native OS desktop Accessibility / ScreenCapture is unavailable.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnavailableDesktopPlatform;
+
+#[async_trait]
+impl DesktopPlatform for UnavailableDesktopPlatform {
+    fn platform_name(&self) -> &'static str {
+        "unsupported"
+    }
+
+    async fn list_apps(&self) -> Result<Vec<DesktopAppRecord>, DesktopBackendError> {
+        Ok(Vec::new())
+    }
+
+    async fn list_windows(&self) -> Result<Vec<DesktopWindowInfo>, DesktopBackendError> {
+        Ok(Vec::new())
+    }
+
+    async fn capture_screen(&self) -> Result<DesktopScreenCapture, DesktopBackendError> {
+        Err(DesktopBackendError::new(
+            ErrorCode::Unsupported,
+            "native screen capture is unavailable on this platform",
+        ))
+    }
+
+    async fn accessibility_snapshot(
+        &self,
+        app: &DesktopAppRecord,
+    ) -> Result<DesktopSnapshot, DesktopBackendError> {
+        Err(DesktopBackendError::new(
+            ErrorCode::Unsupported,
+            format!(
+                "native Accessibility snapshot for `{}` is unavailable on this platform",
+                app.id
+            ),
+        ))
+    }
+
+    async fn accessibility_act(
+        &self,
+        app: &DesktopAppRecord,
+        _request: &DesktopActionRequest,
+        _cancel: DesktopCancelSignal,
+    ) -> Result<Value, DesktopBackendError> {
+        Err(DesktopBackendError::new(
+            ErrorCode::Unsupported,
+            format!(
+                "native Accessibility actuation for `{}` is unavailable on this platform",
+                app.id
+            ),
+        ))
+    }
+
+    async fn is_secure_input_active(&self) -> Result<bool, DesktopBackendError> {
+        Ok(false)
+    }
+
+    async fn sync_overlay(&self, _state: &OverlayState) -> Result<(), DesktopBackendError> {
+        Ok(())
+    }
+
+    async fn cancel_pending_actuation(&self) -> Result<(), DesktopBackendError> {
+        Ok(())
+    }
+}
+
+/// Construct the default OS [`DesktopPlatform`] adapter for the current compilation target.
+pub fn default_platform() -> Arc<dyn DesktopPlatform> {
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(super::platform_macos::MacOsDesktopPlatform::new())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Arc::new(UnavailableDesktopPlatform)
+    }
+}
+
+/// Recorded Accessibility action observed by [`MemoryDesktopPlatform`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedAccessibilityAction {
+    pub app_id: String,
+    pub request: DesktopActionRequest,
+}
+
+#[derive(Default)]
+struct MemoryPlatformState {
+    apps: BTreeMap<String, DesktopAppRecord>,
+    windows: Vec<DesktopWindowInfo>,
+    snapshots: BTreeMap<String, Vec<DesktopUiElement>>,
+    screen_capture: Option<DesktopScreenCapture>,
+    overlay_history: Vec<OverlayState>,
+    accessibility_actions: Vec<RecordedAccessibilityAction>,
+    accessibility_snapshot_calls: usize,
+    action_delay: Option<Duration>,
+}
+
+/// Deterministic in-memory [`DesktopPlatform`] for cross-platform automated tests.
+#[derive(Clone)]
+pub struct MemoryDesktopPlatform {
+    state: Arc<Mutex<MemoryPlatformState>>,
+    secure_input_active: Arc<AtomicBool>,
+    cancel_calls: Arc<AtomicUsize>,
+    in_flight_started: Arc<tokio::sync::Notify>,
+}
+
+impl Default for MemoryDesktopPlatform {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MemoryDesktopPlatform {
+    /// Construct an empty deterministic [`MemoryDesktopPlatform`] with a minimal PNG fixture.
+    pub fn new() -> Self {
+        let initial = MemoryPlatformState {
+            screen_capture: Some(DesktopScreenCapture {
+                format: "png".to_string(),
+                mime_type: "image/png".to_string(),
+                width: 1280,
+                height: 800,
+                captured_at: "2026-12-23T00:00:00Z".to_string(),
+                bytes: vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0],
+            }),
+            ..Default::default()
+        };
+        Self {
+            state: Arc::new(Mutex::new(initial)),
+            secure_input_active: Arc::new(AtomicBool::new(false)),
+            cancel_calls: Arc::new(AtomicUsize::new(0)),
+            in_flight_started: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    /// Seed a desktop application record.
+    pub fn seed_app(&self, app: DesktopAppRecord) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.apps.insert(normalize_app_key(&app.id), app);
+        }
+    }
+
+    /// Seed a visible window.
+    pub fn seed_window(&self, window: DesktopWindowInfo) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.windows.push(window);
+        }
+    }
+
+    /// Seed Accessibility UI elements returned for `app_id`.
+    pub fn seed_accessibility_elements(&self, app_id: &str, elements: Vec<DesktopUiElement>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.snapshots.insert(normalize_app_key(app_id), elements);
+        }
+    }
+
+    /// Toggle simulated OS secure-input state.
+    pub fn set_secure_input_active(&self, active: bool) {
+        self.secure_input_active.store(active, Ordering::SeqCst);
+    }
+
+    /// Set an artificial delay on `accessibility_act` to test mid-flight Takeover cancellation.
+    pub fn set_action_delay(&self, delay: Option<Duration>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.action_delay = delay;
+        }
+    }
+
+    /// Wait until an in-flight `accessibility_act` call has entered execution.
+    pub async fn wait_for_action_start(&self) {
+        self.in_flight_started.notified().await;
+    }
+
+    /// Recorded Accessibility actions that completed without cancellation.
+    pub fn recorded_accessibility_actions(&self) -> Vec<RecordedAccessibilityAction> {
+        self.state
+            .lock()
+            .map(|g| g.accessibility_actions.clone())
+            .unwrap_or_default()
+    }
+
+    /// Number of Accessibility snapshot calls invoked on this platform adapter.
+    pub fn accessibility_snapshot_calls(&self) -> usize {
+        self.state
+            .lock()
+            .map(|g| g.accessibility_snapshot_calls)
+            .unwrap_or(0)
+    }
+
+    /// Recorded click-through overlay state updates.
+    pub fn overlay_history(&self) -> Vec<OverlayState> {
+        self.state
+            .lock()
+            .map(|g| g.overlay_history.clone())
+            .unwrap_or_default()
+    }
+
+    /// Number of times [`DesktopPlatform::cancel_pending_actuation`] was called.
+    pub fn cancel_calls(&self) -> usize {
+        self.cancel_calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl DesktopPlatform for MemoryDesktopPlatform {
+    fn platform_name(&self) -> &'static str {
+        "memory"
+    }
+
+    async fn list_apps(&self) -> Result<Vec<DesktopAppRecord>, DesktopBackendError> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| DesktopBackendError::new(ErrorCode::Io, "memory platform poisoned"))?;
+        Ok(guard.apps.values().cloned().collect())
+    }
+
+    async fn list_windows(&self) -> Result<Vec<DesktopWindowInfo>, DesktopBackendError> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| DesktopBackendError::new(ErrorCode::Io, "memory platform poisoned"))?;
+        Ok(guard.windows.clone())
+    }
+
+    async fn capture_screen(&self) -> Result<DesktopScreenCapture, DesktopBackendError> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| DesktopBackendError::new(ErrorCode::Io, "memory platform poisoned"))?;
+        guard.screen_capture.clone().ok_or_else(|| {
+            DesktopBackendError::new(ErrorCode::Unsupported, "no mock screen capture configured")
+        })
+    }
+
+    async fn accessibility_snapshot(
+        &self,
+        app: &DesktopAppRecord,
+    ) -> Result<DesktopSnapshot, DesktopBackendError> {
+        let key = normalize_app_key(&app.id);
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| DesktopBackendError::new(ErrorCode::Io, "memory platform poisoned"))?;
+        guard.accessibility_snapshot_calls = guard.accessibility_snapshot_calls.saturating_add(1);
+        let elements = guard.snapshots.get(&key).cloned().unwrap_or_default();
+        let windows: Vec<DesktopWindowInfo> = guard
+            .windows
+            .iter()
+            .filter(|w| normalize_app_key(&w.app_id) == key)
+            .cloned()
+            .collect();
+        Ok(DesktopSnapshot {
+            app_id: app.id.clone(),
+            driver: DesktopAppDriver::Accessibility,
+            protocol: None,
+            captured_at: Utc::now().to_rfc3339(),
+            revision: guard.accessibility_snapshot_calls as u64,
+            windows,
+            elements,
+            nsh_snapshot: None,
+        })
+    }
+
+    async fn accessibility_act(
+        &self,
+        app: &DesktopAppRecord,
+        request: &DesktopActionRequest,
+        mut cancel: DesktopCancelSignal,
+    ) -> Result<Value, DesktopBackendError> {
+        if cancel.is_cancelled() {
+            return Err(DesktopBackendError::new(
+                ErrorCode::NoAccess,
+                "actuation cancelled before execution by Takeover",
+            ));
+        }
+        let delay = self.state.lock().ok().and_then(|g| g.action_delay);
+        self.in_flight_started.notify_waiters();
+        if let Some(delay) = delay {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Err(DesktopBackendError::new(
+                        ErrorCode::NoAccess,
+                        "actuation interrupted immediately by Takeover",
+                    ));
+                }
+                () = tokio::time::sleep(delay) => {}
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(DesktopBackendError::new(
+                ErrorCode::NoAccess,
+                "actuation cancelled by Takeover",
+            ));
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| DesktopBackendError::new(ErrorCode::Io, "memory platform poisoned"))?;
+        guard
+            .accessibility_actions
+            .push(RecordedAccessibilityAction {
+                app_id: app.id.clone(),
+                request: request.clone(),
+            });
+        Ok(json!({
+            "ok": true,
+            "driver": "accessibility",
+            "app_id": app.id,
+            "action": request.action,
+        }))
+    }
+
+    async fn is_secure_input_active(&self) -> Result<bool, DesktopBackendError> {
+        Ok(self.secure_input_active.load(Ordering::SeqCst))
+    }
+
+    async fn sync_overlay(&self, state: &OverlayState) -> Result<(), DesktopBackendError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| DesktopBackendError::new(ErrorCode::Io, "memory platform poisoned"))?;
+        guard.overlay_history.push(state.clone());
+        Ok(())
+    }
+
+    async fn cancel_pending_actuation(&self) -> Result<(), DesktopBackendError> {
+        self.cancel_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}

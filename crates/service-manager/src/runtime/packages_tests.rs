@@ -105,6 +105,29 @@ fn prepare_fileserver_launch_grant_requires_gdrive_fileserver_identity_and_netwo
 }
 
 #[test]
+fn prepare_fileserver_launch_grant_gates_desktop_fileserver_env_by_package_identity() {
+    let denied = prepare_fileserver_launch_grant(
+        "third-party-pack",
+        "desktop",
+        FileserverMountAccess::ReadWrite,
+        false,
+        TrustPosture::Governed,
+        None,
+        None,
+    );
+    assert!(
+        !denied.runtime_env.contains_key("ALAN_DESKTOPFS_ALLOW_APPS"),
+        "third-party package must not inherit desktop-fileserver allowlist env"
+    );
+    assert!(
+        !denied
+            .runtime_env
+            .contains_key("ALAN_DESKTOPFS_NSH_DISCOVERY_DIRS"),
+        "third-party package must not inherit desktop-fileserver discovery dir env"
+    );
+}
+
+#[test]
 fn preinstalled_github_fileserver_snapshot_matches_source_and_seeds_catalog_only() {
     let pkg_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("packages/github-fileserver");
     let embedded = preinstalled_github_fileserver_snapshot().unwrap();

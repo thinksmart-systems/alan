@@ -1,0 +1,19 @@
+schema_version = 1
+kind = "fileserver"
+version = "0.1.0"
+description = "Desktop observation and Accessibility aP file-server package preferring nsh-agent/0.3 semantic bridges."
+
+[fileserver]
+id = "desktop"
+description = "Mounts per-app allowlisted GUI observation and actuation at /mnt/desktop: prefers nsh-agent/0.3 semantic bridges, enforces sensitive-surface human Yield, click-through presence overlay, and instant Takeover."
+entrypoint = "bin/desktopfs"
+allow_network = false
+network_domains = []
+timeout_secs = 30
+max_message_bytes = 1048576
+
+[fileserver.transport]
+type = "stdio"
+command = "bin/desktopfs"
+args = []
+env = {}

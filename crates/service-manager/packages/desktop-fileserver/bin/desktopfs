@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Quartermaster `fileserver` entrypoint for `desktopfs` (`/srv/desktop` -> `/mnt/desktop`).
+#
+# Integration contract:
+# - Installed atomically via `alan q install crates/service-manager/packages/desktop-fileserver`
+#   with `kind = "fileserver"` (zero ambient authority: empty per-app allowlist, no network,
+#   no process spawn or mount granted at install time).
+# - When explicitly started by Alan Service Manager or `Alan.app` (Phase C3 `/mnt/term/ui/<app>`),
+#   this wrapper execs `alan __fileserver-desktop` speaking framed aP wire requests/responses
+#   over stdin/stdout (`alan_service_manager::desktopfs::serve_stdio`).
+# - Prefers `nsh-agent/0.3` semantic bridges where available, falls back to the isolated OS
+#   Accessibility / ScreenCapture adapter, enforces per-app allowlists + sensitive-surface Yield
+#   gating + click-through overlay auto-suspending on secure input, and halts immediately on Takeover.
+
+exec "${ALAN_BIN:-alan}" __fileserver-desktop "$@"
