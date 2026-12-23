@@ -13,11 +13,17 @@ use std::path::{Component, Path, PathBuf};
 
 use alan_ap::ErrorCode;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReadDenyRule {
+    prefix: Vec<String>,
+    wildcard_tail: bool,
+}
+
 /// Read-denylist, Layer 2 filename redaction, and protected-subpath write policy
 /// for one `HostDirFs` export.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostDirPolicy {
-    read_denied_subpaths: Vec<Vec<String>>,
+    read_denied_subpaths: Vec<ReadDenyRule>,
     write_protected_components: Vec<String>,
     root_write_protected: bool,
     redact_secret_filenames: bool,
@@ -53,21 +59,42 @@ impl HostDirPolicy {
         for deny_path in read_denylist {
             let normalized_deny = lexically_normalize(deny_path);
             let resolved_deny = resolve_with_existing_parents(&normalized_deny);
+            let wildcard_tail = is_cargo_credentials_path(&resolved_deny)
+                || is_cargo_credentials_path(&normalized_deny);
 
-            let denies_root = strip_prefix_components(&canonical_root, &resolved_deny).is_some()
-                || strip_prefix_components(&normalized_root, &normalized_deny).is_some();
+            let denies_root = strip_prefix_components_with_wildcard(
+                &canonical_root,
+                &resolved_deny,
+                wildcard_tail,
+            )
+            .is_some()
+                || strip_prefix_components_with_wildcard(
+                    &normalized_root,
+                    &normalized_deny,
+                    wildcard_tail,
+                )
+                .is_some();
             if denies_root {
-                if !read_denied_subpaths.iter().any(Vec::is_empty) {
-                    read_denied_subpaths.push(Vec::new());
+                let root_rule = ReadDenyRule {
+                    prefix: Vec::new(),
+                    wildcard_tail: false,
+                };
+                if !read_denied_subpaths.contains(&root_rule) {
+                    read_denied_subpaths.push(root_rule);
                 }
                 continue;
             }
 
             if let Some(subpath) = strip_prefix_components(&resolved_deny, &canonical_root)
                 .or_else(|| strip_prefix_components(&normalized_deny, &normalized_root))
-                && !read_denied_subpaths.contains(&subpath)
             {
-                read_denied_subpaths.push(subpath);
+                let rule = ReadDenyRule {
+                    prefix: subpath,
+                    wildcard_tail,
+                };
+                if !read_denied_subpaths.contains(&rule) {
+                    read_denied_subpaths.push(rule);
+                }
             }
         }
 
@@ -87,14 +114,14 @@ impl HostDirPolicy {
     pub(crate) fn is_read_denied(&self, rel: &[String]) -> bool {
         self.read_denied_subpaths
             .iter()
-            .any(|prefix| subpath_matches_prefix(prefix, rel))
+            .any(|rule| subpath_matches_rule(rule, rel))
     }
 
     /// Whether `[parent_rel..., child_name]` falls under any Layer 1 read-denied subpath.
     pub(crate) fn is_child_read_denied(&self, parent_rel: &[String], child_name: &str) -> bool {
         self.read_denied_subpaths
             .iter()
-            .any(|prefix| child_matches_prefix(prefix, parent_rel, child_name))
+            .any(|rule| child_matches_rule(rule, parent_rel, child_name))
     }
 
     /// Whether `rel` is subject to Layer 2 filename-pattern redaction (visible in
@@ -230,22 +257,24 @@ fn component_starts_with(prefix: &str, actual: &str) -> bool {
     }
 }
 
-/// Match Layer 1 subpath prefixes, treating `.cargo/credentials` as covering
-/// `.cargo/credentials*` (e.g. `credentials`, `credentials.toml`, backups).
-fn is_cargo_credentials_prefix(prefix: &[String]) -> bool {
-    prefix.len() >= 2
-        && component_matches(".cargo", &prefix[prefix.len() - 2])
-        && component_matches("credentials", &prefix[prefix.len() - 1])
+/// Recognize an absolute Layer 1 `.cargo/credentials` entry before mount-root
+/// stripping so mounting `~/.cargo` directly preserves `.cargo/credentials*`.
+fn is_cargo_credentials_path(path: &Path) -> bool {
+    let Some(parts) = absolute_normal_components(path) else {
+        return false;
+    };
+    parts.len() >= 2
+        && component_matches(".cargo", &parts[parts.len() - 2])
+        && component_matches("credentials", &parts[parts.len() - 1])
 }
 
-fn subpath_matches_prefix(prefix: &[String], rel: &[String]) -> bool {
-    if rel.len() < prefix.len() {
+fn subpath_matches_rule(rule: &ReadDenyRule, rel: &[String]) -> bool {
+    if rel.len() < rule.prefix.len() {
         return false;
     }
-    let wildcard_tail = is_cargo_credentials_prefix(prefix);
-    prefix.iter().enumerate().all(|(idx, denied)| {
+    rule.prefix.iter().enumerate().all(|(idx, denied)| {
         let actual = rel[idx].as_str();
-        if wildcard_tail && idx + 1 == prefix.len() {
+        if rule.wildcard_tail && idx + 1 == rule.prefix.len() {
             component_starts_with(denied, actual)
         } else {
             component_matches(denied, actual)
@@ -253,18 +282,17 @@ fn subpath_matches_prefix(prefix: &[String], rel: &[String]) -> bool {
     })
 }
 
-fn child_matches_prefix(prefix: &[String], parent_rel: &[String], child_name: &str) -> bool {
-    if prefix.len() > parent_rel.len() + 1 {
+fn child_matches_rule(rule: &ReadDenyRule, parent_rel: &[String], child_name: &str) -> bool {
+    if rule.prefix.len() > parent_rel.len() + 1 {
         return false;
     }
-    let wildcard_tail = is_cargo_credentials_prefix(prefix);
-    prefix.iter().enumerate().all(|(idx, denied)| {
+    rule.prefix.iter().enumerate().all(|(idx, denied)| {
         let candidate = if idx < parent_rel.len() {
             parent_rel[idx].as_str()
         } else {
             child_name
         };
-        if wildcard_tail && idx + 1 == prefix.len() {
+        if rule.wildcard_tail && idx + 1 == rule.prefix.len() {
             component_starts_with(denied, candidate)
         } else {
             component_matches(denied, candidate)
@@ -338,16 +366,27 @@ fn absolute_normal_components(path: &Path) -> Option<Vec<String>> {
 }
 
 fn strip_prefix_components(path: &Path, base: &Path) -> Option<Vec<String>> {
+    strip_prefix_components_with_wildcard(path, base, false)
+}
+
+fn strip_prefix_components_with_wildcard(
+    path: &Path,
+    base: &Path,
+    wildcard_tail: bool,
+) -> Option<Vec<String>> {
     let path_parts = absolute_normal_components(path)?;
     let base_parts = absolute_normal_components(base)?;
     if path_parts.len() < base_parts.len() {
         return None;
     }
-    if base_parts
-        .iter()
-        .zip(&path_parts)
-        .all(|(b, p)| component_matches(b, p))
-    {
+    if base_parts.iter().enumerate().all(|(idx, b)| {
+        let p = &path_parts[idx];
+        if wildcard_tail && idx + 1 == base_parts.len() {
+            component_starts_with(b, p)
+        } else {
+            component_matches(b, p)
+        }
+    }) {
         Some(path_parts[base_parts.len()..].to_vec())
     } else {
         None

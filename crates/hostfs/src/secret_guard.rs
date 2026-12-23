@@ -10,15 +10,14 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::os::unix::fs::MetadataExt;
+use std::sync::Arc;
 use std::time::Duration;
 
-use alan_ap::{ErrorCode, Offset};
+use alan_ap::{ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, Qid, Stat};
+use async_trait::async_trait;
 
 use crate::policy::component_matches;
-use crate::{
-    HostDirFs, HostDirPolicy, HostDirState, HostEntryKind, HostFileIdentity, HostHandle,
-    validate_rel,
-};
+use crate::{HostDirFs, HostDirPolicy, HostDirState, HostEntryKind, HostFileIdentity, HostHandle};
 
 /// Hard upper bound for one human-approved single-use Layer 2 secret read (1 MiB).
 pub const MAX_SINGLE_USE_SECRET_READ_BYTES: u64 = 1024 * 1024;
@@ -45,41 +44,54 @@ pub fn is_layer2_secret_filename(name: &str) -> bool {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SingleUseSecretPermit {
+    caller_id: Option<u64>,
     rel: Vec<String>,
     identity: HostFileIdentity,
 }
 
 /// Volatile in-memory permits for explicit single-use Layer 2 file reads.
 ///
-/// Permits are never persisted, never widen to sibling files, and are consumed
-/// atomically on the first matching `open(OpenMode::Read)`.
+/// Permits are never persisted, never widen to sibling files, stay bound to the
+/// authorized caller identity (when process-scoped), and are consumed atomically
+/// on the first matching `open(OpenMode::Read)`.
 #[derive(Default)]
 pub(crate) struct SingleUseSecretReads {
     permits: Vec<SingleUseSecretPermit>,
 }
 
 impl SingleUseSecretReads {
-    pub(crate) fn grant(&mut self, rel: Vec<String>, identity: HostFileIdentity) {
-        self.permits
-            .retain(|existing| !rel_matches(&existing.rel, &rel));
-        self.permits.push(SingleUseSecretPermit { rel, identity });
+    pub(crate) fn grant(
+        &mut self,
+        caller_id: Option<u64>,
+        rel: Vec<String>,
+        identity: HostFileIdentity,
+    ) {
+        self.permits.retain(|existing| {
+            existing.caller_id != caller_id || !rel_matches(&existing.rel, &rel)
+        });
+        self.permits.push(SingleUseSecretPermit {
+            caller_id,
+            rel,
+            identity,
+        });
     }
 
-    pub(crate) fn has_permit(&self, rel: &[String]) -> bool {
+    pub(crate) fn has_permit(&self, caller_id: Option<u64>, rel: &[String]) -> bool {
         self.permits
             .iter()
-            .any(|permit| rel_matches(&permit.rel, rel))
+            .any(|permit| permit.caller_id == caller_id && rel_matches(&permit.rel, rel))
     }
 
     pub(crate) fn take_matching(
         &mut self,
+        caller_id: Option<u64>,
         rel: &[String],
         metadata: &std::fs::Metadata,
     ) -> Option<ActiveSecretRead> {
         let index = self
             .permits
             .iter()
-            .position(|permit| rel_matches(&permit.rel, rel))?;
+            .position(|permit| permit.caller_id == caller_id && rel_matches(&permit.rel, rel))?;
         let permit = self.permits.swap_remove(index);
         if metadata.is_file() && HostFileIdentity::from_metadata(metadata) == permit.identity {
             Some(ActiveSecretRead {
@@ -125,11 +137,42 @@ impl HostDirFs {
         self.policy.is_layer2_redacted(rel)
     }
 
-    /// Authorize one bounded, non-persistent read of a specific Layer 2 file.
+    /// Authorize one bounded, non-persistent read of a specific Layer 2 file
+    /// on an unscoped direct handle.
     ///
     /// Layer 1 exclusions, symlinks, directories, missing files, and non-Layer-2
     /// paths fail closed without recording any permit.
     pub fn grant_single_use_secret_read(&self, rel: &[String]) -> Result<(), ErrorCode> {
+        self.grant_single_use_secret_read_inner(None, rel)
+    }
+
+    /// Authorize one bounded, non-persistent read of a specific Layer 2 file
+    /// bound strictly to `caller_id` (projected via [`Self::scoped_for_caller`]).
+    ///
+    /// Other callers sharing the same underlying `HostDirFs` cannot consume or
+    /// read through a permit issued to `caller_id`.
+    pub fn grant_single_use_secret_read_for_caller(
+        &self,
+        caller_id: u64,
+        rel: &[String],
+    ) -> Result<(), ErrorCode> {
+        self.grant_single_use_secret_read_inner(Some(caller_id), rel)
+    }
+
+    /// Return a caller-scoped [`FileServer`] view over this export whose fids
+    /// and single-use Layer 2 permits are isolated to `caller_id`.
+    pub fn scoped_for_caller(self: &Arc<Self>, caller_id: u64) -> Arc<dyn FileServer> {
+        Arc::new(ScopedHostDirFs {
+            inner: Arc::clone(self),
+            caller_id,
+        })
+    }
+
+    fn grant_single_use_secret_read_inner(
+        &self,
+        caller_id: Option<u64>,
+        rel: &[String],
+    ) -> Result<(), ErrorCode> {
         validate_rel(rel)?;
         let mut state = self.live_state()?;
         self.policy.check_read(rel)?;
@@ -141,6 +184,7 @@ impl HostDirFs {
             return Err(ErrorCode::BadRequest);
         }
         state.secret_reads.grant(
+            caller_id,
             rel.to_vec(),
             HostFileIdentity::from_metadata(&handle.metadata),
         );
@@ -148,19 +192,119 @@ impl HostDirFs {
     }
 }
 
+struct ScopedHostDirFs {
+    inner: Arc<HostDirFs>,
+    caller_id: u64,
+}
+
+#[async_trait]
+impl FileServer for HostDirFs {
+    async fn walk(&self, fid: Fid, newfid: Fid, names: &[String]) -> Result<Qid, ErrorCode> {
+        self.walk_for_caller(None, fid, newfid, names).await
+    }
+
+    async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
+        self.open_for_caller(None, fid, mode).await
+    }
+
+    async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
+        self.read_for_caller(None, fid, offset, count).await
+    }
+
+    async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
+        self.write_for_caller(None, fid, offset, data).await
+    }
+
+    async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
+        self.stat_for_caller(None, fid).await
+    }
+
+    async fn create(
+        &self,
+        fid: Fid,
+        newfid: Fid,
+        name: &str,
+        kind: FileKind,
+    ) -> Result<Qid, ErrorCode> {
+        self.create_for_caller(None, fid, newfid, name, kind).await
+    }
+
+    async fn remove(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.remove_for_caller(None, fid).await
+    }
+
+    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.clunk_for_caller(None, fid).await
+    }
+}
+
+#[async_trait]
+impl FileServer for ScopedHostDirFs {
+    async fn walk(&self, fid: Fid, newfid: Fid, names: &[String]) -> Result<Qid, ErrorCode> {
+        self.inner
+            .walk_for_caller(Some(self.caller_id), fid, newfid, names)
+            .await
+    }
+
+    async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
+        self.inner
+            .open_for_caller(Some(self.caller_id), fid, mode)
+            .await
+    }
+
+    async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
+        self.inner
+            .read_for_caller(Some(self.caller_id), fid, offset, count)
+            .await
+    }
+
+    async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
+        self.inner
+            .write_for_caller(Some(self.caller_id), fid, offset, data)
+            .await
+    }
+
+    async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
+        self.inner.stat_for_caller(Some(self.caller_id), fid).await
+    }
+
+    async fn create(
+        &self,
+        fid: Fid,
+        newfid: Fid,
+        name: &str,
+        kind: FileKind,
+    ) -> Result<Qid, ErrorCode> {
+        self.inner
+            .create_for_caller(Some(self.caller_id), fid, newfid, name, kind)
+            .await
+    }
+
+    async fn remove(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.inner
+            .remove_for_caller(Some(self.caller_id), fid)
+            .await
+    }
+
+    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.inner.clunk_for_caller(Some(self.caller_id), fid).await
+    }
+}
+
 pub(crate) fn authorize_open_read_layer2(
     fs: &HostDirFs,
     state: &mut HostDirState,
+    caller_id: Option<u64>,
     rel: &[String],
 ) -> Result<(HostHandle, Option<ActiveSecretRead>), ErrorCode> {
     if fs.policy.is_layer2_redacted(rel) && fs.entry_kind_for_rel(rel)? == HostEntryKind::File {
-        if !state.secret_reads.has_permit(rel) {
+        if !state.secret_reads.has_permit(caller_id, rel) {
             return Err(ErrorCode::SecretRedacted);
         }
         let handle = fs.existing_handle(rel)?;
         let permit = state
             .secret_reads
-            .take_matching(rel, &handle.metadata)
+            .take_matching(caller_id, rel, &handle.metadata)
             .ok_or(ErrorCode::SecretRedacted)?;
         return Ok((handle, Some(permit)));
     }
@@ -243,6 +387,26 @@ pub(crate) fn qid_version_from_duration(duration: Duration) -> u32 {
     duration.as_secs().hash(&mut hasher);
     duration.subsec_nanos().hash(&mut hasher);
     hasher.finish() as u32
+}
+
+pub(crate) fn validate_rel(rel: &[String]) -> Result<(), ErrorCode> {
+    for name in rel {
+        validate_name(name)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_name(name: &str) -> Result<(), ErrorCode> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\n')
+        || name.contains('\0')
+    {
+        return Err(ErrorCode::BadRequest);
+    }
+    Ok(())
 }
 
 pub(crate) fn slice(bytes: &[u8], offset: Offset, count: u32) -> Vec<u8> {
@@ -531,5 +695,85 @@ mod tests {
             fs.walk(Fid::ROOT, Fid::new(4), &[".env".into()]).await,
             Err(ErrorCode::NoAccess)
         );
+    }
+
+    #[tokio::test]
+    async fn direct_cargo_mount_preserves_credentials_wildcard_and_permits_stay_caller_scoped() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let cargo_dir = home.join(".cargo");
+        std::fs::create_dir_all(&cargo_dir).unwrap();
+        std::fs::write(cargo_dir.join("credentials"), "TOKEN_RAW").unwrap();
+        std::fs::write(cargo_dir.join("credentials.toml"), "TOKEN_TOML").unwrap();
+        std::fs::write(cargo_dir.join("credentials.bak"), "TOKEN_BAK").unwrap();
+        std::fs::write(cargo_dir.join("config.toml"), "[net]\n").unwrap();
+        std::fs::write(cargo_dir.join(".env"), "CARGO_ENV=secret\n").unwrap();
+
+        let denylist = vec![home.join(".cargo/credentials")];
+        let policy = HostDirPolicy::for_host_mount(&cargo_dir, &denylist, &[]);
+        let fs = Arc::new(
+            HostDirFs::new(&cargo_dir, HostDirAccess::ReadOnly)
+                .unwrap()
+                .with_policy(policy),
+        );
+
+        // 1. Direct `.cargo` mount hides `credentials`, `credentials.toml`, and `credentials.bak`.
+        let listing = String::from_utf8(fs.read(Fid::ROOT, 0, 4096).await.unwrap()).unwrap();
+        let names: Vec<&str> = listing.lines().collect();
+        assert!(names.contains(&"config.toml"));
+        assert!(names.contains(&".env"));
+        for hidden in ["credentials", "credentials.toml", "credentials.bak"] {
+            assert!(!names.contains(&hidden), "{hidden} must be hidden");
+            assert_eq!(
+                fs.walk(Fid::ROOT, Fid::new(1), &[hidden.to_string()]).await,
+                Err(ErrorCode::NoAccess),
+                "{hidden} must fail walk with NoAccess"
+            );
+            assert_eq!(
+                fs.grant_single_use_secret_read_for_caller(10, &[hidden.to_string()]),
+                Err(ErrorCode::NoAccess)
+            );
+        }
+
+        // 2. Caller-scoped permit issued to caller 10 cannot be consumed by caller 20 or unscoped handles.
+        let caller_10 = fs.scoped_for_caller(10);
+        let caller_20 = fs.scoped_for_caller(20);
+        fs.grant_single_use_secret_read_for_caller(10, &[".env".into()])
+            .unwrap();
+
+        caller_20
+            .walk(Fid::ROOT, Fid::new(1), &[".env".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            caller_20.open(Fid::new(1), OpenMode::Read).await,
+            Err(ErrorCode::SecretRedacted)
+        );
+        caller_20.clunk(Fid::new(1)).await.unwrap();
+
+        fs.walk(Fid::ROOT, Fid::new(1), &[".env".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            fs.open(Fid::new(1), OpenMode::Read).await,
+            Err(ErrorCode::SecretRedacted)
+        );
+        fs.clunk(Fid::new(1)).await.unwrap();
+
+        // Caller 10 still holds its intact single-use permit, and its open fid is isolated from caller 20.
+        caller_10
+            .walk(Fid::ROOT, Fid::new(1), &[".env".into()])
+            .await
+            .unwrap();
+        caller_10.open(Fid::new(1), OpenMode::Read).await.unwrap();
+        assert_eq!(
+            caller_20.read(Fid::new(1), 0, 64).await,
+            Err(ErrorCode::NotFound)
+        );
+        assert_eq!(
+            caller_10.read(Fid::new(1), 0, 64).await.unwrap(),
+            b"CARGO_ENV=secret\n"
+        );
+        caller_10.clunk(Fid::new(1)).await.unwrap();
     }
 }

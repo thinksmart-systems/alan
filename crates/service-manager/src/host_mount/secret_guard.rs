@@ -348,7 +348,9 @@ impl HostMountService {
             (request, target, grant.export.clone(), grant.public.clone())
         };
 
-        if let Err(code) = export.grant_single_use_secret_read(&target.relative_path) {
+        if let Err(code) =
+            export.grant_single_use_secret_read(request.requesting_pid, &target.relative_path)
+        {
             let error_msg = format!("Host export refused single-use secret read override: {code}");
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = state.requests.get_mut(request_id) {
@@ -507,6 +509,10 @@ mod tests {
             InProcessTransport::new(self.tree.clone())
         }
 
+        fn file_tree_for_process(&self, pid: u64) -> InProcessTransport {
+            InProcessTransport::new(self.tree.scoped_for_caller(pid))
+        }
+
         fn revoke(&self) {
             self.tree.revoke();
         }
@@ -523,8 +529,13 @@ mod tests {
             self.tree.is_layer2_redacted(relative_path)
         }
 
-        fn grant_single_use_secret_read(&self, relative_path: &[String]) -> Result<(), ErrorCode> {
-            self.tree.grant_single_use_secret_read(relative_path)
+        fn grant_single_use_secret_read(
+            &self,
+            pid: u64,
+            relative_path: &[String],
+        ) -> Result<(), ErrorCode> {
+            self.tree
+                .grant_single_use_secret_read_for_caller(pid, relative_path)
         }
     }
 
@@ -669,6 +680,22 @@ mod tests {
             )
             .unwrap();
 
+        // Delegate the same grant to child PID 10; permits approved for parent PID 9 must stay bound to PID 9.
+        let child_ns = LiveNamespace::new(Namespace::new());
+        service
+            .register_child_process(
+                Pid::new(9),
+                Pid::new(10),
+                child_ns.clone(),
+                &[alan_agent_protocol::SpawnHostMount {
+                    grant: "grant-project".to_string(),
+                    target: "/mnt/project".into(),
+                    access: alan_agent_protocol::SpawnMountAccess::ReadOnly,
+                }],
+            )
+            .unwrap();
+        let child_root = InProcessTransport::new(Arc::new(MountFs::from_live_namespace(child_ns)));
+
         // Requesting read_write override for a Layer 2 file fails closed without creating a pending request.
         assert_eq!(
             clone_commit_request(&service, 9, "/mnt/project/.env", "read_write").await,
@@ -685,15 +712,38 @@ mod tests {
         assert_eq!(pending.namespace_path, "/mnt/project/.env");
         assert_eq!(pending.relative_path, vec![".env".to_string()]);
 
-        // Approving grants one bounded read on `.env` without creating a new standing grant.
+        // Approving grants one bounded read on `.env` for PID 9 without creating a new standing grant.
         let approved = service
             .approve_single_use_secret_read(&req_id, "local-user")
             .unwrap();
         assert_eq!(approved.id, "grant-project");
         assert_eq!(service.grant_ids_visible_to(Some(9)), vec!["grant-project"]);
 
+        // Child PID 10 sharing the delegated export CANNOT steal or consume PID 9's permit.
+        child_root
+            .call(Request::Walk {
+                fid: Fid::ROOT,
+                newfid: Fid::new(10),
+                names: vec!["mnt".into(), "project".into(), ".env".into()],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            child_root
+                .call(Request::Open {
+                    fid: Fid::new(10),
+                    mode: OpenMode::Read,
+                })
+                .await,
+            Err(ErrorCode::SecretRedacted)
+        );
+        child_root
+            .call(Request::Clunk { fid: Fid::new(10) })
+            .await
+            .unwrap();
+
         let root = InProcessTransport::new(Arc::new(MountFs::from_live_namespace(ns)));
-        // First read of `.env` succeeds.
+        // First read of `.env` by authorized parent PID 9 still succeeds.
         root.call(Request::Walk {
             fid: Fid::ROOT,
             newfid: Fid::new(10),

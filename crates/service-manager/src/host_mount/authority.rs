@@ -130,7 +130,7 @@ impl HostMountService {
             );
             namespace.replace_mount(
                 &namespace_path,
-                existing.export.file_tree(),
+                existing.export.file_tree_for_process(pid.as_u64()),
                 access.kernel(),
             );
             existing.projections.push(Projection {
@@ -149,7 +149,11 @@ impl HostMountService {
                 provenance,
                 active: true,
             };
-            namespace.replace_mount(&namespace_path, export.file_tree(), access.kernel());
+            namespace.replace_mount(
+                &namespace_path,
+                export.file_tree_for_process(pid.as_u64()),
+                access.kernel(),
+            );
             state.grants.insert(
                 id.clone(),
                 Grant {

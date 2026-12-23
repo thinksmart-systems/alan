@@ -67,6 +67,11 @@ impl HostMountAccess {
 /// native Tool authority, but it never receives or stores the raw Host path.
 pub trait HostMountExport: std::fmt::Debug + Send + Sync {
     fn file_tree(&self) -> InProcessTransport;
+    /// Return a Process-scoped transport for `pid` so fids and single-use Layer 2
+    /// secret read permits remain isolated to the authorized Process.
+    fn file_tree_for_process(&self, _pid: u64) -> InProcessTransport {
+        self.file_tree()
+    }
     /// Invalidate all exported fids and discard buffered writes before returning.
     fn revoke(&self);
     fn as_any(&self) -> &dyn Any;
@@ -78,8 +83,13 @@ pub trait HostMountExport: std::fmt::Debug + Send + Sync {
     fn is_layer2_redacted(&self, _relative_path: &[String]) -> bool {
         false
     }
-    /// Grant one bounded, non-persistent single-use read override for one Layer 2 file.
-    fn grant_single_use_secret_read(&self, _relative_path: &[String]) -> Result<(), ErrorCode> {
+    /// Grant one bounded, non-persistent single-use read override for one Layer 2 file
+    /// bound strictly to `pid`.
+    fn grant_single_use_secret_read(
+        &self,
+        _pid: u64,
+        _relative_path: &[String],
+    ) -> Result<(), ErrorCode> {
         Err(ErrorCode::Unsupported)
     }
 }
@@ -313,7 +323,7 @@ impl HostMountService {
         for projection in delegated {
             namespace.replace_mount(
                 &projection.target,
-                projection.export.file_tree(),
+                projection.export.file_tree_for_process(pid.as_u64()),
                 projection.access.kernel(),
             );
             state
@@ -595,7 +605,11 @@ impl HostMountService {
                 });
             }
         }
-        namespace.replace_mount(&namespace_path, export.file_tree(), access.kernel());
+        namespace.replace_mount(
+            &namespace_path,
+            export.file_tree_for_process(pid.as_u64()),
+            access.kernel(),
+        );
         let grant = state
             .grants
             .get_mut(grant_id)

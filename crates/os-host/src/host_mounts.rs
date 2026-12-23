@@ -62,6 +62,10 @@ impl HostMountExport for NativeHostMountExport {
         InProcessTransport::new(self.tree.clone())
     }
 
+    fn file_tree_for_process(&self, pid: u64) -> InProcessTransport {
+        InProcessTransport::new(self.tree.scoped_for_caller(pid))
+    }
+
     fn revoke(&self) {
         self.tree.revoke();
     }
@@ -78,8 +82,13 @@ impl HostMountExport for NativeHostMountExport {
         self.tree.is_layer2_redacted(relative_path)
     }
 
-    fn grant_single_use_secret_read(&self, relative_path: &[String]) -> Result<(), ErrorCode> {
-        self.tree.grant_single_use_secret_read(relative_path)
+    fn grant_single_use_secret_read(
+        &self,
+        pid: u64,
+        relative_path: &[String],
+    ) -> Result<(), ErrorCode> {
+        self.tree
+            .grant_single_use_secret_read_for_caller(pid, relative_path)
     }
 }
 
