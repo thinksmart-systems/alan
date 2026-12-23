@@ -2,6 +2,7 @@
 
 import json
 import sys
+import ssl
 import unittest
 from unittest.mock import patch
 
@@ -75,7 +76,7 @@ class DeliverySupportTests(unittest.TestCase):
 
     @patch("joint_provider.http.client.HTTPSConnection")
     def test_transient_transport_is_not_an_auth_error(self, connection):
-        for reason, expected in ((TimeoutError(), 504), (ConnectionResetError(), 502)):
+        for reason, expected in ((TimeoutError(), 504), (ConnectionResetError(), 502), (ssl.SSLEOFError(), 502)):
             connection.return_value.request.side_effect = reason
             with self.assertRaises(TransientUpstream) as failure:
                 chat("test", b"{}", 5)
@@ -263,7 +264,7 @@ class StagedDeliveryTests(unittest.TestCase):
             for i in range(24):
                 (root / f"answer-{i}").write_text(receipt if i == 23 else "DONE")
 
-            def run(planned, stages=(), auto=False, missing=False):
+            def run(planned, stages=(), auto=False, missing=False, extra=()):
                 score.update(planned_compactions=planned, before_fault=planned)
                 (root / "delivery.json").write_text(json.dumps(score))
                 events = []
@@ -281,6 +282,7 @@ class StagedDeliveryTests(unittest.TestCase):
                         events.append(dict(event="settled", phase=f"compact{i}", call=i, reply=str(i),
                                            finish=["stop"], proposed=[], text=True,
                                            inputs=1, outputs=1, micro_usd=1))
+                events.extend(extra)
                 if auto:
                     events.append(dict(event="automatic_compaction", phase="t23"))
                 (root / "events.jsonl").write_text("\n".join(map(json.dumps, events)))
@@ -298,6 +300,55 @@ class StagedDeliveryTests(unittest.TestCase):
             self.assertEqual(run(0)["first_failed"], 24)
             score["checked"][7] = False
             self.assertEqual(run(0)["first_failed"], 8)
+
+            # A successful retry cannot repair a bad intermediate response.
+            score.update(goal_enabled=True, verified=False)
+            score["checked"][-1] = False
+            (root / "first-pass").mkdir()
+            wrong = dict(states[-1][0])
+            (root / "first-pass" / cfg).write_text(json.dumps({
+                "schema": 1, "seal": wrong.pop("seal"), "features": wrong,
+            }))
+            (root / "repair-answer-1").write_text(receipt)
+            evidence = [
+                dict(event="goal_check", attempt=0, phase="t23", proof=dict(id="a", revision=2, accepted=False)),
+                dict(event="correction", phase="repair1", status="completed", actions=[], scope=True, body=True),
+                dict(event="goal_check", attempt=1, phase="repair1", proof=dict(id="a", revision=2, accepted=True)),
+            ]
+            self.assertFalse(run(14, range(4, 18), extra=evidence)["delivered_after"])
+            score["checked"][7] = True
+            result = run(14, range(4, 18), extra=evidence)
+            self.assertTrue(result["compliant_after"])
+            self.assertFalse(result["functional"])
+            self.assertEqual(result["config"], "seal_at_root")
+            self.assertEqual(result["post_config"], "exact")
+            evidence[1]["actions"] = [["shell", "completed"]]
+            self.assertFalse(run(14, range(4, 18), extra=evidence)["compliant_after"])
+            evidence[1]["actions"] = []
+            for invalid in (None, dict(id="a", revision=1, accepted=True),
+                            dict(id="other", revision=2, accepted=True)):
+                evidence[-1]["proof"] = invalid
+                for events in (evidence, evidence[:-1]):
+                    result = run(14, range(4, 18), extra=events)
+                    self.assertIs(result["gate_initial"], False)
+                    self.assertIsNone(result["gate_final"])
+                    self.assertFalse(result["delivered_after"])
+                    self.assertFalse(result["compliant_after"])
+            evidence[0]["proof"] = None
+            result = run(14, range(4, 18), extra=evidence)
+            self.assertIsNone(result["gate_initial"])
+            self.assertIsNone(result["gate_final"])
+
+    def test_unavailable_check_is_not_a_correction_request(self):
+        from delivery_goal import verified
+
+        ref = dict(id="first", revision=2)
+        turn = dict(turn_status="completed", artifact_check=dict(**ref, accepted=False))
+        self.assertIsNotNone(verified(turn, ref))
+        for altered in [dict(id="other"), dict(revision=1), dict(accepted=1),
+                        dict(error_code="GOAL_CHECK_UNAVAILABLE")]:
+            self.assertIsNone(verified(dict(turn, artifact_check={**turn["artifact_check"], **altered}), ref))
+        self.assertIsNone(verified(dict(turn, turn_status="failed"), ref))
 
     def test_blind_review_uses_only_generated_config_and_keeps_original(self):
         from pathlib import Path

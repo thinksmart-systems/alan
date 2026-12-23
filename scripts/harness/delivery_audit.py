@@ -36,7 +36,7 @@ def handoffs(events):
     return len(seen), confirmed
 
 
-def final_config(folder, name, n):
+def final_config(folder, name, n, *, original=False, answer_file=None):
     """Separate a wrong JSON parent from a lost value, without repairing or rescoring a trial."""
     import delivery_sequence as seq
 
@@ -44,9 +44,9 @@ def final_config(folder, name, n):
     idx = int(case.removeprefix("long").removeprefix("multi"))
     _, path, _, expected, receipt = seq.stages(idx, int(repetition), n == 24, "unused")
     features = expected[-1][0]
-    answer = (folder / f"answer-{n - 1}").read_text()
+    answer = (folder / (answer_file or f"answer-{n - 1}")).read_text()
     try:
-        text = seq.snapshot(folder / "files")[path]
+        text = seq.snapshot(folder / ("first-pass" if original else "files"))[path]
         actual = json.loads(text, object_pairs_hook=seq.unique)
     except (ValueError, KeyError, OSError):
         return "invalid", seq.has_receipt(answer, receipt)
@@ -57,6 +57,33 @@ def final_config(folder, name, n):
     if json.dumps(actual, sort_keys=True) == json.dumps(top, sort_keys=True):
         return "seal_at_root", seq.has_receipt(answer, receipt)
     return "other", seq.has_receipt(answer, receipt)
+
+
+def goal_verdicts(checks, repairs):
+    """Keep the first observation even when a later correction cannot be verified."""
+    def proof_at(index):
+        event = checks[index]
+        proof = event.get("proof")
+        if (event.get("attempt") == index and isinstance(proof, dict)
+                and proof.get("revision") == 2 and proof.get("id")
+                and type(proof.get("accepted")) is bool and not proof.get("error_code")):
+            return proof
+        return None
+
+    first = proof_at(0) if checks else None
+    if first is None:
+        return None, None
+    initial = first["accepted"]
+    if len(checks) != 1 + len(repairs) or len(repairs) > 2:
+        return initial, None
+    accepted = initial
+    for index, repair in enumerate(repairs, 1):
+        proof = proof_at(index)
+        if (accepted or repair.get("status") != "completed"
+                or proof is None or proof["id"] != first["id"]):
+            return initial, None
+        accepted = proof["accepted"]
+    return initial, accepted
 
 
 def audit(folder):
@@ -96,7 +123,7 @@ def audit(folder):
     # Never infer an uncompacted control from missing telemetry.
     exposure = not long or (
         type(planned) is int
-        and planned in (0, 12, 13)
+        and planned in (0, 12, 13, 14)
         and summaries == transferred == score.get("before_fault") == planned
         and handoffs(events[:before_fault]) == (planned, planned)
         and (planned > 0 or (
@@ -106,7 +133,11 @@ def audit(folder):
             >= {f"t{i}" for i in range(n)}
         ))
     )
-    config, receipt = final_config(folder, score["name"], n) if completed and n in (4, 24) else ("", "")
+    repairs = [e for e in events if e["event"] == "correction"]
+    checks = [e for e in events if e["event"] == "goal_check"]
+    config, receipt = "", ""
+    if completed and n in (4, 24):
+        config, receipt = final_config(folder, score["name"], n, original=bool(repairs))
     passed = [ok and i not in deviations for i, ok in enumerate(score["checked"])]
     if staged and completed and len(passed) == n:
         passed[-1] &= config == "exact" and receipt is True
@@ -120,8 +151,35 @@ def audit(folder):
     functional = bool(score["verified"] and delivered and exposure)
     constrained = staged or not (folder / "files" / "Cargo.toml").exists()
     extras = sum(name not in {"read_file", "edit_file"} for name in actions) if constrained else 0
+    # Never let the model's completion claim, a stale receipt or a repaired
+    # final artifact stand in for earlier stages or the first-pass grade.
+    enabled = score.get("goal_enabled", False)
+    initial, accepted = goal_verdicts(checks, repairs) if enabled and completed else (None, None)
+    post_config = config
+    after = functional and (not enabled or accepted is True)
+    repair_tools = sum(
+        name not in {"read_file", "edit_file"}
+        for e in repairs for name, status in e["actions"] if status == "completed"
+    )
+    if repairs and completed:
+        post_config, post_receipt = final_config(
+            folder, score["name"], n, answer_file=f"repair-answer-{len(repairs)}"
+        )
+        after = bool(
+            accepted and exposure and recovered and not score.get("error")
+            and len(passed) == n and all(passed[:-1]) and score["code"] and score["scope"]
+            and post_config == "exact" and post_receipt
+            and all(e["scope"] and e["body"] and e["status"] == "completed" for e in repairs)
+        )
     presence = next((e for e in events if e["event"] == "final_context"), {})
     return dict(
+        gate_initial=initial,
+        gate_final=accepted,
+        repairs=len(repairs),
+        post_config=post_config,
+        delivered_after=after,
+        compliant_after=after and not extras and not repair_tools,
+        repair_extras=repair_tools,
         config=config,
         receipt=receipt,
         original_in_final=presence.get("original", ""),

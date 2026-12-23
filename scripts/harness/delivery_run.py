@@ -23,6 +23,7 @@ import delivery_cases as dc
 import delivery_lab as supervise
 import delivery_sequence as sequence
 import delivery_review as review
+import delivery_goal as goals
 import delivery_slices as slices
 import engineering
 import joint_provider as j
@@ -197,7 +198,7 @@ def review_trial(l, relay, name, seq, secret, source):
         assert invoke("stop").get("stopped")
 
 
-def trial(l, relay, name, seq, secret, checkpoints=12):
+def trial(l, relay, name, seq, secret, checkpoints=12, with_goal=False):
     job, d, files, grant = new_job(relay, name, seq, secret)
     plan = None
     case, repeat = name.split("-")
@@ -244,6 +245,7 @@ def trial(l, relay, name, seq, secret, checkpoints=12):
         turns=len(prompts),
         checked=[],
         compactions=0,
+        goal_enabled=with_goal,
         planned_compactions=checkpoints if long else 0,
         verified=False,
         scope=False,
@@ -263,7 +265,10 @@ def trial(l, relay, name, seq, secret, checkpoints=12):
             score["target"] = target
             l.monitor("visible", lambda m: m["external"] >= 1 and m["needs_you"] >= 1)
             l.owner_fixture(target, "grant")
+        goal = goals.bind(l, grant, idx, number, 1) if with_goal else None
         for n, prompt in enumerate(prompts):
+            if goal and n == 1:
+                goal = goals.bind(l, grant, idx, number, 2, goal)
             job.phase = "t" + str(n)
             job.before = snap(files)
             job.fault = None
@@ -271,7 +276,8 @@ def trial(l, relay, name, seq, secret, checkpoints=12):
                 job.fault = ("blank", "503", "504", "eof")[idx % 4]
                 score["planned"] = job.fault
                 score["before_fault"] = score["confirmed"]
-            submitted = invoke("submit", intent="force_agent", prompt=prompt)
+            binding = {"goal": goal} if goal and n == len(prompts) - 1 else {}
+            submitted = invoke("submit", intent="force_agent", prompt=prompt, **binding)
             assert not submitted["isError"], submitted
             sid = submitted["submission_id"]
             v = l.wait(invoke, sid, 900)
@@ -322,6 +328,8 @@ def trial(l, relay, name, seq, secret, checkpoints=12):
                     score["compactions"] += 1
                     need_handoff = True
                 record()
+        if goal and len(score["checked"]) == len(prompts):
+            goals.finish(l, invoke, job, goal, v, grant, plan)
         score["verified"] = len(score["checked"]) == len(prompts) and all(score["checked"])
         if plan:
             score["verified"] &= bool(score.get("recovered"))
@@ -361,7 +369,8 @@ def main():
         "--live", action="store_true", help="Allow Command Code billing. Read credential on stdin."
     )
     parser.add_argument("--workers", type=int, choices=(1, 2, 3), default=1)
-    parser.add_argument("--checkpoints", type=int, choices=(0, 12, 13), default=12)
+    parser.add_argument("--checkpoints", type=int, choices=(0, 12, 13, 14), default=12)
+    parser.add_argument("--with-goal", action="store_true", help="Bind a durable goal and allow up to two corrections")
     parser.add_argument("--review-from", type=Path, help="Check synthetic configs from a previous long run")
     parser.add_argument("jobs", nargs="*", help="Names with repetition, e.g. tokens-1 multi3-1 long0-2")
     args = parser.parse_args()
@@ -380,6 +389,8 @@ def main():
             or re.fullmatch(r"(?:multi[0-9]|long[0-4])", case)
         ) or repeat not in ("1", "2", "3"):
             parser.error("invalid task")
+    if args.with_goal and (args.review_from or not args.live or any(not name.startswith("long") for name in args.jobs)):
+        parser.error("--with-goal needs explicit live long jobs without --review-from")
     if args.review_from and (not args.live or any(not name.startswith("long") for name in args.jobs)):
         parser.error("review requires explicit live long tasks")
     app = args.app.resolve()
@@ -412,7 +423,7 @@ def main():
             if not relay.error and not (t / "pause").exists():
                 if args.review_from:
                     return review_trial(lab, relay, item[1], item[0], secret, args.review_from)
-                trial(lab, relay, item[1], item[0], secret, args.checkpoints)
+                trial(lab, relay, item[1], item[0], secret, args.checkpoints, args.with_goal)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as workers:
             results = list(workers.map(guarded, enumerate(args.jobs)))
@@ -420,7 +431,7 @@ def main():
                 return int(not all(results))
     for name in args.jobs:
         result = t / "jobs" / name / "delivery.json"
-        if not result.exists() or not audit(result.parent)["functional"]:
+        if not result.exists() or not audit(result.parent)["compliant_after" if args.with_goal else "functional"]:
             return 1
     return 0
 

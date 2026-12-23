@@ -5,4 +5,4 @@
 
 ## 2. Supervision
 - [x] Bind explicit objective references to scoped submissions.
-- [ ] Separate first delivery, correction and historical compliance in supervised evaluation.
+- [x] Separate first delivery, correction and historical compliance in supervised evaluation.
