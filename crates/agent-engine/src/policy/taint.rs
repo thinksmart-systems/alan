@@ -144,9 +144,7 @@ pub fn collect_tool_payload_paths(
             }
         }
     }
-    if lower_tool != "list_dir"
-        && let Some(path) = payload.get("path").and_then(Value::as_str)
-    {
+    if let Some(path) = payload.get("path").and_then(Value::as_str) {
         raw_paths.push(path);
     }
 
@@ -424,7 +422,14 @@ fn collect_all_call_paths(
     current_cwd: Option<&Path>,
 ) -> Vec<NormalizedPathMatchValue> {
     let mut paths = collect_path_candidates_for_keys(arguments, current_cwd, TAINT_PATH_KEYS);
-    if tool_name.eq_ignore_ascii_case("bash") {
+    let lower_tool = tool_name.trim().to_ascii_lowercase();
+    if matches!(lower_tool.as_str(), "list_dir" | "grep" | "glob")
+        && paths.is_empty()
+        && let Some(cwd) = current_cwd
+    {
+        paths.push(normalize_path_match_value(&cwd.to_string_lossy()));
+    }
+    if lower_tool == "bash" {
         let base_cwd = current_cwd.map(|cwd| normalize_path_match_value(&cwd.to_string_lossy()));
         if let Some(cwd) = base_cwd.as_ref() {
             paths.push(cwd.clone());

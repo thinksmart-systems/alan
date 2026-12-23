@@ -81,6 +81,27 @@ fn untrusted_external_reads_and_fetches_trigger_taint_with_compact_provenance() 
             Some(Path::new("/mnt/github/repos/org/repo")),
             TaintSourceKind::GithubMount,
         ),
+        (
+            "list_dir",
+            json!({}),
+            ToolCapability::Read,
+            Some(Path::new("/mnt/gdrive/docs")),
+            TaintSourceKind::GdriveMount,
+        ),
+        (
+            "grep",
+            json!({"pattern": "secret"}),
+            ToolCapability::Read,
+            Some(Path::new("/mnt/github/org/repo")),
+            TaintSourceKind::GithubMount,
+        ),
+        (
+            "glob",
+            json!({"pattern": "*.md"}),
+            ToolCapability::Read,
+            Some(Path::new("/mnt/mcp/slack")),
+            TaintSourceKind::ThirdPartyMcp,
+        ),
     ];
 
     for (tool, args, cap, cwd, expected_kind) in cases {
@@ -133,6 +154,18 @@ fn internal_workstation_reads_and_local_writes_do_not_taint() {
             json!({"command": "git status && git diff"}),
             ToolCapability::Read,
             Some(Path::new("/mnt/source")),
+        ),
+        (
+            "list_dir",
+            json!({}),
+            ToolCapability::Read,
+            Some(Path::new("/mnt/workstation")),
+        ),
+        (
+            "list_dir",
+            json!({"path": "/mnt/workstation"}),
+            ToolCapability::Read,
+            Some(Path::new("/mnt/gdrive/docs")),
         ),
     ];
 
@@ -210,7 +243,8 @@ fn recursive_search_payload_taints_only_when_untrusted_files_are_returned() {
         "local workstation grep matching string literal /mnt/github must remain clean"
     );
 
-    // Listing `/mnt` metadata alone does not read untrusted content.
+    // Listing `/mnt` metadata alone does not read untrusted content, while listing an
+    // untrusted directory (including default-cwd `{}` calls) does.
     let list_mnt = json!({
         "path": "/mnt",
         "entries": [{"name": "workstation", "type": "directory"}, {"name": "github", "type": "directory"}],
@@ -218,6 +252,20 @@ fn recursive_search_payload_taints_only_when_untrusted_files_are_returned() {
         "truncated": false
     });
     assert!(classify_taint_in_tool_payload("list_dir", &list_mnt, None).is_empty());
+
+    let list_gdrive = json!({
+        "path": "/mnt/gdrive/docs",
+        "entries": [{"name": "q4.md", "type": "file"}],
+        "total": 1,
+        "truncated": false
+    });
+    assert_eq!(
+        classify_taint_in_tool_payload("list_dir", &list_gdrive, None),
+        vec![TaintProvenance::new(
+            TaintSourceKind::GdriveMount,
+            "/mnt/gdrive/docs"
+        )]
+    );
 }
 
 #[test]
