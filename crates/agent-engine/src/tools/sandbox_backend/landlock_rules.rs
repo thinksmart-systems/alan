@@ -317,6 +317,7 @@ fn collect_secret_exclusions(
     let canonical_exempt = canonical_existing_set(exempt_read_roots);
     let mut layer2 = BTreeSet::new();
     let deduped_roots = deduplicate_ancestor_roots(canonical_existing_set(layer2_scan_roots));
+    let mut visited_dirs = BTreeSet::new();
     let mut scanned = 0usize;
 
     for root in deduped_roots {
@@ -331,6 +332,9 @@ fn collect_secret_exclusions(
             if is_layer2_path_name(&root) {
                 layer2.insert(root);
             }
+            continue;
+        }
+        if !visited_dirs.insert(root.clone()) {
             continue;
         }
 
@@ -356,18 +360,30 @@ fn collect_secret_exclusions(
                     continue;
                 };
                 if file_type.is_dir() {
-                    if !is_path_covered_by(&path, &layer1)
+                    if (!is_path_covered_by(&path, &layer1)
                         || canonical_exempt
                             .iter()
-                            .any(|exempt| exempt.starts_with(&path) || path.starts_with(exempt))
+                            .any(|exempt| exempt.starts_with(&path) || path.starts_with(exempt)))
+                        && visited_dirs.insert(path.clone())
                     {
                         stack.push(path);
                     }
                 } else if file_type.is_symlink() {
                     let name_is_secret = is_layer2_path_name(&path);
                     if let Ok(target) = std::fs::canonicalize(&path) {
-                        let target_is_layer2 = is_layer2_path_name(&target);
-                        if name_is_secret || target_is_layer2 {
+                        if target.is_dir() {
+                            // Follow directory symlinks with cycle tracking and
+                            // entry-budget enforcement so `repo/linked -> /ext`
+                            // cannot expose `/ext/.env` via ambient reads.
+                            if (!is_path_covered_by(&target, &layer1)
+                                || canonical_exempt.iter().any(|exempt| {
+                                    exempt.starts_with(&target) || target.starts_with(exempt)
+                                }))
+                                && visited_dirs.insert(target.clone())
+                            {
+                                stack.push(target);
+                            }
+                        } else if name_is_secret || is_layer2_path_name(&target) {
                             layer2.insert(target);
                         }
                     }
@@ -404,12 +420,11 @@ fn collect_cargo_credentials_wildcard_matches(deny_path: &Path, out: &mut BTreeS
             continue;
         };
         for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if name_str.len() >= "credentials".len()
-                && name_str[.."credentials".len()].eq_ignore_ascii_case("credentials")
+            if entry
+                .file_name()
+                .as_encoded_bytes()
+                .get(..b"credentials".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"credentials"))
             {
                 insert_existing_path_and_target(&entry.path(), out);
             }
@@ -757,6 +772,50 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("failing closed"));
+    }
+
+    #[test]
+    fn landlock_plan_scans_external_directory_symlinks_handles_cycles_and_utf8_cargo_names() {
+        let root = tempfile::tempdir().unwrap();
+        let anchor = std::fs::canonicalize(root.path()).unwrap();
+        let home = anchor.join("home").join("alice");
+        let work_repo = home.join("work_repo");
+        let external = anchor.join("external_secrets");
+        let cargo_dir = home.join(".cargo");
+
+        std::fs::create_dir_all(&work_repo).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::create_dir_all(&cargo_dir).unwrap();
+
+        std::fs::write(external.join(".env"), "EXT_SECRET=1\n").unwrap();
+        std::fs::write(external.join("safe.txt"), "ok\n").unwrap();
+        // Directory symlink escaping the granted root, plus a cycle back to work_repo.
+        symlink(&external, work_repo.join("linked")).unwrap();
+        symlink(&work_repo, external.join("cycle_back")).unwrap();
+        // Unicode filename whose 11th byte lands inside multibyte 'é' must not panic.
+        let unicode_file = cargo_dir.join("0123456789é");
+        std::fs::write(&unicode_file, "harmless\n").unwrap();
+        std::fs::write(cargo_dir.join("credentials.toml"), "secret\n").unwrap();
+
+        let denylist = SandboxSpec::sensitive_read_denylist_for_home(&home);
+        let plan = plan_landlock_fs_anchored(
+            &anchor,
+            std::slice::from_ref(&work_repo),
+            std::slice::from_ref(&work_repo),
+            &[],
+            &denylist,
+            &[],
+            MAX_LAYER2_SCAN_ENTRIES,
+        )
+        .unwrap();
+
+        assert!(plan.write_full.contains(&work_repo));
+        assert!(!plan.read_full.contains(&external));
+        assert!(!plan.read_full.contains(&external.join(".env")));
+        assert!(plan.read_dir_only.contains(&external));
+        assert!(plan.read_full.contains(&external.join("safe.txt")));
+        assert!(plan.read_full.contains(&unicode_file));
+        assert!(!plan.read_full.contains(&cargo_dir.join("credentials.toml")));
     }
 
     #[test]
