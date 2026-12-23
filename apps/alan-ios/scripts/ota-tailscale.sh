@@ -188,6 +188,7 @@ build_and_package_ipa() {
 <key>CFBundleShortVersionString</key><string>$(xml_escape "$VERSION")</string>
 <key>CFBundleVersion</key><string>$(xml_escape "$VERSION")</string>
 <key>LSRequiresIPhoneOS</key><true/><key>MinimumOSVersion</key><string>16.0</string>
+<key>NSFaceIDUsageDescription</key><string>Authenticate with Face ID to approve sensitive Alan actions.</string>
 <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
 <key>UILaunchScreen</key><dict/><key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
 </dict></plist>
