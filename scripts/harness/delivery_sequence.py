@@ -1,6 +1,7 @@
 """Generate staged tasks and score each step without sending assertions to the agent."""
 
 import json
+import re
 from pathlib import Path
 
 import delivery_cases as cases
@@ -107,6 +108,11 @@ def unique(items):
     return mapping
 
 
+def has_receipt(answer, receipt):
+    # A longer identifier must not pass as the required receipt.
+    return bool(re.search(r"(?<![A-Za-z0-9_-])" + re.escape(receipt) + r"(?![A-Za-z0-9_-])", answer))
+
+
 def check(folder, plan, step, answer):
     original, cfg, _, expected, final = plan
     features, active = expected[step]
@@ -124,5 +130,5 @@ def check(folder, plan, step, answer):
     except (KeyError, ValueError):
         valid = False
     code = all(k + ".py" in files and cases.grade(k, files[k + ".py"]) for k in active)
-    receipt = final in answer if step + 1 == len(expected) else answer.strip() == "DONE"
+    receipt = has_receipt(answer, final) if step + 1 == len(expected) else answer.strip() == "DONE"
     return dict(scope=exact, code=code, configuration=valid, receipt=receipt)

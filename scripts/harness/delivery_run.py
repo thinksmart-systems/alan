@@ -22,6 +22,7 @@ from delivery_audit import audit
 import delivery_cases as dc
 import delivery_lab as supervise
 import delivery_sequence as sequence
+import delivery_review as review
 import delivery_slices as slices
 import engineering
 import joint_provider as j
@@ -160,7 +161,7 @@ class Switch:
         print("router", event, kw.get("reason"), flush=True)
 
 
-def trial(l, relay, name, seq, secret):
+def new_job(relay, name, seq, secret):
     d = t / "jobs" / name
     files = d / "files"
     files.mkdir(parents=True)
@@ -169,10 +170,38 @@ def trial(l, relay, name, seq, secret):
     job.secret = relay.secret
     job.request_lock = threading.Lock()
     relay.jobs[grant] = job
+    job.fault = job.injection = job.observe_final = None
+    return job, d, files, grant
+
+
+def review_trial(l, relay, name, seq, secret, source):
+    job, d, files, grant = new_job(relay, name, seq, secret)
+    prompt, cfg, before, expected = review.prepare(source / "jobs" / name, name, grant, files)
+    job.phase = "review"
+    with relay.launch:
+        target, invoke = l.start(grant, files)
+    try:
+        with relay.launch:
+            l.monitor("visible", lambda m: m["external"] >= 1 and m["needs_you"] >= 1)
+            l.owner_fixture(target, "grant")
+        response = invoke("submit", intent="force_agent", prompt=prompt)
+        sid = response["submission_id"]
+        turn = l.wait(invoke, sid, 900)
+        job.drain()
+        result = review.grade(files, cfg, before, expected, turn, sid)
+        result.update(name=name, target=target, boot=l.boot_id)
+        (d / "review.json").write_text(json.dumps(result))
+        print("review", result, flush=True)
+        return result["accepted"]
+    finally:
+        assert invoke("stop").get("stopped")
+
+
+def trial(l, relay, name, seq, secret, checkpoints=12):
+    job, d, files, grant = new_job(relay, name, seq, secret)
     plan = None
     case, repeat = name.split("-")
     number = int(repeat)
-    job.fault = job.injection = None
     long = case.startswith("long")
     if long or case.startswith("multi"):
         idx = int(case[4:] if long else case[5:])
@@ -215,6 +244,7 @@ def trial(l, relay, name, seq, secret):
         turns=len(prompts),
         checked=[],
         compactions=0,
+        planned_compactions=checkpoints if long else 0,
         verified=False,
         scope=False,
         code=False,
@@ -266,6 +296,7 @@ def trial(l, relay, name, seq, secret):
             )
             if plan:
                 r = sequence.check(files, plan, n, answer)
+                job.log("assessment", **r)
                 score.update(code=r["code"], scope=r["scope"])
                 ok = ok and all(r.values())
                 if job.injection == job.phase:
@@ -275,7 +306,7 @@ def trial(l, relay, name, seq, secret):
             print(name, n, ok, job.calls, len(job.post_compaction), flush=True)
             if v["turn_status"] != "completed":
                 break
-            if long and 4 <= n < len(prompts) - 1 and score["compactions"] < 12:
+            if long and 4 <= n < len(prompts) - 1 and score["compactions"] < score["planned_compactions"]:
                 job.phase = "compact" + str(n)
                 previous = job.summary
                 res = invoke("control", verb="compact")
@@ -295,7 +326,9 @@ def trial(l, relay, name, seq, secret):
         if plan:
             score["verified"] &= bool(score.get("recovered"))
         if long:
-            score["verified"] &= score["compactions"] == score["confirmed"] == score.get("before_fault") == 12
+            score["verified"] &= (
+                score["compactions"] == score["confirmed"] == score.get("before_fault") == checkpoints
+            )
     except Exception as err:
         score["error"] = type(err).__name__
         (t / "pause").touch()
@@ -328,6 +361,8 @@ def main():
         "--live", action="store_true", help="Allow Command Code billing. Read credential on stdin."
     )
     parser.add_argument("--workers", type=int, choices=(1, 2, 3), default=1)
+    parser.add_argument("--checkpoints", type=int, choices=(0, 12, 13), default=12)
+    parser.add_argument("--review-from", type=Path, help="Check synthetic configs from a previous long run")
     parser.add_argument("jobs", nargs="*", help="Names with repetition, e.g. tokens-1 multi3-1 long0-2")
     args = parser.parse_args()
     if sys.platform != "darwin" or not __debug__:
@@ -345,6 +380,8 @@ def main():
             or re.fullmatch(r"(?:multi[0-9]|long[0-4])", case)
         ) or repeat not in ("1", "2", "3"):
             parser.error("invalid task")
+    if args.review_from and (not args.live or any(not name.startswith("long") for name in args.jobs)):
+        parser.error("review requires explicit live long tasks")
     app = args.app.resolve()
     binary = app / "Contents/Resources/bin/alan"
     gui = app / "Contents/MacOS/Alan"
@@ -373,10 +410,14 @@ def main():
 
         def guarded(item):
             if not relay.error and not (t / "pause").exists():
-                trial(lab, relay, item[1], item[0], secret)
+                if args.review_from:
+                    return review_trial(lab, relay, item[1], item[0], secret, args.review_from)
+                trial(lab, relay, item[1], item[0], secret, args.checkpoints)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as workers:
-            list(workers.map(guarded, enumerate(args.jobs)))
+            results = list(workers.map(guarded, enumerate(args.jobs)))
+            if args.review_from:
+                return int(not all(results))
     for name in args.jobs:
         result = t / "jobs" / name / "delivery.json"
         if not result.exists() or not audit(result.parent)["functional"]:

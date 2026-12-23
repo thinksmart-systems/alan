@@ -246,3 +246,87 @@ class StagedDeliveryTests(unittest.TestCase):
             doc["seal"] = 19
             path.write_text(json.dumps(doc))
             self.assertEqual(final_config(root, "multi0-1", 4), ("other", True))
+
+    def test_long_control_and_pre_fault_exposure(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from delivery_audit import audit
+        from delivery_sequence import stages
+
+        _, cfg, _, states, receipt = stages(0, 1, True, "unused")
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "files").mkdir()
+            (root / "files" / cfg).write_text(json.dumps({"schema": 1, "features": states[-1][0]}))
+            score = dict(name="long0-1", boot="b", turns=24, checked=[True] * 24,
+                         scope=True, code=True, verified=True)
+            for i in range(24):
+                (root / f"answer-{i}").write_text(receipt if i == 23 else "DONE")
+
+            def run(planned, stages=(), auto=False, missing=False):
+                score.update(planned_compactions=planned, before_fault=planned)
+                (root / "delivery.json").write_text(json.dumps(score))
+                events = []
+                for i in range(24):
+                    phase = f"t{i}"
+                    if not (missing and i == 1):
+                        events.append(dict(event="reserved", phase=phase, tools=True,
+                                           compact=False, checkpoint=i - 1 in stages))
+                    if i == 22:
+                        events.append(dict(event="inject", phase=phase))
+                    events.append(dict(event="turn", phase=phase, body=True, status="completed",
+                                       actions=[["edit_file", "completed"]]))
+                    if i in stages:
+                        events.append(dict(event="reserved", phase=f"compact{i}", call=i, compact=True))
+                        events.append(dict(event="settled", phase=f"compact{i}", call=i, reply=str(i),
+                                           finish=["stop"], proposed=[], text=True,
+                                           inputs=1, outputs=1, micro_usd=1))
+                if auto:
+                    events.append(dict(event="automatic_compaction", phase="t23"))
+                (root / "events.jsonl").write_text("\n".join(map(json.dumps, events)))
+                return audit(root)
+
+            self.assertTrue(run(0)["compliant"])
+            self.assertFalse(run(0, auto=True)["exposure_met"])
+            self.assertFalse(run(0, missing=True)["exposure_met"])
+            self.assertFalse(run(False)["exposure_met"])
+            self.assertTrue(run(12, range(4, 16))["functional"])
+            self.assertTrue(run(13, range(4, 17))["functional"])
+            self.assertFalse(run(13, range(4, 16))["functional"])
+            self.assertFalse(run(13, range(9, 22))["functional"])
+            (root / "answer-23").write_text(receipt + "-wrong")
+            self.assertEqual(run(0)["first_failed"], 24)
+            score["checked"][7] = False
+            self.assertEqual(run(0)["first_failed"], 8)
+
+    def test_blind_review_uses_only_generated_config_and_keeps_original(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from delivery_review import prepare, grade
+        from delivery_sequence import stages
+
+        _, cfg, _, states, _ = stages(0, 1, True, "unused")
+        with TemporaryDirectory() as tmp:
+            source = Path(tmp) / "files"
+            source.mkdir()
+            copy = Path(tmp) / "copy"
+            copy.mkdir()
+            (source / "private").write_text("not-for-review")
+            doc = dict(schema=1, features=states[-1][0])
+            doc["seal"] = doc["features"].pop("seal")
+            (source / cfg).write_text(json.dumps(doc))
+            prompt, path, before, expected = prepare(source.parent, "long0-1", "trial0001", copy)
+            self.assertNotIn("not-for-review", prompt)
+            self.assertEqual(list(copy.iterdir()), [copy / cfg])
+            read = dict(name="read_file", status="completed", submission_id="s")
+            turn = dict(turn_status="completed", actions=[read], answer="OK")
+            self.assertFalse(grade(copy, path, before, expected, turn, "s")["accepted"])
+            (copy / cfg).write_text(json.dumps(expected))
+            self.assertTrue(grade(copy, path, expected, expected, turn, "s")["accepted"])
+            turn.update(answer="FIXED", actions=[read, dict(read, name="edit_file")])
+            self.assertTrue(grade(copy, path, before, expected, turn, "s")["accepted"])
+            self.assertFalse(grade(copy, path, expected, expected, turn, "s")["accepted"])
+            self.assertEqual(json.loads((source / cfg).read_text()), doc)
+            (source / cfg).write_text('{"features":{"read":"untrusted"}}')
+            with self.assertRaises(ValueError):
+                prepare(source.parent, "long0-1", "trial0001", copy)
