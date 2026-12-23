@@ -602,4 +602,58 @@ async fn sandbox_list_dir_hides_layer1_and_read_redacts_layer2_secret_files() {
             .await
             .is_err()
     );
+
+    // Native command execution also enforces Layer 2 redaction while allowing templates.
+    let path_guard_sandbox = Sandbox::from_spec_with_backend(
+        SandboxSpec {
+            host_mounts: Vec::new(),
+            readable_roots: vec![home.path().to_path_buf()],
+            writable_roots: vec![home.path().to_path_buf()],
+            read_denylist: SandboxSpec::sensitive_read_denylist_for_home(home.path()),
+            network: NetworkPosture::Deny,
+        },
+        crate::tools::SandboxBackendKind::HostMountPathGuard,
+    );
+    let err = path_guard_sandbox
+        .exec("cat ./.env", home.path())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("secret-redacted"),
+        "expected secret-redacted error, got: {err}"
+    );
+    let ok = path_guard_sandbox
+        .exec("cat ./.env.example", home.path())
+        .await
+        .unwrap();
+    assert_eq!(ok.stdout, "API_KEY=placeholder\n");
+
+    #[cfg(target_os = "macos")]
+    if crate::tools::sandbox_backend::detect_backend() == crate::tools::SandboxBackendKind::Seatbelt
+    {
+        let seatbelt_sandbox = Sandbox::from_spec_with_backend(
+            SandboxSpec {
+                host_mounts: Vec::new(),
+                readable_roots: vec![home.path().to_path_buf()],
+                writable_roots: vec![home.path().to_path_buf()],
+                read_denylist: SandboxSpec::sensitive_read_denylist_for_home(home.path()),
+                network: NetworkPosture::Deny,
+            },
+            crate::tools::SandboxBackendKind::Seatbelt,
+        );
+        let example = seatbelt_sandbox
+            .exec("cat ./.env.example", home.path())
+            .await
+            .unwrap();
+        if example.exit_code == 0 {
+            assert_eq!(example.stdout, "API_KEY=placeholder\n");
+            // Even obfuscated shell syntax fails at the macOS Seatbelt kernel boundary.
+            let obfuscated = seatbelt_sandbox
+                .exec("cat ./$(printf '.env')", home.path())
+                .await
+                .unwrap();
+            assert_ne!(obfuscated.exit_code, 0);
+            assert!(obfuscated.stdout.is_empty());
+        }
+    }
 }

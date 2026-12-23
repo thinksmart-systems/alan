@@ -351,3 +351,83 @@ fn seatbelt_enforces_layer1_library_and_cargo_credentials_on_macos() {
     assert!(sym_allowed.status.success());
     assert_eq!(sym_allowed.stdout, b"SYMLINK_CFG_OK");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seatbelt_enforces_layer2_secret_read_data_redaction_while_keeping_readdir_and_templates() {
+    if !super::super::seatbelt_available() {
+        return;
+    }
+    let repo = tempfile::tempdir().unwrap();
+    let canonical_repo = std::fs::canonicalize(repo.path()).unwrap();
+    std::fs::write(canonical_repo.join(".env"), "ENV_SECRET=1\n").unwrap();
+    std::fs::write(canonical_repo.join(".env.local"), "LOCAL_SECRET=2\n").unwrap();
+    std::fs::write(canonical_repo.join(".env.example"), "EXAMPLE_OK=1\n").unwrap();
+    std::fs::write(canonical_repo.join(".env.sample"), "SAMPLE_OK=1\n").unwrap();
+    std::fs::write(canonical_repo.join(".env.template"), "TEMPLATE_OK=1\n").unwrap();
+    std::fs::write(canonical_repo.join("private.key"), "PRIVATE_KEY\n").unwrap();
+    std::fs::write(canonical_repo.join("cert.pem"), "CERT_PEM\n").unwrap();
+    std::fs::write(canonical_repo.join("bundle.p12"), "BUNDLE_P12\n").unwrap();
+    std::fs::write(
+        canonical_repo.join("gcp_credentials.json"),
+        "{\"secret\":true}\n",
+    )
+    .unwrap();
+    std::fs::write(canonical_repo.join("config.json"), "{\"public\":true}\n").unwrap();
+    std::os::unix::fs::symlink(
+        canonical_repo.join(".env"),
+        canonical_repo.join("innocent.txt"),
+    )
+    .unwrap();
+
+    let mut profile = seatbelt_profile(std::slice::from_ref(&canonical_repo), &[], false);
+    profile.push_str(&seatbelt_layer2_secret_read_denies(std::slice::from_ref(
+        &canonical_repo,
+    )));
+
+    let run = |script: String| {
+        std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &profile, "/bin/sh", "-c", &script])
+            .output()
+            .unwrap()
+    };
+
+    // Directory listing still shows Layer 2 secret filenames.
+    let listing = run(format!("ls -a '{}'", canonical_repo.display()));
+    if !listing.status.success() {
+        return; // Restricted runner cannot invoke sandbox-exec.
+    }
+    let listing_text = String::from_utf8_lossy(&listing.stdout);
+    assert!(listing_text.contains(".env"));
+    assert!(listing_text.contains("private.key"));
+
+    // Template & ordinary files remain readable.
+    for (name, expected) in [
+        (".env.example", b"EXAMPLE_OK=1\n".as_slice()),
+        (".env.sample", b"SAMPLE_OK=1\n".as_slice()),
+        (".env.template", b"TEMPLATE_OK=1\n".as_slice()),
+        ("config.json", b"{\"public\":true}\n".as_slice()),
+    ] {
+        let out = run(format!("cat '{}'", canonical_repo.join(name).display()));
+        assert!(out.status.success(), "{name} must remain readable");
+        assert_eq!(out.stdout, expected);
+    }
+
+    // All Layer 2 secret patterns (and symlinks pointing to them) fail at the kernel.
+    for blocked in [
+        ".env",
+        ".env.local",
+        "private.key",
+        "cert.pem",
+        "bundle.p12",
+        "gcp_credentials.json",
+        "innocent.txt",
+    ] {
+        let out = run(format!("cat '{}'", canonical_repo.join(blocked).display()));
+        assert!(
+            !out.status.success(),
+            "Seatbelt must deny reading Layer 2 file {blocked}"
+        );
+        assert!(out.stdout.is_empty());
+    }
+}

@@ -29,7 +29,8 @@ use std::sync::OnceLock;
 pub use seatbelt::seatbelt_profile;
 pub(crate) use seatbelt::{
     read_denylist_excluding_writable_roots, seatbelt_host_mount_exclusions,
-    seatbelt_profile_for_loopback_proxy, seatbelt_read_only, seatbelt_staged_workspace_read_allows,
+    seatbelt_layer2_secret_read_denies, seatbelt_profile_for_loopback_proxy, seatbelt_read_only,
+    seatbelt_staged_workspace_read_allows,
 };
 
 /// Available sandbox enforcement backends, in order of strength.

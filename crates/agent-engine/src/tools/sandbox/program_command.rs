@@ -136,6 +136,14 @@ impl Sandbox {
                         &self.package_script_roots,
                     ),
                 );
+                let mut layer2_roots = self.spec.readable_roots.clone();
+                layer2_roots.extend(self.spec.writable_roots.iter().cloned());
+                layer2_roots.extend(self.staged_workspace_roots.iter().cloned());
+                profile.push_str(
+                    &super::super::sandbox_backend::seatbelt_layer2_secret_read_denies(
+                        &layer2_roots,
+                    ),
+                );
                 profile.push_str(&super::super::sandbox_backend::seatbelt_read_only(
                     &self.spec,
                 ));

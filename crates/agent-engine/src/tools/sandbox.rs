@@ -384,20 +384,7 @@ impl Sandbox {
             ));
         }
         self.ensure_path_not_read_denied(path, "read")?;
-        if !self.trust_posture.is_unsandboxed_host_account() {
-            let resolved = self.normalized_path(path);
-            let redacted_name = [path, resolved.as_path()]
-                .into_iter()
-                .find_map(|candidate| {
-                    let name = candidate.file_name()?.to_str()?;
-                    SandboxSpec::is_layer2_secret_filename(name).then_some(name.to_string())
-                });
-            if let Some(name) = redacted_name {
-                return Err(anyhow!(
-                    "secret-redacted: reading '{name}' requires explicit single-use human confirmation"
-                ));
-            }
-        }
+        self.ensure_path_not_layer2_secret(path, "read")?;
 
         tokio::fs::read(path)
             .await

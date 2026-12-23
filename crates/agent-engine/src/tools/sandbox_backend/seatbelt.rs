@@ -158,6 +158,34 @@ pub(crate) fn seatbelt_staged_workspace_read_allows(staged_roots: &[PathBuf]) ->
         .collect()
 }
 
+/// Enforce Layer 2 filename-pattern redaction at the macOS Seatbelt kernel
+/// boundary (`file-read-data`) within granted Host Mount roots.
+///
+/// Denies reading `.env`, `.env.*` (excluding `.env.example`, `.env.sample`,
+/// `.env.template`), `*.pem`, `*.key`, `*.p12`, and `*credentials*.json`
+/// while preserving directory listings / `stat` (`file-read-metadata`) and
+/// leaving system TLS certificates outside granted roots unaffected.
+pub(crate) fn seatbelt_layer2_secret_read_denies(roots: &[PathBuf]) -> String {
+    let mut emitted = std::collections::BTreeSet::new();
+    let mut rules = String::new();
+    for root in roots {
+        for canonical in read_deny_target_strings(root) {
+            if !emitted.insert(canonical.clone()) {
+                continue;
+            }
+            let quoted = sbpl_quote(&canonical);
+            rules.push_str(&format!(
+                "(deny file-read-data (require-all (subpath {quoted}) (require-any \
+                 (require-all (regex #\"/\\.[eE][nN][vV](\\.[^/]+)?$\") \
+                 (require-not (regex #\"/\\.[eE][nN][vV]\\.([eE][xX][aA][mM][pP][lL][eE]|[sS][aA][mM][pP][lL][eE]|[tT][eE][mM][pP][lL][aA][tT][eE])$\"))) \
+                 (regex #\"/[^/]*\\.([pP][eE][mM]|[kK][eE][yY]|[pP]12)$\") \
+                 (regex #\"/[^/]*[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS][^/]*\\.[jJ][sS][oO][nN]$\"))))\n"
+            ));
+        }
+    }
+    rules
+}
+
 /// Deny inactive grant backing while preserving authority inside active roots.
 /// Explicit deny rules also override the shared temporary-directory write allow.
 pub(crate) fn seatbelt_host_mount_exclusions(

@@ -142,6 +142,25 @@ impl Sandbox {
         Ok(())
     }
 
+    pub(super) fn ensure_path_not_layer2_secret(&self, path: &Path, action: &str) -> Result<()> {
+        if self.trust_posture.is_unsandboxed_host_account() {
+            return Ok(());
+        }
+        let resolved = self.normalized_path(path);
+        let redacted_name = [path, resolved.as_path()]
+            .into_iter()
+            .find_map(|candidate| {
+                let name = candidate.file_name()?.to_str()?;
+                super::SandboxSpec::is_layer2_secret_filename(name).then_some(name.to_string())
+            });
+        if let Some(name) = redacted_name {
+            return Err(anyhow!(
+                "secret-redacted: {action} on '{name}' requires explicit single-use human confirmation"
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn ensure_path_not_read_denied(&self, path: &Path, action: &str) -> Result<()> {
         let resolved_path = self.resolved_path_with_existing_parents(path);
         let lexical_path = lexically_normalize_path(&if path.is_absolute() {
@@ -317,6 +336,12 @@ impl Sandbox {
             } else {
                 self.ensure_path_not_multiply_linked(&validation_path, "process path reference")?;
             }
+            if !matches!(
+                self.active_backend(),
+                super::super::sandbox_backend::SandboxBackendKind::Seatbelt
+            ) {
+                self.ensure_path_not_layer2_secret(&validation_path, "process path reference")?;
+            }
         }
 
         Ok(())
@@ -450,6 +475,12 @@ impl Sandbox {
         self.ensure_path_not_protected(literal_path, "process path reference")?;
         if read_only_command {
             self.ensure_path_not_read_denied(literal_path, "process path reference")?;
+        }
+        if !matches!(
+            self.active_backend(),
+            super::super::sandbox_backend::SandboxBackendKind::Seatbelt
+        ) {
+            self.ensure_path_not_layer2_secret(literal_path, "process path reference")?;
         }
         Ok(())
     }
