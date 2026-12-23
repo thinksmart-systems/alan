@@ -167,6 +167,8 @@ pub struct ReifiedNamespacePlan {
     pub cwd: PathBuf,
     pub argv: Vec<String>,
     pub command_path: String,
+    /// Projected read-only active package `scripts/` roots translated into the reified view.
+    pub package_script_roots: Vec<PathBuf>,
     /// Host-inspected Rust inputs; neither agent state nor mount authority.
     pub rustup: Option<ReifiedRustupEnvironment>,
     pub scratch_tmp: ReifiedScratchTmpMount,
@@ -263,6 +265,14 @@ impl ReifiedNamespacePlan {
             .ok_or_else(|| ReifiedNamespacePlanError::CwdOutsideView {
                 cwd: input.cwd.clone(),
             })?;
+        let package_script_roots = input
+            .package_script_roots
+            .iter()
+            .filter_map(|root| {
+                let canonical = canonicalize_existing_host_path(root);
+                translate_host_path_with_mounts(&declared_host_mounts, &canonical)
+            })
+            .collect();
 
         Ok(Self {
             declared_host_mounts,
@@ -270,6 +280,7 @@ impl ReifiedNamespacePlan {
             cwd,
             argv: input.argv,
             command_path: input.command_path,
+            package_script_roots,
             rustup: input.rustup,
             scratch_tmp: ReifiedScratchTmpMount {
                 namespace_path: input.scratch_tmp_namespace_path,
@@ -308,6 +319,34 @@ impl ReifiedNamespacePlan {
         let projected_host_path = canonicalize_existing_host_path(host_path);
         translate_host_path_with_mounts(&self.declared_host_mounts, &projected_host_path)
     }
+
+    /// Return `PATH` with any active package `scripts/` roots appended after system entries.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn effective_command_path(&self) -> String {
+        let mut entries: Vec<String> = self
+            .command_path
+            .split(':')
+            .filter(|entry| !entry.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        for root in &self.package_script_roots {
+            let rendered = root.display().to_string();
+            if !entries.contains(&rendered) {
+                entries.push(rendered);
+            }
+        }
+        entries.join(":")
+    }
+
+    /// Return colon-separated `ALAN_PACKAGE_SCRIPTS` value for the reified child environment.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn package_scripts_env(&self) -> String {
+        self.package_script_roots
+            .iter()
+            .map(|root| root.display().to_string())
+            .collect::<Vec<_>>()
+            .join(":")
+    }
 }
 
 /// Input used to derive a reified namespace plan.
@@ -317,6 +356,7 @@ pub struct ReifiedNamespacePlanInput {
     pub cwd: PathBuf,
     pub argv: Vec<String>,
     pub command_path: String,
+    pub package_script_roots: Vec<PathBuf>,
     /// Optional Host inspection passed to the native runner without Host IO in plan derivation.
     pub rustup: Option<ReifiedRustupEnvironment>,
     pub network: NetworkPosture,
@@ -365,6 +405,7 @@ impl ReifiedNamespacePlanInput {
             cwd: cwd.into(),
             argv,
             command_path: LINUX_REIFIED_COMMAND_PATH.to_string(),
+            package_script_roots: Vec::new(),
             rustup: None,
             network,
             execution_substrate,
@@ -375,6 +416,13 @@ impl ReifiedNamespacePlanInput {
     /// Preserve the explicitly selected command PATH; the native adapter validates visibility.
     pub fn with_command_path(mut self, path: impl Into<String>) -> Self {
         self.command_path = path.into();
+        self
+    }
+
+    /// Carry active package `scripts/` directories into the reified child `PATH` and
+    /// `ALAN_PACKAGE_SCRIPTS`.
+    pub fn with_package_script_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.package_script_roots = roots;
         self
     }
 

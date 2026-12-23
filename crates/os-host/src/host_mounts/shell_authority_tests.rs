@@ -625,4 +625,24 @@ async fn package_scripts_reject_symlink_escapes_and_path_traversal() {
             "expected invalid namespace `{bad_ns}` to be rejected"
         );
     }
+
+    // 4. Reciprocal sibling directory symlink cycle (`a/to_b -> ../b`, `b/to_a -> ../a`) is rejected without hanging.
+    let dir_a = pkg_scripts.join("a");
+    let dir_b = pkg_scripts.join("b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::os::unix::fs::symlink(Path::new("../b"), dir_a.join("to_b")).unwrap();
+    std::os::unix::fs::symlink(Path::new("../a"), dir_b.join("to_a")).unwrap();
+    service.set_process_package_scripts(
+        Pid::new(7),
+        vec![PackageScriptProjection::new(
+            PathBuf::from("/lib/pkg/evil/skills/audit/scripts"),
+            std::fs::canonicalize(&pkg_scripts).unwrap(),
+        )],
+    );
+    let err = service
+        .reconcile(7, binding("/mnt/project"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("cyclic symlink"), "{err}");
 }

@@ -632,6 +632,7 @@ impl Sandbox {
             ],
             network,
         )
+        .with_package_script_roots(self.package_script_roots.clone())
     }
 
     fn reified_mount_declarations(&self) -> Vec<super::reified_namespace::ReifiedMountDeclaration> {

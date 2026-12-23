@@ -694,6 +694,7 @@ fn build_linux_reified_namespace_command_with_helpers(
                 .iter()
                 .flat_map(|mount| [mount.host_path.as_path(), mount.namespace_path.as_path()]),
         )
+        .chain(plan.package_script_roots.iter().map(PathBuf::as_path))
     {
         if path.to_str().is_none() {
             return Err("reified execution path is not UTF-8".to_string());
@@ -754,7 +755,8 @@ fn build_linux_reified_namespace_command_with_helpers(
     }
 
     args.push(plan.cwd.display().to_string());
-    args.push(plan.command_path.clone());
+    args.push(plan.effective_command_path());
+    args.push(plan.package_scripts_env());
     args.push(plan.private_environment_root().display().to_string());
     let writable_cwd = plan
         .declared_host_mounts

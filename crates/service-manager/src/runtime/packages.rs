@@ -343,8 +343,23 @@ fn collect_package_script_projections(
 }
 
 fn validate_no_escaping_symlinks(dir: &Path, root: &Path, package_id: &str) -> Result<()> {
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(current) = stack.pop() {
+    let mut visited = std::collections::HashSet::new();
+    let mut active = std::collections::HashSet::new();
+    let mut stack = vec![(dir.to_path_buf(), false)];
+    while let Some((current, exiting)) = stack.pop() {
+        if exiting {
+            active.remove(&current);
+            visited.insert(current);
+            continue;
+        }
+        if visited.contains(&current) {
+            continue;
+        }
+        ensure!(
+            active.insert(current.clone()),
+            "cyclic symlink in package `{package_id}` scripts directory"
+        );
+        stack.push((current.clone(), true));
         for entry in std::fs::read_dir(&current)? {
             let entry = entry?;
             let path = entry.path();
@@ -361,13 +376,18 @@ fn validate_no_escaping_symlinks(dir: &Path, root: &Path, package_id: &str) -> R
                 );
                 if target.is_dir() {
                     ensure!(
-                        !current.starts_with(&target),
+                        !active.contains(&target),
                         "cyclic symlink in package `{package_id}` scripts directory"
                     );
-                    stack.push(target);
+                    if !visited.contains(&target) {
+                        stack.push((target, false));
+                    }
                 }
             } else if meta.is_dir() {
-                stack.push(path);
+                let canonical_child = std::fs::canonicalize(&path)?;
+                if !visited.contains(&canonical_child) {
+                    stack.push((canonical_child, false));
+                }
             }
         }
     }

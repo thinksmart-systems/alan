@@ -293,3 +293,47 @@ fn readonly_cwd_requires_native_namespace_or_read_capability() {
         );
     }
 }
+
+#[test]
+fn reified_namespace_plan_carries_package_script_roots_into_path_and_env() {
+    let fixture = TempDir::new().unwrap();
+    let project = fixture.path().join("project");
+    let scripts = fixture.path().join("pkg/skills/audit/scripts");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&scripts).unwrap();
+    let canonical_project = std::fs::canonicalize(&project).unwrap();
+    let canonical_scripts = std::fs::canonicalize(&scripts).unwrap();
+
+    let spec = SandboxSpec::from_host_mounts(&[
+        SandboxHostMount {
+            namespace_path: PathBuf::from("/mnt/project"),
+            host_path: canonical_project.clone(),
+            access: crate::tools::reified_namespace::ReifiedMountAccess::ReadWrite,
+        },
+        SandboxHostMount {
+            namespace_path: PathBuf::from("/lib/pkg/audit/skills/audit/scripts"),
+            host_path: canonical_scripts.clone(),
+            access: crate::tools::reified_namespace::ReifiedMountAccess::ReadOnly,
+        },
+    ]);
+    let sandbox = Sandbox::from_spec_with_backend(
+        spec,
+        crate::tools::SandboxBackendKind::LinuxReifiedNamespace,
+    )
+    .with_package_script_roots(vec![canonical_scripts.clone()]);
+
+    let plan = crate::tools::reified_namespace::ReifiedNamespacePlan::derive(
+        sandbox.reified_namespace_input_for_command("check_out.py", &canonical_project, false),
+    )
+    .unwrap();
+
+    assert_eq!(plan.package_script_roots, vec![canonical_scripts.clone()]);
+    let expected_root = canonical_scripts.display().to_string();
+    assert_eq!(plan.package_scripts_env(), expected_root);
+    assert!(
+        plan.effective_command_path()
+            .ends_with(&format!(":{expected_root}")),
+        "expected package script root appended to PATH: {}",
+        plan.effective_command_path()
+    );
+}
