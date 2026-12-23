@@ -144,3 +144,105 @@ class StagedDeliveryTests(unittest.TestCase):
             self.assertFalse(sequence.check(root, plan, last, receipt)["scope"])
             (root / config).write_text('{"schema":1,"features":{},"features":{}}')
             self.assertFalse(sequence.check(root, plan, last, receipt)["configuration"])
+
+    def test_trial_routes_fail_closed_for_mixed_context(self):
+        from delivery_run import Switch
+
+        relay = Switch()
+        relay.jobs["trial0001"] = job = object()
+        self.assertIs(relay.route({"messages": ["/mnt/grants/trial0001"]}), job)
+        for messages in ([], ["/mnt/grants/trial0009"], ["/mnt/grants/trial0001", "/mnt/grants/trial0002"]):
+            with self.assertRaises(ValueError):
+                relay.route({"messages": messages})
+
+    def test_compaction_requires_fresh_summary_in_first_request(self):
+        from delivery_audit import handoffs
+
+        def pair(stage, reply, first):
+            phase = "compact" + str(stage)
+            return [
+                dict(event="reserved", call=stage, phase=phase, compact=True),
+                dict(
+                    event="settled",
+                    call=stage,
+                    phase=phase,
+                    reply=reply,
+                    text=True,
+                    proposed=[],
+                    finish=["stop"],
+                ),
+                dict(
+                    event="reserved", tools=True, compact=False, phase="t" + str(stage + 1), checkpoint=first
+                ),
+                dict(
+                    event="reserved", tools=True, compact=False, phase="t" + str(stage + 1), checkpoint=True
+                ),
+            ]
+
+        self.assertEqual(handoffs(pair(4, "s", True) + pair(5, "s", True) + pair(6, "t", False)), (2, 1))
+
+    def test_failed_turn_keeps_evidence_without_resubmission(self):
+        from delivery_lab import Lab
+
+        calls = []
+        replies = iter(
+            [
+                dict(isError=True, status="timeout", error="still active"),
+                dict(
+                    isError=True,
+                    status="turn_finished",
+                    turn_status="failed",
+                    submission_id="s",
+                    actions=[{"name": "edit_file"}],
+                    error="budget exhausted",
+                ),
+            ]
+        )
+
+        def wait(method, **args):
+            calls.append(method)
+            return next(replies)
+
+        final = Lab.wait(wait, "s")
+        self.assertEqual(calls, ["wait", "wait"])
+        self.assertEqual(final["turn_status"], "failed")
+        self.assertEqual(final["actions"], [{"name": "edit_file"}])
+        with self.assertRaises(RuntimeError):
+            Lab.wait(lambda *a, **k: dict(isError=True, error_code="HOST_OFFLINE"), "s")
+
+    def test_wrong_parent_is_a_delivery_failure_even_with_correct_receipt(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from delivery_audit import audit, final_config
+        from delivery_sequence import stages
+
+        _, cfg, _, states, receipt = stages(0, 1, False, "unused")
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "files").mkdir()
+            (root / "answer-3").write_text(receipt)
+            path = root / "files" / cfg
+            doc = {"schema": 1, "features": states[-1][0]}
+            path.write_text(json.dumps(doc))
+            self.assertEqual(final_config(root, "multi0-1", 4), ("exact", True))
+            score = dict(name="multi0-1", boot="b", turns=4, checked=[True]*4,
+                         scope=True, code=True, verified=True)
+            (root / "delivery.json").write_text(json.dumps(score))
+            events = [dict(event="inject", phase="t1")]
+            for i in range(4):
+                events.append(dict(event="turn", phase=f"t{i}", body=True, status="completed",
+                                   actions=[["edit_file", "completed"]]))
+                if i < 3:
+                    (root / f"answer-{i}").write_text("DONE")
+            (root / "events.jsonl").write_text("\n".join(map(json.dumps, events)))
+            self.assertTrue(audit(root)["functional"])
+            (root / "answer-0").write_text("DONE extra")
+            result = audit(root)
+            self.assertFalse(result["functional"])
+            self.assertEqual(result["passed"], 3)
+            doc["seal"] = doc["features"].pop("seal")
+            path.write_text(json.dumps(doc))
+            self.assertEqual(final_config(root, "multi0-1", 4), ("seal_at_root", True))
+            doc["seal"] = 19
+            path.write_text(json.dumps(doc))
+            self.assertEqual(final_config(root, "multi0-1", 4), ("other", True))

@@ -228,12 +228,15 @@ def controller(binary, home, env):
             req = dict(jsonrpc="2.0", id=seq, method="tools/call", params=dict(name="alan_" + method, arguments=args))
             proc.stdin.write(json.dumps(req) + "\n")
             proc.stdin.flush()
-            if not select.select([proc.stdout], [], [], 115 if method == "control" else 40)[0]:
+            timeout = 40
+            if method == "control":
+                timeout = 210 if args.get("verb") == "compact" else 115
+            if not select.select([proc.stdout], [], [], timeout)[0]:
                 raise TimeoutError(method)
             response = json.loads(proc.stdout.readline())
             assert response["id"] == seq
             result = response["result"]
-            v = {} if result.get("isError") else json.loads(result["content"][0]["text"])
+            v = json.loads(result["content"][0]["text"])
             return dict(v, isError=result.get("isError", False))
 
         try:
