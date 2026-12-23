@@ -19,9 +19,10 @@ use super::{IrohRelayConfig, read_stream_header};
 /// Default connect/pairing timeout for remote Iroh operations.
 pub const DEFAULT_REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Grace period before starting a clean relay-only fallback attempt when a target
-/// advertises both `direct_addrs` and a `relay_url`.
-pub(crate) const RELAY_FALLBACK_GRACE: Duration = Duration::from_secs(2);
+/// Grace period before closing a stalled primary attempt and retrying with a clean
+/// relay-only endpoint (with IP transports disabled) when both `direct_addrs` and a
+/// `relay_url` are present.
+pub(crate) const RELAY_FALLBACK_GRACE: Duration = Duration::from_secs(3);
 
 /// Build an Iroh QUIC `Endpoint` matching the requested `IrohRelayConfig`.
 pub(crate) async fn build_endpoint(
@@ -30,13 +31,26 @@ pub(crate) async fn build_endpoint(
     relay_cfg: &IrohRelayConfig,
     relay_mode: iroh::RelayMode,
 ) -> Result<Endpoint> {
-    let builder = match relay_cfg {
+    build_endpoint_with_transport_policy(secret_key, alpns, relay_cfg, relay_mode, false).await
+}
+
+async fn build_endpoint_with_transport_policy(
+    secret_key: iroh::SecretKey,
+    alpns: Vec<Vec<u8>>,
+    relay_cfg: &IrohRelayConfig,
+    relay_mode: iroh::RelayMode,
+    disable_ip_transports: bool,
+) -> Result<Endpoint> {
+    let mut builder = match relay_cfg {
         IrohRelayConfig::Disabled => Endpoint::builder(presets::Minimal)
             .clear_ip_transports()
             .bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
             .context("bind localhost UDP socket for disabled-relay Iroh endpoint")?,
         IrohRelayConfig::Default | IrohRelayConfig::Custom(_) => Endpoint::builder(presets::N0),
     };
+    if disable_ip_transports && !matches!(relay_cfg, IrohRelayConfig::Disabled) {
+        builder = builder.clear_ip_transports();
+    }
     builder
         .secret_key(secret_key)
         .alpns(alpns)
@@ -59,11 +73,14 @@ pub(crate) fn relay_only_endpoint_addr(addr: &EndpointAddr) -> Option<EndpointAd
     Some(out)
 }
 
-/// Dial `dest_addr` over `alpn`, racing a clean relay-only fallback endpoint after
-/// [`RELAY_FALLBACK_GRACE`] whenever both `direct_addrs` and a `relay_url` are present.
+/// Dial `dest_addr` over `alpn`, falling back after [`RELAY_FALLBACK_GRACE`] to a fresh
+/// relay-only endpoint (with IP transports disabled) whenever both `direct_addrs` and a
+/// `relay_url` are present.
 ///
-/// When `relay_only` is `true`, direct IP addresses are stripped up front and only the
-/// relay URL is dialed.
+/// The primary endpoint is always closed before starting the fallback endpoint so two
+/// endpoints with the same `EndpointId` never hold simultaneous relay registrations.
+///
+/// When `relay_only` is `true`, direct IP addresses and IP transports are disabled up front.
 pub(crate) async fn connect_with_relay_fallback(
     secret_key: iroh::SecretKey,
     dest_addr: EndpointAddr,
@@ -92,7 +109,7 @@ pub(crate) async fn connect_with_relay_fallback(
             .into());
         };
         return connect_single_endpoint(
-            secret_key, relay_cfg, relay_mode, relay_addr, alpn, peer_label, timeout,
+            secret_key, relay_cfg, relay_mode, relay_addr, alpn, true, peer_label, timeout,
         )
         .await;
     }
@@ -102,12 +119,13 @@ pub(crate) async fn connect_with_relay_fallback(
         && !matches!(relay_cfg, IrohRelayConfig::Disabled)
         && let Some(relay_addr) = relay_addr
     {
-        return connect_race_endpoints(
+        return connect_with_fallback_retry(
             secret_key,
             relay_cfg,
             dest_addr,
             relay_addr,
             alpn,
+            true,
             peer_label,
             RELAY_FALLBACK_GRACE,
             timeout,
@@ -116,21 +134,33 @@ pub(crate) async fn connect_with_relay_fallback(
     }
 
     connect_single_endpoint(
-        secret_key, relay_cfg, relay_mode, dest_addr, alpn, peer_label, timeout,
+        secret_key, relay_cfg, relay_mode, dest_addr, alpn, false, peer_label, timeout,
     )
     .await
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal dial helper threading endpoint config, transport policy, and timeout"
+)]
 async fn connect_single_endpoint(
     secret_key: iroh::SecretKey,
     relay_cfg: &IrohRelayConfig,
     relay_mode: iroh::RelayMode,
     dest_addr: EndpointAddr,
     alpn: &[u8],
+    disable_ip_transports: bool,
     peer_label: &str,
     timeout: Duration,
 ) -> Result<(Endpoint, Connection)> {
-    let endpoint = build_endpoint(secret_key, vec![], relay_cfg, relay_mode).await?;
+    let endpoint = build_endpoint_with_transport_policy(
+        secret_key,
+        vec![],
+        relay_cfg,
+        relay_mode,
+        disable_ip_transports,
+    )
+    .await?;
     match tokio::time::timeout(timeout, endpoint.connect(dest_addr, alpn)).await {
         Ok(Ok(conn)) => Ok((endpoint, conn)),
         Ok(Err(error)) => {
@@ -152,169 +182,87 @@ async fn connect_single_endpoint(
     }
 }
 
-/// Race a primary `EndpointAddr` against a fallback `EndpointAddr` on a fresh `Endpoint`
-/// started after `grace` (or immediately if the primary attempt fails early).
+/// Attempt `primary_addr` up to `grace`, then close the primary endpoint cleanly before
+/// retrying `fallback_addr` on a fresh endpoint so the same `EndpointId` never holds two
+/// simultaneous relay registrations.
 #[allow(
     clippy::too_many_arguments,
-    reason = "internal dial race helper threading endpoint and timing inputs"
+    reason = "internal dial fallback helper threading endpoint and timing inputs"
 )]
-pub(crate) async fn connect_race_endpoints(
+pub(crate) async fn connect_with_fallback_retry(
     secret_key: iroh::SecretKey,
     relay_cfg: &IrohRelayConfig,
     primary_addr: EndpointAddr,
     fallback_addr: EndpointAddr,
     alpn: &[u8],
+    fallback_disable_ip_transports: bool,
     peer_label: &str,
     grace: Duration,
     timeout: Duration,
 ) -> Result<(Endpoint, Connection)> {
     let deadline = tokio::time::Instant::now() + timeout;
     let primary_mode = relay_cfg.to_relay_mode()?;
-    let primary_ep = build_endpoint(secret_key.clone(), vec![], relay_cfg, primary_mode).await?;
-    let primary_dialer = primary_ep.clone();
-    let primary_fut = primary_dialer.connect(primary_addr, alpn);
-    tokio::pin!(primary_fut);
+    let primary_ep = build_endpoint_with_transport_policy(
+        secret_key.clone(),
+        vec![],
+        relay_cfg,
+        primary_mode,
+        false,
+    )
+    .await?;
 
     // Phase 1: give the primary (full address) attempt a short grace window so fast LAN/direct
-    // paths never pay the cost of creating a second endpoint.
+    // paths succeed immediately without paying for a fallback endpoint.
     let grace_deadline = (tokio::time::Instant::now() + grace).min(deadline);
-    let primary_err = match tokio::time::timeout_at(grace_deadline, &mut primary_fut).await {
-        Ok(Ok(conn)) => return Ok((primary_ep, conn)),
-        Ok(Err(err)) => Some(err.to_string()),
-        Err(_) => {
-            if tokio::time::Instant::now() >= deadline {
-                primary_ep.close().await;
-                return Err(RemoteHostOffline {
-                    peer: peer_label.to_string(),
-                    reason: format!("connection timed out after {}s", timeout.as_secs()),
-                }
-                .into());
-            }
-            None
-        }
-    };
+    let primary_failure =
+        match tokio::time::timeout_at(grace_deadline, primary_ep.connect(primary_addr, alpn)).await
+        {
+            Ok(Ok(conn)) => return Ok((primary_ep, conn)),
+            Ok(Err(err)) => Some(err.to_string()),
+            Err(_) => None,
+        };
 
-    // Phase 2: start a clean fallback endpoint without cached unreachable direct_addrs.
+    // Always close the primary endpoint before opening the fallback endpoint with the same
+    // EndpointId so Iroh relay registrations never collide or divert in-flight packets.
+    primary_ep.close().await;
+
+    let now = tokio::time::Instant::now();
+    if now >= deadline {
+        return Err(RemoteHostOffline {
+            peer: peer_label.to_string(),
+            reason: format!("connection timed out after {}s", timeout.as_secs()),
+        }
+        .into());
+    }
+
+    // Phase 2: dial the clean fallback address (e.g. relay-only with IP transports disabled)
+    // using the remaining timeout budget.
+    let remaining = deadline.saturating_duration_since(now);
     let fallback_mode = relay_cfg.to_relay_mode()?;
-    let fallback_ep = match tokio::time::timeout_at(
-        deadline,
-        build_endpoint(secret_key, vec![], relay_cfg, fallback_mode),
+    match connect_single_endpoint(
+        secret_key,
+        relay_cfg,
+        fallback_mode,
+        fallback_addr,
+        alpn,
+        fallback_disable_ip_transports,
+        peer_label,
+        remaining,
     )
     .await
     {
-        Ok(Ok(ep)) => ep,
-        Ok(Err(err)) => {
-            primary_ep.close().await;
-            return Err(err);
-        }
-        Err(_) => {
-            primary_ep.close().await;
-            return Err(RemoteHostOffline {
-                peer: peer_label.to_string(),
-                reason: format!("connection timed out after {}s", timeout.as_secs()),
-            }
-            .into());
-        }
-    };
-
-    if let Some(p_err) = primary_err {
-        primary_ep.close().await;
-        return match tokio::time::timeout_at(deadline, fallback_ep.connect(fallback_addr, alpn))
-            .await
-        {
-            Ok(Ok(conn)) => Ok((fallback_ep, conn)),
-            Ok(Err(f_err)) => {
-                fallback_ep.close().await;
+        Ok(result) => Ok(result),
+        Err(fallback_err) => {
+            if let Some(p_err) = primary_failure {
                 Err(RemoteHostOffline {
                     peer: peer_label.to_string(),
                     reason: format!(
-                        "primary connect failed ({p_err}); relay fallback failed ({f_err})"
+                        "primary connect failed ({p_err}); relay fallback failed ({fallback_err})"
                     ),
                 }
                 .into())
-            }
-            Err(_) => {
-                fallback_ep.close().await;
-                Err(RemoteHostOffline {
-                    peer: peer_label.to_string(),
-                    reason: format!(
-                        "primary connect failed ({p_err}); relay fallback timed out after {}s",
-                        timeout.as_secs()
-                    ),
-                }
-                .into())
-            }
-        };
-    }
-
-    // Phase 3: race both endpoints until one succeeds, both fail, or the overall deadline expires.
-    let fallback_dialer = fallback_ep.clone();
-    let fallback_fut = fallback_dialer.connect(fallback_addr, alpn);
-    tokio::pin!(fallback_fut);
-    let sleep = tokio::time::sleep_until(deadline);
-    tokio::pin!(sleep);
-
-    let mut primary_failed: Option<String> = None;
-    let mut fallback_failed: Option<String> = None;
-
-    loop {
-        tokio::select! {
-            res = &mut primary_fut, if primary_failed.is_none() => {
-                match res {
-                    Ok(conn) => {
-                        tokio::spawn(async move {
-                            fallback_ep.close().await;
-                        });
-                        return Ok((primary_ep, conn));
-                    }
-                    Err(err) => {
-                        primary_failed = Some(err.to_string());
-                        if let Some(f_err) = fallback_failed {
-                            primary_ep.close().await;
-                            fallback_ep.close().await;
-                            return Err(RemoteHostOffline {
-                                peer: peer_label.to_string(),
-                                reason: format!(
-                                    "primary connect failed ({err}); relay fallback failed ({f_err})"
-                                ),
-                            }
-                            .into());
-                        }
-                    }
-                }
-            }
-            res = &mut fallback_fut, if fallback_failed.is_none() => {
-                match res {
-                    Ok(conn) => {
-                        tokio::spawn(async move {
-                            primary_ep.close().await;
-                        });
-                        return Ok((fallback_ep, conn));
-                    }
-                    Err(err) => {
-                        fallback_failed = Some(err.to_string());
-                        if let Some(p_err) = primary_failed {
-                            primary_ep.close().await;
-                            fallback_ep.close().await;
-                            return Err(RemoteHostOffline {
-                                peer: peer_label.to_string(),
-                                reason: format!(
-                                    "primary connect failed ({p_err}); relay fallback failed ({err})"
-                                ),
-                            }
-                            .into());
-                        }
-                    }
-                }
-            }
-            _ = &mut sleep => {
-                primary_ep.close().await;
-                fallback_ep.close().await;
-                return Err(RemoteHostOffline {
-                    peer: peer_label.to_string(),
-                    reason: format!("connection timed out after {}s", timeout.as_secs()),
-                }
-                .into());
+            } else {
+                Err(fallback_err)
             }
         }
     }
@@ -481,12 +429,13 @@ mod tests {
 
         let client_key = SecretKey::generate();
         let start = std::time::Instant::now();
-        let (ep, conn) = connect_race_endpoints(
+        let (ep, conn) = connect_with_fallback_retry(
             client_key,
             &IrohRelayConfig::Disabled,
             blackhole_addr,
             reachable_addr,
             super::super::ALPN_PAIR_V1,
+            false,
             "fallback-target",
             Duration::from_millis(100),
             Duration::from_secs(10),
@@ -503,5 +452,21 @@ mod tests {
         ep.close().await;
         server_ep.close().await;
         let _ = accept_task.await;
+    }
+
+    #[tokio::test]
+    async fn relay_only_endpoint_disables_ip_transports() {
+        let key = SecretKey::generate();
+        let relay_cfg = IrohRelayConfig::Custom(vec!["https://relay.example.com/".to_string()]);
+        let relay_mode = relay_cfg.to_relay_mode().unwrap();
+        let ep = build_endpoint_with_transport_policy(key, vec![], &relay_cfg, relay_mode, true)
+            .await
+            .expect("bind relay-only endpoint");
+        assert!(
+            ep.bound_sockets().is_empty(),
+            "relay-only endpoint must not bind IP transports (got {:?})",
+            ep.bound_sockets()
+        );
+        ep.close().await;
     }
 }
