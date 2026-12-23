@@ -209,3 +209,26 @@ fn tilde_expansion_and_mount_candidate_filtering_work() {
     assert_eq!(by_word.len(), 1);
     assert_eq!(by_word[0].label, "notes");
 }
+
+#[test]
+fn model_settings_remain_searchable_by_purpose_and_role() {
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        for query in [
+            "Jev",
+            "decision model",
+            "deliberation",
+            "System 1",
+            "system2",
+        ] {
+            let hits = filter(items(store), query);
+            assert_eq!(
+                hits.iter()
+                    .filter(|item| matches!(item.command, Command::Models))
+                    .count(),
+                1,
+                "{query}"
+            );
+        }
+    });
+}
