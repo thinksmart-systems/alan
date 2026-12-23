@@ -2,7 +2,11 @@
 
 use std::hash::{Hash, Hasher};
 
-use alan_agent_protocol::{UiBudgetSnapshot, UiUsageSnapshot};
+use alan_agent_protocol::{
+    UiBudgetSnapshot, UiGenerationProvenance, UiModelBinding, UiModelCatalog, UiModelSnapshot,
+    UiSystem1Calibration, UiSystem1Snapshot, UiUsageSnapshot,
+};
+use serde_json::Value;
 
 use super::{ActionReceipt, BranchInfo, TapeFrame, TapeKind, selected_candidate};
 
@@ -240,5 +244,290 @@ pub fn compact_cost(usd: f64) -> String {
         format!("${usd:.4}")
     } else {
         format!("${usd:.2}")
+    }
+}
+
+/// One bounded routing/fallback/cooldown record from `/mnt/llm/events`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RoutingEvent {
+    pub kind: String,
+    pub pool: Option<String>,
+    pub account: Option<String>,
+    pub model: Option<String>,
+    pub reason: Option<String>,
+    pub at_unix: i64,
+}
+
+impl RoutingEvent {
+    pub fn is_attention(&self) -> bool {
+        matches!(self.kind.as_str(), "fallback" | "cooldown")
+    }
+}
+
+/// Live candidate cooldown state for a pool candidate from `/mnt/llm/pools/<pool>/status`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CandidateCooldown {
+    pub account: String,
+    pub model: String,
+    pub remaining_secs: u64,
+    pub kind: String,
+}
+
+/// Live routing pool status from `/mnt/llm/pools/<pool>/status`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PoolLiveStatus {
+    pub pool: String,
+    pub strategy: String,
+    pub pin: Option<String>,
+    pub sticky: Option<String>,
+    pub eligible: usize,
+    pub total: usize,
+    pub cooling: Vec<CandidateCooldown>,
+}
+
+pub fn parse_llm_events(bytes: &[u8], limit: usize) -> Vec<RoutingEvent> {
+    let mut events = Vec::new();
+    for line in String::from_utf8_lossy(bytes).lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        let Some(kind) = v.get("kind").and_then(Value::as_str) else {
+            continue;
+        };
+        if !matches!(kind, "selection" | "fallback" | "cooldown") {
+            continue;
+        }
+        let str_opt = |k: &str| {
+            v.get(k)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        events.push(RoutingEvent {
+            kind: kind.to_string(),
+            pool: str_opt("pool"),
+            account: str_opt("account"),
+            model: str_opt("model"),
+            reason: str_opt("reason"),
+            at_unix: v.get("at_unix").and_then(Value::as_i64).unwrap_or(0),
+        });
+    }
+    if events.len() > limit {
+        events.drain(..events.len() - limit);
+    }
+    events
+}
+
+pub fn parse_pool_status(bytes: &[u8]) -> Option<PoolLiveStatus> {
+    let v = serde_json::from_slice::<Value>(bytes).ok()?;
+    let pool = v.get("pool").and_then(Value::as_str)?.to_string();
+    let strategy = v
+        .get("strategy")
+        .and_then(Value::as_str)
+        .unwrap_or("ordered")
+        .to_string();
+    let str_opt = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let candidates = v
+        .get("candidates")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let eligible = v.get("order").and_then(Value::as_array).map_or(0, Vec::len);
+    let mut cooling = Vec::new();
+    for c in candidates {
+        if c.get("cooling").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let cd = c.get("cooldown");
+        cooling.push(CandidateCooldown {
+            account: c["account"].as_str().unwrap_or_default().to_string(),
+            model: c["model"].as_str().unwrap_or_default().to_string(),
+            remaining_secs: cd
+                .and_then(|d| d.get("remaining_secs"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            kind: cd
+                .and_then(|d| d.get("kind"))
+                .and_then(Value::as_str)
+                .unwrap_or("cooldown")
+                .to_string(),
+        });
+    }
+    Some(PoolLiveStatus {
+        pool,
+        strategy,
+        pin: str_opt("pin"),
+        sticky: str_opt("sticky"),
+        eligible,
+        total: candidates.len(),
+        cooling,
+    })
+}
+
+pub type ParsedUiModels = (
+    Option<UiModelBinding>,
+    Option<UiModelBinding>,
+    Option<UiGenerationProvenance>,
+    Option<std::sync::Arc<UiModelCatalog>>,
+);
+
+pub fn parse_ui_models(bytes: &[u8], agent: &str) -> ParsedUiModels {
+    serde_json::from_slice::<UiModelSnapshot>(bytes)
+        .ok()
+        .filter(|m| {
+            m.known
+                && m.is_valid()
+                && m.process_path.strip_prefix("/proc/") == agent.strip_prefix("/agent/")
+        })
+        .map(|m| {
+            (
+                m.selected_next,
+                m.active,
+                m.last_generation,
+                m.catalog.map(std::sync::Arc::new),
+            )
+        })
+        .unwrap_or_default()
+}
+
+pub fn parse_system1(bytes: &[u8]) -> Option<UiSystem1Snapshot> {
+    let snap = serde_json::from_slice::<UiSystem1Snapshot>(bytes).ok()?;
+    let has_data = snap.allows > 0
+        || snap.denies > 0
+        || snap.escalations > 0
+        || snap.budget_extensions > 0
+        || snap.actual_account.is_some()
+        || snap.evaluator_profile.is_some()
+        || snap.calibration != UiSystem1Calibration::Unavailable;
+    (snap.is_valid() && has_data).then_some(snap)
+}
+
+pub fn human_reason(raw: &str) -> String {
+    match raw.trim() {
+        "rate_limited" => "rate limited".into(),
+        "credit_exhausted" => "credit exhausted".into(),
+        "quota_window_exhausted" => "quota exhausted".into(),
+        "auth_failed" => "auth failed".into(),
+        "upstream_unavailable" | "server_error" => "provider unavailable".into(),
+        "cooldown" => "primary cooling".into(),
+        "disabled" => "primary unavailable".into(),
+        "cross_model_fallback" => "cross-model fallback".into(),
+        "candidate_failover" => "account failover".into(),
+        "timed_out" | "timeout" => "timed out".into(),
+        other => other.replace('_', " "),
+    }
+}
+
+pub fn format_quota_brief(quota: &Value) -> Option<String> {
+    let body = quota.get("quota").unwrap_or(quota);
+    if let Some(bal) = body.get("balance")
+        && bal.get("kind").and_then(Value::as_str) == Some("reported")
+        && let Some(amount) = bal.get("amount").and_then(Value::as_f64)
+        && amount.is_finite()
+    {
+        let currency = bal.get("currency").and_then(Value::as_str).unwrap_or("");
+        return Some(match currency {
+            "USD" => format!("${amount:.2}"),
+            "" => format!("{amount:.2}"),
+            c => format!("{amount:.2} {c}"),
+        });
+    }
+    for w in body
+        .get("windows")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let rem = w.get("remaining").and_then(Value::as_f64).or_else(|| {
+            Some(w.get("limit").and_then(Value::as_f64)? - w.get("used").and_then(Value::as_f64)?)
+        });
+        if let Some(rem) = rem.filter(|n| n.is_finite()) {
+            let id = w.get("id").and_then(Value::as_str).unwrap_or("?");
+            return Some(match w.get("unit").and_then(Value::as_str) {
+                Some("percent") => format!("{id} {rem:.0}%"),
+                _ => format!("{id} {rem:.0}"),
+            });
+        }
+    }
+    None
+}
+
+pub fn format_cooldown_brief(cooldown: &Value, now_unix: i64) -> Option<String> {
+    if cooldown.is_null() {
+        return None;
+    }
+    let body = cooldown.get("cooldown").unwrap_or(cooldown);
+    let remaining = body
+        .get("remaining_secs")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            let until = body.get("until_unix").and_then(Value::as_i64)?;
+            (until > now_unix).then_some((until - now_unix) as u64)
+        })?;
+    if remaining == 0 {
+        return None;
+    }
+    let kind = body
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(human_reason)
+        .unwrap_or_else(|| "cooling".into());
+    Some(format!("cooling {} ({kind})", compact_secs(remaining)))
+}
+
+pub fn fallback_badge_label(p: &UiGenerationProvenance) -> Option<String> {
+    let reason = p.fallback_reason.as_deref().filter(|s| !s.is_empty())?;
+    Some(format!("Fallback · {}", human_reason(reason)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_llm_events_pool_status_and_quota_cooldown_briefs() {
+        let log = concat!(
+            "{\"version\":1,\"kind\":\"quota\",\"account\":\"a\",\"at_unix\":1}\n",
+            "{\"version\":1,\"kind\":\"cooldown\",\"pool\":\"fast\",\"account\":\"p1\",\"model\":\"m1\",\"reason\":\"rate_limited\",\"at_unix\":2}\n",
+            "{\"version\":1,\"kind\":\"fallback\",\"pool\":\"fast\",\"account\":\"p2\",\"model\":\"m2\",\"reason\":\"cross_model_fallback\",\"at_unix\":3}\n",
+            "{\"version\":1,\"kind\":\"selection\",\"pool\":\"fast\",\"account\":\"p2\",\"model\":\"m2\",\"at_unix\":4}\n",
+        );
+        let events = parse_llm_events(log.as_bytes(), 2);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind, "fallback");
+        assert!(events[0].is_attention());
+        assert_eq!(events[1].kind, "selection");
+        assert!(!events[1].is_attention());
+
+        let status = parse_pool_status(
+            br#"{"version":1,"pool":"fast","strategy":"ordered","sticky":"p2","pin":null,"order":[{"account":"p2","model":"m2"}],"candidates":[{"account":"p1","model":"m1","cooling":true,"cooldown":{"kind":"rate_limited","remaining_secs":42}},{"account":"p2","model":"m2","cooling":false}]}"#,
+        )
+        .unwrap();
+        assert_eq!(status.eligible, 1);
+        assert_eq!(status.total, 2);
+        assert_eq!(status.sticky.as_deref(), Some("p2"));
+        assert_eq!(status.cooling.len(), 1);
+        assert_eq!(status.cooling[0].remaining_secs, 42);
+
+        assert_eq!(
+            format_quota_brief(
+                &json!({"balance":{"kind":"reported","amount":51.242,"currency":"USD"}})
+            ),
+            Some("$51.24".into())
+        );
+        assert_eq!(
+            format_cooldown_brief(&json!({"kind":"rate_limited","until_unix":150}), 100),
+            Some("cooling 50s (rate limited)".into())
+        );
+        assert_eq!(
+            format_cooldown_brief(&json!({"kind":"rate_limited","until_unix":90}), 100),
+            None
+        );
     }
 }

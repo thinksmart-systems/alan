@@ -856,19 +856,6 @@ fn usage_tab(store: Store) -> View {
                     .map(|i| usage_lines(&i).1)
                     .unwrap_or_default()
             };
-            let connections = move || {
-                store
-                    .focused()
-                    .map(|i| {
-                        i.snap
-                            .llm_summary
-                            .iter()
-                            .filter_map(|s| s.split_once(": "))
-                            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
-            };
             column()
                 .gap(px(20.0))
                 .p(px(16.0))
@@ -878,30 +865,7 @@ fn usage_tab(store: Store) -> View {
                 ))
                 .child(usage_group_reactive("Tokens", tokens))
                 .child(usage_group_reactive("Limits", limits))
-                .child(when(
-                    move || !connections().is_empty(),
-                    move || {
-                        column()
-                            .gap(px(8.0))
-                            .child(section("Model connections"))
-                            .child(each(
-                                connections,
-                                |(k, _): &(String, String)| k.clone(),
-                                |item, _| {
-                                    let k = item.with_untracked(|(k, _)| k.clone());
-                                    let label = match k.as_str() {
-                                        "accounts" => "Accounts",
-                                        "pools" => "Pools",
-                                        "connections" => "Connections",
-                                        _ => "Other",
-                                    };
-                                    column().gap(px(2.0)).child(small(label)).child(
-                                        mono_small(move || item.get().1).text_color(ink::text),
-                                    )
-                                },
-                            ))
-                    },
-                ))
+                .child(crate::settings::routing::usage_routing_section(store))
         },
     ));
     view()
