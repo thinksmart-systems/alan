@@ -216,6 +216,7 @@ pub(super) async fn commit(buf: Vec<u8>, operation: Arc<Generation>) -> Result<(
                     let reason = alan_llm::safe_failure_reason(&error);
                     match alan_llm::ProviderFailureKind::from_safe_failure_reason(reason) {
                         Some(kind) if kind.is_retryable_pre_stream() => {
+                            attempts.record_failure(&resolved, kind);
                             record_candidate_cooldown(&operation, &resolved, kind, reason);
                             continue;
                         }
@@ -230,7 +231,8 @@ pub(super) async fn commit(buf: Vec<u8>, operation: Arc<Generation>) -> Result<(
                     return;
                 }
             };
-            publish_result(&operation, &request, response, &resolved).await;
+            let fallback = attempts.fallback_for(&operation, &resolved.candidate);
+            publish_result(&operation, &request, response, &resolved, fallback).await;
             return;
         }
         fail_generation(&operation, GenStatus::Error, "stream_error:unavailable").await;
@@ -243,6 +245,7 @@ async fn publish_result(
     request: &DecisionRequest,
     response: DecisionResponse,
     resolved: &super::candidates::ResolvedCandidate,
+    fallback: Option<super::candidates::FallbackEvidence>,
 ) {
     let calibration_forged = resolved.connection.decision_calibration
         == Some(CalibrationKind::Uncalibrated)
@@ -259,7 +262,7 @@ async fn publish_result(
         .filter(|model| !model.is_empty())
         .or(request.model_override.as_deref())
         .unwrap_or(&resolved.candidate.model);
-    resolved.select(operation, Some(model), Some(response.calibration));
+    resolved.select(operation, Some(model), Some(response.calibration), fallback);
     if let Some(usage) = response.usage {
         operation.record_usage(usage);
     }

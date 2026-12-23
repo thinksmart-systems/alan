@@ -193,6 +193,9 @@ pub(super) struct RoutingSnapshot {
     pub cooling: usize,
     pub actual_account: Option<String>,
     pub actual_model: Option<String>,
+    pub actual_pool: Option<String>,
+    pub fallback_from: Option<String>,
+    pub fallback_reason: Option<String>,
 }
 
 impl RoutingSnapshot {
@@ -234,7 +237,22 @@ impl RoutingSnapshot {
     pub(super) fn provenance_line(&self) -> Option<String> {
         let account = super::model::safe(self.actual_account.as_deref()?);
         let model = super::model::safe(self.actual_model.as_deref()?);
-        Some(format!("actual {account} / {model}"))
+        let mut line = format!("actual {account} / {model}");
+        if let Some(pool) = self.actual_pool.as_deref().filter(|s| !s.is_empty()) {
+            line.push_str(&format!(" via pool {}", super::model::safe(pool)));
+        }
+        if let Some(reason) = self.fallback_reason.as_deref().filter(|s| !s.is_empty()) {
+            let reason = super::model::safe(reason);
+            if let Some(from) = self.fallback_from.as_deref().filter(|s| !s.is_empty()) {
+                line.push_str(&format!(
+                    " (fallback from {}: {reason})",
+                    super::model::safe(from)
+                ));
+            } else {
+                line.push_str(&format!(" (fallback: {reason})"));
+            }
+        }
+        Some(line)
     }
 }
 
@@ -313,6 +331,9 @@ pub(super) async fn read_routing_for_model(
     if let Some(actual) = &model.last_generation {
         snapshot.actual_account = Some(actual.actual_account.clone());
         snapshot.actual_model = Some(actual.actual_model.clone());
+        snapshot.actual_pool = actual.requested_pool.clone();
+        snapshot.fallback_from = actual.fallback_from_account.clone();
+        snapshot.fallback_reason = actual.fallback_reason.clone();
     }
     Some(snapshot)
 }

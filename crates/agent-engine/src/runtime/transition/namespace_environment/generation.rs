@@ -276,19 +276,25 @@ impl NamespaceGeneration {
                 .with_context(|| format!("read llmfs generation {generation_id}"))?;
         operation.settled();
         if let Some(sink) = &self.provenance_sink {
-            let provenance = generation_provenance(&client, &base, &generation_id).await;
-            *sink.lock().unwrap_or_else(|p| p.into_inner()) =
-                match (provenance.actual_account, provenance.actual_model) {
-                    (Some(actual_account), Some(actual_model))
-                        if !actual_account.is_empty() && !actual_model.is_empty() =>
-                    {
-                        Some(alan_agent_protocol::UiGenerationProvenance {
-                            actual_account,
-                            actual_model,
-                        })
-                    }
-                    _ => None,
-                };
+            let provenance = generation_provenance_value(&client, &base, &generation_id)
+                .await
+                .and_then(|v| {
+                    let field = |k| {
+                        v.get(k)
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    };
+                    Some(alan_agent_protocol::UiGenerationProvenance {
+                        actual_account: field("actual_account")?,
+                        actual_model: field("actual_model")?,
+                        requested_pool: field("requested_pool"),
+                        fallback_from_account: field("fallback_from_account"),
+                        fallback_from_model: field("fallback_from_model"),
+                        fallback_reason: field("fallback_reason"),
+                    })
+                });
+            *sink.lock().unwrap_or_else(|p| p.into_inner()) = provenance;
         }
         Ok(response)
     }
@@ -730,21 +736,31 @@ where
     }
 }
 
-async fn generation_provenance(
+async fn generation_provenance_value(
     client: &NamespaceClient,
     base: &str,
     generation_id: &str,
-) -> super::DecisionProvenance {
+) -> Option<serde_json::Value> {
     let path = format!("{base}/{generation_id}/status");
     let evidence = async {
         let raw = client.read_file(&path).await?;
         let doc: serde_json::Value = serde_json::from_slice(&raw)?;
-        Ok::<_, anyhow::Error>(serde_json::from_value(doc["provenance"].clone())?)
+        Ok::<_, anyhow::Error>(doc["provenance"].clone())
     };
     tokio::time::timeout(std::time::Duration::from_secs(1), evidence)
         .await
         .ok()
         .and_then(Result::ok)
+}
+
+async fn generation_provenance(
+    client: &NamespaceClient,
+    base: &str,
+    generation_id: &str,
+) -> super::DecisionProvenance {
+    generation_provenance_value(client, base, generation_id)
+        .await
+        .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default()
 }
 

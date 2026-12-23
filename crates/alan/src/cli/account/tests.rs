@@ -265,4 +265,21 @@ fn account_credential_state_reports_none_for_no_auth_endpoints() {
 
     remote.credential_id = Some("remote".into());
     assert_eq!(credential_state(&remote), "configured");
+
+    let mut vertex = profile(LlmProvider::GoogleGeminiGenerateContent);
+    assert_eq!(
+        crate::cli::custom_endpoint::credential_state_with_adc(&vertex, true),
+        "configured"
+    );
+    assert_eq!(
+        crate::cli::custom_endpoint::credential_state_with_adc(&vertex, false),
+        "unset"
+    );
+    vertex
+        .settings
+        .insert("base_url".into(), "https://proxy.example.com/v1".into());
+    assert_eq!(
+        crate::cli::custom_endpoint::credential_state_with_adc(&vertex, true),
+        "unset"
+    );
 }

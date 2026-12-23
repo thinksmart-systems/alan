@@ -46,21 +46,33 @@ impl ResolvedCandidate {
         operation: &Generation,
         model: Option<&str>,
         calibration: Option<CalibrationKind>,
+        fallback: Option<FallbackEvidence>,
     ) {
         let candidate = &self.candidate;
         let connection = &self.connection;
         let actual_model = model.unwrap_or(&candidate.model);
-        if let Target::Pool(pool) = operation.target() {
+        let requested_pool = if let Target::Pool(pool) = operation.target() {
             let shared = operation.shared();
             let _ = connection.try_reserve(operation.kind());
             operation.set_serving(connection.clone());
             shared.select_pool(pool, candidate, connection, actual_model);
-        }
+            Some(pool.name.clone())
+        } else {
+            None
+        };
+        let (fallback_from_account, fallback_from_model, fallback_reason) = match fallback {
+            Some(fb) => (Some(fb.from_account), Some(fb.from_model), Some(fb.reason)),
+            None => (None, None, None),
+        };
         operation.set_provenance(Provenance {
             actual_account: candidate.account.clone(),
             actual_provider: connection.provider_name.clone(),
             actual_model: actual_model.to_string(),
             calibration: calibration.or(connection.decision_calibration),
+            requested_pool,
+            fallback_from_account,
+            fallback_from_model,
+            fallback_reason,
         });
     }
 }
@@ -109,12 +121,79 @@ pub(crate) fn pool_candidates(
     Ok(candidates)
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct FallbackEvidence {
+    pub from_account: String,
+    pub from_model: String,
+    pub reason: String,
+}
+
 #[derive(Default)]
-pub(super) struct Attempts(Option<Candidate>);
+pub(super) struct Attempts {
+    current: Option<Candidate>,
+    first_failure: Option<FallbackEvidence>,
+}
 
 impl Attempts {
     pub(super) fn started(&self) -> bool {
-        self.0.is_some()
+        self.current.is_some()
+    }
+
+    pub(super) fn record_failure(
+        &mut self,
+        resolved: &ResolvedCandidate,
+        kind: ProviderFailureKind,
+    ) {
+        self.first_failure.get_or_insert_with(|| FallbackEvidence {
+            from_account: resolved.candidate.account.clone(),
+            from_model: resolved.candidate.model.clone(),
+            reason: kind.as_str().to_string(),
+        });
+    }
+
+    /// Honest fallback provenance: only recorded when an earlier candidate failed
+    /// pre-stream or the pool's primary candidate was excluded (cooling/disabled).
+    pub(super) fn fallback_for(
+        &self,
+        operation: &Generation,
+        served: &Candidate,
+    ) -> Option<FallbackEvidence> {
+        if let Some(fb) = &self.first_failure
+            && (fb.from_account != served.account || fb.from_model != served.model)
+        {
+            return Some(fb.clone());
+        }
+        let Target::Pool(pool) = operation.target() else {
+            return None;
+        };
+        let rules = pool.rules();
+        let primary = rules.candidates.first()?;
+        if primary == served {
+            return None;
+        }
+        let shared = operation.shared();
+        if shared
+            .affinity
+            .pin_of(&pool.name)
+            .is_some_and(|pin| pin != primary.account)
+        {
+            return None;
+        }
+        let reason = if shared.cooldowns.is_cooling(&primary.account) {
+            "cooldown"
+        } else if shared
+            .account(&primary.account)
+            .is_none_or(|account| !account.enabled() || account.call(&primary.model).is_none())
+        {
+            "disabled"
+        } else {
+            return None;
+        };
+        Some(FallbackEvidence {
+            from_account: primary.account.clone(),
+            from_model: primary.model.clone(),
+            reason: reason.to_string(),
+        })
     }
 
     pub(super) fn start(&mut self, operation: &Generation, resolved: &ResolvedCandidate) {
@@ -122,7 +201,7 @@ impl Attempts {
         if matches!(operation.target(), Target::Pool(_)) {
             *crate::lock_unpoisoned(&operation.attempt_account) = Some(candidate.account.clone());
         }
-        if let Some(previous) = self.0.replace(candidate.clone())
+        if let Some(previous) = self.current.replace(candidate.clone())
             && previous != *candidate
             && let Some(pool) = operation.pool_name()
         {

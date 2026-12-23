@@ -41,6 +41,9 @@ fn routing(account: &str) -> RoutingSnapshot {
         cooling: 1,
         actual_account: Some("acc2".into()),
         actual_model: Some("gpt-5.4".into()),
+        actual_pool: None,
+        fallback_from: None,
+        fallback_reason: None,
     }
 }
 
@@ -134,11 +137,25 @@ async fn routing_projection_reads_generation_evidence_only() {
     model.last_generation = Some(UiGenerationProvenance {
         actual_account: "generation-account".into(),
         actual_model: "generation-model".into(),
+        ..Default::default()
     });
     let snapshot = super::read_routing_for_model(&shell, &model).await.unwrap();
     assert_eq!(
         snapshot.provenance_line().as_deref(),
         Some("actual generation-account / generation-model")
+    );
+    model.last_generation = Some(UiGenerationProvenance {
+        actual_account: "backup".into(),
+        actual_model: "gpt-6".into(),
+        requested_pool: Some("coding".into()),
+        fallback_from_account: Some("primary".into()),
+        fallback_from_model: Some("gpt-5".into()),
+        fallback_reason: Some("rate_limited".into()),
+    });
+    let fallback_snap = super::read_routing_for_model(&shell, &model).await.unwrap();
+    assert_eq!(
+        fallback_snap.provenance_line().as_deref(),
+        Some("actual backup / gpt-6 via pool coding (fallback from primary: rate_limited)")
     );
 }
 

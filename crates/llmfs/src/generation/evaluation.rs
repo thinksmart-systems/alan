@@ -114,6 +114,7 @@ pub(super) async fn commit(buf: Vec<u8>, operation: Arc<Generation>) -> Result<(
                     let reason = alan_llm::safe_failure_reason(&error);
                     match alan_llm::ProviderFailureKind::from_safe_failure_reason(reason) {
                         Some(kind) if kind.is_retryable_pre_stream() => {
+                            attempts.record_failure(&resolved, kind);
                             record_candidate_cooldown(&operation, &resolved, kind, reason);
                             continue;
                         }
@@ -128,7 +129,8 @@ pub(super) async fn commit(buf: Vec<u8>, operation: Arc<Generation>) -> Result<(
                     return;
                 }
             };
-            publish_result(&operation, &request, response, &resolved).await;
+            let fallback = attempts.fallback_for(&operation, &resolved.candidate);
+            publish_result(&operation, &request, response, &resolved, fallback).await;
             return;
         }
         fail_generation(&operation, GenStatus::Error, "stream_error:unavailable").await;
@@ -141,6 +143,7 @@ async fn publish_result(
     request: &ChoiceEvaluationRequest,
     response: ChoiceEvaluationResponse,
     resolved: &super::candidates::ResolvedCandidate,
+    fallback: Option<super::candidates::FallbackEvidence>,
 ) {
     if request.validate_selection(&response.selection).is_err() {
         fail_generation(operation, GenStatus::Error, "invalid_evaluation_selection").await;
@@ -154,7 +157,7 @@ async fn publish_result(
     if operation.is_terminal() {
         return;
     }
-    resolved.select(operation, None, None);
+    resolved.select(operation, None, None, fallback);
     if let Some(usage) = response.usage {
         operation.record_usage(usage);
     }
