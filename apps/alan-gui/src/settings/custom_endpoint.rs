@@ -394,7 +394,7 @@ pub(super) fn text_field(
         .child(inp)
 }
 
-fn checkbox_row(label: &'static str, checked: Signal<bool>) -> View {
+pub(super) fn checkbox_row(label: &'static str, checked: Signal<bool>) -> View {
     row()
         .gap(px(8.0))
         .cursor_pointer()

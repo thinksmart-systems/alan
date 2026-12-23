@@ -56,26 +56,13 @@ pub(crate) fn fetch(profile: &str) -> Option<UiProfileModelCatalog> {
     (catalog.profile == profile && !catalog.models.is_empty()).then_some(catalog)
 }
 
-pub(super) fn supports(store: Store, id: &str) -> bool {
-    store.routing.with_untracked(|r| {
-        r.as_ref().is_some_and(|r| {
-            r.accounts.iter().any(|line| {
-                let mut cells = line.split(" | ");
-                cells.next() == Some(id)
-                    && matches!(
-                        cells.next(),
-                        Some("provider=chatgpt" | "provider=openrouter")
-                    )
-            })
-        })
-    })
-}
-
 impl Store {
     pub(crate) fn default_pool(&self) -> bool {
         self.routing.with(|r| {
-            r.as_ref()
-                .is_some_and(|r| r.roles.iter().any(|s| s.starts_with("default: pools/")))
+            r.as_ref().is_some_and(|r| {
+                crate::cli_bridge::binding(&r.roles, "default")
+                    .is_some_and(|(t, _)| t.starts_with("pools/"))
+            })
         })
     }
 
@@ -183,8 +170,8 @@ fn accounts(
     if ready {
         let current = store
             .routing
-            .with(|r| draft_model(&r.as_ref()?.roles))
-            .map(|(m, _)| model_name(&m))
+            .with(|r| crate::settings::routing::Selection::from_role(r.as_ref()?, "default"))
+            .map(|choice| choice.labels().0)
             .unwrap_or_else(|| "your current setup".into());
         page = page.child(
             body(format!("New chats use {current}."))
@@ -205,12 +192,8 @@ fn accounts(
         let matches: Vec<_> = store.routing.with(|r| {
             r.iter()
                 .flat_map(|r| &r.accounts)
-                .filter(|row| {
-                    row.split(" | ")
-                        .any(|cell| cell == format!("provider={provider}"))
-                        && row.split(" | ").any(|cell| cell == "credential=configured")
-                })
-                .filter_map(|row| row.split(" | ").next())
+                .filter(|row| row["provider"] == provider && row["credential"] == "configured")
+                .filter_map(|row| row["id"].as_str())
                 .map(str::to_owned)
                 .collect()
         });
