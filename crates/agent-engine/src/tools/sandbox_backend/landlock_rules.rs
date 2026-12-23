@@ -290,9 +290,43 @@ fn collect_reified_secret_masks_with_limit(
     Ok(pruned)
 }
 
+/// Layer 2 targets discovered for macOS Seatbelt kernel rules when granted
+/// roots contain symlinks pointing to external directories or secret targets.
+#[derive(Debug, Default)]
+pub(super) struct Layer2SeatbeltTargets {
+    /// Canonical directory-symlink targets discovered outside the initial scan roots.
+    pub external_symlink_dirs: BTreeSet<PathBuf>,
+    /// Canonical secret files discovered via symlinks or inside external symlink dirs.
+    pub literal_secret_files: BTreeSet<PathBuf>,
+}
+
+/// Discover external directory-symlink targets and symlink-resolved Layer 2
+/// secret files for macOS Seatbelt, using the same cycle-tracked and
+/// entry-budgeted scanner as Linux Landlock.
+pub(super) fn collect_layer2_seatbelt_targets(
+    roots: &[PathBuf],
+    read_denylist: &[PathBuf],
+    writable_roots: &[PathBuf],
+    exempt_read_roots: &[PathBuf],
+) -> io::Result<Layer2SeatbeltTargets> {
+    let exclusions = collect_secret_exclusions(
+        roots,
+        read_denylist,
+        writable_roots,
+        exempt_read_roots,
+        MAX_LAYER2_SCAN_ENTRIES,
+    )?;
+    Ok(Layer2SeatbeltTargets {
+        external_symlink_dirs: exclusions.external_symlink_dirs,
+        literal_secret_files: exclusions.seatbelt_literal_secrets,
+    })
+}
+
 #[derive(Debug, Default)]
 struct SecretExclusions {
     combined: BTreeSet<PathBuf>,
+    external_symlink_dirs: BTreeSet<PathBuf>,
+    seatbelt_literal_secrets: BTreeSet<PathBuf>,
 }
 
 fn collect_secret_exclusions(
@@ -316,7 +350,10 @@ fn collect_secret_exclusions(
 
     let canonical_exempt = canonical_existing_set(exempt_read_roots);
     let mut layer2 = BTreeSet::new();
-    let deduped_roots = deduplicate_ancestor_roots(canonical_existing_set(layer2_scan_roots));
+    let mut external_symlink_dirs = BTreeSet::new();
+    let mut seatbelt_literal_secrets = BTreeSet::new();
+    let initial_roots = canonical_existing_set(layer2_scan_roots);
+    let deduped_roots = deduplicate_ancestor_roots(initial_roots.clone());
     let mut visited_dirs = BTreeSet::new();
     let mut scanned = 0usize;
 
@@ -375,19 +412,27 @@ fn collect_secret_exclusions(
                             // Follow directory symlinks with cycle tracking and
                             // entry-budget enforcement so `repo/linked -> /ext`
                             // cannot expose `/ext/.env` via ambient reads.
-                            if (!is_path_covered_by(&target, &layer1)
+                            let allowed = !is_path_covered_by(&target, &layer1)
                                 || canonical_exempt.iter().any(|exempt| {
                                     exempt.starts_with(&target) || target.starts_with(exempt)
-                                }))
-                                && visited_dirs.insert(target.clone())
-                            {
-                                stack.push(target);
+                                });
+                            if allowed {
+                                if !is_path_covered_by(&target, &initial_roots) {
+                                    external_symlink_dirs.insert(target.clone());
+                                }
+                                if visited_dirs.insert(target.clone()) {
+                                    stack.push(target);
+                                }
                             }
                         } else if name_is_secret || is_layer2_path_name(&target) {
+                            seatbelt_literal_secrets.insert(target.clone());
                             layer2.insert(target);
                         }
                     }
                 } else if is_layer2_path_name(&path) {
+                    if !is_path_covered_by(&path, &initial_roots) {
+                        seatbelt_literal_secrets.insert(path.clone());
+                    }
                     layer2.insert(path);
                 }
             }
@@ -396,7 +441,11 @@ fn collect_secret_exclusions(
 
     let mut combined = layer1;
     combined.extend(layer2);
-    Ok(SecretExclusions { combined })
+    Ok(SecretExclusions {
+        combined,
+        external_symlink_dirs,
+        seatbelt_literal_secrets,
+    })
 }
 
 fn collect_cargo_credentials_wildcard_matches(deny_path: &Path, out: &mut BTreeSet<PathBuf>) {

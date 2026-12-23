@@ -139,10 +139,16 @@ impl Sandbox {
                 let mut layer2_roots = self.spec.readable_roots.clone();
                 layer2_roots.extend(self.spec.writable_roots.iter().cloned());
                 layer2_roots.extend(self.staged_workspace_roots.iter().cloned());
+                let mut exempt_roots = self.staged_workspace_roots.clone();
+                exempt_roots.extend(self.package_script_roots.iter().cloned());
                 profile.push_str(
                     &super::super::sandbox_backend::seatbelt_layer2_secret_read_denies(
                         &layer2_roots,
-                    ),
+                        &self.spec.read_denylist,
+                        &self.spec.writable_roots,
+                        &exempt_roots,
+                    )
+                    .map_err(|err| anyhow!("failed to build Seatbelt secret-guard rules: {err}"))?,
                 );
                 profile.push_str(&super::super::sandbox_backend::seatbelt_read_only(
                     &self.spec,

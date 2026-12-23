@@ -159,18 +159,37 @@ pub(crate) fn seatbelt_staged_workspace_read_allows(staged_roots: &[PathBuf]) ->
 }
 
 /// Enforce Layer 2 filename-pattern redaction at the macOS Seatbelt kernel
-/// boundary (`file-read-data`) within granted Host Mount roots.
+/// boundary (`file-read-data`) within granted Host Mount roots and any
+/// symlinked directory/file targets reachable from them.
 ///
 /// Denies reading `.env`, `.env.*` (excluding `.env.example`, `.env.sample`,
 /// `.env.template`), `*.pem`, `*.key`, `*.p12`, and `*credentials*.json`
 /// while preserving directory listings / `stat` (`file-read-metadata`) and
 /// leaving system TLS certificates outside granted roots unaffected.
-pub(crate) fn seatbelt_layer2_secret_read_denies(roots: &[PathBuf]) -> String {
-    let mut emitted = std::collections::BTreeSet::new();
+pub(crate) fn seatbelt_layer2_secret_read_denies(
+    roots: &[PathBuf],
+    read_denylist: &[PathBuf],
+    writable_roots: &[PathBuf],
+    exempt_read_roots: &[PathBuf],
+) -> std::io::Result<String> {
+    let targets = super::landlock_rules::collect_layer2_seatbelt_targets(
+        roots,
+        read_denylist,
+        writable_roots,
+        exempt_read_roots,
+    )?;
+    let mut emitted_subpaths = std::collections::BTreeSet::new();
+    let mut emitted_literals = std::collections::BTreeSet::new();
     let mut rules = String::new();
-    for root in roots {
+    let subpath_roots = roots.iter().chain(
+        targets
+            .external_symlink_dirs
+            .iter()
+            .filter(|dir| !is_system_tls_cert_prefix(dir)),
+    );
+    for root in subpath_roots {
         for canonical in read_deny_target_strings(root) {
-            if !emitted.insert(canonical.clone()) {
+            if !emitted_subpaths.insert(canonical.clone()) {
                 continue;
             }
             let quoted = sbpl_quote(&canonical);
@@ -183,7 +202,35 @@ pub(crate) fn seatbelt_layer2_secret_read_denies(roots: &[PathBuf]) -> String {
             ));
         }
     }
-    rules
+    for secret_file in targets
+        .literal_secret_files
+        .iter()
+        .filter(|path| !is_system_tls_cert_path(path))
+    {
+        for canonical in read_deny_target_strings(secret_file) {
+            if !emitted_literals.insert(canonical.clone()) {
+                continue;
+            }
+            let quoted = sbpl_quote(&canonical);
+            rules.push_str(&format!("(deny file-read-data (literal {quoted}))\n"));
+        }
+    }
+    Ok(rules)
+}
+
+fn is_system_tls_cert_prefix(path: &Path) -> bool {
+    const SYSTEM_TLS_ROOTS: &[&str] = &["/etc/ssl", "/private/etc/ssl", "/System/Library/OpenSSL"];
+    SYSTEM_TLS_ROOTS.iter().any(|sys_root| {
+        let sys_path = Path::new(sys_root);
+        sys_path.starts_with(path) || path.starts_with(sys_path)
+    })
+}
+
+fn is_system_tls_cert_path(path: &Path) -> bool {
+    const SYSTEM_TLS_ROOTS: &[&str] = &["/etc/ssl", "/private/etc/ssl", "/System/Library/OpenSSL"];
+    SYSTEM_TLS_ROOTS
+        .iter()
+        .any(|sys_root| path.starts_with(Path::new(sys_root)))
 }
 
 /// Deny inactive grant backing while preserving authority inside active roots.
