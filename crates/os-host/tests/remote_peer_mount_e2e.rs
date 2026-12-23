@@ -125,6 +125,7 @@ async fn directional_peer_mount_reads_remote_tree_without_exposing_local_host() 
             alias: Some("studio".to_string()),
             target_pid: None,
             relays: Vec::new(),
+            relay_only: false,
         })
         .await
         .expect("mount Peer B at /mnt/peer/studio");
@@ -185,6 +186,7 @@ async fn directional_peer_mount_reads_remote_tree_without_exposing_local_host() 
             alias: Some("studio".to_string()),
             target_pid: Some(peer_a_root_pid),
             relays: Vec::new(),
+            relay_only: false,
         })
         .await;
     assert!(
@@ -199,6 +201,7 @@ async fn directional_peer_mount_reads_remote_tree_without_exposing_local_host() 
             alias: Some("studio-scoped".to_string()),
             target_pid: Some(peer_a_root_pid),
             relays: Vec::new(),
+            relay_only: false,
         })
         .await
         .expect("targeted Process mount");
@@ -231,6 +234,7 @@ async fn directional_peer_mount_reads_remote_tree_without_exposing_local_host() 
                 alias: Some("studio".to_string()),
                 target_pid: None,
                 relays: Vec::new(),
+                relay_only: false,
             })
             .await
             .is_err(),

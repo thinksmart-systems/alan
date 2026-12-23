@@ -2,23 +2,25 @@
 //! and single-use mutual Ed25519 pairing (`alan/pair/1`).
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use alan_ap::{ImportedFileServer, InProcessTransport, export_file_server};
 use alan_service_manager::{
-    RemoteAccessService, RemoteBootstrapRequest, RemoteHandoffReceipt, RemotePeerProvenance,
-    RemoteTransportRevocationHook, RevocationReport,
+    RemoteAccessService, RemotePeerProvenance, RemoteTransportRevocationHook, RevocationReport,
 };
-use alan_shell::Shell;
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
-use iroh::endpoint::{Connection, VarInt, presets};
+use iroh::endpoint::{Connection, VarInt};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+
+use super::dial::{
+    build_endpoint, connect_with_relay_fallback, perform_remote_bootstrap,
+    verify_reattachable_lease,
+};
 
 use super::pairing::{
     MobilePairingCredentials, PairRequest, PairResponse, PairingToken, PendingPairingRegistry,
@@ -608,6 +610,8 @@ pub struct RemoteAttachedNamespace {
     connection: Connection,
     /// Client Iroh endpoint (kept alive for the attachment).
     endpoint: Endpoint,
+    /// Whether this attachment was established in strict relay-only mode.
+    relay_only: bool,
 }
 
 impl RemoteAttachedNamespace {
@@ -628,8 +632,15 @@ impl RemoteAttachedNamespace {
         relay: IrohRelayConfig,
         timeout: Duration,
     ) -> Result<Self> {
-        IrohRemoteClient::connect_peer(store, &self.peer_id, relay, Some(&self.lease_id), timeout)
-            .await
+        IrohRemoteClient::connect_peer_with_relay_only(
+            store,
+            &self.peer_id,
+            relay,
+            self.relay_only,
+            Some(&self.lease_id),
+            timeout,
+        )
+        .await
     }
 }
 
@@ -645,6 +656,18 @@ impl IrohRemoteClient {
         relay: IrohRelayConfig,
         timeout: Duration,
     ) -> Result<PairedPeerRecord> {
+        Self::pair_with_token_relay_only(store, token, device_label, relay, false, timeout).await
+    }
+
+    /// Complete zero-account mutual Ed25519 pairing with explicit `relay_only` control.
+    pub async fn pair_with_token_relay_only(
+        store: &RemoteHostStore,
+        token: &PairingToken,
+        device_label: &str,
+        relay: IrohRelayConfig,
+        relay_only: bool,
+        timeout: Duration,
+    ) -> Result<PairedPeerRecord> {
         Self::pair_with_role_and_mobile(
             store,
             token,
@@ -652,6 +675,7 @@ impl IrohRemoteClient {
             PeerRole::Standard,
             None,
             relay,
+            relay_only,
             timeout,
         )
         .await
@@ -675,11 +699,16 @@ impl IrohRemoteClient {
             PeerRole::OwnerMobile,
             Some(mobile),
             relay,
+            false,
             timeout,
         )
         .await
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal pairing helper shared by standard and mobile flows"
+    )]
     async fn pair_with_role_and_mobile(
         store: &RemoteHostStore,
         token: &PairingToken,
@@ -687,22 +716,25 @@ impl IrohRemoteClient {
         role: PeerRole,
         mobile: Option<MobilePairingCredentials>,
         relay: IrohRelayConfig,
+        relay_only: bool,
         timeout: Duration,
     ) -> Result<PairedPeerRecord> {
         let secret_key = store.load_or_create_secret_key()?;
-        let relay_mode = relay.to_relay_mode()?;
-        let endpoint = build_endpoint(secret_key, vec![], &relay, relay_mode).await?;
         let dest_addr = token.to_endpoint_addr()?;
+        let deadline = tokio::time::Instant::now() + timeout;
 
-        let result = tokio::time::timeout(timeout, async {
-            let conn = endpoint
-                .connect(dest_addr, ALPN_PAIR_V1)
-                .await
-                .map_err(|error| RemoteHostOffline {
-                    peer: token.host_node_id.clone(),
-                    reason: error.to_string(),
-                })?;
+        let (endpoint, conn) = connect_with_relay_fallback(
+            secret_key,
+            dest_addr,
+            ALPN_PAIR_V1,
+            &relay,
+            relay_only,
+            &token.host_node_id,
+            timeout,
+        )
+        .await?;
 
+        let result = tokio::time::timeout_at(deadline, async {
             let remote_id = conn.remote_id().to_string();
             ensure!(
                 remote_id == token.host_node_id,
@@ -795,6 +827,26 @@ impl IrohRemoteClient {
         reattach_lease_id: Option<&str>,
         timeout: Duration,
     ) -> Result<RemoteAttachedNamespace> {
+        Self::connect_peer_with_relay_only(
+            store,
+            peer_selector,
+            relay,
+            false,
+            reattach_lease_id,
+            timeout,
+        )
+        .await
+    }
+
+    /// Connect to a paired remote peer over `alan/ap/1` with explicit `relay_only` control.
+    pub async fn connect_peer_with_relay_only(
+        store: &RemoteHostStore,
+        peer_selector: &str,
+        relay: IrohRelayConfig,
+        relay_only: bool,
+        reattach_lease_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<RemoteAttachedNamespace> {
         let peer = store
             .find_peer(peer_selector)?
             .with_context(|| {
@@ -803,11 +855,12 @@ impl IrohRemoteClient {
                 )
             })?;
         let dest_addr = peer_record_to_endpoint_addr(&peer)?;
-        Self::connect_endpoint_addr(
+        Self::connect_endpoint_addr_with_relay_only(
             store,
             dest_addr,
             &peer.device_label,
             relay,
+            relay_only,
             reattach_lease_id,
             timeout,
         )
@@ -823,20 +876,43 @@ impl IrohRemoteClient {
         reattach_lease_id: Option<&str>,
         timeout: Duration,
     ) -> Result<RemoteAttachedNamespace> {
+        Self::connect_endpoint_addr_with_relay_only(
+            store,
+            dest_addr,
+            device_label,
+            relay,
+            false,
+            reattach_lease_id,
+            timeout,
+        )
+        .await
+    }
+
+    async fn connect_endpoint_addr_with_relay_only(
+        store: &RemoteHostStore,
+        dest_addr: EndpointAddr,
+        device_label: &str,
+        relay: IrohRelayConfig,
+        relay_only: bool,
+        reattach_lease_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<RemoteAttachedNamespace> {
         let secret_key = store.load_or_create_secret_key()?;
-        let relay_mode = relay.to_relay_mode()?;
-        let endpoint = build_endpoint(secret_key, vec![], &relay, relay_mode).await?;
         let peer_id_str = dest_addr.id.to_string();
+        let deadline = tokio::time::Instant::now() + timeout;
 
-        let connect_result = tokio::time::timeout(timeout, async {
-            let conn = endpoint
-                .connect(dest_addr, ALPN_AP_V1)
-                .await
-                .map_err(|error| RemoteHostOffline {
-                    peer: device_label.to_string(),
-                    reason: error.to_string(),
-                })?;
+        let (endpoint, conn) = connect_with_relay_fallback(
+            secret_key,
+            dest_addr,
+            ALPN_AP_V1,
+            &relay,
+            relay_only,
+            device_label,
+            timeout,
+        )
+        .await?;
 
+        let connect_result = tokio::time::timeout_at(deadline, async {
             let transport_path = classify_transport_path(&conn);
 
             let (lease_id, entry_pid) = match reattach_lease_id {
@@ -878,6 +954,7 @@ impl IrohRemoteClient {
                 root,
                 connection: conn,
                 endpoint: endpoint.clone(),
+                relay_only,
             })
         })
         .await;
@@ -898,102 +975,4 @@ impl IrohRemoteClient {
             }
         }
     }
-}
-
-async fn perform_remote_bootstrap(conn: &Connection) -> Result<RemoteHandoffReceipt> {
-    let (mut send, recv) = conn
-        .open_bi()
-        .await
-        .context("open bootstrap stream on alan/ap/1")?;
-    send.write_all(b"bootstrap\n")
-        .await
-        .context("write bootstrap header")?;
-    send.flush().await.context("flush bootstrap header")?;
-    let mut reader = BufReader::new(recv);
-    let status_line = read_stream_header(&mut reader).await?;
-    ensure!(
-        status_line == "ok",
-        "remote bootstrap stream rejected: {status_line}"
-    );
-
-    let imported = Arc::new(ImportedFileServer::new(reader, send));
-    let shell = Shell::new(InProcessTransport::new(imported));
-
-    let raw_id = shell
-        .cat("/new/clone")
-        .await
-        .map_err(|code| anyhow::anyhow!("remote /new/clone failed: {code:?}"))?;
-    let bootstrap_id = String::from_utf8(raw_id)
-        .context("bootstrap id is not UTF-8")?
-        .trim()
-        .to_string();
-    ensure!(
-        !bootstrap_id.is_empty(),
-        "empty bootstrap id from /new/clone"
-    );
-
-    let req_bytes = serde_json::to_vec(&RemoteBootstrapRequest::default())
-        .context("serialize bootstrap req")?;
-    shell
-        .write(&format!("/new/{bootstrap_id}/request"), &req_bytes)
-        .await
-        .map_err(|code| anyhow::anyhow!("write bootstrap request failed: {code:?}"))?;
-
-    let receipt_bytes = shell
-        .cat(&format!("/new/{bootstrap_id}/handoff"))
-        .await
-        .map_err(|code| anyhow::anyhow!("remote handoff failed: {code:?}"))?;
-    serde_json::from_slice(&receipt_bytes).context("parse RemoteHandoffReceipt")
-}
-
-async fn verify_reattachable_lease(conn: &Connection, lease_id: &str) -> Result<u64> {
-    let (mut send, recv) = conn
-        .open_bi()
-        .await
-        .context("open bootstrap stream for lease discovery")?;
-    send.write_all(b"bootstrap\n")
-        .await
-        .context("write bootstrap header")?;
-    send.flush().await.context("flush bootstrap header")?;
-    let mut reader = BufReader::new(recv);
-    let status_line = read_stream_header(&mut reader).await?;
-    ensure!(
-        status_line == "ok",
-        "remote bootstrap stream rejected: {status_line}"
-    );
-
-    let imported = Arc::new(ImportedFileServer::new(reader, send));
-    let shell = Shell::new(InProcessTransport::new(imported));
-    let raw_pid = shell
-        .cat(&format!("/leases/{lease_id}/pid"))
-        .await
-        .map_err(|code| anyhow::anyhow!("lease `{lease_id}` not reattachable: {code:?}"))?;
-    let pid = String::from_utf8(raw_pid)
-        .context("lease pid is not UTF-8")?
-        .trim()
-        .parse::<u64>()
-        .context("parse lease entry_pid")?;
-    Ok(pid)
-}
-
-async fn build_endpoint(
-    secret_key: iroh::SecretKey,
-    alpns: Vec<Vec<u8>>,
-    relay_cfg: &IrohRelayConfig,
-    relay_mode: iroh::RelayMode,
-) -> Result<Endpoint> {
-    let builder = match relay_cfg {
-        IrohRelayConfig::Disabled => Endpoint::builder(presets::Minimal)
-            .clear_ip_transports()
-            .bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-            .context("bind localhost UDP socket for disabled-relay Iroh endpoint")?,
-        IrohRelayConfig::Default | IrohRelayConfig::Custom(_) => Endpoint::builder(presets::N0),
-    };
-    builder
-        .secret_key(secret_key)
-        .alpns(alpns)
-        .relay_mode(relay_mode)
-        .bind()
-        .await
-        .context("bind Iroh QUIC endpoint")
 }

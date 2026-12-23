@@ -79,6 +79,9 @@ pub struct AttachArgs {
     /// Custom self-hosted `iroh-relay` URLs for `--remote` (repeatable).
     #[arg(long = "relay", value_name = "URL", requires = "remote")]
     pub relays: Vec<String>,
+    /// Bypass direct IP addresses and dial `--remote` strictly over relay.
+    #[arg(long = "relay-only", requires = "remote")]
+    pub relay_only: bool,
     /// Explicitly reverse-export a local directory into `/mnt/term/<name>` on the remote lease (`<name>=<dir>[:ro|:rw]`, repeatable).
     #[arg(long = "export", value_name = "NAME=DIR[:ro|:rw]", requires = "remote")]
     pub exports: Vec<String>,
@@ -198,14 +201,16 @@ pub async fn run(args: AttachArgs) -> Result<()> {
             }
             let store = alan_os_host::remote_iroh::RemoteHostStore::detect()?;
             let relay_cfg = super::remote::resolve_relay_config(&store, args.relays)?;
-            let attached = alan_os_host::remote_iroh::IrohRemoteClient::connect_peer(
-                &store,
-                peer,
-                relay_cfg,
-                args.lease.as_deref(),
-                std::time::Duration::from_secs(15),
-            )
-            .await?;
+            let attached =
+                alan_os_host::remote_iroh::IrohRemoteClient::connect_peer_with_relay_only(
+                    &store,
+                    peer,
+                    relay_cfg,
+                    args.relay_only,
+                    args.lease.as_deref(),
+                    alan_os_host::remote_iroh::DEFAULT_REMOTE_CONNECT_TIMEOUT,
+                )
+                .await?;
             let mut export_handles = Vec::with_capacity(export_specs.len());
             for spec in &export_specs {
                 match attached
@@ -442,12 +447,14 @@ mod tests {
         use clap::Parser;
 
         assert!(Cli::try_parse_from(["alan", "attach", "--export", "docs=/tmp"]).is_err());
+        assert!(Cli::try_parse_from(["alan", "attach", "--relay-only"]).is_err());
 
         let parsed = Cli::try_parse_from([
             "alan",
             "attach",
             "--remote",
             "studio",
+            "--relay-only",
             "--export",
             "docs=/tmp/docs:ro",
             "--export",
@@ -458,6 +465,7 @@ mod tests {
             panic!("expected attach subcommand");
         };
         assert_eq!(args.remote.as_deref(), Some("studio"));
+        assert!(args.relay_only);
         assert_eq!(
             args.exports,
             vec!["docs=/tmp/docs:ro", "scratch=/tmp/scratch:rw"]
