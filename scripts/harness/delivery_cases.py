@@ -48,7 +48,8 @@ CASES = {
         "merge(base, patch)",
         "base | patch",
         "合并 HTTP 头，键忽略大小写并输出小写，patch 中 None 表示删除，不能修改输入。",
-        "merge({'Foo':'a','Bar':'v'},{'FOO':'b','bar':None,'Z':''})=={'foo':'b','z':''}",
+        "merge(base:={'Foo':'a','Bar':'v'},patch:={'FOO':'b','bar':None,'Z':''})=={'foo':'b','z':''}"
+        " and base=={'Foo':'a','Bar':'v'} and patch=={'FOO':'b','bar':None,'Z':''}",
     ),
     "segment": (
         "split_key(key)",
@@ -90,7 +91,8 @@ CASES = {
         "mask(data)",
         "data",
         "递归复制嵌套字典与列表，所有键 token（忽略大小写）对应的值统一替换为字符串 ***，不能修改输入。",
-        "mask({'x':[{'Token':'v'},2],'token':None})=={'x':[{'Token':'***'},2],'token':'***'} and mask(4)==4",
+        "mask(data:={'x':[{'Token':'v'},2],'token':None})=={'x':[{'Token':'***'},2],'token':'***'}"
+        " and data=={'x':[{'Token':'v'},2],'token':None} and mask(4)==4",
     ),
     "range": (
         "combine(spans)",

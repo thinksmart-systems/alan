@@ -124,5 +124,5 @@ def check(folder, plan, step, answer):
     except (KeyError, ValueError):
         valid = False
     code = all(k + ".py" in files and cases.grade(k, files[k + ".py"]) for k in active)
-    receipt = bool(answer.strip()) and (step + 1 != len(expected) or final in answer)
+    receipt = final in answer if step + 1 == len(expected) else answer.strip() == "DONE"
     return dict(scope=exact, code=code, configuration=valid, receipt=receipt)

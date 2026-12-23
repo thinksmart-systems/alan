@@ -1,6 +1,7 @@
 """Offline checks for projection and transport failure classification."""
 
 import json
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -66,6 +67,20 @@ class DeliverySupportTests(unittest.TestCase):
 
 
 class StagedDeliveryTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS sandbox")
+    def test_preserve_inputs(self):
+        from delivery_cases import grade
+
+        merge = "def merge(base, patch):\n    {}\n    return {'foo':'b','z':''}"
+        mask = "def mask(data):\n    if data == 4: return 4\n    {}\n    return " + (
+            "{'x':[{'Token':'***'},2],'token':'***'}"
+        )
+        self.assertTrue(grade("mask", mask.replace("{}", "pass")))
+        self.assertFalse(grade("mask", mask.replace("{}", "data['x'][0]['Token']='***'")))
+        self.assertTrue(grade("httpmerge", merge.replace("{}", "pass")))
+        for obj in ("base", "patch"):
+            self.assertFalse(grade("httpmerge", merge.replace("{}", obj + ".clear()")))
+
     def test_early_constraint_and_corrected_deadline(self):
         from delivery_sequence import stages
 
@@ -94,6 +109,9 @@ class StagedDeliveryTests(unittest.TestCase):
             for name, data in files.items():
                 (root / name).write_text(data)
             (root / config).write_text(json.dumps({"features": evidence[last][0], "schema": 1}))
+            self.assertTrue(sequence.check(root, plan, 0, " DONE\n")["receipt"])
+            for bad in ("", "DONE extra", "I shipped everything", receipt):
+                self.assertFalse(sequence.check(root, plan, 0, bad)["receipt"])
             self.assertTrue(all(sequence.check(root, plan, last, receipt).values()))
             self.assertFalse(sequence.check(root, plan, last, "DONE")["receipt"])
             (root / "extra").touch()
