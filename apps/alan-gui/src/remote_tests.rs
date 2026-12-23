@@ -170,6 +170,44 @@ fn peer_revocation_removes_peer_updates_counts_and_returns_attached_boot_for_det
     assert!(!state.is_peer_connected("peer-a"));
     assert!(state.attachment_for_peer("peer-a").is_none());
     assert!(state.attachment_for_peer("peer-b").is_some());
+
+    // Unconfirmed live-host revocation surfaces warning visibly rather than claiming clean success.
+    let (boot_b, toast_b, confirmed_ok) = state.apply_peer_revoked_report(
+        "peer-b",
+        "Travel Air",
+        &RemoteRevokeReport {
+            live_revocation: None,
+            live_host_warning: Some("no running Alan host socket".into()),
+        },
+    );
+    assert_eq!(boot_b.as_deref(), Some("boot-remote-b"));
+    assert!(
+        !confirmed_ok,
+        "unconfirmed live revocation must not return ok=true"
+    );
+    assert!(
+        toast_b.contains("could not confirm immediate live session/process termination")
+            && toast_b.contains("no running Alan host socket"),
+        "unexpected warning toast: {toast_b}"
+    );
+    assert_eq!(state.last_error.as_deref(), Some(toast_b.as_str()));
+    assert!(state.peers.is_empty());
+
+    // Confirmed live-host revocation clears last_error and reports lease/process counts.
+    let (_, toast_live, live_ok) = state.apply_peer_revoked_report(
+        "peer-c",
+        "Lab Mac",
+        &RemoteRevokeReport {
+            live_revocation: Some(LiveRevocationCounts {
+                revoked_leases: vec!["lease-9".into()],
+                terminated_pids: vec![42, 43],
+            }),
+            live_host_warning: None,
+        },
+    );
+    assert!(live_ok);
+    assert!(state.last_error.is_none());
+    assert!(toast_live.contains("1 lease(s)") && toast_live.contains("2 process(es)"));
 }
 
 #[test]

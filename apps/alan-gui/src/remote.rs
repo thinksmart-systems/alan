@@ -346,6 +346,40 @@ impl RemoteState {
         self.remove_attachment_for_peer(&removed_id)
     }
 
+    /// Apply a `RemoteRevokeReport` to UI state, surfacing any `live_host_warning` visibly
+    /// instead of reporting a clean live-termination success when the host could not be reached.
+    /// Returns `(detached_boot_id, toast_message, is_confirmed_ok)`.
+    pub fn apply_peer_revoked_report(
+        &mut self,
+        selector: &str,
+        label: &str,
+        report: &RemoteRevokeReport,
+    ) -> (Option<String>, String, bool) {
+        let detached_boot = self.apply_peer_revoked(selector);
+        if let Some(live) = &report.live_revocation {
+            let msg = format!(
+                "Revoked {label} ({} lease(s), {} process(es) terminated)",
+                live.revoked_leases.len(),
+                live.terminated_pids.len()
+            );
+            (detached_boot, msg, true)
+        } else if let Some(warning) = report
+            .live_host_warning
+            .as_deref()
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+        {
+            let msg = format!(
+                "Removed {label} from Host Store allowlist, but could not confirm immediate live session/process termination: {warning}"
+            );
+            self.last_error = Some(msg.clone());
+            (detached_boot, msg, false)
+        } else {
+            let msg = format!("Revoked {label} from Host Store allowlist");
+            (detached_boot, msg, true)
+        }
+    }
+
     pub fn begin_attach(&mut self, peer_id: &str, device_label: &str, lease_id: Option<String>) {
         let prior_boot = self
             .attachment_for_peer(peer_id)
@@ -719,24 +753,18 @@ impl Store {
             store.remote.update(|r| r.busy = false);
             match res {
                 Ok(Ok(report)) => {
-                    let mut detached_boot = None;
+                    let mut outcome = (None, String::new(), true);
                     store.remote.update(|r| {
-                        detached_boot = r.apply_peer_revoked(&peer_id);
+                        outcome = r.apply_peer_revoked_report(&peer_id, &label, &report);
                     });
+                    let (detached_boot, summary, confirmed_ok) = outcome;
                     if let Some(boot_id) = detached_boot {
                         store.detach(&boot_id);
                     }
-                    let summary = if let Some(live) = report.live_revocation {
-                        format!(
-                            "Revoked {label} ({} lease(s), {} process(es) terminated)",
-                            live.revoked_leases.len(),
-                            live.terminated_pids.len()
-                        )
-                    } else {
-                        format!("Revoked {label} from Host Store allowlist")
-                    };
-                    store.toast.set(Some((summary, true)));
-                    store.refresh_remote();
+                    store.toast.set(Some((summary, confirmed_ok)));
+                    if confirmed_ok {
+                        store.refresh_remote();
+                    }
                 }
                 Ok(Err(err)) => {
                     let msg = format!("{err:#}");
