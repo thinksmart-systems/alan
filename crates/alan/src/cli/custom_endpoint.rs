@@ -261,7 +261,7 @@ pub(crate) async fn save_custom_endpoint(
 }
 
 /// Read an API key from stdin (`--api-key-stdin`): first line, trimmed.
-fn read_stdin_secret() -> Result<String> {
+pub(super) fn read_stdin_secret() -> Result<String> {
     let mut input = String::new();
     io::stdin()
         .lock()

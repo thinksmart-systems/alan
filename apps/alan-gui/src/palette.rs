@@ -139,6 +139,7 @@ pub enum Command {
     UnboundView,
     OpenMountPicker,
     OpenSettings,
+    Models,
     CheckUpdates,
     SelectProject(String),
     Focus(String),
@@ -420,6 +421,11 @@ pub fn items(store: Store) -> Vec<Item> {
             Command::OpenDrawer(DrawerTab::Usage),
         ),
         ("Open settings", "⌘,", Command::OpenSettings),
+        (
+            "Models & Accounts",
+            "Connect Jev · Decision model",
+            Command::Models,
+        ),
     ] {
         out.push(Item {
             label: label.into(),
@@ -483,6 +489,7 @@ pub fn filter(items: Vec<Item>, query: &str) -> Vec<Item> {
         .filter(|item| {
             let key = match &item.command {
                 Command::Work(work) => work.name.as_str(),
+                Command::Models => "login settings routing connections system1 system2",
                 _ => "",
             };
             let hay = format!("{} {} {}", item.label, item.hint, key).to_lowercase();
@@ -554,6 +561,7 @@ pub(crate) fn run(store: Store, command: &Command) {
             store.open_mount_picker();
         }
         Command::OpenSettings => store.open_settings(),
+        Command::Models => store.open_settings_tab(crate::state::SettingsTab::Routing),
         Command::CheckUpdates => {
             store.open_settings_tab(crate::state::SettingsTab::General);
             store.start_update_check(true);

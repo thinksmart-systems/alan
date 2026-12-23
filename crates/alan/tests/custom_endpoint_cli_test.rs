@@ -298,3 +298,25 @@ fn connection_add_supports_a_no_auth_loopback_profile() {
     );
     assert!(env.list().contains("credential=none"));
 }
+
+#[test]
+fn jev_key_is_saved_only_on_explicit_input_without_binding_a_role() {
+    let env = Env::new();
+    let roles = || env.ok(&["role", "list", "--json"], None).stdout;
+    let before = roles();
+    let args = [
+        "account",
+        "add",
+        "jev",
+        "--account",
+        "decision-test",
+        "--api-key-stdin",
+    ];
+    assert!(!env.run(&args, Some("\n")).status.success());
+    let output = env.ok(&args, Some("fixture-jev-key"));
+    assert!(!text(&output.stdout).contains("fixture-jev-key"));
+    assert!(!text(&output.stderr).contains("fixture-jev-key"));
+    assert!(env.list().contains("decision-test"));
+    assert!(!env.run(&args, Some("replacement")).status.success());
+    assert_eq!(before, roles());
+}

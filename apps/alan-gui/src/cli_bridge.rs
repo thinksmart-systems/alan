@@ -91,9 +91,21 @@ pub struct MemoryShowReport {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoutingOverview {
     pub accounts: Vec<String>,
-    pub pools: Vec<String>,
+    pub pools: Vec<Value>,
     pub roles: Vec<String>,
     pub connections: Vec<String>,
+}
+
+pub(crate) fn binding<'a>(lines: &'a [String], role: &str) -> Option<(&'a str, Option<&'a str>)> {
+    let rest = lines.iter().find_map(|l| {
+        let (name, rest) = l.trim().split_once(':')?;
+        (name.trim() == role).then_some(rest.trim())
+    })?;
+    let (target, effort) = match rest.rsplit_once(" (effort=") {
+        Some((t, e)) => (t.trim(), e.strip_suffix(')').map(str::trim)),
+        None => (rest, None),
+    };
+    (target != "(unbound)").then_some((target, effort))
 }
 
 fn finish_alan_output(args: &[&str], out: Output) -> Result<String> {
@@ -198,6 +210,36 @@ pub fn inspect_package_sync(id: &str) -> Result<String> {
     run_alan_sync(&["q", "inspect", id])
 }
 
+pub(crate) fn save_role_sync(
+    role: &str,
+    target: &str,
+    effort: Option<&str>,
+) -> Result<RoutingOverview> {
+    let mut args = vec!["role", "set", role, target];
+    if let Some(e) = effort {
+        args.extend(["--effort", e])
+    }
+    run_alan_sync(&args)?;
+    let r = load_routing_sync()?;
+    anyhow::ensure!(
+        binding(&r.roles, role) == Some((target, effort)),
+        "binding not confirmed"
+    );
+    if role == "default"
+        && let Some((id, _)) = target
+            .strip_prefix("accounts/")
+            .and_then(|v| v.split_once("/call/"))
+    {
+        anyhow::ensure!(
+            r.connections
+                .iter()
+                .any(|l| l.strip_prefix("default_profile: ") == Some(id)),
+            "default not confirmed"
+        );
+    }
+    Ok(r)
+}
+
 pub fn load_routing_sync() -> Result<RoutingOverview> {
     let lines = |args: &[&str]| -> Vec<String> {
         run_alan_sync(args)
@@ -213,7 +255,10 @@ pub fn load_routing_sync() -> Result<RoutingOverview> {
     Ok(RoutingOverview {
         connections: lines(&["connection", "list"]),
         accounts: lines(&["account", "list"]),
-        pools: lines(&["pool", "list"]),
+        pools: run_alan_sync(&["pool", "list", "--json"])
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default(),
         roles: lines(&["role", "list"]),
     })
 }
