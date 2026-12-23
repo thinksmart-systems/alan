@@ -26,6 +26,7 @@ use crate::HostBootConfig;
 mod automation;
 mod connections;
 mod endpoint;
+mod peer_mounts;
 mod project_mount;
 mod remote;
 mod sessions;
@@ -34,6 +35,7 @@ pub use endpoint::{
     HostAlreadyRunning, HostEndpointPaths, HostOwnerKind, HostReadiness, HostStatus,
     UnsupportedProcesslessAttachment,
 };
+pub use peer_mounts::{MountPeerRequest, PEER_MOUNT_PREFIX, PeerMountRecord};
 pub use project_mount::{HostProjectMount, ProjectMountRejected};
 pub use remote::RemoteReachabilityInfo;
 pub use sessions::{OpenSessionRequest, OpenedSession, SessionMountSpec};
@@ -86,6 +88,12 @@ enum LocalRequest {
     RevokeRemotePeer {
         selector: String,
     },
+    MountPeer(peer_mounts::MountPeerRequest),
+    UnmountPeer {
+        alias: String,
+        target_pid: Option<u64>,
+    },
+    ListPeerMounts,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -104,7 +112,29 @@ struct LocalResponse {
     pair_token: Option<crate::remote_iroh::PairingToken>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     revocation: Option<alan_service_manager::RevocationReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    peer_mount: Option<peer_mounts::PeerMountRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    peer_mounts: Option<Vec<peer_mounts::PeerMountRecord>>,
     error: Option<String>,
+}
+
+impl LocalResponse {
+    fn empty(boot_id: Uuid) -> Self {
+        Self {
+            operation_id: None,
+            boot_id,
+            grant: None,
+            host_path: None,
+            session: None,
+            root_trust_posture: None,
+            pair_token: None,
+            revocation: None,
+            peer_mount: None,
+            peer_mounts: None,
+            error: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -133,6 +163,8 @@ pub struct AlanOsHost {
     cow_runtime: Option<crate::CowHostRuntime>,
     reified_mounts: Option<crate::ReifiedMountManager>,
     remote_server: Option<Arc<crate::remote_iroh::IrohRemoteServer>>,
+    remote_store_override: Option<crate::remote_iroh::RemoteHostStore>,
+    remote_relay_override: Option<crate::remote_iroh::IrohRelayConfig>,
 }
 
 impl AlanOsHost {
@@ -173,6 +205,8 @@ impl AlanOsHost {
             cow_runtime,
             reified_mounts,
             remote_server: None,
+            remote_store_override: None,
+            remote_relay_override: None,
         })
     }
 
@@ -229,6 +263,14 @@ impl AlanOsHost {
         let project_operations = Arc::new(std::sync::Mutex::new(
             project_mount::ProjectOperations::default(),
         ));
+        let peer_mounts = Arc::new(peer_mounts::PeerMountManager::new(
+            self.remote_store_override.clone(),
+            self.remote_relay_override.clone(),
+        ));
+        if let Some(remote_server) = &self.remote_server {
+            remote_server.add_revocation_listener(Arc::clone(&peer_mounts)
+                as Arc<dyn alan_service_manager::RemoteTransportRevocationHook>);
+        }
         loop {
             tokio::select! {
                 _ = &mut shutdown => break,
@@ -248,18 +290,12 @@ impl AlanOsHost {
                     let project_operations = project_operations.clone();
                     let cow_runtime = self.cow_runtime.clone();
                     let remote_server = self.remote_server.clone();
+                    let peer_mounts = Arc::clone(&peer_mounts);
                     connections.spawn(async move {
                         let (mut read, mut write) = stream.into_split();
                         let completion = |result: Result<()>| LocalResponse {
-                            operation_id: None,
-                            boot_id,
-                            grant: None,
-                            host_path: None,
-                            session: None,
-                            root_trust_posture: None,
-                            pair_token: None,
-                            revocation: None,
                             error: result.err().map(|error| error.to_string()),
+                            ..LocalResponse::empty(boot_id)
                         };
                         match read_local_request(&mut read).await? {
                             LocalRequest::Attach => {
@@ -306,15 +342,9 @@ impl AlanOsHost {
                                 write_local_response(
                                     &mut write,
                                     LocalResponse {
-                                        operation_id: None,
-                                        boot_id,
                                         grant: result.as_ref().ok().cloned(),
-                                        host_path: None,
-                                        session: None,
-                                        root_trust_posture: None,
-                                        pair_token: None,
-                                        revocation: None,
                                         error: result.err().map(|error| error.to_string()),
+                                        ..LocalResponse::empty(boot_id)
                                     },
                                 )
                                 .await
@@ -391,15 +421,8 @@ impl AlanOsHost {
                                 write_local_response(
                                     &mut write,
                                     LocalResponse {
-                                        operation_id: None,
-                                        boot_id,
-                                        grant: None,
-                                        host_path: None,
-                                        session: None,
                                         root_trust_posture: Some(posture.as_str().to_string()),
-                                        pair_token: None,
-                                        revocation: None,
-                                        error: None,
+                                        ..LocalResponse::empty(boot_id)
                                     },
                                 )
                                 .await
@@ -417,10 +440,49 @@ impl AlanOsHost {
                                 write_local_response(&mut write, response).await
                             }
                             LocalRequest::RevokeRemotePeer { selector } => {
-                                let response = remote::handle_revoke_remote_peer(
-                                    remote_server.as_ref(),
+                                let response =
+                                    match peer_mounts.unmount_for_peer(&selector).await {
+                                        Ok(removed_peer_id) => {
+                                            let effective_selector =
+                                                removed_peer_id.as_deref().unwrap_or(&selector);
+                                            remote::handle_revoke_remote_peer(
+                                                remote_server.as_ref(),
+                                                boot_id,
+                                                effective_selector,
+                                            )
+                                            .await
+                                        }
+                                        Err(error) => LocalResponse {
+                                            error: Some(error.to_string()),
+                                            ..LocalResponse::empty(boot_id)
+                                        },
+                                    };
+                                write_local_response(&mut write, response).await
+                            }
+                            LocalRequest::MountPeer(request) => {
+                                let response = peer_mounts::handle_mount_peer(
+                                    &peer_mounts,
+                                    &service_manager,
                                     boot_id,
-                                    &selector,
+                                    request,
+                                )
+                                .await;
+                                write_local_response(&mut write, response).await
+                            }
+                            LocalRequest::UnmountPeer { alias, target_pid } => {
+                                let response = peer_mounts::handle_unmount_peer(
+                                    &peer_mounts,
+                                    boot_id,
+                                    &alias,
+                                    target_pid,
+                                )
+                                .await;
+                                write_local_response(&mut write, response).await
+                            }
+                            LocalRequest::ListPeerMounts => {
+                                let response = peer_mounts::handle_list_peer_mounts(
+                                    &peer_mounts,
+                                    boot_id,
                                 )
                                 .await;
                                 write_local_response(&mut write, response).await
@@ -446,6 +508,7 @@ impl AlanOsHost {
         let _ = write_status(&self.paths.status, &self.status);
         connections.abort_all();
         while connections.join_next().await.is_some() {}
+        peer_mounts.unmount_all().await;
         if let Some(remote_server) = self.remote_server.take()
             && let Ok(server) = Arc::try_unwrap(remote_server)
         {

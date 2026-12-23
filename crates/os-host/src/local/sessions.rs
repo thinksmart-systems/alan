@@ -109,26 +109,12 @@ pub(super) async fn handle_open_session(
     let result = open_session_inner(service_manager, base_process_config, boot_id, request).await;
     match result {
         Ok(session) => LocalResponse {
-            operation_id: None,
-            boot_id,
-            grant: None,
-            host_path: None,
             session: Some(session),
-            root_trust_posture: None,
-            pair_token: None,
-            revocation: None,
-            error: None,
+            ..LocalResponse::empty(boot_id)
         },
         Err(error) => LocalResponse {
-            operation_id: None,
-            boot_id,
-            grant: None,
-            host_path: None,
-            session: None,
-            root_trust_posture: None,
-            pair_token: None,
-            revocation: None,
             error: Some(error.to_string()),
+            ..LocalResponse::empty(boot_id)
         },
     }
 }

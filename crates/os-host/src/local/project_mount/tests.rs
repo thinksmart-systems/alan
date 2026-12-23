@@ -55,18 +55,13 @@ async fn project_reply_requires_boot_operation_and_valid_error_shape() {
                     } else {
                         request.operation_id
                     }),
-                    boot_id: boot,
-                    grant: None,
                     host_path: if mode == 1 {
                         Some("/contradictory".into())
                     } else {
                         None
                     },
-                    session: None,
-                    root_trust_posture: None,
-                    pair_token: None,
-                    revocation: None,
                     error: Some("known rejection".into()),
+                    ..LocalResponse::empty(boot)
                 },
             )
             .await

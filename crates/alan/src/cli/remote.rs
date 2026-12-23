@@ -1,13 +1,14 @@
-//! Zero-account remote pairing and peer management CLI (`alan remote pair|peers|revoke`).
+//! Zero-account remote pairing, peer management, and directional peer mounting CLI
+//! (`alan remote pair|peers|revoke|mount|unmount|mounts`).
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-use alan_os_host::HostCommandPlane;
 use alan_os_host::remote_iroh::{
     DEFAULT_PAIR_TTL_SECS, IrohRelayConfig, IrohRemoteClient, PairingToken, RemoteHostStore,
     default_device_label,
 };
+use alan_os_host::{HostCommandPlane, MountPeerRequest};
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 
@@ -54,6 +55,49 @@ pub enum RemoteAction {
     Revoke {
         /// Peer `NodeId` or unique device label to revoke
         peer: String,
+        /// Runtime directory of the live Alan host (defaults to canonical host)
+        #[arg(long = "runtime-dir", value_name = "PATH")]
+        runtime_dir: Option<PathBuf>,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Directionally mount a paired peer's exported `aP` namespace tree at `/mnt/peer/<name>`
+    Mount {
+        /// Paired peer device label or Ed25519 `NodeId`
+        peer: String,
+        /// Mount alias under `/mnt/peer/<name>` (defaults to sanitized peer label)
+        #[arg(long = "as", value_name = "NAME")]
+        alias: Option<String>,
+        /// Optional local Process PID whose namespace receives the mount (defaults to canonical host)
+        #[arg(long = "target-pid", value_name = "PID")]
+        target_pid: Option<u64>,
+        /// Custom self-hosted `iroh-relay` URLs (repeatable)
+        #[arg(long = "relay", value_name = "URL")]
+        relays: Vec<String>,
+        /// Runtime directory of the live Alan host (defaults to canonical host)
+        #[arg(long = "runtime-dir", value_name = "PATH")]
+        runtime_dir: Option<PathBuf>,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Unmount a directional `/mnt/peer/<name>` mount and close its Iroh connection
+    Unmount {
+        /// Mount alias under `/mnt/peer/<name>`
+        name: String,
+        /// Target Process PID if mounted into a specific Process namespace
+        #[arg(long = "target-pid", value_name = "PID")]
+        target_pid: Option<u64>,
+        /// Runtime directory of the live Alan host (defaults to canonical host)
+        #[arg(long = "runtime-dir", value_name = "PATH")]
+        runtime_dir: Option<PathBuf>,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List active directional `/mnt/peer/<name>` mounts on the live Alan host
+    Mounts {
         /// Runtime directory of the live Alan host (defaults to canonical host)
         #[arg(long = "runtime-dir", value_name = "PATH")]
         runtime_dir: Option<PathBuf>,
@@ -223,6 +267,88 @@ pub(crate) async fn run_with_store(store: &RemoteHostStore, args: RemoteArgs) ->
             }
             Ok(())
         }
+        RemoteAction::Mount {
+            peer,
+            alias,
+            target_pid,
+            relays,
+            runtime_dir,
+            json,
+        } => {
+            let paths = super::attach::resolve_runtime_paths(runtime_dir.as_deref())?;
+            let record = HostCommandPlane::new(paths)
+                .mount_peer(MountPeerRequest {
+                    peer,
+                    alias,
+                    target_pid,
+                    relays,
+                })
+                .await?;
+            if json {
+                println!("{}", super::encode_cli_json(&record)?);
+            } else {
+                let scope = record
+                    .target_pid
+                    .map(|pid| format!("pid {pid}"))
+                    .unwrap_or_else(|| "host".to_string());
+                println!(
+                    "Mounted peer `{}` ({}) at {} (scope={}, lease={}, transport={})",
+                    record.device_label,
+                    record.peer_id,
+                    record.mount_path,
+                    scope,
+                    record.lease_id,
+                    record.transport_path
+                );
+            }
+            Ok(())
+        }
+        RemoteAction::Unmount {
+            name,
+            target_pid,
+            runtime_dir,
+            json,
+        } => {
+            let paths = super::attach::resolve_runtime_paths(runtime_dir.as_deref())?;
+            let record = HostCommandPlane::new(paths)
+                .unmount_peer(&name, target_pid)
+                .await?;
+            if json {
+                println!("{}", super::encode_cli_json(&record)?);
+            } else {
+                println!(
+                    "Unmounted {} (peer `{}`, lease={})",
+                    record.mount_path, record.device_label, record.lease_id
+                );
+            }
+            Ok(())
+        }
+        RemoteAction::Mounts { runtime_dir, json } => {
+            let paths = super::attach::resolve_runtime_paths(runtime_dir.as_deref())?;
+            let mounts = HostCommandPlane::new(paths).list_peer_mounts().await?;
+            if json {
+                println!("{}", super::encode_cli_json(&mounts)?);
+            } else if mounts.is_empty() {
+                println!("No active peer mounts.");
+            } else {
+                for mount in &mounts {
+                    let scope = mount
+                        .target_pid
+                        .map(|pid| format!("pid={pid}"))
+                        .unwrap_or_else(|| "host".to_string());
+                    println!(
+                        "  {}  <- {} ({})  ({}, lease={}, transport={})",
+                        mount.mount_path,
+                        mount.device_label,
+                        mount.peer_id,
+                        scope,
+                        mount.lease_id,
+                        mount.transport_path
+                    );
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -350,5 +476,73 @@ mod tests {
 
         let _ = shutdown_tx.send(());
         server.await.expect("join host").expect("host shutdown");
+    }
+
+    #[test]
+    fn remote_mount_unmount_and_mounts_cli_args_parse() {
+        use crate::cli::dispatch::{Cli, Commands};
+        use clap::Parser;
+
+        let parsed = Cli::try_parse_from([
+            "alan",
+            "remote",
+            "mount",
+            "studio",
+            "--as",
+            "studio-peer",
+            "--target-pid",
+            "42",
+            "--relay",
+            "https://relay.example.com",
+            "--json",
+        ])
+        .unwrap();
+        let Some(Commands::Remote(RemoteArgs {
+            action:
+                RemoteAction::Mount {
+                    peer,
+                    alias,
+                    target_pid,
+                    relays,
+                    json,
+                    ..
+                },
+        })) = parsed.command
+        else {
+            panic!("expected remote mount subcommand");
+        };
+        assert_eq!(peer, "studio");
+        assert_eq!(alias.as_deref(), Some("studio-peer"));
+        assert_eq!(target_pid, Some(42));
+        assert_eq!(relays, vec!["https://relay.example.com"]);
+        assert!(json);
+
+        let unm = Cli::try_parse_from([
+            "alan",
+            "remote",
+            "unmount",
+            "studio-peer",
+            "--target-pid",
+            "42",
+        ])
+        .unwrap();
+        let Some(Commands::Remote(RemoteArgs {
+            action: RemoteAction::Unmount {
+                name, target_pid, ..
+            },
+        })) = unm.command
+        else {
+            panic!("expected remote unmount subcommand");
+        };
+        assert_eq!(name, "studio-peer");
+        assert_eq!(target_pid, Some(42));
+
+        let ls = Cli::try_parse_from(["alan", "remote", "mounts", "--json"]).unwrap();
+        assert!(matches!(
+            ls.command,
+            Some(Commands::Remote(RemoteArgs {
+                action: RemoteAction::Mounts { json: true, .. }
+            }))
+        ));
     }
 }

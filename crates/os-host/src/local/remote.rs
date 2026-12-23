@@ -7,8 +7,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::remote_iroh::{
-    IrohRemoteServer, IrohTransportConfig, PairingToken, RemoteHostStore, RevocationReport,
-    SleepAssertionStatus,
+    IrohRelayConfig, IrohRemoteServer, IrohTransportConfig, PairingToken, RemoteHostStore,
+    RevocationReport, SleepAssertionStatus,
 };
 
 use super::{AlanOsHost, HostCommandPlane, LocalRequest, LocalResponse};
@@ -23,6 +23,13 @@ pub struct RemoteReachabilityInfo {
 }
 
 impl AlanOsHost {
+    /// Configure the outbound remote Host Store and default relay policy used by
+    /// directional `/mnt/peer/<alias>` mounts without enabling inbound Remote Reachability.
+    pub fn set_remote_client_config(&mut self, store: RemoteHostStore, relay: IrohRelayConfig) {
+        self.remote_store_override = Some(store);
+        self.remote_relay_override = Some(relay);
+    }
+
     /// Explicitly enable opt-in Remote Reachability (`alan/ap/1` + `alan/pair/1`) on this Host,
     /// backed directly by Service Manager's `/srv/remote-access` `RemoteAccessService`.
     pub async fn enable_remote_reachability(
@@ -30,8 +37,9 @@ impl AlanOsHost {
         store: RemoteHostStore,
         config: IrohTransportConfig,
     ) -> Result<RemoteReachabilityInfo> {
+        let relay_override = config.relay.clone();
         let service = self.enable_remote_access().await?;
-        let server = IrohRemoteServer::start(store, service, config).await?;
+        let server = IrohRemoteServer::start(store.clone(), service, config).await?;
         let login_ns = self.service_manager.local_entry().login_namespace();
         let root_transport = alan_ap::InProcessTransport::new(Arc::new(
             alan_kernel::MountFs::from_live_namespace(login_ns),
@@ -41,6 +49,8 @@ impl AlanOsHost {
             node_id: server.node_id().to_string(),
             sleep_assertion: server.sleep_assertion_status(),
         };
+        self.remote_store_override = Some(store);
+        self.remote_relay_override = Some(relay_override);
         self.remote_server = Some(Arc::new(server));
         Ok(info)
     }
@@ -86,30 +96,16 @@ pub(super) fn handle_issue_pair_token(
             let ttl = Duration::from_secs(ttl_secs.clamp(15, 3600));
             let token = server.issue_pairing_token(ttl, host_label.as_deref());
             LocalResponse {
-                operation_id: None,
-                boot_id,
-                grant: None,
-                host_path: None,
-                session: None,
-                root_trust_posture: None,
                 pair_token: Some(token),
-                revocation: None,
-                error: None,
+                ..LocalResponse::empty(boot_id)
             }
         }
         None => LocalResponse {
-            operation_id: None,
-            boot_id,
-            grant: None,
-            host_path: None,
-            session: None,
-            root_trust_posture: None,
-            pair_token: None,
-            revocation: None,
             error: Some(
                 "Remote Reachability is not enabled on this Alan host; start with `alan host serve --remote`"
                     .to_string(),
             ),
+            ..LocalResponse::empty(boot_id)
         },
     }
 }
@@ -122,38 +118,14 @@ pub(super) async fn handle_revoke_remote_peer(
     match remote_server {
         Some(server) => match server.revoke_peer(selector).await {
             Ok(report) => LocalResponse {
-                operation_id: None,
-                boot_id,
-                grant: None,
-                host_path: None,
-                session: None,
-                root_trust_posture: None,
-                pair_token: None,
                 revocation: report,
-                error: None,
+                ..LocalResponse::empty(boot_id)
             },
             Err(error) => LocalResponse {
-                operation_id: None,
-                boot_id,
-                grant: None,
-                host_path: None,
-                session: None,
-                root_trust_posture: None,
-                pair_token: None,
-                revocation: None,
                 error: Some(error.to_string()),
+                ..LocalResponse::empty(boot_id)
             },
         },
-        None => LocalResponse {
-            operation_id: None,
-            boot_id,
-            grant: None,
-            host_path: None,
-            session: None,
-            root_trust_posture: None,
-            pair_token: None,
-            revocation: None,
-            error: None,
-        },
+        None => LocalResponse::empty(boot_id),
     }
 }

@@ -5,13 +5,53 @@
 //! `alan-kernel` and `alan-ap` completely free of `iroh` dependencies.
 
 pub mod pairing;
+pub mod reverse_export;
 pub mod sleep_guard;
 pub mod store;
 pub mod transport;
 pub mod wake;
 
-use anyhow::{Context, Result};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result, ensure};
 use iroh::{RelayMode, RelayUrl};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
+#[derive(Clone, Default)]
+pub(super) struct RevocationListenerList(Arc<Mutex<Vec<Arc<dyn RemoteTransportRevocationHook>>>>);
+
+impl RevocationListenerList {
+    pub(super) fn push(&self, listener: Arc<dyn RemoteTransportRevocationHook>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(listener);
+    }
+
+    pub(super) async fn notify(&self, peer_id: &str) -> Result<(), alan_ap::ErrorCode> {
+        let listeners = self.0.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        for listener in listeners {
+            listener.on_peer_revoked(peer_id).await?;
+        }
+        Ok(())
+    }
+}
+
+const MAX_STREAM_HEADER_BYTES: usize = 512;
+
+pub(super) async fn read_stream_header<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+) -> Result<String> {
+    let mut line = String::new();
+    let mut limited = reader.take(MAX_STREAM_HEADER_BYTES as u64);
+    let read = limited
+        .read_line(&mut line)
+        .await
+        .context("read stream header line")?;
+    ensure!(read > 0, "remote stream closed before header");
+    ensure!(line.ends_with('\n'), "stream header exceeded max length");
+    Ok(line.trim().to_string())
+}
 
 /// ALPN for raw `aP` remote attachment streams over Iroh QUIC.
 pub const ALPN_AP_V1: &[u8] = b"alan/ap/1";
@@ -114,13 +154,15 @@ pub fn default_device_label() -> String {
 }
 
 pub use alan_service_manager::{
-    RemoteAccessService, RemoteBootstrapRequest, RemoteHandoffReceipt, RemoteLeaseMetadata,
-    RemoteLeaseStatus, RemoteNamespaceAttachment, RemotePeerProvenance, RemoteRevocationSignal,
-    RemoteTransportRevocationHook, RevocationReport,
+    REVERSE_EXPORT_MOUNT_PREFIX, RemoteAccessService, RemoteBootstrapRequest, RemoteHandoffReceipt,
+    RemoteLeaseMetadata, RemoteLeaseStatus, RemoteNamespaceAttachment, RemotePeerProvenance,
+    RemoteRevocationSignal, RemoteTransportRevocationHook, ReverseExportAccess, ReverseExportMount,
+    RevocationReport, validate_export_name,
 };
 pub use pairing::{
     MobilePairingCredentials, PairRequest, PairResponse, PairingToken, PendingPairingRegistry,
 };
+pub use reverse_export::ReverseExportHandle;
 pub use sleep_guard::{SleepAssertionGuard, SleepAssertionStatus};
 pub use store::{PairedPeerRecord, PeerRole, RemoteHostConfig, RemoteHostStore};
 pub use transport::{

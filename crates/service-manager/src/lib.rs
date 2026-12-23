@@ -76,10 +76,11 @@ pub use quartermaster::{
     CLI_IMPORT_MOUNT_PATH, QuartermasterCommandResult, run_q_command_with_package_service,
 };
 pub use remote_access::{
-    PeerRole, REMOTE_ACCESS_EXECUTABLE, RemoteAccessConfig, RemoteAccessService,
-    RemoteBootstrapRequest, RemoteHandoffReceipt, RemoteLeaseMetadata, RemoteLeaseStatus,
-    RemoteNamespaceAttachment, RemotePeerProvenance, RemoteRevocationSignal,
-    RemoteTransportRevocationHook, RevocationReport,
+    PeerRole, REMOTE_ACCESS_EXECUTABLE, REVERSE_EXPORT_MOUNT_PREFIX, RemoteAccessConfig,
+    RemoteAccessService, RemoteBootstrapRequest, RemoteHandoffReceipt, RemoteLeaseMetadata,
+    RemoteLeaseStatus, RemoteNamespaceAttachment, RemotePeerProvenance, RemoteRevocationSignal,
+    RemoteTransportRevocationHook, ReverseExportAccess, ReverseExportMount, RevocationReport,
+    validate_export_name,
 };
 pub use runtime::{
     BOOT_ID_PATH, BOOT_STATE_PATH, InputShadowSelection, LlmClientFactory, ServiceManager,

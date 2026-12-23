@@ -16,7 +16,7 @@ use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use iroh::endpoint::{Connection, VarInt, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -29,13 +29,15 @@ use super::store::{
     normalize_dialable_socket, now_unix_rfc3339, peer_record_to_endpoint_addr,
 };
 use super::wake::{HostWakeDispatcher, WakeDispatchConfig};
-use super::{ALPN_AP_V1, ALPN_PAIR_V1, IrohRelayConfig, IrohTransportConfig};
+use super::{
+    ALPN_AP_V1, ALPN_PAIR_V1, IrohRelayConfig, IrohTransportConfig, RevocationListenerList,
+    read_stream_header,
+};
 
 const QUIC_CLOSE_UNAUTHORIZED: u32 = 403;
 const QUIC_CLOSE_REVOKED: u32 = 410;
 const QUIC_CLOSE_BAD_ALPN: u32 = 400;
 const MAX_PAIR_FRAME_BYTES: usize = 16 * 1024;
-const MAX_STREAM_HEADER_BYTES: usize = 512;
 
 /// Truthful error returned when a remote host is unreachable, sleeping, or offline.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +111,7 @@ impl ActiveConnections {
 struct IrohRevocationHook {
     store: RemoteHostStore,
     active: ActiveConnections,
+    listeners: RevocationListenerList,
 }
 
 #[async_trait]
@@ -123,7 +126,7 @@ impl RemoteTransportRevocationHook for IrohRevocationHook {
             alan_ap::ErrorCode::Io
         })?;
         self.active.close_peer(peer_id, b"peer revoked");
-        Ok(())
+        self.listeners.notify(peer_id).await
     }
 }
 
@@ -134,6 +137,7 @@ pub struct IrohRemoteServer {
     service: Arc<RemoteAccessService>,
     pairing: Arc<PendingPairingRegistry>,
     active: ActiveConnections,
+    revocation_listeners: RevocationListenerList,
     host_label: String,
     sleep_guard: SleepAssertionGuard,
     shutdown_tx: watch::Sender<bool>,
@@ -159,10 +163,12 @@ impl IrohRemoteServer {
         .await?;
 
         let active = ActiveConnections::default();
+        let revocation_listeners = RevocationListenerList::default();
         service
             .set_revocation_hook(Arc::new(IrohRevocationHook {
                 store: store.clone(),
                 active: active.clone(),
+                listeners: revocation_listeners.clone(),
             }))
             .await;
 
@@ -189,6 +195,7 @@ impl IrohRemoteServer {
             service,
             pairing,
             active,
+            revocation_listeners,
             host_label: config.host_label,
             sleep_guard,
             shutdown_tx,
@@ -260,6 +267,11 @@ impl IrohRemoteServer {
         let report = self.service.revoke_peer(&peer_id).await;
         self.active.close_peer(&peer_id, b"peer revoked");
         Ok(Some(report))
+    }
+
+    /// Register a listener notified whenever a peer is revoked via any revocation path.
+    pub fn add_revocation_listener(&self, listener: Arc<dyn RemoteTransportRevocationHook>) {
+        self.revocation_listeners.push(listener);
     }
 
     /// Currently connected remote peer IDs.
@@ -567,6 +579,12 @@ async fn handle_ap_stream(
             .await?;
         return Ok(());
     }
+    if let Some(args) = header.strip_prefix("export ") {
+        return super::reverse_export::handle_reverse_export_stream(
+            service, provenance, args, reader, send,
+        )
+        .await;
+    }
     let _ = send.write_all(b"err invalid_header\n").await;
     let _ = send.finish();
     Ok(())
@@ -593,6 +611,10 @@ pub struct RemoteAttachedNamespace {
 }
 
 impl RemoteAttachedNamespace {
+    pub(super) fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
     /// Close the underlying QUIC transport (simulating or performing disconnect without revoking the lease).
     pub async fn disconnect(self) {
         self.connection.close(VarInt::from_u32(0), b"detached");
@@ -962,6 +984,7 @@ async fn build_endpoint(
 ) -> Result<Endpoint> {
     let builder = match relay_cfg {
         IrohRelayConfig::Disabled => Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
             .bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
             .context("bind localhost UDP socket for disabled-relay Iroh endpoint")?,
         IrohRelayConfig::Default | IrohRelayConfig::Custom(_) => Endpoint::builder(presets::N0),
@@ -973,16 +996,4 @@ async fn build_endpoint(
         .bind()
         .await
         .context("bind Iroh QUIC endpoint")
-}
-
-async fn read_stream_header<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Result<String> {
-    let mut line = String::new();
-    let mut limited = reader.take(MAX_STREAM_HEADER_BYTES as u64);
-    let read = limited
-        .read_line(&mut line)
-        .await
-        .context("read stream header line")?;
-    ensure!(read > 0, "remote stream closed before header");
-    ensure!(line.ends_with('\n'), "stream header exceeded max length");
-    Ok(line.trim().to_string())
 }

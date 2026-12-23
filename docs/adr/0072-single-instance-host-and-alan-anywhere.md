@@ -139,6 +139,34 @@ isolated `AlanOsHost`—creates three structural product failures:
      fetches full evidence over `aP`. The bridge stores no accounts, no session
      state, and sees no plaintext task or repository data.
 
+### M4. Plan 9-Style Bidirectional Peer Mounting (`/mnt/peer/<alias>` & `/mnt/term/<name>`)
+
+1. **Directional peer import (`/mnt/peer/<alias>`, ADR-0028 D12)**:
+   - A local canonical `alan9` host (or a targeted local Process via
+     `--target-pid`) MAY mount a paired peer's exported `aP` namespace tree
+     under `/mnt/peer/<alias>` over Iroh (`alan/ap/1`) via `HostCommandPlane`
+     (`mount_peer`, `unmount_peer`, `list_peer_mounts`) and CLI
+     (`alan remote mount`, `alan remote unmount`, `alan remote mounts`).
+   - Operations on `/mnt/peer/<alias>` execute on the exporting peer under its
+     Remote Entry Process lineage.
+   - **Strict directionality**: importing Peer B into Peer A opens only an
+     outbound `aP` attachment and NEVER exposes Peer A's local namespace back
+     to Peer B.
+2. **Explicit, revocable reverse export (`/mnt/term/<name>`)**:
+   - Following Plan 9's `/mnt/term`, an authenticated remote client on
+     `alan/ap/1` MAY open an explicit reverse-export stream
+     (`export <lease_id> <name> <read-only|read-write>\n`) backed by a bounded
+     local `FileServer` (such as a local directory via `HostDirFs` wired from
+     `alan attach --remote <peer> --export <name>=<local-dir>[:ro|:rw]`).
+   - The destination host mounts the reverse-exported tree strictly inside that
+     remote lease's private `LiveNamespace` at `/mnt/term/<name>`, enforces
+     fail-closed read-only access when `:ro` is requested, and keeps it
+     invisible to `/agent/root`, the Login Namespace Template, and unrelated
+     local Processes.
+   - Closing the export stream, detaching or expiring the lease, or revoking
+     the peer immediately unmounts `/mnt/term/<name>` (and revocation/expiry
+     terminates the remote lineage as in M2).
+
 ## Delivery Map
 
 Each milestone requires its own OpenSpec change and verification evidence before
@@ -151,6 +179,7 @@ and does not reactivate deferred Phases 3–5 or paused Phase 8.
 | **M1** | [`consolidate-single-instance-host`](../../openspec/changes/consolidate-single-instance-host/proposal.md) | Codex, Antigravity, terminal `alan`, and `Alan.app` share one canonical live instance; per-project namespace/grant/sandbox isolation holds; external runs appear in `Alan.app` with live ADR-0071 Takeover/Hand-back; `--isolated` keeps test/CI isolation. |
 | **M2** | [`add-iroh-remote-ap-access`](../../openspec/changes/add-iroh-remote-ap-access/proposal.md) | A MacBook attaches to a remote Mac across NAT/relay via `alan attach --remote` and `Alan.app`, survives network switch via `leases/` without replay, and immediately terminates remote lineage on revocation. |
 | **M3** | [`add-alan-anywhere-ios-nsh`](../../openspec/changes/add-alan-anywhere-ios-nsh/proposal.md) | An iPhone paired by QR receives an APNs wake alert for a blocking Yield, opens into the evidence card over Iroh `aP`, approves with FaceID, monitors Workstreams, and dispatches a voice/text task. |
+| **M4** | [`add-bidirectional-peer-mounts`](../../openspec/changes/add-bidirectional-peer-mounts/proposal.md) | Peer A directionally mounts Peer B at `/mnt/peer/<alias>` without exposing Peer A back to Peer B; `alan attach --remote <peer> --export <name>=<dir>[:ro|:rw]` exposes `/mnt/term/<name>` strictly inside the remote lease lineage with fail-closed `:ro` enforcement and immediate unmount on stream close, lease detach/expiry, or peer revocation. |
 
 ## Explicit Non-Goals
 

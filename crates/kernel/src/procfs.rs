@@ -461,6 +461,13 @@ impl ProcFs {
         }
     }
 
+    /// Look up the bound [`LiveNamespace`] for a live process, if one exists.
+    pub async fn live_namespace(&self, pid: Pid) -> Option<LiveNamespace> {
+        let state = self.state.lock().await;
+        state.table.get(pid)?;
+        state.live_namespaces.get(&pid).cloned()
+    }
+
     /// Record the terminal result reported by the user-space host for a
     /// committed process.
     ///
