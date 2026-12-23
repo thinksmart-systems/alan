@@ -772,7 +772,10 @@ fn test_tool_trait_defaults() {
         tool.capability(&serde_json::json!({})),
         alan_agent_protocol::ToolCapability::Read
     );
-    assert_eq!(tool.timeout_secs(), 30);
+    assert_eq!(
+        tool.timeout_secs(),
+        crate::config::DEFAULT_TOOL_TIMEOUT_SECS
+    );
 }
 
 #[test]

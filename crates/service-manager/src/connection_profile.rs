@@ -568,7 +568,10 @@ const ANTHROPIC_REQUIRED: &[&str] = &["base_url", "model"];
 const ANTHROPIC_OPTIONAL: &[&str] = &["client_name", "user_agent"];
 const ANTHROPIC_DEFAULTS: &[(&str, &str)] = &[
     ("base_url", "https://api.anthropic.com/v1"),
-    ("model", "claude-sonnet-4-5"),
+    (
+        "model",
+        alan_llm::anthropic_messages::DEFAULT_ANTHROPIC_MESSAGES_MODEL,
+    ),
     ("client_name", ""),
     ("user_agent", ""),
 ];

@@ -462,7 +462,7 @@ fn default_chatgpt_base_url() -> String {
 }
 
 fn default_chatgpt_model() -> String {
-    "gpt-5.4".to_string()
+    models::default_model_slug(ModelCatalogProvider::OpenAiResponses).to_string()
 }
 
 fn default_google_gemini_generate_content_location() -> String {
@@ -505,16 +505,22 @@ fn default_anthropic_messages_base_url() -> String {
     "https://api.anthropic.com/v1".to_string()
 }
 
+/// Default per-request LLM timeout in seconds.
+pub const DEFAULT_LLM_REQUEST_TIMEOUT_SECS: usize = 300;
+
+/// Default per-tool execution timeout in seconds when neither config nor tool specifies one.
+pub const DEFAULT_TOOL_TIMEOUT_SECS: usize = 120;
+
 fn default_anthropic_messages_model() -> String {
-    "claude-sonnet-4-5".to_string()
+    alan_llm::anthropic_messages::DEFAULT_ANTHROPIC_MESSAGES_MODEL.to_string()
 }
 
 fn default_llm_timeout_secs() -> usize {
-    180
+    DEFAULT_LLM_REQUEST_TIMEOUT_SECS
 }
 
 fn default_tool_timeout_secs() -> usize {
-    30
+    DEFAULT_TOOL_TIMEOUT_SECS
 }
 
 fn default_prompt_snapshot_max_chars() -> usize {

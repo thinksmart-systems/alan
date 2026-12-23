@@ -22,7 +22,7 @@ use prompt_cache::apply_prompt_cache;
 pub use wire::*;
 
 /// Default Anthropic Messages model used when a caller leaves the model unset.
-pub const DEFAULT_ANTHROPIC_MESSAGES_MODEL: &str = "claude-sonnet-4-5";
+pub const DEFAULT_ANTHROPIC_MESSAGES_MODEL: &str = "claude-sonnet-4-6";
 
 const MIN_THINKING_BUDGET_TOKENS: u32 = 1_024;
 const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";

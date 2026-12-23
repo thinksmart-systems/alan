@@ -536,11 +536,12 @@ impl ToolProcessRunner {
         {
             context = context.with_progress(sink);
         }
-        let timeout_secs = if self.inner.config.tool_timeout_secs != 30 {
-            self.inner.config.tool_timeout_secs
-        } else {
-            tool.timeout_secs()
-        };
+        let timeout_secs =
+            if self.inner.config.tool_timeout_secs != crate::config::DEFAULT_TOOL_TIMEOUT_SECS {
+                self.inner.config.tool_timeout_secs
+            } else {
+                tool.timeout_secs()
+            };
         let read_only_before = self.read_only_presentation_scope(authority_pid, name, &arguments);
         let execution = tool.execute(arguments, &context);
         let result = if timeout_secs == 0 {

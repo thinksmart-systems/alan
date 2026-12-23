@@ -39,7 +39,7 @@ fn first_party_provider_catalog_exposes_only_official_providers() {
         normalize_profile_settings(LlmProvider::AnthropicMessages, &BTreeMap::new());
     assert_eq!(
         anthropic_defaults.get("model").map(String::as_str),
-        Some("claude-sonnet-4-5")
+        Some(alan_llm::anthropic_messages::DEFAULT_ANTHROPIC_MESSAGES_MODEL)
     );
 }
 

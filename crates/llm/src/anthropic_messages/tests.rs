@@ -605,10 +605,10 @@ fn rejects_unqualified_extended_reasoning_efforts() {
 }
 
 #[test]
-fn empty_model_defaults_to_claude_sonnet_4_5() {
+fn empty_model_defaults_to_claude_sonnet_4_6() {
     let client = AnthropicMessagesClient::with_params("k", "https://api.anthropic.com/v1", "");
     assert_eq!(client.model, DEFAULT_ANTHROPIC_MESSAGES_MODEL);
-    assert_eq!(DEFAULT_ANTHROPIC_MESSAGES_MODEL, "claude-sonnet-4-5");
+    assert_eq!(DEFAULT_ANTHROPIC_MESSAGES_MODEL, "claude-sonnet-4-6");
 }
 
 fn count_cache_controls(value: &Value) -> usize {
@@ -673,7 +673,7 @@ async fn generate_emits_prompt_cache_breakpoints_and_parses_cache_usage() {
 
     let sent = captured.lock().unwrap().clone().unwrap();
     let ephemeral = json!({"type": "ephemeral"});
-    assert_eq!(sent["model"], "claude-sonnet-4-5");
+    assert_eq!(sent["model"], DEFAULT_ANTHROPIC_MESSAGES_MODEL);
     assert_eq!(count_cache_controls(&sent), 4);
     assert_eq!(
         sent["system"],
