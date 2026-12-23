@@ -554,6 +554,28 @@ where
                 &child_mount_targets,
             )
             .await;
+            if child_taint.is_tainted() {
+                let subagent_label = slot
+                    .kind
+                    .request
+                    .stream_name
+                    .as_deref()
+                    .unwrap_or(slot.kind.request.role.as_str());
+                let propagated = crate::agent_machine::TaintProvenance::tainted_subagent(
+                    subagent_label,
+                    child_taint.provenance(),
+                );
+                let child_agent_path = child_result
+                    .child_run
+                    .as_ref()
+                    .and_then(|record| record.agent_path.as_deref());
+                runtime.async_workstreams().record_tainted_child_evidence(
+                    runtime.agent_files.agent_path(),
+                    slot.action_id.as_deref(),
+                    child_agent_path,
+                    propagated,
+                );
+            }
             let delegated_result = child_result.delegated_result(output_reference);
             let child_run_ref = Some(child_result.reference());
             record_slot_completion(

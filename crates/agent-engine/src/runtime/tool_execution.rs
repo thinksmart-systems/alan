@@ -182,6 +182,7 @@ where
             tool_capability,
             current_tool_cwd,
             success,
+            runtime.async_workstreams.as_ref(),
         )
         .await;
         if let Some(effect) = effect_lifecycle.as_ref() {
@@ -291,6 +292,7 @@ where
                 tool_capability,
                 current_tool_cwd,
                 payload_success,
+                runtime.async_workstreams.as_ref(),
             )
             .await;
         }
@@ -344,6 +346,7 @@ where
                 tool_capability,
                 current_tool_cwd,
                 payload_success,
+                runtime.async_workstreams.as_ref(),
             )
             .await;
             info!(
@@ -394,6 +397,7 @@ where
                 tool_capability,
                 current_tool_cwd,
                 false,
+                runtime.async_workstreams.as_ref(),
             )
             .await;
             info!(
@@ -415,6 +419,7 @@ async fn record_taint_if_ingested(
     tool_capability: ToolCapability,
     current_tool_cwd: Option<&std::path::Path>,
     payload_success: bool,
+    async_workstreams: Option<&super::async_workstreams::AsyncWorkstreamRegistry>,
 ) {
     // Avoid false taint when a local read tool fails (e.g. ENOENT on an unmounted path),
     // while failing closed whenever external content was read or a remote/MCP/web tool executed.
@@ -428,6 +433,17 @@ async fn record_taint_if_ingested(
         current_tool_cwd,
     ) {
         machine.mark_context_tainted_durable(provenance).await;
+    }
+    if let Some(registry) = async_workstreams
+        && !tool_name.trim().eq_ignore_ascii_case("write_file")
+    {
+        for path in
+            crate::policy::collect_call_absolute_paths(tool_name, tool_arguments, current_tool_cwd)
+        {
+            if let Some(provenance) = registry.tainted_provenance_for_path(&path) {
+                machine.mark_context_tainted_durable(provenance).await;
+            }
+        }
     }
 }
 

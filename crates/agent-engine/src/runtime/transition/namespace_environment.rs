@@ -265,7 +265,7 @@ pub(crate) struct NamespaceAgentFiles {
 }
 
 impl NamespaceAgentFiles {
-    pub(super) fn agent_path(&self) -> &str {
+    pub(crate) fn agent_path(&self) -> &str {
         &self.agent_path
     }
 

@@ -43,6 +43,8 @@ use crate::tools::{
 mod bypass;
 #[path = "context_taint_runtime_tests.rs"]
 mod live_runtime;
+#[path = "context_taint_mid_turn_tests.rs"]
+mod mid_turn;
 
 #[derive(Debug)]
 pub(super) struct StaticAdapter(pub(super) PathBuf);

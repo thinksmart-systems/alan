@@ -36,6 +36,7 @@ pub(in crate::runtime) fn tool_execution_runtime(
     let host_mount_requests = state.environment.host_mount_requests();
     let tool_execution = state.tool_execution();
     let process_path = state.process_path();
+    let async_workstreams = state.environment.async_workstreams().clone();
     crate::runtime::tool_execution::ToolExecutionRuntime::new(
         &mut state.machine,
         agent_files,
@@ -43,4 +44,5 @@ pub(in crate::runtime) fn tool_execution_runtime(
         tool_execution,
         process_path,
     )
+    .with_async_workstreams(async_workstreams)
 }

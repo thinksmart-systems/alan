@@ -229,21 +229,7 @@ where
         .then(|| state.machine.active_skills().to_vec())
         .filter(|active_skills| !active_skills.is_empty());
     let live_async_workstreams = state.environment.async_workstreams().list();
-    for ws in &live_async_workstreams {
-        if ws.state.is_terminal()
-            && ws.context_tainted
-            && state
-                .machine
-                .mark_tainted_async_run_observed(&ws.child_run_id)
-        {
-            let label = ws.stream_name.as_deref().unwrap_or(ws.role.as_str());
-            let provenance = crate::agent_machine::TaintProvenance::tainted_subagent(
-                label,
-                &ws.taint_provenance,
-            );
-            state.machine.mark_context_tainted_durable(provenance).await;
-        }
-    }
+    super::propagate_unobserved_async_child_taint(state).await;
     let live_project_context = (!state.runtime_config.ephemeral_context)
         .then_some(state.runtime_config.project_startup_context.as_ref())
         .flatten();

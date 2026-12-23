@@ -13,8 +13,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use alan_agent_protocol::{SpawnSpec, UiActivityState};
-use anyhow::{Context, Result, bail};
+use alan_agent_protocol::SpawnSpec;
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -31,15 +31,15 @@ use super::subagent_tool::{
     ActionProgressTracker, PreparedSubagent, SlotExecutionError, TrackedWorkstream,
     finalize_action_record, finalize_tracked_workstream,
 };
-use super::transition::{
-    ChildEventWake, ChildEventWatchers, NamespaceAgentFiles, NamespaceProcessFiles,
-};
+use super::transition::{NamespaceAgentFiles, NamespaceProcessFiles};
 use super::write_isolation::{SharedWriteGuard, WorkspaceMergeHandoff};
+
+mod quiesce;
+use quiesce::graceful_stop_child;
 
 const MAX_RECENT_TERMINAL_WORKSTREAMS: usize = 64;
 const DEFAULT_GRACEFUL_QUIESCE_CAP: Duration = Duration::from_secs(3);
 const MIN_FORCE_QUIESCE_WAIT: Duration = Duration::from_millis(500);
-const DISCARD_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Lifecycle state of an in-instance asynchronously dispatched child workstream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,6 +230,7 @@ struct RegistryState {
     closed: bool,
     active: HashMap<String, ActiveEntry>,
     recent_terminal: VecDeque<AsyncWorkstreamInfo>,
+    tainted_evidence_prefixes: Vec<(String, crate::agent_machine::TaintProvenance)>,
 }
 
 /// Process-local registry of in-instance asynchronously running child workstreams.
@@ -320,6 +321,50 @@ impl AsyncWorkstreamRegistry {
             .collect::<Vec<_>>();
         sort_workstream_infos(&mut items);
         items
+    }
+
+    /// Record retained evidence path prefixes belonging to a tainted child run so reading
+    /// that retained output later (even after `reset-taint`) re-taints the parent context.
+    pub(in crate::runtime) fn record_tainted_child_evidence(
+        &self,
+        parent_agent_path: &str,
+        action_id: Option<&str>,
+        child_agent_path: Option<&str>,
+        provenance: crate::agent_machine::TaintProvenance,
+    ) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        push_tainted_evidence_prefixes(
+            &mut state.tainted_evidence_prefixes,
+            parent_agent_path,
+            action_id,
+            child_agent_path,
+            &provenance,
+        );
+    }
+
+    /// Return taint provenance if `path` falls under a tainted child's retained action or agent tree.
+    pub(in crate::runtime) fn tainted_provenance_for_path(
+        &self,
+        path: &str,
+    ) -> Option<crate::agent_machine::TaintProvenance> {
+        let state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let trimmed = path.trim_end_matches('/');
+        state
+            .tainted_evidence_prefixes
+            .iter()
+            .find_map(|(prefix, prov)| {
+                let matches = trimmed == prefix
+                    || trimmed
+                        .strip_prefix(prefix.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'));
+                matches.then(|| prov.clone())
+            })
     }
 
     /// Look up the currently running async workstream by exact `stream_name`.
@@ -505,6 +550,28 @@ impl AsyncWorkstreamRegistry {
                 }
             };
 
+            let mut child_mount_targets = kind.request.allowed_mounts.clone();
+            child_mount_targets.extend(
+                kind.request
+                    .host_mounts
+                    .iter()
+                    .map(|mount| mount.target.to_string_lossy().into_owned()),
+            );
+            let child_taint = super::delegated_child_run::resolve_child_context_taint(
+                rollouts_dir.as_deref(),
+                &result,
+                &child_mount_targets,
+            )
+            .await;
+            if child_taint.is_tainted() {
+                registry.record_active_child_taint(
+                    &task_entry_id,
+                    parent_agent_files.agent_path(),
+                    action_id.as_deref(),
+                    &child_taint,
+                );
+            }
+
             let output_reference = finalize_action_record(
                 &parent_agent_files,
                 action_id.as_deref(),
@@ -564,12 +631,6 @@ impl AsyncWorkstreamRegistry {
             {
                 warn!(%err, "Failed to commit background child memory_proposals");
             }
-            let child_taint = super::delegated_child_run::resolve_child_context_taint(
-                rollouts_dir.as_deref(),
-                &result,
-                &kind.request.allowed_mounts,
-            )
-            .await;
             let terminal_status = AsyncWorkstreamStatus::from(&result.status);
             registry.mark_terminal(
                 &task_entry_id,
@@ -589,6 +650,42 @@ impl AsyncWorkstreamRegistry {
             entry.join_handle = Some(handle);
         }
         Ok(info)
+    }
+
+    fn record_active_child_taint(
+        &self,
+        entry_id: &str,
+        parent_agent_path: &str,
+        action_id: Option<&str>,
+        context_taint: &crate::agent_machine::ContextTaintState,
+    ) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some((label, child_agent_path)) = state.active.get_mut(entry_id).map(|entry| {
+            entry.info.context_tainted = true;
+            entry.info.taint_provenance = context_taint.provenance.clone();
+            let label = entry
+                .info
+                .stream_name
+                .clone()
+                .unwrap_or_else(|| entry.info.role.clone());
+            (label, entry.info.agent_path.clone())
+        }) else {
+            return;
+        };
+        let propagated = crate::agent_machine::TaintProvenance::tainted_subagent(
+            &label,
+            context_taint.provenance(),
+        );
+        push_tainted_evidence_prefixes(
+            &mut state.tainted_evidence_prefixes,
+            parent_agent_path,
+            action_id,
+            Some(child_agent_path.as_str()),
+            &propagated,
+        );
     }
 
     fn mark_terminal(
@@ -751,88 +848,31 @@ impl AsyncWorkstreamRegistry {
     }
 }
 
-async fn graceful_stop_child(
-    pid: &str,
-    agent_files: &NamespaceAgentFiles,
-    process_files: &NamespaceProcessFiles,
-    cancel: &CancellationToken,
-    grace_timeout: Duration,
+fn push_tainted_evidence_prefixes(
+    prefixes: &mut Vec<(String, crate::agent_machine::TaintProvenance)>,
+    parent_agent_path: &str,
+    action_id: Option<&str>,
+    child_agent_path: Option<&str>,
+    provenance: &crate::agent_machine::TaintProvenance,
 ) {
-    if matches!(process_files.read_process_exit_code(pid).await, Ok(Some(_))) {
-        return;
-    }
-
-    let mut watchers = ChildEventWatchers::spawn(process_files, agent_files, pid);
-
-    if let Err(error) = cancel_pending_child_requests(agent_files).await {
-        warn!(pid = %pid, %error, "Failed to cancel pending child requests before interrupt");
-    }
-
-    if agent_files.write_machine_ctl("interrupt").await.is_err() {
-        // Synthetic unit tests or unmounted /agent/<pid> views cannot accept machine/ctl;
-        // fall back immediately to child_cancel instead of burning the full grace window.
-        cancel.cancel();
-        return;
-    }
-
-    let deadline = tokio::time::Instant::now() + grace_timeout;
-    let mut last_discard_at: Option<Instant> = None;
-    while tokio::time::Instant::now() < deadline && !cancel.is_cancelled() {
-        watchers.mark_events_seen();
-        if matches!(process_files.read_process_exit_code(pid).await, Ok(Some(_))) {
-            return;
+    let mut push = |prefix: String| {
+        let normalized = prefix.trim_end_matches('/').to_string();
+        if !normalized.is_empty() && !prefixes.iter().any(|(existing, _)| existing == &normalized) {
+            prefixes.push((normalized, provenance.clone()));
         }
-        let _ = cancel_pending_child_requests(agent_files).await;
-        let mut discard_retry_deadline = None;
-        if let Ok(activity) = agent_files.read_ui_activity_snapshot().await
-            && activity.state == UiActivityState::Paused
-        {
-            if last_discard_at.is_none_or(|prev| prev.elapsed() >= DISCARD_RETRY_INTERVAL) {
-                let _ = agent_files.write_machine_ctl("queue-v1 discard").await;
-                last_discard_at = Some(Instant::now());
-            }
-            if let Some(last) = last_discard_at {
-                let rem = DISCARD_RETRY_INTERVAL.saturating_sub(last.elapsed());
-                discard_retry_deadline = Some(tokio::time::Instant::now() + rem);
-            }
+    };
+    if let Some(id) = action_id.filter(|id| !id.is_empty()) {
+        if !parent_agent_path.is_empty() {
+            push(format!(
+                "{}/actions/{id}",
+                parent_agent_path.trim_end_matches('/')
+            ));
         }
-
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return,
-            _ = tokio::time::sleep_until(deadline) => return,
-            wake = watchers.next_wake(), if watchers.has_open_stream() => {
-                match wake {
-                    ChildEventWake::ProcessExited(Ok(_)) => return,
-                    ChildEventWake::ProcessExited(Err(_)) | ChildEventWake::AgentEvents => {}
-                    ChildEventWake::StreamsClosed => {
-                        if matches!(process_files.read_process_exit_code(pid).await, Ok(Some(_))) {
-                            return;
-                        }
-                        cancel.cancel();
-                        return;
-                    }
-                }
-            }
-            _ = async {
-                match discard_retry_deadline {
-                    Some(at) => tokio::time::sleep_until(at).await,
-                    None => std::future::pending().await,
-                }
-            } => {}
-        }
+        push(format!("/actions/{id}"));
     }
-}
-
-async fn cancel_pending_child_requests(agent_files: &NamespaceAgentFiles) -> Result<()> {
-    let ids = agent_files.request_ids().await?;
-    while let Some(req_id) = agent_files.pending_request_id(&ids).await? {
-        agent_files
-            .cancel_request(&req_id)
-            .await
-            .with_context(|| format!("cancel child request {req_id}"))?;
+    if let Some(child_path) = child_agent_path.filter(|path| !path.is_empty()) {
+        push(child_path.to_string());
     }
-    Ok(())
 }
 
 fn push_recent_terminal(queue: &mut VecDeque<AsyncWorkstreamInfo>, info: AsyncWorkstreamInfo) {

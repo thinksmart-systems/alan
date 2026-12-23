@@ -475,6 +475,16 @@ where
                             &request.skill_id,
                             child_taint.provenance(),
                         );
+                        let child_agent_path = child_result
+                            .child_run
+                            .as_ref()
+                            .and_then(|record| record.agent_path.as_deref());
+                        runtime.async_workstreams().record_tainted_child_evidence(
+                            runtime.agent_files.agent_path(),
+                            action_id.as_deref(),
+                            child_agent_path,
+                            propagated.clone(),
+                        );
                         runtime
                             .machine
                             .mark_context_tainted_durable(propagated)

@@ -14,7 +14,7 @@ pub mod trust;
 pub use delegation::{GitPushDelegationScope, is_destructive_push_flag, match_git_push_delegation};
 pub use taint::{
     TaintEgressCategory, TaintGatedAction, classify_taint_gated_action, classify_taint_ingestion,
-    classify_untrusted_mount_path,
+    classify_untrusted_mount_path, collect_call_absolute_paths,
 };
 pub use trust::{TrustPosture, TrustPostureError};
 

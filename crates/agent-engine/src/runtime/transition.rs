@@ -558,6 +558,23 @@ where
     }
 }
 
+pub(super) async fn propagate_unobserved_async_child_taint(state: &mut RuntimeLoopState) {
+    for ws in state.environment.async_workstreams().list() {
+        if ws.context_tainted
+            && state
+                .machine
+                .mark_tainted_async_run_observed(&ws.child_run_id)
+        {
+            let label = ws.stream_name.as_deref().unwrap_or(ws.role.as_str());
+            let provenance = crate::agent_machine::TaintProvenance::tainted_subagent(
+                label,
+                &ws.taint_provenance,
+            );
+            state.machine.mark_context_tainted_durable(provenance).await;
+        }
+    }
+}
+
 async fn orchestrate_tool_call_inner<E, F>(
     loop_guard: &mut ToolLoopGuard,
     state: &mut RuntimeLoopState,
@@ -599,6 +616,8 @@ where
         .await;
         return Ok(ToolOrchestratorOutcome::EndTurn);
     }
+
+    propagate_unobserved_async_child_taint(state).await;
 
     match Box::pin(dispatch_virtual_tool_call(
         state,
@@ -658,6 +677,8 @@ where
         let cwd = tool.current_cwd.clone();
         (None, Some(tool), capability, cwd)
     };
+
+    propagate_unobserved_async_child_taint(state).await;
 
     let authorization_runtime = tool_authorization_runtime(state);
     let authorization_request = ToolAuthorizationRequest {

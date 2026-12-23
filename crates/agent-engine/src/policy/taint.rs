@@ -98,6 +98,20 @@ pub fn classify_untrusted_mount_path(path: &str) -> Option<(TaintSourceKind, Str
     match_untrusted_mount(&normalized)
 }
 
+/// Collect normalized absolute logical paths referenced by a tool call's arguments or
+/// shell command tokens (resolving relative paths against `current_cwd`).
+pub fn collect_call_absolute_paths(
+    tool_name: &str,
+    arguments: &Value,
+    current_cwd: Option<&Path>,
+) -> Vec<String> {
+    collect_all_call_paths(tool_name, arguments, current_cwd)
+        .into_iter()
+        .filter(|candidate| candidate.is_absolute)
+        .map(|candidate| candidate.render_absolute())
+        .collect()
+}
+
 /// Classify whether completing a tool call ingests untrusted external content into context.
 ///
 /// Internal workstation reads (`/mnt/workstation`, `/mnt/mem`, `/mnt/catalog`, local project
@@ -118,10 +132,11 @@ pub fn classify_taint_ingestion(
         ));
     }
 
-    // 2. Reads or inspections targeting untrusted external mounts.
-    // Pure local file-write tools are egress, not external-content ingestion.
-    let is_pure_file_write = matches!(lower_tool.as_str(), "write_file" | "edit_file");
-    if !is_pure_file_write
+    // 2. Reads, inspections, or read-modify-write edits targeting untrusted external mounts.
+    // Only genuinely write-only tools (`write_file`) are pure egress without content ingestion;
+    // `edit_file` reads the existing file and appends diff context lines onto the tape.
+    let is_write_only_file_tool = lower_tool == "write_file";
+    if !is_write_only_file_tool
         && let Some((kind, path)) = find_untrusted_mount_in_call(tool_name, arguments, current_cwd)
     {
         return Some(TaintProvenance::new(kind, path));
