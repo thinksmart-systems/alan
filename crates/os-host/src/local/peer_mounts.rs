@@ -65,9 +65,15 @@ struct ActivePeerMount {
     target_namespaces: Vec<LiveNamespace>,
 }
 
+#[derive(Default)]
+struct PeerMountState {
+    mounts: BTreeMap<(Option<u64>, String), ActivePeerMount>,
+    revocation_gen: u64,
+}
+
 /// Host-owned registry of active directional `/mnt/peer/<alias>` mounts.
 pub(super) struct PeerMountManager {
-    mounts: Mutex<BTreeMap<(Option<u64>, String), ActivePeerMount>>,
+    state: Mutex<PeerMountState>,
     store_override: Option<RemoteHostStore>,
     relay_override: Option<IrohRelayConfig>,
 }
@@ -78,7 +84,7 @@ impl PeerMountManager {
         relay_override: Option<IrohRelayConfig>,
     ) -> Self {
         Self {
-            mounts: Mutex::new(BTreeMap::new()),
+            state: Mutex::new(PeerMountState::default()),
             store_override,
             relay_override,
         }
@@ -130,14 +136,15 @@ impl PeerMountManager {
         let key = (request.target_pid, alias.clone());
         let root_pid = service_manager.root_pid().as_u64();
 
-        {
-            let guard = self.mounts.lock().await;
+        let start_revocation_gen = {
+            let guard = self.state.lock().await;
             ensure!(
-                !has_overlapping_alias(&guard, &alias, request.target_pid, root_pid),
+                !has_overlapping_alias(&guard.mounts, &alias, request.target_pid, root_pid),
                 "peer mount `{mount_path}` is already active for an overlapping namespace target (requested {:?})",
                 request.target_pid
             );
-        }
+            guard.revocation_gen
+        };
 
         let target_namespaces =
             resolve_target_namespaces(service_manager, request.target_pid).await?;
@@ -164,8 +171,18 @@ impl PeerMountManager {
             mounted_at: crate::remote_iroh::store::now_unix_rfc3339(),
         };
 
-        let mut guard = self.mounts.lock().await;
-        if has_overlapping_alias(&guard, &alias, request.target_pid, root_pid) {
+        let mut guard = self.state.lock().await;
+        if guard.revocation_gen != start_revocation_gen
+            || store.find_peer(&peer_record.peer_id)?.is_none()
+        {
+            drop(guard);
+            attached.disconnect().await;
+            bail!(
+                "paired peer `{}` was revoked while mounting `{mount_path}`",
+                peer_record.device_label
+            );
+        }
+        if has_overlapping_alias(&guard.mounts, &alias, request.target_pid, root_pid) {
             drop(guard);
             attached.disconnect().await;
             bail!(
@@ -178,7 +195,7 @@ impl PeerMountManager {
             ns.replace_mount(&mount_path, attached.root.clone(), Access::ReadWrite);
         }
 
-        guard.insert(
+        guard.mounts.insert(
             key,
             ActivePeerMount {
                 record: record.clone(),
@@ -197,8 +214,8 @@ impl PeerMountManager {
         let clean_alias = validate_export_name(alias)
             .map_err(|_| anyhow::anyhow!("invalid peer mount alias `{alias}`"))?;
         let active = {
-            let mut guard = self.mounts.lock().await;
-            let Some(active) = guard.remove(&(target_pid, clean_alias.clone())) else {
+            let mut guard = self.state.lock().await;
+            let Some(active) = guard.mounts.remove(&(target_pid, clean_alias.clone())) else {
                 bail!(
                     "peer mount `{PEER_MOUNT_PREFIX}/{clean_alias}` is not active for target {target_pid:?}"
                 );
@@ -213,9 +230,10 @@ impl PeerMountManager {
     }
 
     pub(super) async fn list_peer_mounts(&self) -> Vec<PeerMountRecord> {
-        self.mounts
+        self.state
             .lock()
             .await
+            .mounts
             .values()
             .map(|entry| entry.record.clone())
             .collect()
@@ -224,15 +242,20 @@ impl PeerMountManager {
     pub(super) async fn unmount_for_peer(&self, selector: &str) -> usize {
         let trimmed = selector.trim();
         let entries: Vec<ActivePeerMount> = {
-            let mut guard = self.mounts.lock().await;
+            let mut guard = self.state.lock().await;
+            guard.revocation_gen = guard.revocation_gen.saturating_add(1);
             let keys: Vec<_> = guard
+                .mounts
                 .iter()
                 .filter(|(_, entry)| {
                     entry.record.peer_id == trimmed || entry.record.device_label == trimmed
                 })
                 .map(|(k, _)| k.clone())
                 .collect();
-            let entries: Vec<_> = keys.into_iter().filter_map(|k| guard.remove(&k)).collect();
+            let entries: Vec<_> = keys
+                .into_iter()
+                .filter_map(|k| guard.mounts.remove(&k))
+                .collect();
             for active in &entries {
                 for ns in &active.target_namespaces {
                     ns.unmount(&active.record.mount_path);
@@ -249,9 +272,12 @@ impl PeerMountManager {
 
     pub(super) async fn unmount_all(&self) {
         let entries: Vec<ActivePeerMount> = {
-            let mut guard = self.mounts.lock().await;
-            let keys: Vec<_> = guard.keys().cloned().collect();
-            let entries: Vec<_> = keys.into_iter().filter_map(|k| guard.remove(&k)).collect();
+            let mut guard = self.state.lock().await;
+            let keys: Vec<_> = guard.mounts.keys().cloned().collect();
+            let entries: Vec<_> = keys
+                .into_iter()
+                .filter_map(|k| guard.mounts.remove(&k))
+                .collect();
             for active in &entries {
                 for ns in &active.target_namespaces {
                     ns.unmount(&active.record.mount_path);
