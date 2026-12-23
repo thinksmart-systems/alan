@@ -225,6 +225,8 @@ pub enum HostMountAction {
         request_id: String,
         host_path: PathBuf,
     },
+    /// Approve one explicit single-use Layer 2 secret file read override
+    ApproveSecretRead { request_id: String },
     /// Apply a reviewed Workstream change to its original project
     Promote {
         workspace: String,
@@ -737,6 +739,13 @@ async fn dispatch_host(action: HostAction) -> Result<Option<LegacyStateAction>> 
                     anyhow::ensure!(host_path.is_dir(), "Host Mount path is not a directory");
                     let grant = alan_os_host::HostCommandPlane::new(paths)
                         .approve_host_mount(request_id, host_path)
+                        .await?;
+                    println!("grant_id: {}", grant.id);
+                    println!("namespace_path: {}", grant.namespace_path);
+                }
+                HostMountAction::ApproveSecretRead { request_id } => {
+                    let grant = alan_os_host::HostCommandPlane::new(paths)
+                        .approve_secret_read_override(request_id)
                         .await?;
                     println!("grant_id: {}", grant.id);
                     println!("namespace_path: {}", grant.namespace_path);

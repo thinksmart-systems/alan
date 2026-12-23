@@ -34,6 +34,20 @@ impl HostCommandPlane {
         .context("Host Mount approval returned no grant")
     }
 
+    /// Approve one explicit single-use, non-persistent Layer 2 secret file read
+    /// override without creating any standing delegation or widening access.
+    pub async fn approve_secret_read_override(
+        &self,
+        request_id: impl Into<String>,
+    ) -> Result<HostMountGrantRecord> {
+        self.call(LocalRequest::ApproveSecretReadOverride {
+            request_id: request_id.into(),
+        })
+        .await?
+        .grant
+        .context("Layer 2 secret read override approval returned no grant")
+    }
+
     /// Reconcile an explicit project selection against the same operation and Host boot.
     pub async fn mount_project(
         &self,

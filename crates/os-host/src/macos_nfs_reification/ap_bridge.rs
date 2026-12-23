@@ -484,7 +484,7 @@ pub(crate) fn parent_path(path: &[String]) -> Vec<String> {
 pub(crate) fn map_ap_error(err: ErrorCode) -> u32 {
     match err {
         ErrorCode::NotFound => NFS3ERR_NOENT,
-        ErrorCode::NoAccess => NFS3ERR_ACCES,
+        ErrorCode::NoAccess | ErrorCode::SecretRedacted => NFS3ERR_ACCES,
         ErrorCode::NotDirectory => NFS3ERR_NOTDIR,
         ErrorCode::IsDirectory => NFS3ERR_ISDIR,
         ErrorCode::BadRequest => NFS3ERR_INVAL,

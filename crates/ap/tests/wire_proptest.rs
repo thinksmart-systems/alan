@@ -63,6 +63,7 @@ fn arb_error_code() -> impl Strategy<Value = ErrorCode> {
     prop_oneof![
         Just(ErrorCode::NotFound),
         Just(ErrorCode::NoAccess),
+        Just(ErrorCode::SecretRedacted),
         Just(ErrorCode::RateLimited),
         Just(ErrorCode::BadRequest),
         Just(ErrorCode::NotDirectory),

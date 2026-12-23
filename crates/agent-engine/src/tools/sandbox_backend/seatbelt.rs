@@ -93,9 +93,20 @@ fn seatbelt_profile_with_network_rule(
     let read_denylist = read_denylist_excluding_writable_roots(read_denylist, writable_roots);
     let read_denies = read_denylist
         .iter()
-        .map(|path| {
-            let path = sbpl_quote(&canonical_string(path));
-            format!("(deny file-read* (literal {path}) (subpath {path}))\n")
+        .flat_map(|path| read_deny_target_strings(path))
+        .collect::<Vec<_>>();
+    let mut emitted_read_denies = std::collections::BTreeSet::new();
+    let read_denies = read_denies
+        .into_iter()
+        .filter(|target| emitted_read_denies.insert(target.clone()))
+        .map(|target| {
+            let quoted = sbpl_quote(&target);
+            let mut rule = format!("(deny file-read* (literal {quoted}) (subpath {quoted}))\n");
+            if is_cargo_credentials_deny_path(Path::new(&target)) {
+                let regex = sbpl_regex_prefix(&target);
+                rule.push_str(&format!("(deny file-read* (regex {regex}))\n"));
+            }
+            rule
         })
         .collect::<String>();
     // NOTE: we do NOT kernel-deny the protected subpaths (`.git`/`.alan`/
@@ -116,6 +127,19 @@ fn seatbelt_profile_with_network_rule(
          {write_allows}\n\
          (allow file-write-data (literal \"/dev/null\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))\n"
     )
+}
+
+/// Re-allow reading explicitly Host-staged CoW workspace trees located under
+/// System Store `workspaces/` while keeping all surrounding `~/Library` and
+/// `System Store` paths denied.
+pub(crate) fn seatbelt_staged_workspace_read_allows(staged_roots: &[PathBuf]) -> String {
+    staged_roots
+        .iter()
+        .map(|root| {
+            let root = sbpl_quote(&canonical_string(root));
+            format!("(allow file-read* (subpath {root}))\n")
+        })
+        .collect()
 }
 
 /// Deny inactive grant backing while preserving authority inside active roots.
@@ -167,6 +191,98 @@ fn read_deny_matches_any_writable_root(deny_path: &Path, writable_roots: &[PathB
 /// Quote a path for inclusion in an SBPL literal/subpath form.
 fn sbpl_quote(path: &str) -> String {
     format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn is_cargo_credentials_deny_path(path: &Path) -> bool {
+    let mut parts = path
+        .components()
+        .rev()
+        .filter_map(|component| match component {
+            Component::Normal(part) => part.to_str(),
+            _ => None,
+        });
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(file), Some(dir))
+            if file.eq_ignore_ascii_case("credentials") && dir.eq_ignore_ascii_case(".cargo")
+    )
+}
+
+/// Format an anchored, ASCII-case-folded SBPL POSIX ERE literal matching
+/// `prefix*` (e.g. `.cargo/credentials*`). SBPL `(regex ...)` is case-sensitive
+/// even on case-insensitive macOS APFS, so ASCII letters are folded as `[aA]`.
+fn sbpl_regex_prefix(prefix: &str) -> String {
+    let mut escaped = String::with_capacity(prefix.len() * 4 + 8);
+    escaped.push_str("#\"^");
+    for ch in prefix.chars() {
+        if ch.is_ascii_alphabetic() {
+            escaped.push('[');
+            escaped.push(ch.to_ascii_lowercase());
+            escaped.push(ch.to_ascii_uppercase());
+            escaped.push(']');
+        } else {
+            if matches!(
+                ch,
+                '\\' | '.'
+                    | '+'
+                    | '*'
+                    | '?'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '^'
+                    | '$'
+                    | '|'
+                    | '"'
+            ) {
+                escaped.push('\\');
+            }
+            escaped.push(ch);
+        }
+    }
+    escaped.push('"');
+    escaped
+}
+
+/// Collect canonicalized read-deny target path strings, including existing-parent
+/// symlink resolution (e.g. `/var` -> `/private/var` on macOS when the target leaf
+/// does not exist yet) without dropping the uncanonicalized form.
+fn read_deny_target_strings(path: &Path) -> Vec<String> {
+    let mut targets = vec![canonical_string(path)];
+    if let Some(resolved) = canonicalize_with_existing_parents(path) {
+        let resolved_str = resolved.display().to_string();
+        if !targets.contains(&resolved_str) {
+            targets.push(resolved_str);
+        }
+    }
+    targets
+}
+
+fn canonicalize_with_existing_parents(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    if let Ok(resolved) = std::fs::canonicalize(path) {
+        return Some(resolved);
+    }
+    let mut tail = Vec::new();
+    let mut current = path;
+    while let Some(parent) = current.parent() {
+        if let Some(name) = current.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut canonical_parent) = std::fs::canonicalize(parent) {
+            for part in tail.into_iter().rev() {
+                canonical_parent.push(part);
+            }
+            return Some(canonical_parent);
+        }
+        current = parent;
+    }
+    None
 }
 
 /// Resolve a path to its canonical (symlink-free) string, falling back to the

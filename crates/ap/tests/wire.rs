@@ -65,6 +65,7 @@ fn error_codes_survive_roundtrip() {
     for code in [
         ErrorCode::NotFound,
         ErrorCode::NoAccess,
+        ErrorCode::SecretRedacted,
         ErrorCode::RateLimited,
         ErrorCode::BadRequest,
         ErrorCode::NotDirectory,
@@ -74,6 +75,14 @@ fn error_codes_survive_roundtrip() {
     ] {
         assert_eq!(roundtrip(&code), code);
     }
+    assert_eq!(
+        serde_json::to_string(&ErrorCode::SecretRedacted).expect("serialize"),
+        "\"secret-redacted\""
+    );
+    assert_eq!(
+        serde_json::from_str::<ErrorCode>("\"secret_redacted\"").expect("deserialize alias"),
+        ErrorCode::SecretRedacted
+    );
 }
 
 #[test]

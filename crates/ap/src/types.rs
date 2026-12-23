@@ -143,6 +143,11 @@ pub enum ErrorCode {
     /// Access denied by mount/access rights (dial-time).
     #[error("no access")]
     NoAccess,
+    /// Reading a Layer 2 secret-named file was redacted; explicit single-use
+    /// human confirmation is required before reading its contents.
+    #[error("secret-redacted")]
+    #[serde(rename = "secret-redacted", alias = "secret_redacted")]
+    SecretRedacted,
     /// The server is rate limiting this dial (dial-time).
     #[error("rate limited")]
     RateLimited,

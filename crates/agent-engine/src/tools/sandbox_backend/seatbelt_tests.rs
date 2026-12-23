@@ -191,3 +191,119 @@ fn seatbelt_isolates_inactive_grants_even_inside_temporary_storage() {
         }
     }
 }
+
+#[test]
+fn seatbelt_profile_mirrors_layer1_home_exclusions_and_staged_workspace_carveout() {
+    let home = Path::new("/Users/alice");
+    let denylist = SandboxSpec::sensitive_read_denylist_for_home(home);
+    let writable_roots = vec![home.join("Developer/project")];
+    let profile = seatbelt_profile(&writable_roots, &denylist, false);
+
+    for expected in [
+        "/Users/alice/Library",
+        "/Users/alice/.ssh",
+        "/Users/alice/.aws",
+        "/Users/alice/.azure",
+        "/Users/alice/.gnupg",
+        "/Users/alice/.kube",
+        "/Users/alice/.config/gh",
+        "/Users/alice/.config/gcloud",
+        "/Users/alice/.docker",
+        "/Users/alice/.cargo/credentials",
+        "/Users/alice/.cargo/credentials.toml",
+        "/Users/alice/.npmrc",
+        "/Users/alice/.netrc",
+        "/Users/alice/.pypirc",
+        "/Users/alice/.alan",
+        "/Users/alice/.alan-dev",
+        "/Users/alice/.local/share/Alan/Host Store",
+        "/Users/alice/.local/share/Alan/System Store",
+    ] {
+        assert!(
+            profile.contains(&format!(
+                "(deny file-read* (literal \"{expected}\") (subpath \"{expected}\"))"
+            )),
+            "Seatbelt profile missing Layer 1 deny for {expected}"
+        );
+    }
+
+    assert!(profile.contains("(deny file-read* (regex #\"^/[uU][sS][eE][rR][sS]/[aA][lL][iI][cC][eE]/\\.[cC][aA][rR][gG][oO]/[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]\"))"));
+
+    let staged = home.join("Library/Application Support/Alan/System Store/workspaces/1/ws/tree");
+    let allows = seatbelt_staged_workspace_read_allows(std::slice::from_ref(&staged));
+    assert!(allows.contains(&format!(
+        "(allow file-read* (subpath \"{}\"))",
+        staged.display()
+    )));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seatbelt_enforces_layer1_library_and_cargo_credentials_on_macos() {
+    if !super::super::seatbelt_available() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let canonical_home = std::fs::canonicalize(home.path()).unwrap();
+    std::fs::create_dir_all(canonical_home.join("Library/Keychains")).unwrap();
+    std::fs::write(
+        canonical_home.join("Library/Keychains/login.keychain"),
+        "SECRET_KEYCHAIN",
+    )
+    .unwrap();
+    std::fs::create_dir_all(canonical_home.join(".cargo")).unwrap();
+    std::fs::write(
+        canonical_home.join(".cargo/credentials.toml"),
+        "CARGO_SECRET",
+    )
+    .unwrap();
+    std::fs::write(
+        canonical_home.join(".cargo/credentials.bak"),
+        "CARGO_BAK_SECRET",
+    )
+    .unwrap();
+    std::fs::write(canonical_home.join(".cargo/config.toml"), "CARGO_CFG_OK").unwrap();
+    std::fs::write(canonical_home.join("public.txt"), "PUBLIC_OK").unwrap();
+
+    // Pass uncanonicalized `home.path()` to verify existing-parent canonicalization (`/var` -> `/private/var`).
+    let denylist = SandboxSpec::sensitive_read_denylist_for_home(home.path());
+    let profile = seatbelt_profile(std::slice::from_ref(&canonical_home), &denylist, false);
+
+    let run = |script: String| {
+        std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &profile, "/bin/sh", "-c", &script])
+            .output()
+            .unwrap()
+    };
+
+    let public = run(format!(
+        "cat '{}'",
+        canonical_home.join("public.txt").display()
+    ));
+    if !public.status.success() {
+        return; // Restricted runner cannot invoke sandbox-exec.
+    }
+    assert_eq!(public.stdout, b"PUBLIC_OK");
+    let cargo_cfg = run(format!(
+        "cat '{}'",
+        canonical_home.join(".cargo/config.toml").display()
+    ));
+    assert!(cargo_cfg.status.success());
+    assert_eq!(cargo_cfg.stdout, b"CARGO_CFG_OK");
+
+    for blocked in [
+        canonical_home.join("Library/Keychains/login.keychain"),
+        canonical_home.join(".cargo/credentials.toml"),
+        canonical_home.join(".cargo/credentials.bak"),
+        canonical_home.join(".cargo/Credentials.bak"),
+        canonical_home.join(".CARGO/CREDENTIALS.TOML"),
+    ] {
+        let out = run(format!("cat '{}'", blocked.display()));
+        assert!(
+            !out.status.success(),
+            "Seatbelt must block reading {}",
+            blocked.display()
+        );
+        assert!(out.stdout.is_empty());
+    }
+}

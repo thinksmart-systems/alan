@@ -126,6 +126,11 @@ impl Sandbox {
                         )
                     }
                 };
+                profile.push_str(
+                    &super::super::sandbox_backend::seatbelt_staged_workspace_read_allows(
+                        &self.staged_workspace_roots,
+                    ),
+                );
                 profile.push_str(&super::super::sandbox_backend::seatbelt_read_only(
                     &self.spec,
                 ));

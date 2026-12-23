@@ -165,6 +165,9 @@ async fn read_denylist_blocks_in_process_reads_and_sensitive_listing() {
     let secret_file = secret_dir.join("id_rsa");
     tokio::fs::create_dir_all(&secret_dir).await.unwrap();
     tokio::fs::write(&secret_file, "secret").await.unwrap();
+    tokio::fs::write(home.path().join("notes.txt"), "public")
+        .await
+        .unwrap();
     let sandbox = Sandbox::from_spec(SandboxSpec {
         host_mounts: Vec::new(),
         readable_roots: vec![home.path().to_path_buf()],
@@ -173,8 +176,14 @@ async fn read_denylist_blocks_in_process_reads_and_sensitive_listing() {
         network: NetworkPosture::Deny,
     });
 
+    // Layer 1 read-denied entries are omitted from directory listings.
     let root_entries = sandbox.list_dir(home.path()).await.unwrap();
-    assert!(root_entries.iter().any(|entry| entry.file_name() == ".ssh"));
+    assert!(!root_entries.iter().any(|entry| entry.file_name() == ".ssh"));
+    assert!(
+        root_entries
+            .iter()
+            .any(|entry| entry.file_name() == "notes.txt")
+    );
 
     let read = sandbox.read_string(&secret_file).await.unwrap_err();
     assert!(
@@ -837,7 +846,7 @@ fn sensitive_read_deny_hint_formats_non_leaking_hints_and_keeps_denylist_intact(
     std::fs::create_dir_all(home.join(".ssh")).unwrap();
     let denylist = SandboxSpec::sensitive_read_denylist_for_home(&home);
     assert!(denylist.contains(&home.join(".config/gh")));
-    assert!(denylist.contains(&home.join("Library/Keychains")));
+    assert!(denylist.contains(&home.join("Library")));
 
     let sandbox = Sandbox::from_spec(SandboxSpec {
         host_mounts: Vec::new(),
@@ -846,19 +855,14 @@ fn sensitive_read_deny_hint_formats_non_leaking_hints_and_keeps_denylist_intact(
         read_denylist: denylist,
         network: NetworkPosture::Deny,
     });
-    // Security invariant: read_denylist preserves .config/gh and Library/Keychains.
+    // Security invariant: read_denylist preserves .config/gh and full ~/Library.
     assert!(
         sandbox
             .spec()
             .read_denylist
             .contains(&home.join(".config/gh"))
     );
-    assert!(
-        sandbox
-            .spec()
-            .read_denylist
-            .contains(&home.join("Library/Keychains"))
-    );
+    assert!(sandbox.spec().read_denylist.contains(&home.join("Library")));
 
     // Raw home path + operation not permitted -> ~/.config/gh hint with zero home/username leak.
     let gh_stderr = format!(

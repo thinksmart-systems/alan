@@ -138,7 +138,7 @@ impl NamespaceFs {
         }
         if let Err(err) = self.open_fid(fid, OpenMode::Read).await {
             self.clunk_quietly(fid).await;
-            return Err(anyhow!("Failed to open '{path}': {err}"));
+            return Err(format_read_error(path, "open", err));
         }
         let read_res = self.read_bounded_opened(fid, max_bytes).await;
         self.clunk_quietly(fid).await;
@@ -147,7 +147,7 @@ impl NamespaceFs {
             Err(ReadBoundedError::TooLarge) => {
                 bail!("File '{path}' exceeds {} byte read limit", max_bytes)
             }
-            Err(ReadBoundedError::Protocol(err)) => Err(anyhow!("Failed to read '{path}': {err}")),
+            Err(ReadBoundedError::Protocol(err)) => Err(format_read_error(path, "read", err)),
         }
     }
 
@@ -784,6 +784,16 @@ fn parse_dir_names(text: &str, max_entries: usize) -> (Vec<String>, bool) {
         unique.insert(line.to_string());
     }
     (unique.into_iter().collect(), truncated)
+}
+
+fn format_read_error(path: &str, op: &str, err: ErrorCode) -> anyhow::Error {
+    if err == ErrorCode::SecretRedacted {
+        anyhow!(
+            "Failed to {op} '{path}': secret-redacted (Layer 2 secret file requires explicit single-use human confirmation via request_mount before reading)"
+        )
+    } else {
+        anyhow!("Failed to {op} '{path}': {err}")
+    }
 }
 
 fn file_kind_label(kind: FileKind) -> &'static str {

@@ -1,8 +1,8 @@
 ## 1. Two-Layer Secret Guard (`crates/hostfs` & `crates/agent-engine`)
-- [ ] 1.1 Expand `SandboxSpec::sensitive_read_denylist_for_home` to exclude the full `~/Library/` tree on macOS, missing CLI credential paths (`~/.cargo/credentials*`, etc.), and Alan's `Host Store` / `System Store` paths; mirror Layer 1 exclusions in Seatbelt and `HostDirPolicy`.
-- [ ] 1.2 Add Layer 2 filename-pattern redaction (`.env`, `.env.*` excluding example/sample/template variants, `*.pem`, `*.key`, `*.p12`, `*credentials*.json`) to `HostDirPolicy` so `readdir` preserves filenames while `open`/`read` returns a structured `secret-redacted` error.
-- [ ] 1.3 Add explicit single-use, non-persistent human Yield confirmation for reading one Layer 2 `secret-redacted` file, while keeping Layer 1 paths unconditionally non-escalatable.
-- [ ] 1.4 Add unit and property tests (`crates/hostfs/tests/policy_proptest.rs`) covering Layer 1 hiding/denial, symlink escapes, Layer 2 listing visibility + `secret-redacted` reads, and single-file override non-persistence.
+- [x] 1.1 Expand `SandboxSpec::sensitive_read_denylist_for_home` to exclude the full `~/Library/` tree on macOS, missing CLI credential paths (`~/.cargo/credentials*`, etc.), and Alan's `Host Store` / `System Store` paths; mirror Layer 1 exclusions in Seatbelt and `HostDirPolicy`.
+- [x] 1.2 Add Layer 2 filename-pattern redaction (`.env`, `.env.*` excluding example/sample/template variants, `*.pem`, `*.key`, `*.p12`, `*credentials*.json`) to `HostDirPolicy` so `readdir` preserves filenames while `open`/`read` returns a structured `secret-redacted` error.
+- [x] 1.3 Add explicit single-use, non-persistent human Yield confirmation for reading one Layer 2 `secret-redacted` file, while keeping Layer 1 paths unconditionally non-escalatable.
+- [x] 1.4 Add unit and property tests (`crates/hostfs/tests/policy_proptest.rs`) covering Layer 1 hiding/denial, symlink escapes, Layer 2 listing visibility + `secret-redacted` reads, and single-file override non-persistence.
 
 ## 2. Workstation Read Root & `/mnt/catalog` (`crates/os-host` & `crates/service-manager`)
 - [ ] 2.1 Auto-mount the configured Workstation Read Root (default `$HOME`, configurable to narrow or disable) read-only at `/mnt/workstation` for `Personal` Root on canonical Workstation Host boot while keeping `--isolated`/`--ephemeral` runs default-invisible.

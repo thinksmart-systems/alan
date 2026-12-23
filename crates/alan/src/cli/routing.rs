@@ -375,6 +375,7 @@ mod tests {
             vec!["alan", "connection", "show", "openai", "--json"],
             vec!["alan", "connection", "current", "--json"],
             vec!["alan", "mount", "list", "--json"],
+            vec!["alan", "mount", "approve-secret-read", "req-1"],
         ] {
             assert!(
                 TestCli::try_parse_from(&argv).is_ok(),

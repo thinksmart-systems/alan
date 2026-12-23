@@ -143,15 +143,19 @@ impl Sandbox {
     }
 
     pub(super) fn ensure_path_not_read_denied(&self, path: &Path, action: &str) -> Result<()> {
-        let resolved_path = self.normalized_path(path);
+        let resolved_path = self.resolved_path_with_existing_parents(path);
+        let lexical_path = lexically_normalize_path(&if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.primary_host_root().join(path)
+        });
         for deny_path in &self.spec.read_denylist {
-            let canonical_deny = self
-                .canonicalize(deny_path)
-                .unwrap_or_else(|_| lexically_normalize_path(deny_path));
-            let normalized_deny = lexically_normalize_path(deny_path);
-            if resolved_path.starts_with(&canonical_deny)
-                || resolved_path.starts_with(&normalized_deny)
-            {
+            let deny_variants = super::comparable_path_variants(deny_path);
+            let matched = deny_variants.iter().any(|deny| {
+                super::path_matches_read_deny_entry(&resolved_path, deny)
+                    || super::path_matches_read_deny_entry(&lexical_path, deny)
+            });
+            if matched && !self.staged_workspace_exempts_ancestor(&resolved_path, &deny_variants) {
                 return Err(anyhow!(
                     "Sandbox backend {} blocks {} under sensitive read-deny path: {}",
                     self.backend_name(),
@@ -161,6 +165,25 @@ impl Sandbox {
             }
         }
         Ok(())
+    }
+
+    fn staged_workspace_exempts_ancestor(
+        &self,
+        resolved_path: &Path,
+        deny_variants: &[PathBuf],
+    ) -> bool {
+        self.staged_workspace_roots.iter().any(|workspace_root| {
+            let ws_variants = super::comparable_path_variants(workspace_root);
+            let path_in_ws = ws_variants
+                .iter()
+                .any(|ws| super::path_matches_read_deny_entry(resolved_path, ws));
+            let deny_is_ancestor = ws_variants.iter().any(|ws| {
+                deny_variants
+                    .iter()
+                    .any(|deny| super::path_matches_read_deny_entry(ws, deny))
+            });
+            path_in_ws && deny_is_ancestor
+        })
     }
 
     fn protected_subpath_component(&self, path: &Path) -> Option<&'static str> {

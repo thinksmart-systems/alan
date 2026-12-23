@@ -68,6 +68,8 @@ pub struct Sandbox {
     excluded_host_roots: Vec<PathBuf>,
     /// Read-only native `scripts/` directories belonging to active packages on this Process.
     package_script_roots: Vec<PathBuf>,
+    /// Host-staged CoW workspace trees explicitly allowed inside System Store workspaces.
+    staged_workspace_roots: Vec<PathBuf>,
     /// Forces a specific backend instead of host detection (tests only).
     backend_override: Option<super::sandbox_backend::SandboxBackendKind>,
     /// Explicit invocation-only trust posture governing sandbox and guard enforcement.
@@ -91,6 +93,7 @@ impl Sandbox {
             spec,
             excluded_host_roots: Vec::new(),
             package_script_roots: Vec::new(),
+            staged_workspace_roots: Vec::new(),
             backend_override: None,
             trust_posture: crate::policy::TrustPosture::Governed,
         }
@@ -121,6 +124,7 @@ impl Sandbox {
             spec,
             excluded_host_roots: Vec::new(),
             package_script_roots: Vec::new(),
+            staged_workspace_roots: Vec::new(),
             backend_override: Some(backend),
             trust_posture: crate::policy::TrustPosture::Governed,
         }
@@ -186,6 +190,14 @@ impl Sandbox {
     /// Return the projected read-only package `scripts/` roots for this sandbox.
     pub fn package_script_roots(&self) -> &[PathBuf] {
         &self.package_script_roots
+    }
+
+    /// Carve out explicitly Host-staged CoW workspace roots (under System Store
+    /// `workspaces/`) from ancestor Layer 1 read-deny rules without weakening
+    /// sibling or parent `~/Library` / `System Store` denials.
+    pub fn with_staged_workspace_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.staged_workspace_roots = roots;
+        self
     }
 
     pub(super) fn is_in_package_script_roots(&self, path: &Path) -> bool {
@@ -372,6 +384,20 @@ impl Sandbox {
             ));
         }
         self.ensure_path_not_read_denied(path, "read")?;
+        if !self.trust_posture.is_unsandboxed_host_account() {
+            let resolved = self.normalized_path(path);
+            let redacted_name = [path, resolved.as_path()]
+                .into_iter()
+                .find_map(|candidate| {
+                    let name = candidate.file_name()?.to_str()?;
+                    SandboxSpec::is_layer2_secret_filename(name).then_some(name.to_string())
+                });
+            if let Some(name) = redacted_name {
+                return Err(anyhow!(
+                    "secret-redacted: reading '{name}' requires explicit single-use human confirmation"
+                ));
+            }
+        }
 
         tokio::fs::read(path)
             .await
@@ -393,6 +419,7 @@ impl Sandbox {
                 self.allowed_roots_label()
             ));
         }
+        self.ensure_path_not_read_denied(path, "write")?;
         self.ensure_path_not_protected(path, "write")?;
         self.ensure_path_not_multiply_linked(path, "write")?;
 
@@ -670,7 +697,12 @@ impl Sandbox {
         let mut entries = Vec::new();
         let mut dir = tokio::fs::read_dir(path).await?;
         while let Some(entry) = dir.next_entry().await? {
-            entries.push(entry);
+            if self
+                .ensure_path_not_read_denied(&entry.path(), "list directory")
+                .is_ok()
+            {
+                entries.push(entry);
+            }
         }
         Ok(entries)
     }
@@ -778,13 +810,73 @@ pub(super) fn comparable_path_variants(path: &Path) -> Vec<PathBuf> {
     variants
 }
 
+pub(super) fn path_matches_read_deny_entry(candidate: &Path, deny: &Path) -> bool {
+    let candidate_parts: Vec<&str> = candidate
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(part) => part.to_str(),
+            _ => None,
+        })
+        .collect();
+    let deny_parts: Vec<&str> = deny
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(part) => part.to_str(),
+            _ => None,
+        })
+        .collect();
+    if candidate.is_absolute() != deny.is_absolute()
+        || deny_parts.is_empty()
+        || candidate_parts.len() < deny_parts.len()
+    {
+        return false;
+    }
+    let cargo_credentials_wildcard = deny_parts.len() >= 2
+        && component_matches(".cargo", deny_parts[deny_parts.len() - 2])
+        && component_matches("credentials", deny_parts[deny_parts.len() - 1]);
+    deny_parts.iter().enumerate().all(|(idx, expected)| {
+        let actual = candidate_parts[idx];
+        if cargo_credentials_wildcard && idx + 1 == deny_parts.len() {
+            component_starts_with(expected, actual)
+        } else {
+            component_matches(expected, actual)
+        }
+    })
+}
+
+fn component_matches(expected: &str, actual: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        expected.eq_ignore_ascii_case(actual)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        expected == actual
+    }
+}
+
+fn component_starts_with(prefix: &str, actual: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        actual
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        actual.starts_with(prefix)
+    }
+}
+
 pub(super) fn path_matches_read_denylist(path: &Path, read_denylist: &[PathBuf]) -> bool {
     let path_variants = comparable_path_variants(path);
     read_denylist.iter().any(|deny_path| {
         let deny_variants = comparable_path_variants(deny_path);
-        path_variants
-            .iter()
-            .any(|candidate| deny_variants.iter().any(|deny| candidate.starts_with(deny)))
+        path_variants.iter().any(|candidate| {
+            deny_variants
+                .iter()
+                .any(|deny| path_matches_read_deny_entry(candidate, deny))
+        })
     })
 }
 

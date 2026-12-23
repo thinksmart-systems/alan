@@ -12,27 +12,39 @@ fn sensitive_read_denylist_for_home_includes_core_secret_stores() {
         ".alan-dev",
         ".ssh",
         ".aws",
+        ".azure",
+        ".cargo/credentials",
+        ".cargo/credentials.toml",
         ".config/gcloud",
         ".config/gh",
         ".docker",
         ".gnupg",
         ".kube",
+        ".local/share/Alan/Host Store",
+        ".local/share/Alan/System Store",
         ".netrc",
         ".npmrc",
         ".pypirc",
-        "Library/Keychains",
-        "Library/Safari",
-        "Library/Application Support/Arc",
-        "Library/Application Support/BraveSoftware",
-        "Library/Application Support/Chromium",
-        "Library/Application Support/Firefox",
-        "Library/Application Support/Google/Chrome",
-        "Library/Application Support/com.apple.Safari",
+        "Library",
     ] {
         assert!(
             denylist.contains(&home.join(expected)),
             "denylist missing {}",
             home.join(expected).display()
+        );
+    }
+
+    // Full ~/Library exclusion covers Keychains, Safari, browser vaults, and macOS Alan stores.
+    for covered_under_library in [
+        "Library/Keychains",
+        "Library/Safari",
+        "Library/Application Support/Google/Chrome",
+        "Library/Application Support/Alan/Host Store",
+        "Library/Application Support/Alan/System Store",
+    ] {
+        assert!(
+            path_matches_read_denylist(&home.join(covered_under_library), &denylist),
+            "{covered_under_library} must be covered by full ~/Library Layer 1 exclusion"
         );
     }
 
@@ -488,4 +500,106 @@ async fn canonical_mount_blocks_missing_parent_protected_path_bypass() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("protected subpath"));
+}
+
+#[tokio::test]
+async fn sandbox_list_dir_hides_layer1_and_read_redacts_layer2_secret_files() {
+    let home = TempDir::new().unwrap();
+    std::fs::create_dir_all(home.path().join("Library/Keychains")).unwrap();
+    std::fs::write(home.path().join("Library/Keychains/login.keychain"), "KC").unwrap();
+    std::fs::create_dir_all(home.path().join(".ssh")).unwrap();
+    std::fs::write(home.path().join(".ssh/id_ed25519"), "SSH").unwrap();
+    std::fs::create_dir_all(home.path().join(".cargo")).unwrap();
+    std::fs::write(home.path().join(".cargo/credentials.toml"), "CARGO").unwrap();
+    std::fs::write(home.path().join(".cargo/credentials.bak"), "CARGO_BAK").unwrap();
+    std::fs::write(home.path().join(".cargo/config.toml"), "ok = true\n").unwrap();
+    std::fs::write(home.path().join(".env"), "API_KEY=secret\n").unwrap();
+    std::fs::write(home.path().join(".env.example"), "API_KEY=placeholder\n").unwrap();
+    std::fs::write(home.path().join("private.key"), "KEY_DATA\n").unwrap();
+    std::fs::write(home.path().join("notes.txt"), "hello\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(home.path().join(".env"), home.path().join("innocent.txt")).unwrap();
+
+    let sandbox = Sandbox::from_spec(SandboxSpec {
+        host_mounts: Vec::new(),
+        readable_roots: vec![home.path().to_path_buf()],
+        writable_roots: vec![home.path().to_path_buf()],
+        read_denylist: SandboxSpec::sensitive_read_denylist_for_home(home.path()),
+        network: NetworkPosture::Deny,
+    });
+
+    // Layer 1 entries are omitted from list_dir; Layer 2 entries remain visible.
+    let names: BTreeSet<String> = sandbox
+        .list_dir(home.path())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(!names.contains("Library"));
+    assert!(!names.contains(".ssh"));
+    assert!(names.contains(".cargo"));
+    assert!(names.contains(".env"));
+    assert!(names.contains(".env.example"));
+    assert!(names.contains("private.key"));
+    assert!(names.contains("notes.txt"));
+
+    let cargo_names: BTreeSet<String> = sandbox
+        .list_dir(&home.path().join(".cargo"))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(cargo_names.contains("config.toml"));
+    assert!(!cargo_names.contains("credentials.toml"));
+    assert!(!cargo_names.contains("credentials.bak"));
+
+    // Layer 2 secret files (and symlinks pointing to them) fail read with secret-redacted;
+    // templates and ordinary files succeed.
+    for redacted in [".env", "private.key", "innocent.txt"] {
+        let err = sandbox.read(&home.path().join(redacted)).await.unwrap_err();
+        assert!(
+            err.to_string().contains("secret-redacted"),
+            "{redacted}: {err}"
+        );
+    }
+    assert_eq!(
+        sandbox
+            .read_string(&home.path().join(".env.example"))
+            .await
+            .unwrap(),
+        "API_KEY=placeholder\n"
+    );
+    assert_eq!(
+        sandbox
+            .read_string(&home.path().join(".cargo/config.toml"))
+            .await
+            .unwrap(),
+        "ok = true\n"
+    );
+    assert!(
+        sandbox
+            .read(&home.path().join(".cargo/credentials.toml"))
+            .await
+            .is_err()
+    );
+    assert!(
+        sandbox
+            .read(&home.path().join(".cargo/credentials.bak"))
+            .await
+            .is_err()
+    );
+    assert!(
+        sandbox
+            .read(&home.path().join("Library/Keychains/login.keychain"))
+            .await
+            .is_err()
+    );
+    assert!(
+        sandbox
+            .write(&home.path().join(".ssh/authorized_keys"), b"bad")
+            .await
+            .is_err()
+    );
 }

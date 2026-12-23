@@ -13,12 +13,14 @@ use std::path::{Component, Path, PathBuf};
 
 use alan_ap::ErrorCode;
 
-/// Read-denylist and protected-subpath write policy for one `HostDirFs` export.
+/// Read-denylist, Layer 2 filename redaction, and protected-subpath write policy
+/// for one `HostDirFs` export.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostDirPolicy {
     read_denied_subpaths: Vec<Vec<String>>,
     write_protected_components: Vec<String>,
     root_write_protected: bool,
+    redact_secret_filenames: bool,
 }
 
 impl HostDirPolicy {
@@ -77,35 +79,33 @@ impl HostDirPolicy {
             read_denied_subpaths,
             write_protected_components: protected,
             root_write_protected,
+            redact_secret_filenames: true,
         }
     }
 
-    /// Whether `rel` falls under any read-denied subpath.
+    /// Whether `rel` falls under any Layer 1 read-denied subpath.
     pub(crate) fn is_read_denied(&self, rel: &[String]) -> bool {
-        self.read_denied_subpaths.iter().any(|prefix| {
-            rel.len() >= prefix.len()
-                && prefix
-                    .iter()
-                    .zip(rel)
-                    .all(|(denied, actual)| component_matches(denied, actual))
-        })
+        self.read_denied_subpaths
+            .iter()
+            .any(|prefix| subpath_matches_prefix(prefix, rel))
     }
 
-    /// Whether `[parent_rel..., child_name]` falls under any read-denied subpath.
+    /// Whether `[parent_rel..., child_name]` falls under any Layer 1 read-denied subpath.
     pub(crate) fn is_child_read_denied(&self, parent_rel: &[String], child_name: &str) -> bool {
-        self.read_denied_subpaths.iter().any(|prefix| {
-            if prefix.len() > parent_rel.len() + 1 {
-                return false;
-            }
-            prefix.iter().enumerate().all(|(idx, denied)| {
-                let candidate = if idx < parent_rel.len() {
-                    parent_rel[idx].as_str()
-                } else {
-                    child_name
-                };
-                component_matches(denied, candidate)
-            })
-        })
+        self.read_denied_subpaths
+            .iter()
+            .any(|prefix| child_matches_prefix(prefix, parent_rel, child_name))
+    }
+
+    /// Whether `rel` is subject to Layer 2 filename-pattern redaction (visible in
+    /// `readdir`/`stat`, denied on `open`/`read` with `SecretRedacted` unless a
+    /// single-use override is active).
+    pub(crate) fn is_layer2_redacted(&self, rel: &[String]) -> bool {
+        self.redact_secret_filenames
+            && !self.is_read_denied(rel)
+            && rel
+                .last()
+                .is_some_and(|name| crate::secret_guard::is_layer2_secret_filename(name))
     }
 
     /// Whether writes, creates, or removes at `rel` are blocked by policy.
@@ -206,7 +206,7 @@ pub(crate) fn directory_listing(
     Ok(names.join("\n").into_bytes())
 }
 
-fn component_matches(expected: &str, actual: &str) -> bool {
+pub(crate) fn component_matches(expected: &str, actual: &str) -> bool {
     #[cfg(target_os = "macos")]
     {
         expected.eq_ignore_ascii_case(actual)
@@ -215,6 +215,61 @@ fn component_matches(expected: &str, actual: &str) -> bool {
     {
         expected == actual
     }
+}
+
+fn component_starts_with(prefix: &str, actual: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        actual
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        actual.starts_with(prefix)
+    }
+}
+
+/// Match Layer 1 subpath prefixes, treating `.cargo/credentials` as covering
+/// `.cargo/credentials*` (e.g. `credentials`, `credentials.toml`, backups).
+fn is_cargo_credentials_prefix(prefix: &[String]) -> bool {
+    prefix.len() >= 2
+        && component_matches(".cargo", &prefix[prefix.len() - 2])
+        && component_matches("credentials", &prefix[prefix.len() - 1])
+}
+
+fn subpath_matches_prefix(prefix: &[String], rel: &[String]) -> bool {
+    if rel.len() < prefix.len() {
+        return false;
+    }
+    let wildcard_tail = is_cargo_credentials_prefix(prefix);
+    prefix.iter().enumerate().all(|(idx, denied)| {
+        let actual = rel[idx].as_str();
+        if wildcard_tail && idx + 1 == prefix.len() {
+            component_starts_with(denied, actual)
+        } else {
+            component_matches(denied, actual)
+        }
+    })
+}
+
+fn child_matches_prefix(prefix: &[String], parent_rel: &[String], child_name: &str) -> bool {
+    if prefix.len() > parent_rel.len() + 1 {
+        return false;
+    }
+    let wildcard_tail = is_cargo_credentials_prefix(prefix);
+    prefix.iter().enumerate().all(|(idx, denied)| {
+        let candidate = if idx < parent_rel.len() {
+            parent_rel[idx].as_str()
+        } else {
+            child_name
+        };
+        if wildcard_tail && idx + 1 == prefix.len() {
+            component_starts_with(denied, candidate)
+        } else {
+            component_matches(denied, candidate)
+        }
+    })
 }
 
 fn path_has_protected_component(path: &Path, protected: &[String]) -> bool {

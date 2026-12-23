@@ -439,7 +439,7 @@ impl CowWorkspaceManager {
                 .ok_or_else(|| CowWorkspaceError::UnknownWorkspace(workspace_ref.to_string()))?;
             record.tree_path.clone()
         };
-        crate::host_mounts::native_export(namespace_path, &tree_path, access)
+        crate::host_mounts::native_export_workspace(namespace_path, &tree_path, access)
     }
 
     /// Project a CoW workspace directly into `pid`'s namespace on `HostMountService` at `/mnt/...`.
