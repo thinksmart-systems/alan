@@ -223,20 +223,13 @@ fn response_stream(response: GenerationResponse) -> tokio::sync::mpsc::Receiver<
 // Mock provider that returns content without tool calls
 struct ContentMockProvider {
     content: String,
-    thinking: Option<String>,
 }
 
 impl ContentMockProvider {
     fn new(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
-            thinking: None,
         }
-    }
-
-    fn with_thinking(mut self, thinking: impl Into<String>) -> Self {
-        self.thinking = Some(thinking.into());
-        self
     }
 }
 
@@ -248,7 +241,7 @@ impl LlmProvider for ContentMockProvider {
         }
         Ok(GenerationResponse {
             content: self.content.clone(),
-            thinking: self.thinking.clone(),
+            thinking: None,
             thinking_signature: None,
             redacted_thinking: Vec::new(),
             tool_calls: vec![],
@@ -273,7 +266,7 @@ impl LlmProvider for ContentMockProvider {
         }
         Ok(response_stream(GenerationResponse {
             content: self.content.clone(),
-            thinking: self.thinking.clone(),
+            thinking: None,
             thinking_signature: None,
             redacted_thinking: Vec::new(),
             tool_calls: vec![],
