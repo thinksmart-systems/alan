@@ -41,6 +41,7 @@ python3 "$ROOT/scripts/test_build_artifacts.py"
 python3 "$ROOT/scripts/test_service_scratch.py"
 python3 -m unittest discover -s "$ROOT/scripts/harness" -p test_repeated_development_fixtures.py
 python3 -m unittest discover -s "$ROOT/scripts/harness" -p test_joint_recovery.py
+python3 -m unittest discover -s "$ROOT/scripts/harness" -p test_delivery_support.py
 
 cargo build --locked -p alan --bin alan
 "$ROOT/scripts/check-host-source-boundaries.sh"
