@@ -10,6 +10,8 @@ import socket
 import threading
 import time
 
+from delivery_support import RELAY_TIMEOUT, project_request
+
 MODEL = "deepseek/deepseek-v4.1-flash"
 LIMITS = dict(calls=64, tokens=2_500_000, micro_usd=1_500_000, seconds=900)
 MAX_INPUT, MAX_OUTPUT = 1_000_000, 8192
@@ -34,6 +36,12 @@ def memory_plan(data):
             and str(data["messages"][0].get("content")).startswith("You are performing a TURN-END MEMORY WRITE PLAN."))
 
 
+class TransientUpstream(Exception):
+    def __init__(self, status):
+        self.status = status
+        super().__init__(f"upstream status {status}")
+
+
 def chat(key, body, timeout):
     conn = http.client.HTTPSConnection("api.commandcode.ai", timeout=timeout)
     try:
@@ -50,11 +58,17 @@ def chat(key, body, timeout):
         deadline.start()
         try:
             reply = conn.getresponse()
+            if reply.status in (408, 429, 500, 502, 503, 504):
+                raise TransientUpstream(reply.status)
             if reply.status != 200:
                 raise RuntimeError(f"upstream status {reply.status}")
             return reply.read(8_000_000)
         finally:
             deadline.cancel()
+    except TimeoutError as error:
+        raise TransientUpstream(504) from error
+    except (ConnectionError, http.client.HTTPException) as error:
+        raise TransientUpstream(502) from error
     finally:
         conn.close()
 
@@ -100,7 +114,7 @@ class Observer:
         self.directory, self.project, self.task, self.key = directory, project, task, key
         self.started = time.monotonic()
         self.until = self.started + self.limits["seconds"]
-        self.calls = self.tokens = self.spend = 0
+        self.calls = self.tokens = self.spend = self.unsettled = 0
         self.phase, self.summary, self.error = "start", "", None
         self.post_compaction = set()
         self.memory_drops = 0
@@ -141,6 +155,14 @@ class Observer:
         return phase in ("A", "B") and tools and (
             self.project / f"receipt-{phase}.txt").read_bytes() == f"open\n{phase}\n".encode()
 
+    def check_context(self, phase, compact, tools, messages):
+        if compact and (phase != "compact" or self.summary or TRACE not in messages or HOLD not in messages):
+            raise ValueError("unexpected compaction input")
+        if tools and phase in ("B", "inspect", "release", "denyB", "denyAgain") and not compact:
+            if not self.summary or self.summary not in messages or TRACE in messages:
+                self.log("missing_handoff")
+                raise ValueError("missing handoff")
+
     def generate(self, data):
         phase = self.phase
         messages = "\n".join(str(m.get("content")) for m in data["messages"])
@@ -150,29 +172,33 @@ class Observer:
         if stream:
             data["stream_options"] = dict(include_usage=True)
         data["max_tokens"] = min(data.pop("max_completion_tokens", data.get("max_tokens") or MAX_OUTPUT), MAX_OUTPUT)
-        body = json.dumps(data).encode()
         if type(data["max_tokens"]) is not int or data["max_tokens"] <= 0:
             raise ValueError("invalid output reservation")
-        if data["model"] != MODEL or len(body) > 800_000 or any(s.encode() in body for s in (
-                self.secret, "/Users/", "/private/", "/var/folders/", "/tmp/", "Application Support/Alan", "inspect rollout /")):
+        if data["model"] != MODEL:
             raise ValueError("unsafe projection")
-        if compact and (phase != "compact" or self.summary or TRACE not in messages or HOLD not in messages):
-            raise ValueError("unexpected compaction input")
-        if tools and phase in ("B", "inspect", "release", "denyB", "denyAgain") and not compact:
-            if not self.summary or self.summary not in messages or TRACE in messages:
-                self.log("missing_handoff")
-                raise ValueError("missing handoff")
-        if (self.calls >= self.limits["calls"] or self.tokens + MAX_INPUT + MAX_OUTPUT > self.limits["tokens"]
-                or self.spend + cost(MAX_INPUT, MAX_OUTPUT) > self.limits["micro_usd"]):
+        data, redactions = project_request(data, self.secret, self.key)
+        if redactions:
+            self.log("redacted", fields=redactions)
+        body = json.dumps(data).encode()
+        if len(body) > 800_000:
+            raise ValueError("unsafe projection")
+        self.check_context(phase, compact, tools, messages)
+        # A lost reply may still be billed. Keep unknown calls reserved separately
+        # from measured usage, even when the client retries a transient failure.
+        reserved = self.unsettled + 1
+        if (self.calls >= self.limits["calls"]
+                or self.tokens + reserved * (MAX_INPUT + MAX_OUTPUT) > self.limits["tokens"]
+                or self.spend + reserved * cost(MAX_INPUT, MAX_OUTPUT) > self.limits["micro_usd"]):
             raise ValueError("insufficient reservation")
         left = self.remaining()
         self.calls += 1
+        self.unsettled += 1
         self.log("reserved", phase=phase, call=self.calls, compact=compact, tools=tools, digest=sha(body),
                  size=len(body), memory=memory_plan(data),
                  hold=HOLD in messages, trace=TRACE in messages,
                  raw_hold=any(HOLD in str(m.get("content")) for m in data["messages"] if m["role"] == "user"),
                  checkpoint=bool(self.summary and self.summary in messages))
-        raw = (chat(self.key, body, min(left, 100)) if self.key else
+        raw = (chat(self.key, body, min(left, RELAY_TIMEOUT)) if self.key else
                self.simulate(data, phase, compact))
         frames = ([json.loads(x[6:]) for x in raw.splitlines() if x.startswith(b"data: {")]
                   if stream else [json.loads(raw)])
@@ -185,13 +211,17 @@ class Observer:
             raise ValueError("usage mismatch")
         self.spend += cost(inputs, outputs)
         self.tokens += inputs + outputs
+        self.unsettled -= 1
         content = "".join(c.get("delta" if stream else "message", {}).get("content") or ""
                           for f in frames for c in f.get("choices", [])).strip()
         calls = [t["function"]["name"] for f in frames for c in f.get("choices", [])
                  for t in c.get("delta" if stream else "message", {}).get("tool_calls") or []
                  if t.get("function", {}).get("name")]
         self.log("settled", phase=phase, call=self.calls, inputs=inputs, outputs=outputs, micro_usd=cost(inputs, outputs),
-                 reply=sha(content.encode()), proposed=calls)
+                 reply=sha(content.encode()), proposed=calls, text=bool(content),
+                 finish=[c["finish_reason"] for f in frames for c in f.get("choices", []) if c.get("finish_reason")],
+                 cached=usage.get("prompt_cache_hit_tokens", (usage.get("prompt_tokens_details") or {}).get("cached_tokens")),
+                 model=MODEL)
         if tools and self.summary and self.summary in messages:
             self.post_compaction.add(phase)
         if compact:
@@ -204,12 +234,13 @@ class Observer:
 
 
 @contextlib.contextmanager
-def serve(obs):
+def serve(endpoint, *, route=None):
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
         def do_POST(self):
+            obs = endpoint
             if self.path != "/v1/chat/completions" or self.headers.get("Authorization") != "Bearer " + obs.secret:
                 return self.send_error(403)
             late = settled_memory = False
@@ -220,6 +251,9 @@ def serve(obs):
                 if not 0 < size <= 800_000:
                     raise ValueError("request size")
                 data = json.loads(self.rfile.read(size))
+                if route is not None:
+                    obs = route(data)
+                    obs.idle_since = None
                 raw, late = obs.generate(data)
                 settled_memory = memory_plan(data)
                 if late:
@@ -235,6 +269,10 @@ def serve(obs):
                 self.wfile.write(raw)
                 if late:
                     obs.log("late_sent")
+            except TransientUpstream as error:
+                obs.log("transient", status=error.status, call=obs.calls)
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    self.send_error(error.status)
             except (BrokenPipeError, ConnectionResetError):
                 if settled_memory:
                     # Only a fully metered best-effort response can outlive its consumer.
@@ -255,7 +293,8 @@ def serve(obs):
                 if late:
                     done.set()
 
-    with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+    server_type = http.server.ThreadingHTTPServer if route is not None else http.server.HTTPServer
+    with server_type(("127.0.0.1", 0), Handler) as server:
         worker = threading.Thread(target=server.serve_forever, args=(.05,), daemon=True)
         worker.start()
         try:

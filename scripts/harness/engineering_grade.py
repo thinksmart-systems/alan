@@ -106,14 +106,21 @@ assert "require_host_targets" in inspect.signature(fn).parameters
 
 def grade(task, candidate, *, smoke=False):
     """macOS only. Deny network, child processes and access to the host checkout."""
+    sha, path, *_ = TASKS[task]
+    files = {Path(path).name: candidate}
+    if task == "release" and not smoke:
+        files["hidden_release.py"] = git("show", sha + ":scripts/test_release_manifest.py")
+    checks = {"rpc": [RPC], "checkout": [CHECKOUT], "release": [RELEASE, CLI]}[task]
+    return sandbox_checks(files, [SMOKE[task]] if smoke else checks)
+
+
+def sandbox_checks(files, checks):
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp).resolve()
-        sha, path, *_ = TASKS[task]
-        (d / Path(path).name).write_text(candidate)
-        if task == "release" and not smoke:
-            (d / "hidden_release.py").write_text(
-                git("show", sha + ":scripts/test_release_manifest.py")
-            )
+        for name, content in files.items():
+            if not name or Path(name).name != name:
+                raise ValueError("invalid fixture filename")
+            (d / name).write_text(content)
         policy = f'''(version 1)
 (deny default)
 
@@ -124,9 +131,6 @@ def grade(task, candidate, *, smoke=False):
  (subpath "/opt/homebrew/opt") (subpath "/opt/homebrew/Frameworks") (literal "/dev/urandom"))
 (allow file-read* file-write* (subpath "{d}"))
 '''
-        checks = {"rpc": [RPC], "checkout": [CHECKOUT], "release": [RELEASE, CLI]}[task]
-        if smoke:
-            checks = [SMOKE[task]]
         outcomes = []
         for test in checks:
             code = (
