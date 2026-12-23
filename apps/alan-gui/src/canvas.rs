@@ -26,8 +26,7 @@ use crate::model::{
     compact_cost, compact_ms, compact_tokens, content_hash, is_passing_branch_check, plan_glyph,
 };
 use crate::state::{
-    Attention, ConfirmedSubmitTarget, DrawerTab, Instance, Link, SettingsTab, StageTab, Store,
-    preview,
+    Attention, ConfirmedSubmitTarget, Instance, Link, SettingsTab, StageTab, Store, preview,
 };
 use crate::{tactile, tape_view};
 
@@ -285,6 +284,14 @@ pub fn render(store: Store) -> View {
         .child(when(
             move || has_target() && store.stage_tab.get() == StageTab::Tape,
             move || tape_view::render(store),
+        ))
+        .child(when(
+            move || has_target() && store.stage_tab.get() == StageTab::Context,
+            move || crate::inspector::render_context(store),
+        ))
+        .child(when(
+            move || has_target() && store.stage_tab.get() == StageTab::Usage,
+            move || crate::inspector::render_usage(store),
         ))
         .child(when(show_dock, move || dock(store)))
 }
@@ -662,7 +669,7 @@ fn project_launchpad(store: Store) -> View {
                         move || unread_count() > 0,
                         move || {
                             button_sized("Open Inbox", Tone::Quiet, BtnSize::Xs, move || {
-                                store.open_drawer(DrawerTab::Mnt);
+                                store.open_stage_tab(StageTab::Context);
                             })
                         },
                     ))

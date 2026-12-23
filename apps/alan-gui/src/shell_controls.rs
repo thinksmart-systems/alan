@@ -450,17 +450,15 @@ pub(crate) fn shortcuts(store: Store) {
             store.open_settings();
         }
     });
-    on_key("mod+\\", move |_| store.toggle_drawer());
-    on_key("mod+i", move |_| store.toggle_drawer());
+    on_key("mod+\\", move |_| store.toggle_inspector_tab());
+    on_key("mod+i", move |_| store.toggle_inspector_tab());
     on_key("mod+d", move |_| store.show_diff());
     on_key("mod+t", move |_| {
-        store.reveal_bound_agent();
-        store.stage_tab.update(|tab| {
-            *tab = match tab {
-                state::StageTab::Tape => state::StageTab::Conversation,
-                state::StageTab::Conversation => state::StageTab::Tape,
-            }
-        });
+        let next = match store.stage_tab.get_untracked() {
+            state::StageTab::Tape => state::StageTab::Conversation,
+            _ => state::StageTab::Tape,
+        };
+        store.open_stage_tab(next);
     });
     on_key("mod+.", move |_| {
         if !store.stage_obscured() {

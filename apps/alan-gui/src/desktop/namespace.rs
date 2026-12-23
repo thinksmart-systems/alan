@@ -4,7 +4,7 @@ use crate::client::Session;
 use crate::components::*;
 use crate::host_runner::{LaunchMode, Posture};
 use crate::model::{FsEntry, FsPreview};
-use crate::state::{DrawerTab, Link, StageTab, Store, compact_path, preview};
+use crate::state::{Link, StageTab, Store, compact_path, preview};
 use crate::worker::Intent;
 use alan_agent_protocol::HistoryCoverage;
 use nsh_core::{element::input, prelude::*};
@@ -315,7 +315,7 @@ impl Store {
 
 fn inspect_agent(store: Store, key: String, path: String) -> View {
     let dest = Target::Agent(key.clone(), path.clone());
-    let enter = move |tab: StageTab, context: bool| {
+    let enter = move |tab: StageTab| {
         if store.live_agent(&key, &path).is_none() {
             store
                 .toast
@@ -328,9 +328,6 @@ fn inspect_agent(store: Store, key: String, path: String) -> View {
             .board
             .update(|b| id = b.open(Target::Agent(key.clone(), path.clone()), false));
         store.activate_tab(id, tab);
-        if context {
-            store.open_drawer(DrawerTab::Mnt);
-        }
     };
     let tape = enter.clone();
     let info = enter.clone();
@@ -355,7 +352,7 @@ fn inspect_agent(store: Store, key: String, path: String) -> View {
                         })),
                 )
                 .child(button("Open Agent chat  ↗", Tone::Primary, move || {
-                    enter(StageTab::Conversation, false)
+                    enter(StageTab::Conversation)
                 })),
         )
         .child(view().h(px(18.)))
@@ -365,7 +362,7 @@ fn inspect_agent(store: Store, key: String, path: String) -> View {
                 .cursor_pointer()
                 .py(px(12.))
                 .hover(|s| s.bg(ink::hover()))
-                .on_press(move || tape(StageTab::Tape, false))
+                .on_press(move || tape(StageTab::Tape))
                 .child(body("Tape").font_weight(FontWeight::SEMIBOLD))
                 .child(small("View events in this Agent"))
                 .child(view().flex_1())
@@ -377,7 +374,7 @@ fn inspect_agent(store: Store, key: String, path: String) -> View {
                 .cursor_pointer()
                 .py(px(12.))
                 .hover(|s| s.bg(ink::hover()))
-                .on_press(move || info(StageTab::Conversation, true))
+                .on_press(move || info(StageTab::Context))
                 .child(body("Context").font_weight(FontWeight::SEMIBOLD))
                 .child(small("Project access and process identity"))
                 .child(view().flex_1())

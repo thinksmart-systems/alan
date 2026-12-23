@@ -1,15 +1,14 @@
 use super::*;
 use crate::cli_bridge::{ProjectCountsDto, ProjectRecordDto};
 use crate::host_runner::Posture;
-use crate::state::{DrawerTab, SettingsTab, StageTab, ThemeMode};
+use crate::state::{SettingsTab, StageTab, ThemeMode};
 use nsh_core::prelude::{signal, view};
 use nsh_ui_sdk::nsh_ui_agent::{
     AgentSnapshotOptions, AgentStep, ObserveOptions, ObservedChange, REDACTED,
 };
 use nsh_ui_sdk::{
-    AgentCoreHarness, AgentTestHarness, DialogParts, DisclosureParts, InputParts, InputPartsConfig,
-    SelectParts, TabsParts, assert_off_page_auto_reveal, assert_parts_parity, use_input_parts,
-    use_part,
+    AgentCoreHarness, AgentTestHarness, DialogParts, InputParts, InputPartsConfig, SelectParts,
+    TabsParts, assert_off_page_auto_reveal, assert_parts_parity, use_input_parts, use_part,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -404,41 +403,6 @@ fn phase2_parts_parity_across_tabs_select_switch_input_and_status() {
         );
         assert!(!store.mount_picker_open.get_untracked());
 
-        store.close_drawer();
-        assert_parts_parity(
-            registry,
-            ids::INSPECTOR_OPEN,
-            "open",
-            || {
-                use_part::<DisclosureParts>(ids::INSPECTOR_OPEN)
-                    .expect("INSPECTOR_OPEN mounted")
-                    .open()
-                    .unwrap();
-            },
-            json!(true),
-            AgentStep::new(ids::INSPECTOR_OPEN, "setOpen").with_arg(json!(false)),
-            json!(false),
-        );
-        assert!(!store.drawer_open.get_untracked());
-
-        store.open_drawer(DrawerTab::Mnt);
-        assert_parts_parity(
-            registry,
-            ids::INSPECTOR_TAB,
-            "value",
-            || {
-                use_part::<TabsParts>(ids::INSPECTOR_TAB)
-                    .expect("INSPECTOR_TAB revealed")
-                    .select("usage")
-                    .unwrap();
-            },
-            json!("usage"),
-            AgentStep::new(ids::INSPECTOR_TAB, "setValue").with_arg(json!("context")),
-            json!("context"),
-        );
-        assert_eq!(store.drawer_tab.get_untracked(), DrawerTab::Mnt);
-        store.close_drawer();
-
         let snap_idle = registry.snapshot(&AgentSnapshotOptions {
             include_off_page: Some(true),
             limit: Some(0),
@@ -486,13 +450,15 @@ fn phase2_off_page_auto_reveal_opens_closed_dialogs_and_disclosures() {
         assert_eq!(store.mount_picker_query.get_untracked(), "/tmp");
         store.close_mount_picker();
 
-        assert!(!store.drawer_open.get_untracked());
-        assert_off_page_auto_reveal(registry, ids::INSPECTOR_TAB, "setValue", &[json!("usage")]);
-        assert!(store.drawer_open.get_untracked());
-        assert_eq!(store.drawer_tab.get_untracked(), DrawerTab::Usage);
-        store.close_drawer();
-
-        assert!(<DrawerTab as nsh_ui_sdk::AgentChoice>::from_wire("files").is_none());
+        assert!(<StageTab as nsh_ui_sdk::AgentChoice>::from_wire("files").is_none());
+        assert_eq!(
+            <StageTab as nsh_ui_sdk::AgentChoice>::from_wire("context"),
+            Some(StageTab::Context)
+        );
+        assert_eq!(
+            <StageTab as nsh_ui_sdk::AgentChoice>::from_wire("usage"),
+            Some(StageTab::Usage)
+        );
         assert!(!store.workstream_form_open.get_untracked());
         assert_off_page_auto_reveal(
             registry,

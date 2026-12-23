@@ -420,7 +420,6 @@ fn preview_is_single_line_and_bounded() {
 #[test]
 fn v03_workbench_defaults_match_spec() {
     assert_eq!(StageTab::default(), StageTab::Conversation);
-    assert_eq!(DrawerTab::default(), DrawerTab::Mnt);
     assert_eq!(ThemeMode::default(), ThemeMode::System);
     assert_eq!(SettingsTab::default(), SettingsTab::General);
     let dir = std::env::temp_dir();

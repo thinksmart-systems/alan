@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use nsh_ui_sdk::AgentChoice;
 
-use crate::state::{DrawerTab, StageTab, Store};
+use crate::state::{StageTab, Store};
 
 use super::{base_state, emit_change_if_diff, ids};
 
@@ -21,49 +21,6 @@ fn register_bridge_control(
     with_agent_scope(AgentScope::section(section), || {
         register_control_in(registry, descriptor)
     })
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "control registration takes explicit metadata"
-)]
-fn register_bool(
-    registry: &AgentRegistry,
-    id: &'static str,
-    label: &'static str,
-    section: &'static str,
-    component: &'static str,
-    state_key: &'static str,
-    action: &'static str,
-    reveals: bool,
-    get: impl Fn() -> bool + Send + Sync + 'static,
-    set: impl Fn(bool) + Send + Sync + 'static,
-) {
-    let get = Arc::new(get);
-    let get_state = Arc::clone(&get);
-    let mut desc = ComponentDescriptor::new(component)
-        .id(id)
-        .label(label)
-        .auto_observe(true)
-        .controlled_keys([state_key])
-        .state_fn(move || {
-            let mut map = base_state(id);
-            map.insert(state_key.to_string(), Value::Bool(get_state()));
-            map
-        })
-        .action_with_context(action, move |ctx, args| {
-            let Some(next) = args.first().and_then(Value::as_bool) else {
-                return ActionOutcome::Error("expected boolean".to_string());
-            };
-            let prev = get();
-            set(next);
-            emit_change_if_diff(ctx, state_key, Value::Bool(prev), Value::Bool(next));
-            ActionOutcome::Ok
-        });
-    if reveals {
-        desc = desc.reveals(true);
-    }
-    register_bridge_control(registry, section, desc);
 }
 
 #[allow(
@@ -155,48 +112,7 @@ pub(super) fn register_viewport_presentation_controls(registry: &AgentRegistry, 
         move |raw| {
             let next =
                 StageTab::from_wire(raw).ok_or_else(|| format!("unknown stage tab `{raw}`"))?;
-            store.reveal_bound_agent();
-            store.stage_tab.set(next);
-            Ok(next.to_wire())
-        },
-    );
-
-    register_bool(
-        registry,
-        ids::VIEWPORT_INSPECTOR_OPEN,
-        "Viewport Inspector Open",
-        "Viewport",
-        "disclosure",
-        "open",
-        "setOpen",
-        true,
-        move || untracked(|| store.drawer_open.try_get()).unwrap_or(false),
-        move |open| {
-            if open {
-                store.open_drawer(store.drawer_tab.get_untracked());
-            } else {
-                store.close_drawer();
-            }
-        },
-    );
-
-    register_choice(
-        registry,
-        ids::VIEWPORT_INSPECTOR_TAB,
-        "Viewport Inspector Tab",
-        "Viewport",
-        "tabs",
-        true,
-        DrawerTab::agent_items(),
-        move || {
-            untracked(|| store.drawer_tab.try_get())
-                .unwrap_or_default()
-                .to_wire()
-        },
-        move |raw| {
-            let next = DrawerTab::from_wire(raw)
-                .ok_or_else(|| format!("unknown inspector tab `{raw}`"))?;
-            store.open_drawer(next);
+            store.open_stage_tab(next);
             Ok(next.to_wire())
         },
     );

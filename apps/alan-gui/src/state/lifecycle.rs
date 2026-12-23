@@ -701,40 +701,22 @@ impl Store {
         }
     }
 
-    pub fn open_drawer(&self, tab: DrawerTab) {
-        self.drawer_tab.set(tab);
-        self.drawer_open.set(true);
-        match tab {
-            DrawerTab::Mnt => {
-                if let Some(p) = self.focused_project() {
-                    self.refresh_project_inbox(p.canonical_root_path);
-                }
-            }
-            DrawerTab::Usage => {}
+    pub fn open_stage_tab(&self, tab: StageTab) {
+        self.reveal_bound_agent();
+        self.stage_tab.set(tab);
+        if tab == StageTab::Context
+            && let Some(p) = self.focused_project()
+        {
+            self.refresh_project_inbox(p.canonical_root_path);
         }
     }
 
-    pub fn toggle_drawer(&self) {
-        let next = !self.drawer_open.get_untracked();
-        if next {
-            let tab = self.drawer_tab.get_untracked();
-            self.open_drawer(tab);
-        } else {
-            self.drawer_open.set(false);
-        }
-    }
-
-    pub fn close_drawer(&self) {
-        self.drawer_open.set(false);
-    }
-
-    pub fn toggle_drawer_pin(&self) {
-        let next = !self.drawer_pinned.get_untracked();
-        self.drawer_pinned.set(next);
-        if next && !self.drawer_open.get_untracked() {
-            let tab = self.drawer_tab.get_untracked();
-            self.open_drawer(tab);
-        }
+    pub fn toggle_inspector_tab(&self) {
+        let next = match self.stage_tab.get_untracked() {
+            StageTab::Context | StageTab::Usage => StageTab::Conversation,
+            StageTab::Conversation | StageTab::Tape => StageTab::Context,
+        };
+        self.open_stage_tab(next);
     }
 
     pub fn set_open_prompt(&self, prompt: Option<(PathBuf, LaunchMode, Posture)>) {
