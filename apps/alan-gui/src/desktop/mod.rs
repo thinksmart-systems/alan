@@ -45,10 +45,6 @@ pub(crate) struct Desktop {
 }
 
 impl Desktop {
-    pub(crate) fn active_id(&self) -> Option<Id> {
-        self.board.with(|b| b.active)
-    }
-
     fn measure_tag(self, id: Id, side: usize, width: f32) {
         let width = width.ceil();
         if width > 0.

@@ -15,7 +15,7 @@ mod picker;
 mod pools;
 
 use alan_agent_protocol::UiProfileModelCatalog;
-pub(crate) use picker::chooser;
+use picker::chooser;
 use serde_json::Value;
 
 fn load_catalog(id: String, catalogs: Signal<Vec<UiProfileModelCatalog>>, status: Signal<String>) {
@@ -146,8 +146,7 @@ fn account_name(id: &str) -> String {
 }
 
 fn eligible(account: &Value, role: &str) -> bool {
-    account["credential"] != "unset"
-        && (account["provider"] != "typesafe" || matches!(role, "system1" | "member"))
+    account["credential"] != "unset" && (account["provider"] != "typesafe" || role == "system1")
 }
 
 fn use_for(store: Store, r: &RoutingOverview, choice: Selection) -> View {
@@ -434,11 +433,9 @@ fn models(store: Store) -> View {
             .child(view().flex_1())
             .child(value)
             .child(dropdown_chevron(true));
-        page =
-            page.child(hairline())
-                .child(chooser(store, role, selected, trigger, move |choice| {
-                    save_role(store, role, choice)
-                }));
+        page = page
+            .child(hairline())
+            .child(chooser(store, role, selected, trigger));
     }
     page.child(hairline())
 }

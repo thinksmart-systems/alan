@@ -1,4 +1,4 @@
-//! A single target list for the composer, role bindings and pool membership.
+//! Choose the model or pool for a saved role.
 use super::*;
 
 use nsh_core::element::input;
@@ -21,16 +21,14 @@ fn targets(
         ids.push(id);
         entries.extend(account_models(r, account, catalogs));
     }
-    if role != "member" {
-        for pool in &r.pools {
-            if pool_available(pool, &ids)
-                && let Some(id) = pool["id"].as_str()
-            {
-                entries.push(Selection {
-                    target: format!("pools/{id}"),
-                    effort: None,
-                })
-            }
+    for pool in &r.pools {
+        if pool_available(pool, &ids)
+            && let Some(id) = pool["id"].as_str()
+        {
+            entries.push(Selection {
+                target: format!("pools/{id}"),
+                effort: None,
+            })
         }
     }
     let query = query.trim().to_lowercase();
@@ -56,27 +54,23 @@ fn targets(
     entries
 }
 
-pub(crate) fn chooser(
+pub(super) fn chooser(
     store: Store,
     role: &'static str,
     current: impl Fn() -> Option<Selection> + Copy + 'static,
     trigger: View,
-    apply: impl Fn(Selection) + Copy + 'static,
 ) -> View {
     let anchor = element_ref();
     let opened = signal(false);
-    let chat = role == "chat";
-    let owner = signal(None);
     let close = move || opened.set(false);
     let trigger = trigger.element_ref(&anchor).on_press(move || {
-        owner.set(store.desktop.active_id());
         opened.set(true);
         if store.routing.with_untracked(Option::is_none) {
             store.refresh_routing()
         }
     });
     view().min_w(px(0.)).child(trigger).child(when(
-        move || opened.get() && (!chat || owner.get() == store.desktop.active_id()),
+        move || opened.get(),
         move || {
             let selected = signal(None::<Selection>);
             let catalogs = signal(Vec::<UiProfileModelCatalog>::new());
@@ -86,8 +80,6 @@ pub(crate) fn chooser(
             let status = signal(String::new());
             let manual = signal(None::<String>);
             let scope = match role {
-                "chat" => "This chat only",
-                "member" => "Add to pool",
                 "system1" => "System 1 · Quick checks",
                 "system2" => "System 2 · Second opinion",
                 _ => "Default · New conversations",
@@ -110,11 +102,6 @@ pub(crate) fn chooser(
                         .child(glyph("M5 5l14 14M19 5 5 19")),
                 );
             let choose = move |mut choice: Selection| {
-                if role == "member" {
-                    apply(choice);
-                    close();
-                    return;
-                }
                 choice.effort = checked
                     .get_untracked()
                     .filter(|s| s.target == choice.target)
@@ -190,27 +177,21 @@ pub(crate) fn chooser(
                                 .into_iter()
                                 .find(|p| p["id"] == choice.target.trim_start_matches("pools/"))
                         }) {
-                            panel = panel
-                                .child(scroll().max_h(px(160.)).child(pools::routes(&p, None)));
+                            panel = panel.child(scroll().max_h(px(160.)).child(pools::routes(&p)));
                         }
                         let action = match role {
-                            "chat" => "Use in this chat",
                             "system1" => "Set System 1",
                             "system2" => "Set System 2",
                             _ => "Set default",
                         };
                         return panel
-                            .child(small(if chat {
-                                "From the next message. Your defaults stay the same."
-                            } else {
-                                "Open conversations keep their settings."
-                            }))
+                            .child(small("Open conversations keep their settings."))
                             .child(
                                 row()
                                     .child(button("Back", Tone::Quiet, move || selected.set(None)))
                                     .child(view().flex_1())
                                     .child(button(action, Tone::Primary, move || {
-                                        apply(choice.clone());
+                                        save_role(store, role, choice.clone());
                                         close()
                                     })),
                             );
@@ -250,11 +231,7 @@ pub(crate) fn chooser(
                         .min_w(px(0.))
                         .auto_focus(true)
                         .value(move || query.get())
-                        .placeholder(if role == "member" {
-                            "Find a model or account…"
-                        } else {
-                            "Find a pool, model or account…"
-                        })
+                        .placeholder("Find a pool, model or account…")
                         .text_size(px(13.))
                         .text_color(ink::text)
                         .placeholder_color(ink::muted())
@@ -349,7 +326,7 @@ pub(crate) fn chooser(
                             item = item.child(mark);
                             list = list.child(item)
                         }
-                        if r.accounts.iter().any(|a| eligible(a, "chat")) {
+                        if r.accounts.iter().any(|a| eligible(a, "default")) {
                             list = list
                                 .child(hairline())
                                 .child(group_label("More models").mx(px(9.)).my(px(5.)));
@@ -408,11 +385,7 @@ pub(crate) fn chooser(
                 }));
             nsh_core::element::overlay()
                 .anchor(&anchor)
-                .placement(if chat {
-                    nsh_core::overlay::Placement::Top
-                } else {
-                    nsh_core::overlay::Placement::Bottom
-                })
+                .placement(nsh_core::overlay::Placement::Bottom)
                 .align(nsh_core::overlay::Align::End)
                 .offset(px(5.))
                 .margin(px(8.))
@@ -424,7 +397,7 @@ pub(crate) fn chooser(
 }
 
 #[test]
-fn one_catalog_keeps_decision_accounts_out_of_chat_and_pools_out_of_members() {
+fn saved_roles_filter_decision_models_and_find_pool_targets() {
     use serde_json::json;
     let r = RoutingOverview {
         accounts: vec![
@@ -441,12 +414,11 @@ fn one_catalog_keeps_decision_accounts_out_of_chat_and_pools_out_of_members() {
     assert_eq!(choice.role_path(), r.roles[0]["target"]);
     assert_eq!(choice.labels(), ("GPT-6.3 Astra".into(), "ChatGPT".into()));
     assert_eq!(choice.effort.unwrap().as_str(), "high");
-    assert_eq!(targets(&r, "chat", &[], "").len(), 1);
+    assert_eq!(targets(&r, "default", &[], "").len(), 1);
     assert_eq!(
         targets(&r, "system2", &[], "chatgpt astra")[0].target,
         choice.target
     );
-    assert_eq!(targets(&r, "member", &[], "").len(), 2);
     assert_eq!(
         targets(&r, "system1", &[], "checks")[0].target,
         "pools/checks"
