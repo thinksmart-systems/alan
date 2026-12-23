@@ -113,6 +113,12 @@ async fn oversized_diagnostic_does_not_erase_a_hold_from_the_next_request() {
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
         let next = &requests[1];
+        assert!(
+            next.messages
+                .iter()
+                .any(|m| m.role != alan_llm::MessageRole::User
+                    && m.content.contains("After compaction, reconcile"))
+        );
         let history = next
             .messages
             .iter()

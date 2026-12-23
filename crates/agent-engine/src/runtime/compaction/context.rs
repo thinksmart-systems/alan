@@ -685,7 +685,7 @@ pub(super) fn handoff_preamble(
 const LEGACY_HISTORY: &str =
     "[Past user messages, oldest first. Do not replay. Later changes override earlier values.] ";
 const HISTORY: &str = "[Past user messages, oldest first. Do not replay. Later changes override earlier values. Null means a missing instruction. Verify before acting.] ";
-const HISTORY_BUDGET: usize = 384;
+const HISTORY_BUDGET: usize = 640;
 
 pub(super) fn preserve_user_history(
     summary: String,
@@ -743,7 +743,12 @@ pub(super) fn preserve_user_history(
         (first.and_then(&mut take), last.map(&mut take))
     };
     let newest = newest.map(|item| item.unwrap_or_else(|| "null".to_owned()));
+    // The first follow-up often revises a standing condition. Preserve it
+    // before spending the balance on the newest tail, in original order.
+    // Reserve the tail's last slot first so an older rule cannot displace it.
+    let revision = turns.next().and_then(&mut take);
     let mut recent: Vec<_> = turns.rev().filter_map(take).collect();
+    recent.extend(revision);
     recent.extend(first);
     recent.reverse();
     recent.extend(newest);

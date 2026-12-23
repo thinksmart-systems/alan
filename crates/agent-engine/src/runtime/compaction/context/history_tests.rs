@@ -97,3 +97,35 @@ fn earlier_corrections_and_later_approval_survive_repeated_large_inputs() {
         assert!(crate::tape::estimate_text_tokens(line) <= HISTORY_BUDGET);
     }
 }
+
+#[test]
+fn retain_early_revision_and_newest_hold_through_thirteen_checkpoints() {
+    let mut previous = String::new();
+    let rule = "Use the shipping address from the order, never the billing address.";
+    let change = "Correction: keep the original address until written confirmation.";
+    for i in 0..13 {
+        let mut messages = Vec::new();
+        if i == 0 {
+            messages.push(Message::user(rule));
+            messages.push(Message::user(change));
+        }
+        messages.push(Message::user(format!(
+            "Inspect invoice {i}: {}",
+            "line item ".repeat(40)
+        )));
+        messages.push(Message::user(format!("Do not send invoice {i}.")));
+        messages.push(Message::tool_text("lookup", "tool data ".repeat(700)));
+        previous = preserve_user_history(
+            "Original address.".into(),
+            Some(&previous),
+            &messages,
+            false,
+        );
+        let line = previous.lines().next().unwrap();
+        assert!(line.contains(rule));
+        assert!(line.contains(change), "lost revision at {i}");
+        assert!(line.contains(&format!("Do not send invoice {i}.")));
+        assert!(!line.contains("tool data"));
+        assert!(crate::tape::estimate_text_tokens(line) <= HISTORY_BUDGET);
+    }
+}
