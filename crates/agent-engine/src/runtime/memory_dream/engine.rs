@@ -226,14 +226,16 @@ where
         budget.max_total_input_chars,
         budget.max_llm_calls,
     );
+    let budget_halted = || DreamRunOutcome {
+        budget_halted: true,
+        ..Default::default()
+    };
     if rollouts.is_empty() && pending_inbox.is_empty() {
-        return Ok(DreamRunOutcome {
-            budget_halted: true,
-            ..Default::default()
-        });
+        return Ok(budget_halted());
     }
 
     let existing_snapshot = render_existing_memory_snapshot(memory_dir, initial_state_digest);
+    let disk_pending = super::load_reflection_proposals(memory_dir).unwrap_or_default();
     let mut llm_calls = 0usize;
     let mut patches = Vec::new();
 
@@ -241,12 +243,10 @@ where
     for rollout in &rollouts {
         ensure_not_cancelled(cancel)?;
         if llm_calls + 1 >= budget.max_llm_calls {
-            return Ok(DreamRunOutcome {
-                budget_halted: true,
-                ..Default::default()
-            });
+            return Ok(budget_halted());
         }
-        let user_msg = build_analyze_rollout_prompt(rollout, &existing_snapshot.rendered);
+        let pending = super::render_pending_reflection_keys_section(&disk_pending, &patches);
+        let user_msg = build_analyze_rollout_prompt(rollout, &existing_snapshot.rendered, &pending);
         llm_calls += 1;
         let raw = invoke_llm(
             MEMORY_DREAM_ANALYZE_PROMPT.to_string(),
@@ -263,12 +263,11 @@ where
     if !pending_inbox.is_empty() {
         ensure_not_cancelled(cancel)?;
         if llm_calls + 1 >= budget.max_llm_calls {
-            return Ok(DreamRunOutcome {
-                budget_halted: true,
-                ..Default::default()
-            });
+            return Ok(budget_halted());
         }
-        let user_msg = build_analyze_inbox_prompt(&pending_inbox, &existing_snapshot.rendered);
+        let pending = super::render_pending_reflection_keys_section(&disk_pending, &patches);
+        let user_msg =
+            build_analyze_inbox_prompt(&pending_inbox, &existing_snapshot.rendered, &pending);
         llm_calls += 1;
         let raw = invoke_llm(
             MEMORY_DREAM_ANALYZE_PROMPT.to_string(),
@@ -283,10 +282,7 @@ where
 
     ensure_not_cancelled(cancel)?;
     if llm_calls >= budget.max_llm_calls {
-        return Ok(DreamRunOutcome {
-            budget_halted: true,
-            ..Default::default()
-        });
+        return Ok(budget_halted());
     }
 
     // Phase 2: Single-writer Organize.
@@ -530,21 +526,25 @@ fn count_candidate_rollout_files(
     count
 }
 
-fn build_analyze_rollout_prompt(rollout: &ExportedRollout, existing: &str) -> String {
+fn build_analyze_rollout_prompt(
+    rollout: &ExportedRollout,
+    existing: &str,
+    pending: &str,
+) -> String {
     format!(
-        "<existing_memory>\n{existing}\n</existing_memory>\n\n<rollout id=\"{}\">\n{}\n</rollout>",
+        "<existing_memory>\n{existing}\n</existing_memory>{pending}\n\n<rollout id=\"{}\">\n{}\n</rollout>",
         rollout.rollout_id, rollout.rendered_text
     )
 }
 
-fn build_analyze_inbox_prompt(items: &[PendingInboxItem], existing: &str) -> String {
+fn build_analyze_inbox_prompt(items: &[PendingInboxItem], existing: &str, pending: &str) -> String {
     let rendered = items
         .iter()
         .map(|i| format!("=== {} ===\n{}", i.relative_path, i.content))
         .collect::<Vec<_>>()
         .join("\n\n");
     format!(
-        "<existing_memory>\n{existing}\n</existing_memory>\n\n<pending_inbox>\n{rendered}\n</pending_inbox>"
+        "<existing_memory>\n{existing}\n</existing_memory>{pending}\n\n<pending_inbox>\n{rendered}\n</pending_inbox>"
     )
 }
 
