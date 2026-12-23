@@ -1,9 +1,14 @@
 //! Thin `nsh` (`nsh-core` / `nsh-ui-sdk`) mobile HITE view layer for `apps/alan-ios`.
 //!
-//! Renders the three focused mobile screens:
-//! 1. **Yield Triage Cards** (evidence/diff preview + FaceID-gated Approve / Reject)
-//! 2. **Active Workstreams** (live progress, Guidance input, Interrupt / Takeover)
-//! 3. **Quick Capture** (voice dictation + text composer + Personal/Workstream target selector)
+//! Follows Apple Human Interface Guidelines (iOS):
+//! - Respects device Safe Area Insets (Dynamic Island / status bar at top, Home Indicator at bottom).
+//! - Enforces >= 44×44pt minimum touch targets and >= 8pt spacing on every interactive control.
+//! - Anchors primary navigation (`Yields`, `Workstreams`, `Capture`) in an iOS thumb-zone
+//!   bottom tab bar (>= 49pt tall) above the bottom safe area inset.
+//! - Renders the three focused mobile screens inside a scrollable body:
+//!   1. **Yield Triage Cards** (evidence/diff preview + FaceID-gated Approve / Reject)
+//!   2. **Active Workstreams** (live progress, Guidance input, Interrupt / Takeover)
+//!   3. **Quick Capture** (voice dictation + text composer + Personal/Workstream target selector)
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -13,7 +18,71 @@ use nsh_core::prelude::*;
 
 use crate::ap_model::{CaptureTarget, MobileSnapshot, WorkstreamSummary, YieldCard};
 use crate::controller::{MobileTab, UiAction};
+use crate::ota_update::UpdateStatus;
 use crate::remote_client::TransportState;
+
+/// Apple HIG minimum touch target dimension (44×44pt).
+pub const HIG_MIN_TAP_TARGET_PT: f32 = 44.0;
+
+/// Minimum spacing between adjacent interactive controls (pt).
+pub const HIG_CONTROL_GAP_PT: f32 = 8.0;
+
+/// Standard iOS horizontal content margin (pt).
+pub const HIG_HORIZONTAL_MARGIN_PT: f32 = 16.0;
+
+/// Standard iOS bottom tab bar interactive height above the bottom safe area (>= 49pt).
+pub const HIG_TAB_BAR_HEIGHT_PT: f32 = 52.0;
+
+/// Fallback top safe area inset on iOS (Dynamic Island / status bar) before UIKit delivers insets.
+pub const HIG_IOS_FALLBACK_TOP_INSET_PT: f32 = 62.0;
+
+/// Fallback bottom safe area inset on iOS (Home Indicator) before UIKit delivers insets.
+pub const HIG_IOS_FALLBACK_BOTTOM_INSET_PT: f32 = 34.0;
+
+/// Resolved safe-area insets in logical points applied around the root iOS shell.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SafeAreaInsets {
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub left: f32,
+}
+
+/// Resolve effective safe-area insets from `nsh`'s reported [`EdgeInsets`].
+///
+/// On iOS (`is_ios == true`), uses UIKit's real insets when non-zero and falls back to
+/// modern iPhone Dynamic Island / Home Indicator insets (`62pt` top, `34pt` bottom)
+/// so interactive controls are never rendered underneath system chrome on first frame.
+/// On non-iOS platforms (macOS preview / headless tests), preserves reported insets.
+pub fn effective_safe_area_insets(reported: EdgeInsets, is_ios: bool) -> SafeAreaInsets {
+    let top = reported.top.0.max(0.0);
+    let right = reported.right.0.max(0.0);
+    let bottom = reported.bottom.0.max(0.0);
+    let left = reported.left.0.max(0.0);
+    if is_ios {
+        SafeAreaInsets {
+            top: if top > 0.0 {
+                top
+            } else {
+                HIG_IOS_FALLBACK_TOP_INSET_PT
+            },
+            right,
+            bottom: if bottom > 0.0 {
+                bottom
+            } else {
+                HIG_IOS_FALLBACK_BOTTOM_INSET_PT
+            },
+            left,
+        }
+    } else {
+        SafeAreaInsets {
+            top,
+            right,
+            bottom,
+            left,
+        }
+    }
+}
 
 /// Callback invoked by thin NSH views whenever the user triggers an interactive mobile action.
 pub type ActionCallback = Arc<dyn Fn(UiAction) + Send + Sync>;
@@ -32,6 +101,7 @@ pub struct MobileUiState {
     pub capture_draft: String,
     pub selected_capture_agent: Option<String>,
     pub status_banner: Option<String>,
+    pub update_status: UpdateStatus,
 }
 
 fn hstack() -> View {
@@ -42,8 +112,33 @@ fn vstack() -> View {
     view().flex().flex_col()
 }
 
-/// Top connection and lease status bar showing truthful host reachability and Pair/Refresh control.
-pub fn status_header(state: &MobileUiState, on_action: &ActionCallback) -> View {
+/// HIG-compliant interactive button guaranteed to satisfy Apple's 44×44pt minimum hit target.
+fn hig_button(
+    label: impl Into<SharedString>,
+    bg_color: Rgba,
+    text_color: Rgba,
+    on_press: impl Fn() + 'static,
+) -> View {
+    hstack()
+        .min_w(px(HIG_MIN_TAP_TARGET_PT))
+        .min_h(px(HIG_MIN_TAP_TARGET_PT))
+        .px(px(16.0))
+        .py(px(10.0))
+        .justify_center()
+        .rounded(px(10.0))
+        .bg(bg_color)
+        .cursor_pointer()
+        .on_press(on_press)
+        .child(text(label.into()).text_color(text_color))
+}
+
+/// Top connection and lease status bar showing truthful host reachability, Pair/Refresh,
+/// and in-app OTA update check / install controls below the top safe area inset.
+pub fn status_header(
+    state: &MobileUiState,
+    insets: SafeAreaInsets,
+    on_action: &ActionCallback,
+) -> View {
     let transport_badge = match &state.transport_state {
         TransportState::Connected { transport_path } => format!("Live ({transport_path})"),
         TransportState::Connecting => "Connecting…".to_string(),
@@ -63,33 +158,62 @@ pub fn status_header(state: &MobileUiState, on_action: &ActionCallback) -> View 
     };
     let action_cb = Arc::clone(on_action);
 
+    let update_button = match &state.update_status {
+        UpdateStatus::Available { latest_version, .. } => {
+            let install_cb = Arc::clone(on_action);
+            hig_button(
+                format!("Install v{latest_version}"),
+                rgb(0x15803D),
+                rgb(0xFFFFFF),
+                move || install_cb(UiAction::InstallUpdate),
+            )
+        }
+        UpdateStatus::Checking => {
+            let noop_cb = Arc::clone(on_action);
+            hig_button("Checking…", rgb(0x1E293B), rgb(0x94A3B8), move || {
+                let _ = &noop_cb;
+            })
+        }
+        UpdateStatus::Idle | UpdateStatus::UpToDate { .. } | UpdateStatus::Error(_) => {
+            let check_cb = Arc::clone(on_action);
+            hig_button("Check Update", rgb(0x1E293B), rgb(0xE2E8F0), move || {
+                check_cb(UiAction::CheckForUpdate);
+            })
+        }
+    };
+
     let mut header = vstack()
         .w_full()
-        .gap(px(6.0))
-        .px(px(16.0))
-        .py(px(12.0))
+        .gap(px(10.0))
+        .pt(px(insets.top + 8.0))
+        .pb(px(12.0))
+        .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
+        .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT))
         .bg(rgb(0x14161A))
+        .border_b_1()
+        .border_color(rgb(0x272B33))
         .child(
             hstack()
                 .w_full()
                 .justify_between()
+                .gap(px(HIG_CONTROL_GAP_PT))
                 .child(text(host_title).text_color(rgb(0xF5F7FA)))
-                .child(
-                    hstack()
-                        .gap(px(10.0))
-                        .child(text(transport_badge).text_color(rgb(0x8FA3BF)))
-                        .child(
-                            hstack()
-                                .px(px(10.0))
-                                .py(px(4.0))
-                                .rounded(px(6.0))
-                                .bg(rgb(0x1E293B))
-                                .cursor_pointer()
-                                .on_press(move || action_cb(primary_action.clone()))
-                                .child(text(primary_label).text_color(rgb(0xE2E8F0))),
-                        ),
-                ),
+                .child(text(transport_badge).text_color(rgb(0x8FA3BF))),
+        )
+        .child(
+            hstack()
+                .w_full()
+                .flex_wrap()
+                .gap(px(HIG_CONTROL_GAP_PT))
+                .child(hig_button(
+                    primary_label,
+                    rgb(0x1E293B),
+                    rgb(0xE2E8F0),
+                    move || action_cb(primary_action.clone()),
+                ))
+                .child(update_button),
         );
+
     if state.host_label.is_empty() {
         let token_cb = Arc::clone(on_action);
         let connect_cb = Arc::clone(on_action);
@@ -97,7 +221,7 @@ pub fn status_header(state: &MobileUiState, on_action: &ActionCallback) -> View 
         header = header.child(
             hstack()
                 .w_full()
-                .gap(px(8.0))
+                .gap(px(HIG_CONTROL_GAP_PT))
                 .child(
                     input()
                         .placeholder("Paste alan-pair-v1:... token…")
@@ -106,25 +230,21 @@ pub fn status_header(state: &MobileUiState, on_action: &ActionCallback) -> View 
                             token_cb(UiAction::UpdatePairingTokenDraft(next.to_owned()));
                         })
                         .flex_1()
-                        .h(px(34.0))
-                        .px(px(10.0))
+                        .h(px(HIG_MIN_TAP_TARGET_PT))
+                        .px(px(12.0))
                         .bg(rgb(0x0F1217))
                         .border_1()
                         .border_color(rgb(0x272B33))
-                        .rounded(px(8.0)),
+                        .rounded(px(10.0)),
                 )
-                .child(
-                    hstack()
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(0x2563EB))
-                        .cursor_pointer()
-                        .on_press(move || {
-                            connect_cb(UiAction::PairWithToken(current_token.clone()));
-                        })
-                        .child(text("Connect").text_color(rgb(0xFFFFFF))),
-                ),
+                .child(hig_button(
+                    "Connect",
+                    rgb(0x2563EB),
+                    rgb(0xFFFFFF),
+                    move || {
+                        connect_cb(UiAction::PairWithToken(current_token.clone()));
+                    },
+                )),
         );
     }
     if let Some(banner) = &state.status_banner {
@@ -139,9 +259,15 @@ pub fn yields_view(
     yields: &[YieldCard],
     focused_yield_id: Option<&str>,
     yield_drafts: &BTreeMap<(String, String), String>,
+    insets: SafeAreaInsets,
     on_action: &ActionCallback,
 ) -> View {
-    let mut list = vstack().w_full().gap(px(12.0)).p(px(16.0));
+    let mut list = vstack()
+        .w_full()
+        .gap(px(12.0))
+        .py(px(16.0))
+        .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
+        .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT));
     if yields.is_empty() {
         return list.child(
             text("No pending Yields. Your Workstreams are clear.").text_color(rgb(0x94A3B8)),
@@ -158,7 +284,7 @@ pub fn yields_view(
         };
         let mut container = vstack()
             .w_full()
-            .gap(px(8.0))
+            .gap(px(10.0))
             .p(px(14.0))
             .bg(rgb(0x1B1F27))
             .border_1()
@@ -168,6 +294,7 @@ pub fn yields_view(
                 hstack()
                     .w_full()
                     .justify_between()
+                    .gap(px(HIG_CONTROL_GAP_PT))
                     .child(text(card.title.clone()).text_color(rgb(0xF8FAFC)))
                     .child(
                         text(if card.requires_biometric {
@@ -194,32 +321,24 @@ pub fn yields_view(
         }
         let quick_answers = card.quick_answers();
         if !quick_answers.is_empty() {
-            let mut actions = hstack().gap(px(8.0));
+            let mut actions = hstack().w_full().flex_wrap().gap(px(HIG_CONTROL_GAP_PT));
             for choice in quick_answers {
                 let cb = Arc::clone(on_action);
                 let agent_path = card.agent_path.clone();
                 let request_id = card.id.clone();
                 let answer = choice.clone();
-                actions = actions.child(
-                    hstack()
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .rounded(px(8.0))
-                        .bg(if YieldCard::is_reject_choice(&choice) {
-                            rgb(0x3F1D24)
-                        } else {
-                            rgb(0x1D4ED8)
-                        })
-                        .cursor_pointer()
-                        .on_press(move || {
-                            cb(UiAction::ResolveYield {
-                                agent_path: agent_path.clone(),
-                                request_id: request_id.clone(),
-                                answer: answer.clone(),
-                            });
-                        })
-                        .child(text(choice).text_color(rgb(0xFFFFFF))),
-                );
+                let bg = if YieldCard::is_reject_choice(&choice) {
+                    rgb(0x3F1D24)
+                } else {
+                    rgb(0x1D4ED8)
+                };
+                actions = actions.child(hig_button(choice, bg, rgb(0xFFFFFF), move || {
+                    cb(UiAction::ResolveYield {
+                        agent_path: agent_path.clone(),
+                        request_id: request_id.clone(),
+                        answer: answer.clone(),
+                    });
+                }));
             }
             container = container.child(actions);
         }
@@ -241,7 +360,7 @@ pub fn yields_view(
             container = container.child(
                 hstack()
                     .w_full()
-                    .gap(px(8.0))
+                    .gap(px(HIG_CONTROL_GAP_PT))
                     .child(
                         input()
                             .placeholder("Type your answer…")
@@ -254,29 +373,25 @@ pub fn yields_view(
                                 });
                             })
                             .flex_1()
-                            .h(px(36.0))
-                            .px(px(10.0))
+                            .h(px(HIG_MIN_TAP_TARGET_PT))
+                            .px(px(12.0))
                             .bg(rgb(0x0F1217))
                             .border_1()
                             .border_color(rgb(0x272B33))
-                            .rounded(px(8.0)),
+                            .rounded(px(10.0)),
                     )
-                    .child(
-                        hstack()
-                            .px(px(12.0))
-                            .py(px(8.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(0x2563EB))
-                            .cursor_pointer()
-                            .on_press(move || {
-                                submit_cb(UiAction::ResolveYield {
-                                    agent_path: submit_agent.clone(),
-                                    request_id: submit_req_id.clone(),
-                                    answer: submit_answer.clone(),
-                                });
-                            })
-                            .child(text("Submit").text_color(rgb(0xFFFFFF))),
-                    ),
+                    .child(hig_button(
+                        "Submit",
+                        rgb(0x2563EB),
+                        rgb(0xFFFFFF),
+                        move || {
+                            submit_cb(UiAction::ResolveYield {
+                                agent_path: submit_agent.clone(),
+                                request_id: submit_req_id.clone(),
+                                answer: submit_answer.clone(),
+                            });
+                        },
+                    )),
             );
         }
         list = list.child(container);
@@ -288,9 +403,15 @@ pub fn yields_view(
 pub fn workstreams_view(
     workstreams: &[WorkstreamSummary],
     guidance_drafts: &BTreeMap<String, String>,
+    insets: SafeAreaInsets,
     on_action: &ActionCallback,
 ) -> View {
-    let mut list = vstack().w_full().gap(px(12.0)).p(px(16.0));
+    let mut list = vstack()
+        .w_full()
+        .gap(px(12.0))
+        .py(px(16.0))
+        .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
+        .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT));
     if workstreams.is_empty() {
         return list
             .child(text("No active Workstreams on the paired Mac.").text_color(rgb(0x94A3B8)));
@@ -310,7 +431,7 @@ pub fn workstreams_view(
 
         let guidance_row = hstack()
             .w_full()
-            .gap(px(8.0))
+            .gap(px(HIG_CONTROL_GAP_PT))
             .child(
                 input()
                     .placeholder("Steer this Workstream…")
@@ -322,65 +443,57 @@ pub fn workstreams_view(
                         });
                     })
                     .flex_1()
-                    .h(px(34.0))
-                    .px(px(10.0))
+                    .h(px(HIG_MIN_TAP_TARGET_PT))
+                    .px(px(12.0))
                     .bg(rgb(0x0F1217))
                     .border_1()
                     .border_color(rgb(0x272B33))
-                    .rounded(px(8.0)),
+                    .rounded(px(10.0)),
             )
-            .child(
-                hstack()
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(8.0))
-                    .bg(rgb(0x272B33))
-                    .cursor_pointer()
-                    .on_press(move || {
-                        guide_cb(UiAction::SteerWorkstream {
-                            agent_path: guide_path.clone(),
-                            guidance: guide_text.clone(),
-                        });
-                    })
-                    .child(text("Guide").text_color(rgb(0xE2E8F0))),
-            );
+            .child(hig_button(
+                "Guide",
+                rgb(0x272B33),
+                rgb(0xE2E8F0),
+                move || {
+                    guide_cb(UiAction::SteerWorkstream {
+                        agent_path: guide_path.clone(),
+                        guidance: guide_text.clone(),
+                    });
+                },
+            ));
 
-        let mut actions = hstack().gap(px(8.0)).child(
-            hstack()
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(8.0))
-                .bg(rgb(0x4C1D24))
-                .cursor_pointer()
-                .on_press(move || {
+        let mut actions = hstack()
+            .w_full()
+            .flex_wrap()
+            .gap(px(HIG_CONTROL_GAP_PT))
+            .child(hig_button(
+                "Interrupt",
+                rgb(0x4C1D24),
+                rgb(0xFCA5A5),
+                move || {
                     interrupt_cb(UiAction::InterruptWorkstream {
                         agent_path: interrupt_path.clone(),
                     });
-                })
-                .child(text("Interrupt").text_color(rgb(0xFCA5A5))),
-        );
+                },
+            ));
         if ws.delegation.is_some_and(|d| d.action == "takeover") {
             let takeover_cb = Arc::clone(on_action);
             let takeover_path = ws.agent_path.clone();
-            actions = actions.child(
-                hstack()
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(8.0))
-                    .bg(rgb(0x1E3A8A))
-                    .cursor_pointer()
-                    .on_press(move || {
-                        takeover_cb(UiAction::TakeoverWorkstream {
-                            agent_path: takeover_path.clone(),
-                        });
-                    })
-                    .child(text("Takeover").text_color(rgb(0xBFDBFE))),
-            );
+            actions = actions.child(hig_button(
+                "Takeover",
+                rgb(0x1E3A8A),
+                rgb(0xBFDBFE),
+                move || {
+                    takeover_cb(UiAction::TakeoverWorkstream {
+                        agent_path: takeover_path.clone(),
+                    });
+                },
+            ));
         }
 
         let card = vstack()
             .w_full()
-            .gap(px(8.0))
+            .gap(px(10.0))
             .p(px(14.0))
             .bg(rgb(0x1B1F27))
             .rounded(px(12.0))
@@ -388,6 +501,7 @@ pub fn workstreams_view(
                 hstack()
                     .w_full()
                     .justify_between()
+                    .gap(px(HIG_CONTROL_GAP_PT))
                     .child(text(ws.title.clone()).text_color(rgb(0xF8FAFC)))
                     .child(text(ws.activity.label()).text_color(rgb(0x38BDF8))),
             )
@@ -403,26 +517,24 @@ pub fn capture_view(
     targets: &[CaptureTarget],
     selected_agent: Option<&str>,
     draft: &str,
+    insets: SafeAreaInsets,
     on_action: &ActionCallback,
 ) -> View {
-    let mut target_row = hstack().gap(px(8.0));
+    let mut target_row = hstack().w_full().flex_wrap().gap(px(HIG_CONTROL_GAP_PT));
     for target in targets {
         let selected = selected_agent == Some(target.agent_path.as_str());
         let cb = Arc::clone(on_action);
         let agent_path = target.agent_path.clone();
+        let bg = if selected {
+            rgb(0x2563EB)
+        } else {
+            rgb(0x1F242D)
+        };
         target_row = target_row.child(
-            hstack()
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(16.0))
-                .bg(if selected {
-                    rgb(0x2563EB)
-                } else {
-                    rgb(0x1F242D)
-                })
-                .cursor_pointer()
-                .on_press(move || cb(UiAction::SelectCaptureTarget(agent_path.clone())))
-                .child(text(target.label.clone()).text_color(rgb(0xF8FAFC))),
+            hig_button(target.label.clone(), bg, rgb(0xF8FAFC), move || {
+                cb(UiAction::SelectCaptureTarget(agent_path.clone()));
+            })
+            .rounded(px(22.0)),
         );
     }
 
@@ -433,7 +545,9 @@ pub fn capture_view(
     vstack()
         .w_full()
         .gap(px(12.0))
-        .p(px(16.0))
+        .py(px(16.0))
+        .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
+        .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT))
         .child(text("Quick Capture").text_color(rgb(0xF8FAFC)))
         .child(target_row)
         .child(
@@ -444,7 +558,7 @@ pub fn capture_view(
                     draft_cb(UiAction::UpdateCaptureDraft(next.to_owned()));
                 })
                 .w_full()
-                .h(px(44.0))
+                .h(px(HIG_MIN_TAP_TARGET_PT))
                 .px(px(12.0))
                 .bg(rgb(0x1B1F27))
                 .border_1()
@@ -453,32 +567,25 @@ pub fn capture_view(
         )
         .child(
             hstack()
+                .w_full()
                 .gap(px(10.0))
                 .child(
-                    hstack()
-                        .px(px(14.0))
-                        .py(px(8.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(0x272B33))
-                        .cursor_pointer()
-                        .on_press(move || voice_cb(UiAction::CaptureVoice))
-                        .child(text("Voice").text_color(rgb(0xF8FAFC))),
+                    hig_button("Voice", rgb(0x272B33), rgb(0xF8FAFC), move || {
+                        voice_cb(UiAction::CaptureVoice);
+                    })
+                    .flex_1(),
                 )
                 .child(
-                    hstack()
-                        .px(px(14.0))
-                        .py(px(8.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(0x2563EB))
-                        .cursor_pointer()
-                        .on_press(move || submit_cb(UiAction::SubmitCapture))
-                        .child(text("Dispatch").text_color(rgb(0xFFFFFF))),
+                    hig_button("Dispatch", rgb(0x2563EB), rgb(0xFFFFFF), move || {
+                        submit_cb(UiAction::SubmitCapture);
+                    })
+                    .flex_1(),
                 ),
         )
 }
 
-/// Bottom mobile navigation tab bar for the 3 HITE screens.
-pub fn tab_bar(active: MobileTab, on_action: &ActionCallback) -> View {
+/// Bottom mobile navigation tab bar for the 3 HITE screens, sitting above the bottom safe area.
+pub fn tab_bar(active: MobileTab, insets: SafeAreaInsets, on_action: &ActionCallback) -> View {
     let tabs = [
         (MobileTab::Yields, "Yields"),
         (MobileTab::Workstreams, "Workstreams"),
@@ -486,25 +593,34 @@ pub fn tab_bar(active: MobileTab, on_action: &ActionCallback) -> View {
     ];
     let mut bar = hstack()
         .w_full()
-        .px(px(16.0))
-        .py(px(10.0))
-        .justify_around()
+        .gap(px(HIG_CONTROL_GAP_PT))
+        .pt(px(6.0))
+        .pb(px(insets.bottom + 6.0))
+        .pl(px(insets.left + 8.0))
+        .pr(px(insets.right + 8.0))
+        .border_t_1()
+        .border_color(rgb(0x272B33))
         .bg(rgb(0x14161A));
     for (tab, label) in tabs {
         let is_active = tab == active;
         let cb = Arc::clone(on_action);
-        bar = bar.child(
-            hstack()
-                .px(px(12.0))
-                .py(px(6.0))
-                .cursor_pointer()
-                .on_press(move || cb(UiAction::SelectTab(tab)))
-                .child(text(label).text_color(if is_active {
-                    rgb(0x60A5FA)
-                } else {
-                    rgb(0x94A3B8)
-                })),
-        );
+        let mut item = hstack()
+            .flex_1()
+            .min_w(px(HIG_MIN_TAP_TARGET_PT))
+            .min_h(px(HIG_TAB_BAR_HEIGHT_PT))
+            .justify_center()
+            .rounded(px(10.0))
+            .cursor_pointer()
+            .on_press(move || cb(UiAction::SelectTab(tab)))
+            .child(text(label).text_color(if is_active {
+                rgb(0x60A5FA)
+            } else {
+                rgb(0x94A3B8)
+            }));
+        if is_active {
+            item = item.bg(rgb(0x1E293B));
+        }
+        bar = bar.child(item);
     }
     bar
 }

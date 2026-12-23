@@ -182,7 +182,7 @@ build_and_package_ipa() {
         || die "failed to validate profile or match signing identity"
 
     local bin_path
-    bin_path="$(cargo build --manifest-path "$CARGO_TOML" --release --target aarch64-apple-ios --message-format=json-render-diagnostics | python3 -c 'import json,sys; exes=[m["executable"] for line in sys.stdin if (m:=json.loads(line)).get("reason")=="compiler-artifact" and m.get("target",{}).get("name")=="alan-ios" and "bin" in m.get("target",{}).get("kind",[]) and m.get("executable")]; print(exes[-1] if exes else "")')"
+    bin_path="$(IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-16.0}" cargo build --manifest-path "$CARGO_TOML" --release --target aarch64-apple-ios --message-format=json-render-diagnostics | python3 -c 'import json,sys; exes=[m["executable"] for line in sys.stdin if (m:=json.loads(line)).get("reason")=="compiler-artifact" and m.get("target",{}).get("name")=="alan-ios" and "bin" in m.get("target",{}).get("kind",[]) and m.get("executable")]; print(exes[-1] if exes else "")')"
     [[ -n "$bin_path" && -f "$bin_path" ]] || die "built binary not found in cargo artifact output"
 
     mkdir -p "$app_bundle"

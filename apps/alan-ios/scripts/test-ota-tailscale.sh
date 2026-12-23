@@ -22,12 +22,14 @@ out_ipa="$TMP_ROOT/out-ipa"
 [[ -f "$out_ipa/alan-ios.ipa" && -f "$out_ipa/manifest.plist" && -f "$out_ipa/index.html" ]] || fail "missing generated files"
 if command -v plutil >/dev/null 2>&1; then plutil -lint "$out_ipa/manifest.plist" >/dev/null; fi
 
-python3 - "$out_ipa/manifest.plist" "$out_ipa/index.html" <<'PY'
-import plistlib, sys
+python3 - "$out_ipa/manifest.plist" "$out_ipa/index.html" "$SCRIPT_DIR/../Cargo.toml" <<'PY'
+import plistlib, re, sys
 plist = plistlib.load(open(sys.argv[1], "rb"))
+cargo_toml = open(sys.argv[3], encoding="utf-8").read()
+expected_ver = re.search(r'^version\s*=\s*"([^"]+)"', cargo_toml, re.M).group(1)
 item = plist["items"][0]
 assert item["assets"][0] == {"kind": "software-package", "url": "https://macbook.tail1234.ts.net/alan-ios.ipa"}
-assert item["metadata"] == {"bundle-identifier": "systems.thinksmart.alan.ios", "bundle-version": "0.1.0", "kind": "software", "title": "Alan"}
+assert item["metadata"] == {"bundle-identifier": "systems.thinksmart.alan.ios", "bundle-version": expected_ver, "kind": "software", "title": "Alan"}
 html = open(sys.argv[2], encoding="utf-8").read()
 assert "itms-services://?action=download-manifest&amp;url=https://macbook.tail1234.ts.net/manifest.plist" in html
 assert "Surge" in html and "Iroh" in html

@@ -146,6 +146,9 @@ pub trait PlatformIos: Send + Sync {
 
     /// Capture a voice dictation transcript for the Quick Capture composer.
     fn capture_voice_transcript(&self) -> Result<Option<String>>;
+
+    /// Open an external URL via the OS (e.g., `itms-services://` for native iOS OTA install).
+    fn open_url(&self, url: &str) -> Result<()>;
 }
 
 /// Validate that an APNs token matches the M3 wire contract (64..=256 hex chars).
@@ -459,6 +462,68 @@ impl PlatformIos for IosPlatformAdapter {
             "Voice dictation requires iOS Speech permission or native dictation input; type in the Quick Capture field"
         )
     }
+
+    fn open_url(&self, url: &str) -> Result<()> {
+        open_ios_url(url)
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn open_ios_url(url: &str) -> Result<()> {
+    use block2::RcBlock;
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2_foundation::NSString;
+
+    let trimmed = url.trim();
+    ensure!(!trimmed.is_empty(), "cannot open empty URL");
+
+    let ns_url_cls = AnyClass::get(c"NSURL").context("NSURL class unavailable")?;
+    let initial_str = NSString::from_str(trimmed);
+    // SAFETY: `NSURL URLWithString:` is a standard Foundation class method returning nil for invalid URLs.
+    let validated: *mut AnyObject = unsafe { msg_send![ns_url_cls, URLWithString: &*initial_str] };
+    ensure!(!validated.is_null(), "invalid URL `{trimmed}`");
+
+    let op_queue_cls =
+        AnyClass::get(c"NSOperationQueue").context("NSOperationQueue class unavailable")?;
+    let owned_url = trimmed.to_string();
+    let block = RcBlock::new(move || {
+        let Some(url_cls) = AnyClass::get(c"NSURL") else {
+            return;
+        };
+        let Some(dict_cls) = AnyClass::get(c"NSDictionary") else {
+            return;
+        };
+        let Some(app_cls) = AnyClass::get(c"UIApplication") else {
+            return;
+        };
+        let ns_str = NSString::from_str(&owned_url);
+        // SAFETY: Runs on NSOperationQueue.mainQueue; UIApplication.sharedApplication
+        // openURL:options:completionHandler: accepts a valid NSURL, empty NSDictionary,
+        // and nullable completion handler pointer.
+        unsafe {
+            let ns_url: *mut AnyObject = msg_send![url_cls, URLWithString: &*ns_str];
+            let options: *mut AnyObject = msg_send![dict_cls, dictionary];
+            let shared: *mut AnyObject = msg_send![app_cls, sharedApplication];
+            if !ns_url.is_null() && !options.is_null() && !shared.is_null() {
+                let null_handler: *const AnyObject = std::ptr::null();
+                let _: () = msg_send![
+                    shared,
+                    openURL: ns_url,
+                    options: options,
+                    completionHandler: null_handler
+                ];
+            }
+        }
+    });
+    // SAFETY: `NSOperationQueue.mainQueue` and `addOperationWithBlock:` are thread-safe Foundation APIs.
+    unsafe {
+        let main_queue: *mut AnyObject = msg_send![op_queue_cls, mainQueue];
+        if !main_queue.is_null() {
+            let _: () = msg_send![main_queue, addOperationWithBlock: &*block];
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "ios")]
@@ -596,6 +661,7 @@ struct HostStubState {
     qr_payload: Option<String>,
     apns_token: Option<String>,
     voice_transcript: Option<String>,
+    opened_urls: Vec<String>,
 }
 
 impl fmt::Debug for HostStubPlatform {
@@ -619,6 +685,7 @@ impl HostStubPlatform {
                 qr_payload: None,
                 apns_token: None,
                 voice_transcript: None,
+                opened_urls: Vec::new(),
             })),
         }
     }
@@ -666,6 +733,15 @@ impl HostStubPlatform {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.biometric_prompts.clone()
+    }
+
+    /// Return all URLs opened via [`PlatformIos::open_url`] (for test assertions).
+    pub fn recorded_opened_urls(&self) -> Vec<String> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.opened_urls.clone()
     }
 }
 
@@ -718,5 +794,16 @@ impl PlatformIos for HostStubPlatform {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(guard.voice_transcript.clone())
+    }
+
+    fn open_url(&self, url: &str) -> Result<()> {
+        let trimmed = url.trim();
+        ensure!(!trimmed.is_empty(), "cannot open empty URL");
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.opened_urls.push(trimmed.to_string());
+        Ok(())
     }
 }
