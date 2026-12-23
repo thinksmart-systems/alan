@@ -64,6 +64,7 @@ pub(crate) struct McpInstance {
     pub(crate) host_shutdown: StdMutex<Option<oneshot::Sender<()>>>,
     pub(crate) host_task: StdMutex<Option<JoinHandle<Result<()>>>>,
     pub(crate) temp_runtime_dir: StdMutex<Option<PathBuf>>,
+    pub(crate) grant_revisions: Vec<(String, u64)>,
     pub(crate) scoped_session: StdMutex<Option<(HostEndpointPaths, u64)>>,
     pub(crate) collectors: StdMutex<HashMap<String, Arc<EventCollector>>>,
 }
@@ -262,6 +263,7 @@ impl McpRegistry {
             host_shutdown: StdMutex::new(None),
             host_task: StdMutex::new(None),
             temp_runtime_dir: StdMutex::new(None),
+            grant_revisions: Vec::new(),
             scoped_session: StdMutex::new(None),
             collectors: StdMutex::new(HashMap::from([(target, collector)])),
         });
@@ -338,6 +340,7 @@ impl McpRegistry {
                 host_shutdown: StdMutex::new(None),
                 host_task: StdMutex::new(None),
                 temp_runtime_dir: StdMutex::new(None),
+                grant_revisions: Vec::new(),
                 scoped_session: StdMutex::new(None),
                 collectors: StdMutex::new(HashMap::from([(target, collector)])),
             }),

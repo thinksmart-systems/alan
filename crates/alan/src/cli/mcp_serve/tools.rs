@@ -259,6 +259,7 @@ async fn tool_start(registry: &McpRegistry, args: Value) -> Result<Value> {
         host_shutdown: StdMutex::new(owned.shutdown_tx),
         host_task: StdMutex::new(owned.server_task),
         temp_runtime_dir: StdMutex::new(Some(runtime_dir.clone())),
+        grant_revisions: Vec::new(),
         scoped_session: StdMutex::new(None),
         collectors: StdMutex::new(HashMap::from([("/agent/root".to_string(), collector)])),
     });
@@ -294,6 +295,7 @@ async fn start_scoped_canonical_session(
     let store = SavedProjectGrantStore::system().ok();
     let (granted_cwd, records) =
         resolve_granted_cwd(store.as_ref(), &args.grants, explicit_cwd.as_deref(), None)?;
+    let grant_revisions = records.iter().map(|g| (g.id.clone(), g.revision)).collect();
     let host_mounts = records
         .into_iter()
         .map(|record| SessionMountSpec {
@@ -375,6 +377,7 @@ async fn start_scoped_canonical_session(
         host_shutdown: StdMutex::new(None),
         host_task: StdMutex::new(None),
         temp_runtime_dir: StdMutex::new(None),
+        grant_revisions,
         scoped_session: StdMutex::new(Some((paths.clone(), opened.pid))),
         collectors: StdMutex::new(HashMap::from([(target.clone(), collector)])),
     });
@@ -400,6 +403,8 @@ async fn start_scoped_canonical_session(
 struct AlanSubmitArgs {
     instance_id: String,
     prompt: String,
+    #[serde(default)]
+    goal: Option<crate::cli::goal::Reference>,
     #[serde(default)]
     target: Option<String>,
     #[serde(default)]
@@ -429,18 +434,45 @@ async fn tool_submit(registry: &McpRegistry, args: Value) -> Result<Value> {
         "command" => InputIntent::Command,
         other => bail!("unsupported intent `{other}`"),
     };
+    // Serialize admission with the wait cursor until its evidence binding is installed.
+    let _cursor = args
+        .goal
+        .as_ref()
+        .map(|_| collector.wait.try_lock())
+        .transpose()
+        .context("finish the active wait before submitting a goal")?;
+    let prompt = if let Some(goal) = &args.goal {
+        ensure!(
+            target == inst.default_target
+                && matches!(intent, InputIntent::ForceAgent)
+                && matches!(mode, InputMode::FollowUp)
+                && !inst.grant_revisions.is_empty(),
+            "GOAL_SCOPE: use force_agent follow_up on the granted canonical target"
+        );
+        goal.attach(&inst.grant_revisions, &args.prompt)?
+    } else {
+        args.prompt
+    };
     let client = RootAgentClient::new(inst.shell.clone(), target.clone());
     let submission_id = client
         .submit_input_with_effort(
             intent,
             mode,
-            args.prompt,
+            prompt,
             Vec::<ContentPart>::new(),
             args.response_schema,
             args.reasoning_effort,
         )
         .await?;
     collector.record_submission(submission_id.clone());
+    if let Some(goal) = args.goal {
+        collector
+            .buffer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .goals
+            .insert(submission_id.clone(), goal);
+    }
     Ok(json!({ "submission_id": submission_id, "target": target }))
 }
 
@@ -563,6 +595,13 @@ async fn tool_wait(
         if let Some(action) = acc.actions.values().find(|a| a["call_id"] == id.as_str()) {
             out["command_failed"] = json!(action["status"] != "completed");
         }
+    }
+    if let Some(goal) = &acc.goal
+        && acc.turn_status == Some(alan_agent_protocol::UiInputStatus::Completed)
+        && acc.stop_reason == Some("turn_finished")
+        && acc.error.is_none()
+    {
+        out["artifact_check"] = goal.assess().await;
     }
     if let Some(error) = &acc.error {
         out["error"] = json!(error);

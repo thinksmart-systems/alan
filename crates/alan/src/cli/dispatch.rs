@@ -7,9 +7,9 @@ use std::path::PathBuf;
 
 pub use super::routing::{AccountAction, PoolAction, RoleAction};
 use super::{
-    about, attach, connection, doctor, fileserver_gdrive, fileserver_github, host, host_serve,
-    login, man, mcp_serve, memory, ns, project, q, remote, reset, routing, rpc, skill_authoring,
-    skills, skills_list, trust, update, workflow,
+    about, attach, connection, doctor, fileserver_gdrive, fileserver_github, goal, host,
+    host_serve, login, man, mcp_serve, memory, ns, project, q, remote, reset, routing, rpc,
+    skill_authoring, skills, skills_list, trust, update, workflow,
 };
 
 /// Top-level `alan` command-line interface.
@@ -132,6 +132,8 @@ pub enum Commands {
     Memory(memory::MemoryArgs),
     /// Manage explicit project bindings, workstream ledger status, and workflow inbox
     Project(project::ProjectArgs),
+    /// Create, inspect, revise or check a saved project goal
+    Goal(goal::Args),
     /// Manage and run scheduled personal workflows
     Workflow(workflow::WorkflowArgs),
     /// Check for or install standalone `alan` CLI updates
@@ -642,6 +644,7 @@ pub fn uses_product_stores(command: Option<&Commands>) -> bool {
                 | Some(Commands::Q(_))
                 | Some(Commands::Memory(_))
                 | Some(Commands::Project(_))
+                | Some(Commands::Goal(_))
                 | Some(Commands::Workflow(_))
                 | Some(Commands::LegacyState {
                     action: LegacyStateAction::Cleanup { .. } | LegacyStateAction::Import { .. }
@@ -686,6 +689,7 @@ pub async fn dispatch_subcommand(command: Commands) -> Result<Option<LegacyState
         Commands::Q(args) => q::run(args).await?,
         Commands::Memory(args) => memory::run(args).await?,
         Commands::Project(args) => project::run(args)?,
+        Commands::Goal(args) => goal::run(args).await?,
         Commands::Workflow(args) => workflow::run(args).await?,
         Commands::Update(args) => update::run(args).await?,
         Commands::Reset(args) => reset::run(args)?,

@@ -62,7 +62,6 @@ pub fn is_valid_sha256_hex(value: &str) -> bool {
 }
 
 /// Compute lowercase hex SHA-256 digest for an in-memory byte slice.
-#[cfg(test)]
 pub fn sha256_bytes(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     encode_lower_hex(&digest)

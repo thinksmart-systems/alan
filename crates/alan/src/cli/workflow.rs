@@ -33,7 +33,6 @@ pub use draft::{
     install_drafted_workflow_with_confirmation,
 };
 use logs::{WorkflowRunLogEntry, read_run_logs};
-pub(crate) use manifest::validate_mount_grant_id;
 pub use manifest::{
     ReleaseGatePolicy, TriggerAllowlist, WorkflowManifest, WorkflowStore, WorkflowTrustPosture,
 };
@@ -42,6 +41,9 @@ pub use manifest::{
     reason = "re-exported for alan library callers; main.rs includes cli privately"
 )]
 pub use manifest::{WorkflowCronStreamSpec, WorkflowFileserverSpec};
+pub(crate) use manifest::{
+    atomic_write_file, ensure_real_dir, reject_if_symlink, validate_mount_grant_id,
+};
 use manifest::{normalize_model_profile, parse_workflow_package_inputs, validate_workflow_id};
 use release_prep::run_check_release_gate;
 #[allow(
