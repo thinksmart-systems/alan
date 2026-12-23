@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use super::store::{RemoteHostConfig, RemoteHostStore, validate_wake_bridge_url};
@@ -182,38 +181,42 @@ pub struct WakeDispatchOutcome {
     pub skipped_disabled: bool,
 }
 
-/// Transport abstraction for delivering content-free wake requests to the stateless bridge.
-#[async_trait]
-pub trait WakeTransport: Send + Sync {
-    /// Post a content-free wake payload authenticated by `Authorization: Bearer <wake_secret>`.
-    async fn send_wake(
-        &self,
-        bridge_url: &str,
-        wake_secret: &str,
-        payload: &WakeBridgePayload,
-    ) -> Result<()>;
+#[derive(Default)]
+struct DebounceState {
+    by_request: HashMap<(String, WakeTriggerKind, String), Instant>,
+    by_peer: HashMap<String, Instant>,
 }
 
-/// Production HTTPS transport posting content-free wake signals to the stateless wake bridge.
-#[derive(Clone, Debug)]
-pub struct HttpWakeTransport {
+/// Host-side dispatcher that sends content-free wake signals to paired `owner_mobile` peers.
+pub struct HostWakeDispatcher {
+    host_node_id: String,
+    store: RemoteHostStore,
+    config: WakeDispatchConfig,
     client: reqwest::Client,
+    debounce: Mutex<DebounceState>,
 }
 
-impl HttpWakeTransport {
-    /// Create a new `HttpWakeTransport` with an explicit request timeout.
-    pub fn new(timeout: Duration) -> Result<Self> {
+impl HostWakeDispatcher {
+    /// Create a dispatcher posting content-free wake signals over HTTPS to the stateless bridge.
+    pub fn new(
+        host_node_id: String,
+        store: RemoteHostStore,
+        config: WakeDispatchConfig,
+    ) -> Result<Self> {
         let client = reqwest::Client::builder()
-            .timeout(timeout)
+            .timeout(config.request_timeout)
             .build()
             .context("build HTTP client for APNs wake bridge")?;
-        Ok(Self { client })
+        Ok(Self {
+            host_node_id,
+            store,
+            config,
+            client,
+            debounce: Mutex::new(DebounceState::default()),
+        })
     }
-}
 
-#[async_trait]
-impl WakeTransport for HttpWakeTransport {
-    async fn send_wake(
+    async fn send_wake_http(
         &self,
         bridge_url: &str,
         wake_secret: &str,
@@ -236,49 +239,6 @@ impl WakeTransport for HttpWakeTransport {
             );
         }
         Ok(())
-    }
-}
-
-#[derive(Default)]
-struct DebounceState {
-    by_request: HashMap<(String, WakeTriggerKind, String), Instant>,
-    by_peer: HashMap<String, Instant>,
-}
-
-/// Host-side dispatcher that sends content-free wake signals to paired `owner_mobile` peers.
-pub struct HostWakeDispatcher {
-    host_node_id: String,
-    store: RemoteHostStore,
-    config: WakeDispatchConfig,
-    transport: Arc<dyn WakeTransport>,
-    debounce: Mutex<DebounceState>,
-}
-
-impl HostWakeDispatcher {
-    /// Create a dispatcher backed by `HttpWakeTransport`.
-    pub fn new(
-        host_node_id: String,
-        store: RemoteHostStore,
-        config: WakeDispatchConfig,
-    ) -> Result<Self> {
-        let transport = Arc::new(HttpWakeTransport::new(config.request_timeout)?);
-        Ok(Self::with_transport(host_node_id, store, config, transport))
-    }
-
-    /// Create a dispatcher with an explicit `WakeTransport` (for tests or custom adapters).
-    pub fn with_transport(
-        host_node_id: String,
-        store: RemoteHostStore,
-        config: WakeDispatchConfig,
-        transport: Arc<dyn WakeTransport>,
-    ) -> Self {
-        Self {
-            host_node_id,
-            store,
-            config,
-            transport,
-            debounce: Mutex::new(DebounceState::default()),
-        }
     }
 
     /// Dispatch a content-free wake signal for a blocking Yield.
@@ -350,8 +310,7 @@ impl HostWakeDispatcher {
             };
 
             match self
-                .transport
-                .send_wake(bridge_url, &wake_secret, &payload)
+                .send_wake_http(bridge_url, &wake_secret, &payload)
                 .await
             {
                 Ok(()) => {

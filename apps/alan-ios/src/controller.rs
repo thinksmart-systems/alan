@@ -39,6 +39,10 @@ pub enum UiAction {
         request_id: String,
         answer: String,
     },
+    UpdateGuidanceDraft {
+        agent_path: String,
+        draft: String,
+    },
     SteerWorkstream {
         agent_path: String,
         guidance: String,
@@ -90,6 +94,7 @@ pub struct AlanIosController {
     focused_yield_id: Option<String>,
     pairing_token_draft: String,
     yield_drafts: BTreeMap<String, String>,
+    guidance_drafts: BTreeMap<String, String>,
     capture_draft: String,
     selected_capture_agent: Option<String>,
     last_status: Option<String>,
@@ -117,6 +122,7 @@ impl AlanIosController {
             focused_yield_id: None,
             pairing_token_draft: String::new(),
             yield_drafts: BTreeMap::new(),
+            guidance_drafts: BTreeMap::new(),
             capture_draft: String::new(),
             selected_capture_agent: None,
             last_status: None,
@@ -207,24 +213,27 @@ impl AlanIosController {
         let token = PairingToken::parse(raw_token)?;
         let device_key = self.platform.load_or_create_device_key()?;
         let apns_token = self.platform.register_apns_token()?;
-        let wake_secret = match apns_token.as_deref() {
+        let (effective_apns, wake_secret) = match apns_token.as_deref() {
             Some(apns) => {
                 let bridge_url = self
                     .wake_bridge_url
                     .as_deref()
                     .unwrap_or("https://wake.alan.thinksmart.systems/v1/wake");
-                Some(
-                    self.connector
-                        .provision_wake_secret(apns, bridge_url)
-                        .await?,
-                )
+                match self
+                    .connector
+                    .provision_wake_secret(apns, bridge_url)
+                    .await?
+                {
+                    Some(secret) => (Some(apns.to_string()), Some(secret)),
+                    None => (None, None),
+                }
             }
-            None => None,
+            None => (None, None),
         };
         let request = MobilePairRequest::for_owner_mobile(
             token.one_time_secret.clone(),
             self.device_label.clone(),
-            apns_token,
+            effective_apns,
             wake_secret,
             self.wake_bridge_url.clone(),
         )?;
@@ -538,6 +547,7 @@ impl AlanIosController {
             snapshot: self.snapshot.clone(),
             pairing_token_draft: self.pairing_token_draft.clone(),
             yield_drafts: self.yield_drafts.clone(),
+            guidance_drafts: self.guidance_drafts.clone(),
             capture_draft: self.capture_draft.clone(),
             selected_capture_agent: self.selected_capture_agent.clone().or_else(|| {
                 self.snapshot
@@ -598,6 +608,10 @@ impl AlanIosController {
                 }
                 res
             }
+            UiAction::UpdateGuidanceDraft { agent_path, draft } => {
+                self.guidance_drafts.insert(agent_path, draft);
+                Ok(())
+            }
             UiAction::SteerWorkstream {
                 agent_path,
                 guidance,
@@ -607,6 +621,7 @@ impl AlanIosController {
                     .await
                     .map(|_| ());
                 if res.is_ok() {
+                    self.guidance_drafts.remove(&agent_path);
                     let _ = self.refresh().await;
                 }
                 res

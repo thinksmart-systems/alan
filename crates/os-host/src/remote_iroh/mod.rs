@@ -128,7 +128,6 @@ pub use transport::{
 };
 pub use wake::{
     ApnsEnvironment, DEFAULT_WAKE_BRIDGE_URL, DEFAULT_WAKE_DEBOUNCE_SECS,
-    DEFAULT_WAKE_OBSERVER_POLL, HostWakeDispatcher, HttpWakeTransport, WAKE_GENERIC_TITLE,
-    WakeBridgePayload, WakeDispatchConfig, WakeDispatchOutcome, WakeSignal, WakeTransport,
-    WakeTriggerKind, spawn_host_wake_observer,
+    DEFAULT_WAKE_OBSERVER_POLL, HostWakeDispatcher, WAKE_GENERIC_TITLE, WakeBridgePayload,
+    WakeDispatchConfig, WakeDispatchOutcome, WakeSignal, WakeTriggerKind, spawn_host_wake_observer,
 };

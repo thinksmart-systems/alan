@@ -246,9 +246,11 @@ pub fn AlanIosApp() -> impl IntoElement {
                         &state.yield_drafts,
                         &body_cb,
                     ),
-                    MobileTab::Workstreams => {
-                        workstreams_view(&state.snapshot.workstreams, &body_cb)
-                    }
+                    MobileTab::Workstreams => workstreams_view(
+                        &state.snapshot.workstreams,
+                        &state.guidance_drafts,
+                        &body_cb,
+                    ),
                     MobileTab::Capture => capture_view(
                         &state.snapshot.capture_targets,
                         state.selected_capture_agent.as_deref(),

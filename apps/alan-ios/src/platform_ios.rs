@@ -273,6 +273,11 @@ pub fn default_paired_host_path() -> std::path::PathBuf {
     default_app_support_dir().join("paired_host.json")
 }
 
+/// Default persisted wake-bridge registration config path inside Application Support (`0600`).
+pub fn default_wake_config_path() -> std::path::PathBuf {
+    default_app_support_dir().join("wake_config.json")
+}
+
 fn default_app_support_dir() -> std::path::PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
     std::path::PathBuf::from(home)

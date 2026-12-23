@@ -9,7 +9,10 @@
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use alan_ap::{Fid, FileServer, InProcessTransport, OpenMode};
@@ -17,14 +20,13 @@ use alan_kernel::{
     Access, Credentials, ExecNamespaceManifest, ExecSpec, LiveNamespace, Namespace, Pid, ProcFs,
 };
 use alan_service_manager::{REMOTE_ACCESS_EXECUTABLE, RemoteAccessConfig, RemoteAccessService};
-use anyhow::Result;
-use async_trait::async_trait;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 use alan_os_host::remote_iroh::{
     ApnsEnvironment, HostWakeDispatcher, IrohRelayConfig, IrohRemoteClient, IrohRemoteServer,
     IrohTransportConfig, MobilePairingCredentials, PairedPeerRecord, PeerRole, RemoteHostConfig,
-    RemoteHostStore, WakeBridgePayload, WakeDispatchConfig, WakeSignal, WakeTransport,
-    WakeTriggerKind,
+    RemoteHostStore, WakeBridgePayload, WakeDispatchConfig, WakeSignal, WakeTriggerKind,
 };
 
 const TEST_APNS_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -32,47 +34,126 @@ const TEST_WAKE_SECRET: &str = "wk_secret_0123456789abcdef0123456789abcdef";
 
 #[derive(Clone, Debug)]
 struct RecordedWakeCall {
-    bridge_url: String,
+    path: String,
     wake_secret: String,
     payload: WakeBridgePayload,
 }
 
-#[derive(Default)]
-struct MockWakeTransport {
-    calls: Mutex<Vec<RecordedWakeCall>>,
-    fail_next: Mutex<bool>,
+struct LoopbackWakeServer {
+    url: String,
+    calls: Arc<Mutex<Vec<RecordedWakeCall>>>,
+    fail_next: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
 }
 
-impl MockWakeTransport {
+impl LoopbackWakeServer {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback wake server");
+        let addr = listener.local_addr().expect("local addr");
+        let url = format!("http://127.0.0.1:{}/v1/wake", addr.port());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let fail_next = Arc::new(AtomicBool::new(false));
+        let calls_bg = Arc::clone(&calls);
+        let fail_bg = Arc::clone(&fail_next);
+
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let calls = Arc::clone(&calls_bg);
+                let fail = Arc::clone(&fail_bg);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    while let Ok(n) = stream.read(&mut chunk).await {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let head = String::from_utf8_lossy(&buf[..pos]);
+                            for line in head.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                            header_end = Some(pos + 4);
+                        }
+                        if let Some(end) = header_end
+                            && buf.len() >= end + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let Some(body_start) = header_end else {
+                        return;
+                    };
+                    if fail.load(Ordering::SeqCst) {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let head = String::from_utf8_lossy(&buf[..body_start - 4]);
+                    let path = head
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    let mut wake_secret = String::new();
+                    for line in head.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("authorization")
+                            && let Some(token) = v.trim().strip_prefix("Bearer ")
+                        {
+                            wake_secret = token.trim().to_string();
+                        }
+                    }
+                    let body = &buf[body_start..body_start + content_len];
+                    if let Ok(payload) = serde_json::from_slice::<WakeBridgePayload>(body) {
+                        calls
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(RecordedWakeCall {
+                                path,
+                                wake_secret,
+                                payload,
+                            });
+                    }
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+
+        Self {
+            url,
+            calls,
+            fail_next,
+            task,
+        }
+    }
+
     fn calls(&self) -> Vec<RecordedWakeCall> {
         self.calls.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     fn set_fail(&self, fail: bool) {
-        *self.fail_next.lock().unwrap_or_else(|p| p.into_inner()) = fail;
+        self.fail_next.store(fail, Ordering::SeqCst);
     }
 }
 
-#[async_trait]
-impl WakeTransport for MockWakeTransport {
-    async fn send_wake(
-        &self,
-        bridge_url: &str,
-        wake_secret: &str,
-        payload: &WakeBridgePayload,
-    ) -> Result<()> {
-        if *self.fail_next.lock().unwrap_or_else(|p| p.into_inner()) {
-            anyhow::bail!("simulated wake bridge outage");
-        }
-        self.calls
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(RecordedWakeCall {
-                bridge_url: bridge_url.to_string(),
-                wake_secret: wake_secret.to_string(),
-                payload: payload.clone(),
-            });
-        Ok(())
+impl Drop for LoopbackWakeServer {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -309,6 +390,8 @@ async fn wake_dispatch_respects_opt_in_content_free_invariant_and_debouncing() {
     let mobile_peer_id = iroh::SecretKey::generate().public().to_string();
     let standard_peer_id = iroh::SecretKey::generate().public().to_string();
 
+    let bridge = LoopbackWakeServer::start().await;
+
     store
         .upsert_peer(PairedPeerRecord {
             peer_id: mobile_peer_id,
@@ -320,7 +403,7 @@ async fn wake_dispatch_respects_opt_in_content_free_invariant_and_debouncing() {
             role: PeerRole::OwnerMobile,
             apns_token: Some(TEST_APNS_TOKEN.to_string()),
             wake_secret: Some(TEST_WAKE_SECRET.to_string()),
-            wake_bridge_url: Some("https://wake.example.com/v1/wake".to_string()),
+            wake_bridge_url: Some(bridge.url.clone()),
         })
         .expect("upsert mobile peer");
 
@@ -342,13 +425,9 @@ async fn wake_dispatch_respects_opt_in_content_free_invariant_and_debouncing() {
     // 1. Default RemoteHostConfig is opted OUT (`wake_notifications_enabled == false`).
     let default_cfg = WakeDispatchConfig::from_host_config(&RemoteHostConfig::default());
     assert!(!default_cfg.enabled);
-    let transport = Arc::new(MockWakeTransport::default());
-    let disabled_dispatcher = HostWakeDispatcher::with_transport(
-        host_node_id.clone(),
-        store.clone(),
-        default_cfg,
-        Arc::clone(&transport) as Arc<dyn WakeTransport>,
-    );
+    let disabled_dispatcher =
+        HostWakeDispatcher::new(host_node_id.clone(), store.clone(), default_cfg)
+            .expect("disabled dispatcher");
     let signal = WakeSignal::blocking_yield("req_01JABC999").expect("valid opaque id");
     let disabled_out = disabled_dispatcher
         .dispatch(&signal)
@@ -356,7 +435,7 @@ async fn wake_dispatch_respects_opt_in_content_free_invariant_and_debouncing() {
         .expect("disabled dispatch");
     assert!(disabled_out.skipped_disabled);
     assert_eq!(disabled_out.sent, 0);
-    assert!(transport.calls().is_empty());
+    assert!(bridge.calls().is_empty());
 
     // 2. Content-free invariant: paths, prompts, and diffs are rejected fail-closed.
     assert!(WakeSignal::blocking_yield("/Users/morris/secret/repo.rs").is_err());
@@ -373,12 +452,8 @@ async fn wake_dispatch_respects_opt_in_content_free_invariant_and_debouncing() {
         request_timeout: Duration::from_secs(5),
         apns_environment: Some(ApnsEnvironment::Sandbox),
     };
-    let dispatcher = HostWakeDispatcher::with_transport(
-        host_node_id.clone(),
-        store.clone(),
-        enabled_cfg,
-        Arc::clone(&transport) as Arc<dyn WakeTransport>,
-    );
+    let dispatcher = HostWakeDispatcher::new(host_node_id.clone(), store.clone(), enabled_cfg)
+        .expect("enabled dispatcher");
 
     let t0 = Instant::now();
     let out1 = dispatcher
@@ -390,9 +465,9 @@ async fn wake_dispatch_respects_opt_in_content_free_invariant_and_debouncing() {
     assert_eq!(out1.debounced, 0);
     assert_eq!(out1.failed, 0);
 
-    let calls = transport.calls();
+    let calls = bridge.calls();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].bridge_url, "https://wake.example.com/v1/wake");
+    assert_eq!(calls[0].path, "/v1/wake");
     assert_eq!(calls[0].wake_secret, TEST_WAKE_SECRET);
     assert_eq!(calls[0].payload.peer_id, host_node_id);
     assert_eq!(calls[0].payload.request_id, "req_01JABC999");
@@ -442,9 +517,9 @@ async fn wake_dispatch_respects_opt_in_content_free_invariant_and_debouncing() {
         .await
         .expect("proposal after cooldown");
     assert_eq!(out_prop.sent, 1);
-    assert_eq!(transport.calls().len(), 2);
-    assert_eq!(transport.calls()[1].payload.kind, WakeTriggerKind::Proposal);
-    assert_eq!(transport.calls()[1].payload.request_id, "prop_2026_01");
+    assert_eq!(bridge.calls().len(), 2);
+    assert_eq!(bridge.calls()[1].payload.kind, WakeTriggerKind::Proposal);
+    assert_eq!(bridge.calls()[1].payload.request_id, "prop_2026_01");
 
     // 6. Same Yield request after debounce_window (30s) is allowed again.
     let out_after_window = dispatcher
@@ -452,10 +527,10 @@ async fn wake_dispatch_respects_opt_in_content_free_invariant_and_debouncing() {
         .await
         .expect("wake after debounce window");
     assert_eq!(out_after_window.sent, 1);
-    assert_eq!(transport.calls().len(), 3);
+    assert_eq!(bridge.calls().len(), 3);
 
     // 7. Bridge outage degrades gracefully (`failed == 1`, returns `Ok`).
-    transport.set_fail(true);
+    bridge.set_fail(true);
     let another = WakeSignal::blocking_yield("req_outage_1").expect("valid id");
     let out_fail = dispatcher
         .dispatch_at(&another, t0 + Duration::from_secs(40))
@@ -474,6 +549,7 @@ async fn host_wake_observer_dispatches_blocking_yield_and_proposal_from_agent_na
     let store = RemoteHostStore::from_root(dir.path().join("remote")).expect("store");
     let host_node_id = store.node_id().expect("host node id").to_string();
     let mobile_peer_id = iroh::SecretKey::generate().public().to_string();
+    let bridge = LoopbackWakeServer::start().await;
 
     store
         .upsert_peer(PairedPeerRecord {
@@ -486,7 +562,7 @@ async fn host_wake_observer_dispatches_blocking_yield_and_proposal_from_agent_na
             role: PeerRole::OwnerMobile,
             apns_token: Some(TEST_APNS_TOKEN.to_string()),
             wake_secret: Some(TEST_WAKE_SECRET.to_string()),
-            wake_bridge_url: Some("https://wake.example.com/v1/wake".to_string()),
+            wake_bridge_url: Some(bridge.url.clone()),
         })
         .expect("upsert mobile peer");
 
@@ -524,23 +600,24 @@ async fn host_wake_observer_dispatches_blocking_yield_and_proposal_from_agent_na
         .await
         .expect("write proposal status");
 
-    let transport = Arc::new(MockWakeTransport::default());
     // Use a non-zero peer_cooldown (80ms) so the second event discovered in the
     // same poll is initially suppressed by cooldown and must be retried on a
     // subsequent poll once the cooldown elapses.
-    let dispatcher = Arc::new(HostWakeDispatcher::with_transport(
-        host_node_id,
-        store,
-        WakeDispatchConfig {
-            enabled: true,
-            default_bridge_url: "https://wake.example.com/v1/wake".to_string(),
-            debounce_window: Duration::from_secs(30),
-            peer_cooldown: Duration::from_millis(80),
-            request_timeout: Duration::from_secs(5),
-            apns_environment: None,
-        },
-        Arc::clone(&transport) as Arc<dyn WakeTransport>,
-    ));
+    let dispatcher = Arc::new(
+        HostWakeDispatcher::new(
+            host_node_id,
+            store,
+            WakeDispatchConfig {
+                enabled: true,
+                default_bridge_url: bridge.url.clone(),
+                debounce_window: Duration::from_secs(30),
+                peer_cooldown: Duration::from_millis(80),
+                request_timeout: Duration::from_secs(5),
+                apns_environment: None,
+            },
+        )
+        .expect("dispatcher"),
+    );
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let handle = alan_os_host::remote_iroh::spawn_host_wake_observer(
@@ -552,7 +629,7 @@ async fn host_wake_observer_dispatches_blocking_yield_and_proposal_from_agent_na
 
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if transport.calls().len() >= 2 {
+            if bridge.calls().len() >= 2 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -564,7 +641,7 @@ async fn host_wake_observer_dispatches_blocking_yield_and_proposal_from_agent_na
     let _ = shutdown_tx.send(true);
     let _ = handle.await;
 
-    let calls = transport.calls();
+    let calls = bridge.calls();
     assert!(
         calls
             .iter()

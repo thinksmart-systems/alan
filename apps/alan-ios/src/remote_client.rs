@@ -338,12 +338,13 @@ pub trait RemoteNamespaceConnector: Send + Sync {
     ) -> Result<PairedHost>;
 
     /// Provision a device-bound `wk1.<nonce>.<hmac>` wake capability token from the
-    /// stateless APNs wake bridge (`POST /v1/register`) for `apns_token`.
+    /// stateless APNs wake bridge (`POST /v1/register`) for `apns_token`, returning
+    /// `Ok(None)` when optional wake-bridge registration is not configured on the device.
     async fn provision_wake_secret(
         &self,
         apns_token: &str,
         wake_bridge_url: &str,
-    ) -> Result<String>;
+    ) -> Result<Option<String>>;
 
     /// Connect to a paired host over `alan/ap/1`, either bootstrapping a fresh lease
     /// or reattaching an existing `lease_id` via `/leases/<id>/pid`.
@@ -360,6 +361,9 @@ pub trait RemoteNamespaceConnector: Send + Sync {
 pub struct IrohApConnector {
     pub timeout: Duration,
     pub use_default_relay: bool,
+    /// Optional app-configured registration secret for `POST /v1/register` on the
+    /// stateless APNs wake bridge (persisted `0600` in Application Support on iOS).
+    pub wake_register_secret: Option<String>,
 }
 
 impl Default for IrohApConnector {
@@ -367,6 +371,7 @@ impl Default for IrohApConnector {
         Self {
             timeout: Duration::from_secs(10),
             use_default_relay: true,
+            wake_register_secret: None,
         }
     }
 }
@@ -389,14 +394,31 @@ impl RemoteNamespaceConnector for IrohApConnector {
         &self,
         apns_token: &str,
         wake_bridge_url: &str,
-    ) -> Result<String> {
+    ) -> Result<Option<String>> {
         #[derive(Deserialize)]
         struct RegisterResponse {
             wake_secret: String,
         }
 
-        let register_secret = std::env::var("ALAN_WAKE_REGISTER_SECRET")
-            .context("ALAN_WAKE_REGISTER_SECRET is required to register an APNs wake capability")?;
+        let Some(register_secret) = self
+            .wake_register_secret
+            .clone()
+            .or_else(|| {
+                let path = crate::platform_ios::default_wake_config_path();
+                std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                    .and_then(|v| {
+                        v.get("register_secret")
+                            .and_then(|s| s.as_str())
+                            .map(str::to_string)
+                    })
+            })
+            .or_else(|| std::env::var("ALAN_WAKE_REGISTER_SECRET").ok())
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return Ok(None);
+        };
         let register_url = if let Some(base) = wake_bridge_url.strip_suffix("/v1/wake") {
             format!("{base}/v1/register")
         } else {
@@ -426,7 +448,7 @@ impl RemoteNamespaceConnector for IrohApConnector {
             body.wake_secret.starts_with("wk1.") && body.wake_secret.len() >= 32,
             "wake bridge returned malformed wake_secret"
         );
-        Ok(body.wake_secret)
+        Ok(Some(body.wake_secret))
     }
 
     async fn pair(

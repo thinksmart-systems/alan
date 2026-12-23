@@ -192,8 +192,10 @@ impl RemoteNamespaceConnector for InMemoryRemoteFixture {
         &self,
         _apns_token: &str,
         _wake_bridge_url: &str,
-    ) -> Result<String> {
-        Ok("wk1.fixturenonce123456.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string())
+    ) -> Result<Option<String>> {
+        Ok(Some(
+            "wk1.fixturenonce123456.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+        ))
     }
 
     async fn pair(
@@ -803,7 +805,7 @@ async fn expired_lease_on_foreground_return_recovers_with_fresh_bootstrap() {
             &self,
             apns_token: &str,
             wake_bridge_url: &str,
-        ) -> Result<String> {
+        ) -> Result<Option<String>> {
             self.inner
                 .provision_wake_secret(apns_token, wake_bridge_url)
                 .await

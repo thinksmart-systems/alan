@@ -28,6 +28,7 @@ pub struct MobileUiState {
     pub snapshot: MobileSnapshot,
     pub pairing_token_draft: String,
     pub yield_drafts: BTreeMap<String, String>,
+    pub guidance_drafts: BTreeMap<String, String>,
     pub capture_draft: String,
     pub selected_capture_agent: Option<String>,
     pub status_banner: Option<String>,
@@ -274,20 +275,51 @@ pub fn yields_view(
     list
 }
 
-/// Screen 2: Active Workstreams with live progress, Guidance hint, and Interrupt/Takeover.
-pub fn workstreams_view(workstreams: &[WorkstreamSummary], on_action: &ActionCallback) -> View {
+/// Screen 2: Active Workstreams with live progress, editable Guidance input, and Interrupt/Takeover.
+pub fn workstreams_view(
+    workstreams: &[WorkstreamSummary],
+    guidance_drafts: &BTreeMap<String, String>,
+    on_action: &ActionCallback,
+) -> View {
     let mut list = vstack().w_full().gap(px(12.0)).p(px(16.0));
     if workstreams.is_empty() {
         return list
             .child(text("No active Workstreams on the paired Mac.").text_color(rgb(0x94A3B8)));
     }
     for ws in workstreams {
+        let current_guidance = guidance_drafts
+            .get(&ws.agent_path)
+            .cloned()
+            .unwrap_or_default();
+        let draft_cb = Arc::clone(on_action);
+        let draft_path = ws.agent_path.clone();
         let guide_cb = Arc::clone(on_action);
         let guide_path = ws.agent_path.clone();
+        let guide_text = current_guidance.clone();
         let interrupt_cb = Arc::clone(on_action);
         let interrupt_path = ws.agent_path.clone();
-        let mut actions = hstack()
+
+        let guidance_row = hstack()
+            .w_full()
             .gap(px(8.0))
+            .child(
+                input()
+                    .placeholder("Steer this Workstream…")
+                    .value(current_guidance)
+                    .on_change(move |next: &str| {
+                        draft_cb(UiAction::UpdateGuidanceDraft {
+                            agent_path: draft_path.clone(),
+                            draft: next.to_owned(),
+                        });
+                    })
+                    .flex_1()
+                    .h(px(34.0))
+                    .px(px(10.0))
+                    .bg(rgb(0x0F1217))
+                    .border_1()
+                    .border_color(rgb(0x272B33))
+                    .rounded(px(8.0)),
+            )
             .child(
                 hstack()
                     .px(px(10.0))
@@ -298,25 +330,26 @@ pub fn workstreams_view(workstreams: &[WorkstreamSummary], on_action: &ActionCal
                     .on_press(move || {
                         guide_cb(UiAction::SteerWorkstream {
                             agent_path: guide_path.clone(),
-                            guidance: "Continue with current plan".to_string(),
+                            guidance: guide_text.clone(),
                         });
                     })
                     .child(text("Guide").text_color(rgb(0xE2E8F0))),
-            )
-            .child(
-                hstack()
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(8.0))
-                    .bg(rgb(0x4C1D24))
-                    .cursor_pointer()
-                    .on_press(move || {
-                        interrupt_cb(UiAction::InterruptWorkstream {
-                            agent_path: interrupt_path.clone(),
-                        });
-                    })
-                    .child(text("Interrupt").text_color(rgb(0xFCA5A5))),
             );
+
+        let mut actions = hstack().gap(px(8.0)).child(
+            hstack()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(8.0))
+                .bg(rgb(0x4C1D24))
+                .cursor_pointer()
+                .on_press(move || {
+                    interrupt_cb(UiAction::InterruptWorkstream {
+                        agent_path: interrupt_path.clone(),
+                    });
+                })
+                .child(text("Interrupt").text_color(rgb(0xFCA5A5))),
+        );
         if ws.delegation.is_some_and(|d| d.action == "takeover") {
             let takeover_cb = Arc::clone(on_action);
             let takeover_path = ws.agent_path.clone();
@@ -338,7 +371,7 @@ pub fn workstreams_view(workstreams: &[WorkstreamSummary], on_action: &ActionCal
 
         let card = vstack()
             .w_full()
-            .gap(px(6.0))
+            .gap(px(8.0))
             .p(px(14.0))
             .bg(rgb(0x1B1F27))
             .rounded(px(12.0))
@@ -349,6 +382,7 @@ pub fn workstreams_view(workstreams: &[WorkstreamSummary], on_action: &ActionCal
                     .child(text(ws.title.clone()).text_color(rgb(0xF8FAFC)))
                     .child(text(ws.activity.label()).text_color(rgb(0x38BDF8))),
             )
+            .child(guidance_row)
             .child(actions);
         list = list.child(card);
     }
