@@ -960,6 +960,12 @@ mod tests {
                 (a, s)
             });
             assert!(store.settings_open.get_untracked());
+            // Agent tile keeps owning the live canvas even while Settings is focused.
+            store
+                .desktop
+                .owner
+                .set(Target::Agent("boot-1".into(), "/agent/1".into()));
+            assert!(surface::owns_canvas(store, ids.0));
             // Focusing the agent tile must keep the Settings tile open on the board.
             store.activate(ids.0);
             ids
