@@ -24,7 +24,8 @@ use crate::rollout::{
 mod engine;
 pub mod hygiene;
 pub mod reflection;
-mod reflection_cluster;
+#[cfg(test)]
+mod reflection_cluster_tests;
 pub mod reflection_judge;
 mod reflection_scripts;
 pub(super) use engine::run_deferred_dream_action;
@@ -42,7 +43,6 @@ pub use reflection::{
     load_reflection_proposal, load_reflection_proposals, load_rollout_items_for_proposals,
     persist_reflection_proposals, revert_applied_reflection,
 };
-use reflection_cluster::render_pending_reflection_keys_section;
 pub use reflection_judge::{
     BlindJudgeVerdict, BlindJudgeWinner, DEFAULT_BLIND_JUDGE_MAX_CONTROL_FRAMES,
     DEFAULT_BLIND_JUDGE_MAX_FAILURE_FRAMES, filter_proposals_with_blind_llm_judge,
@@ -799,6 +799,85 @@ pub(super) async fn collect_rollout_contrast_reflections(
         }
     }
     signals
+}
+
+pub(super) fn render_pending_reflection_keys_section(
+    disk_proposals: &[DreamReflectionProposal],
+    prior_patches: &[DreamAnalysisPatch],
+) -> String {
+    use crate::runtime::executable_arena::validate_no_raw_host_path;
+    use reflection_scripts::{
+        normalize_pattern_key, sanitize_bounded_text, validate_reflection_target_path,
+    };
+
+    const MAX_HINTS: usize = 20;
+    const MAX_SUMMARY_CHARS: usize = 120;
+    const MAX_CONTEXT_CHARS: usize = 3_000;
+
+    let mut lines = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut used_chars = 0usize;
+
+    let mut push_hint = |kind: ReflectionTargetKind,
+                         raw_path: &str,
+                         raw_key: &str,
+                         raw_summary: &str| {
+        if lines.len() >= MAX_HINTS {
+            return;
+        }
+        let Some(target_path) = validate_reflection_target_path(kind, raw_path) else {
+            return;
+        };
+        if redact_secret_tokens(raw_key) != raw_key || validate_no_raw_host_path(raw_key).is_err() {
+            return;
+        }
+        let pattern_key = normalize_pattern_key(raw_key);
+        if pattern_key.is_empty() {
+            return;
+        }
+        let summary =
+            sanitize_bounded_text(raw_summary, MAX_SUMMARY_CHARS).replace(['\n', '\r'], " ");
+        if validate_no_raw_host_path(&target_path).is_err()
+            || validate_no_raw_host_path(&summary).is_err()
+            || !seen.insert((kind, target_path.clone(), pattern_key.clone()))
+        {
+            return;
+        }
+        let kind_label = match kind {
+            ReflectionTargetKind::SkillPatch => "skill_patch",
+            ReflectionTargetKind::SkillDraft => "skill_draft",
+            ReflectionTargetKind::UserPreference => "user_preference",
+            ReflectionTargetKind::SystemDiagnostic => "system_diagnostic",
+        };
+        let line = if summary.is_empty() {
+            format!("- [{kind_label}] target={target_path} pattern_key={pattern_key}")
+        } else {
+            format!("- [{kind_label}] target={target_path} pattern_key={pattern_key} — {summary}")
+        };
+        let line_chars = line.chars().count() + 1;
+        if used_chars + line_chars <= MAX_CONTEXT_CHARS {
+            used_chars += line_chars;
+            lines.push(line);
+        }
+    };
+
+    for p in disk_proposals {
+        push_hint(p.target_kind, &p.target_path, &p.pattern_key, &p.summary);
+    }
+    for patch in prior_patches {
+        for r in &patch.reflections {
+            push_hint(r.target_kind, &r.target_path, &r.pattern_key, &r.summary);
+        }
+    }
+
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\n<pending_reflection_patterns>\n{}\n</pending_reflection_patterns>",
+            lines.join("\n")
+        )
+    }
 }
 
 fn render_tool_call_block(record: &ToolCallRecord) -> String {

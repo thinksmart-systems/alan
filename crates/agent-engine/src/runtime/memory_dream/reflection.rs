@@ -140,17 +140,6 @@ pub struct DecisionPointEvalDelta {
     pub proposed_passed: bool,
 }
 
-/// Intermediate bucket accumulated during cross-rollout reflection aggregation.
-#[derive(Default)]
-pub(super) struct ReflectionBucket {
-    pub(super) rollouts: BTreeSet<String>,
-    pub(super) summary: String,
-    pub(super) unified_diff: Option<String>,
-    pub(super) dimension: Option<ReflectionDimension>,
-    pub(super) experience: Option<TransferableExperience>,
-    pub(super) companion_scripts: Vec<ProposedSkillScript>,
-}
-
 /// Aggregate raw reflection candidates across rollouts, enforcing the
 /// cross-rollout recurrence gate (`min_distinct_rollouts`), secret redaction,
 /// safe relative target-path validation, and conservative canonical-token
@@ -159,9 +148,18 @@ pub fn aggregate_recurring_reflections(
     candidates: &[DreamAnalyzedReflection],
     min_distinct_rollouts: usize,
 ) -> Vec<DreamReflectionProposal> {
+    #[derive(Default)]
+    struct Bucket {
+        rollouts: BTreeSet<String>,
+        summary: String,
+        unified_diff: Option<String>,
+        dimension: Option<ReflectionDimension>,
+        experience: Option<TransferableExperience>,
+        companion_scripts: Vec<ProposedSkillScript>,
+    }
+
     let min_rollouts = min_distinct_rollouts.max(1);
-    let mut buckets: BTreeMap<(ReflectionTargetKind, String, String), ReflectionBucket> =
-        BTreeMap::new();
+    let mut buckets: BTreeMap<(ReflectionTargetKind, String, String), Bucket> = BTreeMap::new();
 
     for candidate in candidates {
         let rollout_id = candidate.evidence_rollout.trim();
@@ -195,39 +193,97 @@ pub fn aggregate_recurring_reflections(
         if entry.summary.is_empty() {
             entry.summary = summary;
         }
-        if entry.dimension.is_none() {
-            entry.dimension = candidate.dimension;
-        }
-        if entry.experience.is_none()
-            && let Some(raw_exp) = candidate.experience.as_ref()
-        {
-            entry.experience = sanitize_experience(raw_exp);
+        entry.dimension = entry.dimension.or(candidate.dimension);
+        if entry.experience.is_none() {
+            entry.experience = candidate.experience.as_ref().and_then(sanitize_experience);
         }
         if entry.unified_diff.is_none()
             && candidate.target_kind != ReflectionTargetKind::SystemDiagnostic
-            && let Some(raw_diff) = candidate.unified_diff.as_deref()
         {
-            let cleaned = sanitize_bounded_text(raw_diff, MAX_REFLECTION_DIFF_CHARS);
-            if !cleaned.is_empty() {
-                entry.unified_diff = Some(cleaned);
-            }
+            entry.unified_diff = candidate
+                .unified_diff
+                .as_deref()
+                .map(|d| sanitize_bounded_text(d, MAX_REFLECTION_DIFF_CHARS))
+                .filter(|d| !d.is_empty());
         }
-        for script in sanitized_scripts {
+        for s in sanitized_scripts {
             if !entry
                 .companion_scripts
                 .iter()
-                .any(|existing| existing.relative_path == script.relative_path)
+                .any(|e| e.relative_path == s.relative_path)
             {
-                entry.companion_scripts.push(script);
+                entry.companion_scripts.push(s);
             }
         }
     }
 
-    let clustered = super::reflection_cluster::cluster_reflection_buckets(buckets);
+    let mut ordered: Vec<_> = buckets.into_iter().collect();
+    ordered.sort_by(|((ak, ap, akey), ab), ((bk, bp, bkey), bb)| {
+        (
+            std::cmp::Reverse(ab.rollouts.len()),
+            ak,
+            ap,
+            akey.len(),
+            akey,
+        )
+            .cmp(&(
+                std::cmp::Reverse(bb.rollouts.len()),
+                bk,
+                bp,
+                bkey.len(),
+                bkey,
+            ))
+    });
+    type BucketKey = (ReflectionTargetKind, String, String);
+    let mut clusters: Vec<(BucketKey, Bucket, BTreeSet<String>)> =
+        Vec::with_capacity(ordered.len());
+    for ((target_kind, target_path, pattern_key), bucket) in ordered {
+        let mut tokens = extract_substantive_tokens(&pattern_key);
+        tokens.extend(extract_substantive_tokens(&bucket.summary));
+        if let Some(exp) = &bucket.experience {
+            tokens.extend(extract_substantive_tokens(&exp.cue));
+        }
+        let best_idx = clusters
+            .iter()
+            .enumerate()
+            .filter(|(_, ((ck, cp, _), cb, _))| {
+                *ck == target_kind && *cp == target_path && cb.dimension == bucket.dimension
+            })
+            .filter_map(|(idx, (_, _, seed))| {
+                let shared = seed.intersection(&tokens).count();
+                let union = seed.union(&tokens).count().max(1);
+                let jaccard = shared as f64 / union as f64;
+                ((shared >= 3 && jaccard >= 0.30) || (shared >= 2 && jaccard >= 0.50))
+                    .then_some((idx, jaccard))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(idx, _)| idx);
+        if let Some(idx) = best_idx {
+            let target = &mut clusters[idx].1;
+            target.rollouts.extend(bucket.rollouts);
+            if target.summary.is_empty() {
+                target.summary = bucket.summary;
+            }
+            target.dimension = target.dimension.or(bucket.dimension);
+            target.experience = target.experience.take().or(bucket.experience);
+            target.unified_diff = target.unified_diff.take().or(bucket.unified_diff);
+            for s in bucket.companion_scripts {
+                if !target
+                    .companion_scripts
+                    .iter()
+                    .any(|e| e.relative_path == s.relative_path)
+                {
+                    target.companion_scripts.push(s);
+                }
+            }
+        } else {
+            clusters.push(((target_kind, target_path, pattern_key), bucket, tokens));
+        }
+    }
 
     let created_at = Utc::now().to_rfc3339();
     let mut proposals = Vec::new();
-    for ((target_kind, target_path, pattern_key), bucket) in clustered {
+    for ((target_kind, target_path, pattern_key), bucket, _) in clusters {
         if bucket.rollouts.len() < min_rollouts {
             continue;
         }
@@ -852,19 +908,15 @@ pub(super) fn record_reflection_pre_image(
     proposal_id: &str,
     prior_bytes: &[u8],
 ) -> Result<PathBuf> {
-    let rev_root = memory_dir.join(".revisions");
-    if let Ok(meta) = fs::symlink_metadata(&rev_root) {
-        ensure!(
-            meta.is_dir() && !meta.file_type().is_symlink(),
-            ".revisions must be a real non-symlink directory"
-        );
-    }
     let snap_dir = memory_dir.join(REFLECTION_REVISIONS_SUBDIR);
-    if let Ok(meta) = fs::symlink_metadata(&snap_dir) {
-        ensure!(
-            meta.is_dir() && !meta.file_type().is_symlink(),
-            "{REFLECTION_REVISIONS_SUBDIR} must be a real non-symlink directory"
-        );
+    for dir in [memory_dir.join(".revisions"), snap_dir.clone()] {
+        if let Ok(meta) = fs::symlink_metadata(&dir) {
+            ensure!(
+                meta.is_dir() && !meta.file_type().is_symlink(),
+                "{} must be a real non-symlink directory",
+                dir.display()
+            );
+        }
     }
     fs::create_dir_all(&snap_dir)
         .with_context(|| format!("create reflection snapshot dir {}", snap_dir.display()))?;
@@ -879,16 +931,12 @@ pub(super) fn record_reflection_pre_image(
 pub(super) fn write_atomic_synced(target: &Path, bytes: &[u8]) -> Result<()> {
     let parent = target
         .parent()
-        .ok_or_else(|| anyhow!("missing parent directory for {}", target.display()))?;
-    let mut temp = NamedTempFile::new_in(parent)
-        .with_context(|| format!("create temp file in {}", parent.display()))?;
-    temp.write_all(bytes)
-        .with_context(|| format!("write temp file for {}", target.display()))?;
-    temp.as_file()
-        .sync_all()
-        .with_context(|| format!("sync temp file for {}", target.display()))?;
+        .ok_or_else(|| anyhow!("missing parent for {}", target.display()))?;
+    let mut temp = NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
     temp.persist(target)
-        .map_err(|err| err.error)
+        .map_err(|e| e.error)
         .with_context(|| format!("persist {}", target.display()))?;
     Ok(())
 }
@@ -898,30 +946,32 @@ fn candidate_references_dropped_script(
     raw_scripts: &[ProposedSkillScript],
     kept_scripts: &[ProposedSkillScript],
 ) -> bool {
-    if raw_scripts.len() <= kept_scripts.len() {
-        return false;
-    }
-    let Some(diff) = unified_diff else {
+    let (Some(diff), true) = (unified_diff, raw_scripts.len() > kept_scripts.len()) else {
         return false;
     };
-    let kept_subpaths: BTreeSet<&str> = kept_scripts
+    fn sub(s: &ProposedSkillScript) -> Option<&str> {
+        s.relative_path.split_once("/scripts/").map(|(_, p)| p)
+    }
+    let kept: BTreeSet<&str> = kept_scripts.iter().filter_map(sub).collect();
+    let dropped: BTreeSet<&str> = raw_scripts
         .iter()
-        .filter_map(|s| s.relative_path.split_once("/scripts/").map(|(_, sub)| sub))
+        .filter_map(sub)
+        .filter(|p| !kept.contains(p))
         .collect();
-    let dropped_subpaths: BTreeSet<&str> = raw_scripts
-        .iter()
-        .filter_map(|s| s.relative_path.split_once("/scripts/").map(|(_, sub)| sub))
-        .filter(|sub| !kept_subpaths.contains(sub))
-        .collect();
-    if dropped_subpaths.is_empty() {
+    if dropped.is_empty() {
         return false;
     }
-    match super::reflection_scripts::extract_relative_script_references(diff) {
-        Ok(refs) => refs
-            .iter()
-            .any(|(sub, _)| dropped_subpaths.contains(sub.as_str())),
-        Err(_) => true,
-    }
+    super::reflection_scripts::extract_relative_script_references(diff).map_or(true, |r| {
+        r.iter().any(|(p, _)| dropped.contains(p.as_str()))
+    })
+}
+
+fn extract_substantive_tokens(text: &str) -> BTreeSet<String> {
+    const STOPWORDS: &str = "the and for with from that this into onto over under not nor but are was were been being have has had did does doing will would could should may might must can when where while before after during about above below between through without within using used use instead rather only also just very more most some any all each every both few many much other such same than then too out off per via non pre post skill skills rollout rollouts error errors fail failed failure failures issue issues problem fix fixed check checks run running always never ensure avoid add added missing repeated recurring workflow friction arena contrast contender select selected keep base compose probe inv dom diagnostic system recovery decision point tool result file files task step steps";
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .map(str::to_ascii_lowercase)
+        .filter(|tok| tok.len() >= 3 && !STOPWORDS.split_ascii_whitespace().any(|w| w == tok))
+        .collect()
 }
 
 fn deterministic_proposal_id(
@@ -929,10 +979,10 @@ fn deterministic_proposal_id(
     target_path: &str,
     pattern_key: &str,
 ) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(format!("{kind:?}\n{target_path}\n{pattern_key}").as_bytes());
-    let hex_digest = hex::encode(hasher.finalize());
-    format!("refl-{}", &hex_digest[..12])
+    let digest = hex::encode(Sha256::digest(format!(
+        "{kind:?}\n{target_path}\n{pattern_key}"
+    )));
+    format!("refl-{}", &digest[..12])
 }
 
 #[cfg(test)]
