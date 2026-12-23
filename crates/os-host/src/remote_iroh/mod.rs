@@ -4,6 +4,7 @@
 //! This module implements ADR-0028 D11 and ADR-0072 M2 while keeping
 //! `alan-kernel` and `alan-ap` completely free of `iroh` dependencies.
 
+pub(crate) mod dial;
 pub mod pairing;
 pub mod reverse_export;
 pub mod sleep_guard;
@@ -137,21 +138,94 @@ impl Default for IrohTransportConfig {
 }
 
 /// Best-effort local machine label for pairing metadata.
+///
+/// Resolution order: `ALAN_DEVICE_LABEL` override -> OS hostname (`gethostname(2)`) ->
+/// `HOSTNAME` env -> OS-specific fallback (`alan-mac` / `alan-linux` / `alan-host`).
 pub fn default_device_label() -> String {
-    if let Ok(name) = std::env::var("ALAN_DEVICE_LABEL") {
-        let trimmed = name.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    if let Ok(name) = std::env::var("HOSTNAME") {
-        let trimmed = name.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    "alan-mac".to_string()
+    resolve_device_label(
+        std::env::var("ALAN_DEVICE_LABEL").ok().as_deref(),
+        os_hostname().as_deref(),
+        std::env::var("HOSTNAME").ok().as_deref(),
+        platform_fallback_device_label(),
+    )
 }
+
+fn resolve_device_label(
+    env_override: Option<&str>,
+    os_host: Option<&str>,
+    env_host: Option<&str>,
+    platform_fallback: &str,
+) -> String {
+    if let Some(label) = env_override.and_then(sanitize_explicit_device_label) {
+        return label;
+    }
+    if let Some(label) = os_host.and_then(sanitize_hostname_label) {
+        return label;
+    }
+    if let Some(label) = env_host.and_then(sanitize_hostname_label) {
+        return label;
+    }
+    platform_fallback.to_string()
+}
+
+fn sanitize_explicit_device_label(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn sanitize_hostname_label(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let short = trimmed.split('.').next().unwrap_or(trimmed);
+    let cleaned = sanitize_explicit_device_label(short)?;
+    if cleaned.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    Some(cleaned)
+}
+
+#[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "POSIX gethostname query for default device label"
+)]
+fn os_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is a valid writable stack buffer of length `buf.len()`.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    std::str::from_utf8(&buf[..len]).ok().map(str::to_string)
+}
+
+#[cfg(not(unix))]
+fn os_hostname() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok()
+}
+
+fn platform_fallback_device_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "alan-mac"
+    } else if cfg!(target_os = "linux") {
+        "alan-linux"
+    } else {
+        "alan-host"
+    }
+}
+
+pub use dial::DEFAULT_REMOTE_CONNECT_TIMEOUT;
 
 pub use alan_service_manager::{
     REVERSE_EXPORT_MOUNT_PREFIX, RemoteAccessService, RemoteBootstrapRequest, RemoteHandoffReceipt,
@@ -173,3 +247,61 @@ pub use wake::{
     DEFAULT_WAKE_OBSERVER_POLL, HostWakeDispatcher, WAKE_GENERIC_TITLE, WakeBridgePayload,
     WakeDispatchConfig, WakeDispatchOutcome, WakeSignal, WakeTriggerKind, spawn_host_wake_observer,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_device_label_prefers_explicit_then_os_hostname_then_env_then_platform() {
+        assert_eq!(
+            resolve_device_label(
+                Some("  custom-lab\n"),
+                Some("officelab.local"),
+                Some("env-host"),
+                "alan-linux",
+            ),
+            "custom-lab"
+        );
+        assert_eq!(
+            resolve_device_label(
+                None,
+                Some("officelab.local"),
+                Some("env-host"),
+                "alan-linux"
+            ),
+            "officelab"
+        );
+        assert_eq!(
+            resolve_device_label(None, Some("localhost"), Some("devbox.corp"), "alan-linux"),
+            "devbox"
+        );
+        assert_eq!(
+            resolve_device_label(None, None, None, "alan-linux"),
+            "alan-linux"
+        );
+        assert_eq!(
+            resolve_device_label(
+                None,
+                Some("   "),
+                Some("localhost.localdomain"),
+                "alan-host"
+            ),
+            "alan-host"
+        );
+    }
+
+    #[test]
+    fn default_device_label_uses_os_hostname_or_platform_fallback() {
+        let label = default_device_label();
+        assert!(!label.is_empty());
+        assert!(!label.chars().any(char::is_control));
+
+        #[cfg(target_os = "linux")]
+        assert_eq!(platform_fallback_device_label(), "alan-linux");
+        #[cfg(target_os = "macos")]
+        assert_eq!(platform_fallback_device_label(), "alan-mac");
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        assert_eq!(platform_fallback_device_label(), "alan-host");
+    }
+}

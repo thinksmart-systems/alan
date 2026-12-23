@@ -5,14 +5,14 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use alan_os_host::remote_iroh::{
-    DEFAULT_PAIR_TTL_SECS, IrohRelayConfig, IrohRemoteClient, PairingToken, RemoteHostStore,
-    default_device_label,
+    DEFAULT_PAIR_TTL_SECS, DEFAULT_REMOTE_CONNECT_TIMEOUT, IrohRelayConfig, IrohRemoteClient,
+    PairingToken, RemoteHostStore, default_device_label,
 };
 use alan_os_host::{HostCommandPlane, MountPeerRequest};
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 
-const PAIR_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const PAIR_CONNECT_TIMEOUT: Duration = DEFAULT_REMOTE_CONNECT_TIMEOUT;
 
 /// Top-level `alan remote ...` arguments.
 #[derive(Args, Debug, Clone)]
@@ -38,6 +38,9 @@ pub enum RemoteAction {
         /// Custom self-hosted `iroh-relay` URLs (repeatable; defaults to public Iroh relays)
         #[arg(long = "relay", value_name = "URL")]
         relays: Vec<String>,
+        /// Bypass direct IP addresses and pair strictly over relay (used with `--join`)
+        #[arg(long = "relay-only", requires = "join")]
+        relay_only: bool,
         /// Runtime directory of the live Alan host (defaults to canonical host)
         #[arg(long = "runtime-dir", value_name = "PATH")]
         runtime_dir: Option<PathBuf>,
@@ -75,6 +78,9 @@ pub enum RemoteAction {
         /// Custom self-hosted `iroh-relay` URLs (repeatable)
         #[arg(long = "relay", value_name = "URL")]
         relays: Vec<String>,
+        /// Bypass direct IP addresses and dial strictly over relay
+        #[arg(long = "relay-only")]
+        relay_only: bool,
         /// Runtime directory of the live Alan host (defaults to canonical host)
         #[arg(long = "runtime-dir", value_name = "PATH")]
         runtime_dir: Option<PathBuf>,
@@ -120,6 +126,7 @@ pub(crate) async fn run_with_store(store: &RemoteHostStore, args: RemoteArgs) ->
             label,
             ttl,
             relays,
+            relay_only,
             runtime_dir,
             json,
         } => {
@@ -127,11 +134,12 @@ pub(crate) async fn run_with_store(store: &RemoteHostStore, args: RemoteArgs) ->
                 let token = PairingToken::parse(&raw_token)?;
                 let device_label = label.unwrap_or_else(default_device_label);
                 let relay_cfg = resolve_relay_config(store, relays)?;
-                let paired = IrohRemoteClient::pair_with_token(
+                let paired = IrohRemoteClient::pair_with_token_relay_only(
                     store,
                     &token,
                     &device_label,
                     relay_cfg,
+                    relay_only,
                     PAIR_CONNECT_TIMEOUT,
                 )
                 .await?;
@@ -272,6 +280,7 @@ pub(crate) async fn run_with_store(store: &RemoteHostStore, args: RemoteArgs) ->
             alias,
             target_pid,
             relays,
+            relay_only,
             runtime_dir,
             json,
         } => {
@@ -282,6 +291,7 @@ pub(crate) async fn run_with_store(store: &RemoteHostStore, args: RemoteArgs) ->
                     alias,
                     target_pid,
                     relays,
+                    relay_only,
                 })
                 .await?;
             if json {
@@ -494,6 +504,7 @@ mod tests {
             "42",
             "--relay",
             "https://relay.example.com",
+            "--relay-only",
             "--json",
         ])
         .unwrap();
@@ -504,6 +515,7 @@ mod tests {
                     alias,
                     target_pid,
                     relays,
+                    relay_only,
                     json,
                     ..
                 },
@@ -515,7 +527,30 @@ mod tests {
         assert_eq!(alias.as_deref(), Some("studio-peer"));
         assert_eq!(target_pid, Some(42));
         assert_eq!(relays, vec!["https://relay.example.com"]);
+        assert!(relay_only);
         assert!(json);
+
+        // `alan remote pair --relay-only` requires `--join`.
+        assert!(Cli::try_parse_from(["alan", "remote", "pair", "--relay-only"]).is_err());
+        let join_relay_only = Cli::try_parse_from([
+            "alan",
+            "remote",
+            "pair",
+            "--join",
+            "alan-pair-v1:abc:def:",
+            "--relay-only",
+        ])
+        .unwrap();
+        assert!(matches!(
+            join_relay_only.command,
+            Some(Commands::Remote(RemoteArgs {
+                action: RemoteAction::Pair {
+                    join: Some(_),
+                    relay_only: true,
+                    ..
+                }
+            }))
+        ));
 
         let unm = Cli::try_parse_from([
             "alan",

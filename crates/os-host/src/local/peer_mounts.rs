@@ -7,7 +7,6 @@
 //! It never exposes the importing host's local namespace back to the peer.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use alan_kernel::{Access, LiveNamespace, Pid};
 use alan_service_manager::{RemoteTransportRevocationHook, ServiceManager, validate_export_name};
@@ -18,15 +17,14 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::remote_iroh::{
-    IrohRelayConfig, IrohRemoteClient, RemoteAttachedNamespace, RemoteHostStore,
+    DEFAULT_REMOTE_CONNECT_TIMEOUT, IrohRelayConfig, IrohRemoteClient, RemoteAttachedNamespace,
+    RemoteHostStore,
 };
 
 use super::{HostCommandPlane, LocalRequest, LocalResponse};
 
 /// Canonical namespace mount root for directional peer imports (ADR-0028 D12).
 pub const PEER_MOUNT_PREFIX: &str = "/mnt/peer";
-
-const PEER_MOUNT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Request to directionally mount a paired peer's `aP` tree at `/mnt/peer/<alias>`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +41,9 @@ pub struct MountPeerRequest {
     /// Optional custom `iroh-relay` URLs overriding the Host Store default.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relays: Vec<String>,
+    /// Bypass direct IP addresses and dial strictly over the configured relay.
+    #[serde(default)]
+    pub relay_only: bool,
 }
 
 /// Observable summary of an active directional `/mnt/peer/<alias>` mount.
@@ -155,12 +156,13 @@ impl PeerMountManager {
             resolve_target_namespaces(service_manager, request.target_pid).await?;
         let relay = self.resolve_relay(&store, &request.relays)?;
 
-        let attached = IrohRemoteClient::connect_peer(
+        let attached = IrohRemoteClient::connect_peer_with_relay_only(
             &store,
             &peer_record.peer_id,
             relay,
+            request.relay_only,
             None,
-            PEER_MOUNT_CONNECT_TIMEOUT,
+            DEFAULT_REMOTE_CONNECT_TIMEOUT,
         )
         .await?;
 
