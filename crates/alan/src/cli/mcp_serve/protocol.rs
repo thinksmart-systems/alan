@@ -126,6 +126,15 @@ pub(crate) fn tool_definitions() -> Value {
                     "properties": {
                         "instance_id": { "type": "string" },
                         "prompt": { "type": "string" },
+                        "goal": {
+                            "type": "object",
+                            "description": "Attach a saved goal objective for this force_agent follow_up. On completion, inspect alan_wait.artifact_check.accepted separately from turn status.",
+                            "properties": {
+                                "id": { "type": "string", "format": "uuid" },
+                                "revision": { "type": "integer", "minimum": 1 }
+                            },
+                            "required": ["id", "revision"], "additionalProperties": false
+                        },
                         "target": { "type": "string", "description": "Target agent path (default /agent/root)." },
                         "mode": { "type": "string", "enum": ["steer", "follow_up", "next_turn"] },
                         "intent": { "type": "string", "enum": ["agent", "force_agent", "command"] },
@@ -138,7 +147,7 @@ pub(crate) fn tool_definitions() -> Value {
             },
             {
                 "name": "alan_wait",
-                "description": "Wait for settlement, a turn or a yield. Queued results stop at each turn_finished boundary with submission_id. After timeout wait again on the same target without resubmitting.",
+                "description": "Wait for settlement, a turn or a yield. Queued results stop at each turn_finished boundary with submission_id. For goal submissions require artifact_check.accepted=true independently of turn status. After timeout wait again without resubmitting.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -284,6 +293,7 @@ pub(crate) struct EventBuffer {
     pub(crate) wait_cursor: usize,
     pub(crate) closed: bool,
     pub(crate) pending_submissions: Vec<String>,
+    pub(crate) goals: BTreeMap<String, crate::cli::goal::Reference>,
     next_control_wait_id: u64,
     control_wait_floors: Vec<(u64, usize)>,
 }
@@ -443,6 +453,7 @@ impl EventCollector {
 
 #[derive(Default)]
 pub(crate) struct WaitAccumulator {
+    pub(crate) goal: Option<crate::cli::goal::Reference>,
     pub(crate) submission_id: Option<String>,
     pub(crate) answer: String,
     pub(crate) actions: BTreeMap<String, Value>,
@@ -564,12 +575,16 @@ fn scan_wait_events_inner(
                 if !had_pending || matched {
                     acc.submission_id = Some(submission_id.clone());
                     acc.turn_status = Some(*status);
+                    acc.goal = buffer.goals.remove(submission_id);
                     if let Some(err) = error {
                         acc.error = Some(err.clone());
                     } else if *status == UiInputStatus::Completed {
                         acc.error = None;
                     }
-                    if until == "turn_finished" || !buffer.pending_submissions.is_empty() {
+                    if acc.goal.is_some()
+                        || until == "turn_finished"
+                        || !buffer.pending_submissions.is_empty()
+                    {
                         acc.stop_reason = Some("turn_finished");
                         return true;
                     }

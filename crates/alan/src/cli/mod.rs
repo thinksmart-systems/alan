@@ -9,6 +9,7 @@ pub mod dispatch;
 pub mod doctor;
 pub mod fileserver_gdrive;
 pub mod fileserver_github;
+pub mod goal;
 pub mod host;
 pub mod host_serve;
 pub(crate) mod host_serve_mounts;

@@ -209,6 +209,24 @@ impl SavedProjectGrantStore {
         Ok((record, root.file))
     }
 
+    /// Open a checked, read-only view for owner-side artifact inspection.
+    /// The saved grant supplies the same directory identity and policy as activation.
+    pub fn read_only_tree_at_revision(
+        &self,
+        id: &str,
+        revision: u64,
+    ) -> Result<alan_ap::InProcessTransport> {
+        let (grant, directory) = self.validated_directory(id)?;
+        ensure!(grant.revision == revision, "saved grant changed");
+        Ok(native_export_checked(
+            &grant.namespace_path,
+            &grant.canonical_path,
+            HostMountAccess::ReadOnly,
+            Some(&directory),
+        )?
+        .file_tree())
+    }
+
     /// Revalidate and activate a saved grant onto a running Process in `HostMountService`.
     pub fn activate_grant_for_process(
         &self,

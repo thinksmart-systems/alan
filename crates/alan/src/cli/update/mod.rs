@@ -2,6 +2,7 @@
 
 mod app_bundle;
 mod archive;
+pub(crate) use archive::sha256_bytes;
 pub mod channel;
 mod manifest_fetch;
 mod ownership;
