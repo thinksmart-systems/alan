@@ -13,6 +13,10 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::ap_model::{CaptureTarget, MobileApClient, MobileSnapshot, YieldCard};
+use crate::ota_update::{
+    CURRENT_APP_VERSION, OtaManifest, UpdateStatus, build_itms_services_url,
+    configured_manifest_url, fetch_manifest, is_newer_version,
+};
 use crate::platform_ios::{
     AppLifecycleEvent, BiometricDecision, BiometricPrompt, PlatformIos, WakeDeepLink,
     parse_apns_user_info,
@@ -60,6 +64,8 @@ pub enum UiAction {
     SubmitCapture,
     Lifecycle(AppLifecycleEvent),
     WakeNotification(String),
+    CheckForUpdate,
+    InstallUpdate,
 }
 
 /// Active top-level mobile HITE tab.
@@ -99,6 +105,8 @@ pub struct AlanIosController {
     capture_draft: String,
     selected_capture_agent: Option<String>,
     last_status: Option<String>,
+    ota_manifest_url: String,
+    update_status: UpdateStatus,
 }
 
 impl AlanIosController {
@@ -127,7 +135,20 @@ impl AlanIosController {
             capture_draft: String::new(),
             selected_capture_agent: None,
             last_status: None,
+            ota_manifest_url: configured_manifest_url(),
+            update_status: UpdateStatus::Idle,
         }
+    }
+
+    /// Override the OTA `manifest.plist` URL (useful for custom hosts and tests).
+    pub fn with_ota_manifest_url(mut self, manifest_url: impl Into<String>) -> Self {
+        self.ota_manifest_url = manifest_url.into();
+        self
+    }
+
+    /// Current OTA update check status.
+    pub fn update_status(&self) -> &UpdateStatus {
+        &self.update_status
     }
 
     /// Enable automatic `0600` persistence and startup restoration of the paired Mac host.
@@ -541,6 +562,56 @@ impl AlanIosController {
         Ok(sub_id)
     }
 
+    /// Evaluate a parsed OTA manifest against [`CURRENT_APP_VERSION`] and update controller state.
+    pub fn apply_ota_manifest(&mut self, manifest: &OtaManifest) -> Result<UpdateStatus> {
+        let next = if is_newer_version(CURRENT_APP_VERSION, &manifest.bundle_version) {
+            let install_url = build_itms_services_url(&self.ota_manifest_url)?;
+            self.last_status = Some(format!(
+                "Update available: v{} (current v{})",
+                manifest.bundle_version, CURRENT_APP_VERSION
+            ));
+            UpdateStatus::Available {
+                latest_version: manifest.bundle_version.clone(),
+                install_url,
+            }
+        } else {
+            self.last_status = Some(format!("Alan is up to date (v{CURRENT_APP_VERSION})"));
+            UpdateStatus::UpToDate {
+                current_version: CURRENT_APP_VERSION.to_string(),
+            }
+        };
+        self.update_status = next.clone();
+        Ok(next)
+    }
+
+    /// Fetch the configured OTA `manifest.plist` and check whether a newer build is available.
+    pub async fn check_for_update(&mut self) -> Result<UpdateStatus> {
+        self.update_status = UpdateStatus::Checking;
+        match fetch_manifest(&self.ota_manifest_url).await {
+            Ok(manifest) => self.apply_ota_manifest(&manifest),
+            Err(err) => {
+                let message = format!("Update check failed: {err}");
+                self.update_status = UpdateStatus::Error(message.clone());
+                self.last_status = Some(message);
+                Err(err)
+            }
+        }
+    }
+
+    /// Trigger the native iOS `itms-services://` overwrite-install prompt for an available update.
+    pub fn install_available_update(&mut self) -> Result<String> {
+        let UpdateStatus::Available {
+            latest_version,
+            install_url,
+        } = self.update_status.clone()
+        else {
+            bail!("No OTA update available; tap Check Update first");
+        };
+        self.platform.open_url(&install_url)?;
+        self.last_status = Some(format!("Opening iOS installer for v{latest_version}…"));
+        Ok(install_url)
+    }
+
     /// Project the controller's live state into the pure [`crate::views::MobileUiState`]
     /// rendered by the thin NSH root component.
     pub fn ui_state(&self) -> crate::views::MobileUiState {
@@ -565,6 +636,7 @@ impl AlanIosController {
                     .map(|t| t.agent_path.clone())
             }),
             status_banner: self.last_status.clone(),
+            update_status: self.update_status.clone(),
         }
     }
 
@@ -684,6 +756,8 @@ impl AlanIosController {
             UiAction::WakeNotification(raw_json) => {
                 self.handle_wake_notification(&raw_json).await.map(|_| ())
             }
+            UiAction::CheckForUpdate => self.check_for_update().await.map(|_| ()),
+            UiAction::InstallUpdate => self.install_available_update().map(|_| ()),
         };
         if let Err(err) = result {
             self.last_status = Some(err.to_string());

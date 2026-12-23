@@ -1,0 +1,275 @@
+//! Lightweight in-app OTA update checker for `apps/alan-ios` (`itms-services://`).
+//!
+//! Fetches the Tailscale / HTTPS `manifest.plist`, compares `bundle-version` against
+//! the running `CARGO_PKG_VERSION`, and constructs the native iOS
+//! `itms-services://?action=download-manifest&url=...` URL so iOS presents the
+//! overwrite-install prompt directly without requiring Safari.
+
+use std::cmp::Ordering;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+
+/// Default OTA manifest URL hosted on Morris's Tailscale Serve endpoint.
+pub const DEFAULT_OTA_MANIFEST_URL: &str =
+    "https://officelab.stonecat-goldeye.ts.net/alan-ios/manifest.plist";
+
+/// Environment variable overriding [`DEFAULT_OTA_MANIFEST_URL`].
+pub const OTA_MANIFEST_URL_ENV: &str = "ALAN_IOS_OTA_MANIFEST_URL";
+
+/// Running app version compiled into this binary.
+pub const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Parsed fields from an Apple OTA `manifest.plist`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OtaManifest {
+    pub bundle_identifier: String,
+    pub bundle_version: String,
+    pub title: String,
+    pub ipa_url: String,
+}
+
+/// UI-facing state for the in-app OTA update check flow.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum UpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate {
+        current_version: String,
+    },
+    Available {
+        latest_version: String,
+        install_url: String,
+    },
+    Error(String),
+}
+
+/// Return the configured OTA manifest URL (`ALAN_IOS_OTA_MANIFEST_URL` or default).
+pub fn configured_manifest_url() -> String {
+    std::env::var(OTA_MANIFEST_URL_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_OTA_MANIFEST_URL.to_string())
+}
+
+/// Parse an Apple OTA `manifest.plist` XML document into [`OtaManifest`].
+pub fn parse_manifest_plist(xml: &str) -> Result<OtaManifest> {
+    let bundle_identifier = extract_plist_string(xml, "bundle-identifier")
+        .context("manifest.plist missing metadata.bundle-identifier")?;
+    let bundle_version = extract_plist_string(xml, "bundle-version")
+        .context("manifest.plist missing metadata.bundle-version")?;
+    let title = extract_plist_string(xml, "title").unwrap_or_else(|| "Alan".to_string());
+    let ipa_url =
+        extract_plist_string(xml, "url").context("manifest.plist missing assets[].url")?;
+
+    ensure!(
+        !bundle_identifier.trim().is_empty(),
+        "manifest.plist has empty bundle-identifier"
+    );
+    ensure!(
+        !bundle_version.trim().is_empty(),
+        "manifest.plist has empty bundle-version"
+    );
+    ensure!(
+        ipa_url.starts_with("https://"),
+        "manifest.plist software-package url must use https://"
+    );
+
+    Ok(OtaManifest {
+        bundle_identifier,
+        bundle_version,
+        title,
+        ipa_url,
+    })
+}
+
+/// Return `true` when `candidate` is strictly newer than `current` using SemVer ordering.
+pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    let Ok(cur) = parse_semver(current) else {
+        return false;
+    };
+    let Ok(cand) = parse_semver(candidate) else {
+        return false;
+    };
+    compare_semver(&cand, &cur) == Ordering::Greater
+}
+
+/// Build an iOS `itms-services://?action=download-manifest&url=...` install URL
+/// with a percent-encoded HTTPS manifest URL.
+pub fn build_itms_services_url(manifest_url: &str) -> Result<String> {
+    let trimmed = manifest_url.trim();
+    ensure!(
+        trimmed.starts_with("https://") && trimmed.len() > "https://".len(),
+        "OTA manifest URL must be a valid https:// URL"
+    );
+    Ok(format!(
+        "itms-services://?action=download-manifest&url={}",
+        percent_encode_query_value(trimmed)
+    ))
+}
+
+/// Fetch and parse the remote OTA `manifest.plist` over HTTPS.
+pub async fn fetch_manifest(manifest_url: &str) -> Result<OtaManifest> {
+    let trimmed = manifest_url.trim();
+    ensure!(
+        trimmed.starts_with("https://"),
+        "OTA manifest URL must start with https://"
+    );
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .context("build HTTPS client for OTA manifest check")?;
+    let response = client
+        .get(trimmed)
+        .send()
+        .await
+        .with_context(|| format!("fetch OTA manifest from {trimmed}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        bail!("OTA manifest request failed with HTTP {}", status.as_u16());
+    }
+    let body = response
+        .text()
+        .await
+        .context("read OTA manifest response body")?;
+    parse_manifest_plist(&body)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Option<String>,
+}
+
+fn parse_semver(raw: &str) -> Result<SemVer> {
+    let cleaned = raw.trim().trim_start_matches(['v', 'V']);
+    let without_build = cleaned.split('+').next().unwrap_or(cleaned);
+    let (core, pre) = match without_build.split_once('-') {
+        Some((core, pre)) if !pre.is_empty() => (core, Some(pre.to_string())),
+        _ => (without_build, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts
+        .next()
+        .context("missing major version")?
+        .parse::<u64>()
+        .context("invalid major version")?;
+    let minor = parts
+        .next()
+        .unwrap_or("0")
+        .parse::<u64>()
+        .context("invalid minor version")?;
+    let patch = parts
+        .next()
+        .unwrap_or("0")
+        .parse::<u64>()
+        .context("invalid patch version")?;
+    if parts.next().is_some() {
+        bail!("too many version components in `{raw}`");
+    }
+    Ok(SemVer {
+        major,
+        minor,
+        patch,
+        pre,
+    })
+}
+
+fn compare_semver(a: &SemVer, b: &SemVer) -> Ordering {
+    (a.major, a.minor, a.patch)
+        .cmp(&(b.major, b.minor, b.patch))
+        .then_with(|| match (&a.pre, &b.pre) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+            (Some(ap), Some(bp)) => ap.cmp(bp),
+        })
+}
+
+fn extract_plist_string(xml: &str, key: &str) -> Option<String> {
+    let key_tag = format!("<key>{key}</key>");
+    let start = xml.find(&key_tag)? + key_tag.len();
+    let rest = &xml[start..];
+    let str_open = rest.find("<string>")? + "<string>".len();
+    let after_open = &rest[str_open..];
+    let str_close = after_open.find("</string>")?;
+    Some(xml_unescape(after_open[..str_close].trim()))
+}
+
+fn xml_unescape(input: &str) -> String {
+    input
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn percent_encode_query_value(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>items</key><array><dict>
+<key>assets</key><array><dict><key>kind</key><string>software-package</string><key>url</key><string>https://officelab.stonecat-goldeye.ts.net/alan-ios/alan-ios.ipa</string></dict></array>
+<key>metadata</key><dict><key>bundle-identifier</key><string>systems.thinksmart.alan.ios</string><key>bundle-version</key><string>0.2.0</string><key>kind</key><string>software</string><key>title</key><string>Alan &amp; Friends</string></dict>
+</dict></array></dict></plist>"#;
+
+    #[test]
+    fn parses_manifest_plist_and_unescapes_entities() {
+        let parsed = parse_manifest_plist(SAMPLE_MANIFEST).expect("valid manifest");
+        assert_eq!(parsed.bundle_identifier, "systems.thinksmart.alan.ios");
+        assert_eq!(parsed.bundle_version, "0.2.0");
+        assert_eq!(parsed.title, "Alan & Friends");
+        assert_eq!(
+            parsed.ipa_url,
+            "https://officelab.stonecat-goldeye.ts.net/alan-ios/alan-ios.ipa"
+        );
+    }
+
+    #[test]
+    fn rejects_manifest_with_non_https_ipa_url() {
+        let insecure = SAMPLE_MANIFEST.replace("https://", "http://");
+        assert!(parse_manifest_plist(&insecure).is_err());
+    }
+
+    #[test]
+    fn compares_semver_versions_accurately() {
+        assert!(is_newer_version("0.1.0", "0.1.1"));
+        assert!(is_newer_version("0.1.1", "0.2.0"));
+        assert!(is_newer_version("0.1.9", "0.1.10"));
+        assert!(is_newer_version("0.2.0-rc1", "0.2.0"));
+        assert!(!is_newer_version("0.2.0", "0.2.0"));
+        assert!(!is_newer_version("0.2.0", "0.1.9"));
+        assert!(!is_newer_version("0.2.0", "0.2.0-rc1"));
+        assert!(!is_newer_version("0.1.0", "not-a-version"));
+    }
+
+    #[test]
+    fn builds_percent_encoded_itms_services_url() {
+        let url = build_itms_services_url(DEFAULT_OTA_MANIFEST_URL).expect("itms url");
+        assert_eq!(
+            url,
+            "itms-services://?action=download-manifest&url=https%3A%2F%2Fofficelab.stonecat-goldeye.ts.net%2Falan-ios%2Fmanifest.plist"
+        );
+        assert!(build_itms_services_url("http://example.com/manifest.plist").is_err());
+    }
+}

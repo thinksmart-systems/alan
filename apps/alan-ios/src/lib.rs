@@ -5,10 +5,13 @@
 
 pub mod ap_model;
 pub mod controller;
+pub mod ota_update;
 pub mod platform_ios;
 pub mod remote_client;
 pub mod views;
 
+#[cfg(test)]
+mod hig_tests;
 #[cfg(test)]
 mod tests;
 
@@ -23,8 +26,8 @@ use crate::platform_ios::{
 };
 use crate::remote_client::IrohApConnector;
 use crate::views::{
-    ActionCallback, MobileUiState, capture_view, status_header, tab_bar, workstreams_view,
-    yields_view,
+    ActionCallback, MobileUiState, capture_view, effective_safe_area_insets, status_header,
+    tab_bar, workstreams_view, yields_view,
 };
 
 /// iOS bundle identifier for the Alan Anywhere companion app.
@@ -204,12 +207,18 @@ pub fn AlanIosApp() -> impl IntoElement {
     .with_paired_host_storage(default_paired_host_path());
     let has_paired_host = controller.paired_host().is_some();
     let ui_state = signal(controller.ui_state());
+    let (state_tx, mut state_rx) = tokio::sync::mpsc::unbounded_channel::<MobileUiState>();
     let dispatch = spawn_controller_bridge(
         controller,
         Arc::new(move |next_state| {
-            ui_state.set(next_state);
+            let _ = state_tx.send(next_state);
         }),
     );
+    drop(spawn(async move {
+        while let Some(next_state) = state_rx.recv().await {
+            let _ = ui_state.try_set(next_state);
+        }
+    }));
     register_app_dispatcher(Arc::clone(&dispatch));
     if has_paired_host {
         dispatch(UiAction::Refresh);
@@ -225,44 +234,52 @@ pub fn AlanIosApp() -> impl IntoElement {
         .w_full()
         .h_full()
         .bg(rgb(0x0B0D11))
-        .justify_between()
         .child(each(
-            move || vec![ui_state.get()],
+            move || vec![(ui_state.get(), safe_area())],
             |_| "header",
-            move |state, _| {
-                let state = state.get();
-                status_header(&state, &header_cb)
+            move |entry, _| {
+                let (state, reported) = entry.get();
+                let insets = effective_safe_area_insets(reported, cfg!(target_os = "ios"));
+                status_header(&state, insets, &header_cb)
             },
         ))
-        .child(each(
-            move || vec![ui_state.get()],
-            |s| s.active_tab,
-            move |state, _| {
-                let state = state.get();
+        .child(scroll().flex_1().w_full().child(each(
+            move || vec![(ui_state.get(), safe_area())],
+            |(s, _)| s.active_tab,
+            move |entry, _| {
+                let (state, reported) = entry.get();
+                let insets = effective_safe_area_insets(reported, cfg!(target_os = "ios"));
                 match state.active_tab {
                     MobileTab::Yields => yields_view(
                         &state.snapshot.yields,
                         state.focused_yield_id.as_deref(),
                         &state.yield_drafts,
+                        insets,
                         &body_cb,
                     ),
                     MobileTab::Workstreams => workstreams_view(
                         &state.snapshot.workstreams,
                         &state.guidance_drafts,
+                        insets,
                         &body_cb,
                     ),
                     MobileTab::Capture => capture_view(
                         &state.snapshot.capture_targets,
                         state.selected_capture_agent.as_deref(),
                         &state.capture_draft,
+                        insets,
                         &body_cb,
                     ),
                 }
             },
-        ))
+        )))
         .child(each(
-            move || vec![ui_state.with(|s| s.active_tab)],
-            |tab| *tab,
-            move |active, _| tab_bar(active.get(), &tab_cb),
+            move || vec![(ui_state.with(|s| s.active_tab), safe_area())],
+            |(tab, _)| *tab,
+            move |entry, _| {
+                let (active, reported) = entry.get();
+                let insets = effective_safe_area_insets(reported, cfg!(target_os = "ios"));
+                tab_bar(active, insets, &tab_cb)
+            },
         ))
 }
