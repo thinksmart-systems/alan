@@ -52,7 +52,7 @@ pub trait Tool: Send + Sync {
 
     /// Get the recommended timeout for this tool in seconds.
     fn timeout_secs(&self) -> usize {
-        30
+        crate::config::DEFAULT_TOOL_TIMEOUT_SECS
     }
 }
 /// Registry for managing tools
@@ -321,7 +321,7 @@ impl ToolRegistry {
     }
 
     fn effective_timeout_secs(&self, tool: &dyn Tool) -> usize {
-        if self.config.tool_timeout_secs != 30 {
+        if self.config.tool_timeout_secs != crate::config::DEFAULT_TOOL_TIMEOUT_SECS {
             self.config.tool_timeout_secs
         } else {
             tool.timeout_secs()

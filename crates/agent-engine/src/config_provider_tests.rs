@@ -410,9 +410,12 @@ fn test_default_functions() {
         default_anthropic_messages_base_url(),
         "https://api.anthropic.com/v1"
     );
-    assert_eq!(default_anthropic_messages_model(), "claude-sonnet-4-5");
-    assert_eq!(default_llm_timeout_secs(), 180);
-    assert_eq!(default_tool_timeout_secs(), 30);
+    assert_eq!(
+        default_anthropic_messages_model(),
+        alan_llm::anthropic_messages::DEFAULT_ANTHROPIC_MESSAGES_MODEL
+    );
+    assert_eq!(default_llm_timeout_secs(), DEFAULT_LLM_REQUEST_TIMEOUT_SECS);
+    assert_eq!(default_tool_timeout_secs(), DEFAULT_TOOL_TIMEOUT_SECS);
     assert_eq!(default_prompt_snapshot_max_chars(), 8000);
     assert_eq!(default_streaming_mode(), StreamingMode::Auto);
     assert_eq!(

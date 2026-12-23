@@ -319,12 +319,20 @@ const CHATGPT_MODELS: &[StaticProviderModel] = &[
     },
 ];
 
-const ANTHROPIC_MODELS: &[StaticProviderModel] = &[StaticProviderModel {
-    slug: "claude-sonnet-4-5",
-    family: "claude-4.5",
-    context_window_tokens: 200_000,
-    supports_reasoning: true,
-}];
+const ANTHROPIC_MODELS: &[StaticProviderModel] = &[
+    StaticProviderModel {
+        slug: alan_llm::anthropic_messages::DEFAULT_ANTHROPIC_MESSAGES_MODEL,
+        family: "claude-4.6",
+        context_window_tokens: 200_000,
+        supports_reasoning: true,
+    },
+    StaticProviderModel {
+        slug: "claude-sonnet-4-5",
+        family: "claude-4.5",
+        context_window_tokens: 200_000,
+        supports_reasoning: true,
+    },
+];
 
 const OPENROUTER_MODELS: &[StaticProviderModel] = &[StaticProviderModel {
     slug: "moonshotai/kimi-k2.6",

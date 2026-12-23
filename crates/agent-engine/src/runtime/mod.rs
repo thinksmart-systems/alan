@@ -258,7 +258,7 @@ impl Default for RuntimeConfig {
         Self {
             max_tool_loops: 0, // Unlimited by default
             tool_repeat_limit: 0,
-            llm_request_timeout_secs: 180,
+            llm_request_timeout_secs: crate::config::DEFAULT_LLM_REQUEST_TIMEOUT_SECS as u64,
             temperature: 0.3,
             max_tokens: 16_384,
             prompt_snapshot_enabled: false,
@@ -341,7 +341,10 @@ mod tests {
         let config = RuntimeConfig::default();
         assert_eq!(config.max_tool_loops, 0); // Unlimited
         assert_eq!(config.tool_repeat_limit, 0);
-        assert_eq!(config.llm_request_timeout_secs, 180);
+        assert_eq!(
+            config.llm_request_timeout_secs,
+            crate::config::DEFAULT_LLM_REQUEST_TIMEOUT_SECS as u64
+        );
         assert_eq!(config.temperature, 0.3);
         assert_eq!(config.max_tokens, 16_384);
         assert!(!config.prompt_snapshot_enabled);
