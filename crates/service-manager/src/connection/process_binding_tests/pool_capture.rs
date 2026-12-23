@@ -414,6 +414,25 @@ async fn root_can_switch_into_and_out_of_pools_and_child_processes_cannot() {
         bindings.read_roles().unwrap().default.unwrap().target,
         "accounts/legacy/call/gpt-5.4"
     );
+
+    // Losing the unrelated default must not orphan either explicit input target.
+    let direct = root.capture(Some("routed::gpt-5.4")).await.unwrap();
+    let llmfs = service.shared_llmfs().await.unwrap();
+    assert!(llmfs.unregister_account("legacy"));
+    assert!(root.capture_initial().await.unwrap().is_none());
+    assert!(root.capture(Some("gpt-5.4")).await.is_err());
+    assert_eq!(
+        root.restore(&direct.identity).await.unwrap().identity,
+        direct.identity
+    );
+    assert_eq!(
+        root.restore(&captured_pool.identity)
+            .await
+            .unwrap()
+            .identity,
+        captured_pool.identity
+    );
+    assert!(child.restore(&captured_pool.identity).await.is_err());
 }
 
 #[tokio::test]
