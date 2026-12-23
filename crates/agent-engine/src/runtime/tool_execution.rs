@@ -177,6 +177,7 @@ where
             .add_tool_message(&tool_call.id, &tool_call.name, replay_payload.clone());
         record_taint_if_ingested(
             runtime.machine,
+            &runtime.agent_files,
             &tool_call.name,
             tool_arguments,
             tool_capability,
@@ -237,6 +238,8 @@ where
             approval,
             arguments: tool_arguments,
             submission_id: runtime.machine.current_submission_id(),
+            capability: tool_capability,
+            current_cwd: current_tool_cwd,
         },
         tool_arguments.clone(),
         cancel,
@@ -292,6 +295,7 @@ where
                 .add_tool_message(&tool_call.id, &tool_call.name, payload.clone());
             record_taint_if_ingested(
                 runtime.machine,
+                &runtime.agent_files,
                 &tool_call.name,
                 tool_arguments,
                 tool_capability,
@@ -347,6 +351,7 @@ where
                 .add_tool_message(&tool_call.id, &tool_call.name, tape_value);
             record_taint_if_ingested(
                 runtime.machine,
+                &runtime.agent_files,
                 &tool_call.name,
                 tool_arguments,
                 tool_capability,
@@ -399,6 +404,7 @@ where
                 .add_tool_message(&tool_call.id, &tool_call.name, error_payload.clone());
             record_taint_if_ingested(
                 runtime.machine,
+                &runtime.agent_files,
                 &tool_call.name,
                 tool_arguments,
                 tool_capability,
@@ -420,12 +426,7 @@ where
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Taint ingestion inspection passes machine, tool call inputs, output payload, and async registry directly"
-)]
-async fn record_taint_if_ingested(
-    machine: &mut crate::agent_machine::AgentMachine,
+pub(super) fn collect_ingested_taint_provenances(
     tool_name: &str,
     tool_arguments: &Value,
     tool_capability: ToolCapability,
@@ -433,25 +434,31 @@ async fn record_taint_if_ingested(
     payload_success: bool,
     tool_payload: Option<&Value>,
     async_workstreams: Option<&super::async_workstreams::AsyncWorkstreamRegistry>,
-) {
+) -> Vec<crate::agent_machine::TaintProvenance> {
     // Avoid false taint when a local read tool fails (e.g. ENOENT on an unmounted path),
     // while failing closed whenever external content was read or a remote/MCP/web tool executed.
     if !payload_success && matches!(tool_name, "read_file" | "list_dir" | "glob" | "grep") {
-        return;
+        return Vec::new();
     }
+    let mut provenances = Vec::new();
+    let mut push = |provenance: crate::agent_machine::TaintProvenance| {
+        if !provenances.contains(&provenance) {
+            provenances.push(provenance);
+        }
+    };
     if let Some(provenance) = crate::policy::classify_taint_ingestion(
         tool_name,
         tool_arguments,
         tool_capability,
         current_tool_cwd,
     ) {
-        machine.mark_context_tainted_durable(provenance).await;
+        push(provenance);
     }
     if let Some(payload) = tool_payload {
         for provenance in
             crate::policy::classify_taint_in_tool_payload(tool_name, payload, current_tool_cwd)
         {
-            machine.mark_context_tainted_durable(provenance).await;
+            push(provenance);
         }
     }
     if let Some(registry) = async_workstreams
@@ -461,7 +468,7 @@ async fn record_taint_if_ingested(
             crate::policy::collect_call_absolute_paths(tool_name, tool_arguments, current_tool_cwd)
         {
             if let Some(provenance) = registry.tainted_provenance_for_path(&path) {
-                machine.mark_context_tainted_durable(provenance).await;
+                push(provenance);
             }
         }
         if let Some(payload) = tool_payload {
@@ -469,10 +476,55 @@ async fn record_taint_if_ingested(
                 crate::policy::collect_tool_payload_paths(tool_name, payload, current_tool_cwd)
             {
                 if let Some(provenance) = registry.tainted_provenance_for_path(&path) {
-                    machine.mark_context_tainted_durable(provenance).await;
+                    push(provenance);
                 }
             }
         }
+    }
+    provenances
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Taint ingestion inspection passes machine, tool call inputs, output payload, and async registry directly"
+)]
+async fn record_taint_if_ingested(
+    machine: &mut crate::agent_machine::AgentMachine,
+    agent_files: &NamespaceAgentFiles,
+    tool_name: &str,
+    tool_arguments: &Value,
+    tool_capability: ToolCapability,
+    current_tool_cwd: Option<&std::path::Path>,
+    payload_success: bool,
+    tool_payload: Option<&Value>,
+    async_workstreams: Option<&super::async_workstreams::AsyncWorkstreamRegistry>,
+) {
+    let provenances = collect_ingested_taint_provenances(
+        tool_name,
+        tool_arguments,
+        tool_capability,
+        current_tool_cwd,
+        payload_success,
+        tool_payload,
+        async_workstreams,
+    );
+    if let (Some(first), Some(action_id), Some(registry)) = (
+        provenances.first(),
+        tool_payload
+            .and_then(|payload| payload.get("action_id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty() && !id.contains('/')),
+        async_workstreams,
+    ) {
+        registry.record_tainted_child_evidence(
+            agent_files.agent_path(),
+            Some(action_id),
+            None,
+            first.clone(),
+        );
+    }
+    for provenance in provenances {
+        machine.mark_context_tainted_durable(provenance).await;
     }
 }
 

@@ -304,7 +304,14 @@
             let payload = execute_tool_effect(
                 tools.clone(),
                 tool_name,
-                NamespaceToolActionEvidence { call_id: &format!("call-{idx}"), approval: "not_required", arguments: &json!({ "tool": tool_name, "call_index": idx }), submission_id: None },
+                NamespaceToolActionEvidence {
+                    call_id: &format!("call-{idx}"),
+                    approval: "not_required",
+                    arguments: &json!({ "tool": tool_name, "call_index": idx }),
+                    submission_id: None,
+                    capability: alan_agent_protocol::ToolCapability::Unknown,
+                    current_cwd: None,
+                },
                 json!({ "tool": tool_name, "call_index": idx }),
                 &cancel,
                 30,

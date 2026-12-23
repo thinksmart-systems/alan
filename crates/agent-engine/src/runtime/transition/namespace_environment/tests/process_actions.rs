@@ -526,6 +526,8 @@ async fn run_tool_action_streams_live_bash_preview_while_running() {
                         approval: "not_required",
                         arguments: &args,
                         submission_id: None,
+                        capability: alan_agent_protocol::ToolCapability::Unknown,
+                        current_cwd: None,
                     }),
                     "/bin/bash",
                     [args.to_string()],

@@ -145,6 +145,8 @@ async fn read_only_action_metadata_requires_native_execution_and_unchanged_scope
                         "not_required"
                     },
                     submission_id: (case != "no_submission").then_some("submission-q"),
+                    capability: alan_agent_protocol::ToolCapability::Read,
+                    current_cwd: None,
                 }),
                 "/bin/probe",
                 [args.to_string()],

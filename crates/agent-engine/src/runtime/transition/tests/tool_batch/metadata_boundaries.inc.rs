@@ -124,6 +124,8 @@ async fn action_metadata_redaction_and_recorder_failure_use_existing_durable_own
                 approval: "not_required",
                 arguments: &json!({"path":"safe.txt", "content":"requested"}),
                 submission_id: None,
+                capability: alan_agent_protocol::ToolCapability::Write,
+                current_cwd: None,
             }),
             "/bin/write_file",
             [json!({"path":"safe.txt", "content":"requested"}).to_string()],

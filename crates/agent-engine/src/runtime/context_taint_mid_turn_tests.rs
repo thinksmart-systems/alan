@@ -54,7 +54,7 @@ impl ProcessRunner for StaticOkRunner {
     }
 }
 
-async fn env_with_static_runner(
+pub(super) async fn env_with_static_runner(
     agent_path: &str,
     tool_names: &[&str],
     payload: Value,

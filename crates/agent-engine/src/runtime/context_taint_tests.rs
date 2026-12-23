@@ -758,3 +758,208 @@ async fn reset_taint_is_rejected_at_turn_submission_boundary() {
         "turn-level submission boundary must never clear context_tainted"
     );
 }
+
+#[tokio::test]
+async fn ordinary_tool_retained_action_output_persists_taint_across_reset_and_recovery() {
+    use crate::runtime::tool_execution::{
+        ToolExecutionOutcome, ToolExecutionRequest, ToolExecutionRuntime, execute_allowed_tool_call,
+    };
+
+    async fn run_read_file(
+        machine: &mut AgentMachine,
+        env: &NamespaceRuntimeEnvironment,
+        proc_path: &str,
+        call_id: &str,
+        path: &str,
+    ) {
+        let call = NormalizedToolCall {
+            id: call_id.to_string(),
+            name: "read_file".to_string(),
+            arguments: json!({ "path": path }),
+        };
+        let args = call.arguments.clone();
+        let cancel = CancellationToken::new();
+        let mut emit = |_ev: Event| async {};
+        let outcome = execute_allowed_tool_call(
+            ToolExecutionRuntime::new(
+                machine,
+                env.agent_files(),
+                env.host_mount_requests(),
+                env.tool_execution(),
+                proc_path.to_string(),
+            )
+            .with_async_workstreams(env.async_workstreams().clone()),
+            ToolExecutionRequest {
+                tool_call: &call,
+                tool_arguments: &args,
+                tool_timeout_secs: 5,
+                tool_capability: ToolCapability::Read,
+                current_tool_cwd: None,
+                tool_audit: None,
+                approval: "not_required",
+                allow_approved_unknown_effect_execution: false,
+                cancel: &cancel,
+                task_cancel: &cancel,
+            },
+            &mut emit,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, ToolExecutionOutcome::Completed);
+    }
+
+    let temp = TempDir::new().unwrap();
+    let rollouts_dir = temp.path().join("rollouts");
+    std::fs::create_dir_all(&rollouts_dir).unwrap();
+
+    let mut original_machine =
+        AgentMachine::new_with_recorder_in_dir("/proc/1", "mock", &rollouts_dir)
+            .await
+            .unwrap();
+    let env_1 = mid_turn::env_with_static_runner(
+        "/agent/1",
+        &["read_file"],
+        json!({ "success": true, "content": "UNTRUSTED ISSUE BODY" }),
+    )
+    .await
+    .with_action_recorder(original_machine.recorder());
+
+    // 1. Ordinary `read_file` on `/mnt/github/...` records action `a0` with durable taint provenance.
+    run_read_file(
+        &mut original_machine,
+        &env_1,
+        "/proc/1",
+        "call_read_github_202",
+        "/mnt/github/org/repo/issues/202.md",
+    )
+    .await;
+    assert!(original_machine.is_context_tainted());
+    assert!(
+        env_1
+            .async_workstreams()
+            .tainted_provenance_for_path("/agent/1/actions/a0/output")
+            .is_some(),
+        "ordinary external tool action a0 must register tainted retained-output prefix"
+    );
+
+    // 2. Reset taint; a clean workstation read stays clean and writes untainted action `a1`.
+    assert!(
+        original_machine
+            .reset_context_taint_durable("explicit_human_reset")
+            .await
+    );
+    run_read_file(
+        &mut original_machine,
+        &env_1,
+        "/proc/1",
+        "call_read_local",
+        "/mnt/workstation/src/lib.rs",
+    )
+    .await;
+    assert!(!original_machine.is_context_tainted());
+    assert!(
+        env_1
+            .async_workstreams()
+            .tainted_provenance_for_path("/agent/1/actions/a1/output")
+            .is_none(),
+        "clean workstation read action a1 must not be marked tainted"
+    );
+
+    // 3. Re-reading `/agent/1/actions/a0/output` after reset MUST re-taint context AND transitively
+    //    persist taint provenance on the new action `a2`.
+    run_read_file(
+        &mut original_machine,
+        &env_1,
+        "/proc/1",
+        "call_reread_a0",
+        "/agent/1/actions/a0/output",
+    )
+    .await;
+    assert!(
+        original_machine.is_context_tainted(),
+        "reading retained output of ordinary external tool action a0 after reset must re-taint"
+    );
+    assert!(
+        original_machine
+            .context_taint()
+            .provenance_summary()
+            .contains("/mnt/github/org/repo/issues/202.md")
+    );
+    assert!(
+        env_1
+            .async_workstreams()
+            .tainted_provenance_for_path("/agent/1/actions/a2/output")
+            .is_some(),
+        "transitive read action a2 must also retain tainted provenance"
+    );
+
+    // 4. Reset again, flush rollout, and recover into a fresh runtime at `/agent/2`.
+    assert!(
+        original_machine
+            .reset_context_taint_durable("explicit_human_reset")
+            .await
+    );
+    original_machine.flush_recorder().await.unwrap();
+    let rollout_path = original_machine.rollout_path().unwrap().to_path_buf();
+
+    let mut recovered_machine =
+        AgentMachine::load_from_rollout_in_dir(&rollout_path, "/proc/2", "mock", &rollouts_dir)
+            .await
+            .unwrap();
+    assert!(!recovered_machine.is_context_tainted());
+
+    let env_2 = mid_turn::env_with_static_runner(
+        "/agent/2",
+        &["read_file"],
+        json!({ "success": true, "content": "RECOVERED ORDINARY OUTPUT" }),
+    )
+    .await;
+    env_2
+        .agent_files()
+        .restore_actions(&rollout_path)
+        .await
+        .unwrap();
+
+    // Clean action `a1` stays clean after recovery; `a0` and transitive `a2` both restore taint.
+    run_read_file(
+        &mut recovered_machine,
+        &env_2,
+        "/proc/2",
+        "call_read_recovered_a1",
+        "/agent/2/actions/a1/output",
+    )
+    .await;
+    assert!(
+        !recovered_machine.is_context_tainted(),
+        "reading restored clean workstation action a1 must stay clean"
+    );
+
+    for (call_id, action_path) in [
+        ("call_read_recovered_a0", "/agent/2/actions/a0/output"),
+        ("call_read_recovered_a2", "/agent/2/actions/a2/output"),
+    ] {
+        run_read_file(
+            &mut recovered_machine,
+            &env_2,
+            "/proc/2",
+            call_id,
+            action_path,
+        )
+        .await;
+        assert!(
+            recovered_machine.is_context_tainted(),
+            "reading restored ordinary tainted action '{action_path}' must re-taint context"
+        );
+        assert!(
+            recovered_machine
+                .context_taint()
+                .provenance_summary()
+                .contains("/mnt/github/org/repo/issues/202.md")
+        );
+        assert!(
+            recovered_machine
+                .reset_context_taint_durable("explicit_human_reset")
+                .await
+        );
+    }
+}

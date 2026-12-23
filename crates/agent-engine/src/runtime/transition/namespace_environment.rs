@@ -112,6 +112,8 @@ pub(crate) struct NamespaceToolActionEvidence<'a> {
     pub(crate) approval: &'a str,
     pub(crate) arguments: &'a serde_json::Value,
     pub(crate) submission_id: Option<&'a str>,
+    pub(crate) capability: alan_agent_protocol::ToolCapability,
+    pub(crate) current_cwd: Option<&'a std::path::Path>,
 }
 
 /// A yield/request record written by the engine under `requests/<id>/`.
@@ -278,6 +280,25 @@ impl NamespaceAgentFiles {
 
     pub(in crate::runtime) fn root_transport(&self) -> &InProcessTransport {
         &self.root
+    }
+
+    pub(in crate::runtime) fn async_workstreams(
+        &self,
+    ) -> &super::super::async_workstreams::AsyncWorkstreamRegistry {
+        &self.async_workstreams
+    }
+
+    pub(in crate::runtime) fn record_tainted_action_evidence(
+        &self,
+        action_id: &str,
+        provenance: crate::agent_machine::TaintProvenance,
+    ) {
+        self.async_workstreams.record_tainted_child_evidence(
+            &self.agent_path,
+            Some(action_id),
+            None,
+            provenance,
+        );
     }
 }
 
