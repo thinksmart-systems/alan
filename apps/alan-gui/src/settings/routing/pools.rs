@@ -630,7 +630,7 @@ pub(super) fn render(store: Store) -> View {
                 }))
                 .child(view().flex_1())
                 .child(button("Delete pool", Tone::Quiet, move || {
-                    if assigned {
+                    if assigned || store.desktop.uses_pool(&target) {
                         store.toast.set(Some((
                             "Switch linked roles and chats before deleting this pool.".into(),
                             false,

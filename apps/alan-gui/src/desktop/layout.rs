@@ -36,6 +36,7 @@ pub(super) struct Tile {
     pub id: Id,
     pub target: Target,
     pub diff_file: Option<String>,
+    pub model: Option<crate::submissions::Selection>,
     pub hidden: bool,
     pub starting: bool,
     width: Option<f32>,
@@ -79,12 +80,18 @@ impl Board {
                     .iter()
                     .position(|t| Some(t.id) == self.active)
                     .map_or(self.tiles.len(), |p| p + 1);
+                let model = self
+                    .tiles
+                    .iter()
+                    .find(|t| matches!(target, Target::Agent(..)) && t.target == target)
+                    .and_then(|t| t.model.clone());
                 self.tiles.insert(
                     index,
                     Tile {
                         id,
                         target,
                         diff_file: None,
+                        model,
                         hidden: false,
                         starting: false,
                         width: None,
@@ -263,7 +270,14 @@ mod tests {
         b.dismiss(second, false);
         assert_eq!(b.active, Some(first));
         assert_eq!(b.open(agent("two"), false), second);
+        let choice = crate::submissions::Selection {
+            target: "pools/review".into(),
+            effort: None,
+        };
+        b.tiles[1].model = Some(choice.clone());
         let copy = b.open(agent("two"), true);
+        assert_eq!(b.tile(copy).unwrap().model, Some(choice));
+        assert!(b.tile(first).unwrap().model.is_none());
         b.dismiss(copy, true);
         assert_eq!(b.active, Some(second));
         assert_eq!(b.tiles.len(), 2);

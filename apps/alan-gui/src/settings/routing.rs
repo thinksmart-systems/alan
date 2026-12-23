@@ -15,7 +15,7 @@ mod picker;
 mod pools;
 
 use alan_agent_protocol::UiProfileModelCatalog;
-use picker::chooser;
+pub(crate) use picker::chooser;
 use serde_json::Value;
 
 fn load_catalog(id: String, catalogs: Signal<Vec<UiProfileModelCatalog>>, status: Signal<String>) {

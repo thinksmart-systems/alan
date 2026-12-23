@@ -64,10 +64,17 @@ impl Store {
             for (body, steer, mounts) in pending.inputs {
                 let key = key.to_owned();
                 let agent = pending.root.clone();
+                let model = self.desktop.chat_model(&key, &agent);
                 self.send(if !steer && mounts.is_empty() {
-                    Intent::FirstInput { key, agent, body }
+                    Intent::FirstInput {
+                        key,
+                        agent,
+                        body,
+                        model,
+                    }
                 } else {
                     Intent::Submit {
+                        model,
                         key,
                         agent,
                         body,

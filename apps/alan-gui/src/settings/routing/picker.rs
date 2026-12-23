@@ -1,4 +1,4 @@
-//! Choose a role target or a model to add to a pool.
+//! A single target list for the composer, role bindings and pool membership.
 use super::*;
 
 use nsh_core::element::input;
@@ -56,7 +56,7 @@ fn targets(
     entries
 }
 
-pub(super) fn chooser(
+pub(crate) fn chooser(
     store: Store,
     role: &'static str,
     current: impl Fn() -> Option<Selection> + Copy + 'static,
@@ -65,17 +65,27 @@ pub(super) fn chooser(
 ) -> View {
     let anchor = element_ref();
     let opened = signal(false);
+    let chat = role == "chat";
+    let owner = signal(None);
     let close = move || opened.set(false);
     let trigger = trigger.element_ref(&anchor).on_press(move || {
+        owner.set(store.desktop.active_id());
         opened.set(true);
         if store.routing.with_untracked(Option::is_none) {
             store.refresh_routing()
         }
     });
     view().min_w(px(0.)).child(trigger).child(when(
-        move || opened.get(),
+        move || opened.get() && (!chat || owner.get() == store.desktop.active_id()),
         move || {
             let selected = signal(None::<Selection>);
+            let published = if chat {
+                store
+                    .with_focused_untracked(|i| i.snap.model_catalog.clone())
+                    .flatten()
+            } else {
+                None
+            };
             let catalogs = signal(Vec::<UiProfileModelCatalog>::new());
             let query = signal(String::new());
             let cursor = signal(None::<usize>);
@@ -83,6 +93,7 @@ pub(super) fn chooser(
             let status = signal(String::new());
             let manual = signal(None::<String>);
             let scope = match role {
+                "chat" => "This chat only",
                 "member" => "Add to pool",
                 "system1" => "System 1 · Quick checks",
                 "system2" => "System 2 · Second opinion",
@@ -145,6 +156,13 @@ pub(super) fn chooser(
                             let efforts = catalogs.with(|cs| {
                                 cs.iter()
                                     .find(|c| c.profile == id)
+                                    .or_else(|| {
+                                        published
+                                            .as_ref()?
+                                            .profiles
+                                            .iter()
+                                            .find(|c| c.profile == id)
+                                    })
                                     .and_then(|c| c.models.iter().find(|x| x.model == m))
                                     .map(|x| x.supported_reasoning_efforts.clone())
                                     .unwrap_or_default()
@@ -190,12 +208,17 @@ pub(super) fn chooser(
                                 .child(scroll().max_h(px(160.)).child(pools::routes(&p, None)));
                         }
                         let action = match role {
+                            "chat" => "Use in this chat",
                             "system1" => "Set System 1",
                             "system2" => "Set System 2",
                             _ => "Set default",
                         };
                         return panel
-                            .child(small("Open conversations keep their settings."))
+                            .child(small(if chat {
+                                "From the next message. Your defaults stay the same."
+                            } else {
+                                "Open conversations keep their settings."
+                            }))
                             .child(
                                 row()
                                     .child(button("Back", Tone::Quiet, move || selected.set(None)))
@@ -340,7 +363,7 @@ pub(super) fn chooser(
                             item = item.child(mark);
                             list = list.child(item)
                         }
-                        if r.accounts.iter().any(|a| eligible(a, "default")) {
+                        if r.accounts.iter().any(|a| eligible(a, "chat")) {
                             list = list
                                 .child(hairline())
                                 .child(group_label("More models").mx(px(9.)).my(px(5.)));
@@ -418,7 +441,11 @@ pub(super) fn chooser(
                 }));
             nsh_core::element::overlay()
                 .anchor(&anchor)
-                .placement(nsh_core::overlay::Placement::Bottom)
+                .placement(if chat {
+                    nsh_core::overlay::Placement::Top
+                } else {
+                    nsh_core::overlay::Placement::Bottom
+                })
                 .align(nsh_core::overlay::Align::End)
                 .offset(px(5.))
                 .margin(px(8.))
@@ -447,7 +474,7 @@ fn one_catalog_keeps_decision_accounts_out_of_chat_and_pools_out_of_members() {
     assert_eq!(choice.role_path(), r.roles[0]["target"]);
     assert_eq!(choice.labels(), ("GPT-6.3 Astra".into(), "ChatGPT".into()));
     assert_eq!(choice.effort.unwrap().as_str(), "high");
-    assert_eq!(targets(&r, "default", &[], "").len(), 1);
+    assert_eq!(targets(&r, "chat", &[], "").len(), 1);
     assert_eq!(
         targets(&r, "system2", &[], "chatgpt astra")[0].target,
         choice.target

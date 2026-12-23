@@ -294,6 +294,7 @@ impl Store {
                                 resolved_chips.clone()
                             };
                             store.send(Intent::SubmitScoped {
+                                model: store.desktop.chat_model(&boot_id, &agent_path),
                                 key: boot_id.clone(),
                                 agent: agent_path.clone(),
                                 body,

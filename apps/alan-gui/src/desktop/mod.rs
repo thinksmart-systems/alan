@@ -45,6 +45,13 @@ pub(crate) struct Desktop {
 }
 
 impl Desktop {
+    pub(crate) fn uses_pool(&self, target: &str) -> bool {
+        self.board.with(|b| {
+            b.tiles
+                .iter()
+                .any(|t| t.model.as_ref().is_some_and(|m| m.target == target))
+        })
+    }
     pub(crate) fn settings_width(&self) -> f32 {
         self.board.with(|b| {
             b.tiles
@@ -52,6 +59,38 @@ impl Desktop {
                 .find(|t| t.target == Target::Settings)
                 .map_or(b.viewport, |t| b.width(t))
         })
+    }
+
+    pub(crate) fn chat_model(
+        &self,
+        key: &str,
+        agent: &str,
+    ) -> Option<crate::submissions::Selection> {
+        self.board.with_untracked(|b| {
+            b.tiles
+                .iter()
+                .find(|t| matches!(&t.target,Target::Agent(k,a) if k==key && a==agent))
+                .and_then(|t| t.model.clone())
+        })
+    }
+    pub(crate) fn tile_model(&self, id: Option<Id>) -> Option<crate::submissions::Selection> {
+        self.board
+            .with(|b| b.tile(id.or(b.active)?).and_then(|t| t.model.clone()))
+    }
+    pub(crate) fn set_tile_model(&self, id: Id, model: Option<crate::submissions::Selection>) {
+        self.board.update(|b| {
+            let Some(target) = b.tile(id).map(|t| t.target.clone()) else {
+                return;
+            };
+            for t in &mut b.tiles {
+                if t.id == id || (matches!(target, Target::Agent(..)) && t.target == target) {
+                    t.model = model.clone();
+                }
+            }
+        })
+    }
+    pub(crate) fn active_id(&self) -> Option<Id> {
+        self.board.with(|b| b.active)
     }
 
     fn measure_tag(self, id: Id, side: usize, width: f32) {

@@ -58,7 +58,7 @@ async fn main() -> Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("could not observe Agent before sending ({e:?})"))?;
     let write = session
-        .submit(agent, intent, &body, InputMode::FollowUp)
+        .submit(agent, intent, &body, InputMode::FollowUp, None)
         .await?;
     let id = write.id;
     println!("Tracking {boot} {agent} {id}");

@@ -9,12 +9,11 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use alan_agent_protocol::{InputIntent, InputMode};
 use tokio::sync::{Notify, mpsc};
 
 use crate::client::{Session, Snapshot, attach};
 use crate::discovery::Candidate;
-use crate::model::{MountChip, Utf8Carry, format_prompt_with_mounts, parse_submission_intent};
+use crate::model::{MountChip, Utf8Carry, parse_submission_intent};
 
 /// Debounce between an owner event and the re-read it triggers.
 const COALESCE: Duration = Duration::from_millis(120);
@@ -63,11 +62,13 @@ pub enum Intent {
         reply: tokio::sync::oneshot::Sender<Vec<String>>,
     },
     FirstInput {
+        model: Option<crate::submissions::Selection>,
         key: Key,
         agent: String,
         body: String,
     },
     SubmitScoped {
+        model: Option<crate::submissions::Selection>,
         key: Key,
         agent: String,
         body: String,
@@ -87,6 +88,7 @@ pub enum Intent {
         request: alan_agent_protocol::NewAgentRequest,
     },
     Submit {
+        model: Option<crate::submissions::Selection>,
         agent: String,
         key: Key,
         body: String,
@@ -260,13 +262,9 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
 fn reject_write(intent: Intent, updates: &mpsc::UnboundedSender<Update>) {
     let message = "Agent unavailable. Operation withheld.".to_string();
     let update = match intent {
-        Intent::FirstInput { key, agent, body } => Update::SubmitFailed {
-            key,
-            agent,
-            body,
-            mounts: vec![],
-            message,
-        },
+        Intent::FirstInput {
+            key, agent, body, ..
+        } => submit_failed(key, agent, body, vec![], message),
         Intent::SubmitScoped {
             key,
             agent,
@@ -637,25 +635,6 @@ pub(crate) fn validate_mount_target(
     }
 }
 
-pub(crate) fn prepare_submission_payload(
-    raw_body: &str,
-    steer: bool,
-    resolved_mounts: &[MountChip],
-) -> Result<(InputIntent, InputMode, String), &'static str> {
-    let (intent, parsed_body) = parse_submission_intent(raw_body)?;
-    let mode = if steer && intent != InputIntent::Command {
-        InputMode::Steer
-    } else {
-        InputMode::FollowUp
-    };
-    let effective_body = if intent == InputIntent::Command {
-        parsed_body
-    } else {
-        format_prompt_with_mounts(&parsed_body, resolved_mounts)
-    };
-    Ok((intent, mode, effective_body))
-}
-
 fn submit_failed(
     key: Key,
     agent: String,
@@ -675,6 +654,7 @@ fn submit_failed(
 async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
     let command = match command {
         Intent::FirstInput {
+            model,
             key,
             agent: target,
             body,
@@ -683,6 +663,7 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
                 return submit_failed(key, target, body, vec![], "Root changed before delivery");
             }
             Intent::Submit {
+                model,
                 key,
                 agent: target,
                 body,
@@ -691,6 +672,7 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
             }
         }
         Intent::SubmitScoped {
+            model,
             key,
             agent: target,
             body,
@@ -713,16 +695,11 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
                     "Target agent unavailable before delivery",
                 );
             }
-            let (intent, mode, effective_body) =
-                match prepare_submission_payload(&body, steer, &mounts) {
-                    Ok(payload) => payload,
-                    Err(msg) => return submit_failed(key, target, body, mounts, msg),
-                };
-            return match session.submit(&target, intent, &effective_body, mode).await {
-                Ok(mut write) => {
-                    write.preview = crate::state::preview(&body, 80);
-                    Update::InputWritten { key, write }
-                }
+            return match session
+                .submit_draft(&target, &body, steer, &mounts, model)
+                .await
+            {
+                Ok(write) => Update::InputWritten { key, write },
                 Err(err) => submit_failed(key, target, body, mounts, format!("{err:#}")),
             };
         }
@@ -754,6 +731,7 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
             }
         }
         Intent::Submit {
+            model,
             agent: target,
             key,
             body,
@@ -837,16 +815,11 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
                     }
                 }
             }
-            let (intent, mode, effective_body) =
-                match prepare_submission_payload(&body, steer, &resolved_mounts) {
-                    Ok(payload) => payload,
-                    Err(msg) => return submit_failed(key, target, body, mounts, msg),
-                };
-            match session.submit(agent, intent, &effective_body, mode).await {
-                Ok(mut write) => {
-                    write.preview = crate::state::preview(&body, 80);
-                    Update::InputWritten { key, write }
-                }
+            match session
+                .submit_draft(&target, &body, steer, &resolved_mounts, model)
+                .await
+            {
+                Ok(write) => Update::InputWritten { key, write },
                 Err(err) => submit_failed(key, target, body, mounts, format!("{err:#}")),
             }
         }

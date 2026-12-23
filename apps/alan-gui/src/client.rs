@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use alan_agent_protocol::{InputIntent, InputMode, UiQueueSnapshot, UserInputRecord};
+use alan_agent_protocol::UiQueueSnapshot;
 use alan_ap::{ErrorCode, FileKind, ImportedFileServer, InProcessTransport};
 use alan_shell::Shell;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -173,14 +173,15 @@ impl Session {
         let (requests, requests_complete) = self.pending_requests(agent).await;
         let plan = parse_plan(&sh.cat(&ui("plan")).await.unwrap_or_default());
         let models = sh.cat(&ui("models")).await.unwrap_or_default();
-        let next_model = serde_json::from_slice::<alan_agent_protocol::UiModelSnapshot>(&models)
+        let models = serde_json::from_slice::<alan_agent_protocol::UiModelSnapshot>(&models)
             .ok()
             .filter(|m| {
                 m.known
                     && m.is_valid()
                     && m.process_path.strip_prefix("/proc/") == agent.strip_prefix("/agent/")
             })
-            .and_then(|m| m.selected_next);
+            .map(|m| (m.selected_next, m.catalog.map(std::sync::Arc::new)))
+            .unwrap_or_default();
         let usage = parse_usage(&sh.cat(&ui("usage")).await.unwrap_or_default());
         let budget = parse_budget(&sh.cat(&ui("budget")).await.unwrap_or_default());
         let grants = self.grants().await;
@@ -223,7 +224,8 @@ impl Session {
             actions,
             requests,
             plan,
-            next_model,
+            next_model: models.0,
+            model_catalog: models.1,
             usage,
             budget,
             telemetry,
@@ -694,27 +696,6 @@ impl Session {
         })
     }
 
-    /// Submit one prompt or explicit command exactly as the terminal composer does.
-    pub async fn submit(
-        &self,
-        agent: &str,
-        intent: InputIntent,
-        body: &str,
-        mode: InputMode,
-    ) -> Result<crate::submissions::InputWrite> {
-        let mut record = UserInputRecord::new(intent, mode, body);
-        record.input_source = Some(alan_agent_protocol::InputSource::Desktop);
-        let payload = record.encode_payload()?;
-        let result = self
-            .shell
-            .write(&format!("{agent}/io/input"), &payload)
-            .await;
-        let mut write =
-            crate::submissions::InputWrite::from_result(agent, record.submission_id, result)?;
-        write.steer = mode == InputMode::Steer;
-        Ok(write)
-    }
-
     /// Answer a pending request; the owner rejects stale or terminal requests.
     pub async fn respond(&self, agent: &str, request_id: &str, bytes: &[u8]) -> Result<()> {
         ensure!(
@@ -858,6 +839,7 @@ pub struct Snapshot {
     pub actions: Vec<ActionReceipt>,
     pub requests: Vec<PendingRequest>,
     pub plan: Vec<PlanStep>,
+    pub model_catalog: Option<std::sync::Arc<alan_agent_protocol::UiModelCatalog>>,
     pub next_model: Option<alan_agent_protocol::UiModelBinding>,
     pub usage: Option<Usage>,
     pub budget: Option<Budget>,
