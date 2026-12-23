@@ -196,18 +196,18 @@ impl PeerMountManager {
     ) -> Result<PeerMountRecord> {
         let clean_alias = validate_export_name(alias)
             .map_err(|_| anyhow::anyhow!("invalid peer mount alias `{alias}`"))?;
-        let removed = {
+        let active = {
             let mut guard = self.mounts.lock().await;
-            guard.remove(&(target_pid, clean_alias.clone()))
+            let Some(active) = guard.remove(&(target_pid, clean_alias.clone())) else {
+                bail!(
+                    "peer mount `{PEER_MOUNT_PREFIX}/{clean_alias}` is not active for target {target_pid:?}"
+                );
+            };
+            for ns in &active.target_namespaces {
+                ns.unmount(&active.record.mount_path);
+            }
+            active
         };
-        let Some(active) = removed else {
-            bail!(
-                "peer mount `{PEER_MOUNT_PREFIX}/{clean_alias}` is not active for target {target_pid:?}"
-            );
-        };
-        for ns in &active.target_namespaces {
-            ns.unmount(&active.record.mount_path);
-        }
         active.attached.disconnect().await;
         Ok(active.record)
     }
@@ -225,12 +225,15 @@ impl PeerMountManager {
         let entries: Vec<ActivePeerMount> = {
             let mut guard = self.mounts.lock().await;
             let keys: Vec<_> = guard.keys().cloned().collect();
-            keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+            let entries: Vec<_> = keys.into_iter().filter_map(|k| guard.remove(&k)).collect();
+            for active in &entries {
+                for ns in &active.target_namespaces {
+                    ns.unmount(&active.record.mount_path);
+                }
+            }
+            entries
         };
         for active in entries {
-            for ns in &active.target_namespaces {
-                ns.unmount(&active.record.mount_path);
-            }
             active.attached.disconnect().await;
         }
     }
