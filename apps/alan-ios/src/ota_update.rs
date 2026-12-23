@@ -238,8 +238,31 @@ fn compare_semver(a: &SemVer, b: &SemVer) -> Ordering {
             (None, None) => Ordering::Equal,
             (None, Some(_)) => Ordering::Greater,
             (Some(_), None) => Ordering::Less,
-            (Some(ap), Some(bp)) => ap.cmp(bp),
+            (Some(ap), Some(bp)) => compare_prerelease(ap, bp),
         })
+}
+
+fn compare_prerelease(a: &str, b: &str) -> Ordering {
+    let mut a_parts = a.split('.');
+    let mut b_parts = b.split('.');
+    loop {
+        match (a_parts.next(), b_parts.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(ai), Some(bi)) => {
+                let ord = match (ai.parse::<u64>(), bi.parse::<u64>()) {
+                    (Ok(an), Ok(bn)) => an.cmp(&bn),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => ai.cmp(bi),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
 }
 
 fn extract_plist_string(xml: &str, key: &str) -> Option<String> {
@@ -309,6 +332,9 @@ mod tests {
         assert!(is_newer_version("0.1.1", "0.2.0"));
         assert!(is_newer_version("0.1.9", "0.1.10"));
         assert!(is_newer_version("0.2.0-rc1", "0.2.0"));
+        assert!(is_newer_version("0.2.0-rc.9", "0.2.0-rc.10"));
+        assert!(!is_newer_version("0.2.0-rc.10", "0.2.0-rc.9"));
+        assert!(is_newer_version("0.2.0-alpha.1", "0.2.0-alpha.beta"));
         assert!(!is_newer_version("0.2.0", "0.2.0"));
         assert!(!is_newer_version("0.2.0", "0.1.9"));
         assert!(!is_newer_version("0.2.0", "0.2.0-rc1"));
