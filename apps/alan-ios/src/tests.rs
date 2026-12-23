@@ -483,13 +483,10 @@ async fn workstream_guidance_interrupt_and_takeover_write_owner_contracts() {
     assert_eq!(decoded.intent, InputIntent::Agent);
     assert_eq!(decoded.body, "Focus on unit tests first");
 
-    // Takeover -> `delegation takeover <rev>` in machine/ctl.
+    // Takeover -> `takeover <rev>` in machine/ctl (matching AgentFS AgentRootView::write).
     ctrl.takeover_workstream("/agent/200").await.unwrap();
     let ctl_takeover = fixture.shell().cat("/agent/200/machine/ctl").await.unwrap();
-    assert_eq!(
-        String::from_utf8(ctl_takeover).unwrap(),
-        "delegation takeover 42"
-    );
+    assert_eq!(String::from_utf8(ctl_takeover).unwrap(), "takeover 42");
 
     // Interrupt -> `interrupt` in machine/ctl.
     ctrl.interrupt_workstream("/agent/200").await.unwrap();

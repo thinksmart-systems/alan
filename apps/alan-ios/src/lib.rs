@@ -107,6 +107,28 @@ pub unsafe extern "C" fn alan_ios_on_apns_token_registered(ptr: *const u8, len: 
     let _ = crate::platform_ios::record_registered_apns_token(bytes);
 }
 
+/// C-ABI entrypoint invoked by iOS `SFSpeechRecognizer` / voice capture delegate with a UTF-8 transcript.
+///
+/// # Safety
+/// `text_ptr` must be a valid NUL-terminated UTF-8 C string pointer (or null, which is ignored).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn alan_ios_on_voice_transcript(text_ptr: *const std::ffi::c_char) {
+    if text_ptr.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `text_ptr` is a valid NUL-terminated C string.
+    if let Ok(raw) = unsafe { std::ffi::CStr::from_ptr(text_ptr) }.to_str() {
+        crate::platform_ios::record_voice_transcript(raw.to_owned());
+        let cb = active_dispatcher_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(dispatch) = cb {
+            dispatch(UiAction::CaptureVoice);
+        }
+    }
+}
+
 fn build_default_platform() -> Arc<dyn PlatformIos> {
     #[cfg(target_os = "ios")]
     {
@@ -142,9 +164,25 @@ pub fn spawn_controller_bridge(
             };
             rt.block_on(async move {
                 let mut controller = controller;
-                while let Some(action) = rx.recv().await {
-                    let next_state = controller.handle_action(action).await;
-                    on_state(next_state);
+                let mut foreground_poll = tokio::time::interval(std::time::Duration::from_secs(3));
+                foreground_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                foreground_poll.tick().await;
+                loop {
+                    tokio::select! {
+                        maybe_action = rx.recv() => {
+                            let Some(action) = maybe_action else {
+                                break;
+                            };
+                            let next_state = controller.handle_action(action).await;
+                            on_state(next_state);
+                        }
+                        _ = foreground_poll.tick() => {
+                            if controller.is_connected() {
+                                let next_state = controller.handle_action(UiAction::Refresh).await;
+                                on_state(next_state);
+                            }
+                        }
+                    }
                 }
             });
         });

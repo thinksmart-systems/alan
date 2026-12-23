@@ -355,7 +355,7 @@ impl MobileApClient {
         let root_agent = self.resolve_root_agent().await.ok();
         let catalog_titles = self.read_work_catalog_titles().await;
 
-        let mut pids = self.discover_agent_pids(&root_agent).await;
+        let mut pids = self.discover_agent_pids(&root_agent).await?;
         pids.sort_unstable();
         pids.dedup();
 
@@ -468,7 +468,7 @@ impl MobileApClient {
     /// Exercise ADR-0071 Takeover on an externally delegated Workstream.
     pub async fn takeover_workstream(&self, agent_path: &str, revision: u64) -> Result<()> {
         let path = format!("{agent_path}/machine/ctl");
-        let cmd = format!("delegation takeover {revision}");
+        let cmd = format!("takeover {revision}");
         self.shell
             .write(&path, cmd.as_bytes())
             .await
@@ -510,13 +510,16 @@ impl MobileApClient {
         Ok(format!("/agent/{pid}"))
     }
 
-    async fn discover_agent_pids(&self, root_agent: &Option<String>) -> Vec<u64> {
+    async fn discover_agent_pids(&self, root_agent: &Option<String>) -> Result<Vec<u64>> {
+        let entries = self
+            .shell
+            .ls("/agent")
+            .await
+            .map_err(|code| anyhow!("remote /agent transport error: {code:?}"))?;
         let mut pids = Vec::new();
-        if let Ok(entries) = self.shell.ls("/agent").await {
-            for entry in entries {
-                if let Ok(pid) = entry.parse::<u64>() {
-                    pids.push(pid);
-                }
+        for entry in entries {
+            if let Ok(pid) = entry.parse::<u64>() {
+                pids.push(pid);
             }
         }
         if let Some(root) = root_agent
@@ -527,7 +530,7 @@ impl MobileApClient {
         {
             pids.push(pid);
         }
-        pids
+        Ok(pids)
     }
 
     async fn read_work_catalog_titles(&self) -> HashMap<u64, String> {

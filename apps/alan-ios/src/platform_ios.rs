@@ -237,6 +237,32 @@ pub fn current_registered_apns_token() -> Option<String> {
         .clone()
 }
 
+static PENDING_VOICE_TRANSCRIPT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn pending_voice_transcript_slot() -> &'static Mutex<Option<String>> {
+    PENDING_VOICE_TRANSCRIPT.get_or_init(|| Mutex::new(None))
+}
+
+/// Record a voice transcript produced by iOS `SFSpeechRecognizer` / `AVAudioEngine`.
+pub fn record_voice_transcript(transcript: String) {
+    let trimmed = transcript.trim().to_string();
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut guard = pending_voice_transcript_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(trimmed);
+}
+
+/// Drain any pending voice transcript captured by native speech recognition.
+pub fn take_recorded_voice_transcript() -> Option<String> {
+    pending_voice_transcript_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+}
+
 /// Default per-device private key file path inside Application Support (outside any repo).
 pub fn default_device_key_path() -> std::path::PathBuf {
     default_app_support_dir().join("device_key")
@@ -421,7 +447,12 @@ impl PlatformIos for IosPlatformAdapter {
     }
 
     fn capture_voice_transcript(&self) -> Result<Option<String>> {
-        Ok(None)
+        if let Some(transcript) = take_recorded_voice_transcript() {
+            return Ok(Some(transcript));
+        }
+        anyhow::bail!(
+            "Voice dictation requires iOS Speech permission or native dictation input; type in the Quick Capture field"
+        )
     }
 }
 

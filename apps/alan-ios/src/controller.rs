@@ -180,6 +180,14 @@ impl AlanIosController {
         self.selected_capture_agent = agent_path;
     }
 
+    pub fn is_connected(&self) -> bool {
+        self.attachment.is_some()
+            && matches!(
+                self.session.transport_state,
+                TransportState::Connected { .. }
+            )
+    }
+
     pub fn last_status(&self) -> Option<&str> {
         self.last_status.as_deref()
     }
@@ -271,7 +279,7 @@ impl AlanIosController {
                     transport_path: attached.transport_path.clone(),
                 };
                 self.attachment = Some(attached);
-                self.refresh().await?;
+                self.refresh_once().await?;
                 Ok(&self.snapshot)
             }
             Err(err) => {
@@ -285,7 +293,21 @@ impl AlanIosController {
     }
 
     /// Refresh the live `aP` snapshot using caller-held stream offsets (zero replay).
+    /// If the retained transport has dropped, clears the dead attachment and reconnects
+    /// once through [`Self::connect_or_reattach`].
     pub async fn refresh(&mut self) -> Result<&MobileSnapshot> {
+        if let Err(err) = self.refresh_once().await {
+            tracing::info!(
+                error = %err,
+                "retained remote attachment lost transport during refresh; reconnecting"
+            );
+            self.attachment = None;
+            return self.connect_or_reattach().await;
+        }
+        Ok(&self.snapshot)
+    }
+
+    async fn refresh_once(&mut self) -> Result<()> {
         let client = self.ap_client()?;
         let snap = client
             .refresh_snapshot(&mut self.session.stream_offsets)
@@ -297,7 +319,7 @@ impl AlanIosController {
                 .map(|target| target.agent_path.clone());
         }
         self.snapshot = snap;
-        Ok(&self.snapshot)
+        Ok(())
     }
 
     /// Handle iOS foreground/background lifecycle transitions cleanly.
@@ -572,21 +594,36 @@ impl AlanIosController {
                     .map(|_| ());
                 if res.is_ok() {
                     self.yield_drafts.remove(&request_id);
+                    let _ = self.refresh().await;
                 }
                 res
             }
             UiAction::SteerWorkstream {
                 agent_path,
                 guidance,
-            } => self
-                .send_workstream_guidance(&agent_path, &guidance)
-                .await
-                .map(|_| ()),
+            } => {
+                let res = self
+                    .send_workstream_guidance(&agent_path, &guidance)
+                    .await
+                    .map(|_| ());
+                if res.is_ok() {
+                    let _ = self.refresh().await;
+                }
+                res
+            }
             UiAction::InterruptWorkstream { agent_path } => {
-                self.interrupt_workstream(&agent_path).await
+                let res = self.interrupt_workstream(&agent_path).await;
+                if res.is_ok() {
+                    let _ = self.refresh().await;
+                }
+                res
             }
             UiAction::TakeoverWorkstream { agent_path } => {
-                self.takeover_workstream(&agent_path).await
+                let res = self.takeover_workstream(&agent_path).await;
+                if res.is_ok() {
+                    let _ = self.refresh().await;
+                }
+                res
             }
             UiAction::SelectCaptureTarget(agent_path) => {
                 self.set_selected_capture_agent(Some(agent_path));
@@ -609,7 +646,11 @@ impl AlanIosController {
                     })
                     .unwrap_or_else(|| "/agent/root".to_string());
                 let draft = self.capture_draft.clone();
-                self.submit_quick_capture(&target, &draft).await.map(|_| ())
+                let res = self.submit_quick_capture(&target, &draft).await.map(|_| ());
+                if res.is_ok() {
+                    let _ = self.refresh().await;
+                }
+                res
             }
             UiAction::Lifecycle(event) => self.handle_lifecycle(event).await,
             UiAction::WakeNotification(raw_json) => {
