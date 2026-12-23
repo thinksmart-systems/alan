@@ -9,6 +9,7 @@
 //!   against [`DesktopCancelSignal`] with `kill_on_drop(true)` for instant Takeover halt.
 
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use alan_ap::ErrorCode;
@@ -17,6 +18,7 @@ use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::process::Command;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::platform::DesktopPlatform;
 use super::types::{
@@ -292,13 +294,59 @@ function run(argv) {
 "#;
 
 /// Isolated macOS desktop platform adapter (Accessibility + `screencapture` + Secure Input).
-#[derive(Debug, Default, Clone)]
-pub struct MacOsDesktopPlatform;
+#[derive(Debug, Clone)]
+pub struct MacOsDesktopPlatform {
+    /// Serializes focus-dependent native Accessibility actions across applications so
+    /// concurrent `aP` requests cannot interleave `frontmost = true` and `keystroke`/`click`.
+    actuation_gate: Arc<Semaphore>,
+}
+
+impl Default for MacOsDesktopPlatform {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl MacOsDesktopPlatform {
     /// Construct a new [`MacOsDesktopPlatform`].
     pub fn new() -> Self {
-        Self
+        Self {
+            actuation_gate: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    async fn acquire_actuation_permit(
+        &self,
+        cancel: &mut DesktopCancelSignal,
+    ) -> Result<OwnedSemaphorePermit, DesktopBackendError> {
+        if cancel.is_cancelled() {
+            return Err(DesktopBackendError::new(
+                ErrorCode::NoAccess,
+                "macOS Accessibility action cancelled before acquiring focus lock",
+            ));
+        }
+        let permit = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(DesktopBackendError::new(
+                    ErrorCode::NoAccess,
+                    "macOS Accessibility action cancelled while queued for focus lock",
+                ));
+            }
+            acquired = Arc::clone(&self.actuation_gate).acquire_owned() => {
+                acquired.map_err(|_| DesktopBackendError::new(
+                    ErrorCode::Io,
+                    "macOS Accessibility focus lock closed",
+                ))?
+            }
+        };
+        if cancel.is_cancelled() {
+            return Err(DesktopBackendError::new(
+                ErrorCode::NoAccess,
+                "macOS Accessibility action cancelled by Takeover",
+            ));
+        }
+        Ok(permit)
     }
 
     async fn run_jxa(
@@ -586,7 +634,7 @@ impl DesktopPlatform for MacOsDesktopPlatform {
         &self,
         app: &DesktopAppRecord,
         request: &DesktopActionRequest,
-        cancel: DesktopCancelSignal,
+        mut cancel: DesktopCancelSignal,
     ) -> Result<Value, DesktopBackendError> {
         let pid = app.pid.ok_or_else(|| {
             DesktopBackendError::new(
@@ -606,6 +654,7 @@ impl DesktopPlatform for MacOsDesktopPlatform {
                 ),
             ));
         }
+        let _permit = self.acquire_actuation_permit(&mut cancel).await?;
         let arg = json!({
             "pid": pid,
             "action": request.action,
@@ -711,5 +760,42 @@ mod tests {
             .await
             .expect_err("window_id on macOS type_text must fail closed");
         assert_eq!(err.code, ErrorCode::Unsupported);
+    }
+
+    #[tokio::test]
+    async fn macos_actuation_gate_serializes_concurrent_actions_and_honors_queued_cancellation() {
+        use super::super::types::TakeoverController;
+
+        let platform = MacOsDesktopPlatform::new();
+        let takeover = TakeoverController::new();
+
+        // Hold the focus-serialization permit as if action A is actively executing.
+        let mut sig_a = takeover.begin_signal().unwrap();
+        let permit_a = platform.acquire_actuation_permit(&mut sig_a).await.unwrap();
+
+        // Action B queues behind action A and must cancel immediately if Takeover fires.
+        let platform_b = platform.clone();
+        let mut sig_b = takeover.begin_signal().unwrap();
+        let queued_b =
+            tokio::spawn(async move { platform_b.acquire_actuation_permit(&mut sig_b).await });
+        tokio::task::yield_now().await;
+        assert!(!queued_b.is_finished(), "B must wait while A holds permit");
+
+        takeover.trigger("hotkey while B queued");
+        let err = tokio::time::timeout(Duration::from_secs(2), queued_b)
+            .await
+            .expect("queued B cancelled promptly")
+            .expect("task joined")
+            .expect_err("queued B must fail closed on Takeover");
+        assert_eq!(err.code, ErrorCode::NoAccess);
+
+        // Once Takeover is released and A releases its permit, a subsequent action C acquires cleanly.
+        takeover.release();
+        drop(permit_a);
+        let mut sig_c = takeover.begin_signal().unwrap();
+        let _permit_c = platform
+            .acquire_actuation_permit(&mut sig_c)
+            .await
+            .expect("C acquires permit after A drops");
     }
 }
