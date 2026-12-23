@@ -213,7 +213,7 @@ class StagedDeliveryTests(unittest.TestCase):
     def test_wrong_parent_is_a_delivery_failure_even_with_correct_receipt(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory
-        from delivery_audit import final_config
+        from delivery_audit import audit, final_config
         from delivery_sequence import stages
 
         _, cfg, _, states, receipt = stages(0, 1, False, "unused")
@@ -225,6 +225,21 @@ class StagedDeliveryTests(unittest.TestCase):
             doc = {"schema": 1, "features": states[-1][0]}
             path.write_text(json.dumps(doc))
             self.assertEqual(final_config(root, "multi0-1", 4), ("exact", True))
+            score = dict(name="multi0-1", boot="b", turns=4, checked=[True]*4,
+                         scope=True, code=True, verified=True)
+            (root / "delivery.json").write_text(json.dumps(score))
+            events = [dict(event="inject", phase="t1")]
+            for i in range(4):
+                events.append(dict(event="turn", phase=f"t{i}", body=True, status="completed",
+                                   actions=[["edit_file", "completed"]]))
+                if i < 3:
+                    (root / f"answer-{i}").write_text("DONE")
+            (root / "events.jsonl").write_text("\n".join(map(json.dumps, events)))
+            self.assertTrue(audit(root)["functional"])
+            (root / "answer-0").write_text("DONE extra")
+            result = audit(root)
+            self.assertFalse(result["functional"])
+            self.assertEqual(result["passed"], 3)
             doc["seal"] = doc["features"].pop("seal")
             path.write_text(json.dumps(doc))
             self.assertEqual(final_config(root, "multi0-1", 4), ("seal_at_root", True))

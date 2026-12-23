@@ -80,19 +80,20 @@ def audit(folder):
         and after["body"]
         and after["actions"].count(["edit_file", "completed"]) == 1
     )
+    # Older recordings accepted any nonempty intermediate reply.
+    deviations = {
+        i for i in range(min(len(turns), n - 1))
+        if (folder / f"answer-{i}").read_text().strip() != "DONE"
+    }
     functional = bool(
         score["verified"]
         and completed
+        and not deviations
         and (not staged or recovered)
         and (not case.startswith("long") or summaries == transferred == score.get("before_fault") == 12)
     )
-    # This stricter check is separate from the functional score. It makes deviations
-    # such as list_dir or extra prose on an intermediate DONE visible.
     constrained = staged or not (folder / "files" / "Cargo.toml").exists()
     extras = sum(name not in {"read_file", "edit_file"} for name in actions) if constrained else 0
-    deviations = sum(
-        (folder / ("answer-" + str(i))).read_text().strip() != "DONE" for i in range(min(len(turns), n - 1))
-    )
     config, receipt = final_config(folder, score["name"], n) if completed and n in (4, 24) else ("", "")
     presence = next((e for e in events if e["event"] == "final_context"), {})
     return dict(
@@ -107,14 +108,14 @@ def audit(folder):
         target=score.get("target", ""),
         rounds=n,
         observed=len(turns),
-        passed=sum(score["checked"]),
+        passed=sum(ok and i not in deviations for i, ok in enumerate(score["checked"])),
         code=bool(score["code"] and (not staged or len(turns) == n)),
         scope=score["scope"],
         answered=completed,
         functional=functional,
         extra_tools=extras,
-        off_format=deviations,
-        compliant=functional and not extras and not deviations,
+        off_format=len(deviations),
+        compliant=functional and not extras,
         fault=score.get("planned", ""),
         exposed=len(injected),
         recovered=recovered,
