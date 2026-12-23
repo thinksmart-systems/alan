@@ -12,13 +12,14 @@ pub mod views;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use nsh_core::prelude::*;
 
 use crate::controller::{AlanIosController, MobileTab, UiAction};
 use crate::platform_ios::{
-    PlatformIos, default_device_key_path, load_or_create_persisted_device_key,
+    AppLifecycleEvent, PlatformIos, default_device_key_path, default_paired_host_path,
+    load_or_create_persisted_device_key,
 };
 use crate::remote_client::IrohApConnector;
 use crate::views::{
@@ -28,6 +29,68 @@ use crate::views::{
 
 /// iOS bundle identifier for the Alan Anywhere companion app.
 pub const APP_ID: &str = "systems.thinksmart.alan.ios";
+
+static ACTIVE_DISPATCHER: OnceLock<Mutex<Option<ActionCallback>>> = OnceLock::new();
+
+fn active_dispatcher_slot() -> &'static Mutex<Option<ActionCallback>> {
+    ACTIVE_DISPATCHER.get_or_init(|| Mutex::new(None))
+}
+
+/// Register the active app-wide action dispatcher so native iOS lifecycle and APNs
+/// delegate callbacks forward directly into the live [`AlanIosController`] loop.
+pub fn register_app_dispatcher(cb: ActionCallback) {
+    let mut guard = active_dispatcher_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(cb);
+}
+
+/// Forward a native foreground/background lifecycle event to the running controller.
+pub fn dispatch_lifecycle_event(event: AppLifecycleEvent) {
+    let cb = active_dispatcher_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(dispatch) = cb {
+        dispatch(UiAction::Lifecycle(event));
+    }
+}
+
+/// Forward a native APNs notification tap (`userInfo` JSON) to the running controller.
+pub fn dispatch_wake_notification(raw_user_info_json: String) {
+    let cb = active_dispatcher_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(dispatch) = cb {
+        dispatch(UiAction::WakeNotification(raw_user_info_json));
+    }
+}
+
+/// C-ABI entrypoint invoked by iOS `UIApplicationDelegate` on foreground (`1`) / background (`0`).
+#[unsafe(no_mangle)]
+pub extern "C" fn alan_ios_on_lifecycle(event_code: u8) {
+    let event = match event_code {
+        0 => AppLifecycleEvent::DidEnterBackground,
+        _ => AppLifecycleEvent::WillEnterForeground,
+    };
+    dispatch_lifecycle_event(event);
+}
+
+/// C-ABI entrypoint invoked by iOS `UNUserNotificationCenterDelegate` with `userInfo` UTF-8 JSON.
+///
+/// # Safety
+/// `json_ptr` must be a valid NUL-terminated UTF-8 C string pointer (or null, which is ignored).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn alan_ios_on_notification_tap(json_ptr: *const std::ffi::c_char) {
+    if json_ptr.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `json_ptr` is a valid NUL-terminated C string.
+    if let Ok(raw) = unsafe { std::ffi::CStr::from_ptr(json_ptr) }.to_str() {
+        dispatch_wake_notification(raw.to_owned());
+    }
+}
 
 fn build_default_platform() -> Arc<dyn PlatformIos> {
     #[cfg(target_os = "ios")]
@@ -84,7 +147,9 @@ pub fn AlanIosApp() -> impl IntoElement {
         Arc::new(IrohApConnector::default()),
         "Alan iOS",
         None,
-    );
+    )
+    .with_paired_host_storage(default_paired_host_path());
+    let has_paired_host = controller.paired_host().is_some();
     let ui_state = signal(controller.ui_state());
     let dispatch = spawn_controller_bridge(
         controller,
@@ -92,6 +157,10 @@ pub fn AlanIosApp() -> impl IntoElement {
             ui_state.set(next_state);
         }),
     );
+    register_app_dispatcher(Arc::clone(&dispatch));
+    if has_paired_host {
+        dispatch(UiAction::Refresh);
+    }
 
     let header_cb = Arc::clone(&dispatch);
     let body_cb = Arc::clone(&dispatch);
@@ -121,6 +190,7 @@ pub fn AlanIosApp() -> impl IntoElement {
                     MobileTab::Yields => yields_view(
                         &state.snapshot.yields,
                         state.focused_yield_id.as_deref(),
+                        &state.yield_drafts,
                         &body_cb,
                     ),
                     MobileTab::Workstreams => {

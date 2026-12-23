@@ -213,13 +213,64 @@ pub fn load_or_create_persisted_device_key(path: &std::path::Path) -> Result<[u8
 
 /// Default per-device private key file path inside Application Support (outside any repo).
 pub fn default_device_key_path() -> std::path::PathBuf {
+    default_app_support_dir().join("device_key")
+}
+
+/// Default persisted paired-host record path inside Application Support (outside any repo).
+pub fn default_paired_host_path() -> std::path::PathBuf {
+    default_app_support_dir().join("paired_host.json")
+}
+
+fn default_app_support_dir() -> std::path::PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
     std::path::PathBuf::from(home)
         .join("Library")
         .join("Application Support")
         .join("Alan")
         .join("alan-ios")
-        .join("device_key")
+}
+
+/// Persist a JSON value atomically with `0600` permissions (creating `0700` parent dirs).
+pub fn write_private_json<T: Serialize>(path: &std::path::Path, value: &T) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create private directory {}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("chmod 0700 {}", parent.display()))?;
+        }
+    }
+    let encoded = serde_json::to_vec_pretty(value).context("serialize private JSON")?;
+    let tmp_path = path.with_extension(format!("tmp-{}", std::process::id()));
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .with_context(|| format!("create temp file {}", tmp_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("chmod 0600 {}", tmp_path.display()))?;
+        }
+        file.write_all(&encoded)
+            .with_context(|| format!("write temp file {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("sync temp file {}", tmp_path.display()))?;
+    }
+    std::fs::rename(&tmp_path, path).with_context(|| {
+        format!(
+            "atomically rename {} to {}",
+            tmp_path.display(),
+            path.display()
+        )
+    })?;
+    Ok(())
 }
 
 /// Real iOS platform adapter (`#[cfg(target_os = "ios")]`).
@@ -319,10 +370,7 @@ impl PlatformIos for IosPlatformAdapter {
             action = %prompt.action,
             "invoking iOS LocalAuthentication biometric gate"
         );
-        // Fail closed until native LAContext FFI shim confirms biometric success.
-        Ok(BiometricDecision::Unavailable(
-            "LocalAuthentication bridge requires signed iOS app bundle".to_string(),
-        ))
+        evaluate_ios_local_authentication(&prompt.reason, &prompt.request_id)
     }
 
     fn scan_pairing_qr(&self) -> Result<Option<String>> {
@@ -340,6 +388,110 @@ impl PlatformIos for IosPlatformAdapter {
     fn capture_voice_transcript(&self) -> Result<Option<String>> {
         Ok(None)
     }
+}
+
+#[cfg(target_os = "ios")]
+#[link(name = "LocalAuthentication", kind = "framework")]
+unsafe extern "C" {}
+
+#[cfg(target_os = "ios")]
+fn evaluate_ios_local_authentication(reason: &str, request_id: &str) -> Result<BiometricDecision> {
+    use block2::RcBlock;
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use objc2_foundation::{NSError, NSString};
+
+    const LA_POLICY_BIOMETRICS: isize = 1;
+    const LA_POLICY_DEVICE_OWNER: isize = 2;
+    const LA_ERROR_USER_CANCEL: isize = -2;
+    const LA_ERROR_SYSTEM_CANCEL: isize = -4;
+    const LA_ERROR_APP_CANCEL: isize = -9;
+
+    let Some(cls) = AnyClass::get(c"LAContext") else {
+        return Ok(BiometricDecision::Unavailable(
+            "LocalAuthentication LAContext class unavailable".to_string(),
+        ));
+    };
+
+    // SAFETY: `LAContext` is a standard Apple LocalAuthentication Objective-C class
+    // supporting `new`, `canEvaluatePolicy:error:`, and `evaluatePolicy:localizedReason:reply:`.
+    let context: *mut AnyObject = unsafe { msg_send![cls, new] };
+    if context.is_null() {
+        return Ok(BiometricDecision::Unavailable(
+            "failed to allocate LAContext".to_string(),
+        ));
+    }
+
+    let mut error_ptr: *mut NSError = std::ptr::null_mut();
+    // SAFETY: `context` is a valid non-null `LAContext` instance; `error_ptr` is a valid out-pointer.
+    let can_biometrics: Bool = unsafe {
+        msg_send![context, canEvaluatePolicy: LA_POLICY_BIOMETRICS, error: &mut error_ptr]
+    };
+    let policy = if can_biometrics.as_bool() {
+        LA_POLICY_BIOMETRICS
+    } else {
+        error_ptr = std::ptr::null_mut();
+        // SAFETY: `context` is a valid non-null `LAContext` instance; `error_ptr` is a valid out-pointer.
+        let can_owner: Bool = unsafe {
+            msg_send![context, canEvaluatePolicy: LA_POLICY_DEVICE_OWNER, error: &mut error_ptr]
+        };
+        if !can_owner.as_bool() {
+            // SAFETY: `context` was allocated with `new` and must be released before returning.
+            unsafe {
+                let _: () = msg_send![context, release];
+            }
+            return Ok(BiometricDecision::Unavailable(
+                "biometrics and device passcode authentication are unavailable".to_string(),
+            ));
+        }
+        LA_POLICY_DEVICE_OWNER
+    };
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<BiometricDecision>(1);
+    let req_id = request_id.to_string();
+    let reply_block = RcBlock::new(move |success: Bool, err: *mut NSError| {
+        let decision = if success.as_bool() {
+            BiometricDecision::Confirmed {
+                attestation_id: format!("la-confirmed-{req_id}"),
+            }
+        } else if !err.is_null() {
+            // SAFETY: `err` is a valid non-null `NSError` pointer passed by LocalAuthentication.
+            let code: isize = unsafe { msg_send![err, code] };
+            if matches!(
+                code,
+                LA_ERROR_USER_CANCEL | LA_ERROR_SYSTEM_CANCEL | LA_ERROR_APP_CANCEL
+            ) {
+                BiometricDecision::Cancelled
+            } else {
+                BiometricDecision::Unavailable(format!("LocalAuthentication failed (code {code})"))
+            }
+        } else {
+            BiometricDecision::Cancelled
+        };
+        let _ = tx.send(decision);
+    });
+
+    let ns_reason = NSString::from_str(reason);
+    // SAFETY: `context`, `ns_reason`, and `reply_block` are valid Objective-C objects/blocks
+    // for the duration of `evaluatePolicy:localizedReason:reply:`.
+    unsafe {
+        let _: () = msg_send![
+            context,
+            evaluatePolicy: policy,
+            localizedReason: &*ns_reason,
+            reply: &*reply_block
+        ];
+    }
+
+    let decision = rx
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .unwrap_or(BiometricDecision::Cancelled);
+
+    // SAFETY: `context` was allocated with `new` and is released after evaluation completes.
+    unsafe {
+        let _: () = msg_send![context, release];
+    }
+    Ok(decision)
 }
 
 /// Host/headless platform implementation used for macOS preview runs and automated tests.

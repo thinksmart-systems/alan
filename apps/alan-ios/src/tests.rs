@@ -671,4 +671,50 @@ async fn controller_ui_action_dispatch_drives_pairing_yields_and_capture() {
             .unwrap_or_default()
             .contains("Dispatched")
     );
+
+    // Lifecycle background/foreground and notification tap forward through UiAction.
+    let bg_state = controller
+        .handle_action(crate::controller::UiAction::Lifecycle(
+            AppLifecycleEvent::DidEnterBackground,
+        ))
+        .await;
+    assert!(matches!(
+        bg_state.transport_state,
+        TransportState::Suspended { .. }
+    ));
+
+    let fg_state = controller
+        .handle_action(crate::controller::UiAction::Lifecycle(
+            AppLifecycleEvent::WillEnterForeground,
+        ))
+        .await;
+    assert!(matches!(
+        fg_state.transport_state,
+        TransportState::Connected { .. }
+    ));
+}
+
+#[test]
+fn yield_card_exposes_structured_question_options_and_free_text_flag() {
+    let structured = crate::ap_model::YieldCard::from_files(
+        "/agent/200",
+        "q1",
+        "input",
+        "Pick env",
+        r#"{"title":"Pick env","questions":[{"id":"env","prompt":"Env?","kind":"single_select","options":[{"value":"staging","label":"Staging"},{"value":"prod","label":"Prod"}]}]}"#,
+        None,
+    );
+    assert_eq!(structured.quick_answers(), vec!["staging", "prod"]);
+    assert!(!structured.accepts_free_text());
+
+    let free_text = crate::ap_model::YieldCard::from_files(
+        "/agent/200",
+        "q2",
+        "input",
+        "Enter commit note",
+        r#"{"title":"Enter commit note","questions":[{"id":"note","prompt":"Note?","kind":"text"}]}"#,
+        None,
+    );
+    assert!(free_text.quick_answers().is_empty());
+    assert!(free_text.accepts_free_text());
 }

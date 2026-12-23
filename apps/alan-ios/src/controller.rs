@@ -6,6 +6,8 @@
 //! Workstream steering/interrupt/takeover, and Quick Capture) is testable
 //! headlessly without UI coupling.
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -20,12 +22,18 @@ use crate::remote_client::{
     RemoteNamespaceConnector, TransportState,
 };
 
-/// Interactive action emitted by the thin NSH view layer and executed by [`AlanIosController`].
+/// Interactive action emitted by the thin NSH view layer or native iOS callbacks and executed by [`AlanIosController`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiAction {
     SelectTab(MobileTab),
+    UpdatePairingTokenDraft(String),
+    PairWithToken(String),
     PairViaQr,
     Refresh,
+    UpdateYieldDraft {
+        request_id: String,
+        draft: String,
+    },
     ResolveYield {
         agent_path: String,
         request_id: String,
@@ -45,6 +53,8 @@ pub enum UiAction {
     UpdateCaptureDraft(String),
     CaptureVoice,
     SubmitCapture,
+    Lifecycle(AppLifecycleEvent),
+    WakeNotification(String),
 }
 
 /// Active top-level mobile HITE tab.
@@ -71,12 +81,15 @@ pub struct AlanIosController {
     connector: Arc<dyn RemoteNamespaceConnector>,
     device_label: String,
     wake_bridge_url: Option<String>,
+    paired_host_path: Option<PathBuf>,
     paired_host: Option<PairedHost>,
     attachment: Option<RemoteAttachment>,
     session: LeaseSessionState,
     snapshot: MobileSnapshot,
     active_tab: MobileTab,
     focused_yield_id: Option<String>,
+    pairing_token_draft: String,
+    yield_drafts: BTreeMap<String, String>,
     capture_draft: String,
     selected_capture_agent: Option<String>,
     last_status: Option<String>,
@@ -95,16 +108,30 @@ impl AlanIosController {
             connector,
             device_label: device_label.into(),
             wake_bridge_url,
+            paired_host_path: None,
             paired_host: None,
             attachment: None,
             session: LeaseSessionState::default(),
             snapshot: MobileSnapshot::default(),
             active_tab: MobileTab::Yields,
             focused_yield_id: None,
+            pairing_token_draft: String::new(),
+            yield_drafts: BTreeMap::new(),
             capture_draft: String::new(),
             selected_capture_agent: None,
             last_status: None,
         }
+    }
+
+    /// Enable automatic `0600` persistence and startup restoration of the paired Mac host.
+    pub fn with_paired_host_storage(mut self, path: PathBuf) -> Self {
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(host) = serde_json::from_str::<PairedHost>(&raw)
+        {
+            self.set_paired_host(host);
+        }
+        self.paired_host_path = Some(path);
+        self
     }
 
     /// Configure an already-paired Mac host (for startup restore or tests).
@@ -196,6 +223,10 @@ impl AlanIosController {
         let paired = self.connector.pair(device_key, &token, request).await?;
         self.session.peer_id = Some(paired.peer_id.clone());
         self.paired_host = Some(paired.clone());
+        self.pairing_token_draft.clear();
+        if let Some(path) = &self.paired_host_path {
+            let _ = crate::platform_ios::write_private_json(path, &paired);
+        }
         self.last_status = Some(format!("Paired with {}", paired.host_label));
         Ok(paired)
     }
@@ -466,6 +497,8 @@ impl AlanIosController {
             transport_state: self.session.transport_state.clone(),
             focused_yield_id: self.focused_yield_id.clone(),
             snapshot: self.snapshot.clone(),
+            pairing_token_draft: self.pairing_token_draft.clone(),
+            yield_drafts: self.yield_drafts.clone(),
             capture_draft: self.capture_draft.clone(),
             selected_capture_agent: self.selected_capture_agent.clone().or_else(|| {
                 self.snapshot
@@ -477,13 +510,21 @@ impl AlanIosController {
         }
     }
 
-    /// Execute one UI action from the NSH view layer and return the updated [`crate::views::MobileUiState`].
+    /// Execute one UI action from the NSH view layer or native iOS callback and return the updated [`crate::views::MobileUiState`].
     pub async fn handle_action(&mut self, action: UiAction) -> crate::views::MobileUiState {
         let result: Result<()> = match action {
             UiAction::SelectTab(tab) => {
                 self.set_active_tab(tab);
                 Ok(())
             }
+            UiAction::UpdatePairingTokenDraft(draft) => {
+                self.pairing_token_draft = draft;
+                Ok(())
+            }
+            UiAction::PairWithToken(raw) => match self.pair_with_raw_token(&raw).await {
+                Ok(_) => self.connect_or_reattach().await.map(|_| ()),
+                Err(err) => Err(err),
+            },
             UiAction::PairViaQr => match self.pair_via_qr().await {
                 Ok(_) => self.connect_or_reattach().await.map(|_| ()),
                 Err(err) => Err(err),
@@ -494,17 +535,29 @@ impl AlanIosController {
                 } else if self.paired_host.is_some() {
                     self.connect_or_reattach().await.map(|_| ())
                 } else {
-                    Err(anyhow!("Pair with your Mac host first"))
+                    Err(anyhow!(
+                        "Paste an alan-pair-v1:... token or scan QR to pair"
+                    ))
                 }
+            }
+            UiAction::UpdateYieldDraft { request_id, draft } => {
+                self.yield_drafts.insert(request_id, draft);
+                Ok(())
             }
             UiAction::ResolveYield {
                 agent_path,
                 request_id,
                 answer,
-            } => self
-                .submit_yield_decision(&agent_path, &request_id, &answer)
-                .await
-                .map(|_| ()),
+            } => {
+                let res = self
+                    .submit_yield_decision(&agent_path, &request_id, &answer)
+                    .await
+                    .map(|_| ());
+                if res.is_ok() {
+                    self.yield_drafts.remove(&request_id);
+                }
+                res
+            }
             UiAction::SteerWorkstream {
                 agent_path,
                 guidance,
@@ -540,6 +593,10 @@ impl AlanIosController {
                     .unwrap_or_else(|| "/agent/root".to_string());
                 let draft = self.capture_draft.clone();
                 self.submit_quick_capture(&target, &draft).await.map(|_| ())
+            }
+            UiAction::Lifecycle(event) => self.handle_lifecycle(event).await,
+            UiAction::WakeNotification(raw_json) => {
+                self.handle_wake_notification(&raw_json).await.map(|_| ())
             }
         };
         if let Err(err) = result {

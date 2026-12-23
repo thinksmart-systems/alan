@@ -199,6 +199,29 @@ impl YieldCard {
         self.options.clone()
     }
 
+    /// Quick-answer buttons for this Yield card, combining top-level choices with
+    /// structured single-question options (or `true`/`false` for boolean questions).
+    pub fn quick_answers(&self) -> Vec<String> {
+        let top = self.choices();
+        if !top.is_empty() {
+            return top;
+        }
+        if let Some(q) = &self.question {
+            if !q.options.is_empty() {
+                return q.options.iter().map(|(val, _)| val.clone()).collect();
+            }
+            if q.kind == "boolean" {
+                return vec!["true".into(), "false".into()];
+            }
+        }
+        Vec::new()
+    }
+
+    /// Whether this Yield card accepts free-text user input.
+    pub fn accepts_free_text(&self) -> bool {
+        self.kind == YieldKind::Input && self.quick_answers().is_empty()
+    }
+
     /// Whether a specific answer option is a rejection/denial (which never expands authority).
     pub fn is_reject_choice(option: &str) -> bool {
         matches!(

@@ -5,6 +5,7 @@
 //! 2. **Active Workstreams** (live progress, Guidance input, Interrupt / Takeover)
 //! 3. **Quick Capture** (voice dictation + text composer + Personal/Workstream target selector)
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use nsh_core::element::input;
@@ -25,6 +26,8 @@ pub struct MobileUiState {
     pub transport_state: TransportState,
     pub focused_yield_id: Option<String>,
     pub snapshot: MobileSnapshot,
+    pub pairing_token_draft: String,
+    pub yield_drafts: BTreeMap<String, String>,
     pub capture_draft: String,
     pub selected_capture_agent: Option<String>,
     pub status_banner: Option<String>,
@@ -86,16 +89,55 @@ pub fn status_header(state: &MobileUiState, on_action: &ActionCallback) -> View 
                         ),
                 ),
         );
+    if state.host_label.is_empty() {
+        let token_cb = Arc::clone(on_action);
+        let connect_cb = Arc::clone(on_action);
+        let current_token = state.pairing_token_draft.clone();
+        header = header.child(
+            hstack()
+                .w_full()
+                .gap(px(8.0))
+                .child(
+                    input()
+                        .placeholder("Paste alan-pair-v1:... token…")
+                        .value(state.pairing_token_draft.clone())
+                        .on_change(move |next: &str| {
+                            token_cb(UiAction::UpdatePairingTokenDraft(next.to_owned()));
+                        })
+                        .flex_1()
+                        .h(px(34.0))
+                        .px(px(10.0))
+                        .bg(rgb(0x0F1217))
+                        .border_1()
+                        .border_color(rgb(0x272B33))
+                        .rounded(px(8.0)),
+                )
+                .child(
+                    hstack()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(0x2563EB))
+                        .cursor_pointer()
+                        .on_press(move || {
+                            connect_cb(UiAction::PairWithToken(current_token.clone()));
+                        })
+                        .child(text("Connect").text_color(rgb(0xFFFFFF))),
+                ),
+        );
+    }
     if let Some(banner) = &state.status_banner {
         header = header.child(text(banner.clone()).text_color(rgb(0x94A3B8)));
     }
     header
 }
 
-/// Screen 1: Yield Triage Cards with bounded diff/evidence previews and FaceID badges.
+/// Screen 1: Yield Triage Cards with bounded diff/evidence previews, structured choices,
+/// free-text response inputs, and FaceID badges.
 pub fn yields_view(
     yields: &[YieldCard],
     focused_yield_id: Option<&str>,
+    yield_drafts: &BTreeMap<String, String>,
     on_action: &ActionCallback,
 ) -> View {
     let mut list = vstack().w_full().gap(px(12.0)).p(px(16.0));
@@ -148,34 +190,85 @@ pub fn yields_view(
                     .child(text(diff.clone()).text_color(rgb(0xA7F3D0))),
             );
         }
-        let mut actions = hstack().gap(px(8.0));
-        for choice in card.choices() {
-            let cb = Arc::clone(on_action);
-            let agent_path = card.agent_path.clone();
-            let request_id = card.id.clone();
-            let answer = choice.clone();
-            actions = actions.child(
+        let quick_answers = card.quick_answers();
+        if !quick_answers.is_empty() {
+            let mut actions = hstack().gap(px(8.0));
+            for choice in quick_answers {
+                let cb = Arc::clone(on_action);
+                let agent_path = card.agent_path.clone();
+                let request_id = card.id.clone();
+                let answer = choice.clone();
+                actions = actions.child(
+                    hstack()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(if YieldCard::is_reject_choice(&choice) {
+                            rgb(0x3F1D24)
+                        } else {
+                            rgb(0x1D4ED8)
+                        })
+                        .cursor_pointer()
+                        .on_press(move || {
+                            cb(UiAction::ResolveYield {
+                                agent_path: agent_path.clone(),
+                                request_id: request_id.clone(),
+                                answer: answer.clone(),
+                            });
+                        })
+                        .child(text(choice).text_color(rgb(0xFFFFFF))),
+                );
+            }
+            container = container.child(actions);
+        }
+        if card.accepts_free_text() {
+            let current_draft = yield_drafts.get(&card.id).cloned().unwrap_or_default();
+            let draft_cb = Arc::clone(on_action);
+            let draft_req_id = card.id.clone();
+            let submit_cb = Arc::clone(on_action);
+            let submit_agent = card.agent_path.clone();
+            let submit_req_id = card.id.clone();
+            let submit_answer = current_draft.clone();
+            container = container.child(
                 hstack()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(if YieldCard::is_reject_choice(&choice) {
-                        rgb(0x3F1D24)
-                    } else {
-                        rgb(0x1D4ED8)
-                    })
-                    .cursor_pointer()
-                    .on_press(move || {
-                        cb(UiAction::ResolveYield {
-                            agent_path: agent_path.clone(),
-                            request_id: request_id.clone(),
-                            answer: answer.clone(),
-                        });
-                    })
-                    .child(text(choice).text_color(rgb(0xFFFFFF))),
+                    .w_full()
+                    .gap(px(8.0))
+                    .child(
+                        input()
+                            .placeholder("Type your answer…")
+                            .value(current_draft)
+                            .on_change(move |next: &str| {
+                                draft_cb(UiAction::UpdateYieldDraft {
+                                    request_id: draft_req_id.clone(),
+                                    draft: next.to_owned(),
+                                });
+                            })
+                            .flex_1()
+                            .h(px(36.0))
+                            .px(px(10.0))
+                            .bg(rgb(0x0F1217))
+                            .border_1()
+                            .border_color(rgb(0x272B33))
+                            .rounded(px(8.0)),
+                    )
+                    .child(
+                        hstack()
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(0x2563EB))
+                            .cursor_pointer()
+                            .on_press(move || {
+                                submit_cb(UiAction::ResolveYield {
+                                    agent_path: submit_agent.clone(),
+                                    request_id: submit_req_id.clone(),
+                                    answer: submit_answer.clone(),
+                                });
+                            })
+                            .child(text("Submit").text_color(rgb(0xFFFFFF))),
+                    ),
             );
         }
-        container = container.child(actions);
         list = list.child(container);
     }
     list
