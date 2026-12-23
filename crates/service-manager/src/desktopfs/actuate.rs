@@ -463,39 +463,6 @@ impl DesktopFs {
         }
     }
 
-    /// Revalidate live observation gates before serving nonzero-offset cached chunks from an
-    /// already-open fid, preventing open fids from bypassing Takeover, secure input, or
-    /// allowlist revocation.
-    pub(super) async fn revalidate_cached_read(&self, node: &Node) -> Result<(), ErrorCode> {
-        match node {
-            Node::Screen => {
-                if self.takeover.is_active() || self.refresh_secure_input().await? {
-                    return Err(ErrorCode::NoAccess);
-                }
-                let state = self.state.lock().await;
-                if !state.allow_full_screen_capture && state.allowlist.is_empty() {
-                    return Err(ErrorCode::NoAccess);
-                }
-                Ok(())
-            }
-            Node::AppSnapshot(app_id) => {
-                if self.takeover.is_active() || self.refresh_secure_input().await? {
-                    return Err(ErrorCode::NoAccess);
-                }
-                let _ = self.resolve_allowlisted_app(app_id).await?;
-                Ok(())
-            }
-            Node::AppMeta(app_id)
-            | Node::AppAct(app_id)
-            | Node::AppCtl(app_id)
-            | Node::AppDir(app_id) => {
-                let _ = self.resolve_allowlisted_app(app_id).await?;
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
-
     async fn validate_coordinate_point(
         &self,
         app: &DesktopAppRecord,
@@ -745,7 +712,15 @@ impl DesktopFs {
         let overlay_guard = ActuationOverlayGuard::arm(self);
         self.publish_overlay(active_overlay).await;
 
-        let exec_result = if route_via_nsh && let Some(endpoint) = bridge {
+        enum DispatchOutcome {
+            Completed(Value),
+            CancelledPreDispatch,
+            CancelledAfterNshDispatch,
+            CancelledLocal,
+            Failed(DesktopBackendError),
+        }
+
+        let dispatch = if route_via_nsh && let Some(endpoint) = bridge {
             let params = match build_nsh_act_params(&request, injected_confirm_token.as_deref()) {
                 Ok(params) => params,
                 Err(code) => {
@@ -753,50 +728,75 @@ impl DesktopFs {
                     return Err(code);
                 }
             };
-            let mut race_cancel = cancel_signal.clone();
-            tokio::select! {
-                biased;
-                () = race_cancel.cancelled() => {
-                    Err(DesktopBackendError::new(
-                        ErrorCode::NoAccess,
-                        "nsh-agent/0.3 action cancelled immediately by Takeover",
-                    ))
+            if self.takeover.is_active() || cancel_signal.is_cancelled() {
+                DispatchOutcome::CancelledPreDispatch
+            } else {
+                let mut race_cancel = cancel_signal.clone();
+                tokio::select! {
+                    biased;
+                    () = race_cancel.cancelled() => DispatchOutcome::CancelledAfterNshDispatch,
+                    res = self.nsh_bridge.act(&endpoint, params) => match res {
+                        Ok(value) => DispatchOutcome::Completed(value),
+                        Err(err) => DispatchOutcome::Failed(err),
+                    },
                 }
-                res = self.nsh_bridge.act(&endpoint, params) => res,
             }
+        } else if self.takeover.is_active() || cancel_signal.is_cancelled() {
+            DispatchOutcome::CancelledPreDispatch
         } else {
             let platform_cancel = cancel_signal.clone();
             tokio::select! {
                 biased;
-                () = cancel_signal.cancelled() => {
-                    Err(DesktopBackendError::new(
-                        ErrorCode::NoAccess,
-                        "Accessibility action cancelled immediately by Takeover",
-                    ))
-                }
-                res = self.platform.accessibility_act(&app, &request, platform_cancel) => res,
+                () = cancel_signal.cancelled() => DispatchOutcome::CancelledLocal,
+                res = self.platform.accessibility_act(&app, &request, platform_cancel) => match res {
+                    Ok(value) => DispatchOutcome::Completed(value),
+                    Err(err) if self.takeover.is_active() || cancel_signal.is_cancelled() => {
+                        let _ = err;
+                        DispatchOutcome::CancelledLocal
+                    }
+                    Err(err) => DispatchOutcome::Failed(err),
+                },
             }
         };
 
         overlay_guard.finish().await;
 
-        if self.takeover.is_active() || cancel_signal.is_cancelled() {
-            self.takeover.record_cancelled_action();
-            let _ = self.platform.cancel_pending_actuation().await;
-            self.record_terminal_receipt(
-                req_id,
-                &app.id,
-                driver,
-                DesktopActionOutcome::CancelledByTakeover,
-                None,
-                "actuation halted immediately by Takeover".to_string(),
-            )
-            .await;
-            return Err(ErrorCode::NoAccess);
-        }
-
-        match exec_result {
-            Ok(value) => {
+        match dispatch {
+            DispatchOutcome::CancelledPreDispatch | DispatchOutcome::CancelledLocal => {
+                self.takeover.record_cancelled_action();
+                let _ = self.platform.cancel_pending_actuation().await;
+                self.record_terminal_receipt(
+                    req_id,
+                    &app.id,
+                    driver,
+                    DesktopActionOutcome::CancelledByTakeover,
+                    None,
+                    "actuation halted immediately by Takeover".to_string(),
+                )
+                .await;
+                Err(ErrorCode::NoAccess)
+            }
+            DispatchOutcome::CancelledAfterNshDispatch => {
+                // Dropping the client IPC socket does NOT prove the remote `nsh-agent/0.3`
+                // app aborted an already-queued request; preserve `UnknownOutcome` and direct
+                // the caller to inspect `apps/<id>/snapshot` before retrying.
+                self.takeover.record_cancelled_action();
+                let _ = self.platform.cancel_pending_actuation().await;
+                self.record_terminal_receipt(
+                    req_id,
+                    &app.id,
+                    driver,
+                    DesktopActionOutcome::UnknownOutcome,
+                    None,
+                    format!(
+                        "cancelled after nsh-agent/0.3 IPC dispatch: the remote app may still execute the queued action; inspect apps/{}/snapshot before retrying",
+                        app.id
+                    ),
+                )
+                .await;
+                Err(ErrorCode::NoAccess)
+            }
+            DispatchOutcome::Completed(value) => {
                 if route_via_nsh {
                     match evaluate_nsh_act_result(&value) {
                         NshActEvaluation::ConfirmRequired {
@@ -850,7 +850,7 @@ impl DesktopFs {
                 .await;
                 Ok(())
             }
-            Err(err) => {
+            DispatchOutcome::Failed(err) => {
                 // Preserve unknown outcomes on post-dispatch transport/timeout I/O failures so
                 // callers inspect live app state instead of blindly duplicating non-idempotent UI actions.
                 let (outcome, message) = if err.code == ErrorCode::Io {

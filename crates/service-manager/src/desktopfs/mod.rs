@@ -150,7 +150,8 @@ impl DesktopFs {
         removed
     }
 
-    /// Host-only control: replace the explicit per-app allowlist atomically.
+    /// Host-only control: replace the explicit per-app allowlist atomically, cancelling any
+    /// in-flight actuation if previously allowlisted apps were removed.
     pub async fn set_allowlist<I, S>(&self, apps: I) -> Result<Vec<String>, ErrorCode>
     where
         I: IntoIterator<Item = S>,
@@ -161,12 +162,24 @@ impl DesktopFs {
             next.insert(app.as_ref())?;
         }
         let list = next.list();
-        let mut state = self.state.lock().await;
-        state.allowlist = next;
-        state.invalidate_observation_fids(true);
-        state.bump(&Node::AppsDir);
-        state.bump(&Node::WindowsDir);
-        state.bump(&Node::Status);
+        let removed_any = {
+            let mut state = self.state.lock().await;
+            let removed_any = state
+                .allowlist
+                .list()
+                .iter()
+                .any(|existing| !next.allows(existing, None));
+            state.allowlist = next;
+            state.invalidate_observation_fids(true);
+            state.bump(&Node::AppsDir);
+            state.bump(&Node::WindowsDir);
+            state.bump(&Node::Status);
+            removed_any
+        };
+        if removed_any {
+            self.takeover.cancel_in_flight();
+            let _ = self.platform.cancel_pending_actuation().await;
+        }
         Ok(list)
     }
 
@@ -255,6 +268,39 @@ impl DesktopFs {
         };
         self.yields_tx.send_replace(pending_list);
         Ok(req)
+    }
+
+    /// Revalidate live observation gates before serving nonzero-offset cached chunks from an
+    /// already-open fid, preventing open fids from bypassing Takeover, secure input, or
+    /// allowlist revocation.
+    async fn revalidate_cached_read(&self, node: &Node) -> Result<(), ErrorCode> {
+        match node {
+            Node::Screen => {
+                if self.takeover.is_active() || self.refresh_secure_input().await? {
+                    return Err(ErrorCode::NoAccess);
+                }
+                let state = self.state.lock().await;
+                if !state.allow_full_screen_capture && state.allowlist.is_empty() {
+                    return Err(ErrorCode::NoAccess);
+                }
+                Ok(())
+            }
+            Node::AppSnapshot(app_id) => {
+                if self.takeover.is_active() || self.refresh_secure_input().await? {
+                    return Err(ErrorCode::NoAccess);
+                }
+                let _ = self.resolve_allowlisted_app(app_id).await?;
+                Ok(())
+            }
+            Node::AppMeta(app_id)
+            | Node::AppAct(app_id)
+            | Node::AppCtl(app_id)
+            | Node::AppDir(app_id) => {
+                let _ = self.resolve_allowlisted_app(app_id).await?;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     pub(super) async fn publish_overlay(&self, overlay: OverlayState) {
@@ -711,5 +757,143 @@ mod read_revocation_tests {
             ErrorCode::NoAccess
         );
         desktop.clunk(fid).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn set_allowlist_removing_app_cancels_in_flight_actuation() {
+        let platform = Arc::new(MemoryDesktopPlatform::new());
+        platform.seed_app(DesktopAppRecord {
+            id: "com.apple.TextEdit".to_string(),
+            bundle_id: Some("com.apple.TextEdit".to_string()),
+            display_name: "TextEdit".to_string(),
+            pid: Some(802),
+            driver: DesktopAppDriver::Accessibility,
+            nsh_protocol: None,
+            allowlisted: false,
+            sensitive_surface: None,
+            active_window_count: 1,
+        });
+        platform.set_action_delay(Some(Duration::from_secs(5)));
+
+        let desktop = Arc::new(DesktopFs::new(
+            platform.clone(),
+            Arc::new(MemoryNshAgentBridge::new()),
+            DesktopFsConfig::new().with_allowlisted_apps(["com.apple.TextEdit"]),
+        ));
+        let fid = Fid::new(43);
+        desktop
+            .walk(
+                Fid::ROOT,
+                fid,
+                &[
+                    "apps".to_string(),
+                    "com.apple.TextEdit".to_string(),
+                    "act".to_string(),
+                ],
+            )
+            .await
+            .unwrap();
+        desktop.open(fid, OpenMode::Write).await.unwrap();
+        desktop
+            .write(fid, 0, br#"{"action":"focus"}"#)
+            .await
+            .unwrap();
+
+        let desktop_bg = desktop.clone();
+        let act_task = tokio::spawn(async move { desktop_bg.clunk(fid).await });
+        tokio::time::timeout(Duration::from_secs(2), platform.wait_for_action_start())
+            .await
+            .expect("actuation entered backend");
+
+        // Replacing the allowlist without TextEdit must immediately cancel in-flight actuation.
+        desktop.set_allowlist(["com.apple.Notes"]).await.unwrap();
+        let err = act_task
+            .await
+            .expect("joined")
+            .expect_err("removed app actuation must cancel");
+        assert_eq!(err, ErrorCode::NoAccess);
+        assert!(platform.cancel_calls() >= 1);
+        assert!(platform.recorded_accessibility_actions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn takeover_after_nsh_ipc_dispatch_preserves_unknown_outcome() {
+        let platform = Arc::new(MemoryDesktopPlatform::new());
+        platform.seed_app(DesktopAppRecord {
+            id: "alan-gui".to_string(),
+            bundle_id: Some("alan-gui".to_string()),
+            display_name: "Alan".to_string(),
+            pid: Some(803),
+            driver: DesktopAppDriver::NshAgent,
+            nsh_protocol: Some("nsh-agent/0.3".to_string()),
+            allowlisted: false,
+            sensitive_surface: None,
+            active_window_count: 1,
+        });
+        let nsh = Arc::new(MemoryNshAgentBridge::new());
+        nsh.register_app("alan-gui", serde_json::json!({ "elements": [] }));
+        nsh.set_action_delay(Some(Duration::from_secs(5)));
+
+        let desktop = Arc::new(DesktopFs::new(
+            platform,
+            nsh.clone(),
+            DesktopFsConfig::new().with_allowlisted_apps(["alan-gui"]),
+        ));
+        let act_fid = Fid::new(44);
+        desktop
+            .walk(
+                Fid::ROOT,
+                act_fid,
+                &[
+                    "apps".to_string(),
+                    "alan-gui".to_string(),
+                    "act".to_string(),
+                ],
+            )
+            .await
+            .unwrap();
+        desktop.open(act_fid, OpenMode::Write).await.unwrap();
+        desktop
+            .write(act_fid, 0, br#"{"action":"press","target_ref":"btn-send"}"#)
+            .await
+            .unwrap();
+
+        let desktop_bg = desktop.clone();
+        let act_task = tokio::spawn(async move { desktop_bg.clunk(act_fid).await });
+        tokio::time::timeout(Duration::from_secs(2), nsh.wait_for_act_start())
+            .await
+            .expect("nsh IPC request dispatched");
+
+        let _ = desktop.trigger_takeover("hotkey after ipc dispatch").await;
+        let err = act_task
+            .await
+            .expect("joined")
+            .expect_err("takeover during nsh IPC must fail closed");
+        assert_eq!(err, ErrorCode::NoAccess);
+
+        // Receipt must preserve `UnknownOutcome` and guide snapshot inspection before retrying.
+        let read_fid = Fid::new(45);
+        desktop
+            .walk(
+                Fid::ROOT,
+                read_fid,
+                &[
+                    "apps".to_string(),
+                    "alan-gui".to_string(),
+                    "act".to_string(),
+                ],
+            )
+            .await
+            .unwrap();
+        desktop.open(read_fid, OpenMode::Read).await.unwrap();
+        let raw = desktop.read(read_fid, 0, 8192).await.unwrap();
+        desktop.clunk(read_fid).await.unwrap();
+        let receipt: DesktopActionReceipt = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(receipt.outcome, DesktopActionOutcome::UnknownOutcome);
+        assert!(
+            receipt.message.contains("apps/alan-gui/snapshot"),
+            "post-dispatch nsh Takeover must guide caller to inspect snapshot: {}",
+            receipt.message
+        );
     }
 }

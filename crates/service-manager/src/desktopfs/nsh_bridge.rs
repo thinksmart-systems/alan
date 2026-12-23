@@ -676,12 +676,18 @@ struct MemoryNshState {
 #[derive(Clone, Default)]
 pub struct MemoryNshAgentBridge {
     state: Arc<Mutex<MemoryNshState>>,
+    in_flight_act_started: Arc<tokio::sync::Notify>,
 }
 
 impl MemoryNshAgentBridge {
     /// Create an empty [`MemoryNshAgentBridge`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Wait until an in-flight `act` call has entered backend dispatch.
+    pub async fn wait_for_act_start(&self) {
+        self.in_flight_act_started.notified().await;
     }
 
     /// Register a mock `nsh-agent/0.3` app with its semantic snapshot document.
@@ -783,6 +789,7 @@ impl NshAgentBridge for MemoryNshAgentBridge {
     ) -> Result<Value, DesktopBackendError> {
         let key = normalize_app_key(&endpoint.app_id);
         let delay = self.state.lock().ok().and_then(|g| g.action_delay);
+        self.in_flight_act_started.notify_waiters();
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
