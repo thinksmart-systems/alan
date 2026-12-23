@@ -59,6 +59,33 @@ def final_config(folder, name, n, *, original=False, answer_file=None):
     return "other", seq.has_receipt(answer, receipt)
 
 
+def goal_verdicts(checks, repairs):
+    """Keep the first observation even when a later correction cannot be verified."""
+    def proof_at(index):
+        event = checks[index]
+        proof = event.get("proof")
+        if (event.get("attempt") == index and isinstance(proof, dict)
+                and proof.get("revision") == 2 and proof.get("id")
+                and type(proof.get("accepted")) is bool and not proof.get("error_code")):
+            return proof
+        return None
+
+    first = proof_at(0) if checks else None
+    if first is None:
+        return None, None
+    initial = first["accepted"]
+    if len(checks) != 1 + len(repairs) or len(repairs) > 2:
+        return initial, None
+    accepted = initial
+    for index, repair in enumerate(repairs, 1):
+        proof = proof_at(index)
+        if (accepted or repair.get("status") != "completed"
+                or proof is None or proof["id"] != first["id"]):
+            return initial, None
+        accepted = proof["accepted"]
+    return initial, accepted
+
+
 def audit(folder):
     score = json.loads((folder / "delivery.json").read_text())
     log = folder / "events.jsonl"
@@ -127,15 +154,7 @@ def audit(folder):
     # Never let the model's completion claim, a stale receipt or a repaired
     # final artifact stand in for earlier stages or the first-pass grade.
     enabled = score.get("goal_enabled", False)
-    valid = enabled and completed and len(checks) == 1 + len(repairs) <= 3 and all(
-        e["attempt"] == i and e.get("proof") and e["proof"].get("revision") == 2
-        and e["proof"].get("id") and e["proof"]["id"] == checks[0]["proof"]["id"]
-        and type(e["proof"].get("accepted")) is bool and not e["proof"].get("error_code")
-        and (i == len(repairs) or not e["proof"]["accepted"])
-        for i, e in enumerate(checks)
-    )
-    initial = checks[0]["proof"]["accepted"] if valid else None
-    accepted = checks[-1]["proof"]["accepted"] if valid else None
+    initial, accepted = goal_verdicts(checks, repairs) if enabled and completed else (None, None)
     post_config = config
     after = functional and (not enabled or accepted is True)
     repair_tools = sum(

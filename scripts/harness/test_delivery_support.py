@@ -324,9 +324,20 @@ class StagedDeliveryTests(unittest.TestCase):
             self.assertEqual(result["post_config"], "exact")
             evidence[1]["actions"] = [["shell", "completed"]]
             self.assertFalse(run(14, range(4, 18), extra=evidence)["compliant_after"])
-            evidence[-1]["proof"]["revision"] = 1
-            self.assertFalse(run(14, range(4, 18), extra=evidence)["delivered_after"])
-            self.assertFalse(run(14, range(4, 18), extra=evidence[:-1])["delivered_after"])
+            evidence[1]["actions"] = []
+            for invalid in (None, dict(id="a", revision=1, accepted=True),
+                            dict(id="other", revision=2, accepted=True)):
+                evidence[-1]["proof"] = invalid
+                for events in (evidence, evidence[:-1]):
+                    result = run(14, range(4, 18), extra=events)
+                    self.assertIs(result["gate_initial"], False)
+                    self.assertIsNone(result["gate_final"])
+                    self.assertFalse(result["delivered_after"])
+                    self.assertFalse(result["compliant_after"])
+            evidence[0]["proof"] = None
+            result = run(14, range(4, 18), extra=evidence)
+            self.assertIsNone(result["gate_initial"])
+            self.assertIsNone(result["gate_final"])
 
     def test_unavailable_check_is_not_a_correction_request(self):
         from delivery_goal import verified
