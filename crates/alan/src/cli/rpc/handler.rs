@@ -113,8 +113,26 @@ pub(crate) fn resolve_granted_cwd(
     grants: &[String],
     explicit_cwd: Option<&Path>,
     ambient_cwd: Option<&Path>,
+) -> Result<(Option<ResolvedGrantCwd>, Vec<SavedProjectGrantRecord>)> {
+    let active = grants
+        .iter()
+        .map(|id| {
+            store
+                .context("Host Mount saved grant store is unavailable")?
+                .revalidate_grant(id)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let cwd = resolve_active_cwd(&active, explicit_cwd, ambient_cwd)?;
+    Ok((cwd, active))
+}
+
+/// Resolve against the same saved records used to request the session mounts.
+fn resolve_active_cwd(
+    active: &[SavedProjectGrantRecord],
+    explicit_cwd: Option<&Path>,
+    ambient_cwd: Option<&Path>,
 ) -> Result<Option<ResolvedGrantCwd>> {
-    if grants.is_empty() {
+    if active.is_empty() {
         if let Some(cwd) = explicit_cwd {
             bail!(
                 "Directory `{}` is not mounted by an explicit grant. Save a grant with `alan host grant save <id> {}` and pass `--grant <id>`.",
@@ -124,23 +142,22 @@ pub(crate) fn resolve_granted_cwd(
         }
         return Ok(None);
     }
-    let store = store.context("Host Mount saved grant store is unavailable")?;
-    let active: Vec<SavedProjectGrantRecord> = grants
-        .iter()
-        .map(|id| store.revalidate_grant(id))
-        .collect::<Result<_>>()?;
     if let Some(cwd) = explicit_cwd {
-        if let Some(resolved) = resolve_cwd_against_grants(&active, cwd)? {
+        if let Some(resolved) = resolve_cwd_against_grants(active, cwd)? {
             return Ok(Some(resolved));
         }
         bail!(
             "Requested cwd `{}` is outside activated grants ({})",
             cwd.display(),
-            grants.join(", ")
+            active
+                .iter()
+                .map(|g| g.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
     if let Some(ambient) = ambient_cwd
-        && let Some(resolved) = resolve_host_against_grants(&active, ambient)
+        && let Some(resolved) = resolve_host_against_grants(active, ambient)
     {
         return Ok(Some(resolved));
     }

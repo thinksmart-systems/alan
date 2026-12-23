@@ -17,6 +17,9 @@ pub struct SessionMountSpec {
     pub access: HostMountAccess,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_grant_id: Option<String>,
+    /// Revision used to resolve the client's saved working directory, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_grant_revision: Option<u64>,
 }
 
 /// Request to open an isolated Workstream / Project Agent Process inside a running `alan9` Host.
@@ -143,8 +146,23 @@ async fn open_session_inner(
     if let Some(trust_posture) = request.trust_posture {
         process.trust_posture = trust_posture;
     }
+    // Saved mounts are projected only after the Process has a PID. The Host
+    // owns initial directory selection before any automation client attaches.
+    let mut deferred_cwd = None;
     if let Some(cwd) = request.cwd {
-        options = options.with_cwd(cwd);
+        let path = std::path::Path::new(&cwd);
+        if path.starts_with("/mnt/grants") {
+            ensure!(
+                !path
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir),
+                "invalid saved mount directory"
+            );
+            options = options.with_cwd("/");
+            deferred_cwd = Some(cwd);
+        } else {
+            options = options.with_cwd(cwd);
+        }
     }
     if let Some(llm_connection) = request.llm_connection {
         options = options.with_llm_connection(llm_connection);
@@ -159,11 +177,38 @@ async fn open_session_inner(
 
     // Validate all requested host mount directories (and saved grant records) before spawning.
     let mut canonical_mounts = Vec::with_capacity(request.host_mounts.len());
+    let mut cwd_covered = deferred_cwd.is_none();
     for spec in request.host_mounts {
         if let Some(grant_id) = spec.saved_grant_id {
             let record = crate::SavedProjectGrantStore::system()?.revalidate_grant(&grant_id)?;
-            canonical_mounts.push((record.canonical_path, record.access, Some(grant_id)));
+            ensure!(
+                spec.saved_grant_revision
+                    .is_none_or(|r| r == record.revision)
+                    && spec.access == record.access
+                    && crate::host_mounts::canonical_host_path(&spec.host_path)?
+                        == record.canonical_path,
+                "saved grant changed before session open"
+            );
+            if let Some(cwd) = &deferred_cwd
+                && let Ok(suffix) = std::path::Path::new(cwd).strip_prefix(&record.namespace_path)
+            {
+                let dir = record.canonical_path.join(suffix).canonicalize()?;
+                ensure!(
+                    dir.is_dir() && dir.starts_with(&record.canonical_path),
+                    "invalid saved mount directory"
+                );
+                cwd_covered = true;
+            }
+            canonical_mounts.push((
+                record.canonical_path,
+                record.access,
+                Some((grant_id, record.revision)),
+            ));
         } else {
+            ensure!(
+                spec.saved_grant_revision.is_none(),
+                "saved grant revision requires an id"
+            );
             let canonical = crate::host_mounts::canonical_host_path(&spec.host_path)?;
             ensure!(
                 canonical.is_dir(),
@@ -174,15 +219,17 @@ async fn open_session_inner(
         }
     }
 
+    ensure!(cwd_covered, "session cwd requires a matching saved mount");
     let session = service_manager.open_session(options).await?;
     let host_mount = service_manager.host_mount();
     let mut grants = Vec::with_capacity(canonical_mounts.len());
 
     for (canonical, access, saved_grant_id) in canonical_mounts {
         let grant_result = (|| -> Result<HostProjectMount> {
-            let grant = if let Some(grant_id) = saved_grant_id {
-                crate::SavedProjectGrantStore::system()?.activate_grant_for_process(
+            let grant = if let Some((grant_id, revision)) = saved_grant_id {
+                crate::SavedProjectGrantStore::system()?.activate_at_revision(
                     &grant_id,
+                    Some(revision),
                     &host_mount,
                     session.pid,
                 )?
@@ -211,6 +258,20 @@ async fn open_session_inner(
         }
     }
 
+    if let Some(cwd) = deferred_cwd {
+        let selector = serde_json::json!({"id": Uuid::new_v4().to_string(), "path": cwd});
+        let shell = alan_shell::Shell::new(session.namespace.clone());
+        if let Err(error) = shell
+            .write(
+                &format!("{}/machine/ctl", session.agent_path),
+                format!("project-cwd-v1 {selector}").as_bytes(),
+            )
+            .await
+        {
+            let _ = session.close().await;
+            anyhow::bail!("select scoped project directory: {error:?}");
+        }
+    }
     Ok(OpenedSession {
         boot_id,
         pid: session.pid.as_u64(),

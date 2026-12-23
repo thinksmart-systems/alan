@@ -258,7 +258,7 @@ pub(crate) async fn boot_owned_host_instance(
     );
     let store = SavedProjectGrantStore::system().ok();
     let ambient_cwd = std::env::current_dir().ok();
-    let grant_cwd = resolve_granted_cwd(
+    let (grant_cwd, _) = resolve_granted_cwd(
         store.as_ref(),
         &trust_options.grants,
         explicit_cwd.as_deref(),

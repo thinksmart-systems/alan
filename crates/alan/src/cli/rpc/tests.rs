@@ -341,9 +341,10 @@ fn fail_closed_trust_ceiling_and_ungranted_cwd_checks() {
             Vec::new(),
         )
         .unwrap();
-    let resolved = resolve_granted_cwd(Some(&store), &["repo".into()], Some(&project), None)
-        .unwrap()
-        .unwrap();
+    let (cwd, mounts) =
+        resolve_granted_cwd(Some(&store), &["repo".into()], Some(&project), None).unwrap();
+    let resolved = cwd.unwrap();
+    assert_eq!(mounts[0].canonical_path, resolved.host_path);
     assert_eq!(resolved.namespace_path, PathBuf::from("/mnt/grants/repo"));
 
     assert!(validate_agent_target("/agent/root").is_ok());
