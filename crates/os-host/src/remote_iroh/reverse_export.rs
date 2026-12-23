@@ -199,7 +199,10 @@ pub(super) async fn handle_reverse_export_stream(
         .await
     {
         Ok(mount) => mount,
-        Err(_) => return Ok(()),
+        Err(_) => {
+            imported.close().await;
+            return Ok(());
+        }
     };
 
     tokio::select! {
@@ -208,6 +211,7 @@ pub(super) async fn handle_reverse_export_stream(
         () = imported.closed() => {}
     }
 
+    imported.close().await;
     service
         .unmount_reverse_export(&mount.lease_id, &mount.name, Some(mount.mount_gen))
         .await;

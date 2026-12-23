@@ -128,12 +128,13 @@ impl PeerMountManager {
         };
         let mount_path = format!("{PEER_MOUNT_PREFIX}/{alias}");
         let key = (request.target_pid, alias.clone());
+        let root_pid = service_manager.root_pid().as_u64();
 
         {
             let guard = self.mounts.lock().await;
             ensure!(
-                !guard.contains_key(&key),
-                "peer mount `{mount_path}` is already active for target {:?}",
+                !has_overlapping_alias(&guard, &alias, request.target_pid, root_pid),
+                "peer mount `{mount_path}` is already active for an overlapping namespace target (requested {:?})",
                 request.target_pid
             );
         }
@@ -164,11 +165,11 @@ impl PeerMountManager {
         };
 
         let mut guard = self.mounts.lock().await;
-        if guard.contains_key(&key) {
+        if has_overlapping_alias(&guard, &alias, request.target_pid, root_pid) {
             drop(guard);
             attached.disconnect().await;
             bail!(
-                "peer mount `{mount_path}` was concurrently mounted for target {:?}",
+                "peer mount `{mount_path}` was concurrently mounted for an overlapping namespace target (requested {:?})",
                 request.target_pid
             );
         }
@@ -256,6 +257,26 @@ async fn resolve_target_namespaces(
         targets.push(root_ns);
     }
     Ok(targets)
+}
+
+fn has_overlapping_alias(
+    mounts: &BTreeMap<(Option<u64>, String), ActivePeerMount>,
+    alias: &str,
+    requested_target_pid: Option<u64>,
+    root_pid: u64,
+) -> bool {
+    mounts.values().any(|entry| {
+        entry.record.alias == alias
+            && scopes_overlap(entry.record.target_pid, requested_target_pid, root_pid)
+    })
+}
+
+fn scopes_overlap(a: Option<u64>, b: Option<u64>, root_pid: u64) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x == y,
+        (None, Some(pid)) | (Some(pid), None) => pid == root_pid,
+    }
 }
 
 fn sanitize_default_alias(device_label: &str, peer_id: &str) -> String {

@@ -458,7 +458,7 @@ where
 /// interleaving. Waiting on one response never holds the writer or blocks another
 /// call.
 pub struct ImportedFileServer<R, W> {
-    writer: Mutex<W>,
+    writer: Mutex<Option<W>>,
     pending: PendingResponses,
     next_tag: AtomicU64,
     closed: Arc<AtomicBool>,
@@ -484,7 +484,7 @@ where
             Arc::clone(&closed_tx),
         ));
         Self {
-            writer: Mutex::new(writer),
+            writer: Mutex::new(Some(writer)),
             pending,
             next_tag: AtomicU64::new(1),
             closed,
@@ -512,6 +512,15 @@ where
         self.closed.load(Ordering::Acquire)
     }
 
+    /// Explicitly close and disable the underlying imported `aP` stream,
+    /// failing all in-flight and future calls even if callers still retain
+    /// clones of this server or open fids.
+    pub async fn close(&self) {
+        close_imported_connection(&self.closed, &self.closed_tx, &self.pending);
+        self.reader_task.abort();
+        let _ = self.writer.lock().await.take();
+    }
+
     async fn remote_call(&self, request: Request) -> Result<Response, ErrorCode> {
         if self.closed.load(Ordering::Acquire) {
             return Err(ErrorCode::Io);
@@ -529,19 +538,21 @@ where
         };
 
         let write_result = {
-            let mut writer = self.writer.lock().await;
+            let mut writer_guard = self.writer.lock().await;
             if self.closed.load(Ordering::Acquire) {
                 Err(WireError::Closed)
-            } else {
+            } else if let Some(writer) = writer_guard.as_mut() {
                 let mut guard = ConnectionWriteGuard {
                     closed: Arc::clone(&self.closed),
                     closed_tx: Arc::clone(&self.closed_tx),
                     pending: Arc::clone(&self.pending),
                     completed: false,
                 };
-                let result = write_tagged_request_frame(&mut *writer, tag, &request).await;
+                let result = write_tagged_request_frame(writer, tag, &request).await;
                 guard.completed = result.is_ok();
                 result
+            } else {
+                Err(WireError::Closed)
             }
         };
         if let Err(error) = write_result {

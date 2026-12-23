@@ -14,7 +14,7 @@
 use std::time::Duration;
 
 use alan_agent_engine::{AgentProcessConfig, LlmClient, ToolRegistry};
-use alan_ap::InProcessTransport;
+use alan_ap::{Fid, FileServer, InProcessTransport, OpenMode};
 use alan_kernel::{MountFs, Pid, Status};
 use alan_llm::MockLlmProvider;
 use alan_os_host::remote_iroh::{
@@ -178,7 +178,21 @@ async fn directional_peer_mount_reads_remote_tree_without_exposing_local_host() 
         "Peer B's remote entry lineage must have no /mnt/term during directional mount"
     );
 
-    // Targeted Process mount (`--target-pid`) works independently and unmounts cleanly.
+    // Overlapping alias collision between host scope and Root Agent PID scope must be rejected.
+    let collision = a_cmd
+        .mount_peer(MountPeerRequest {
+            peer: "studio-b".to_string(),
+            alias: Some("studio".to_string()),
+            target_pid: Some(peer_a_root_pid),
+            relays: Vec::new(),
+        })
+        .await;
+    assert!(
+        collision.is_err(),
+        "mounting same alias `studio` on root_pid while host-scoped `studio` is active must fail"
+    );
+
+    // Targeted Process mount (`--target-pid`) with distinct alias works independently and unmounts cleanly.
     let scoped = a_cmd
         .mount_peer(MountPeerRequest {
             peer: "studio-b".to_string(),
@@ -361,6 +375,49 @@ async fn reverse_export_enforces_ro_rw_isolation_and_immediate_cleanup_on_close_
         std::fs::read(scratch_dir.path().join("note.txt")).expect("read local scratch"),
         b"updated-from-peer-b\n"
     );
+
+    // Replacing a `:rw` export with `:ro` must close the old imported stream so
+    // even a previously resolved fid/snapshot cannot continue writing through it.
+    let stale_mount_fs = MountFs::from_live_namespace(lease_ns.clone());
+    let stale_fid = Fid::new(42);
+    let path_segments: Vec<String> = ["mnt", "term", "scratch", "note.txt"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    stale_mount_fs
+        .walk(Fid::ROOT, stale_fid, &path_segments)
+        .await
+        .expect("walk stale fid on /mnt/term/scratch/note.txt");
+    stale_mount_fs
+        .open(stale_fid, OpenMode::Write)
+        .await
+        .expect("open stale fid for write before replacement");
+    let _scratch_ro_replacement = attached
+        .export_dir("scratch", scratch_dir.path(), ReverseExportAccess::ReadOnly)
+        .await
+        .expect("replace scratch:rw with scratch:ro");
+    let mut stale_write_closed = false;
+    for _ in 0..40 {
+        if stale_mount_fs
+            .write(stale_fid, 0, b"stale-write-after-replace")
+            .await
+            .is_err()
+        {
+            stale_write_closed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        stale_write_closed,
+        "replacing reverse export must close the old imported stream for existing fids"
+    );
+    assert_eq!(
+        std::fs::read(scratch_dir.path().join("note.txt"))
+            .expect("read local scratch after replace"),
+        b"updated-from-peer-b\n"
+    );
+    let _ = stale_mount_fs.clunk(stale_fid).await;
 
     // Unrelated local Processes and `/agent/root` on Peer B cannot see `/mnt/term/*`.
     let local_attach = LocalAttachment::new(paths.clone())
