@@ -116,6 +116,14 @@ impl LocalEntryService {
             .replace_mount(mount_path, transport, access);
     }
 
+    pub(crate) fn login_namespace(&self) -> LiveNamespace {
+        self.login_namespace.clone()
+    }
+
+    pub(crate) fn agent_root(&self) -> Option<Arc<AgentRootFs>> {
+        self.agent_root.clone()
+    }
+
     /// Returns a local-client namespace without allocating a Shell Process.
     /// `/proc` is read-only because this client has no Process parent for clones,
     /// and `/agent` is projected through [`AgentActorView::Client`].

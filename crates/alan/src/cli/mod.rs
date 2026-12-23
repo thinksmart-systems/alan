@@ -20,6 +20,7 @@ pub mod memory;
 pub mod ns;
 pub mod project;
 pub mod q;
+pub mod remote;
 pub mod reset;
 pub mod routing;
 pub mod rpc;

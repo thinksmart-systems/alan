@@ -8,8 +8,8 @@ use std::path::PathBuf;
 pub use super::routing::{AccountAction, PoolAction, RoleAction};
 use super::{
     about, attach, connection, doctor, fileserver_gdrive, fileserver_github, host, host_serve,
-    login, man, mcp_serve, memory, ns, project, q, reset, routing, rpc, skill_authoring, skills,
-    skills_list, trust, update, workflow,
+    login, man, mcp_serve, memory, ns, project, q, remote, reset, routing, rpc, skill_authoring,
+    skills, skills_list, trust, update, workflow,
 };
 
 /// Top-level `alan` command-line interface.
@@ -21,22 +21,22 @@ use super::{
     long_version = env!("ALAN_LONG_VERSION")
 )]
 pub struct Cli {
-    /// Restore the latest selected Root Agent rollout (or explicit rollout id) for this invocation.
+    /// Restore latest (or specified) Root rollout
     #[arg(long, value_name = "ROLLOUT_ID", num_args = 0..=1, default_missing_value = "")]
     pub resume: Option<String>,
-    /// Do not read or overwrite the durable root rollout pointer for this invocation.
+    /// Keep this run's rollout ephemeral
     #[arg(long)]
     pub ephemeral: bool,
-    /// Leave the global resume pointer (`metadata/root-rollout`) untouched (also `ALAN_NO_RESUME=1`).
+    /// Leave global resume pointer untouched (`ALAN_NO_RESUME=1`)
     #[arg(long)]
     pub no_resume_update: bool,
-    /// Initial project directory candidate offered to bare `alan`.
+    /// Initial project directory candidate for bare `alan`
     #[arg(long, value_name = "PATH")]
     pub cwd: Option<PathBuf>,
-    /// Skip auto-mounting the launch project into `/mnt`.
+    /// Skip auto-mounting cwd into `/mnt`
     #[arg(long)]
     pub no_auto_mount: bool,
-    /// Boot an isolated instance instead of the canonical host.
+    /// Boot an isolated foreground instance
     #[arg(long)]
     pub isolated: bool,
     /// Record typed input advice using this evaluator profile; never auto-run advice.
@@ -140,6 +140,8 @@ pub enum Commands {
     Reset(reset::ResetArgs),
     /// Attach a non-owning client TUI to a live Alan instance
     Attach(attach::AttachArgs),
+    /// Manage remote pairing, peers, and revocation
+    Remote(remote::RemoteArgs),
     /// Execute file-native `aP` namespace operations on a live Alan instance
     Ns(ns::NsArgs),
     /// Run the strict LF-only JSONL external control protocol over stdio
@@ -636,6 +638,7 @@ pub fn uses_product_stores(command: Option<&Commands>) -> bool {
                 | Some(Commands::Role { .. })
                 | Some(Commands::Login { .. })
                 | Some(Commands::Reset(_))
+                | Some(Commands::Remote(_))
                 | Some(Commands::Q(_))
                 | Some(Commands::Memory(_))
                 | Some(Commands::Project(_))
@@ -687,6 +690,7 @@ pub async fn dispatch_subcommand(command: Commands) -> Result<Option<LegacyState
         Commands::Update(args) => update::run(args).await?,
         Commands::Reset(args) => reset::run(args)?,
         Commands::Attach(args) => attach::run(args).await?,
+        Commands::Remote(args) => remote::run(args).await?,
         Commands::Ns(args) => ns::run(args).await?,
         Commands::Rpc(args) => rpc::run_rpc(args).await?,
         Commands::McpServe(args) => mcp_serve::run_mcp_serve(args).await?,

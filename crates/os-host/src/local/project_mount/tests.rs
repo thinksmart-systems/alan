@@ -64,6 +64,8 @@ async fn project_reply_requires_boot_operation_and_valid_error_shape() {
                     },
                     session: None,
                     root_trust_posture: None,
+                    pair_token: None,
+                    revocation: None,
                     error: Some("known rejection".into()),
                 },
             )

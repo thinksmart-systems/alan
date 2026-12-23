@@ -354,6 +354,7 @@ impl EmbeddedConfig {
             tool_secret_resolver,
             workspace_isolation_port: None,
             boot_manifest: None,
+            remote_access_enabled: false,
         };
         Ok((sm_config, self.host_mounts_enabled))
     }

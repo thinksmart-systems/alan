@@ -255,6 +255,7 @@ pub(super) fn mount_system_executables(namespace: &mut Namespace, manifest: &Boo
         .chain([
             super::SERVICE_MANAGER_EXECUTABLE,
             "/bin/alan-shell",
+            crate::REMOTE_ACCESS_EXECUTABLE,
             QUARTERMASTER_EXECUTABLE,
             crate::agent_work::EXECUTABLE,
         ])

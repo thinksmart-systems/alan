@@ -172,6 +172,14 @@ impl HostStorePaths {
             dirs::data_dir().context("cannot determine platform application data directory")?;
         Self::from_data_dir(&data_dir)
     }
+
+    /// Host-owned remote identity key, paired-peer allowlist, and relay config directory.
+    pub fn remote(&self) -> PathBuf {
+        self.credentials
+            .parent()
+            .unwrap_or(&self.credentials)
+            .join("remote")
+    }
 }
 
 fn validate_absolute_path(label: &str, path: &Path) -> Result<()> {

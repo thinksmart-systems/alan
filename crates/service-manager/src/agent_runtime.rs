@@ -132,7 +132,7 @@ impl AgentRuntimeService {
         self.tool_runner.process_trust_posture(pid.as_u64())
     }
 
-    fn process_runner(self: &Arc<Self>) -> Arc<SystemProcessRunner> {
+    pub(crate) fn process_runner(self: &Arc<Self>) -> Arc<SystemProcessRunner> {
         Arc::new(SystemProcessRunner::new(
             Some(Arc::downgrade(self)),
             Some(self.tool_runner.clone()),

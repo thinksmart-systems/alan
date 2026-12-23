@@ -33,6 +33,15 @@ pub struct AttachArgs {
     /// Emit structured JSON (used with `--list`).
     #[arg(long, requires = "list")]
     pub json: bool,
+    /// Attach remotely over Iroh `aP` to a paired peer (device label or Ed25519 `NodeId`).
+    #[arg(long, value_name = "PEER", conflicts_with_all = ["runtime_dir", "boot_id", "list"])]
+    pub remote: Option<String>,
+    /// Optional existing Remote Attachment Lease ID to reattach without creating a new entry process.
+    #[arg(long, value_name = "LEASE_ID", requires = "remote")]
+    pub lease: Option<String>,
+    /// Custom self-hosted `iroh-relay` URLs for `--remote` (repeatable).
+    #[arg(long = "relay", value_name = "URL", requires = "remote")]
+    pub relays: Vec<String>,
 }
 
 /// Validate and normalize an in-namespace `--agent` target path.
@@ -133,6 +142,29 @@ pub async fn run(args: AttachArgs) -> Result<()> {
     #[cfg(feature = "tui")]
     {
         let agent_path = validate_agent_path(&args.agent)?;
+        if let Some(peer) = args.remote.as_deref() {
+            let store = alan_os_host::remote_iroh::RemoteHostStore::detect()?;
+            let relay_cfg = super::remote::resolve_relay_config(&store, args.relays)?;
+            let attached = alan_os_host::remote_iroh::IrohRemoteClient::connect_peer(
+                &store,
+                peer,
+                relay_cfg,
+                args.lease.as_deref(),
+                std::time::Duration::from_secs(15),
+            )
+            .await?;
+            let shell = Shell::new(attached.root.clone());
+            shell.ls(&agent_path).await.map_err(|code| {
+                anyhow::anyhow!(
+                    "target remote agent `{agent_path}` on `{}` is unavailable: {code:?}",
+                    attached.device_label
+                )
+            })?;
+            let config = alan_tui::FileBackedRunConfig::new(attached.root.clone(), agent_path);
+            let run_result = alan_tui::run_file_backed(config).await;
+            attached.disconnect().await;
+            return run_result;
+        }
         let paths = resolve_runtime_paths(args.runtime_dir.as_deref())?;
         let (attached, normalized_agent) =
             connect_for_attach(paths, &agent_path, args.boot_id).await?;

@@ -596,6 +596,75 @@ impl ProcessTable {
         exited
     }
 
+    /// Cancel `root_pid` and ALL live transitive descendants regardless of
+    /// [`ExecSpec::link_parent`], and discard any pending clone slots parented
+    /// inside the terminated lineage.
+    ///
+    /// Even if `root_pid` has already exited, its live descendants are still
+    /// traversed and cancelled so no survivor retains lineage-originated
+    /// authority (e.g., on remote device revocation or lease expiry).
+    #[tracing::instrument(level = "debug", skip(self))]
+    pub fn cancel_lineage(&mut self, root_pid: Pid) -> Vec<ProcessExit> {
+        let mut exited = Vec::new();
+        let mut lineage_pids = std::collections::BTreeSet::new();
+        let mut queue = VecDeque::new();
+
+        if let Some(root) = self.processes.get_mut(&root_pid) {
+            lineage_pids.insert(root_pid);
+            queue.push_back(root_pid);
+            if root.status != Status::Exited {
+                root.status = Status::Exited;
+                root.exit_code = Some(CANCELLED_EXIT_CODE);
+                root.exit_reason = Some(ExitReason::Cancelled);
+                self.versions.bump(root_pid.0);
+                exited.push(ProcessExit {
+                    pid: root_pid,
+                    exit_code: CANCELLED_EXIT_CODE,
+                    reason: ExitReason::Cancelled,
+                });
+            }
+        } else {
+            return exited;
+        }
+
+        while let Some(parent_pid) = queue.pop_front() {
+            let children: Vec<Pid> = self
+                .processes
+                .iter()
+                .filter_map(|(&child_pid, child)| {
+                    (child.parent == Some(parent_pid) && !lineage_pids.contains(&child_pid))
+                        .then_some(child_pid)
+                })
+                .collect();
+
+            for child_pid in children {
+                lineage_pids.insert(child_pid);
+                queue.push_back(child_pid);
+                if let Some(child) = self.processes.get_mut(&child_pid)
+                    && child.status != Status::Exited
+                {
+                    child.status = Status::Exited;
+                    child.exit_code = Some(CANCELLED_EXIT_CODE);
+                    child.exit_reason = Some(ExitReason::Cancelled);
+                    self.versions.bump(child_pid.0);
+                    exited.push(ProcessExit {
+                        pid: child_pid,
+                        exit_code: CANCELLED_EXIT_CODE,
+                        reason: ExitReason::Cancelled,
+                    });
+                }
+            }
+        }
+
+        self.pending.retain(|_, pending| {
+            !pending
+                .parent
+                .is_some_and(|parent| lineage_pids.contains(&parent))
+        });
+
+        exited
+    }
+
     /// The publicly visible pids, in pid order. Pending slots are excluded.
     pub fn list(&self) -> Vec<Pid> {
         self.processes.keys().copied().collect()
@@ -644,6 +713,55 @@ mod tests {
         assert_eq!(exited[2].pid, c2);
         assert_eq!(table.get(c1).unwrap().status, Status::Exited);
         assert_eq!(table.get(c2).unwrap().status, Status::Exited);
+    }
+
+    #[test]
+    fn cancel_lineage_terminates_unlinked_descendants_and_discards_pending() {
+        let mut table = ProcessTable::new();
+        let make_exec = || ExecSpec {
+            executable: "/bin/test".to_string(),
+            args: Vec::new(),
+            namespace: ExecNamespaceManifest::default(),
+            descriptors: BTreeMap::new(),
+            link_parent: false,
+        };
+
+        let root = table
+            .clone_begin(None, Namespace::new(), Credentials::user("alan"))
+            .expect("root slot");
+        table.commit(root, make_exec()).expect("commit root");
+
+        let child = table
+            .clone_begin(Some(root), Namespace::new(), Credentials::user("alan"))
+            .expect("child slot");
+        table.commit(child, make_exec()).expect("commit child");
+
+        let grandchild = table
+            .clone_begin(Some(child), Namespace::new(), Credentials::user("alan"))
+            .expect("grandchild slot");
+        table
+            .commit(grandchild, make_exec())
+            .expect("commit grandchild");
+
+        let pending_child = table
+            .clone_begin(Some(child), Namespace::new(), Credentials::user("alan"))
+            .expect("pending slot");
+
+        let unrelated = table
+            .clone_begin(None, Namespace::new(), Credentials::user("alan"))
+            .expect("unrelated slot");
+        table
+            .commit(unrelated, make_exec())
+            .expect("commit unrelated");
+
+        let exited = table.cancel_lineage(root);
+        let exited_pids: Vec<Pid> = exited.iter().map(|e| e.pid).collect();
+        assert_eq!(exited_pids, vec![root, child, grandchild]);
+        assert_eq!(table.get(root).unwrap().status, Status::Exited);
+        assert_eq!(table.get(child).unwrap().status, Status::Exited);
+        assert_eq!(table.get(grandchild).unwrap().status, Status::Exited);
+        assert_eq!(table.get(unrelated).unwrap().status, Status::Running);
+        assert!(table.commit(pending_child, make_exec()).is_none());
     }
 
     #[test]

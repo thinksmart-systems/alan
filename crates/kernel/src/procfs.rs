@@ -229,6 +229,24 @@ impl State {
         }
         (exits, tasks_to_abort)
     }
+
+    fn apply_lineage_cancel_locked(
+        &mut self,
+        root_pid: Pid,
+    ) -> (Vec<ProcessExit>, Vec<JoinHandle<()>>) {
+        let exits = self.table.cancel_lineage(root_pid);
+        let mut tasks_to_abort = Vec::new();
+        for exit in &exits {
+            if let Some(task) = self.runner_tasks.remove(&exit.pid) {
+                tasks_to_abort.push(task);
+            }
+            if let Some(wait_stream) = self.wait_streams.get(&exit.pid) {
+                let record = ProcessWaitRecord::from_exit(*exit).to_json_line();
+                wait_stream.append_sync(&record);
+            }
+        }
+        (exits, tasks_to_abort)
+    }
 }
 
 struct OrderedProcessEventObserver {
@@ -453,6 +471,18 @@ impl ProcFs {
     pub async fn record_exit(&self, pid: Pid, exit_code: i32) {
         self.finalize_exit(pid, exit_code, ExitReason::from_exit_code(exit_code), true)
             .await;
+    }
+
+    /// Terminate `root_pid` and all live transitive descendants regardless of
+    /// `link_parent`, aborting their runner tasks and publishing terminal exit
+    /// records on `/proc/<pid>/wait`.
+    pub async fn terminate_lineage(&self, root_pid: Pid) -> Vec<ProcessExit> {
+        let (exits, tasks_to_abort) = {
+            let mut state = self.state.lock().await;
+            state.apply_lineage_cancel_locked(root_pid)
+        };
+        self.finish_exits(exits.clone(), tasks_to_abort).await;
+        exits
     }
 
     async fn finalize_exit(
