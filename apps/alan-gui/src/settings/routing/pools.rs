@@ -19,11 +19,15 @@ pub(super) fn strategy(pool: &Value) -> &'static str {
 }
 pub(super) fn summary(p: &Value) -> String {
     let count = entries(p).len();
-    format!(
+    let mut text = format!(
         "{} · {count} {}",
         strategy(p),
         if count == 1 { "route" } else { "routes" }
-    )
+    );
+    if p["cross_model_fallback"] == true {
+        text.push_str(" · Cross-model");
+    }
+    text
 }
 fn entries(p: &Value) -> &[Value] {
     p["candidates"]

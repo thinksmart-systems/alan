@@ -289,6 +289,7 @@ pub(super) struct HandoffReceiptData {
     pub(super) has_changes: bool,
     pub(super) cells: Vec<(&'static str, String)>,
     pub(super) commands: Vec<String>,
+    pub(super) provenance: Option<alan_agent_protocol::UiGenerationProvenance>,
     pub(super) can_rollback: bool,
 }
 
@@ -310,7 +311,12 @@ pub(super) fn build_handoff_receipt(i: &Instance, has_live: bool) -> Option<Hand
     }
     let primary_branch = crate::model::selected_candidate(&i.snap.branches).cloned();
     let proofs = collect_proof_chips(&i.snap.branches, &i.snap.actions);
-    let cells = telemetry_cells(&i.snap.telemetry);
+    let mut cells = telemetry_cells(&i.snap.telemetry);
+    if let Some(prov) = &i.snap.last_generation
+        && let Some(from) = crate::settings::routing::provenance_fallback_origin(prov)
+    {
+        cells.push(("fallback from", from));
+    }
     let commands = i.snap.telemetry.executed_commands.clone();
     let can_rollback = i
         .snap
@@ -327,6 +333,7 @@ pub(super) fn build_handoff_receipt(i: &Instance, has_live: bool) -> Option<Hand
         has_changes: i.snap.branches.iter().any(BranchInfo::has_diff),
         cells,
         commands,
+        provenance: i.snap.last_generation.clone(),
         can_rollback,
     })
 }
@@ -352,7 +359,8 @@ pub(super) fn handoff_receipt(store: Store) -> View {
         handoff_receipt_key,
         move |item, _| {
             let HandoffReceiptData {
-                source_key, agent_path, tape_hash, can_rollback, branch, proofs, has_changes, ..
+                source_key, agent_path, tape_hash, can_rollback, branch, proofs, has_changes,
+                provenance, ..
             } = item.get();
             let expanded = signal(branch.is_some() || !proofs.is_empty());
             let details = when(move || expanded.get(), move || {
@@ -473,10 +481,19 @@ pub(super) fn handoff_receipt(store: Store) -> View {
                 receipt
             });
 
-            let mut actions_row = row().flex_wrap().gap(px(2.))
+            let mut actions_row = row().flex_wrap().gap(px(6.))
                 .child(disclosure("Turn details", move || expanded.get(), move || {
                     expanded.update(|v| *v = !*v);
-                })).child(view().flex_1());
+                }));
+            if let Some(prov) = &provenance {
+                actions_row = actions_row.child(
+                    caption(crate::settings::routing::provenance_route_label(prov)).truncate(),
+                );
+                if let Some(badge) = crate::model::fallback_badge_label(prov) {
+                    actions_row = actions_row.child(tag_toned(badge, ink::wait, ink::warn_wash));
+                }
+            }
+            actions_row = actions_row.child(view().flex_1());
             if has_changes {
                 let boot = source_key.clone();
                 actions_row = actions_row.child(button_sized(

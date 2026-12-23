@@ -22,10 +22,11 @@ use tokio::net::UnixStream;
 use crate::discovery::{Candidate, inspect_live, socket_path};
 use crate::model::{
     ActionReceipt, Activity, BranchInfo, Budget, FsEntry, FsPreview, MAX_ACTIONS, MAX_MESSAGES,
-    Message, MountedGrantRef, PendingRequest, PlanStep, ProcessNode, RouteEdge, RuntimeNotice,
-    TapeFrame, TurnTelemetry, Usage, build_turn_telemetry, grant_record_matches,
-    parse_branch_record, parse_budget, parse_notice, parse_plan, parse_route_log, parse_tape,
-    parse_tape_frames, parse_usage, tag_current_turn_actions,
+    Message, MountedGrantRef, PendingRequest, PlanStep, PoolLiveStatus, ProcessNode, RouteEdge,
+    RoutingEvent, RuntimeNotice, TapeFrame, TurnTelemetry, Usage, build_turn_telemetry,
+    grant_record_matches, parse_branch_record, parse_budget, parse_llm_events, parse_notice,
+    parse_plan, parse_pool_status, parse_route_log, parse_system1, parse_tape, parse_tape_frames,
+    parse_ui_models, parse_usage, tag_current_turn_actions,
 };
 
 mod actions;
@@ -165,7 +166,7 @@ impl Session {
         }
         let routes = self.routes().await;
         let branches = self.branches().await;
-        let llm_summary = self.llm_summary().await;
+        let (llm_summary, pool_statuses, llm_events) = self.llm_routing().await;
         let (mut messages, tape_inputs) = crate::model::tape_with_ids(&tape, MAX_MESSAGES);
         let tape_frames = parse_tape_frames(&tape, MAX_MESSAGES);
         let mut actions = self.actions(agent, &mut completed, &mut messages).await;
@@ -173,15 +174,9 @@ impl Session {
         let (requests, requests_complete) = self.pending_requests(agent).await;
         let plan = parse_plan(&sh.cat(&ui("plan")).await.unwrap_or_default());
         let models = sh.cat(&ui("models")).await.unwrap_or_default();
-        let models = serde_json::from_slice::<alan_agent_protocol::UiModelSnapshot>(&models)
-            .ok()
-            .filter(|m| {
-                m.known
-                    && m.is_valid()
-                    && m.process_path.strip_prefix("/proc/") == agent.strip_prefix("/agent/")
-            })
-            .map(|m| (m.selected_next, m.catalog.map(std::sync::Arc::new)))
-            .unwrap_or_default();
+        let (next_model, active_model, last_generation, model_catalog) =
+            parse_ui_models(&models, agent);
+        let system1 = parse_system1(&sh.cat(&ui("system1")).await.unwrap_or_default());
         let usage = parse_usage(&sh.cat(&ui("usage")).await.unwrap_or_default());
         let budget = parse_budget(&sh.cat(&ui("budget")).await.unwrap_or_default());
         let grants = self.grants().await;
@@ -224,8 +219,11 @@ impl Session {
             actions,
             requests,
             plan,
-            next_model: models.0,
-            model_catalog: models.1,
+            next_model,
+            active_model,
+            last_generation,
+            model_catalog,
+            system1,
             usage,
             budget,
             telemetry,
@@ -237,6 +235,8 @@ impl Session {
             routes,
             branches,
             llm_summary,
+            pool_statuses,
+            llm_events,
             ..Default::default()
         })
     }
@@ -455,12 +455,12 @@ impl Session {
         out
     }
 
-    async fn llm_summary(&self) -> Vec<String> {
+    async fn llm_routing(&self) -> (Vec<String>, Vec<PoolLiveStatus>, Vec<RoutingEvent>) {
         let mut summary = Vec::new();
+        let mut pool_statuses = Vec::new();
         for (dir, label) in [
             ("/mnt/llm/accounts", "accounts"),
             ("/mnt/llm/pools", "pools"),
-            ("/mnt/llm/connections", "connections"),
         ] {
             let Ok(entries) = self.shell.ls(dir).await else {
                 continue;
@@ -471,11 +471,41 @@ impl Session {
                 .filter(|e| !e.is_empty())
                 .take(8)
                 .collect();
+            if label == "pools" {
+                for pool in &names {
+                    if let Ok(bytes) = self
+                        .shell
+                        .cat(&format!("/mnt/llm/pools/{pool}/status"))
+                        .await
+                        && let Some(status) = parse_pool_status(&bytes)
+                    {
+                        pool_statuses.push(status);
+                    }
+                }
+            }
             if !names.is_empty() {
                 summary.push(format!("{label}: {}", names.join(", ")));
             }
         }
-        summary
+        let llm_events = match self.shell.stat("/mnt/llm/events").await {
+            Ok(stat) if stat.length > 0 => {
+                let start = stat.length.saturating_sub(16 * 1024);
+                let len = stat.length - start;
+                self.shell
+                    .read_range_bounded(
+                        "/mnt/llm/events",
+                        start,
+                        Some(len),
+                        len,
+                        Duration::from_secs(1),
+                    )
+                    .await
+                    .map(|bytes| parse_llm_events(&bytes, 8))
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+        (summary, pool_statuses, llm_events)
     }
 
     /// Bounded read-only directory listing for the Namespace `Files` browser.
@@ -841,6 +871,9 @@ pub struct Snapshot {
     pub plan: Vec<PlanStep>,
     pub model_catalog: Option<std::sync::Arc<alan_agent_protocol::UiModelCatalog>>,
     pub next_model: Option<alan_agent_protocol::UiModelBinding>,
+    pub active_model: Option<alan_agent_protocol::UiModelBinding>,
+    pub last_generation: Option<alan_agent_protocol::UiGenerationProvenance>,
+    pub system1: Option<alan_agent_protocol::UiSystem1Snapshot>,
     pub usage: Option<Usage>,
     pub budget: Option<Budget>,
     pub telemetry: TurnTelemetry,
@@ -853,6 +886,8 @@ pub struct Snapshot {
     pub routes: Vec<RouteEdge>,
     pub branches: Vec<BranchInfo>,
     pub llm_summary: Vec<String>,
+    pub pool_statuses: Vec<PoolLiveStatus>,
+    pub llm_events: Vec<RoutingEvent>,
 }
 
 #[cfg(test)]

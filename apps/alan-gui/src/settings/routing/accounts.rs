@@ -138,14 +138,20 @@ pub(super) fn render(store: Store) -> View {
             list = list
                 .child(group_label("Your accounts").mt(px(16.)))
                 .child(hairline());
+            let now_unix = chrono::Utc::now().timestamp();
             for a in &r.accounts {
                 let Some(id) = a["id"].as_str() else { continue };
                 let title = account_name(id);
-                let desc = if a["credential"] == "unset" {
+                let mut desc = if a["credential"] == "unset" {
                     "Sign-in needed".into()
                 } else {
                     model_name(a["model"].as_str().unwrap_or_default())
                 };
+                if let Some(quota) = crate::model::format_quota_brief(&a["quota"]) {
+                    desc.push_str(" · ");
+                    desc.push_str(&quota);
+                }
+                let cooling = crate::model::format_cooldown_brief(&a["cooldown"], now_unix);
                 let key = id.to_owned();
                 list = list
                     .child(
@@ -161,7 +167,17 @@ pub(super) fn render(store: Store) -> View {
                                     .flex_1()
                                     .min_w(px(0.))
                                     .child(body(title).font_weight(FontWeight::MEDIUM))
-                                    .child(small(desc).truncate()),
+                                    .child(small(desc).truncate())
+                                    .child(when(
+                                        {
+                                            let has_cd = cooling.is_some();
+                                            move || has_cd
+                                        },
+                                        {
+                                            let cd = cooling.unwrap_or_default();
+                                            move || caption(cd.clone()).text_color(ink::wait)
+                                        },
+                                    )),
                             )
                             .child(line_glyph("M9 6l6 6-6 6", ink::muted, true))
                             .on_press(move || detail.set(Some(key.clone()))),

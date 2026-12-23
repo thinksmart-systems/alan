@@ -52,9 +52,12 @@ fn account_models(
         }
     };
     if let Some(c) = catalogs.iter().find(|c| c.profile == id) {
+        add(account["model"].as_str().unwrap_or_default());
         for m in &c.models {
             add(&m.model)
         }
+        entries.sort_by(|a, b| a.target.cmp(&b.target));
+        entries.dedup();
     } else {
         add(account["model"].as_str().unwrap_or_default());
         for (role, _, _) in ROLES {
@@ -133,7 +136,36 @@ const ROLES: [(&str, &str, &str); 3] = [
     ),
 ];
 
-fn account_name(id: &str) -> String {
+pub(crate) fn model_name(model: &str) -> String {
+    let slug = model.rsplit('/').next().unwrap_or_default();
+    let title = |w: &str| {
+        let mut c = w.chars();
+        c.next()
+            .map(|f| format!("{}{}", f.to_ascii_uppercase(), c.as_str()))
+            .unwrap_or_default()
+    };
+    if let Some(rest) = slug.strip_prefix("deepseek-v") {
+        let mut parts = rest.split('-');
+        let ver = parts.next().unwrap_or_default();
+        let tail = parts.map(title).collect::<Vec<_>>().join(" ");
+        return if tail.is_empty() {
+            format!("DeepSeek V{ver}")
+        } else {
+            format!("DeepSeek V{ver} {tail}")
+        };
+    }
+    if let Some(version) = slug.strip_prefix("gpt-") {
+        let (number, variant) = version.split_once('-').unwrap_or((version, ""));
+        return if variant.is_empty() {
+            format!("GPT-{number}")
+        } else {
+            format!("GPT-{number} {}", title(variant))
+        };
+    }
+    slug.to_owned()
+}
+
+pub(crate) fn account_name(id: &str) -> String {
     match id {
         "chatgpt-main" => "ChatGPT".into(),
         "commandcode-main" => "CommandCode".into(),
@@ -143,6 +175,211 @@ fn account_name(id: &str) -> String {
         "typesafe-main" => "TypeSafe Jev".into(),
         _ => id.into(),
     }
+}
+
+pub(crate) fn pool_label(pool: &str) -> String {
+    pool.trim_start_matches("pools/").replace('-', " ")
+}
+
+/// Concise human label for the actual served generation route.
+pub(crate) fn provenance_route_label(p: &alan_agent_protocol::UiGenerationProvenance) -> String {
+    let actual = format!(
+        "{} · {}",
+        account_name(&p.actual_account),
+        model_name(&p.actual_model)
+    );
+    match p.requested_pool.as_deref().filter(|s| !s.is_empty()) {
+        Some(pool) => format!("{} → {actual}", pool_label(pool)),
+        None => actual,
+    }
+}
+
+/// Human fallback origin (`<Account> · <Model>`) when a pool fell back.
+pub(crate) fn provenance_fallback_origin(
+    p: &alan_agent_protocol::UiGenerationProvenance,
+) -> Option<String> {
+    let acc = p
+        .fallback_from_account
+        .as_deref()
+        .filter(|s| !s.is_empty())?;
+    let mut text = account_name(acc);
+    if let Some(m) = p.fallback_from_model.as_deref().filter(|s| !s.is_empty()) {
+        text.push_str(" · ");
+        text.push_str(&model_name(m));
+    }
+    Some(text)
+}
+
+fn binding_label(b: &alan_agent_protocol::UiModelBinding) -> String {
+    let mut text = if b.provider == "pool" {
+        format!("{} · Pool", pool_label(&b.profile))
+    } else {
+        format!("{} · {}", account_name(&b.profile), model_name(&b.model))
+    };
+    if let Some(e) = b.reasoning.effort {
+        text.push_str(&format!(" · {e}"));
+    }
+    text
+}
+
+/// Live model selection, actual routing, fallback, pool health, and System 1 section for Inspector › Usage.
+pub(crate) fn usage_routing_section(store: Store) -> View {
+    use crate::model::{Activity, fallback_badge_label, human_reason};
+    view().child(dynamic(move || {
+        let Some(i) = store.focused() else {
+            return view();
+        };
+        let mut col = column().gap(px(8.)).child(section("Model & routing"));
+        let override_sel = store.desktop.tile_model(None);
+        let next_label = override_sel
+            .as_ref()
+            .map(|s| {
+                let (name, src) = s.labels();
+                let mut t = if s.target.starts_with("pools/") {
+                    format!("{name} · {src}")
+                } else {
+                    format!("{src} · {name}")
+                };
+                if let Some(e) = s.effort {
+                    t.push_str(&format!(" · {e}"));
+                }
+                format!("{t} (this chat)")
+            })
+            .or_else(|| i.snap.next_model.as_ref().map(binding_label));
+        if let Some(next) = next_label {
+            col = col.child(
+                column()
+                    .gap(px(2.))
+                    .child(small("Next turn"))
+                    .child(mono_small(next).text_color(ink::text)),
+            );
+        }
+        if i.snap.activity == Activity::Running
+            && let Some(active) = &i.snap.active_model
+        {
+            col = col.child(
+                column()
+                    .gap(px(2.))
+                    .child(small("Active"))
+                    .child(mono_small(binding_label(active)).text_color(ink::text)),
+            );
+        }
+        if let Some(prov) = &i.snap.last_generation {
+            let mut block = column()
+                .gap(px(3.))
+                .child(small("Last served"))
+                .child(mono_small(provenance_route_label(prov)).text_color(ink::text));
+            if let Some(badge) = fallback_badge_label(prov) {
+                block = block.child(row().child(tag_toned(badge, ink::wait, ink::warn_wash)));
+                if let Some(from) = provenance_fallback_origin(prov) {
+                    block = block.child(caption(format!("from {from}")));
+                }
+            }
+            col = col.child(block);
+        }
+        if !i.snap.pool_statuses.is_empty() {
+            let mut pools_col = column().gap(px(4.)).child(small("Pools"));
+            for p in &i.snap.pool_statuses {
+                let mut meta =
+                    format!("{} · {}/{} ready", pool_label(&p.pool), p.eligible, p.total);
+                if let Some(pin) = &p.pin {
+                    meta.push_str(&format!(" · pin {}", account_name(pin)));
+                } else if let Some(sticky) = &p.sticky {
+                    meta.push_str(&format!(" · sticky {}", account_name(sticky)));
+                }
+                pools_col = pools_col.child(mono_small(meta).text_color(ink::text));
+                for cd in &p.cooling {
+                    pools_col = pools_col.child(
+                        caption(format!(
+                            "  {} cooling {}s ({})",
+                            account_name(&cd.account),
+                            cd.remaining_secs,
+                            human_reason(&cd.kind)
+                        ))
+                        .text_color(ink::wait),
+                    );
+                }
+            }
+            col = col.child(pools_col);
+        }
+        if let Some(s1) = &i.snap.system1 {
+            let who = match (
+                s1.actual_account
+                    .as_deref()
+                    .or(s1.evaluator_profile.as_deref()),
+                s1.actual_model.as_deref().or(s1.evaluator_model.as_deref()),
+            ) {
+                (Some(a), Some(m)) => format!("{} · {}", account_name(a), model_name(m)),
+                (Some(a), None) => account_name(a),
+                (None, Some(m)) => model_name(m),
+                (None, None) => "standby".into(),
+            };
+            let counts = format!(
+                "{} allow · {} deny · {} escalate",
+                s1.allows, s1.denies, s1.escalations
+            );
+            col = col.child(
+                column()
+                    .gap(px(2.))
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .child(small("System 1"))
+                            .child(tag(s1.calibration.as_str())),
+                    )
+                    .child(mono_small(who).text_color(ink::text))
+                    .child(caption(counts)),
+            );
+        }
+        if !i.snap.llm_events.is_empty() {
+            let mut ev_col = column().gap(px(3.)).child(small("Recent routing"));
+            for ev in i.snap.llm_events.iter().rev().take(4) {
+                let mut parts = vec![ev.kind.clone()];
+                if let Some(pool) = &ev.pool {
+                    parts.push(pool_label(pool));
+                }
+                if let Some(acc) = &ev.account {
+                    let mut target = account_name(acc);
+                    if let Some(m) = &ev.model {
+                        target.push_str(" · ");
+                        target.push_str(&model_name(m));
+                    }
+                    parts.push(target);
+                }
+                if let Some(reason) = &ev.reason {
+                    parts.push(human_reason(reason));
+                }
+                let line = mono_small(parts.join(" · "));
+                ev_col = ev_col.child(if ev.is_attention() {
+                    line.text_color(ink::wait)
+                } else {
+                    line
+                });
+            }
+            col = col.child(ev_col);
+        }
+        for entry in &i.snap.llm_summary {
+            if let Some((k, v)) = entry.split_once(": ")
+                && k.trim() == "accounts"
+            {
+                let names = v
+                    .split(',')
+                    .map(|id| account_name(id.trim()))
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if !names.is_empty() {
+                    col = col.child(
+                        column()
+                            .gap(px(2.))
+                            .child(small("Accounts"))
+                            .child(mono_small(names).text_color(ink::text)),
+                    );
+                }
+            }
+        }
+        col
+    }))
 }
 
 fn eligible(account: &Value, role: &str) -> bool {

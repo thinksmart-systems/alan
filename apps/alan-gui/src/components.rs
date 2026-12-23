@@ -635,24 +635,6 @@ pub fn project_tool(
         .child(body(name).min_w(px(0.)).truncate())
 }
 
-pub(crate) fn model_name(model: &str) -> String {
-    let slug = model.rsplit('/').next().unwrap_or_default();
-    if slug == "deepseek-v4.1-flash" {
-        return "DeepSeek V4.1 Flash".into();
-    }
-    if let Some(version) = slug.strip_prefix("gpt-") {
-        let (number, variant) = version.split_once('-').unwrap_or((version, ""));
-        let mut label = format!("GPT-{number}");
-        if let Some(first) = variant.chars().next() {
-            label.push(' ');
-            label.push(first.to_ascii_uppercase());
-            label.push_str(&variant[first.len_utf8()..]);
-        }
-        return label;
-    }
-    slug.to_owned()
-}
-
 pub fn model_tool(
     store: crate::state::Store,
     command: impl Fn() -> bool + Copy + 'static,
@@ -690,6 +672,7 @@ pub fn model_tool(
             }
         })
     };
+    let source = move || selection().map(|s| s.labels().1).unwrap_or_default();
     row()
         .gap(px(0.))
         .child(when(command, || {
@@ -703,14 +686,19 @@ pub fn model_tool(
             move || {
                 let trigger = row()
                     .min_w(px(0.))
-                    .max_w(px(204.))
+                    .max_w(px(284.))
                     .gap(px(6.))
                     .h(px(30.))
                     .px(px(7.))
                     .hover(|s| s.bg(ink::hover()))
                     .cursor_pointer()
                     .tooltip(crate::desktop::hint(move || {
-                        format!("{} · This chat only", label())
+                        let src = source();
+                        if src.is_empty() {
+                            format!("{} · This chat only", label())
+                        } else {
+                            format!("{} · {src} · This chat only", label())
+                        }
                     }))
                     .child(dynamic(move || {
                         let pool = selection().is_some_and(|s| s.target.starts_with("pools/"));
@@ -722,10 +710,14 @@ pub fn model_tool(
                     }))
                     .child(body(label).min_w(px(0.)).truncate())
                     .child(small(move || {
-                        selection()
-                            .and_then(|s| s.effort)
-                            .map(|e| e.to_string())
-                            .unwrap_or_default()
+                        let mut meta = source();
+                        if let Some(e) = selection().and_then(|s| s.effort) {
+                            if !meta.is_empty() {
+                                meta.push_str(" · ");
+                            }
+                            meta.push_str(e.as_str());
+                        }
+                        meta
                     }))
                     .child(dropdown_chevron(false));
                 chooser(store, "chat", selection, trigger, move |pick| {

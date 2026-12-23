@@ -395,7 +395,7 @@ pub(crate) fn picker(
                         .gap(px(6.))
                         .child(
                             body(if name == "ChatGPT" {
-                                model_name(&m.model)
+                                crate::settings::routing::model_name(&m.model)
                             } else {
                                 m.model.clone()
                             })

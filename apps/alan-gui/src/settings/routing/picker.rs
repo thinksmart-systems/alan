@@ -252,10 +252,19 @@ pub(crate) fn chooser(
                                     })),
                             );
                     }
+                    let published_for_list = published.clone();
                     let choices = computed(move || {
+                        let mut merged = catalogs.get();
+                        if let Some(pub_cat) = &published_for_list {
+                            for p in &pub_cat.profiles {
+                                if !merged.iter().any(|c| c.profile == p.profile) {
+                                    merged.push(p.clone());
+                                }
+                            }
+                        }
                         store.routing.with(|r| {
                             r.as_ref()
-                                .map(|r| targets(r, role, &catalogs.get(), &query.get()))
+                                .map(|r| targets(r, role, &merged, &query.get()))
                                 .unwrap_or_default()
                         })
                     });
@@ -304,10 +313,16 @@ pub(crate) fn chooser(
                         };
                         let mut last = "";
                         let all = choices.get();
+                        let total = all.len();
+                        let limit = if query.with(|q| q.trim().is_empty()) {
+                            40
+                        } else {
+                            60
+                        };
                         if all.is_empty() {
                             list = list.child(small("No matching models or pools.").p(px(8.)))
                         }
-                        for (idx, choice) in all.into_iter().enumerate() {
+                        for (idx, choice) in all.into_iter().take(limit).enumerate() {
                             let (name, mut source) = choice.labels();
                             let pool = choice.target.strip_prefix("pools/");
                             let section = if pool.is_some() { "Pools" } else { "Models" };
@@ -362,6 +377,13 @@ pub(crate) fn chooser(
                             }
                             item = item.child(mark);
                             list = list.child(item)
+                        }
+                        if total > limit {
+                            list = list.child(
+                                caption(format!("Showing {limit} of {total} · Type to filter"))
+                                    .mx(px(9.))
+                                    .my(px(4.)),
+                            );
                         }
                         if r.accounts.iter().any(|a| eligible(a, "chat")) {
                             list = list
@@ -484,4 +506,35 @@ fn one_catalog_keeps_decision_accounts_out_of_chat_and_pools_out_of_members() {
         targets(&r, "system1", &[], "checks")[0].target,
         "pools/checks"
     );
+}
+
+#[test]
+fn targets_merge_published_profile_catalogs_and_keep_configured_model() {
+    use alan_agent_protocol::{UiModelChoice, UiProfileModelCatalog};
+    use serde_json::json;
+    let r = RoutingOverview {
+        accounts: vec![
+            json!({"id":"commandcode-main","credential":"configured","model":"deepseek/deepseek-v4-flash"}),
+            json!({"id":"vertex-main","credential":"configured","model":"gemini-4-neon"}),
+        ],
+        roles: vec![],
+        pools: vec![],
+    };
+    let catalogs = vec![UiProfileModelCatalog {
+        profile: "vertex-main".into(),
+        provider: "google_gemini_generate_content".into(),
+        models: vec![UiModelChoice {
+            model: "gemini-4-carbon".into(),
+            supported_reasoning_efforts: vec![],
+            default_reasoning_effort: None,
+            driver: None,
+        }],
+    }];
+    let all: Vec<String> = targets(&r, "chat", &catalogs, "")
+        .into_iter()
+        .map(|s| s.target)
+        .collect();
+    assert!(all.contains(&"commandcode-main::deepseek/deepseek-v4-flash".into()));
+    assert!(all.contains(&"vertex-main::gemini-4-neon".into()));
+    assert!(all.contains(&"vertex-main::gemini-4-carbon".into()));
 }
