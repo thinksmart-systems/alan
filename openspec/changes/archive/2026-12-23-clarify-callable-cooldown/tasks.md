@@ -7,5 +7,5 @@
 ## 2. Verification
 
 - [x] 2.1 Verify direct and pooled cooldowns, cancellation, output and cleanup regressions.
-- [ ] 2.2 Complete CI and Codex review before merging.
-- [ ] 2.3 Sync the requirement and archive after merge.
+- [x] 2.2 Complete Codex review and applicable CI under the authorized macOS queue exception.
+- [x] 2.3 Sync the requirement and archive after merge.
