@@ -95,11 +95,12 @@ pub trait NshAgentBridge: Send + Sync {
 
 /// Convert a [`DesktopActionRequest`] into canonical `nsh-agent/0.3` `act` JSON parameters.
 ///
-/// When a Host-approved two-phase `confirm_token` is supplied by [`super::DesktopFs`], it is
-/// injected **inside each step** (`steps[i].confirmToken`) per canonical `nsh-agent/0.3`.
+/// When Host-approved two-phase per-step `confirm_tokens` are supplied by [`super::DesktopFs`],
+/// each token is injected **strictly into its corresponding step** (`steps[idx].confirmToken`)
+/// per canonical `nsh-agent/0.3`.
 pub fn build_nsh_act_params(
     request: &DesktopActionRequest,
-    injected_confirm_token: Option<&str>,
+    injected_confirm_tokens: &BTreeMap<usize, String>,
 ) -> Result<Value, ErrorCode> {
     let mut steps: Vec<Value> = if !request.steps.is_empty() {
         request
@@ -135,11 +136,11 @@ pub fn build_nsh_act_params(
         })]
     };
 
-    if let Some(token) = injected_confirm_token {
-        for step in &mut steps {
-            if let Some(map) = step.as_object_mut() {
-                map.insert("confirmToken".to_string(), Value::String(token.to_string()));
-            }
+    for (idx, step) in steps.iter_mut().enumerate() {
+        if let Some(token) = injected_confirm_tokens.get(&idx)
+            && let Some(map) = step.as_object_mut()
+        {
+            map.insert("confirmToken".to_string(), Value::String(token.clone()));
         }
     }
 
@@ -151,9 +152,9 @@ pub fn build_nsh_act_params(
 pub enum NshActEvaluation {
     /// Every step succeeded (`ok == true`).
     Succeeded,
-    /// One or more steps require two-phase confirmation / approval.
+    /// One or more steps require two-phase confirmation / approval, keyed by step index.
     ConfirmRequired {
-        confirm_token: Option<String>,
+        confirm_tokens: BTreeMap<usize, String>,
         reason: String,
     },
     /// Action failed or was denied by the target `nsh-agent/0.3` bridge.
@@ -183,15 +184,21 @@ fn map_nsh_error_code(err: &str) -> ErrorCode {
 
 /// Evaluate a canonical `nsh-agent/0.3` `act` result envelope (`{ ok, results: [...] }`).
 pub fn evaluate_nsh_act_result(result: &Value) -> NshActEvaluation {
-    // 1. Inspect canonical per-step `results[*]` array first.
+    // 1. Inspect canonical per-step `results[*]` array first, preserving confirmation tokens
+    //    separately per step index so multi-step batches accumulate every step's challenge.
     if let Some(results) = result.get("results").and_then(Value::as_array) {
-        for step in results {
+        let mut confirm_tokens = BTreeMap::new();
+        let mut any_confirm_required = false;
+        let mut first_confirm_reason: Option<String> = None;
+        let mut first_hard_failure: Option<(ErrorCode, String)> = None;
+        for (idx, step) in results.iter().enumerate() {
             let step_ok = step.get("ok").and_then(Value::as_bool).unwrap_or(true);
             let step_err = step.get("error").and_then(Value::as_str);
             let step_token = step
                 .get("confirmToken")
                 .or_else(|| step.get("confirm_token"))
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
             let step_detail = step
                 .get("detail")
@@ -199,27 +206,41 @@ pub fn evaluate_nsh_act_result(result: &Value) -> NshActEvaluation {
                 .or_else(|| step.get("prompt"))
                 .and_then(Value::as_str);
             if step_err.is_some_and(is_confirm_error_code) || (!step_ok && step_token.is_some()) {
-                let reason = step_detail
-                    .or(step_err)
-                    .unwrap_or(
-                        "nsh-agent/0.3 step requires explicit two-phase confirmation approval",
-                    )
-                    .to_string();
-                return NshActEvaluation::ConfirmRequired {
-                    confirm_token: step_token,
-                    reason,
-                };
+                any_confirm_required = true;
+                if let Some(tok) = step_token {
+                    confirm_tokens.insert(idx, tok);
+                }
+                if first_confirm_reason.is_none() {
+                    first_confirm_reason = Some(
+                        step_detail
+                            .or(step_err)
+                            .unwrap_or(
+                                "nsh-agent/0.3 step requires explicit two-phase confirmation approval",
+                            )
+                            .to_string(),
+                    );
+                }
+                continue;
             }
-            if !step_ok {
+            if !step_ok && first_hard_failure.is_none() {
                 let err_code = step_err.unwrap_or("act-failed");
                 let reason = step_detail
                     .map(|d| format!("{err_code}: {d}"))
                     .unwrap_or_else(|| err_code.to_string());
-                return NshActEvaluation::Failed {
-                    code: map_nsh_error_code(err_code),
-                    reason,
-                };
+                first_hard_failure = Some((map_nsh_error_code(err_code), reason));
             }
+        }
+        if let Some((code, reason)) = first_hard_failure {
+            return NshActEvaluation::Failed { code, reason };
+        }
+        if any_confirm_required {
+            return NshActEvaluation::ConfirmRequired {
+                confirm_tokens,
+                reason: first_confirm_reason.unwrap_or_else(|| {
+                    "nsh-agent/0.3 step requires explicit two-phase confirmation approval"
+                        .to_string()
+                }),
+            };
         }
     }
 
@@ -238,11 +259,15 @@ pub fn evaluate_nsh_act_result(result: &Value) -> NshActEvaluation {
             .and_then(Value::as_str)
             .is_some_and(is_confirm_error_code);
     if top_confirm {
-        let token = result
+        let mut confirm_tokens = BTreeMap::new();
+        if let Some(token) = result
             .get("confirmToken")
             .or_else(|| result.get("confirm_token"))
             .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
+            .filter(|s| !s.is_empty())
+        {
+            confirm_tokens.insert(0, token.to_string());
+        }
         let reason = result
             .get("detail")
             .or_else(|| result.get("message"))
@@ -252,7 +277,7 @@ pub fn evaluate_nsh_act_result(result: &Value) -> NshActEvaluation {
             .unwrap_or("nsh-agent/0.3 action requires explicit two-phase confirmToken approval")
             .to_string();
         return NshActEvaluation::ConfirmRequired {
-            confirm_token: token,
+            confirm_tokens,
             reason,
         };
     }
@@ -667,6 +692,7 @@ struct MemoryNshState {
     act_responses: BTreeMap<String, Value>,
     act_errors: BTreeMap<String, DesktopBackendError>,
     confirm_tokens: BTreeMap<String, String>,
+    step_confirm_tokens: BTreeMap<String, (BTreeMap<usize, String>, bool)>,
     recorded_actions: Vec<RecordedNshAction>,
     snapshot_calls: usize,
     action_delay: Option<Duration>,
@@ -713,6 +739,21 @@ impl MemoryNshAgentBridge {
             guard
                 .confirm_tokens
                 .insert(normalize_app_key(app_id), token.into());
+        }
+    }
+
+    /// Require distinct per-step `confirmToken` values for a multi-step batch on `app_id`.
+    /// When `stop_on_first` is true, challenges are emitted sequentially one step at a time.
+    pub fn require_step_confirm_tokens(
+        &self,
+        app_id: &str,
+        step_tokens: BTreeMap<usize, String>,
+        stop_on_first: bool,
+    ) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard
+                .step_confirm_tokens
+                .insert(normalize_app_key(app_id), (step_tokens, stop_on_first));
         }
     }
 
@@ -800,6 +841,37 @@ impl NshAgentBridge for MemoryNshAgentBridge {
         if let Some(err) = guard.act_errors.get(&key).cloned() {
             return Err(err);
         }
+        if let Some((expected_map, stop_on_first)) = guard.step_confirm_tokens.get(&key).cloned() {
+            let steps = params
+                .get("steps")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mut results = Vec::with_capacity(steps.len());
+            let mut missing_any = false;
+            for (idx, step) in steps.iter().enumerate() {
+                if let Some(expected) = expected_map.get(&idx) {
+                    let provided = step.get("confirmToken").and_then(Value::as_str);
+                    if provided != Some(expected.as_str()) {
+                        missing_any = true;
+                        results.push(json!({
+                            "ok": false,
+                            "error": "confirmation-required",
+                            "detail": format!("step {idx} confirmToken required for `{}`", endpoint.app_id),
+                            "confirmToken": expected,
+                        }));
+                        if stop_on_first {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                results.push(json!({ "ok": true }));
+            }
+            if missing_any {
+                return Ok(json!({ "ok": false, "results": results }));
+            }
+        }
         if let Some(required_token) = guard.confirm_tokens.get(&key).cloned() {
             let steps = params
                 .get("steps")
@@ -832,5 +904,92 @@ impl NshAgentBridge for MemoryNshAgentBridge {
             .get(&key)
             .cloned()
             .unwrap_or_else(|| json!({ "ok": true, "results": [{ "ok": true }] })))
+    }
+}
+
+#[cfg(test)]
+mod step_confirm_tests {
+    use alan_ap::{Fid, FileServer, OpenMode};
+
+    use super::*;
+    use crate::desktopfs::{
+        DesktopActionReceipt, DesktopAppDriver, DesktopAppRecord, DesktopFs, DesktopFsConfig,
+        MemoryDesktopPlatform,
+    };
+
+    #[tokio::test]
+    async fn multistep_nsh_batch_preserves_distinct_per_step_confirm_tokens() {
+        let platform = Arc::new(MemoryDesktopPlatform::new());
+        platform.seed_app(DesktopAppRecord {
+            id: "alan-gui".to_string(),
+            bundle_id: Some("alan-gui".to_string()),
+            display_name: "Alan".to_string(),
+            pid: Some(804),
+            driver: DesktopAppDriver::NshAgent,
+            nsh_protocol: Some("nsh-agent/0.3".to_string()),
+            allowlisted: false,
+            sensitive_surface: None,
+            active_window_count: 1,
+        });
+        let nsh = Arc::new(MemoryNshAgentBridge::new());
+        nsh.register_app("alan-gui", json!({ "elements": [] }));
+        let act_path = ["apps", "alan-gui", "act"].map(str::to_string);
+        let base_steps = json!([
+            { "ref": "btn-a", "action": "press", "args": [] },
+            { "ref": "btn-b", "action": "press", "args": [] }
+        ]);
+        for stop_on_first in [false, true] {
+            nsh.require_step_confirm_tokens(
+                "alan-gui",
+                BTreeMap::from([
+                    (0usize, "tok-step-zero".to_string()),
+                    (1usize, "tok-step-one".to_string()),
+                ]),
+                stop_on_first,
+            );
+            let desktop = Arc::new(DesktopFs::new(
+                platform.clone(),
+                nsh.clone(),
+                DesktopFsConfig::new().with_allowlisted_apps(["alan-gui"]),
+            ));
+            let mut next_approval: Option<String> = None;
+            let mut completed = false;
+            for _ in 0..4 {
+                let mut req = json!({ "action": "batch", "steps": base_steps });
+                if let Some(id) = next_approval.take() {
+                    req["human_yield_approval_id"] = Value::String(id);
+                }
+                let fid = Fid::new(60);
+                desktop.walk(Fid::ROOT, fid, &act_path).await.unwrap();
+                desktop.open(fid, OpenMode::Write).await.unwrap();
+                let payload = serde_json::to_vec(&req).unwrap();
+                desktop.write(fid, 0, &payload).await.unwrap();
+                match desktop.clunk(fid).await {
+                    Ok(()) => {
+                        completed = true;
+                        break;
+                    }
+                    Err(ErrorCode::NoAccess) => {
+                        let rfid = Fid::new(61);
+                        desktop.walk(Fid::ROOT, rfid, &act_path).await.unwrap();
+                        desktop.open(rfid, OpenMode::Read).await.unwrap();
+                        let raw = desktop.read(rfid, 0, 8192).await.unwrap();
+                        desktop.clunk(rfid).await.unwrap();
+                        let text = String::from_utf8(raw.clone()).unwrap();
+                        assert!(!text.contains("tok-step-zero") && !text.contains("tok-step-one"));
+                        let receipt: DesktopActionReceipt = serde_json::from_slice(&raw).unwrap();
+                        let yid = receipt.yield_request.expect("yield").yield_id;
+                        desktop.approve_yield(&yid).await.unwrap();
+                        next_approval = Some(yid);
+                    }
+                    Err(other) => panic!("unexpected error: {other:?}"),
+                }
+            }
+            assert!(completed, "batch failed (stop_on_first={stop_on_first})");
+            let last = nsh.recorded_actions().pop().expect("recorded batch action");
+            let sent = last.params["steps"].as_array().unwrap();
+            assert_eq!(sent[0]["confirmToken"], "tok-step-zero");
+            assert_eq!(sent[1]["confirmToken"], "tok-step-one");
+        }
     }
 }

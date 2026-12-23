@@ -228,7 +228,10 @@ impl DesktopFs {
                 .pending_yields
                 .remove(yield_id)
                 .ok_or(ErrorCode::NotFound)?;
-            let confirm_token = state.pending_confirm_tokens.remove(yield_id);
+            let confirm_tokens = state
+                .pending_confirm_tokens
+                .remove(yield_id)
+                .unwrap_or_default();
             let satisfied_prior_kinds = state
                 .pending_satisfied_kinds
                 .remove(yield_id)
@@ -239,7 +242,7 @@ impl DesktopFs {
                     app_key: normalize_app_key(&req.app_id),
                     action_fingerprint: req.action_fingerprint.clone(),
                     kind: req.kind,
-                    confirm_token,
+                    confirm_tokens,
                     satisfied_prior_kinds,
                 },
             );

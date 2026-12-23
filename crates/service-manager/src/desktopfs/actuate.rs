@@ -342,7 +342,7 @@ impl DesktopFs {
                         reason: sensitive.reason.clone(),
                         action_summary: format!("snapshot({})", app.id),
                         action_fingerprint: fp,
-                        confirm_token: None,
+                        confirm_tokens: BTreeMap::new(),
                         satisfied_prior_kinds: Vec::new(),
                     });
                 self.state.lock().await.record_error(format!(
@@ -693,7 +693,7 @@ impl DesktopFs {
                             reason,
                             action_summary,
                             action_fingerprint: fingerprint,
-                            confirm_token: None,
+                            confirm_tokens: BTreeMap::new(),
                             satisfied_prior_kinds: Vec::new(),
                         },
                         None,
@@ -706,7 +706,7 @@ impl DesktopFs {
                 return Err(ErrorCode::NoAccess);
             }
         };
-        let injected_confirm_token = claimed.confirm_token;
+        let injected_confirm_tokens = claimed.confirm_tokens;
 
         // 7. Arm drop-safe click-through overlay guard and broadcast active overlay state.
         let overlay_guard = ActuationOverlayGuard::arm(self);
@@ -721,7 +721,7 @@ impl DesktopFs {
         }
 
         let dispatch = if route_via_nsh && let Some(endpoint) = bridge {
-            let params = match build_nsh_act_params(&request, injected_confirm_token.as_deref()) {
+            let params = match build_nsh_act_params(&request, &injected_confirm_tokens) {
                 Ok(params) => params,
                 Err(code) => {
                     overlay_guard.finish().await;
@@ -800,9 +800,13 @@ impl DesktopFs {
                 if route_via_nsh {
                     match evaluate_nsh_act_result(&value) {
                         NshActEvaluation::ConfirmRequired {
-                            confirm_token,
+                            confirm_tokens,
                             reason,
                         } => {
+                            let mut merged_tokens = injected_confirm_tokens;
+                            for (step_idx, tok) in confirm_tokens {
+                                merged_tokens.insert(step_idx, tok);
+                            }
                             return Err(self
                                 .record_yield_gate(
                                     req_id,
@@ -814,7 +818,7 @@ impl DesktopFs {
                                         reason,
                                         action_summary,
                                         action_fingerprint: fingerprint,
-                                        confirm_token,
+                                        confirm_tokens: merged_tokens,
                                         satisfied_prior_kinds: claimed
                                             .prior_satisfied
                                             .into_iter()

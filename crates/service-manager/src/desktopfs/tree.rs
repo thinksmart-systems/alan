@@ -206,8 +206,8 @@ pub(super) struct ApprovedYieldGrant {
     pub(super) app_key: String,
     pub(super) action_fingerprint: String,
     pub(super) kind: DesktopYieldKind,
-    /// Server-held `nsh-agent/0.3` confirmToken injected only after Host `approve_yield`.
-    pub(super) confirm_token: Option<String>,
+    /// Server-held per-step `nsh-agent/0.3` confirmTokens injected only after Host `approve_yield`.
+    pub(super) confirm_tokens: BTreeMap<usize, String>,
     /// Prior Yield gate kinds already satisfied for this exact `(app_key, action_fingerprint)`
     /// before the bridge requested a follow-up `ConfirmTokenRequired` confirmation.
     pub(super) satisfied_prior_kinds: Vec<DesktopYieldKind>,
@@ -217,7 +217,7 @@ pub(super) struct ApprovedYieldGrant {
 #[derive(Debug, Default)]
 pub(super) struct ClaimedActionApprovals {
     pub(super) prior_satisfied: Option<DesktopYieldKind>,
-    pub(super) confirm_token: Option<String>,
+    pub(super) confirm_tokens: BTreeMap<usize, String>,
 }
 
 /// Parameters for registering a new pending human Yield requirement.
@@ -228,7 +228,7 @@ pub(super) struct PendingYieldDraft {
     pub(super) reason: String,
     pub(super) action_summary: String,
     pub(super) action_fingerprint: String,
-    pub(super) confirm_token: Option<String>,
+    pub(super) confirm_tokens: BTreeMap<usize, String>,
     pub(super) satisfied_prior_kinds: Vec<DesktopYieldKind>,
 }
 
@@ -241,7 +241,7 @@ pub(super) struct FsState {
     pub(super) overlay: OverlayState,
     pub(super) active_actuations: usize,
     pub(super) pending_yields: BTreeMap<String, DesktopYieldRequirement>,
-    pub(super) pending_confirm_tokens: BTreeMap<String, String>,
+    pub(super) pending_confirm_tokens: BTreeMap<String, BTreeMap<usize, String>>,
     pub(super) pending_satisfied_kinds: BTreeMap<String, Vec<DesktopYieldKind>>,
     pub(super) approved_yields: BTreeMap<String, ApprovedYieldGrant>,
     pub(super) last_receipts: BTreeMap<String, DesktopActionReceipt>,
@@ -360,8 +360,8 @@ impl FsState {
         &mut self,
         draft: PendingYieldDraft,
     ) -> DesktopYieldRequirement {
-        let confirm_required =
-            draft.kind == DesktopYieldKind::ConfirmTokenRequired || draft.confirm_token.is_some();
+        let confirm_required = draft.kind == DesktopYieldKind::ConfirmTokenRequired
+            || !draft.confirm_tokens.is_empty();
         if let Some(existing_id) = self
             .pending_yields
             .values()
@@ -372,9 +372,14 @@ impl FsState {
             })
             .map(|y| y.yield_id.clone())
         {
-            if let Some(tok) = draft.confirm_token.as_ref() {
-                self.pending_confirm_tokens
-                    .insert(existing_id.clone(), tok.clone());
+            if !draft.confirm_tokens.is_empty() {
+                let entry = self
+                    .pending_confirm_tokens
+                    .entry(existing_id.clone())
+                    .or_default();
+                for (step_idx, tok) in &draft.confirm_tokens {
+                    entry.insert(*step_idx, tok.clone());
+                }
             }
             if !draft.satisfied_prior_kinds.is_empty() {
                 let entry = self
@@ -404,8 +409,9 @@ impl FsState {
             confirm_token_required: confirm_required,
             created_at: Utc::now().to_rfc3339(),
         };
-        if let Some(tok) = draft.confirm_token {
-            self.pending_confirm_tokens.insert(yield_id.clone(), tok);
+        if !draft.confirm_tokens.is_empty() {
+            self.pending_confirm_tokens
+                .insert(yield_id.clone(), draft.confirm_tokens);
         }
         if !draft.satisfied_prior_kinds.is_empty() {
             self.pending_satisfied_kinds
@@ -478,20 +484,21 @@ impl FsState {
             self.approved_yields.remove(&id);
             consumed = true;
         }
-        let confirm_token = if let Some(id) = confirm_id {
+        let confirm_tokens = if let Some(id) = confirm_id {
             consumed = true;
             self.approved_yields
                 .remove(&id)
-                .and_then(|grant| grant.confirm_token)
+                .map(|grant| grant.confirm_tokens)
+                .unwrap_or_default()
         } else {
-            None
+            BTreeMap::new()
         };
         if consumed {
             self.bump(&Node::Status);
         }
         Ok(ClaimedActionApprovals {
             prior_satisfied: required_prior,
-            confirm_token,
+            confirm_tokens,
         })
     }
 
