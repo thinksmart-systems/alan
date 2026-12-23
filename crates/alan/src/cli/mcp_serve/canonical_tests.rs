@@ -163,44 +163,25 @@ async fn canonical_alan_start_rejects_unsupported_isolated_only_options() {
 }
 
 #[test]
-fn translate_cwd_to_session_mount_maps_root_and_nested_subpaths() {
-    use alan_os_host::HostProjectMount;
-    use alan_service_manager::{HostMountAccess, HostMountGrantRecord};
-    use std::path::{Path, PathBuf};
-
-    let mount = HostProjectMount {
-        grant: HostMountGrantRecord {
-            id: "req-1".to_string(),
-            label: "example-repo".to_string(),
-            namespace_path: "/mnt/project-req-1".to_string(),
-            access: HostMountAccess::ReadWrite,
-            provenance: "scoped-session".to_string(),
-            active: true,
-        },
-        host_path: PathBuf::from("/tmp/example-repo"),
-    };
-
+fn scoped_start_resolves_nested_cwd_from_the_selected_grant_revision() {
+    use crate::cli::rpc::handler::resolve_granted_cwd;
+    use alan_os_host::{HostMountAccess, SavedProjectGrantStore};
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let nested = repo.join("crates/alan");
+    std::fs::create_dir_all(&nested).unwrap();
+    let store = SavedProjectGrantStore::from_path(tmp.path().join("grants.json"));
+    let grant = store
+        .save_grant("work", &repo, HostMountAccess::ReadWrite, None, vec![])
+        .unwrap();
+    let ids = ["work".to_string()];
+    let resolve =
+        |path: &std::path::Path| resolve_granted_cwd(Some(&store), &ids, Some(path), None);
+    let (cwd, mounts) = resolve(&nested).unwrap();
+    assert_eq!(mounts[0].revision, grant.revision);
     assert_eq!(
-        super::tools::translate_cwd_to_session_mount(
-            Path::new("/tmp/example-repo"),
-            std::slice::from_ref(&mount)
-        )
-        .unwrap(),
-        "/mnt/project-req-1"
+        cwd.unwrap().namespace_path,
+        std::path::Path::new("/mnt/grants/work/crates/alan")
     );
-    assert_eq!(
-        super::tools::translate_cwd_to_session_mount(
-            Path::new("/tmp/example-repo/crates/alan"),
-            std::slice::from_ref(&mount)
-        )
-        .unwrap(),
-        "/mnt/project-req-1/crates/alan"
-    );
-    assert!(
-        super::tools::translate_cwd_to_session_mount(
-            Path::new("/tmp/other-repo"),
-            std::slice::from_ref(&mount)
-        )
-        .is_err()
-    );
+    assert!(resolve(tmp.path()).is_err());
 }

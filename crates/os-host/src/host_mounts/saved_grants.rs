@@ -216,7 +216,21 @@ impl SavedProjectGrantStore {
         service: &HostMountService,
         pid: Pid,
     ) -> Result<HostMountGrantRecord> {
+        self.activate_at_revision(id, None, service, pid)
+    }
+
+    pub(crate) fn activate_at_revision(
+        &self,
+        id: &str,
+        revision: Option<u64>,
+        service: &HostMountService,
+        pid: Pid,
+    ) -> Result<HostMountGrantRecord> {
         let (grant, directory) = self.validated_directory(id)?;
+        ensure!(
+            revision.is_none_or(|r| r == grant.revision),
+            "saved grant changed before activation"
+        );
         let export = native_export_checked(
             &grant.namespace_path,
             &grant.canonical_path,
@@ -401,6 +415,39 @@ mod tests {
         let renewed = save().unwrap();
         assert_eq!(store.revalidate_grant("project").unwrap(), renewed);
         assert_eq!(renewed.revision, 3);
+    }
+
+    #[test]
+    fn changed_revision_cannot_redirect_a_scoped_session() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SavedProjectGrantStore::from_path(root.path().join("grants.json"));
+        let work = root.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let saved = store
+            .save_grant("work", &work, HostMountAccess::ReadWrite, None, vec![])
+            .unwrap();
+        let service = HostMountService::new(Arc::new(super::super::NativeHostMountExportAdapter));
+        let current = store
+            .save_grant("work", &work, HostMountAccess::ReadWrite, None, vec![])
+            .unwrap();
+        for n in [11, 12] {
+            let pid = Pid::new(n);
+            service.register_process(
+                pid,
+                alan_kernel::LiveNamespace::new(alan_kernel::Namespace::new()),
+            );
+            assert!(
+                store
+                    .activate_at_revision("work", Some(saved.revision), &service, pid)
+                    .is_err()
+            );
+            assert!(!service.process_holds_grant(pid, "work"));
+            let grant = store
+                .activate_at_revision("work", Some(current.revision), &service, pid)
+                .unwrap();
+            assert_eq!(grant.namespace_path, "/mnt/grants/work");
+            assert!(service.process_holds_grant(pid, &grant.id));
+        }
     }
 
     #[test]

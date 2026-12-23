@@ -182,6 +182,7 @@ async fn concurrent_workstreams_inside_one_host_isolate_mounts_from_root_and_sib
                 host_path: project_a.clone(),
                 access: HostMountAccess::ReadWrite,
                 saved_grant_id: None,
+                saved_grant_revision: None,
             }],
             ..Default::default()
         })
@@ -194,6 +195,7 @@ async fn concurrent_workstreams_inside_one_host_isolate_mounts_from_root_and_sib
                 host_path: project_b.clone(),
                 access: HostMountAccess::ReadOnly,
                 saved_grant_id: None,
+                saved_grant_revision: None,
             }],
             ..Default::default()
         })

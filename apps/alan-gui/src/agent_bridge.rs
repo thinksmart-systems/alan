@@ -261,6 +261,21 @@ fn register_session_focus(store: Store) {
         untracked(|| {
             let mut map = base_state(ids::SESSION_FOCUS);
             map.insert("view".into(), store.focus_view());
+            // Report the same counts shown in the Monitor. Peers' transcript,
+            // pending request details and delegation controls stay private.
+            let monitor = store
+                .instances
+                .with(|instances| crate::desktop::agents_monitor::summarize(instances));
+            map.insert(
+                "monitor".into(),
+                serde_json::json!({
+                    "live": monitor.total,
+                    "external": monitor.external,
+                    "needs_you": monitor.needs_you,
+                    "running": monitor.running,
+                    "held_or_paused": monitor.held_or_paused,
+                }),
+            );
             let focused = store.focused();
             let revision = focused
                 .as_ref()

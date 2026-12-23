@@ -1,7 +1,7 @@
 //! Coarse-grained MCP tools and `alan://` resource reader.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -9,9 +9,9 @@ use alan_agent_engine::TrustPosture;
 use alan_agent_protocol::{ContentPart, InputIntent, InputMode, ReasoningEffort};
 use alan_ap::FileKind;
 use alan_os_host::{
-    EmbedEvent, EmbedEventStream, HostCommandPlane, HostEndpointPaths, HostProjectMount,
-    LocalAttachment, OpenSessionRequest, ReifiedMountHandle, RootAgentClient,
-    SavedProjectGrantStore, SessionMountSpec,
+    EmbedEvent, EmbedEventStream, HostCommandPlane, HostEndpointPaths, LocalAttachment,
+    OpenSessionRequest, ReifiedMountHandle, RootAgentClient, SavedProjectGrantStore,
+    SessionMountSpec,
 };
 use alan_service_manager::{RootBindingMode, RootPackageBinding, validate_package_id};
 use alan_shell::Shell;
@@ -34,6 +34,15 @@ use super::{McpInstance, McpRegistry, stop_instance_arc};
 
 const DEFAULT_WAIT_TIMEOUT_MS: u64 = 120_000;
 const CONTROL_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+// Compaction is acknowledged after the model finishes summarizing.
+fn control_ack_timeout(command: &str) -> Duration {
+    if command == "compact" {
+        let seconds = alan_agent_engine::runtime::RuntimeConfig::default().llm_request_timeout_secs;
+        return Duration::from_secs(seconds) + CONTROL_ACK_TIMEOUT;
+    }
+    CONTROL_ACK_TIMEOUT
+}
+
 const DEFAULT_INSPECT_MAX_BYTES: usize = 64 * 1024;
 
 /// Dispatch one MCP `tools/call` invocation and return an MCP `CallToolResult` JSON object.
@@ -269,30 +278,6 @@ async fn tool_start(registry: &McpRegistry, args: Value) -> Result<Value> {
     Ok(out)
 }
 
-pub(super) fn translate_cwd_to_session_mount(
-    host_cwd: &Path,
-    mounts: &[HostProjectMount],
-) -> Result<String> {
-    let matched = mounts
-        .iter()
-        .filter(|mount| host_cwd.starts_with(&mount.host_path))
-        .max_by_key(|mount| mount.host_path.components().count())
-        .with_context(|| {
-            format!(
-                "requested working directory `{}` is not covered by any mount opened for this session",
-                host_cwd.display()
-            )
-        })?;
-    let suffix = host_cwd
-        .strip_prefix(&matched.host_path)
-        .context("strip matched session mount prefix")?;
-    let mut ns_path = PathBuf::from(&matched.grant.namespace_path);
-    for component in suffix.components() {
-        ns_path.push(component.as_os_str());
-    }
-    Ok(ns_path.to_string_lossy().into_owned())
-}
-
 async fn start_scoped_canonical_session(
     registry: &McpRegistry,
     instance_id: String,
@@ -306,25 +291,18 @@ async fn start_scoped_canonical_session(
     );
 
     let explicit_cwd = args.cwd.map(PathBuf::from);
-    let mut host_mounts = Vec::new();
-    let granted_cwd = if !args.grants.is_empty() || explicit_cwd.is_some() {
-        let store = SavedProjectGrantStore::system().ok();
-        let resolved =
-            resolve_granted_cwd(store.as_ref(), &args.grants, explicit_cwd.as_deref(), None)?;
-        if let Some(store) = store.as_ref() {
-            for grant_id in &args.grants {
-                let record = store.revalidate_grant(grant_id)?;
-                host_mounts.push(SessionMountSpec {
-                    host_path: record.canonical_path,
-                    access: record.access,
-                    saved_grant_id: Some(record.id),
-                });
-            }
-        }
-        resolved
-    } else {
-        None
-    };
+    let store = SavedProjectGrantStore::system().ok();
+    let (granted_cwd, records) =
+        resolve_granted_cwd(store.as_ref(), &args.grants, explicit_cwd.as_deref(), None)?;
+    let host_mounts = records
+        .into_iter()
+        .map(|record| SessionMountSpec {
+            host_path: record.canonical_path,
+            access: record.access,
+            saved_grant_id: Some(record.id),
+            saved_grant_revision: Some(record.revision),
+        })
+        .collect();
 
     let paths = registry.resolve_target_paths()?;
     if paths.probe_live_host()?.is_none() {
@@ -336,7 +314,7 @@ async fn start_scoped_canonical_session(
 
     let opened = HostCommandPlane::new(paths.clone())
         .open_session(OpenSessionRequest {
-            cwd: None,
+            cwd: granted_cwd.map(|cwd| cwd.namespace_path.to_string_lossy().into_owned()),
             trust_posture: Some(posture),
             llm_connection: None,
             ephemeral_rollout: Some(args.ephemeral),
@@ -350,17 +328,6 @@ async fn start_scoped_canonical_session(
             .connect_automation(&target)
             .await?;
         let shell = Shell::new(attachment.root.clone());
-        if let Some(resolved) = &granted_cwd {
-            let session_cwd = translate_cwd_to_session_mount(&resolved.host_path, &opened.grants)?;
-            let cmd = format!(
-                "project-cwd-v1 {}",
-                json!({ "id": Uuid::new_v4().to_string(), "path": session_cwd })
-            );
-            shell
-                .write(&format!("{target}/machine/ctl"), cmd.as_bytes())
-                .await
-                .map_err(|err| anyhow::anyhow!("set initial project-cwd-v1 failed: {err:?}"))?;
-        }
         let stream = EmbedEventStream::open(shell.clone(), target.clone()).await?;
         let collector = EventCollector::start(stream);
         let reified_mount = match reify_ro {
@@ -753,7 +720,7 @@ async fn tool_control(registry: &McpRegistry, raw_args: Value) -> Result<Value> 
         .write_ctl_correlated(&ctl_id, &command)
         .await?;
 
-    let deadline = tokio::time::Instant::now() + CONTROL_ACK_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + control_ack_timeout(&command);
     loop {
         let notified = collector.notify.notified();
         {
@@ -848,6 +815,12 @@ async fn tool_stop(registry: &McpRegistry, args: Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_allows_a_model_request_without_delaying_interrupts() {
+        assert_eq!(control_ack_timeout("interrupt"), CONTROL_ACK_TIMEOUT);
+        assert!(control_ack_timeout("compact") > CONTROL_ACK_TIMEOUT);
+    }
 
     #[test]
     fn build_ctl_command_supports_rollback_if_current_and_rejects_bad_checkpoint() {

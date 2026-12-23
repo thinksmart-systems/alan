@@ -45,12 +45,14 @@ fn focus_distinguishes_duplicate_tiles_and_namespace_from_process_selection() {
                 .state
         };
         assert_eq!(focus()["view"]["kind"], "home");
+        assert_eq!(focus()["monitor"]["live"], 0);
         store
             .instances
             .set(vec![mock_live_instance("boot", "/agent/8", "/agent/8")]);
         store.open_agent("boot".into(), "/agent/8".into(), false);
         let first = focus()["view"].clone();
         assert_eq!(first["kind"], "agent");
+        assert_eq!(focus()["monitor"]["live"], 1);
         assert_eq!(first["path"], "/agent/8");
         store.open_agent("boot".into(), "/agent/8".into(), true);
         assert_ne!(focus()["view"]["tile_id"], first["tile_id"]);
