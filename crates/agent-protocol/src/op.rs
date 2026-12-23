@@ -183,6 +183,11 @@ pub enum Op {
     /// Reset the active Agent Process session to an empty tape and fresh rollout boundary.
     ResetSession,
 
+    /// Explicitly clear `context_tainted` on the current Agent Machine continuity context.
+    ///
+    /// Strictly human-initiated via the runtime control plane; never callable by an Agent or Tool.
+    ResetContextTaint,
+
     /// Switch runtime trust posture among confined postures (`Governed`,
     /// `ConfinedSmart`, `ConfinedTrusted`).
     ///
@@ -578,6 +583,13 @@ mod tests {
         assert!(matches!(
             serde_json::from_str::<Op>(&reset_json).unwrap(),
             Op::ResetSession
+        ));
+
+        let reset_taint_json = serde_json::to_string(&Op::ResetContextTaint).unwrap();
+        assert_eq!(reset_taint_json, r#"{"type":"reset_context_taint"}"#);
+        assert!(matches!(
+            serde_json::from_str::<Op>(&reset_taint_json).unwrap(),
+            Op::ResetContextTaint
         ));
 
         for (target, expected_trusted) in [

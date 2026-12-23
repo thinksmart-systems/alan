@@ -132,6 +132,7 @@ impl RuntimeSubmissionQueues {
                             sub.op,
                             alan_agent_protocol::Op::ContinueQueue
                                 | alan_agent_protocol::Op::DiscardQueue
+                                | alan_agent_protocol::Op::ResetContextTaint
                                 | alan_agent_protocol::Op::ResetSession
                                 | alan_agent_protocol::Op::SelectProjectDirectory { .. }
                                 | alan_agent_protocol::Op::SetTrustPosture { .. }
@@ -239,6 +240,7 @@ fn spawn_with_prepared_runtime_environment(
         .map(|stores| stores.rollouts.clone());
     let rollout_cwd = config.namespace_cwd.clone();
     let recovery_rollout_path = config.recovery_rollout_path;
+    let initial_context_taint = config.initial_context_taint;
     let generation_capabilities = crate::provider_capabilities_for_config(&core_config);
     let mut prompt_cache =
         super::prompt_cache::PromptAssemblyCache::with_fixed_capability_view_and_overrides(
@@ -304,6 +306,9 @@ fn spawn_with_prepared_runtime_environment(
             }
         };
         let mut machine = startup.machine;
+        machine
+            .apply_inherited_taint_durable(initial_context_taint)
+            .await;
         if let Some(budget) = &mut machine.task_budget
             && let Err(error) = environment.task_budget_binding.bind(budget).await
         {

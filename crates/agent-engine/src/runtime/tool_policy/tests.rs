@@ -715,6 +715,7 @@ fn trust_posture_bypasses_policy_and_red_lines_with_truthful_audit() {
             alan_agent_protocol::ToolCapability::Unknown,
             None,
             SandboxConfinement::os_enforced(),
+            None,
         );
         match confined {
             ToolPolicyDecision::Allow { audit } => {
@@ -737,6 +738,7 @@ fn trust_posture_bypasses_policy_and_red_lines_with_truthful_audit() {
             alan_agent_protocol::ToolCapability::Unknown,
             None,
             SandboxConfinement::os_enforced(),
+            None,
         );
         match decision {
             ToolPolicyDecision::Allow { audit } => {
@@ -774,6 +776,7 @@ fn governed_git_push_delegation_allows_scoped_push_and_escalates_destructive_alw
         alan_agent_protocol::ToolCapability::Network,
         cwd,
         SandboxConfinement::os_enforced(),
+        None,
     );
     match ordinary {
         ToolPolicyDecision::Allow { audit } => {
@@ -808,6 +811,7 @@ fn governed_git_push_delegation_allows_scoped_push_and_escalates_destructive_alw
             alan_agent_protocol::ToolCapability::Network,
             cwd,
             SandboxConfinement::os_enforced(),
+            None,
         );
         assert!(
             matches!(
@@ -832,6 +836,7 @@ fn governed_git_push_delegation_allows_scoped_push_and_escalates_destructive_alw
         alan_agent_protocol::ToolCapability::Network,
         cwd,
         SandboxConfinement::os_enforced(),
+        None,
     );
     assert!(matches!(out_of_scope, ToolPolicyDecision::Escalate { .. }));
 }

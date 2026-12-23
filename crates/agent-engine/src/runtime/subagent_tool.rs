@@ -49,7 +49,9 @@ pub(in crate::runtime) use batch::{
     prepare_subagent_slot,
 };
 pub(in crate::runtime) use commit::{allocate_running_subagent_action, finalize_action_record};
-pub(in crate::runtime) use workstream::{TrackedWorkstream, finalize_tracked_workstream};
+pub(in crate::runtime) use workstream::{
+    TrackedWorkstream, finalize_tracked_workstream, resolve_child_rollout,
+};
 
 pub(super) const MAX_SUBAGENT_ROLE_CHARS: usize = 120;
 pub(super) const MAX_SUBAGENT_MODEL_CHARS: usize = 120;

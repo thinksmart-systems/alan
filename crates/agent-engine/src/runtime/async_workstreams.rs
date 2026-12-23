@@ -111,6 +111,10 @@ pub struct AsyncWorkstreamInfo {
     pub worktree_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_handoff: Option<WorkspaceMergeHandoff>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub context_tainted: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taint_provenance: Vec<crate::agent_machine::TaintProvenance>,
     pub started_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at_ms: Option<u64>,
@@ -446,6 +450,8 @@ impl AsyncWorkstreamRegistry {
             write_mode,
             worktree_ref,
             merge_handoff: None,
+            context_tainted: false,
+            taint_provenance: Vec::new(),
             started_at_ms: now_ms(),
             finished_at_ms: None,
         };
@@ -558,6 +564,12 @@ impl AsyncWorkstreamRegistry {
             {
                 warn!(%err, "Failed to commit background child memory_proposals");
             }
+            let child_taint = super::delegated_child_run::resolve_child_context_taint(
+                rollouts_dir.as_deref(),
+                &result,
+                &kind.request.allowed_mounts,
+            )
+            .await;
             let terminal_status = AsyncWorkstreamStatus::from(&result.status);
             registry.mark_terminal(
                 &task_entry_id,
@@ -565,6 +577,7 @@ impl AsyncWorkstreamRegistry {
                 summary,
                 rollout_ref,
                 merge_handoff,
+                child_taint,
             );
         });
 
@@ -585,6 +598,7 @@ impl AsyncWorkstreamRegistry {
         summary: Option<String>,
         rollout_ref: Option<String>,
         merge_handoff: Option<WorkspaceMergeHandoff>,
+        context_taint: crate::agent_machine::ContextTaintState,
     ) {
         let mut state = self
             .inner
@@ -597,6 +611,8 @@ impl AsyncWorkstreamRegistry {
         entry.info.summary = summary;
         entry.info.rollout_ref = rollout_ref;
         entry.info.merge_handoff = merge_handoff;
+        entry.info.context_tainted = context_taint.is_tainted();
+        entry.info.taint_provenance = context_taint.provenance;
         entry.info.finished_at_ms = Some(now_ms());
         push_recent_terminal(&mut state.recent_terminal, entry.info);
         drop(state);
@@ -725,6 +741,7 @@ impl AsyncWorkstreamRegistry {
                         Some("Cancelled on foreground shutdown".to_string()),
                         None,
                         None,
+                        crate::agent_machine::ContextTaintState::default(),
                     );
                 }
             }

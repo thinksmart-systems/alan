@@ -77,7 +77,7 @@ pub(in crate::runtime) enum ExecutedSlotOutcome {
         result: Box<ChildRuntimeResult>,
         merge_handoff: Option<WorkspaceMergeHandoff>,
     },
-    BackgroundDispatched(AsyncWorkstreamInfo),
+    BackgroundDispatched(Box<AsyncWorkstreamInfo>),
 }
 
 /// Result of executing one prepared slot in `JoinSet` (pure data, no `&mut AgentMachine`).
@@ -244,6 +244,10 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
                         {
                             apply_isolated_workspace_to_spawn_spec(&mut spec, isolated);
                         }
+                        if runtime.machine.is_context_tainted() {
+                            spec.runtime_overrides.inherited_taint_provenance =
+                                Some(runtime.machine.context_taint().provenance_summary());
+                        }
                         let lease = if request.background {
                             match runtime.authorize_async_workstream().await {
                                 Ok(lease) => Ok(lease),
@@ -338,7 +342,7 @@ pub(in crate::runtime) async fn execute_prepared_slot_with_async(
                 async_launch_fn,
             )
             .await
-            .map(ExecutedSlotOutcome::BackgroundDispatched)
+            .map(|info| ExecutedSlotOutcome::BackgroundDispatched(Box::new(info)))
         }
         Ok((child_runtime, spec, resume)) => {
             if cancel.is_cancelled() {
@@ -423,7 +427,7 @@ where
 {
     match slot.outcome {
         Ok(ExecutedSlotOutcome::BackgroundDispatched(info)) => {
-            commit_background_dispatched_slot(runtime, &slot.tool_call, &slot.kind, info, emit)
+            commit_background_dispatched_slot(runtime, &slot.tool_call, &slot.kind, *info, emit)
                 .await
         }
         Ok(ExecutedSlotOutcome::Completed {
@@ -536,6 +540,20 @@ where
                 child_result.child_run = runtime.child_run_registry().get(child_run_id);
             }
 
+            let mut child_mount_targets = slot.kind.request.allowed_mounts.clone();
+            child_mount_targets.extend(
+                slot.kind
+                    .request
+                    .host_mounts
+                    .iter()
+                    .map(|mount| mount.target.to_string_lossy().into_owned()),
+            );
+            let child_taint = super::super::delegated_child_run::resolve_child_context_taint(
+                runtime.rollouts_dir(),
+                &child_result,
+                &child_mount_targets,
+            )
+            .await;
             let delegated_result = child_result.delegated_result(output_reference);
             let child_run_ref = Some(child_result.reference());
             record_slot_completion(
@@ -546,6 +564,7 @@ where
                 child_run_ref,
                 updated_workstream.as_ref(),
                 merge_handoff.as_ref(),
+                child_taint.is_tainted().then_some(&child_taint),
                 false,
                 None,
                 emit,
@@ -617,6 +636,7 @@ where
                 None,
                 updated_workstream.as_ref(),
                 None,
+                None,
                 true,
                 Some(error_kind),
                 emit,
@@ -646,6 +666,7 @@ where
                     &slot.tool_call,
                     &slot.kind,
                     delegated_result,
+                    None,
                     None,
                     None,
                     None,

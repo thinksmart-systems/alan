@@ -35,6 +35,7 @@ pub(super) struct ToolExecutionRequest<'a> {
     pub(super) tool_arguments: &'a Value,
     pub(super) tool_timeout_secs: usize,
     pub(super) tool_capability: ToolCapability,
+    pub(super) current_tool_cwd: Option<&'a std::path::Path>,
     pub(super) tool_audit: Option<ToolDecisionAudit>,
     pub(super) approval: &'static str,
     pub(super) allow_approved_unknown_effect_execution: bool,
@@ -63,6 +64,7 @@ where
         tool_arguments,
         tool_timeout_secs,
         tool_capability,
+        current_tool_cwd,
         tool_audit,
         approval,
         allow_approved_unknown_effect_execution,
@@ -173,6 +175,15 @@ where
         runtime
             .machine
             .add_tool_message(&tool_call.id, &tool_call.name, replay_payload.clone());
+        record_taint_if_ingested(
+            runtime.machine,
+            &tool_call.name,
+            tool_arguments,
+            tool_capability,
+            current_tool_cwd,
+            success,
+        )
+        .await;
         if let Some(effect) = effect_lifecycle.as_ref() {
             effect.commit_replay(runtime.machine, dedupe_reason);
         }
@@ -259,17 +270,29 @@ where
     }
     // Preserve the spawned Process before cancellation resets transition state.
     if task_cancel.is_cancelled() {
-        let payload = match &tool_result {
-            Ok(value) => Some(tool_payload_for_tape(&runtime.agent_files, value).await),
+        let (payload, payload_success) = match &tool_result {
+            Ok(value) => (
+                Some(tool_payload_for_tape(&runtime.agent_files, value).await),
+                value.get("success").and_then(Value::as_bool) != Some(false),
+            ),
             Err(error) if error.downcast_ref::<NamespaceToolProcessError>().is_some() => {
-                Some(tool_error_payload(error))
+                (Some(tool_error_payload(error)), false)
             }
-            Err(_) => None,
+            Err(_) => (None, false),
         };
         if let Some(payload) = payload {
             runtime
                 .machine
                 .add_tool_message(&tool_call.id, &tool_call.name, payload);
+            record_taint_if_ingested(
+                runtime.machine,
+                &tool_call.name,
+                tool_arguments,
+                tool_capability,
+                current_tool_cwd,
+                payload_success,
+            )
+            .await;
         }
     }
     if task_cancel.is_cancelled()
@@ -314,6 +337,15 @@ where
             runtime
                 .machine
                 .add_tool_message(&tool_call.id, &tool_call.name, tape_value);
+            record_taint_if_ingested(
+                runtime.machine,
+                &tool_call.name,
+                tool_arguments,
+                tool_capability,
+                current_tool_cwd,
+                payload_success,
+            )
+            .await;
             info!(
                 tool_name = %tool_call.name,
                 elapsed_ms = tool_start.elapsed().as_millis(),
@@ -355,6 +387,15 @@ where
             runtime
                 .machine
                 .add_tool_message(&tool_call.id, &tool_call.name, error_payload);
+            record_taint_if_ingested(
+                runtime.machine,
+                &tool_call.name,
+                tool_arguments,
+                tool_capability,
+                current_tool_cwd,
+                false,
+            )
+            .await;
             info!(
                 tool_name = %tool_call.name,
                 elapsed_ms = tool_start.elapsed().as_millis(),
@@ -364,6 +405,29 @@ where
             );
             Ok(ToolExecutionOutcome::Completed)
         }
+    }
+}
+
+async fn record_taint_if_ingested(
+    machine: &mut crate::agent_machine::AgentMachine,
+    tool_name: &str,
+    tool_arguments: &Value,
+    tool_capability: ToolCapability,
+    current_tool_cwd: Option<&std::path::Path>,
+    payload_success: bool,
+) {
+    // Avoid false taint when a local read tool fails (e.g. ENOENT on an unmounted path),
+    // while failing closed whenever external content was read or a remote/MCP/web tool executed.
+    if !payload_success && matches!(tool_name, "read_file" | "list_dir" | "glob" | "grep") {
+        return;
+    }
+    if let Some(provenance) = crate::policy::classify_taint_ingestion(
+        tool_name,
+        tool_arguments,
+        tool_capability,
+        current_tool_cwd,
+    ) {
+        machine.mark_context_tainted_durable(provenance).await;
     }
 }
 

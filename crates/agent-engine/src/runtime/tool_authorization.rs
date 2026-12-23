@@ -22,7 +22,8 @@ use super::{
         resolve_guardian_policy, review_generation_result,
     },
     tool_policy::{
-        EscalationRoute, SandboxConfinement, ToolPolicyDecision, evaluate_tool_policy_with_posture,
+        CONTEXT_TAINT_GATE_POLICY_SOURCE, EscalationRoute, SandboxConfinement, ToolPolicyDecision,
+        evaluate_tool_policy_with_posture,
     },
     turn_support::tool_result_preview,
 };
@@ -72,18 +73,25 @@ where
         .as_ref()
         .map(|authority| authority.git_push_delegations())
         .unwrap_or_default();
+    let raw_policy_decision = evaluate_tool_policy_with_posture(
+        runtime.policy_engine,
+        runtime.governance,
+        runtime.trust_posture,
+        &git_push_delegations,
+        &tool_call.name,
+        tool_arguments,
+        tool_capability,
+        current_tool_cwd,
+        confinement,
+        Some(runtime.machine.context_taint()),
+    );
+    let is_taint_gated = matches!(
+        &raw_policy_decision,
+        ToolPolicyDecision::Escalate { audit, .. }
+            if audit.policy_source == CONTEXT_TAINT_GATE_POLICY_SOURCE
+    );
     let mut policy_decision = maybe_allow_approved_tool_escalation_replay(
-        evaluate_tool_policy_with_posture(
-            runtime.policy_engine,
-            runtime.governance,
-            runtime.trust_posture,
-            &git_push_delegations,
-            &tool_call.name,
-            tool_arguments,
-            tool_capability,
-            current_tool_cwd,
-            confinement,
-        ),
+        raw_policy_decision,
         allow_approved_tool_escalation_execution,
     );
     if explicit_command
@@ -105,8 +113,10 @@ where
     }
     if let ToolPolicyDecision::Escalate { audit, .. } = &policy_decision {
         let cap_label = super::tool_policy::capability_label(tool_capability);
-        // A session allowlist does not identify a schema or a package grant.
+        // Neither a session allowlist nor a pre-taint approval may bypass MCP schema checks
+        // or the context-taint egress gate.
         if !super::mcp::inbox::is_call(tool_call)
+            && !is_taint_gated
             && runtime.machine.is_tool_allowed_for_session(
                 &tool_call.name,
                 cap_label,
@@ -139,7 +149,8 @@ where
                 policy_decision = ToolPolicyDecision::Forbidden { reason, audit };
             }
             HookDecision::Allow
-                if !matches!(policy_decision, ToolPolicyDecision::Forbidden { .. }) =>
+                if !is_taint_gated
+                    && !matches!(policy_decision, ToolPolicyDecision::Forbidden { .. }) =>
             {
                 let mut audit = base_audit;
                 audit.action = "allow".to_string();
@@ -150,7 +161,8 @@ where
             }
             HookDecision::Allow => {}
             HookDecision::Escalate(reason)
-                if !allow_approved_tool_escalation_execution
+                if !is_taint_gated
+                    && !allow_approved_tool_escalation_execution
                     && !matches!(policy_decision, ToolPolicyDecision::Forbidden { .. }) =>
             {
                 let mut audit = base_audit;
@@ -260,7 +272,7 @@ where
                 checkpoint_type: TOOL_ESCALATION_CHECKPOINT_TYPE.to_string(),
                 summary,
                 details,
-                options: if super::mcp::inbox::is_call(tool_call) {
+                options: if super::mcp::inbox::is_call(tool_call) || is_taint_gated {
                     vec!["approve".to_string(), "reject".to_string()]
                 } else {
                     vec![
@@ -347,6 +359,7 @@ pub(super) struct AuthoritySnapshot {
     pub(super) reviewer_policy: String,
     pub(super) host_mount_revision: Option<u64>,
     pub(super) posture_authority_revision: Option<u64>,
+    pub(super) context_tainted: bool,
 }
 
 impl AuthoritySnapshot {
@@ -367,6 +380,7 @@ impl AuthoritySnapshot {
                 .authority
                 .as_ref()
                 .map(|authority| authority.posture_authority_revision()),
+            context_tainted: runtime.machine.is_context_tainted(),
         }
     }
 }

@@ -707,6 +707,7 @@ where
         tool_arguments: &tool_arguments,
         tool_timeout_secs: resolved_tool.timeout_secs,
         tool_capability: resolved_tool.capability,
+        current_tool_cwd: resolved_tool.current_cwd.as_deref(),
         tool_audit,
         approval: if allow_approved_unknown_effect_execution
             || allow_approved_tool_escalation_execution

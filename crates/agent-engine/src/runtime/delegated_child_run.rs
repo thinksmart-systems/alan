@@ -386,6 +386,37 @@ fn truncate_text_with_suffix(text: &str, max_chars: usize, suffix: &str) -> Stri
     truncated
 }
 
+/// Resolve whether a completed delegated child became tainted during execution.
+///
+/// Inspects the child's verified durable rollout when available. If no readable rollout
+/// exists and the child held untrusted external mounts, fails closed by reporting taint
+/// for those mounts.
+pub(in crate::runtime) async fn resolve_child_context_taint(
+    rollouts_dir: Option<&std::path::Path>,
+    result: &ChildRuntimeResult,
+    allowed_mounts: &[String],
+) -> crate::agent_machine::ContextTaintState {
+    let rollout_path = match result.rollout_path.clone() {
+        Some(path) => Some(path),
+        None => super::subagent_tool::resolve_child_rollout(rollouts_dir, result).await,
+    };
+    if let Some(path) = rollout_path
+        && let Some(recovered) =
+            crate::agent_machine::context_taint::read_from_rollout_path(&path).await
+    {
+        return recovered;
+    }
+
+    let mut fallback = crate::agent_machine::ContextTaintState::default();
+    for mount in allowed_mounts {
+        if let Some((kind, normalized)) = crate::policy::classify_untrusted_mount_path(mount) {
+            fallback
+                .record_provenance(crate::agent_machine::TaintProvenance::new(kind, normalized));
+        }
+    }
+    fallback
+}
+
 #[cfg(test)]
 #[path = "delegated_child_run_tests.rs"]
 mod tests;

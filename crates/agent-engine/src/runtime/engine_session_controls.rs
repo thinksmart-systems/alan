@@ -8,7 +8,7 @@ use super::{QueuedRuntimeItem, RuntimeSubmissionQueues, best_effort_durability_w
 use crate::policy::TrustPosture;
 
 impl RuntimeSubmissionQueues {
-    /// Handle settled session-level controls (`ResetSession` and `SetTrustPosture`).
+    /// Handle settled session-level controls (`ResetSession`, `ResetContextTaint`, and `SetTrustPosture`).
     ///
     /// Must run before input queue admission so controls work cleanly even while
     /// the queue is paused or a previous turn left a pending interaction.
@@ -91,6 +91,31 @@ impl RuntimeSubmissionQueues {
                     )
                     .await;
                 self.emit_ctl_result(&state.agent_files(), &submission.id, ok, Some(detail))
+                    .await;
+                true
+            }
+            Op::ResetContextTaint => {
+                let files = state.agent_files();
+                let cleared = state
+                    .machine
+                    .reset_context_taint_durable("explicit_human_reset")
+                    .await;
+                for ws in state.environment.async_workstreams().list() {
+                    if ws.state.is_terminal() && ws.context_tainted {
+                        state
+                            .machine
+                            .mark_tainted_async_run_observed(&ws.child_run_id);
+                    }
+                }
+                let message = if cleared {
+                    "Context taint cleared by explicit operator reset."
+                } else {
+                    "Context is already clean (not tainted)."
+                };
+                if let Err(err) = ui_surfaces::warning(&files, message).await {
+                    warn!(error = %err, "Failed to emit context taint reset notice");
+                }
+                self.emit_ctl_result(&files, &submission.id, true, Some(message.to_owned()))
                     .await;
                 true
             }
@@ -192,6 +217,13 @@ impl RuntimeSubmissionQueues {
                 (!state.runtime_config.durability_required, message)
             }
         };
+        for ws in state.environment.async_workstreams().list() {
+            if ws.state.is_terminal() && ws.context_tainted {
+                state
+                    .machine
+                    .mark_tainted_async_run_observed(&ws.child_run_id);
+            }
+        }
 
         if let Err(err) = task_budget::publish_wait(state).await {
             warn!(error = %format!("{err:#}"), "Failed to publish task budget wait after session reset");

@@ -459,6 +459,27 @@ where
                             .set_state_ref(child_run_id, reference.clone());
                         child_result.child_run = runtime.child_run_registry().get(child_run_id);
                     }
+                    let mount_targets: Vec<String> = request
+                        .host_mounts
+                        .iter()
+                        .map(|mount| mount.target.to_string_lossy().into_owned())
+                        .collect();
+                    let child_taint = super::delegated_child_run::resolve_child_context_taint(
+                        runtime.rollouts_dir(),
+                        &child_result,
+                        &mount_targets,
+                    )
+                    .await;
+                    if child_taint.is_tainted() {
+                        let propagated = crate::agent_machine::TaintProvenance::tainted_subagent(
+                            &request.skill_id,
+                            child_taint.provenance(),
+                        );
+                        runtime
+                            .machine
+                            .mark_context_tainted_durable(propagated)
+                            .await;
+                    }
                     (
                         persisted_request,
                         child_result.delegated_result(output_reference),
@@ -708,7 +729,13 @@ fn build_delegated_spawn_spec(
         },
         handles: vec![SpawnHandle::ApprovalScope],
         host_mounts: request.host_mounts.clone(),
-        runtime_overrides: SpawnRuntimeOverrides::default(),
+        runtime_overrides: SpawnRuntimeOverrides {
+            inherited_taint_provenance: runtime
+                .machine
+                .is_context_tainted()
+                .then(|| runtime.machine.context_taint().provenance_summary()),
+            ..SpawnRuntimeOverrides::default()
+        },
         delegated: Some(DelegatedSpawnContext { requirements }),
     })
 }

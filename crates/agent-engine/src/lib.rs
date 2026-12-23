@@ -32,8 +32,8 @@ pub mod tools;
 pub use agent_definition::ResolvedAgentDefinition;
 pub use agent_machine::task_budget::{TaskBudgetBinding, TaskBudgetLimits};
 pub use agent_machine::{
-    ROLLBACK_NON_DURABLE_WARNING, latest_compaction_attempt_from_rollout_items,
-    latest_memory_flush_attempt_from_rollout_items,
+    ContextTaintState, ROLLBACK_NON_DURABLE_WARNING, TaintProvenance, TaintSourceKind,
+    latest_compaction_attempt_from_rollout_items, latest_memory_flush_attempt_from_rollout_items,
 };
 pub use alan_agent_protocol::{
     AGENT_DEFINITION_DESCRIPTOR as AGENT_DEFINITION_FD,
@@ -60,8 +60,8 @@ pub use llm::{
 };
 pub use models::{ModelCatalog, ModelCatalogProvider, ModelInfo};
 pub use policy::{
-    GitPushDelegationScope, PolicyAction, PolicyDecision, PolicyEngine, PolicyRule, TrustPosture,
-    TrustPostureError,
+    GitPushDelegationScope, PolicyAction, PolicyDecision, PolicyEngine, PolicyRule,
+    TaintEgressCategory, TaintGatedAction, TrustPosture, TrustPostureError,
 };
 pub use process_launch::{
     AgentRuntimeStoreBindings, MEMORY_STORE_DESCRIPTOR, ProcessDescriptor, ProcessPackageKind,

@@ -242,6 +242,9 @@ pub struct SpawnRuntimeOverrides {
     /// Constrain the launched child Process to read-only mounts and read-only tools.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
+    /// Inherited context-taint provenance summary when spawned by a tainted parent Process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_taint_provenance: Option<String>,
 }
 
 impl SpawnRuntimeOverrides {
@@ -256,6 +259,7 @@ impl SpawnRuntimeOverrides {
                 .is_none_or(SpawnToolProfileOverride::is_empty)
             && self.allowed_mounts.is_empty()
             && !self.read_only
+            && self.inherited_taint_provenance.is_none()
     }
 }
 
@@ -455,6 +459,7 @@ mod tests {
                     allowed_tools: vec!["read_file".to_string(), "grep".to_string()],
                 }),
                 read_only: false,
+                inherited_taint_provenance: None,
             },
             delegated: Some(DelegatedSpawnContext {
                 requirements: vec![
@@ -586,6 +591,9 @@ mod tests {
             }],
             runtime_overrides: SpawnRuntimeOverrides {
                 read_only: true,
+                inherited_taint_provenance: Some(
+                    "github_mount (/mnt/github/org/repo/issues/1.md)".to_string(),
+                ),
                 ..SpawnRuntimeOverrides::default()
             },
             delegated: None,
@@ -595,6 +603,12 @@ mod tests {
         assert_eq!(encoded["target"]["kind"], "ad_hoc_subagent");
         assert_eq!(encoded["target"]["role"], "researcher");
         assert_eq!(encoded["runtime_overrides"]["read_only"], true);
+        assert_eq!(
+            encoded["runtime_overrides"]["inherited_taint_provenance"],
+            "github_mount (/mnt/github/org/repo/issues/1.md)"
+        );
+        let decoded: SpawnSpec = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(decoded, spec);
         assert!(encoded["runtime_overrides"].get("allowed_mounts").is_none());
         for path in ["/mnt/github", "/mnt/mcp/calendar"] {
             spec.runtime_overrides.allowed_mounts = vec![path.into()];

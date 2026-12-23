@@ -804,7 +804,7 @@ pub(in crate::runtime) async fn finalize_tracked_workstream(
 
 /// Different boots reuse /proc/N. Resolve only the recorder named by this
 /// run's terminal result. Neither mtime nor PID establishes ownership.
-async fn resolve_child_rollout(
+pub(in crate::runtime) async fn resolve_child_rollout(
     rollouts_dir: Option<&Path>,
     result: &ChildRuntimeResult,
 ) -> Option<PathBuf> {

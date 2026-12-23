@@ -7,6 +7,8 @@ mod child_agents;
 mod child_run_termination_tool;
 mod child_runs;
 pub mod compaction;
+#[cfg(test)]
+mod context_taint_tests;
 mod controller;
 pub mod cron_streams;
 mod delegated_child_run;
