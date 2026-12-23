@@ -165,20 +165,26 @@ impl Sandbox {
             #[cfg(target_os = "linux")]
             SandboxBackendKind::Landlock => {
                 use std::os::unix::process::CommandExt;
-                let writable_roots = self.spec.writable_roots.clone();
-                let read_denylist = self.spec.read_denylist.clone();
+                let mut readable_roots = self.spec.readable_roots.clone();
+                readable_roots.extend(self.staged_workspace_roots.iter().cloned());
+                readable_roots.extend(self.package_script_roots.iter().cloned());
+                let mut exempt_roots = self.staged_workspace_roots.clone();
+                exempt_roots.extend(self.package_script_roots.iter().cloned());
+                let plan = super::super::sandbox_backend::plan_landlock_fs(
+                    &readable_roots,
+                    &self.spec.writable_roots,
+                    &self.spec.read_denylist,
+                    &exempt_roots,
+                )
+                .map_err(|err| anyhow!("failed to build Landlock secret-guard plan: {err}"))?;
                 let allow_network = !matches!(network_mode, ConfinedNetworkMode::Deny);
                 let mut command = std::process::Command::new(program);
                 command.args(args);
                 // SAFETY: pre_exec runs in the forked child before exec; it only
-                // applies a Landlock ruleset (no shared-state mutation).
+                // applies the precomputed Landlock ruleset (no shared-state mutation).
                 unsafe {
                     command.pre_exec(move || {
-                        super::super::sandbox_backend::apply_landlock(
-                            &writable_roots,
-                            &read_denylist,
-                            allow_network,
-                        )
+                        super::super::sandbox_backend::apply_landlock_plan(&plan, allow_network)
                     });
                 }
                 tokio::process::Command::from(command)

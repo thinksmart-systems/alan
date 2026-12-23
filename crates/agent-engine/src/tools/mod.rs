@@ -47,8 +47,8 @@ pub use reified_namespace::{
     LinuxReifiedNamespaceRunner, ReifiedExecutionSubstrateMount, ReifiedHostMount,
     ReifiedMountAccess, ReifiedMountDeclaration, ReifiedMountSource, ReifiedNamespaceCommandSpec,
     ReifiedNamespacePlan, ReifiedNamespacePlanError, ReifiedNamespacePlanInput,
-    ReifiedNamespaceRunError, ReifiedNamespaceRunner, ReifiedScratchTmpMount,
-    default_execution_substrate,
+    ReifiedNamespaceRunError, ReifiedNamespaceRunner, ReifiedScratchTmpMount, ReifiedSecretMask,
+    ReifiedSecretMaskKind, default_execution_substrate,
 };
 pub use sandbox::{
     ExecResult, NetworkPosture, OutputProgressCallback, PROTECTED_SUBPATHS, Sandbox,

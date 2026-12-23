@@ -614,19 +614,32 @@ async fn sandbox_list_dir_hides_layer1_and_read_redacts_layer2_secret_files() {
         },
         crate::tools::SandboxBackendKind::HostMountPathGuard,
     );
-    let err = path_guard_sandbox
-        .exec("cat ./.env", home.path())
-        .await
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("secret-redacted"),
-        "expected secret-redacted error, got: {err}"
-    );
+    for blocked_cmd in [
+        "cat .env",
+        "cat ./.env",
+        "cat private.key",
+        "cat < .env",
+        "cat innocent.txt",
+    ] {
+        let err = path_guard_sandbox
+            .exec(blocked_cmd, home.path())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("secret-redacted"),
+            "expected secret-redacted error for `{blocked_cmd}`, got: {err}"
+        );
+    }
     let ok = path_guard_sandbox
         .exec("cat ./.env.example", home.path())
         .await
         .unwrap();
     assert_eq!(ok.stdout, "API_KEY=placeholder\n");
+    let bare_ok = path_guard_sandbox
+        .exec("cat .env.example", home.path())
+        .await
+        .unwrap();
+    assert_eq!(bare_ok.stdout, "API_KEY=placeholder\n");
 
     #[cfg(target_os = "macos")]
     if crate::tools::sandbox_backend::detect_backend() == crate::tools::SandboxBackendKind::Seatbelt
@@ -654,6 +667,124 @@ async fn sandbox_list_dir_hides_layer1_and_read_redacts_layer2_secret_files() {
                 .unwrap();
             assert_ne!(obfuscated.exit_code, 0);
             assert!(obfuscated.stdout.is_empty());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    if crate::tools::sandbox_backend::detect_projection_backend()
+        == crate::tools::SandboxBackendKind::Landlock
+    {
+        let sub = home.path().join("clean_sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("ok.txt"), "sub-ok\n").unwrap();
+
+        let landlock_sandbox = Sandbox::from_spec_with_backend(
+            SandboxSpec {
+                host_mounts: Vec::new(),
+                readable_roots: vec![home.path().to_path_buf()],
+                writable_roots: vec![home.path().to_path_buf()],
+                read_denylist: SandboxSpec::sensitive_read_denylist_for_home(home.path()),
+                network: NetworkPosture::Deny,
+            },
+            crate::tools::SandboxBackendKind::Landlock,
+        );
+        let example = landlock_sandbox
+            .exec("cat .env.example", home.path())
+            .await
+            .unwrap();
+        if example.exit_code == 0 {
+            assert_eq!(example.stdout, "API_KEY=placeholder\n");
+            // Listing stays allowed so Layer 2 files remain visible in readdir.
+            let listing = landlock_sandbox.exec("ls -a", home.path()).await.unwrap();
+            assert_eq!(listing.exit_code, 0);
+            assert!(listing.stdout.lines().any(|line| line == ".env"));
+
+            // Bare, obfuscated, symlinked, redirected, and Layer 1 reads fail at the kernel boundary.
+            for cmd in [
+                "cat .env",
+                "cat ./$(printf '.env')",
+                "cat private.key",
+                "cat innocent.txt",
+                "cat < .env",
+                "cat .cargo/credentials.toml",
+                "cat .cargo/credentials.bak",
+                "cat .ssh/id_ed25519",
+                "mv .env clean_sub/leaked.txt && cat clean_sub/leaked.txt",
+                "ln .env clean_sub/hardlinked.txt && cat clean_sub/hardlinked.txt",
+            ] {
+                let res = landlock_sandbox.exec(cmd, home.path()).await.unwrap();
+                assert_ne!(res.exit_code, 0, "expected Landlock denial for `{cmd}`");
+                assert!(
+                    res.stdout.is_empty(),
+                    "unexpected stdout leak for `{cmd}`: {:?}",
+                    res.stdout
+                );
+            }
+
+            // Safe files under .cargo and clean subdirectories remain readable/writable.
+            let cargo_cfg = landlock_sandbox
+                .exec("cat .cargo/config.toml", home.path())
+                .await
+                .unwrap();
+            assert_eq!(cargo_cfg.exit_code, 0);
+            assert_eq!(cargo_cfg.stdout, "ok = true\n");
+            let sub_write = landlock_sandbox
+                .exec(
+                    "echo hi > clean_sub/new.txt && cat clean_sub/new.txt",
+                    home.path(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(sub_write.exit_code, 0);
+            assert_eq!(sub_write.stdout, "hi\n");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    if crate::tools::sandbox_backend::detect_backend()
+        == crate::tools::SandboxBackendKind::LinuxReifiedNamespace
+    {
+        let reified_sandbox = Sandbox::from_spec_with_backend(
+            SandboxSpec {
+                host_mounts: vec![crate::tools::SandboxHostMount {
+                    namespace_path: home.path().to_path_buf(),
+                    host_path: home.path().to_path_buf(),
+                    access: crate::tools::ReifiedMountAccess::ReadWrite,
+                }],
+                readable_roots: vec![home.path().to_path_buf()],
+                writable_roots: vec![home.path().to_path_buf()],
+                read_denylist: SandboxSpec::sensitive_read_denylist_for_home(home.path()),
+                network: NetworkPosture::Deny,
+            },
+            crate::tools::SandboxBackendKind::LinuxReifiedNamespace,
+        );
+        let example = reified_sandbox
+            .exec("cat .env.example", home.path())
+            .await
+            .unwrap();
+        assert_eq!(example.exit_code, 0);
+        assert_eq!(example.stdout, "API_KEY=placeholder\n");
+        let listing = reified_sandbox.exec("ls -a", home.path()).await.unwrap();
+        assert_eq!(listing.exit_code, 0);
+        assert!(listing.stdout.lines().any(|line| line == ".env"));
+        for cmd in [
+            "cat .env",
+            "cat ./$(printf '.env')",
+            "cat private.key",
+            "cat innocent.txt",
+            "cat .cargo/credentials.toml",
+            "cat .ssh/id_ed25519",
+        ] {
+            let res = reified_sandbox.exec(cmd, home.path()).await.unwrap();
+            assert_ne!(
+                res.exit_code, 0,
+                "expected LinuxReifiedNamespace denial for `{cmd}`"
+            );
+            assert!(
+                res.stdout.is_empty(),
+                "unexpected stdout leak for `{cmd}`: {:?}",
+                res.stdout
+            );
         }
     }
 }

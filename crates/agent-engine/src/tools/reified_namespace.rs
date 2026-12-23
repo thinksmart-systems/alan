@@ -50,7 +50,7 @@ pub use plan::{
     DEFAULT_PRIMARY_MOUNT_NAMESPACE_PATH, DEFAULT_SCRATCH_TMP_NAMESPACE_PATH,
     ReifiedExecutionSubstrateMount, ReifiedHostMount, ReifiedMountAccess, ReifiedMountDeclaration,
     ReifiedMountSource, ReifiedNamespacePlan, ReifiedNamespacePlanError, ReifiedNamespacePlanInput,
-    ReifiedScratchTmpMount, default_execution_substrate,
+    ReifiedScratchTmpMount, ReifiedSecretMask, ReifiedSecretMaskKind, default_execution_substrate,
 };
 #[cfg(target_os = "linux")]
 use plan::{contains_parent_component, paths_overlap};
@@ -585,6 +585,7 @@ struct ReifiedRunnerTemp {
     parent: PathBuf,
     root: PathBuf,
     setup_marker: PathBuf,
+    secret_mask_file: PathBuf,
 }
 
 #[cfg(target_os = "linux")]
@@ -607,8 +608,15 @@ impl ReifiedRunnerTemp {
                 match std::fs::create_dir_all(&root) {
                     Ok(()) => {
                         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))?;
+                        let secret_mask_file = parent.join("secret-redacted");
+                        std::fs::File::create(&secret_mask_file)?;
+                        std::fs::set_permissions(
+                            &secret_mask_file,
+                            std::fs::Permissions::from_mode(0o000),
+                        )?;
                         return Ok(Self {
                             setup_marker: parent.join("setup-ok"),
+                            secret_mask_file,
                             parent,
                             root,
                         });
@@ -630,6 +638,10 @@ impl ReifiedRunnerTemp {
 #[cfg(target_os = "linux")]
 impl Drop for ReifiedRunnerTemp {
     fn drop(&mut self) {
+        let _ = std::fs::set_permissions(
+            &self.secret_mask_file,
+            std::fs::Permissions::from_mode(0o600),
+        );
         let _ = std::fs::remove_dir_all(&self.parent);
     }
 }
@@ -745,6 +757,13 @@ fn build_linux_reified_namespace_command_with_helpers(
         args.push(mount.namespace_path.display().to_string());
         args.push(mount.host_path.display().to_string());
         args.push(mount.access.as_str().to_string());
+    }
+
+    args.push(temp_root.secret_mask_file.display().to_string());
+    args.push(plan.secret_masks.len().to_string());
+    for mask in &plan.secret_masks {
+        args.push(mask.kind.as_str().to_string());
+        args.push(mask.path.display().to_string());
     }
 
     let execution_substrate = existing_execution_substrate(plan);

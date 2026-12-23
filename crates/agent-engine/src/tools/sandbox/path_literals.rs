@@ -603,6 +603,7 @@ fn short_option_attached_path_subtoken_range(token: &str) -> Option<Range<usize>
         if candidate.starts_with('~')
             || looks_like_path_token(candidate)
             || looks_like_bare_protected_subpath_token(candidate)
+            || super::SandboxSpec::is_layer2_secret_filename(candidate)
         {
             Some((index + 1)..token.len())
         } else {

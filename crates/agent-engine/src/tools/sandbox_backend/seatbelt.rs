@@ -237,7 +237,7 @@ fn sbpl_quote(path: &str) -> String {
     format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-fn is_cargo_credentials_deny_path(path: &Path) -> bool {
+pub(super) fn is_cargo_credentials_deny_path(path: &Path) -> bool {
     let mut parts = path
         .components()
         .rev()

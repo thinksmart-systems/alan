@@ -74,18 +74,17 @@ impl Sandbox {
             }
         }
 
-        let mut expects_redirection_target = false;
+        let mut redirection_operator: Option<&str> = None;
         for token in &tokens {
             let role = token_path_role(trimmed, token);
             let token = &token.decoded;
-            if expects_redirection_target {
-                self.validate_redirection_target(token, cwd)?;
-                expects_redirection_target = false;
+            if let Some(operator) = redirection_operator.take() {
+                self.validate_redirection_target(token, cwd, operator)?;
                 continue;
             }
 
             if is_file_redirection_operator(token) {
-                expects_redirection_target = true;
+                redirection_operator = Some(token.as_str());
                 continue;
             }
 
@@ -336,18 +335,28 @@ impl Sandbox {
             } else {
                 self.ensure_path_not_multiply_linked(&validation_path, "process path reference")?;
             }
-            if !matches!(
-                self.active_backend(),
-                super::super::sandbox_backend::SandboxBackendKind::Seatbelt
-            ) {
+            if !self.active_backend().is_os_enforced() {
                 self.ensure_path_not_layer2_secret(&validation_path, "process path reference")?;
+            }
+        } else if !self.active_backend().is_os_enforced() {
+            let candidate = cwd.join(token);
+            if super::SandboxSpec::is_layer2_secret_filename(token)
+                || std::fs::symlink_metadata(&candidate).is_ok()
+            {
+                self.ensure_path_not_read_denied(&candidate, "process path reference")?;
+                self.ensure_path_not_layer2_secret(&candidate, "process path reference")?;
             }
         }
 
         Ok(())
     }
 
-    pub(super) fn validate_redirection_target(&self, token: &str, cwd: &Path) -> Result<()> {
+    pub(super) fn validate_redirection_target(
+        &self,
+        token: &str,
+        cwd: &Path,
+        operator: &str,
+    ) -> Result<()> {
         if token.is_empty() {
             return Err(anyhow!("Command ends with an incomplete redirection"));
         }
@@ -376,6 +385,12 @@ impl Sandbox {
         }
         self.ensure_path_not_protected(&validation_path, "process path reference")?;
         self.ensure_path_not_multiply_linked(&validation_path, "process path reference")?;
+        if matches!(operator, "<" | "<>") {
+            self.ensure_path_not_read_denied(&validation_path, "process path reference")?;
+            if !self.active_backend().is_os_enforced() {
+                self.ensure_path_not_layer2_secret(&validation_path, "process path reference")?;
+            }
+        }
         Ok(())
     }
 
@@ -476,10 +491,7 @@ impl Sandbox {
         if read_only_command {
             self.ensure_path_not_read_denied(literal_path, "process path reference")?;
         }
-        if !matches!(
-            self.active_backend(),
-            super::super::sandbox_backend::SandboxBackendKind::Seatbelt
-        ) {
+        if !self.active_backend().is_os_enforced() {
             self.ensure_path_not_layer2_secret(literal_path, "process path reference")?;
         }
         Ok(())

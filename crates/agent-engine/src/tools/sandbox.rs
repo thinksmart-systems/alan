@@ -600,7 +600,7 @@ impl Sandbox {
         timeout: Option<Duration>,
         allow_network: bool,
     ) -> Result<ExecResult> {
-        let input = self.reified_namespace_input_for_command(cmd, cwd, allow_network);
+        let input = self.reified_namespace_input_for_command(cmd, cwd, allow_network)?;
         #[cfg(target_os = "linux")]
         let input = super::reified_namespace::configure_linux_command_environment(
             input,
@@ -624,7 +624,7 @@ impl Sandbox {
         cmd: &str,
         cwd: &Path,
         allow_network: bool,
-    ) -> super::reified_namespace::ReifiedNamespacePlanInput {
+    ) -> Result<super::reified_namespace::ReifiedNamespacePlanInput> {
         let cwd = if cwd.is_absolute() {
             cwd.to_path_buf()
         } else {
@@ -635,7 +635,22 @@ impl Sandbox {
         } else {
             NetworkPosture::Deny
         };
-        super::reified_namespace::ReifiedNamespacePlanInput::new(
+        let host_roots = self
+            .spec
+            .host_mounts
+            .iter()
+            .map(|grant| grant.host_path.clone())
+            .collect::<Vec<_>>();
+        let mut exempt_roots = self.staged_workspace_roots.clone();
+        exempt_roots.extend(self.package_script_roots.iter().cloned());
+        let secret_masks = super::sandbox_backend::collect_reified_secret_masks(
+            &host_roots,
+            &self.spec.read_denylist,
+            &self.spec.writable_roots,
+            &exempt_roots,
+        )
+        .map_err(|err| anyhow!("failed to build reified secret-guard masks: {err}"))?;
+        Ok(super::reified_namespace::ReifiedNamespacePlanInput::new(
             self.reified_mount_declarations(),
             cwd,
             vec![
@@ -647,6 +662,7 @@ impl Sandbox {
             network,
         )
         .with_package_script_roots(self.package_script_roots.clone())
+        .with_secret_masks(secret_masks))
     }
 
     fn reified_mount_declarations(&self) -> Vec<super::reified_namespace::ReifiedMountDeclaration> {
