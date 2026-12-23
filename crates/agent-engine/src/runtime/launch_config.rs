@@ -433,13 +433,20 @@ impl AgentProcessConfig {
             .unwrap_or(crate::policy::TrustPosture::Governed);
         child.project_startup_context = None;
         child.ephemeral_context = false;
-        let mut inherited_taint = self.initial_context_taint.clone().unwrap_or_default();
-        if let Some(summary) = spec.runtime_overrides.inherited_taint_provenance.as_deref() {
-            inherited_taint.record_provenance(
-                crate::agent_machine::TaintProvenance::inherited_from_parent(summary),
-            );
-        }
-        child.initial_context_taint = inherited_taint.is_tainted().then_some(inherited_taint);
+        // Derive inherited taint strictly from the live parent's spawn override, never
+        // from this config's startup `initial_context_taint` snapshot (which becomes
+        // stale once the parent clears taint via `/new` or `ResetContextTaint`).
+        child.initial_context_taint = spec
+            .runtime_overrides
+            .inherited_taint_provenance
+            .as_deref()
+            .map(|summary| {
+                let mut inherited_taint = crate::agent_machine::ContextTaintState::default();
+                inherited_taint.record_provenance(
+                    crate::agent_machine::TaintProvenance::inherited_from_parent(summary),
+                );
+                inherited_taint
+            });
         child
     }
 
