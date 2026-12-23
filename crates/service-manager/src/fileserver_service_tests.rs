@@ -80,8 +80,26 @@ fn runtime_env_and_seatbelt_rules_validate_boundaries() {
     std::fs::create_dir(&rw_dir).unwrap();
     let ro = host_mount("/ro", d.path(), ReifiedMountAccess::ReadOnly);
     let rw = host_mount("/rw", &rw_dir, ReifiedMountAccess::ReadWrite);
-    let rules = seatbelt_read_only_rules(&SandboxSpec::from_host_mounts(&[ro, rw]));
-    assert!(rules.contains("deny file-write*") && rules.contains("require-not (subpath"));
+    if alan_agent_engine::tools::detect_backend()
+        == alan_agent_engine::tools::SandboxBackendKind::Seatbelt
+    {
+        let cmd = Sandbox::from_spec(SandboxSpec::from_host_mounts(&[ro, rw]))
+            .build_confined_unix_socket_program_command(Path::new("/bin/true"), &[], d.path())
+            .unwrap();
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let profile = args
+            .iter()
+            .skip_while(|arg| arg.as_str() != "-p")
+            .nth(1)
+            .expect("seatbelt -p profile argument");
+        assert!(profile.contains("deny file-write*") && profile.contains("require-not (subpath"));
+        assert!(profile.contains("(allow network-bind (local unix))"));
+        assert!(profile.contains("(deny file-read-data"));
+    }
 }
 
 #[tokio::test]

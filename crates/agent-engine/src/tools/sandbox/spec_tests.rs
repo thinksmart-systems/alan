@@ -674,6 +674,31 @@ async fn sandbox_list_dir_hides_layer1_and_read_redacts_layer2_secret_files() {
                 .unwrap();
             assert_ne!(obfuscated.exit_code, 0);
             assert!(obfuscated.stdout.is_empty());
+            // Unix-socket fileserver profile shares the same Seatbelt Layer 2 enforcement.
+            let unix_secret = seatbelt_sandbox
+                .build_confined_unix_socket_program_command(
+                    Path::new("/bin/cat"),
+                    &[".env".to_string()],
+                    home.path(),
+                )
+                .unwrap()
+                .output()
+                .await
+                .unwrap();
+            assert!(!unix_secret.status.success());
+            assert!(unix_secret.stdout.is_empty());
+            let unix_example = seatbelt_sandbox
+                .build_confined_unix_socket_program_command(
+                    Path::new("/bin/cat"),
+                    &[".env.example".to_string()],
+                    home.path(),
+                )
+                .unwrap()
+                .output()
+                .await
+                .unwrap();
+            assert!(unix_example.status.success());
+            assert_eq!(unix_example.stdout, b"API_KEY=placeholder\n");
         }
     }
 

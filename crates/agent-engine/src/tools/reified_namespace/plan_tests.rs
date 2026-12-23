@@ -682,3 +682,62 @@ fn read_only_native_grants_can_share_the_same_execution_substrate() {
         );
     }
 }
+
+#[test]
+fn secret_masks_expand_across_overlapping_same_access_mounts() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(temp.path()).unwrap();
+    let repo = home.join("repo");
+    let ssh = home.join(".ssh");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&ssh).unwrap();
+    let env_file = repo.join(".env");
+    let ssh_key = ssh.join("id_ed25519");
+    std::fs::write(&env_file, "SECRET=1\n").unwrap();
+    std::fs::write(&ssh_key, "KEY\n").unwrap();
+
+    let input = ReifiedNamespacePlanInput::new(
+        vec![
+            ReifiedMountDeclaration::host("/mnt/home", &home, ReifiedMountAccess::ReadOnly),
+            ReifiedMountDeclaration::host("/mnt/repo", &repo, ReifiedMountAccess::ReadOnly),
+        ],
+        &repo,
+        shell_argv(),
+        NetworkPosture::Deny,
+    )
+    .with_secret_masks(vec![
+        ReifiedSecretMask {
+            path: env_file,
+            kind: ReifiedSecretMaskKind::File,
+        },
+        ReifiedSecretMask {
+            path: ssh,
+            kind: ReifiedSecretMaskKind::Directory,
+        },
+        ReifiedSecretMask {
+            path: ssh_key,
+            kind: ReifiedSecretMaskKind::File,
+        },
+    ]);
+
+    let plan = ReifiedNamespacePlan::derive(input).unwrap();
+    assert!(plan.secret_masks.contains(&ReifiedSecretMask {
+        path: PathBuf::from("/mnt/home/repo/.env"),
+        kind: ReifiedSecretMaskKind::File,
+    }));
+    assert!(plan.secret_masks.contains(&ReifiedSecretMask {
+        path: PathBuf::from("/mnt/repo/.env"),
+        kind: ReifiedSecretMaskKind::File,
+    }));
+    assert!(plan.secret_masks.contains(&ReifiedSecretMask {
+        path: PathBuf::from("/mnt/home/.ssh"),
+        kind: ReifiedSecretMaskKind::Directory,
+    }));
+    // Nested file under masked directory is pruned.
+    assert!(
+        !plan
+            .secret_masks
+            .iter()
+            .any(|mask| mask.path == Path::new("/mnt/home/.ssh/id_ed25519"))
+    );
+}

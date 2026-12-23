@@ -299,18 +299,46 @@ impl ReifiedNamespacePlan {
                 translate_host_path_with_mounts(&declared_host_mounts, &canonical)
             })
             .collect();
-        let mut secret_masks = Vec::with_capacity(input.secret_masks.len());
+        let mut raw_secret_masks = Vec::with_capacity(input.secret_masks.len());
         for mask in input.secret_masks {
             validate_absolute_path(&mask.path, "secret mask")?;
             let canonical = canonicalize_existing_host_path(&mask.path);
-            if let Some(namespace_path) =
-                translate_host_path_with_mounts(&declared_host_mounts, &canonical)
+            for namespace_path in
+                translate_all_host_paths_with_mounts(&declared_host_mounts, &canonical)
             {
-                secret_masks.push(ReifiedSecretMask {
+                raw_secret_masks.push(ReifiedSecretMask {
                     path: namespace_path,
                     kind: mask.kind,
                 });
             }
+        }
+        raw_secret_masks.sort_by(|a, b| {
+            let kind_rank = |kind| match kind {
+                ReifiedSecretMaskKind::Directory => 0u8,
+                ReifiedSecretMaskKind::File => 1u8,
+            };
+            a.path
+                .components()
+                .count()
+                .cmp(&b.path.components().count())
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| kind_rank(a.kind).cmp(&kind_rank(b.kind)))
+        });
+        let mut masked_dirs = std::collections::BTreeSet::new();
+        let mut seen_masks = std::collections::BTreeSet::new();
+        let mut secret_masks = Vec::with_capacity(raw_secret_masks.len());
+        for mask in raw_secret_masks {
+            if masked_dirs
+                .iter()
+                .any(|dir: &PathBuf| mask.path.starts_with(dir))
+                || !seen_masks.insert(mask.path.clone())
+            {
+                continue;
+            }
+            if mask.kind == ReifiedSecretMaskKind::Directory {
+                masked_dirs.insert(mask.path.clone());
+            }
+            secret_masks.push(mask);
         }
 
         Ok(Self {
@@ -548,6 +576,26 @@ pub enum ReifiedNamespacePlanError {
     },
     #[error("cwd is outside the reified host mount view: {cwd:?}")]
     CwdOutsideView { cwd: PathBuf },
+}
+
+fn translate_all_host_paths_with_mounts(
+    mounts: &[ReifiedHostMount],
+    host_path: &Path,
+) -> Vec<PathBuf> {
+    if !host_path.is_absolute() || contains_parent_component(host_path) {
+        return Vec::new();
+    }
+    mounts
+        .iter()
+        .filter_map(|mount| {
+            let suffix = host_path.strip_prefix(&mount.host_path).ok()?;
+            if suffix.as_os_str().is_empty() {
+                Some(mount.namespace_path.clone())
+            } else {
+                Some(mount.namespace_path.join(suffix))
+            }
+        })
+        .collect()
 }
 
 pub(super) fn translate_host_path_with_mounts(

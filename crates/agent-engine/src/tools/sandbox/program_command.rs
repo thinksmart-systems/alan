@@ -11,6 +11,7 @@ pub(super) enum ConfinedNetworkMode {
     Deny,
     AllowAll,
     LoopbackProxyPort(u16),
+    LocalUnixOnly,
 }
 
 impl Sandbox {
@@ -52,6 +53,24 @@ impl Sandbox {
             &os_args,
             cwd,
             ConfinedNetworkMode::LoopbackProxyPort(proxy_port),
+            self.active_backend(),
+        )
+    }
+
+    /// Build a confined command with network denied except local AF_UNIX sockets
+    /// (used for local Unix-socket File-Server Services under macOS Seatbelt).
+    pub fn build_confined_unix_socket_program_command(
+        &self,
+        program: &Path,
+        args: &[String],
+        cwd: &Path,
+    ) -> Result<tokio::process::Command> {
+        let os_args = args.iter().map(OsString::from).collect::<Vec<_>>();
+        self.build_confined_argv_with_network(
+            program,
+            &os_args,
+            cwd,
+            ConfinedNetworkMode::LocalUnixOnly,
             self.active_backend(),
         )
     }
@@ -125,6 +144,19 @@ impl Sandbox {
                             proxy_port,
                         )
                     }
+                    ConfinedNetworkMode::LocalUnixOnly => {
+                        // Seatbelt `(deny network*)` rejects AF_UNIX bind/connect unless `(local unix)` is granted.
+                        super::super::sandbox_backend::seatbelt_profile(
+                            &self.spec.writable_roots,
+                            &self.spec.read_denylist,
+                            false,
+                        )
+                        .replacen(
+                            "(deny network*)\n",
+                            "(deny network*)\n(allow network-bind (local unix))\n(allow network-inbound (local unix))\n(allow network-outbound (local unix))\n",
+                            1,
+                        )
+                    }
                 };
                 profile.push_str(
                     &super::super::sandbox_backend::seatbelt_staged_workspace_read_allows(
@@ -183,7 +215,10 @@ impl Sandbox {
                     &exempt_roots,
                 )
                 .map_err(|err| anyhow!("failed to build Landlock secret-guard plan: {err}"))?;
-                let allow_network = !matches!(network_mode, ConfinedNetworkMode::Deny);
+                let allow_network = !matches!(
+                    network_mode,
+                    ConfinedNetworkMode::Deny | ConfinedNetworkMode::LocalUnixOnly
+                );
                 let mut command = std::process::Command::new(program);
                 command.args(args);
                 // SAFETY: pre_exec runs in the forked child before exec; it only
