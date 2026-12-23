@@ -91,18 +91,34 @@ fn seatbelt_profile_with_network_rule(
         .collect::<Vec<_>>()
         .join("\n");
     let read_denylist = read_denylist_excluding_writable_roots(read_denylist, writable_roots);
-    let read_denies = read_denylist
-        .iter()
-        .flat_map(|path| read_deny_target_strings(path))
-        .collect::<Vec<_>>();
-    let mut emitted_read_denies = std::collections::BTreeSet::new();
-    let read_denies = read_denies
+    // Preserve wildcard metadata from each original deny entry before canonicalizing
+    // symlinks (e.g. `~/.cargo -> ~/dotfiles/cargo_home`) so `.cargo/credentials*`
+    // still emits a regex rule on the resolved target path.
+    let mut emitted_read_denies = std::collections::BTreeMap::<String, bool>::new();
+    let mut ordered_read_denies = Vec::new();
+    for path in &read_denylist {
+        let wildcard = is_cargo_credentials_deny_path(path);
+        for target in read_deny_target_strings(path) {
+            let entry_wildcard = wildcard || is_cargo_credentials_deny_path(Path::new(&target));
+            match emitted_read_denies.entry(target.clone()) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(entry_wildcard);
+                    ordered_read_denies.push(target);
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    if entry_wildcard {
+                        *slot.get_mut() = true;
+                    }
+                }
+            }
+        }
+    }
+    let read_denies = ordered_read_denies
         .into_iter()
-        .filter(|target| emitted_read_denies.insert(target.clone()))
         .map(|target| {
             let quoted = sbpl_quote(&target);
             let mut rule = format!("(deny file-read* (literal {quoted}) (subpath {quoted}))\n");
-            if is_cargo_credentials_deny_path(Path::new(&target)) {
+            if emitted_read_denies.get(&target).copied().unwrap_or(false) {
                 let regex = sbpl_regex_prefix(&target);
                 rule.push_str(&format!("(deny file-read* (regex {regex}))\n"));
             }

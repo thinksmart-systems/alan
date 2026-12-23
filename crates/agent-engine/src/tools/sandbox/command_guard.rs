@@ -150,12 +150,15 @@ impl Sandbox {
             self.primary_host_root().join(path)
         });
         for deny_path in &self.spec.read_denylist {
+            let wildcard = super::is_cargo_credentials_deny_path(deny_path);
             let deny_variants = super::comparable_path_variants(deny_path);
             let matched = deny_variants.iter().any(|deny| {
-                super::path_matches_read_deny_entry(&resolved_path, deny)
-                    || super::path_matches_read_deny_entry(&lexical_path, deny)
+                super::path_matches_read_deny_entry(&resolved_path, deny, wildcard)
+                    || super::path_matches_read_deny_entry(&lexical_path, deny, wildcard)
             });
-            if matched && !self.staged_workspace_exempts_ancestor(&resolved_path, &deny_variants) {
+            if matched
+                && !self.staged_workspace_exempts_ancestor(&resolved_path, &deny_variants, wildcard)
+            {
                 return Err(anyhow!(
                     "Sandbox backend {} blocks {} under sensitive read-deny path: {}",
                     self.backend_name(),
@@ -171,6 +174,7 @@ impl Sandbox {
         &self,
         resolved_path: &Path,
         deny_variants: &[PathBuf],
+        wildcard: bool,
     ) -> bool {
         self.staged_workspace_roots
             .iter()
@@ -179,11 +183,11 @@ impl Sandbox {
                 let ws_variants = super::comparable_path_variants(workspace_root);
                 let path_in_ws = ws_variants
                     .iter()
-                    .any(|ws| super::path_matches_read_deny_entry(resolved_path, ws));
+                    .any(|ws| super::path_matches_read_deny_entry(resolved_path, ws, false));
                 let deny_is_ancestor = ws_variants.iter().any(|ws| {
                     deny_variants
                         .iter()
-                        .any(|deny| super::path_matches_read_deny_entry(ws, deny))
+                        .any(|deny| super::path_matches_read_deny_entry(ws, deny, wildcard))
                 });
                 path_in_ws && deny_is_ancestor
             })

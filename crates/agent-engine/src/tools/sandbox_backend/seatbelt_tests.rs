@@ -306,4 +306,48 @@ fn seatbelt_enforces_layer1_library_and_cargo_credentials_on_macos() {
         );
         assert!(out.stdout.is_empty());
     }
+
+    // Symlinked `~/.cargo -> ~/dotfiles/cargo_home` must preserve the `.cargo/credentials*`
+    // wildcard regex on the canonical target path too.
+    let sym_home = tempfile::tempdir().unwrap();
+    let canonical_sym_home = std::fs::canonicalize(sym_home.path()).unwrap();
+    let real_cargo_dir = canonical_sym_home.join("dotfiles/cargo_home");
+    std::fs::create_dir_all(&real_cargo_dir).unwrap();
+    std::fs::write(real_cargo_dir.join("credentials.bak"), "SYMLINK_CARGO_BAK").unwrap();
+    std::fs::write(real_cargo_dir.join("config.toml"), "SYMLINK_CFG_OK").unwrap();
+    std::os::unix::fs::symlink(&real_cargo_dir, canonical_sym_home.join(".cargo")).unwrap();
+
+    let sym_denylist = SandboxSpec::sensitive_read_denylist_for_home(sym_home.path());
+    let sym_profile = seatbelt_profile(
+        std::slice::from_ref(&canonical_sym_home),
+        &sym_denylist,
+        false,
+    );
+    let sym_blocked = std::process::Command::new("/usr/bin/sandbox-exec")
+        .args([
+            "-p",
+            &sym_profile,
+            "/bin/sh",
+            "-c",
+            &format!("cat '{}'", real_cargo_dir.join("credentials.bak").display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !sym_blocked.status.success(),
+        "Seatbelt must block credentials.bak through symlinked .cargo directory"
+    );
+    assert!(sym_blocked.stdout.is_empty());
+    let sym_allowed = std::process::Command::new("/usr/bin/sandbox-exec")
+        .args([
+            "-p",
+            &sym_profile,
+            "/bin/sh",
+            "-c",
+            &format!("cat '{}'", real_cargo_dir.join("config.toml").display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(sym_allowed.status.success());
+    assert_eq!(sym_allowed.stdout, b"SYMLINK_CFG_OK");
 }

@@ -810,7 +810,24 @@ pub(super) fn comparable_path_variants(path: &Path) -> Vec<PathBuf> {
     variants
 }
 
-pub(super) fn path_matches_read_deny_entry(candidate: &Path, deny: &Path) -> bool {
+pub(super) fn is_cargo_credentials_deny_path(deny: &Path) -> bool {
+    let deny_parts: Vec<&str> = deny
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(part) => part.to_str(),
+            _ => None,
+        })
+        .collect();
+    deny_parts.len() >= 2
+        && component_matches(".cargo", deny_parts[deny_parts.len() - 2])
+        && component_matches("credentials", deny_parts[deny_parts.len() - 1])
+}
+
+pub(super) fn path_matches_read_deny_entry(
+    candidate: &Path,
+    deny: &Path,
+    wildcard_tail: bool,
+) -> bool {
     let candidate_parts: Vec<&str> = candidate
         .components()
         .filter_map(|c| match c {
@@ -831,9 +848,10 @@ pub(super) fn path_matches_read_deny_entry(candidate: &Path, deny: &Path) -> boo
     {
         return false;
     }
-    let cargo_credentials_wildcard = deny_parts.len() >= 2
-        && component_matches(".cargo", deny_parts[deny_parts.len() - 2])
-        && component_matches("credentials", deny_parts[deny_parts.len() - 1]);
+    let cargo_credentials_wildcard = wildcard_tail
+        || (deny_parts.len() >= 2
+            && component_matches(".cargo", deny_parts[deny_parts.len() - 2])
+            && component_matches("credentials", deny_parts[deny_parts.len() - 1]));
     deny_parts.iter().enumerate().all(|(idx, expected)| {
         let actual = candidate_parts[idx];
         if cargo_credentials_wildcard && idx + 1 == deny_parts.len() {
@@ -871,11 +889,12 @@ fn component_starts_with(prefix: &str, actual: &str) -> bool {
 pub(super) fn path_matches_read_denylist(path: &Path, read_denylist: &[PathBuf]) -> bool {
     let path_variants = comparable_path_variants(path);
     read_denylist.iter().any(|deny_path| {
+        let wildcard = is_cargo_credentials_deny_path(deny_path);
         let deny_variants = comparable_path_variants(deny_path);
         path_variants.iter().any(|candidate| {
             deny_variants
                 .iter()
-                .any(|deny| path_matches_read_deny_entry(candidate, deny))
+                .any(|deny| path_matches_read_deny_entry(candidate, deny, wildcard))
         })
     })
 }

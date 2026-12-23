@@ -31,10 +31,12 @@ pub(super) fn ensure_host_path_not_layer1_excluded(
     for deny_path in denylist {
         let deny_lexical = lexically_normalize(deny_path);
         let deny_canonical = resolve_with_existing_parents(&deny_lexical);
-        let excluded = path_matches_layer1_deny_entry(&canonical, &deny_canonical)
-            || path_matches_layer1_deny_entry(&canonical, &deny_lexical)
-            || path_matches_layer1_deny_entry(&lexical, &deny_canonical)
-            || path_matches_layer1_deny_entry(&lexical, &deny_lexical);
+        let wildcard = is_cargo_credentials_deny_path(&deny_lexical)
+            || is_cargo_credentials_deny_path(&deny_canonical);
+        let excluded = path_matches_layer1_deny_entry(&canonical, &deny_canonical, wildcard)
+            || path_matches_layer1_deny_entry(&canonical, &deny_lexical, wildcard)
+            || path_matches_layer1_deny_entry(&lexical, &deny_canonical, wildcard)
+            || path_matches_layer1_deny_entry(&lexical, &deny_lexical, wildcard);
         ensure!(
             !excluded,
             "host path falls under Layer 1 Secret Guard structural exclusion and cannot be mounted"
@@ -98,7 +100,9 @@ pub(crate) fn native_export_workspace(
         .filter(|deny| {
             let deny_norm = lexically_normalize(deny);
             let deny_canon = resolve_with_existing_parents(&deny_norm);
-            !path_matches_layer1_deny_entry(&canonical, &deny_canon)
+            let wildcard = is_cargo_credentials_deny_path(&deny_norm)
+                || is_cargo_credentials_deny_path(&deny_canon);
+            !path_matches_layer1_deny_entry(&canonical, &deny_canon, wildcard)
         })
         .collect();
     native_export_with_denylist(namespace_path, host_path, access, None, &denylist, true)
@@ -206,7 +210,20 @@ fn component_starts_with(prefix: &str, actual: &str) -> bool {
     }
 }
 
-fn path_matches_layer1_deny_entry(path: &Path, deny: &Path) -> bool {
+fn is_cargo_credentials_deny_path(deny: &Path) -> bool {
+    let deny_parts: Vec<&str> = deny
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(part) => part.to_str(),
+            _ => None,
+        })
+        .collect();
+    deny_parts.len() >= 2
+        && component_matches(".cargo", deny_parts[deny_parts.len() - 2])
+        && component_matches("credentials", deny_parts[deny_parts.len() - 1])
+}
+
+fn path_matches_layer1_deny_entry(path: &Path, deny: &Path, wildcard_tail: bool) -> bool {
     let path_parts: Vec<&str> = path
         .components()
         .filter_map(|c| match c {
@@ -227,9 +244,10 @@ fn path_matches_layer1_deny_entry(path: &Path, deny: &Path) -> bool {
     {
         return false;
     }
-    let cargo_credentials_wildcard = deny_parts.len() >= 2
-        && component_matches(".cargo", deny_parts[deny_parts.len() - 2])
-        && component_matches("credentials", deny_parts[deny_parts.len() - 1]);
+    let cargo_credentials_wildcard = wildcard_tail
+        || (deny_parts.len() >= 2
+            && component_matches(".cargo", deny_parts[deny_parts.len() - 2])
+            && component_matches("credentials", deny_parts[deny_parts.len() - 1]));
     deny_parts.iter().enumerate().all(|(idx, expected)| {
         let actual = path_parts[idx];
         if cargo_credentials_wildcard && idx + 1 == deny_parts.len() {
