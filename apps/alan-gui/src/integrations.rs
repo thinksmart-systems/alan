@@ -41,6 +41,7 @@ const REPO_RPC_CLIENT_LINK: &str = "../../../scripts/external-control/alan_rpc_c
 const INSTALLED_RPC_CLIENT_LINK: &str = "./scripts/alan_rpc_client.py";
 
 const CODEX_CONFIG_REL_PATH: &str = ".codex/config.toml";
+const CLI_LINK_REL_PATH: &str = ".local/bin/alan";
 const ANTIGRAVITY_CONFIG_REL_PATHS: [&str; 2] = [
     ".gemini/config/mcp_config.json",
     ".gemini/antigravity/mcp_config.json",
@@ -70,6 +71,37 @@ pub(crate) enum AntigravityMcpStatus {
     },
     NotConfigured {
         path: Option<PathBuf>,
+    },
+}
+
+/// Detection status of the user-local `alan` CLI link (`~/.local/bin/alan`).
+///
+/// The link is expected to be a symlink resolving to the bundled
+/// `Alan.app/Contents/Resources/bin/alan`. Anything else is drift that
+/// [`relink_cli_to_bundle_at`] repairs atomically.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CliLinkStatus {
+    /// `link_path` is a symlink resolving to the bundled CLI (`target_path`).
+    Linked {
+        link_path: PathBuf,
+        target_path: PathBuf,
+    },
+    /// `link_path` exists but is an unowned standalone copy, a symlink pointing
+    /// somewhere else, or a broken symlink.
+    Drifted {
+        link_path: PathBuf,
+        actual_target: Option<PathBuf>,
+        expected_target: PathBuf,
+    },
+    /// `link_path` does not exist yet.
+    Missing {
+        link_path: PathBuf,
+        expected_target: PathBuf,
+    },
+    /// The bundled CLI (`expected_target`) is not on disk, so no relink is possible.
+    BundleUnavailable {
+        link_path: PathBuf,
+        expected_target: PathBuf,
     },
 }
 
@@ -333,6 +365,174 @@ fn is_alan_mcp_entry(entry: &Value) -> bool {
         .and_then(Value::as_array)
         .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("mcp-serve")));
     cmd_is_alan && has_mcp_serve
+}
+
+/// Returns `~/.local/bin/alan`.
+pub(crate) fn default_cli_link_path() -> Option<PathBuf> {
+    home_dir().map(|h| h.join(CLI_LINK_REL_PATH))
+}
+
+/// Resolves only a bundled `Alan.app/Contents/Resources/bin/alan` path,
+/// never falling back to standalone `~/.local/bin/alan` or `PATH` binaries.
+pub(crate) fn resolve_bundled_app_cli() -> PathBuf {
+    resolve_bundled_app_cli_with(
+        Path::new(BUNDLED_APP_ALAN_BIN),
+        crate::host_runner::resolve_alan_bin(),
+    )
+}
+
+pub(crate) fn resolve_bundled_app_cli_with(
+    default_bundled_bin: &Path,
+    running_candidate: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(bin) = running_candidate
+        && bin.ends_with("Contents/Resources/bin/alan")
+    {
+        return bin;
+    }
+    default_bundled_bin.to_path_buf()
+}
+
+/// Inspects the user-local `alan` CLI link against the bundled `Alan.app` CLI.
+///
+/// Returns `None` when `HOME` is unset.
+pub(crate) fn inspect_cli_link() -> Option<CliLinkStatus> {
+    let link_path = default_cli_link_path()?;
+    let expected = resolve_bundled_app_cli();
+    Some(inspect_cli_link_at(&link_path, &expected))
+}
+
+/// Classifies `link_path` against `expected_bundle_cli` without touching disk.
+///
+/// A missing bundle wins over every other state: without the bundled binary
+/// there is nothing to link to, so drift cannot be repaired.
+pub(crate) fn inspect_cli_link_at(link_path: &Path, expected_bundle_cli: &Path) -> CliLinkStatus {
+    let expected_target = expected_bundle_cli.to_path_buf();
+    if !fs::metadata(expected_bundle_cli).is_ok_and(|m| m.is_file()) {
+        return CliLinkStatus::BundleUnavailable {
+            link_path: link_path.to_path_buf(),
+            expected_target,
+        };
+    }
+
+    let meta = match fs::symlink_metadata(link_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return CliLinkStatus::Missing {
+                link_path: link_path.to_path_buf(),
+                expected_target,
+            };
+        }
+        // Unreadable link path: report drift rather than claiming it is absent.
+        Err(_) => {
+            return CliLinkStatus::Drifted {
+                link_path: link_path.to_path_buf(),
+                actual_target: None,
+                expected_target,
+            };
+        }
+    };
+
+    if !meta.file_type().is_symlink() {
+        return CliLinkStatus::Drifted {
+            link_path: link_path.to_path_buf(),
+            actual_target: None,
+            expected_target,
+        };
+    }
+
+    let actual_target = fs::read_link(link_path).ok();
+    let resolves_to_expected = actual_target
+        .as_deref()
+        .is_some_and(|target| target == expected_bundle_cli)
+        || matches!(
+            (
+                fs::canonicalize(link_path),
+                fs::canonicalize(expected_bundle_cli)
+            ),
+            (Ok(actual), Ok(expected)) if actual == expected
+        );
+
+    if resolves_to_expected {
+        CliLinkStatus::Linked {
+            link_path: link_path.to_path_buf(),
+            target_path: expected_target,
+        }
+    } else {
+        CliLinkStatus::Drifted {
+            link_path: link_path.to_path_buf(),
+            actual_target,
+            expected_target,
+        }
+    }
+}
+
+/// Atomically points `link_path` at `expected_bundle_cli` by creating a sibling
+/// temporary symlink and renaming it over `link_path`.
+///
+/// Refuses when `expected_bundle_cli` is not an existing file, and when
+/// `link_path` is a directory. Any existing entry at `link_path` — an unowned
+/// standalone copy, a stale symlink, or a broken symlink — is replaced by a
+/// single `rename(2)`, so readers never observe a missing `alan`.
+pub(crate) fn relink_cli_to_bundle_at(link_path: &Path, expected_bundle_cli: &Path) -> Result<()> {
+    if !fs::metadata(expected_bundle_cli).is_ok_and(|m| m.is_file()) {
+        return Err(anyhow!(
+            "bundled alan CLI is not an existing file: {}",
+            expected_bundle_cli.display()
+        ));
+    }
+    if fs::symlink_metadata(link_path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
+        return Err(anyhow!(
+            "refusing to replace directory at CLI link path: {}",
+            link_path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        atomic_symlink_replace(link_path, expected_bundle_cli)
+    }
+    #[cfg(not(unix))]
+    {
+        Err(anyhow!(
+            "atomic CLI relink is only supported on Unix platforms: {}",
+            link_path.display()
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn atomic_symlink_replace(link_path: &Path, expected_bundle_cli: &Path) -> Result<()> {
+    let parent = link_path.parent().ok_or_else(|| {
+        anyhow!(
+            "CLI link path has no parent directory: {}",
+            link_path.display()
+        )
+    })?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("create parent directory {}", parent.display()))?;
+
+    let file_name = link_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("alan");
+    let pid = std::process::id();
+    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{file_name}.{pid}.{seq}.link"));
+
+    std::os::unix::fs::symlink(expected_bundle_cli, &tmp)
+        .with_context(|| format!("create temporary symlink {}", tmp.display()))?;
+
+    if let Err(err) = fs::rename(&tmp, link_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| {
+            format!(
+                "atomically rename {} to {}",
+                tmp.display(),
+                link_path.display()
+            )
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]

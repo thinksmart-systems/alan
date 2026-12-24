@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use nsh_core::prelude::*;
 
 use crate::components::*;
-use crate::integrations::{self, AntigravityMcpStatus, CodexMcpStatus, SkillStatus};
+use crate::integrations::{self, AntigravityMcpStatus, CliLinkStatus, CodexMcpStatus, SkillStatus};
 use crate::state::Store;
 
 use super::{page_header, page_shell, section_head, setting_row, status_pill};
@@ -15,6 +15,7 @@ use super::{page_header, page_shell, section_head, setting_row, status_pill};
 struct IntegrationsSnapshot {
     alan_bin: PathBuf,
     alan_bin_found: bool,
+    cli_link_status: Option<CliLinkStatus>,
     skill_path: Option<PathBuf>,
     skill_status: SkillStatus,
     codex_config_path: Option<PathBuf>,
@@ -24,6 +25,7 @@ struct IntegrationsSnapshot {
 
 fn inspect_default() -> IntegrationsSnapshot {
     let (alan_bin, alan_bin_found) = integrations::resolve_mcp_alan_bin();
+    let cli_link_status = integrations::inspect_cli_link();
     let skill_path = integrations::default_skill_path();
     let skill_status = skill_path
         .as_deref()
@@ -41,6 +43,7 @@ fn inspect_default() -> IntegrationsSnapshot {
     IntegrationsSnapshot {
         alan_bin,
         alan_bin_found,
+        cli_link_status,
         skill_path,
         skill_status,
         codex_config_path,
@@ -69,6 +72,107 @@ pub fn render(store: Store) -> View {
 
     let refresh = move || {
         state.set(inspect_default());
+    };
+
+    let cli_link_group = {
+        let status_view = dynamic(move || match state.with(|s| s.cli_link_status.clone()) {
+            Some(CliLinkStatus::Linked { .. }) => status_pill("Linked", true),
+            Some(CliLinkStatus::Drifted { .. }) => warn_pill("Drifted"),
+            Some(CliLinkStatus::Missing { .. }) => status_pill("Not linked", false),
+            Some(CliLinkStatus::BundleUnavailable { .. }) | None => {
+                status_pill("Unavailable", false)
+            }
+        });
+
+        let action_btn = dynamic(move || {
+            let status = state.with(|s| s.cli_link_status.clone());
+            let (label, tone, target_pair) = match status {
+                Some(CliLinkStatus::Linked {
+                    link_path,
+                    target_path,
+                }) => ("Relink CLI", Tone::Plain, Some((link_path, target_path))),
+                Some(CliLinkStatus::Drifted {
+                    link_path,
+                    expected_target,
+                    ..
+                }) => (
+                    "Relink CLI",
+                    Tone::Primary,
+                    Some((link_path, expected_target)),
+                ),
+                Some(CliLinkStatus::Missing {
+                    link_path,
+                    expected_target,
+                }) => (
+                    "Link CLI",
+                    Tone::Primary,
+                    Some((link_path, expected_target)),
+                ),
+                Some(CliLinkStatus::BundleUnavailable { .. }) | None => {
+                    return view();
+                }
+            };
+            button_sized(label, tone, BtnSize::Sm, move || {
+                let Some((link_path, expected_target)) = target_pair.clone() else {
+                    return;
+                };
+                match integrations::relink_cli_to_bundle_at(&link_path, &expected_target) {
+                    Ok(()) => {
+                        state.set(inspect_default());
+                        store.toast.set(Some((
+                            format!("Linked {} to Alan.app CLI.", link_path.display()),
+                            true,
+                        )));
+                    }
+                    Err(err) => {
+                        store
+                            .toast
+                            .set(Some((format!("CLI relink failed: {err:#}"), false)));
+                    }
+                }
+            })
+        });
+
+        column()
+            .gap(px(0.0))
+            .child(section_head("Bundled CLI", Some("~/.local/bin/alan")))
+            .child(setting_row(
+                "alan CLI symlink",
+                move || {
+                    state.with(|s| match &s.cli_link_status {
+                        Some(CliLinkStatus::Linked { target_path, .. }) => {
+                            format!("Symlinked to {}.", target_path.display())
+                        }
+                        Some(CliLinkStatus::Drifted {
+                            actual_target: Some(actual),
+                            expected_target,
+                            ..
+                        }) => format!(
+                            "Points to {} instead of {}. Relink to keep CLI in sync with Alan.app.",
+                            actual.display(),
+                            expected_target.display()
+                        ),
+                        Some(CliLinkStatus::Drifted {
+                            actual_target: None,
+                            expected_target,
+                            ..
+                        }) => format!(
+                            "Standalone binary copy found instead of symlink to {}. Relink to keep CLI in sync.",
+                            expected_target.display()
+                        ),
+                        Some(CliLinkStatus::Missing { expected_target, .. }) => format!(
+                            "Link ~/.local/bin/alan to {} for terminal access.",
+                            expected_target.display()
+                        ),
+                        Some(CliLinkStatus::BundleUnavailable { expected_target, .. }) => format!(
+                            "Bundled CLI not found at {}.",
+                            expected_target.display()
+                        ),
+                        None => "HOME is not set; cannot inspect ~/.local/bin/alan.".to_string(),
+                    })
+                },
+                row().gap(px(8.0)).child(status_view).child(action_btn),
+            ))
     };
 
     let skill_group = {
@@ -318,6 +422,7 @@ pub fn render(store: Store) -> View {
                 button_sized("Refresh", Tone::Plain, BtnSize::Xs, refresh),
             ))
             .child(binary_banner)
+            .child(cli_link_group)
             .child(skill_group)
             .child(codex_group)
             .child(antigravity_group),
