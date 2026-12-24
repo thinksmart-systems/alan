@@ -6,8 +6,12 @@ Accepted direction, 2026-12-23 (decisions Q1–Q9 confirmed). Amends
 [ADR-0060](0060-explicit-delegation-separates-approval-and-isolation.md),
 [ADR-0068](0068-personal-computing-and-composable-intelligence.md), and
 [ADR-0072](0072-single-instance-host-and-alan-anywhere.md).
-Delivery is tracked in OpenSpec. Existing canonical contracts remain in force
-until their respective OpenSpec changes are implemented and synchronized.
+Delivery is tracked in OpenSpec. Phase A is implemented, synchronized into
+canonical specs (`host-directory-mounts`, `agent-mount-escalation`,
+`os-boundary-security`), and archived under
+[`2026-12-24-add-workstation-personal-root`](../../openspec/changes/archive/2026-12-24-add-workstation-personal-root/proposal.md).
+Existing canonical contracts remain in force for Phases B and C until their
+respective OpenSpec changes are implemented and synchronized.
 
 ## Problem
 
@@ -181,7 +185,7 @@ Phase C exit.
 
 | Phase | OpenSpec owner | Observable Exit Condition |
 | --- | --- | --- |
-| **Phase A** | [`add-workstation-personal-root`](../../openspec/changes/add-workstation-personal-root/proposal.md) | On the canonical single-instance Host ([ADR-0072](0072-single-instance-host-and-alan-anywhere.md) M1), Personal Root mounts `/mnt/workstation` read-only by default while Layer 1 (`~/Library/`, credentials) stays hidden/non-escalatable and Layer 2 (`.env`/`*.key`) fails closed as `secret-redacted`; user-initiated Workstreams (including Tier A MicroVM) obtain zero-prompt JIT RO Leases via `request_mount` while event-triggered workers and writes still yield; `context_tainted` blocks unapproved external egress across the tainted context lifecycle. |
+| **Phase A** | [`2026-12-24-add-workstation-personal-root`](../../openspec/changes/archive/2026-12-24-add-workstation-personal-root/proposal.md) (archived; [verification](../../openspec/changes/archive/2026-12-24-add-workstation-personal-root/verification.md)) | On the canonical single-instance Host ([ADR-0072](0072-single-instance-host-and-alan-anywhere.md) M1), Personal Root mounts `/mnt/workstation` read-only by default while Layer 1 (`~/Library/`, credentials) stays hidden/non-escalatable and Layer 2 (`.env`/`*.key`) fails closed as `secret-redacted`; user-initiated Workstreams (including Tier A MicroVM) obtain zero-prompt JIT RO Leases via `request_mount` while event-triggered workers and writes still yield; `context_tainted` blocks unapproved external egress across the tainted context lifecycle. |
 | **Phase B** | [`add-local-vm-workstation-and-browser`](../../openspec/changes/add-local-vm-workstation-and-browser/proposal.md) | Single-Mac user boots, snapshots, and rolls back a dual-volume persistent Local VM Workstation (private persistent disk + optional host-side Secret-Guard-filtered RO host projection + reviewed promotion) and drives `/mnt/browser` (isolated persistent Chromium profile default + human takeover + opt-in scoped primary-browser bridge + taint-gated form submissions). |
 | **Phase C** | [`add-reverse-terminal-companion`](../../openspec/changes/add-reverse-terminal-companion/proposal.md) | Primary Mac attaches to a remote dedicated Mac Workstation (over [ADR-0072](0072-single-instance-host-and-alan-anywhere.md) Iroh `aP`) or Local VM Workstation, activates two-tier `/mnt/term` companion projection with `/mnt/desktop` (`nsh-agent/0.3` preferred + Accessibility + click-through overlay), gates tainted `/mnt/term` mutations, and revokes all `/mnt/term` handles immediately on toggle-off, screen lock, 15-minute idle timeout, or Takeover. |
 

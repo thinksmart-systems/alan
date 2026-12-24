@@ -2,8 +2,8 @@
 
 ## Why
 
-Alan's strict per-Process explicit mount baseline ([ADR-0035](../../../docs/adr/0035-host-files-enter-only-through-explicit-host-mounts.md),
-[ADR-0050](../../../docs/adr/0050-host-mount-service-owns-host-file-grants.md))
+Alan's strict per-Process explicit mount baseline ([ADR-0035](../../../../docs/adr/0035-host-files-enter-only-through-explicit-host-mounts.md),
+[ADR-0050](../../../../docs/adr/0050-host-mount-service-owns-host-file-grants.md))
 protects host files, but coupling discoverability, read-only situational
 awareness, and write/secret authority behind one pre-mount gate starves models
 of context in daily engineering. `Personal` Root cannot inspect sibling
@@ -67,7 +67,7 @@ content cannot drive silent data exfiltration.
 
 ## Impact
 
-- Implements **Phase A** of [ADR-0073](../../../docs/adr/0073-workstation-host-personal-root-and-reverse-terminal.md).
+- Implements **Phase A** of [ADR-0073](../../../../docs/adr/0073-workstation-host-personal-root-and-reverse-terminal.md).
 - Entry dependency: builds on archived M1 (`2026-12-22-consolidate-single-instance-host`).
 - Affects `crates/hostfs` (`HostDirPolicy`, `secret-redacted` status),
   `crates/service-manager` (`HostMountService`, `/mnt/catalog`, JIT RO Lease),
