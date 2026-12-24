@@ -102,9 +102,9 @@ impl PairedPeerDto {
 
     pub fn role_label(&self) -> &'static str {
         if self.role == "owner_mobile" {
-            "Owner iPhone"
+            "Owner Mobile"
         } else {
-            "Paired Mac"
+            "Paired Device"
         }
     }
 }

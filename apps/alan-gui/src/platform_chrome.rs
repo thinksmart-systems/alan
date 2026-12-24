@@ -34,6 +34,8 @@ pub(crate) struct PlatformChrome {
     pub(crate) supports_app_bundle_relaunch: bool,
     /// User-facing application display name (`"Alan.app"` on macOS, `"Alan"` on Linux).
     pub(crate) app_label: &'static str,
+    /// User-facing host device noun (`"Mac"` on macOS, `"machine"` on Linux).
+    pub(crate) device_label: &'static str,
     /// User-facing file manager name (`"Finder"` on macOS, `"File Manager"` on Linux).
     pub(crate) file_manager: &'static str,
     /// Fallback CLI installation hint when `alan` cannot be resolved.
@@ -60,6 +62,7 @@ impl PlatformChrome {
             keep_alive_on_close: true,
             supports_app_bundle_relaunch: true,
             app_label: "Alan.app",
+            device_label: "Mac",
             file_manager: "Finder",
             cli_install_hint: "Not found. Reinstall Alan.app or run scripts/install-app.sh.",
         }
@@ -85,6 +88,7 @@ impl PlatformChrome {
             keep_alive_on_close: false,
             supports_app_bundle_relaunch: false,
             app_label: "Alan",
+            device_label: "machine",
             file_manager: "File Manager",
             cli_install_hint: "Not found. Install `alan` on PATH or set ALAN_BIN.",
         }
@@ -175,6 +179,24 @@ impl PlatformChrome {
         if self.macos_shortcuts { "↩" } else { "Enter" }
     }
 
+    /// Primary send button tooltip (`Send  ↩` on macOS, `Send  Enter` on Linux).
+    pub(crate) const fn send_label(self) -> &'static str {
+        if self.macos_shortcuts {
+            "Send  ↩"
+        } else {
+            "Send  Enter"
+        }
+    }
+
+    /// Primary shell-command submit tooltip (`Run command  ↩` on macOS, `Run command  Enter` on Linux).
+    pub(crate) const fn run_command_label(self) -> &'static str {
+        if self.macos_shortcuts {
+            "Run command  ↩"
+        } else {
+            "Run command  Enter"
+        }
+    }
+
     /// Format a tooltip label paired with its keyboard shortcut.
     pub(crate) fn hint_with_shortcut(self, label: &str, shortcut: &str) -> String {
         format!("{label}   {shortcut}")
@@ -212,6 +234,35 @@ impl PlatformChrome {
         } else {
             "Update installed — please relaunch Alan to apply."
         }
+    }
+
+    /// Status copy when the bundled external-control skill differs from this release.
+    pub(crate) fn skill_outdated_copy(self) -> String {
+        format!(
+            "Installed skill differs from this {} release. Update to sync.",
+            self.app_label
+        )
+    }
+
+    /// Heading for sharing this host via remote pairing.
+    pub(crate) fn remote_share_heading(self) -> String {
+        format!("Share this {}", self.device_label)
+    }
+
+    /// Helper text when remote reachability is disabled on a running host.
+    pub(crate) fn remote_disabled_copy(self) -> String {
+        format!(
+            "Disabled by default. Turn on to allow paired peers to reach this {}.",
+            self.device_label
+        )
+    }
+
+    /// Helper text describing where to paste a single-use remote pairing token.
+    pub(crate) fn remote_pairing_hint(self) -> String {
+        format!(
+            "Scan on another device or paste this single-use token into `{}` or `alan remote pair --join`.",
+            self.app_label
+        )
     }
 }
 
@@ -262,6 +313,12 @@ mod tests {
         assert_eq!(linux.mod_return(), "Ctrl+Enter");
         assert_eq!(mac.shift_return(), "⇧↩");
         assert_eq!(linux.shift_return(), "Shift+Enter");
+        assert_eq!(mac.return_key(), "↩");
+        assert_eq!(linux.return_key(), "Enter");
+        assert_eq!(mac.send_label(), "Send  ↩");
+        assert_eq!(linux.send_label(), "Send  Enter");
+        assert_eq!(mac.run_command_label(), "Run command  ↩");
+        assert_eq!(linux.run_command_label(), "Run command  Enter");
         assert_eq!(mac.format_hint("mod+,"), "⌘,");
         assert_eq!(linux.format_hint("mod+,"), "Ctrl+,");
         assert_eq!(mac.format_hint("shift+mod+C"), "⇧⌘C");
@@ -290,5 +347,13 @@ mod tests {
         assert!(!linux.restart_to_apply_copy("0.2.0").contains("Alan.app"));
         assert!(!linux.manual_relaunch_copy().contains("Alan.app"));
         assert!(!linux.cli_install_hint.contains("Alan.app"));
+        assert!(mac.skill_outdated_copy().contains("Alan.app"));
+        assert!(!linux.skill_outdated_copy().contains("Alan.app"));
+        assert_eq!(mac.remote_share_heading(), "Share this Mac");
+        assert_eq!(linux.remote_share_heading(), "Share this machine");
+        assert!(mac.remote_disabled_copy().contains("this Mac"));
+        assert!(linux.remote_disabled_copy().contains("this machine"));
+        assert!(mac.remote_pairing_hint().contains("Alan.app"));
+        assert!(!linux.remote_pairing_hint().contains("Alan.app"));
     }
 }

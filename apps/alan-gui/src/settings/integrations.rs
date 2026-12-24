@@ -129,8 +129,7 @@ pub fn render(store: Store) -> View {
                                 .to_string()
                         }
                         SkillStatus::Outdated => {
-                            "Installed skill differs from this Alan.app release. Update to sync."
-                                .to_string()
+                            crate::platform_chrome::PlatformChrome::current().skill_outdated_copy()
                         }
                         SkillStatus::NotInstalled => {
                             "Teaches external agents how to delegate confined work via Alan MCP and RPC."

@@ -625,14 +625,15 @@ pub(super) fn render(store: Store, id: Id) -> View {
                             crate::canvas::send_control(
                                 move || starting || draft().trim().is_empty(),
                                 move || {
+                                    let chrome = crate::platform_chrome::PlatformChrome::current();
                                     if starting {
                                         "Starting Alan…"
                                     } else if connect() {
                                         "Connect a model"
                                     } else if draft().trim_start().starts_with('!') {
-                                        "Run command  ↩"
+                                        chrome.run_command_label()
                                     } else {
-                                        "Send  ↩"
+                                        chrome.send_label()
                                     }
                                 },
                             )
