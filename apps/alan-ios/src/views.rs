@@ -146,6 +146,23 @@ pub fn prioritized_yields(yields: &[YieldCard]) -> Vec<&YieldCard> {
     ordered
 }
 
+/// Select the blocking Yield to display on a Workstream Detail screen:
+/// prefers the notification-focused Yield (`focused_yield_id`) when it belongs to this
+/// workstream, otherwise falls back to the highest-priority pending Yield.
+pub fn select_blocking_yield<'a>(
+    ws_yields: &'a [YieldCard],
+    focused_yield_id: Option<&str>,
+) -> Option<&'a YieldCard> {
+    if let Some(target) = focused_yield_id
+        && let Some(matched) = ws_yields
+            .iter()
+            .find(|card| crate::controller::yield_matches_focus(card, target))
+    {
+        return Some(matched);
+    }
+    prioritized_yields(ws_yields).into_iter().next()
+}
+
 /// Group workstreams strictly into `(Needs You, Active, Quiet)` for the Home Inset Grouped List.
 pub fn group_workstreams(
     workstreams: &[WorkstreamSummary],

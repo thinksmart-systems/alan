@@ -256,9 +256,14 @@ pub fn home_top_chrome(
 /// - Left: `< Alan` Liquid Glass back pill.
 /// - Center: Workstream title + mono `host · /agent/<pid>` subtitle.
 /// - Right: `···` circular Liquid Glass button opening the Actions sheet (`Takeover` / `Hand Back`, `Interrupt`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pure detail top chrome projection taking title, subtitle, optional banner, insets, scroll ref, and callbacks"
+)]
 pub fn detail_top_chrome(
     title: &str,
     subtitle: &str,
+    status_banner: Option<&str>,
     insets: SafeAreaInsets,
     scroll_ref: Option<ElementRef>,
     on_back: Arc<dyn Fn() + Send + Sync>,
@@ -351,7 +356,7 @@ pub fn detail_top_chrome(
         row = row.scroll_edge_element(Some(scroll_handle), ScrollEdge::Top);
     }
 
-    vstack()
+    let mut chrome = vstack()
         .absolute()
         .top(px(0.0))
         .left(px(0.0))
@@ -359,6 +364,32 @@ pub fn detail_top_chrome(
         .pt(px(insets.top + 8.0))
         .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
         .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT))
+        .gap(px(6.0))
         .pointer_events(PointerEvents::BoxNone)
-        .child(row)
+        .child(row);
+
+    if let Some(banner) = status_banner
+        && !banner.trim().is_empty()
+    {
+        chrome = chrome.child(
+            hstack()
+                .pointer_events(PointerEvents::None)
+                .px(px(12.0))
+                .py(px(5.0))
+                .rounded(px(PILL_RADIUS_PT))
+                .border_curve(BorderCurve::Continuous)
+                .bg(ThemePalette::SURFACE_CARD)
+                .border_1()
+                .border_color(ThemePalette::BORDER_HAIRLINE)
+                .child(
+                    text(banner.to_string())
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemePalette::TEXT_SECONDARY)
+                        .number_of_lines(1),
+                ),
+        );
+    }
+
+    chrome
 }

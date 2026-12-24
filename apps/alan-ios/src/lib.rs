@@ -37,8 +37,8 @@ use crate::sheets::{
 use crate::theme::ThemePalette;
 use crate::views::{
     ActionCallback, MobileUiState, detail_top_chrome, effective_safe_area_insets, home_list_view,
-    home_quick_dispatch_dock, home_top_chrome, prioritized_yields, workstream_detail_bottom_dock,
-    workstream_detail_tape_view,
+    home_quick_dispatch_dock, home_top_chrome, select_blocking_yield,
+    workstream_detail_bottom_dock, workstream_detail_tape_view,
 };
 
 /// iOS bundle identifier for the Alan Anywhere companion app.
@@ -315,6 +315,8 @@ pub fn AlanIosApp() -> impl IntoElement {
                 s.tape_by_agent.clone(),
                 s.host_label.clone(),
                 s.yield_drafts.clone(),
+                s.focused_yield_id.clone(),
+                s.status_banner.clone(),
             )
         })
     });
@@ -486,8 +488,14 @@ pub fn AlanIosApp() -> impl IntoElement {
                         },
                         |(r, _)| *r,
                         move |entry, _| {
-                            let (_, ((workstreams, yields, tapes, _, _), expanded, reported)) =
-                                entry.get();
+                            let (
+                                _,
+                                (
+                                    (workstreams, yields, tapes, _, _, focused_yield_id, _),
+                                    expanded,
+                                    reported,
+                                ),
+                            ) = entry.get();
                             let insets =
                                 effective_safe_area_insets(reported, cfg!(target_os = "ios"));
                             let ws = workstreams
@@ -500,7 +508,8 @@ pub fn AlanIosApp() -> impl IntoElement {
                                 .filter(|y| y.agent_path == tape_agent)
                                 .cloned()
                                 .collect();
-                            let blocking = prioritized_yields(&ws_yields).into_iter().next();
+                            let blocking =
+                                select_blocking_yield(&ws_yields, focused_yield_id.as_deref());
                             let tape = tapes.get(&tape_agent).cloned().unwrap_or_default();
                             workstream_detail_tape_view(
                                 &ws,
@@ -526,7 +535,8 @@ pub fn AlanIosApp() -> impl IntoElement {
                         },
                         |(r, _)| *r,
                         move |entry, _| {
-                            let (_, ((workstreams, _, _, host_label, _), reported)) = entry.get();
+                            let (_, ((workstreams, _, _, host_label, _, _, banner), reported)) =
+                                entry.get();
                             let insets =
                                 effective_safe_area_insets(reported, cfg!(target_os = "ios"));
                             let ws = workstreams
@@ -545,6 +555,7 @@ pub fn AlanIosApp() -> impl IntoElement {
                             detail_top_chrome(
                                 &ws.title,
                                 &subtitle,
+                                banner.as_deref(),
                                 insets,
                                 Some(top_scroll),
                                 Arc::new(move || on_back_dispatch(UiAction::NavigateHome)),
@@ -560,7 +571,8 @@ pub fn AlanIosApp() -> impl IntoElement {
                     let dock_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
                     let bottom_dock = each(
                         move || {
-                            let (workstreams, yields, _, _, yield_drafts) = detail_memo.get();
+                            let (workstreams, yields, _, _, yield_drafts, focused_yield_id, _) =
+                                detail_memo.get();
                             let ws = workstreams
                                 .into_iter()
                                 .find(|w| w.agent_path == dock_agent)
@@ -570,7 +582,8 @@ pub fn AlanIosApp() -> impl IntoElement {
                                 .filter(|y| y.agent_path == dock_agent)
                                 .collect();
                             let blocking =
-                                prioritized_yields(&ws_yields).into_iter().next().cloned();
+                                select_blocking_yield(&ws_yields, focused_yield_id.as_deref())
+                                    .cloned();
                             let yield_draft = blocking
                                 .as_ref()
                                 .and_then(|c| {

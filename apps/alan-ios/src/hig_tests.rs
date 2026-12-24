@@ -41,7 +41,8 @@ use crate::views::{
     HIG_IOS_FALLBACK_TOP_INSET_PT, HIG_MIN_TAP_TARGET_PT, MobileUiState, SafeAreaInsets,
     content_top_clearance, detail_top_chrome, detail_top_clearance, effective_safe_area_insets,
     group_workstreams, home_list_view, home_quick_dispatch_dock, home_top_chrome,
-    prioritized_yields, workstream_detail_bottom_dock, workstream_detail_tape_view,
+    prioritized_yields, select_blocking_yield, workstream_detail_bottom_dock,
+    workstream_detail_tape_view,
 };
 
 struct NoopConnector;
@@ -139,6 +140,12 @@ fn yields_prioritize_biometric_approvals_and_home_groups_needs_you_active_quiet(
     assert!(ordered[0].requires_biometric);
     assert_eq!(ordered[0].id, "a1");
     assert_eq!(ordered[1].id, "q1");
+
+    // Notification-focused Yield overrides default priority order when present on the workstream.
+    let focused = select_blocking_yield(&cards, Some("q1")).expect("focused yield");
+    assert_eq!(focused.id, "q1");
+    let fallback = select_blocking_yield(&cards, Some("other")).expect("fallback yield");
+    assert_eq!(fallback.id, "a1");
 
     let ws_quiet = WorkstreamSummary {
         pid: 1,
@@ -326,6 +333,7 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
     let _detail_top = detail_top_chrome(
         &ws.title,
         "officelab · /agent/200",
+        Some("Biometric confirmation cancelled"),
         insets,
         None,
         Arc::clone(&noop),
