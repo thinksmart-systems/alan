@@ -99,9 +99,24 @@ struct TestHarness {
     inputs: DelegatedChildRuntimeInputs,
 }
 
+fn repo_grant(active: bool) -> (String, serde_json::Value) {
+    (
+        "grant-repo".to_string(),
+        json!({
+            "id": "grant-repo",
+            "label": "repo",
+            "namespace_path": "/mnt/project",
+            "access": "read_write",
+            "provenance": "test",
+            "active": active,
+            "owner_pid": 1,
+        }),
+    )
+}
+
 fn build_harness(
     store: Option<ProjectWorkstreamStoreRef>,
-    grant_files: Option<Vec<(String, Vec<u8>)>>,
+    grants: Option<Vec<(String, serde_json::Value)>>,
     authority_roots: Option<Arc<Mutex<Vec<PathBuf>>>>,
 ) -> TestHarness {
     let agentfs = Arc::new(AgentFs::new());
@@ -111,23 +126,13 @@ fn build_harness(
         InProcessTransport::new(agentfs),
         Access::ReadWrite,
     );
-    if let Some(grants) = grant_files {
-        for (grant_id, bytes) in grants {
-            let grant_fs =
-                alan_ap::reference::MemFs::with_read_only_files([("record".to_string(), bytes)]);
-            ns.mount(
-                &format!("/mnt/host-mount/grants/{grant_id}"),
-                InProcessTransport::new(Arc::new(grant_fs)),
-                Access::ReadOnly,
-            );
-        }
-    } else {
-        ns.mount(
-            "/mnt/host-mount",
-            InProcessTransport::new(crate::runtime::test_host_mount::TestHostMountFs::new()),
-            Access::ReadWrite,
-        );
-    }
+    let host_mount =
+        crate::runtime::test_host_mount::TestHostMountFs::with_grants(grants.unwrap_or_default());
+    ns.mount(
+        "/mnt/host-mount",
+        InProcessTransport::new(host_mount),
+        Access::ReadWrite,
+    );
     let root = InProcessTransport::new(Arc::new(MountFs::new(ns)));
 
     let registry = ToolRegistry::new();
@@ -288,20 +293,12 @@ async fn persistent_workstream_saves_checkpoint_and_resumes_with_revalidation() 
         grant_ref: binding.grant_ref.clone(),
     };
 
-    let grant_files = vec![(
-        "grant-repo".to_string(),
-        serde_json::to_vec(&json!({
-            "id": "grant-repo",
-            "label": "repo",
-            "namespace_path": "/mnt/project",
-            "access": "read_write",
-            "provenance": "test",
-            "active": true
-        }))
-        .unwrap(),
-    )];
     let authority_roots = Arc::new(Mutex::new(vec![PathBuf::from("/mnt/project")]));
-    let mut harness = build_harness(Some(store), Some(grant_files), Some(authority_roots));
+    let mut harness = build_harness(
+        Some(store),
+        Some(vec![repo_grant(true)]),
+        Some(authority_roots),
+    );
 
     let ckpt_1 = temp.path().join("rollout-1.jsonl");
     let ckpt_2 = temp.path().join("rollout-2.jsonl");
@@ -499,19 +496,8 @@ async fn revoked_grant_and_exhausted_budget_refuse_persistent_resume_prelaunch()
     .unwrap();
 
     // Case 1: /mnt/host-mount/grants marks grant active=false
-    let revoked_files = vec![(
-        "grant-repo".to_string(),
-        serde_json::to_vec(&json!({
-            "id": "grant-repo",
-            "label": "repo",
-            "namespace_path": "/mnt/project",
-            "access": "read_write",
-            "provenance": "test",
-            "active": false
-        }))
-        .unwrap(),
-    )];
-    let mut harness_revoked_fs = build_harness(Some(store.clone()), Some(revoked_files), None);
+    let mut harness_revoked_fs =
+        build_harness(Some(store.clone()), Some(vec![repo_grant(false)]), None);
     let spawned = Arc::new(Mutex::new(false));
     let spawned_flag = Arc::clone(&spawned);
     let spawn_never: SubagentSpawnFn = Arc::new(move |_, _, _, _, _| {
@@ -547,6 +533,12 @@ async fn revoked_grant_and_exhausted_budget_refuse_persistent_resume_prelaunch()
     assert!(!*spawned.lock().unwrap());
     let payload_revoked = last_tool_payload(&harness_revoked_fs.machine, "call_revoked_fs");
     assert_eq!(payload_revoked["error_kind"], "grant_revoked");
+    assert!(
+        payload_revoked["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("has been revoked")),
+        "expected /mnt/host-mount/grants revocation message, got: {payload_revoked}"
+    );
     assert_eq!(
         load_workstream_record(&projects_root, &binding.project_key, "auth")
             .unwrap()
@@ -557,7 +549,11 @@ async fn revoked_grant_and_exhausted_budget_refuse_persistent_resume_prelaunch()
 
     // Case 2: ToolExecutionAuthority reports no active roots (revoked)
     let active_roots = Arc::new(Mutex::new(Vec::new()));
-    let mut harness_revoked_auth = build_harness(Some(store.clone()), None, Some(active_roots));
+    let mut harness_revoked_auth = build_harness(
+        Some(store.clone()),
+        Some(vec![repo_grant(true)]),
+        Some(active_roots),
+    );
     let call_revoked_auth = NormalizedToolCall {
         id: "call_revoked_auth".to_string(),
         name: "spawn_subagent".to_string(),
@@ -582,9 +578,14 @@ async fn revoked_grant_and_exhausted_budget_refuse_persistent_resume_prelaunch()
     .await
     .unwrap();
     assert!(!*spawned.lock().unwrap());
-    assert_eq!(
-        last_tool_payload(&harness_revoked_auth.machine, "call_revoked_auth")["error_kind"],
-        "grant_revoked"
+    let payload_revoked_auth =
+        last_tool_payload(&harness_revoked_auth.machine, "call_revoked_auth");
+    assert_eq!(payload_revoked_auth["error_kind"], "grant_revoked");
+    assert!(
+        payload_revoked_auth["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("is no longer active on the parent Process")),
+        "expected ToolExecutionAuthority revocation message, got: {payload_revoked_auth}"
     );
 
     // Case 3: An exhausted model allowance still prevents resume.
