@@ -12,7 +12,8 @@ use crate::worker::{Intent, Key};
 use super::ap_client::focus_local_browser_window;
 use super::{
     BrowserActPayload, BrowserActionKind, BrowserIntent, BrowserOp, BrowserStatusDto,
-    BrowserUpdate, BrowserViewportHintDto, valid_element_ref, valid_tab_id, zeroize_string,
+    BrowserUpdate, BrowserViewportHintDto, PendingTakeoverResolution, valid_element_ref,
+    valid_tab_id,
 };
 
 const FRAME_POLL_INTERVAL: Duration = Duration::from_millis(1500);
@@ -113,11 +114,12 @@ impl Store {
         });
 
         self.browser.update(|b| {
-            b.clear_sensitive_inputs();
+            b.clear_ephemeral_inputs();
             b.open = true;
             b.instance_key = Some(inst_key);
             b.selected_tab_id = chosen_tab;
             b.linked_attention_id = linked_attention_id;
+            b.pending_resolution = None;
             b.last_error = None;
             b.last_notice = None;
             b.dismissed_takeover_yield_id = None;
@@ -153,7 +155,7 @@ impl Store {
         }));
     }
 
-    /// Click an element ref in the live takeover tab.
+    /// Click an element ref in the inspected browser tab (non-takeover inspection only).
     pub fn browser_takeover_click(&self, ref_id: String) {
         let trimmed = ref_id.trim().to_string();
         if !valid_element_ref(&trimmed) {
@@ -165,18 +167,16 @@ impl Store {
         self.dispatch_browser_act(BrowserActPayload {
             action: BrowserActionKind::Click,
             ref_id: Some(trimmed),
-            text: None,
             key: None,
             delta_y: None,
         });
     }
 
-    /// Scroll the live takeover tab vertically (`delta_y` pixels).
+    /// Scroll the inspected browser tab vertically (`delta_y` pixels).
     pub fn browser_takeover_scroll(&self, delta_y: i32) {
         self.dispatch_browser_act(BrowserActPayload {
             action: BrowserActionKind::Scroll,
             ref_id: None,
-            text: None,
             key: None,
             delta_y: Some(delta_y),
         });
@@ -193,13 +193,12 @@ impl Store {
         self.dispatch_browser_act(BrowserActPayload {
             action,
             ref_id: None,
-            text: None,
             key: None,
             delta_y: None,
         });
     }
 
-    /// Press a keyboard key (e.g. `Enter`, `Tab`, `Escape`) in the live takeover tab.
+    /// Press a non-credential navigation key (e.g. `Enter`, `Tab`, `Escape`) during inspection.
     pub fn browser_takeover_press_key(&self, key_name: String) {
         let trimmed = key_name.trim().to_string();
         if trimmed.is_empty() || trimmed.len() > 64 {
@@ -215,46 +214,23 @@ impl Store {
         self.dispatch_browser_act(BrowserActPayload {
             action: BrowserActionKind::Press,
             ref_id,
-            text: None,
             key: Some(trimmed),
             delta_y: None,
         });
     }
 
-    /// Deliver sensitive human-entered text directly to the target browser element, IMMEDIATELY
-    /// zeroing the ephemeral input buffer in UI state before returning. Never logs or persists text.
-    pub fn browser_takeover_send_sensitive_text(&self) {
-        let mut ref_id = String::new();
-        let mut secret = String::new();
-        self.browser.update(|b| {
-            ref_id = b.action_ref_draft.trim().to_string();
-            secret = std::mem::take(&mut b.sensitive_input_draft);
-            b.clear_sensitive_inputs();
-        });
-        if secret.is_empty() {
-            return;
-        }
-        if !valid_element_ref(&ref_id) {
-            zeroize_string(&mut secret);
+    /// Explicitly hand off focus to the local isolated Chromium window for direct credential entry.
+    ///
+    /// Runs `open -a` off the UI thread so the desktop event loop never stalls.
+    pub fn focus_browser_takeover_window(&self) {
+        if nsh_ui_sdk::is_agent_action_in_progress() {
             self.browser.update(|b| {
-                b.last_error = Some(
-                    "Specify a target element ref (e.g. e1) or type directly in the isolated Chromium window."
-                        .to_string(),
-                );
+                b.last_error = None;
+                b.last_notice =
+                    Some("Suppressed window focus during automated agent action.".into());
             });
             return;
         }
-        self.dispatch_browser_act(BrowserActPayload {
-            action: BrowserActionKind::Type,
-            ref_id: Some(ref_id),
-            text: Some(secret),
-            key: None,
-            delta_y: None,
-        });
-    }
-
-    /// Explicitly hand off focus to the local isolated Chromium window for direct credential entry.
-    pub fn focus_browser_takeover_window(&self) {
         let hint = self
             .active_browser_status_untracked()
             .and_then(|(_, st)| st.takeover.pending_yield.map(|y| y.viewport_hint))
@@ -266,60 +242,44 @@ impl Store {
                 credential_isolation: "direct_human_viewport_only".to_string(),
                 ..Default::default()
             });
-        match focus_local_browser_window(&hint) {
-            Ok(msg) => {
-                self.browser.update(|b| {
+        let store = *self;
+        spawn_detached(async move {
+            let result = blocking(move || focus_local_browser_window(&hint))
+                .await
+                .map_err(|err| format!("{err}"))
+                .and_then(|inner| inner);
+            if untracked(|| store.browser.try_get()).is_none() {
+                return;
+            }
+            store.browser.update(|b| match result {
+                Ok(msg) => {
                     b.last_error = None;
                     b.last_notice = Some(msg);
-                });
-            }
-            Err(err) => {
-                self.browser.update(|b| {
+                }
+                Err(err) => {
                     b.last_error = Some(err);
-                });
-            }
-        }
-    }
-
-    /// Complete human takeover: wipe ephemeral inputs, write `release <tab_id>` to
-    /// `/mnt/browser/ctl`, and resolve any linked AgentFS takeover Yield with non-secret approval.
-    pub fn resume_agent_after_takeover(&self) {
-        self.browser.update(|b| b.clear_sensitive_inputs());
-        let linked = self.find_linked_takeover_attention();
-        if let Some((key, tab_id)) = self.resolve_viewport_tab() {
-            let mut req_id = 0;
-            self.browser.update(|b| {
-                req_id = b.next_request_id();
+                }
             });
-            self.send(Intent::Browser(BrowserIntent {
-                key,
-                request_id: req_id,
-                op: BrowserOp::Ctl {
-                    command: format!("release {tab_id}"),
-                },
-            }));
-        }
-        if let Some(att) = linked {
-            // Never transmit any credential or user keystrokes into AgentFS or Tape.
-            self.respond(&att, "approve");
-        }
-        self.browser.update(|b| {
-            b.clear_sensitive_inputs();
-            b.open = false;
-            b.linked_attention_id = None;
-            b.last_error = None;
-            b.last_notice = Some("Human takeover released; agent resumed.".to_string());
         });
-        self.toast.set(Some((
-            "Browser takeover released — agent resumed".into(),
-            true,
-        )));
     }
 
-    /// Cancel human takeover: wipe ephemeral inputs, release takeover lock on `/mnt/browser/ctl`,
-    /// reject any linked AgentFS takeover Yield, and close the viewport cleanly.
+    /// Complete human takeover: write `release <tab_id>` to `/mnt/browser/ctl` and gate the
+    /// linked AgentFS takeover Yield approval + viewport close on confirmed `release` success.
+    pub fn resume_agent_after_takeover(&self) {
+        self.resolve_browser_takeover(true);
+    }
+
+    /// Cancel human takeover: write `release <tab_id>` to `/mnt/browser/ctl` and gate the
+    /// linked AgentFS takeover Yield rejection + viewport close on confirmed `release` success.
     pub fn cancel_browser_takeover(&self) {
-        self.browser.update(|b| b.clear_sensitive_inputs());
+        self.resolve_browser_takeover(false);
+    }
+
+    fn resolve_browser_takeover(&self, approve: bool) {
+        if self.browser.with_untracked(|b| b.is_releasing()) {
+            return;
+        }
+        self.browser.update(|b| b.clear_ephemeral_inputs());
         let linked = self.find_linked_takeover_attention();
         let active_yield = self
             .active_browser_status_untracked()
@@ -328,6 +288,18 @@ impl Store {
             let mut req_id = 0;
             self.browser.update(|b| {
                 req_id = b.next_request_id();
+                b.pending_resolution = Some(PendingTakeoverResolution {
+                    request_id: req_id,
+                    approve,
+                    linked_attention: linked,
+                    active_yield_id: active_yield,
+                });
+                b.last_error = None;
+                b.last_notice = Some(if approve {
+                    "Releasing human takeover on /mnt/browser…".to_string()
+                } else {
+                    "Cancelling human takeover on /mnt/browser…".to_string()
+                });
             });
             self.send(Intent::Browser(BrowserIntent {
                 key,
@@ -336,17 +308,46 @@ impl Store {
                     command: format!("release {tab_id}"),
                 },
             }));
+            return;
         }
+        // Fallback when no `/mnt/browser` tab is mounted (pure AgentFS takeover Yield only).
+        self.finalize_takeover_resolution(approve, linked, active_yield);
+    }
+
+    fn finalize_takeover_resolution(
+        &self,
+        approve: bool,
+        linked: Option<Attention>,
+        active_yield_id: Option<String>,
+    ) {
         if let Some(att) = linked {
-            self.respond(&att, "reject");
+            // Never transmit any credential or user keystrokes into AgentFS or Tape.
+            self.respond(&att, if approve { "approve" } else { "reject" });
         }
+        let notice = if approve {
+            "Human takeover released; agent resumed."
+        } else {
+            "Browser takeover cancelled."
+        };
+        let toast_msg = if approve {
+            "Browser takeover released — agent resumed"
+        } else {
+            "Browser takeover cancelled"
+        };
         self.browser.update(|b| {
-            b.close_and_wipe(active_yield.as_deref());
+            if approve {
+                b.clear_ephemeral_inputs();
+                b.open = false;
+                b.loading_frame = false;
+                b.pending_resolution = None;
+            } else {
+                b.close_and_wipe(active_yield_id.as_deref());
+            }
             b.linked_attention_id = None;
-            b.last_notice = Some("Browser takeover cancelled.".to_string());
+            b.last_error = None;
+            b.last_notice = Some(notice.to_string());
         });
-        self.toast
-            .set(Some(("Browser takeover cancelled".into(), true)));
+        self.toast.set(Some((toast_msg.into(), true)));
     }
 
     /// Immediately switch `/mnt/browser` back from opt-in Primary Browser Bridge to Isolated Chromium.
@@ -378,7 +379,9 @@ impl Store {
                     && b.dismissed_takeover_yield_id.as_deref() != Some(pending.yield_id.as_str())
             });
             if should_auto_open {
-                let linked_id = self.find_matching_browser_attention(key, Some(&pending.tab_id));
+                let linked_id = self
+                    .find_matching_takeover_attention(key, Some(&pending.tab_id))
+                    .map(|att| att.identity());
                 self.open_browser_viewport(
                     Some(key.to_string()),
                     Some(pending.tab_id.clone()),
@@ -388,16 +391,17 @@ impl Store {
         }
     }
 
-    /// Wipe sensitive takeover inputs immediately when an attached instance disconnects or detaches.
+    /// Wipe ephemeral viewport inputs immediately when an attached instance disconnects or detaches.
     pub(crate) fn clear_browser_on_disconnect(&self, key: &str) {
         let matches_viewport = self
             .browser
             .with_untracked(|b| b.instance_key.as_deref() == Some(key));
         if matches_viewport {
             self.browser.update(|b| {
-                b.clear_sensitive_inputs();
+                b.clear_ephemeral_inputs();
                 b.open = false;
                 b.loading_frame = false;
+                b.pending_resolution = None;
                 b.frame = None;
                 b.instance_key = None;
                 b.linked_attention_id = None;
@@ -405,10 +409,11 @@ impl Store {
         }
     }
 
-    /// Wipe sensitive takeover inputs immediately on app quit.
+    /// Wipe ephemeral viewport inputs immediately on app quit.
     pub(crate) fn clear_browser_on_quit(&self) {
         self.browser.update(|b| {
-            b.clear_sensitive_inputs();
+            b.clear_ephemeral_inputs();
+            b.pending_resolution = None;
             b.open = false;
         });
     }
@@ -426,22 +431,45 @@ impl Store {
                 });
             }
             BrowserUpdate::OpResult {
+                request_id,
                 ok,
                 message,
                 blocked_by_takeover,
                 ..
             } => {
+                let mut completed_resolution: Option<PendingTakeoverResolution> = None;
                 self.browser.update(|b| {
+                    if b.pending_resolution
+                        .as_ref()
+                        .is_some_and(|p| p.request_id == request_id)
+                    {
+                        completed_resolution = b.pending_resolution.take();
+                    }
                     if ok {
                         b.last_error = None;
-                        b.last_notice = Some(message);
+                        b.last_notice = Some(message.clone());
                     } else {
-                        b.last_error = Some(message);
+                        b.last_error = Some(message.clone());
                     }
                     if blocked_by_takeover && let Some(frame) = b.frame.as_mut() {
                         frame.blocked_by_takeover = true;
                     }
                 });
+                if let Some(res) = completed_resolution {
+                    if ok {
+                        self.finalize_takeover_resolution(
+                            res.approve,
+                            res.linked_attention,
+                            res.active_yield_id,
+                        );
+                    } else {
+                        self.toast.set(Some((
+                            format!("Could not release browser takeover: {message}"),
+                            false,
+                        )));
+                    }
+                    return;
+                }
                 if ok && self.browser.with_untracked(|b| b.open) {
                     self.refresh_browser_frame();
                 }
@@ -449,26 +477,45 @@ impl Store {
         }
     }
 
-    /// Locate a matching AgentFS high-impact or takeover `Attention` for `tab_id` (if any).
-    pub(crate) fn find_matching_browser_attention(
+    /// Locate a matching AgentFS **takeover** `Attention` (`meta.is_takeover == true`) for `tab_id`.
+    pub(crate) fn find_matching_takeover_attention(
         &self,
         key: &str,
         tab_id: Option<&str>,
-    ) -> Option<String> {
+    ) -> Option<Attention> {
         let all = untracked(|| self.attention());
-        all.into_iter()
-            .find(|att| {
-                att.key == key
-                    && att
-                        .request
-                        .browser
-                        .as_ref()
-                        .is_some_and(|meta| tab_id.is_none() || meta.tab_id.as_deref() == tab_id)
-            })
-            .map(|att| att.identity())
+        all.into_iter().find(|att| {
+            att.key == key
+                && att.request.browser.as_ref().is_some_and(|meta| {
+                    meta.is_takeover && (tab_id.is_none() || meta.tab_id.as_deref() == tab_id)
+                })
+        })
     }
 
-    /// Resolve the active AgentFS `Attention` linked to the open takeover viewport, if still pending.
+    /// Locate a matching AgentFS **high-impact** confirmation `Attention`
+    /// (`meta.is_high_impact && !meta.is_takeover`) for `tab_id` (and `yield_id` when present).
+    pub(crate) fn find_matching_high_impact_attention(
+        &self,
+        key: &str,
+        tab_id: Option<&str>,
+        yield_id: Option<&str>,
+    ) -> Option<Attention> {
+        let all = untracked(|| self.attention());
+        all.into_iter().find(|att| {
+            att.key == key
+                && att.request.browser.as_ref().is_some_and(|meta| {
+                    meta.is_high_impact
+                        && !meta.is_takeover
+                        && (tab_id.is_none() || meta.tab_id.as_deref() == tab_id)
+                        && (yield_id.is_none()
+                            || meta.yield_id.is_none()
+                            || meta.yield_id.as_deref() == yield_id)
+                })
+        })
+    }
+
+    /// Resolve the active AgentFS **takeover** `Attention` linked to the open viewport, if still
+    /// pending. Strictly refuses to match non-takeover high-impact Yields.
     pub(crate) fn find_linked_takeover_attention(&self) -> Option<Attention> {
         let (linked_id, key, tab_id) = self.browser.with_untracked(|b| {
             (
@@ -479,17 +526,14 @@ impl Store {
         });
         let all = untracked(|| self.attention());
         if let Some(id) = linked_id
-            && let Some(found) = all.iter().find(|a| a.identity() == id)
+            && let Some(found) = all.iter().find(|a| {
+                a.identity() == id && a.request.browser.as_ref().is_some_and(|m| m.is_takeover)
+            })
         {
             return Some(found.clone());
         }
         let key = key?;
-        all.into_iter().find(|a| {
-            a.key == key
-                && a.request.browser.as_ref().is_some_and(|meta| {
-                    meta.is_takeover && (tab_id.is_none() || meta.tab_id == tab_id)
-                })
-        })
+        self.find_matching_takeover_attention(&key, tab_id.as_deref())
     }
 
     fn resolve_viewport_tab(&self) -> Option<(Key, String)> {

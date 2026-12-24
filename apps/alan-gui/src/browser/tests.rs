@@ -442,14 +442,13 @@ async fn ap_client_reads_status_live_png_frame_and_respects_takeover_shield() {
             .contains("[e1]")
     );
 
-    // Interactive action + ctl round-trip.
+    // Interactive non-credential action + ctl round-trip.
     write_act(
         &shell_open,
         "tab-1",
         &BrowserActPayload {
             action: BrowserActionKind::Scroll,
             ref_id: None,
-            text: None,
             key: None,
             delta_y: Some(320),
         },
@@ -534,88 +533,201 @@ fn takeover_yield_lifecycle_opens_viewport_resumes_and_cancels_cleanly() {
         let _overlay = super::viewport::render_overlay(store);
         let _pills = super::viewport::render_top_bar_pills(store);
 
-        // Resume Agent emits `release tab-1` + non-secret `{"choice":"approve"}` and closes viewport.
+        // 1. Resume Agent sends `release tab-1` and WAITS for confirmation before answering Yield.
         store.resume_agent_after_takeover();
-        let mut saw_release = false;
-        let mut saw_approve = false;
-        while let Ok(intent) = rx.try_recv() {
-            match intent {
-                Intent::Browser(BrowserIntent {
-                    op: BrowserOp::Ctl { command },
-                    ..
-                }) if command == "release tab-1" => saw_release = true,
-                Intent::Respond {
-                    request_id, bytes, ..
-                } if request_id == "r10" => {
-                    assert!(String::from_utf8_lossy(&bytes).contains("approve"));
-                    saw_approve = true;
-                }
-                _ => {}
-            }
-        }
-        assert!(saw_release, "expected `/mnt/browser/ctl` release command");
-        assert!(saw_approve, "expected AgentFS takeover Yield approval");
+        let release_req_id = match rx.try_recv() {
+            Ok(Intent::Browser(BrowserIntent {
+                request_id,
+                op: BrowserOp::Ctl { command },
+                ..
+            })) if command == "release tab-1" => request_id,
+            other => panic!("expected `/mnt/browser/ctl` release command, got {other:?}"),
+        };
+        // Must NOT optimistically approve or close before `release` succeeds!
+        assert!(
+            rx.try_recv().is_err(),
+            "must not send AgentFS approve before `/mnt/browser/ctl` release succeeds"
+        );
+        assert!(store.browser.with_untracked(|b| b.open));
+
+        // 2. If `release` fails, AgentFS Yield stays unanswered and viewport remains open with error.
+        store.apply_browser_update(BrowserUpdate::OpResult {
+            key: "boot-b1".into(),
+            request_id: release_req_id,
+            ok: false,
+            message: "ctl write IO error".into(),
+            blocked_by_takeover: false,
+        });
+        assert!(rx.try_recv().is_err());
+        assert!(store.browser.with_untracked(|b| b.open));
+        assert!(
+            store.browser.with_untracked(|b| b
+                .last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("IO error"))
+        );
+
+        // 3. Retry Resume -> `release` succeeds -> AgentFS `approve` delivered and viewport closes!
+        store.resume_agent_after_takeover();
+        let ok_req_id = match rx.try_recv() {
+            Ok(Intent::Browser(BrowserIntent {
+                request_id,
+                op: BrowserOp::Ctl { command },
+                ..
+            })) if command == "release tab-1" => request_id,
+            other => panic!("expected retry release command, got {other:?}"),
+        };
+        store.apply_browser_update(BrowserUpdate::OpResult {
+            key: "boot-b1".into(),
+            request_id: ok_req_id,
+            ok: true,
+            message: "Browser `release` applied.".into(),
+            blocked_by_takeover: false,
+        });
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Intent::Respond {
+                ref request_id,
+                ref bytes,
+                ..
+            }) if request_id == "r10" && String::from_utf8_lossy(bytes).contains("approve")
+        ));
         assert!(!store.browser.with_untracked(|b| b.open));
 
-        // Reopen and verify Cancel Takeover emits `release tab-1` + `reject`.
+        // 4. Reopen and verify Cancel Takeover also gates `reject` on confirmed `release`.
         store.open_browser_viewport(Some("boot-b1".into()), Some("tab-1".into()), None);
         let _ = rx.try_recv(); // drain RefreshFrame
         store.cancel_browser_takeover();
-        let mut saw_cancel_release = false;
-        let mut saw_reject = false;
-        while let Ok(intent) = rx.try_recv() {
-            match intent {
-                Intent::Browser(BrowserIntent {
-                    op: BrowserOp::Ctl { command },
-                    ..
-                }) if command == "release tab-1" => saw_cancel_release = true,
-                Intent::Respond {
-                    request_id, bytes, ..
-                } if request_id == "r10" => {
-                    assert!(String::from_utf8_lossy(&bytes).contains("reject"));
-                    saw_reject = true;
-                }
-                _ => {}
-            }
-        }
-        assert!(saw_cancel_release);
-        assert!(saw_reject);
+        let cancel_req_id = match rx.try_recv() {
+            Ok(Intent::Browser(BrowserIntent {
+                request_id,
+                op: BrowserOp::Ctl { command },
+                ..
+            })) if command == "release tab-1" => request_id,
+            other => panic!("expected cancel release command, got {other:?}"),
+        };
+        assert!(rx.try_recv().is_err(), "cancel must wait for release ack");
+        store.apply_browser_update(BrowserUpdate::OpResult {
+            key: "boot-b1".into(),
+            request_id: cancel_req_id,
+            ok: true,
+            message: "Browser `release` applied.".into(),
+            blocked_by_takeover: false,
+        });
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Intent::Respond {
+                ref request_id,
+                ref bytes,
+                ..
+            }) if request_id == "r10" && String::from_utf8_lossy(bytes).contains("reject")
+        ));
         assert!(!store.browser.with_untracked(|b| b.open));
     });
 }
 
 #[test]
-fn zero_credential_persistence_across_debug_submit_cancel_close_disconnect_quit_and_agent_bridge() {
-    const SECRET: &str = "SuperSecret-MFA-994821-CC4111";
+fn takeover_and_high_impact_yields_on_same_tab_never_cross_approve() {
+    let takeover_req = PendingRequest::from_files(
+        "r10",
+        BROWSER_TAKEOVER_YIELD_KIND,
+        "Complete login in /mnt/browser/tabs/tab-1",
+        r#"{"title":"Login required","tab_id":"tab-1","reason":"login"}"#,
+    );
+    let hi_req = PendingRequest::from_files(
+        "r11",
+        BROWSER_HIGH_IMPACT_YIELD_KIND,
+        "Confirm form submit on /mnt/browser/tabs/tab-1/act",
+        r#"{"title":"Submit external form","tab_id":"tab-1","yield_id":"yield-hi-1","impact":"form_submit"}"#,
+    );
 
-    // 1. Debug formatting of state and payloads unconditionally redacts sensitive input.
-    let mut st = BrowserViewportState::default();
-    st.open = true;
-    st.sensitive_input_draft = SECRET.into();
-    let debug_state = format!("{st:?}");
-    assert!(!debug_state.contains(SECRET));
-    assert!(debug_state.contains("[REDACTED]"));
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        let _reg = install_agent_bridge(store);
+        (view(), store)
+    });
 
-    let payload = BrowserActPayload {
-        action: BrowserActionKind::Type,
+    harness.with_agent(move |_| {
+        let mut rx = store.record_intents();
+        // Put high-impact request FIRST in `requests` to prove ordering never causes cross-wiring!
+        let inst = live_instance(
+            "boot-mix",
+            Some(takeover_status(false)),
+            vec![hi_req, takeover_req],
+        );
+        store.instances.set(vec![inst]);
+        store.focus.set(Some("boot-mix".into()));
+
+        // Strict typed lookups return only their respective Yield kinds.
+        let hi_match = store
+            .find_matching_high_impact_attention("boot-mix", Some("tab-1"), Some("yield-hi-1"))
+            .expect("high-impact match");
+        assert_eq!(hi_match.request.id, "r11");
+        let to_match = store
+            .find_matching_takeover_attention("boot-mix", Some("tab-1"))
+            .expect("takeover match");
+        assert_eq!(to_match.request.id, "r10");
+
+        // Even if linked_attention_id erroneously points to high-impact `r11`,
+        // `find_linked_takeover_attention` MUST refuse it and resolve only takeover `r10`.
+        store.open_browser_viewport(
+            Some("boot-mix".into()),
+            Some("tab-1".into()),
+            Some(hi_match.identity()),
+        );
+        let _ = rx.try_recv();
+        let resolved = store
+            .find_linked_takeover_attention()
+            .expect("linked takeover");
+        assert_eq!(resolved.request.id, "r10");
+
+        // When only high-impact `r11` exists (no takeover Yield), Resume Agent MUST NOT approve `r11`.
+        store.instances.update(|list| {
+            list[0].snap.requests.retain(|r| r.id == "r11");
+        });
+        assert!(store.find_linked_takeover_attention().is_none());
+        store.resume_agent_after_takeover();
+        let rel_id = match rx.try_recv() {
+            Ok(Intent::Browser(BrowserIntent {
+                request_id,
+                op: BrowserOp::Ctl { .. },
+                ..
+            })) => request_id,
+            other => panic!("expected release ctl, got {other:?}"),
+        };
+        store.apply_browser_update(BrowserUpdate::OpResult {
+            key: "boot-mix".into(),
+            request_id: rel_id,
+            ok: true,
+            message: "released".into(),
+            blocked_by_takeover: false,
+        });
+        assert!(
+            rx.try_recv().is_err(),
+            "Resume Agent must never answer a high-impact confirmation Yield"
+        );
+    });
+}
+
+#[test]
+fn zero_credential_persistence_and_primary_bridge_indicator_invariants() {
+    // 1. GuiPrefs never stores browser credentials or takeover inputs.
+    let prefs_json = serde_json::to_string(&GuiPrefs::default()).unwrap();
+    assert!(!prefs_json.contains("browser"));
+    assert!(!prefs_json.contains("password"));
+
+    // 2. BrowserActPayload never carries credential text onto `/mnt/browser/tabs/<id>/act`.
+    let act_json = serde_json::to_string(&BrowserActPayload {
+        action: BrowserActionKind::Click,
         ref_id: Some("e1".into()),
-        text: Some(SECRET.into()),
         key: None,
         delta_y: None,
-    };
-    let debug_payload = format!("{payload:?}");
-    assert!(!debug_payload.contains(SECRET));
-    assert!(debug_payload.contains("[REDACTED]"));
+    })
+    .unwrap();
+    assert!(!act_json.contains("\"text\""));
 
-    st.clear_sensitive_inputs();
-    assert!(!st.has_sensitive_input());
-
-    // 2. GuiPrefs never stores browser credentials.
-    let prefs_json = serde_json::to_string(&GuiPrefs::default()).unwrap();
-    assert!(!prefs_json.contains("sensitive"));
-    assert!(!prefs_json.contains("browser"));
-
-    // 3. Full Store + AgentCoreHarness verification across submit, cancel, close, disconnect, quit.
+    // 3. Full Store + AgentCoreHarness verification: primary bridge indicator + ephemeral draft wipe.
     let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
         let store = Store::new();
         let _reg = install_agent_bridge(store);
@@ -633,23 +745,12 @@ fn zero_credential_persistence_across_debug_submit_cancel_close_disconnect_quit_
         store.open_browser_viewport(Some("boot-sec".into()), Some("tab-1".into()), None);
         let _ = rx.try_recv();
 
-        // Seed secret input and verify `nsh-agent/0.3` snapshot NEVER exposes it.
-        store.browser.update(|b| {
-            b.action_ref_draft = "e1".into();
-            b.sensitive_input_draft = SECRET.into();
-        });
+        // Primary bridge indicator IS visibly exposed in `BROWSER_STATUS`.
         let components = registry.snapshot(&AgentSnapshotOptions {
             include_off_page: Some(true),
             limit: Some(0),
             ..Default::default()
         });
-        let snap_json = serde_json::to_string(&components).unwrap();
-        assert!(
-            !snap_json.contains(SECRET),
-            "nsh-agent/0.3 snapshot must never expose sensitive takeover input"
-        );
-
-        // Primary bridge indicator IS visibly exposed in `BROWSER_STATUS`.
         let browser_status = components
             .iter()
             .find(|c| {
@@ -674,50 +775,44 @@ fn zero_credential_persistence_across_debug_submit_cancel_close_disconnect_quit_
                 .is_some_and(|s| s.contains("example.com"))
         );
 
-        // (a) Submit wipes sensitive_input_draft immediately.
-        store.browser_takeover_send_sensitive_text();
-        assert!(!store.browser.with_untracked(|b| b.has_sensitive_input()));
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(Intent::Browser(BrowserIntent {
-                op: BrowserOp::Act { .. },
-                ..
-            }))
-        ));
-
-        // (b) Close wipes sensitive_input_draft immediately.
-        store
-            .browser
-            .update(|b| b.sensitive_input_draft = SECRET.into());
+        // Ephemeral drafts are wiped on close, disconnect, and quit.
+        store.browser.update(|b| {
+            b.action_ref_draft = "e1".into();
+            b.action_key_draft = "Enter".into();
+        });
         store.close_browser_viewport();
-        assert!(!store.browser.with_untracked(|b| b.has_sensitive_input()));
+        assert!(
+            store
+                .browser
+                .with_untracked(|b| b.action_ref_draft.is_empty() && b.action_key_draft.is_empty())
+        );
 
-        // (c) Cancel wipes sensitive_input_draft immediately.
         store.open_browser_viewport(Some("boot-sec".into()), Some("tab-1".into()), None);
-        store
-            .browser
-            .update(|b| b.sensitive_input_draft = SECRET.into());
-        store.cancel_browser_takeover();
-        assert!(!store.browser.with_untracked(|b| b.has_sensitive_input()));
-
-        // (d) Instance disconnect (Update::Lost / Update::Detached) wipes sensitive_input_draft immediately.
-        store.open_browser_viewport(Some("boot-sec".into()), Some("tab-1".into()), None);
-        store
-            .browser
-            .update(|b| b.sensitive_input_draft = SECRET.into());
+        store.browser.update(|b| {
+            b.action_ref_draft = "e2".into();
+            b.action_key_draft = "Tab".into();
+        });
         store.apply_batch(vec![Update::Lost {
             key: "boot-sec".into(),
             reason: "socket closed".into(),
         }]);
-        assert!(!store.browser.with_untracked(|b| b.has_sensitive_input()));
-        assert!(!store.browser.with_untracked(|b| b.open));
+        assert!(
+            store
+                .browser
+                .with_untracked(|b| b.action_ref_draft.is_empty()
+                    && b.action_key_draft.is_empty()
+                    && !b.open)
+        );
 
-        // (e) Quit wipes sensitive_input_draft immediately.
-        store
-            .browser
-            .update(|b| b.sensitive_input_draft = SECRET.into());
+        store.browser.update(|b| {
+            b.action_ref_draft = "e3".into();
+        });
         store.clear_browser_on_quit();
-        assert!(!store.browser.with_untracked(|b| b.has_sensitive_input()));
+        assert!(
+            store
+                .browser
+                .with_untracked(|b| b.action_ref_draft.is_empty())
+        );
 
         // Verify `switch_browser_to_isolated` emits the exact `/mnt/browser/ctl` command.
         while rx.try_recv().is_ok() {}

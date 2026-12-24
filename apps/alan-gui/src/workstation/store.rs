@@ -94,7 +94,16 @@ impl Store {
     }
 
     /// Refresh live Local VM Workstation substrate, disk, and snapshot status asynchronously.
+    ///
+    /// Never interrupts or kills an in-flight mutating VM operation (`boot`, `stop`, `snapshot`,
+    /// `rollback`, `reset`).
     pub fn refresh_workstation_status(&self) {
+        if self
+            .workstation
+            .with_untracked(|w| w.mutating_in_flight().is_some())
+        {
+            return;
+        }
         let name = self.workstation.with_untracked(|w| {
             validate_identifier("workstation name", &w.workstation_name)
                 .unwrap_or_else(|_| super::DEFAULT_WORKSTATION_NAME.to_string())
@@ -102,8 +111,25 @@ impl Store {
         self.run_workstation_status_request(WorkstationCliRequest::Status { name });
     }
 
+    fn reject_if_mutating_in_flight(&self) -> bool {
+        if let Some(active) = self.workstation.with_untracked(|w| w.mutating_in_flight()) {
+            let msg = format!(
+                "Cannot start operation while `{}` is still running; wait for completion or click Cancel first.",
+                active.wire()
+            );
+            self.workstation
+                .update(|w| w.last_error = Some(msg.clone()));
+            self.toast.set(Some((msg, false)));
+            return true;
+        }
+        false
+    }
+
     /// Boot the Local Persistent VM Workstation (fails closed when the VM substrate is unavailable).
     pub fn boot_workstation_vm(&self) {
+        if self.reject_if_mutating_in_flight() {
+            return;
+        }
         let validation = self.workstation.with_untracked(|w| {
             w.validate_boot().map(|name| {
                 let trimmed_root = w.host_root_draft.trim();
@@ -166,6 +192,9 @@ impl Store {
 
     /// Gracefully stop the running Local VM Workstation.
     pub fn stop_workstation_vm(&self) {
+        if self.reject_if_mutating_in_flight() {
+            return;
+        }
         let name = match self
             .workstation
             .with_untracked(|w| validate_identifier("workstation name", &w.workstation_name))
@@ -183,6 +212,9 @@ impl Store {
 
     /// Create an offline CoW snapshot of the Local VM Workstation private disk.
     pub fn create_workstation_snapshot(&self, snapshot_id: String, note: Option<String>) {
+        if self.reject_if_mutating_in_flight() {
+            return;
+        }
         let validated = self.workstation.with_untracked(|w| {
             let name = w.validate_offline_mutation("snapshot")?;
             let id = validate_identifier("snapshot ID", &snapshot_id)?;
@@ -277,6 +309,9 @@ impl Store {
         name: String,
         snapshot_id: String,
     ) {
+        if self.reject_if_mutating_in_flight() {
+            return;
+        }
         self.run_workstation_status_request(WorkstationCliRequest::Rollback { name, snapshot_id });
     }
 
@@ -324,6 +359,9 @@ impl Store {
         purge_snapshots: bool,
         disk_size_gib: Option<u64>,
     ) {
+        if self.reject_if_mutating_in_flight() {
+            return;
+        }
         self.run_workstation_status_request(WorkstationCliRequest::Reset {
             name,
             purge_snapshots,

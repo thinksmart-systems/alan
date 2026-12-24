@@ -272,6 +272,11 @@ impl WorkstationOperation {
             Self::Reset => "reset",
         }
     }
+
+    /// True for lifecycle or disk mutations that must never be silently killed by a status refresh.
+    pub const fn is_mutating(self) -> bool {
+        !matches!(self, Self::RefreshStatus)
+    }
 }
 
 /// In-flight CLI operation tied to a monotonic `request_id`.
@@ -345,6 +350,10 @@ impl WorkstationState {
 
     pub fn is_busy(&self) -> bool {
         self.in_flight.is_some()
+    }
+
+    pub fn mutating_in_flight(&self) -> Option<WorkstationOperation> {
+        self.in_flight.map(|f| f.op).filter(|op| op.is_mutating())
     }
 
     pub fn is_vm_running(&self) -> bool {

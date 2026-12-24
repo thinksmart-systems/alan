@@ -391,40 +391,20 @@ pub struct BrowserViewportFrame {
     pub captured_at: String,
 }
 
-/// Interactive browser action payload dispatched over `/mnt/browser/tabs/<id>/act`.
+/// Non-credential interactive browser action payload dispatched over `/mnt/browser/tabs/<id>/act`
+/// during non-takeover inspection only.
 ///
-/// Custom `Debug` unconditionally redacts `text` so credentials never reach tracing or panic logs.
-#[derive(Clone, PartialEq, Eq, Serialize)]
+/// Credentials (passwords, MFA/OTP, CAPTCHA, payment inputs) are NEVER forwarded through `/act`;
+/// they stay strictly inside the direct human browser window (`direct_human_viewport_only`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct BrowserActPayload {
     pub action: BrowserActionKind,
     #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
     pub ref_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delta_y: Option<i32>,
-}
-
-impl fmt::Debug for BrowserActPayload {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BrowserActPayload")
-            .field("action", &self.action)
-            .field("ref_id", &self.ref_id)
-            .field("text", &self.text.as_ref().map(|_| "[REDACTED]"))
-            .field("key", &self.key)
-            .field("delta_y", &self.delta_y)
-            .finish()
-    }
-}
-
-impl Drop for BrowserActPayload {
-    fn drop(&mut self) {
-        if let Some(ref mut secret) = self.text {
-            zeroize_string(secret);
-        }
-    }
 }
 
 /// Operation dispatched through the `aP` worker onto `/mnt/browser`.
@@ -535,22 +515,33 @@ fn extract_tab_id_from_text(text: &str) -> Option<String> {
     valid_tab_id(seg).then(|| seg.to_string())
 }
 
+/// Pending `/mnt/browser/ctl` `release <tab_id>` resolution awaiting worker confirmation
+/// before answering any linked AgentFS takeover Yield or closing the viewport.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingTakeoverResolution {
+    pub request_id: u64,
+    pub approve: bool,
+    pub linked_attention: Option<crate::state::Attention>,
+    pub active_yield_id: Option<String>,
+}
+
 /// UI-thread state for the live `/mnt/browser` takeover viewport.
 ///
-/// `sensitive_input_draft` is strictly ephemeral (never serialized, redacted in `Debug`, and
-/// overwritten with zeros on submit, cancel, resume, close, disconnect, and quit).
+/// Zero credential persistence: credentials are never entered into or stored by `Alan.app`
+/// (`direct_human_viewport_only` in the local browser window), and all ephemeral inspection
+/// input drafts are explicitly zeroed on close, cancel, resume, disconnect, and quit.
 #[derive(Clone, PartialEq, Eq)]
 pub struct BrowserViewportState {
     pub open: bool,
     pub instance_key: Option<Key>,
     pub selected_tab_id: Option<String>,
     pub linked_attention_id: Option<String>,
+    pub pending_resolution: Option<PendingTakeoverResolution>,
     pub frame: Option<BrowserViewportFrame>,
     pub loading_frame: bool,
     pub auto_refresh: bool,
     pub action_ref_draft: String,
     pub action_key_draft: String,
-    pub(crate) sensitive_input_draft: String,
     pub last_notice: Option<String>,
     pub last_error: Option<String>,
     pub request_seq: u64,
@@ -565,12 +556,12 @@ impl Default for BrowserViewportState {
             instance_key: None,
             selected_tab_id: None,
             linked_attention_id: None,
+            pending_resolution: None,
             frame: None,
             loading_frame: false,
             auto_refresh: true,
             action_ref_draft: String::new(),
             action_key_draft: String::new(),
-            sensitive_input_draft: String::new(),
             last_notice: None,
             last_error: None,
             request_seq: 0,
@@ -587,18 +578,11 @@ impl fmt::Debug for BrowserViewportState {
             .field("instance_key", &self.instance_key)
             .field("selected_tab_id", &self.selected_tab_id)
             .field("linked_attention_id", &self.linked_attention_id)
+            .field("pending_resolution", &self.pending_resolution.is_some())
             .field("loading_frame", &self.loading_frame)
             .field("auto_refresh", &self.auto_refresh)
             .field("action_ref_draft", &self.action_ref_draft)
             .field("action_key_draft", &self.action_key_draft)
-            .field(
-                "sensitive_input_draft",
-                &if self.sensitive_input_draft.is_empty() {
-                    "<empty>"
-                } else {
-                    "[REDACTED]"
-                },
-            )
             .field("last_notice", &self.last_notice)
             .field("last_error", &self.last_error)
             .field("request_seq", &self.request_seq)
@@ -608,18 +592,19 @@ impl fmt::Debug for BrowserViewportState {
 
 impl Drop for BrowserViewportState {
     fn drop(&mut self) {
-        self.clear_sensitive_inputs();
+        self.clear_ephemeral_inputs();
     }
 }
 
 impl BrowserViewportState {
-    /// Immediately overwrite and clear all ephemeral human takeover input buffers in memory.
-    pub fn clear_sensitive_inputs(&mut self) {
-        zeroize_string(&mut self.sensitive_input_draft);
+    /// Immediately overwrite and clear all ephemeral viewport input buffers in memory.
+    pub fn clear_ephemeral_inputs(&mut self) {
+        zeroize_string(&mut self.action_ref_draft);
+        zeroize_string(&mut self.action_key_draft);
     }
 
-    pub fn has_sensitive_input(&self) -> bool {
-        !self.sensitive_input_draft.is_empty()
+    pub fn is_releasing(&self) -> bool {
+        self.pending_resolution.is_some()
     }
 
     pub fn next_request_id(&mut self) -> u64 {
@@ -628,10 +613,10 @@ impl BrowserViewportState {
     }
 
     pub fn close_and_wipe(&mut self, active_yield_id: Option<&str>) {
-        self.clear_sensitive_inputs();
+        self.clear_ephemeral_inputs();
         self.open = false;
         self.loading_frame = false;
-        self.action_key_draft.clear();
+        self.pending_resolution = None;
         if let Some(id) = active_yield_id {
             self.dismissed_takeover_yield_id = Some(id.to_string());
         }

@@ -11,9 +11,9 @@ use crate::client::Session;
 use crate::worker::Update;
 
 use super::{
-    BROWSER_MOUNT_PATH, BrowserActPayload, BrowserActionKind, BrowserIntent, BrowserOp,
-    BrowserStatusDto, BrowserUpdate, BrowserViewportFrame, BrowserViewportHintDto,
-    MAX_SNAPSHOT_PREVIEW_BYTES, encode_png_data_uri, valid_tab_id,
+    BROWSER_MOUNT_PATH, BrowserActPayload, BrowserIntent, BrowserOp, BrowserStatusDto,
+    BrowserUpdate, BrowserViewportFrame, BrowserViewportHintDto, MAX_SNAPSHOT_PREVIEW_BYTES,
+    encode_png_data_uri, valid_tab_id,
 };
 
 const READ_TIMEOUT: Duration = Duration::from_secs(3);
@@ -199,24 +199,16 @@ pub(crate) async fn handle_intent(
             }
         },
         BrowserOp::Act { tab_id, payload } => {
-            // Never include `payload.text` in receipts or tracing!
             let action_label = payload.action.as_str();
             let res = write_act(&session.shell, &tab_id, &payload).await;
-            drop(payload);
             match res {
                 Ok(()) => {
                     dirty.notify_one();
-                    let msg = if action_label == BrowserActionKind::Type.as_str() {
-                        "Delivered input directly to browser tab (not logged or persisted)."
-                            .to_string()
-                    } else {
-                        format!("Browser action `{action_label}` completed.")
-                    };
                     let _ = updates.send(Update::Browser(BrowserUpdate::OpResult {
                         key,
                         request_id,
                         ok: true,
-                        message: msg,
+                        message: format!("Browser action `{action_label}` completed."),
                         blocked_by_takeover: false,
                     }));
                 }
@@ -245,13 +237,11 @@ pub(crate) async fn handle_intent(
 
 /// Explicit user-initiated handoff to focus the local isolated Chromium window during takeover.
 ///
-/// Never runs during automated `nsh-agent/0.3` actions and never touches primary-browser cookie
-/// stores under `~/Library/`.
+/// Must be invoked off the NSH UI thread (e.g. via `blocking(...)`) after checking
+/// `is_agent_action_in_progress()` on the UI thread. Never touches primary-browser cookie stores
+/// under `~/Library/`.
 #[cfg(target_os = "macos")]
 pub fn focus_local_browser_window(hint: &BrowserViewportHintDto) -> Result<String, String> {
-    if nsh_ui_sdk::is_agent_action_in_progress() {
-        return Ok("Suppressed window focus during automated agent action.".to_string());
-    }
     let candidates = match hint.backend {
         super::BrowserBackendKind::Isolated => ["Chromium", "Google Chrome"],
         super::BrowserBackendKind::PrimaryBridge => ["Google Chrome", "Chromium"],

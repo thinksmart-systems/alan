@@ -527,3 +527,124 @@ fn settings_workstation_agent_bridge_controls_and_tab_wiring() {
         );
     });
 }
+
+#[test]
+fn open_project_fails_closed_under_local_vm_when_unavailable_or_stopped() {
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        let _reg = install_agent_bridge(store);
+        (view(), store)
+    });
+
+    harness.with_agent(move |_| {
+        // 1. Unavailable VM substrate -> open_project fails closed, never wakes Host-Native.
+        store.workstation.update(|w| {
+            w.status = Some(sample_status(false, false, vec![]));
+            w.select_placement(WorkstationPlacement::LocalVm);
+        });
+        store.open_project(
+            PathBuf::from("/tmp/alan-proj-fail-closed"),
+            crate::host_runner::LaunchMode::Fresh,
+            crate::host_runner::Posture::Governed,
+        );
+        assert!(
+            store.waking_projects.with_untracked(|s| s.is_empty()),
+            "must not start a Host-Native launch when LocalVm substrate is unavailable"
+        );
+        assert!(store.workstation.with_untracked(|w| {
+            w.last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("not silently downgrade")
+        }));
+
+        // 2. Available substrate but VM stopped -> open_project still fails closed.
+        store.workstation.update(|w| {
+            w.status = Some(sample_status(true, false, vec![]));
+            w.last_error = None;
+        });
+        store.open_project(
+            PathBuf::from("/tmp/alan-proj-stopped-vm"),
+            crate::host_runner::LaunchMode::Fresh,
+            crate::host_runner::Posture::Governed,
+        );
+        assert!(
+            store.waking_projects.with_untracked(|s| s.is_empty()),
+            "must not silently launch Host-Native when LocalVm is stopped"
+        );
+        assert!(store.workstation.with_untracked(|w| {
+            w.last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("is not running")
+        }));
+    });
+}
+
+#[test]
+fn refresh_and_concurrent_mutations_never_kill_in_flight_vm_operation() {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let _guard = rt.enter();
+    let mut runner_inner = MockCliRunner::new(sample_status(true, false, vec![]));
+    runner_inner.delay = Duration::from_millis(80);
+    let runner = Arc::new(runner_inner);
+    let calls = Arc::clone(&runner.calls);
+    let runner_for_mount = Arc::clone(&runner);
+
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(move || {
+        let store = Store::new();
+        let _reg = install_agent_bridge(store);
+        store.set_workstation_cli_runner(runner_for_mount);
+        (view(), store)
+    });
+
+    // Start a slow Boot operation.
+    harness.with_agent(move |_| {
+        store.workstation.update(|w| {
+            w.status = Some(sample_status(true, false, vec![]));
+        });
+        store.boot_workstation_vm();
+        assert_eq!(
+            store.workstation.with_untracked(|w| w.mutating_in_flight()),
+            Some(WorkstationOperation::Boot)
+        );
+        let boot_req_id = store.workstation.with_untracked(|w| w.active_request_id);
+
+        // Navigating to Workstation tab / clicking Refresh must NOT cancel Boot.
+        store.refresh_workstation_status();
+        assert_eq!(
+            store.workstation.with_untracked(|w| w.active_request_id),
+            boot_req_id
+        );
+        assert_eq!(
+            store.workstation.with_untracked(|w| w.mutating_in_flight()),
+            Some(WorkstationOperation::Boot)
+        );
+
+        // A concurrent Stop attempt while Boot is running must be rejected without killing Boot.
+        store.stop_workstation_vm();
+        assert_eq!(
+            store.workstation.with_untracked(|w| w.active_request_id),
+            boot_req_id
+        );
+        assert!(store.workstation.with_untracked(|w| {
+            w.last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("still running")
+        }));
+    });
+
+    // Boot completes cleanly despite the intervening refresh and rejected concurrent stop.
+    for _ in 0..80 {
+        harness.flush_tasks();
+        if !harness.with_agent(move |_| store.workstation.with_untracked(|w| w.is_busy())) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    harness.with_agent(move |_| {
+        assert!(store.workstation.with_untracked(|w| w.is_vm_running()));
+    });
+    assert_eq!(calls.lock().unwrap().len(), 1);
+}

@@ -285,12 +285,11 @@ pub(crate) fn render_top_bar_pills(store: Store) -> View {
 
 fn high_impact_card(store: Store, instance_key: String, req: HighImpactYieldDto) -> View {
     let tab_id = req.tab_id.clone();
-    let linked = store.find_matching_browser_attention(&instance_key, Some(&tab_id));
-    let matched_att = linked.and_then(|id| {
-        untracked(|| store.attention())
-            .into_iter()
-            .find(|a| a.identity() == id)
-    });
+    let matched_att = store.find_matching_high_impact_attention(
+        &instance_key,
+        Some(&tab_id),
+        Some(&req.yield_id),
+    );
 
     let actions = match matched_att {
         Some(att) => {
@@ -533,137 +532,161 @@ fn render_viewport_body(store: Store, key: String, status: Option<BrowserStatusD
         card().p(px(10.0)).bg(ink::well).child(inner)
     });
 
-    let controls_bar = column()
-        .gap(px(8.0))
-        .child(
-            row()
+    let takeover_active = status.as_ref().is_some_and(|s| s.takeover.active);
+    let controls_bar = dynamic(move || {
+        let shielded = takeover_active
+            || store
+                .browser
+                .with(|b| b.frame.as_ref().is_some_and(|f| f.blocked_by_takeover));
+        if shielded {
+            // During active takeover, real `browserfs` blocks `/mnt/browser/tabs/<id>/act` with
+            // `NoAccess` and enforces `direct_human_viewport_only`. Hide `/act` controls and direct
+            // human input strictly to the isolated browser window.
+            return row()
                 .flex_wrap()
-                .gap(px(6.0))
+                .gap(px(8.0))
+                .items_center()
+                .child(button_sized(
+                    "Focus Browser Window",
+                    Tone::Primary,
+                    BtnSize::Xs,
+                    move || store.focus_browser_takeover_window(),
+                ))
                 .child(button_sized("Refresh Frame", Tone::Plain, BtnSize::Xs, move || {
                     store.refresh_browser_frame();
                 }))
-                .child(button_sized("Scroll Up", Tone::Plain, BtnSize::Xs, move || {
-                    store.browser_takeover_scroll(-320);
-                }))
-                .child(button_sized(
-                    "Scroll Down",
-                    Tone::Plain,
-                    BtnSize::Xs,
-                    move || store.browser_takeover_scroll(320),
-                ))
-                .child(button_sized("Back", Tone::Plain, BtnSize::Xs, move || {
-                    store.browser_takeover_nav(BrowserActionKind::Back);
-                }))
-                .child(button_sized("Forward", Tone::Plain, BtnSize::Xs, move || {
-                    store.browser_takeover_nav(BrowserActionKind::Forward);
-                }))
-                .child(button_sized("Reload", Tone::Plain, BtnSize::Xs, move || {
-                    store.browser_takeover_nav(BrowserActionKind::Reload);
-                }))
-                .child(view().flex_1())
-                .child(button_sized(
-                    "Focus Browser Window",
-                    Tone::Plain,
-                    BtnSize::Xs,
-                    move || store.focus_browser_takeover_window(),
-                )),
-        )
-        .child(
-            row()
-                .gap(px(8.0))
-                .child(
-                    view()
-                        .w(px(110.0))
-                        .h(px(28.0))
-                        .px(px(8.0))
-                        .justify_center()
-                        .rounded(px(R_SM))
-                        .border_1()
-                        .border_color(ink::line_strong)
-                        .bg(ink::well)
-                        .child(
-                            input()
-                                .placeholder("Ref (e.g. e1)")
-                                .value(move || store.browser.with(|b| b.action_ref_draft.clone()))
-                                .on_change(move |v: &str| {
-                                    store
-                                        .browser
-                                        .update(|b| b.action_ref_draft = v.to_string());
-                                }),
-                        ),
-                )
-                .child(button_sized("Click Ref", Tone::Plain, BtnSize::Xs, move || {
-                    let r = store.browser.with_untracked(|b| b.action_ref_draft.clone());
-                    store.browser_takeover_click(r);
-                }))
-                .child(
-                    view()
-                        .w(px(110.0))
-                        .h(px(28.0))
-                        .px(px(8.0))
-                        .justify_center()
-                        .rounded(px(R_SM))
-                        .border_1()
-                        .border_color(ink::line_strong)
-                        .bg(ink::well)
-                        .child(
-                            input()
-                                .placeholder("Key (Enter)")
-                                .value(move || store.browser.with(|b| b.action_key_draft.clone()))
-                                .on_change(move |v: &str| {
-                                    store
-                                        .browser
-                                        .update(|b| b.action_key_draft = v.to_string());
-                                })
-                                .on_submit(move |v: &str| {
-                                    store.browser_takeover_press_key(v.to_string());
-                                }),
-                        ),
-                )
-                .child(button_sized("Press Key", Tone::Plain, BtnSize::Xs, move || {
-                    let k = store.browser.with_untracked(|b| b.action_key_draft.clone());
-                    store.browser_takeover_press_key(k);
-                })),
-        )
-        .child(
-            row()
-                .gap(px(8.0))
-                .child(
-                    view()
-                        .flex_1()
-                        .h(px(28.0))
-                        .px(px(8.0))
-                        .justify_center()
-                        .rounded(px(R_SM))
-                        .border_1()
-                        .border_color(ink::line_strong)
-                        .bg(ink::well)
-                        .child(
-                            input()
-                                .masked(true)
-                                .placeholder(
-                                    "Ephemeral human input (zeroed on submit/close; never logged or saved)",
-                                )
-                                .value(move || {
-                                    store.browser.with(|b| b.sensitive_input_draft.clone())
-                                })
-                                .on_change(move |v: &str| {
-                                    store
-                                        .browser
-                                        .update(|b| b.sensitive_input_draft = v.to_string());
-                                })
-                                .on_submit(move |_: &str| {
-                                    store.browser_takeover_send_sensitive_text();
-                                }),
-                        ),
-                )
-                .child(button_sized("Send Input", Tone::Plain, BtnSize::Xs, move || {
-                    store.browser_takeover_send_sensitive_text();
-                }))
-                .child(button_sized("Wipe", Tone::Quiet, BtnSize::Xs, move || {
-                    store.browser.update(|b| b.clear_sensitive_inputs());
-                })),
-        );
+                .child(caption(
+                    "Direct human window entry only — credentials never cross /mnt/browser/act or Agent Tape.",
+                ));
+        }
+
+        column()
+            .gap(px(8.0))
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(button_sized(
+                        "Refresh Frame",
+                        Tone::Plain,
+                        BtnSize::Xs,
+                        move || {
+                            store.refresh_browser_frame();
+                        },
+                    ))
+                    .child(button_sized(
+                        "Scroll Up",
+                        Tone::Plain,
+                        BtnSize::Xs,
+                        move || {
+                            store.browser_takeover_scroll(-320);
+                        },
+                    ))
+                    .child(button_sized(
+                        "Scroll Down",
+                        Tone::Plain,
+                        BtnSize::Xs,
+                        move || store.browser_takeover_scroll(320),
+                    ))
+                    .child(button_sized("Back", Tone::Plain, BtnSize::Xs, move || {
+                        store.browser_takeover_nav(BrowserActionKind::Back);
+                    }))
+                    .child(button_sized(
+                        "Forward",
+                        Tone::Plain,
+                        BtnSize::Xs,
+                        move || {
+                            store.browser_takeover_nav(BrowserActionKind::Forward);
+                        },
+                    ))
+                    .child(button_sized(
+                        "Reload",
+                        Tone::Plain,
+                        BtnSize::Xs,
+                        move || {
+                            store.browser_takeover_nav(BrowserActionKind::Reload);
+                        },
+                    ))
+                    .child(view().flex_1())
+                    .child(button_sized(
+                        "Focus Browser Window",
+                        Tone::Plain,
+                        BtnSize::Xs,
+                        move || store.focus_browser_takeover_window(),
+                    )),
+            )
+            .child(
+                row()
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .w(px(110.0))
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .justify_center()
+                            .rounded(px(R_SM))
+                            .border_1()
+                            .border_color(ink::line_strong)
+                            .bg(ink::well)
+                            .child(
+                                input()
+                                    .placeholder("Ref (e.g. e1)")
+                                    .value(move || {
+                                        store.browser.with(|b| b.action_ref_draft.clone())
+                                    })
+                                    .on_change(move |v: &str| {
+                                        store
+                                            .browser
+                                            .update(|b| b.action_ref_draft = v.to_string());
+                                    }),
+                            ),
+                    )
+                    .child(button_sized(
+                        "Click Ref",
+                        Tone::Plain,
+                        BtnSize::Xs,
+                        move || {
+                            let r = store.browser.with_untracked(|b| b.action_ref_draft.clone());
+                            store.browser_takeover_click(r);
+                        },
+                    ))
+                    .child(
+                        view()
+                            .w(px(110.0))
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .justify_center()
+                            .rounded(px(R_SM))
+                            .border_1()
+                            .border_color(ink::line_strong)
+                            .bg(ink::well)
+                            .child(
+                                input()
+                                    .placeholder("Key (Enter)")
+                                    .value(move || {
+                                        store.browser.with(|b| b.action_key_draft.clone())
+                                    })
+                                    .on_change(move |v: &str| {
+                                        store
+                                            .browser
+                                            .update(|b| b.action_key_draft = v.to_string());
+                                    })
+                                    .on_submit(move |v: &str| {
+                                        store.browser_takeover_press_key(v.to_string());
+                                    }),
+                            ),
+                    )
+                    .child(button_sized(
+                        "Press Key",
+                        Tone::Plain,
+                        BtnSize::Xs,
+                        move || {
+                            let k = store.browser.with_untracked(|b| b.action_key_draft.clone());
+                            store.browser_takeover_press_key(k);
+                        },
+                    )),
+            )
+    });
 
     let confirmations = status
         .as_ref()
