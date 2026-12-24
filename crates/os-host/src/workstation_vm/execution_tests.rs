@@ -88,6 +88,13 @@ async fn attached_workstation_root_agent_routes_bash_execution_through_vm_backen
             json!({ "command": "pwd", "cwd": "/etc" }),
         ),
         mock_text_response("vm commands completed"),
+        // Second turn runs after `! cd /mnt/personal/myproj` without explicit `cwd` argument.
+        mock_bash_call("call-vm-pwd-sub", json!({ "command": "pwd" })),
+        mock_bash_call(
+            "call-vm-write-sub",
+            json!({ "command": "write inside.txt from-shared-cwd" }),
+        ),
+        mock_text_response("subdir turn completed"),
     ]);
 
     let provider_for_boot = provider.clone();
@@ -121,6 +128,16 @@ async fn attached_workstation_root_agent_routes_bash_execution_through_vm_backen
         .await
         .unwrap();
 
+    // Create a personal project subdirectory to verify standalone `! cd /mnt/personal/myproj`.
+    fs::create_dir_all(
+        manager
+            .disk_layout("exec-box")
+            .unwrap()
+            .personal_dir
+            .join("myproj"),
+    )
+    .unwrap();
+
     // Attach through the unified LocalAttachment aP surface (`alan attach --workstation`).
     let attached = vm.attach().await.unwrap();
     let shell = Shell::new(attached.root);
@@ -133,13 +150,43 @@ async fn attached_workstation_root_agent_routes_bash_execution_through_vm_backen
         .unwrap();
     wait_for_turn_idle(&mut events, "vm bash execution").await;
 
-    // Prove the command actually executed inside the VM substrate (not host-native BashTool).
+    // Shared `! cd /mnt/personal/myproj` works without any separate Host Mount grant.
+    let cd_ok = "alan-input-v1\n{\"version\":1,\"submission_id\":\"22222222-2222-4222-8222-222222222222\",\"intent\":\"command\",\"mode\":\"follow_up\",\"body\":\"cd /mnt/personal/myproj\"}";
+    shell
+        .write("/agent/root/io/input", cd_ok.as_bytes())
+        .await
+        .unwrap();
+    wait_for_turn_idle(&mut events, "workstation cd /mnt/personal/myproj").await;
+
+    // Missing subdirectory fails closed without clobbering the selected shared cwd.
+    let cd_missing = "alan-input-v1\n{\"version\":1,\"submission_id\":\"33333333-3333-4333-8333-333333333333\",\"intent\":\"command\",\"mode\":\"follow_up\",\"body\":\"cd /mnt/personal/does-not-exist\"}";
+    shell
+        .write("/agent/root/io/input", cd_missing.as_bytes())
+        .await
+        .unwrap();
+    wait_for_turn_idle(&mut events, "workstation cd missing").await;
+
+    // Subsequent Agent bash calls inherit `/mnt/personal/myproj` -> `/personal/myproj` inside VM.
+    let sub_turn = "alan-input-v1\n{\"version\":1,\"submission_id\":\"44444444-4444-4444-8444-444444444444\",\"intent\":\"agent\",\"mode\":\"follow_up\",\"body\":\"run commands inside shared cwd\"}";
+    shell
+        .write("/agent/root/io/input", sub_turn.as_bytes())
+        .await
+        .unwrap();
+    wait_for_turn_idle(&mut events, "vm bash execution in shared cwd").await;
+
+    // Prove commands actually executed inside the VM substrate (not host-native BashTool).
     let commands = substrate.recorded_commands();
     assert!(
         commands
             .iter()
             .any(|cmd| cmd == "write agent-vm.txt ran-inside-vm"),
         "expected VM substrate to execute attached bash call; recorded={commands:?}"
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|cmd| cmd == "cd '/personal/myproj' || exit $?\npwd"),
+        "expected subsequent bash command to inherit `/personal/myproj`; recorded={commands:?}"
     );
     // Out-of-VM host cwd `/etc` must fail closed before reaching the substrate.
     assert!(
@@ -151,6 +198,10 @@ async fn attached_workstation_root_agent_routes_bash_execution_through_vm_backen
         b"ran-inside-vm"
     );
     assert_eq!(
+        shell.cat("/mnt/personal/myproj/inside.txt").await.unwrap(),
+        b"from-shared-cwd"
+    );
+    assert_eq!(
         shell.cat("/srv/workstation/placement").await.unwrap(),
         b"local_vm\n"
     );
@@ -158,6 +209,10 @@ async fn attached_workstation_root_agent_routes_bash_execution_through_vm_backen
     assert!(
         recorded.contains("wrote agent-vm.txt"),
         "expected VM bash tool stdout in tool results: {recorded}"
+    );
+    assert!(
+        recorded.contains("/personal/myproj"),
+        "expected `/personal/myproj` pwd output in tool results: {recorded}"
     );
     assert!(
         recorded.contains("outside the Local VM Workstation mounts"),

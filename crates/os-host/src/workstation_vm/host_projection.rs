@@ -208,6 +208,11 @@ impl GuardedHostProjection {
         self.tree.clone()
     }
 
+    /// Underlying Secret-Guard-enforced `HostDirFs` for per-process Host Mount projection.
+    pub(crate) fn host_dir_fs(&self) -> Arc<HostDirFs> {
+        self.tree.clone()
+    }
+
     /// Immediately revoke the underlying `HostDirFs` and shut down the VM projection bridge.
     ///
     /// Any open fids or retained connections immediately fail closed with `ErrorCode::NoAccess`.

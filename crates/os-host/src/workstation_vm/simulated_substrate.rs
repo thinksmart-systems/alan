@@ -116,9 +116,29 @@ impl VmSubstrate for SimulatedVmSubstrate {
             spec
         };
 
-        let personal = &spec.personal_dir;
+        let mut active_dir = spec.personal_dir.clone();
+        let mut active_guest_cwd = "/personal".to_string();
         let rootfs = &spec.rootfs_dir;
-        let trimmed = command.trim();
+        let mut trimmed = command.trim();
+        // Support `WorkstationVmBashTool`'s non-default cwd prefix (`cd '/personal/<sub>' || exit $?\n<cmd>`).
+        if let Some((first_line, rest)) = trimmed.split_once('\n')
+            && let Some(dir_quoted) = first_line
+                .strip_prefix("cd '")
+                .and_then(|s| s.strip_suffix("' || exit $?"))
+        {
+            let rel = dir_quoted
+                .strip_prefix("/personal/")
+                .with_context(|| format!("simulated VM unsupported cd target `{dir_quoted}`"))?;
+            let resolved = safe_relative_target(&spec.personal_dir, rel)?;
+            ensure!(
+                resolved.is_dir(),
+                "simulated VM directory does not exist: {dir_quoted}"
+            );
+            active_dir = resolved;
+            active_guest_cwd = dir_quoted.to_string();
+            trimmed = rest.trim();
+        }
+        let personal = &active_dir;
         if let Some(rest) = trimmed.strip_prefix("write ") {
             let (rel, content) = rest
                 .split_once(' ')
@@ -177,7 +197,7 @@ impl VmSubstrate for SimulatedVmSubstrate {
         if trimmed == "pwd" {
             return Ok(VmExecOutput {
                 exit_code: 0,
-                stdout: "/personal\n".to_string(),
+                stdout: format!("{active_guest_cwd}\n"),
                 stderr: String::new(),
             });
         }
