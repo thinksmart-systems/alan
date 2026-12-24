@@ -98,23 +98,19 @@ fn authentic_alan_paper_and_slate_palette_adapts_cleanly() {
         );
     }
     const {
-        // Paper Light: dark ink (#172038) on warm paper (#FBFAF4); card (#FFFEF9) lifts above canvas.
+        // Light mode: crisp black ink (#000000) on pure white canvas (#FFFFFF).
         assert!(
-            ThemePalette::TEXT_PRIMARY.light.l < 0.25 && ThemePalette::BG_CANVAS.light.l > 0.94,
-            "Paper light mode text/canvas contrast invariant"
+            ThemePalette::TEXT_PRIMARY.light.l < 0.05 && ThemePalette::BG_CANVAS.light.l > 0.99,
+            "Light mode text/canvas contrast invariant"
         );
+        // Dark mode: pure white ink (#FFFFFF) on true OLED black canvas (#000000); elevated sheets lift.
         assert!(
-            ThemePalette::SURFACE_CARD.light.l > ThemePalette::BG_CANVAS.light.l,
-            "Paper light mode cards lift above canvas"
-        );
-        // Slate Dark: warm off-white ink (#EDECE2) on slate (#191F2A); card (#1F2634) lifts above canvas.
-        assert!(
-            ThemePalette::TEXT_PRIMARY.dark.l > 0.85 && ThemePalette::BG_CANVAS.dark.l < 0.20,
-            "Slate dark mode text/canvas contrast invariant"
+            ThemePalette::TEXT_PRIMARY.dark.l > 0.99 && ThemePalette::BG_CANVAS.dark.l < 0.01,
+            "OLED Dark mode text/canvas contrast invariant"
         );
         assert!(
             ThemePalette::SURFACE_CARD.dark.l > ThemePalette::BG_CANVAS.dark.l,
-            "Slate dark mode cards lift above slate canvas"
+            "Dark mode elevated sheets lift above OLED black canvas"
         );
     }
 }
@@ -270,15 +266,21 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
         ..MobileUiState::default()
     };
 
-    // Level 1: Home top chrome, unified grouped list, and single Quick Dispatch capsule.
+    // Level 1: Home 3-element floating Liquid Glass top bar, borderless grouped list,
+    // and 2-element floating Liquid Glass bottom bar.
     let _home_top = home_top_chrome(
+        &state.host_label,
+        &state.transport_state,
         &state.update_status,
+        false,
         state.status_banner.as_deref(),
         insets,
         None,
         Arc::clone(&noop),
+        Arc::clone(&noop),
     );
-    let _home_dock = home_quick_dispatch_dock("Ask Alan".to_string(), insets, None, &cb);
+    let _home_dock =
+        home_quick_dispatch_dock("officelab", "Ask Alan".to_string(), insets, None, &cb);
 
     let card = YieldCard::from_files(
         "/agent/200",
@@ -305,15 +307,30 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
         stream_offset: 0,
         new_output_delta: "cargo test passed".to_string(),
     };
+    let empty_collapsed = BTreeSet::new();
+    let toggle_group: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|_| {});
     let _home_list = home_list_view(
         std::slice::from_ref(&ws),
         std::slice::from_ref(&card),
         "officelab",
+        false,
+        &empty_collapsed,
         insets,
+        Arc::clone(&toggle_group),
         Arc::clone(&open_ws),
         Arc::clone(&noop),
     );
-    let _empty_home = home_list_view(&[], &[], "", insets, open_ws, Arc::clone(&noop));
+    let _empty_home = home_list_view(
+        &[],
+        &[],
+        "",
+        false,
+        &empty_collapsed,
+        insets,
+        toggle_group,
+        open_ws,
+        Arc::clone(&noop),
+    );
 
     // Level 2: Detail top chrome, continuous editorial Tape, and morphing Decision/Reply dock.
     let _detail_top = detail_top_chrome(

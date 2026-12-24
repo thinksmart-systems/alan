@@ -1,6 +1,8 @@
-//! Floating iOS 26 Liquid Glass top chrome for the Two-Layer Apple HIG shell
-//! (`Home` Large Title + circular Settings button, and `Workstream Detail` Back pill +
-//! title/subtitle + `···` Actions button).
+//! Floating iOS 26 Liquid Glass top chrome for the Two-Layer Apple HIG shell:
+//! - **Level 1 (Home)**: 3 crisp elements in 1 row below top safe area:
+//!   minimal `Alan` monogram · Floating Liquid Glass Host Switcher Pill (`laptop` + live dot + host + `⌄`)
+//!   · Paired Liquid Glass Pill (Filter toggle + Settings gear with amber OTA dot).
+//! - **Level 2 (Workstream Detail)**: `< Alan` Liquid Glass back pill · title/subtitle · `···` Actions button.
 
 use std::sync::Arc;
 
@@ -35,7 +37,7 @@ pub fn status_dot_color(state: &TransportState) -> AdaptiveColor {
 }
 
 /// Top padding inside the Home scrollable list so content begins cleanly below
-/// the Large Title header while scrolling edge-to-edge behind it.
+/// the floating Liquid Glass top bar while scrolling edge-to-edge behind it.
 pub fn content_top_clearance(insets: SafeAreaInsets) -> f32 {
     insets.top + TOP_CHROME_HEIGHT_PT + 20.0
 }
@@ -46,24 +48,50 @@ pub fn detail_top_clearance(insets: SafeAreaInsets) -> f32 {
     insets.top + TOP_CHROME_HEIGHT_PT + 16.0
 }
 
-/// Level 1 Home top navigation bar:
-/// - Left: Large Title `Alan` (32pt Bold).
-/// - Right: ONE circular Liquid Glass Settings button (`gearshape`, with subtle amber dot
-///   when an OTA update is available) opening the Settings & Hosts Sheet.
+/// Level 1 Home floating Liquid Glass top bar (3 crisp elements in 1 row below top safe area):
+/// - Left: minimal `Alan` monogram mark.
+/// - Center-left: Floating Liquid Glass Host Switcher Pill (`laptop` + live dot + host name + `⌄`).
+/// - Right: Paired Liquid Glass Pill containing Filter (`needs_you_only` toggle) + Settings gear
+///   (with subtle amber dot when an OTA update is available) inside ONE shared glass capsule.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pure top chrome projection taking host/transport/update/filter state, insets, scroll ref, and callbacks"
+)]
 pub fn home_top_chrome(
+    host_label: &str,
+    transport_state: &TransportState,
     update_status: &UpdateStatus,
+    needs_you_filter: bool,
     status_banner: Option<&str>,
     insets: SafeAreaInsets,
     scroll_ref: Option<ElementRef>,
+    on_toggle_filter: Arc<dyn Fn() + Send + Sync>,
     on_open_settings: Arc<dyn Fn() + Send + Sync>,
 ) -> View {
     let has_ota_update = matches!(update_status, UpdateStatus::Available { .. });
+    let dot_color = status_dot_color(transport_state);
+    let host_title = if host_label.is_empty() {
+        "Pair Mac".to_string()
+    } else {
+        host_label.to_string()
+    };
+    let open_host_sheet = Arc::clone(&on_open_settings);
 
-    let mut settings_btn = hstack()
-        .relative()
-        .w(px(HIG_MIN_TAP_TARGET_PT))
-        .h(px(HIG_MIN_TAP_TARGET_PT))
-        .justify_center()
+    // 1. Minimal Alan brand monogram on the left.
+    let brand_mark = hstack().min_h(px(HIG_MIN_TAP_TARGET_PT)).pr(px(2.0)).child(
+        text("Alan")
+            .text_size(px(19.0))
+            .font_weight(FontWeight::BOLD)
+            .letter_spacing(px(-0.6))
+            .text_color(ThemePalette::TEXT_PRIMARY),
+    );
+
+    // 2. Center-left Floating Liquid Glass Host Switcher Pill (laptop + dot + host + ⌄).
+    let host_pill = hstack()
+        .min_w(px(HIG_MIN_TAP_TARGET_PT))
+        .min_h(px(HIG_MIN_TAP_TARGET_PT))
+        .px(px(13.0))
+        .gap(px(7.0))
         .rounded(px(PILL_RADIUS_PT))
         .border_curve(BorderCurve::Continuous)
         .bg(ThemePalette::glass_chrome_tint())
@@ -74,20 +102,77 @@ pub fn home_top_chrome(
         .cursor_pointer()
         .on_press(move || {
             haptic(Haptic::Selection);
+            open_host_sheet();
+        })
+        .child(icons::symbol_svg(
+            icons::LAPTOP,
+            15.0,
+            ThemePalette::TEXT_SECONDARY,
+        ))
+        .child(
+            view()
+                .w(px(7.0))
+                .h(px(7.0))
+                .rounded(px(PILL_RADIUS_PT))
+                .bg(dot_color),
+        )
+        .child(
+            text(host_title)
+                .text_size(px(14.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .letter_spacing(px(-0.2))
+                .text_color(ThemePalette::TEXT_PRIMARY)
+                .truncate(),
+        )
+        .child(icons::symbol_svg(
+            icons::CHEVRON_DOWN,
+            13.0,
+            ThemePalette::TEXT_TERTIARY,
+        ));
+
+    // 3. Right Paired Liquid Glass Pill: Filter toggle + Settings gear inside ONE shared capsule.
+    let filter_color = if needs_you_filter {
+        ThemePalette::ACCENT_BLUE
+    } else {
+        ThemePalette::TEXT_PRIMARY
+    };
+    let mut filter_btn = hstack()
+        .w(px(40.0))
+        .h(px(HIG_MIN_TAP_TARGET_PT))
+        .justify_center()
+        .rounded(px(PILL_RADIUS_PT))
+        .cursor_pointer()
+        .on_press(move || {
+            haptic(Haptic::Selection);
+            on_toggle_filter();
+        })
+        .child(icons::symbol_svg(icons::FILTER, 17.0, filter_color));
+    if needs_you_filter {
+        filter_btn = filter_btn.bg(ThemePalette::ACCENT_BLUE_TINT);
+    }
+
+    let mut gear_btn = hstack()
+        .relative()
+        .w(px(40.0))
+        .h(px(HIG_MIN_TAP_TARGET_PT))
+        .justify_center()
+        .rounded(px(PILL_RADIUS_PT))
+        .cursor_pointer()
+        .on_press(move || {
+            haptic(Haptic::Selection);
             on_open_settings();
         })
         .child(icons::symbol_svg(
             icons::GEAR,
-            19.0,
+            18.0,
             ThemePalette::TEXT_PRIMARY,
         ));
-
     if has_ota_update {
-        settings_btn = settings_btn.child(
+        gear_btn = gear_btn.child(
             view()
                 .absolute()
                 .top(px(8.0))
-                .right(px(8.0))
+                .right(px(7.0))
                 .w(px(7.0))
                 .h(px(7.0))
                 .rounded(px(PILL_RADIUS_PT))
@@ -95,19 +180,35 @@ pub fn home_top_chrome(
         );
     }
 
+    let paired_right_pill = hstack()
+        .min_h(px(HIG_MIN_TAP_TARGET_PT))
+        .px(px(4.0))
+        .gap(px(2.0))
+        .rounded(px(PILL_RADIUS_PT))
+        .border_curve(BorderCurve::Continuous)
+        .bg(ThemePalette::glass_chrome_tint())
+        .backdrop_blur(px(24.0))
+        .glass_effect(GlassEffect::Regular.interactive())
+        .border_1()
+        .border_color(ThemePalette::BORDER_HAIRLINE)
+        .child(filter_btn)
+        .child(gear_btn);
+
+    let left_group = hstack()
+        .flex_1()
+        .min_w(px(0.0))
+        .gap(px(10.0))
+        .pointer_events(PointerEvents::BoxNone)
+        .child(brand_mark)
+        .child(host_pill);
+
     let mut row = hstack()
         .w_full()
         .justify_between()
         .gap(px(HIG_CONTROL_GAP_PT))
         .pointer_events(PointerEvents::BoxNone)
-        .child(
-            text("Alan")
-                .text_size(px(32.0))
-                .font_weight(FontWeight::BOLD)
-                .letter_spacing(px(-0.9))
-                .text_color(ThemePalette::TEXT_PRIMARY),
-        )
-        .child(settings_btn);
+        .child(left_group)
+        .child(paired_right_pill);
 
     if let Some(scroll_handle) = scroll_ref {
         row = row.scroll_edge_element(Some(scroll_handle), ScrollEdge::Top);
@@ -119,7 +220,7 @@ pub fn home_top_chrome(
         .left(px(0.0))
         .right(px(0.0))
         .pt(px(insets.top + 8.0))
-        .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT + 4.0))
+        .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
         .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT))
         .gap(px(6.0))
         .pointer_events(PointerEvents::BoxNone)

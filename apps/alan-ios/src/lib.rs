@@ -266,6 +266,8 @@ pub fn AlanIosApp() -> impl IntoElement {
     let ui_state = signal(controller.ui_state());
     let active_sheet = signal(ActiveSheet::None);
     let expanded_steps = signal(BTreeSet::<String>::new());
+    let collapsed_groups = signal(BTreeSet::<String>::new());
+    let needs_you_filter = signal(false);
 
     let (state_tx, mut state_rx) = tokio::sync::mpsc::unbounded_channel::<MobileUiState>();
     let dispatch = spawn_controller_bridge(
@@ -340,12 +342,24 @@ pub fn AlanIosApp() -> impl IntoElement {
             }
         });
     });
+    let toggle_group: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |group_key| {
+        collapsed_groups.update(|set| {
+            if !set.remove(&group_key) {
+                set.insert(group_key);
+            }
+        });
+    });
+    let toggle_filter: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        needs_you_filter.update(|flag| *flag = !*flag);
+    });
 
     let route_dispatch = Arc::clone(&dispatch);
     let route_open_settings = Arc::clone(&open_settings_sheet);
     let route_open_diff = Arc::clone(&open_diff_sheet);
     let route_open_actions = Arc::clone(&open_actions_sheet);
     let route_toggle_steps = Arc::clone(&toggle_steps);
+    let route_toggle_group = Arc::clone(&toggle_group);
+    let route_toggle_filter = Arc::clone(&toggle_filter);
 
     let screen_content = each(
         move || vec![route_memo.get()],
@@ -357,16 +371,30 @@ pub fn AlanIosApp() -> impl IntoElement {
                     let home_scroll_ref = element_ref();
                     let list_open_ws_cb = Arc::clone(&route_dispatch);
                     let list_open_settings = Arc::clone(&route_open_settings);
+                    let list_toggle_group = Arc::clone(&route_toggle_group);
                     let list_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
                     let list_view = each(
                         move || {
-                            let val = (home_memo.get(), safe_area());
+                            let val = (
+                                home_memo.get(),
+                                needs_you_filter.get(),
+                                collapsed_groups.get(),
+                                safe_area(),
+                            );
                             let r = list_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             vec![(r, val)]
                         },
                         |(r, _)| *r,
                         move |entry, _| {
-                            let (_, ((workstreams, yields, host_label), reported)) = entry.get();
+                            let (
+                                _,
+                                (
+                                    (workstreams, yields, host_label),
+                                    filter_only,
+                                    collapsed,
+                                    reported,
+                                ),
+                            ) = entry.get();
                             let insets =
                                 effective_safe_area_insets(reported, cfg!(target_os = "ios"));
                             let open_cb = Arc::clone(&list_open_ws_cb);
@@ -374,7 +402,10 @@ pub fn AlanIosApp() -> impl IntoElement {
                                 &workstreams,
                                 &yields,
                                 &host_label,
+                                filter_only,
+                                &collapsed,
                                 insets,
+                                Arc::clone(&list_toggle_group),
                                 Arc::new(move |path| open_cb(UiAction::OpenWorkstream(path))),
                                 Arc::clone(&list_open_settings),
                             )
@@ -382,24 +413,32 @@ pub fn AlanIosApp() -> impl IntoElement {
                     );
 
                     let top_open_settings = Arc::clone(&route_open_settings);
+                    let top_toggle_filter = Arc::clone(&route_toggle_filter);
                     let top_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
                     let top_scroll = home_scroll_ref;
                     let top_chrome = each(
                         move || {
-                            let val = (chrome_memo.get(), safe_area());
+                            let val = (chrome_memo.get(), needs_you_filter.get(), safe_area());
                             let r = top_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             vec![(r, val)]
                         },
                         |(r, _)| *r,
                         move |entry, _| {
-                            let (_, ((_, _, update, banner, _), reported)) = entry.get();
+                            let (
+                                _,
+                                ((host_label, transport, update, banner, _), filter_only, reported),
+                            ) = entry.get();
                             let insets =
                                 effective_safe_area_insets(reported, cfg!(target_os = "ios"));
                             home_top_chrome(
+                                &host_label,
+                                &transport,
                                 &update,
+                                filter_only,
                                 banner.as_deref(),
                                 insets,
                                 Some(top_scroll),
+                                Arc::clone(&top_toggle_filter),
                                 Arc::clone(&top_open_settings),
                             )
                         },
@@ -408,7 +447,9 @@ pub fn AlanIosApp() -> impl IntoElement {
                     let dock_cb = Arc::clone(&route_dispatch);
                     let dock_insets =
                         effective_safe_area_insets(safe_area(), cfg!(target_os = "ios"));
+                    let dock_host = ui_state.with_untracked(|s| s.host_label.clone());
                     let bottom_dock = home_quick_dispatch_dock(
+                        &dock_host,
                         move || ui_state.with(|s| s.capture_draft.clone()),
                         dock_insets,
                         Some(home_scroll_ref),

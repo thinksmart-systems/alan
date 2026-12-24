@@ -169,60 +169,43 @@ pub fn group_workstreams(
     (needs_you, active, quiet)
 }
 
-fn workstream_row_summary(
-    ws: &WorkstreamSummary,
-    yields: &[YieldCard],
-    host_label: &str,
-) -> String {
-    if let Some(card) = yields.iter().find(|y| y.agent_path == ws.agent_path) {
-        let prefix = if card.requires_biometric {
-            "Approval needed"
-        } else {
-            "Question"
-        };
-        return format!("{prefix}: {}", card.title);
-    }
-    if let Some(last_line) = ws
-        .new_output_delta
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-    {
-        return last_line.to_string();
-    }
-    if ws.is_personal && !host_label.is_empty() {
-        return format!("Connected to {host_label} · ready");
-    }
-    ws.agent_path.clone()
-}
-
 fn workstream_row_cue(ws: &WorkstreamSummary) -> &'static str {
     if ws.pending_yield_count > 0 || ws.activity == WorkstreamActivity::Paused {
-        "action"
+        "Needs you"
     } else if ws.activity == WorkstreamActivity::Running {
-        "now"
+        "Live"
     } else {
-        "ready"
+        "Ready"
     }
 }
 
-/// Level 1 Home content: ONE unified Apple Inset Grouped List (`Needs You` → `Active` → `Quiet`).
+/// Level 1 Home content: ZERO boxed cards / ZERO inset borders on the full-bleed canvas.
+/// Collapsible muted section headers (`folder` icon + group name + `⌄` chevron, with
+/// `Needs You` pinned at top only when blocking Yields exist) and generous borderless
+/// single-line rows (`~46pt` tall, clean `16pt` title on left, subtle activity dot or
+/// muted relative status on right).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pure borderless Home list projection taking workstreams, yields, filter/collapse state, insets, and callbacks"
+)]
 pub fn home_list_view(
     workstreams: &[WorkstreamSummary],
-    yields: &[YieldCard],
+    _yields: &[YieldCard],
     host_label: &str,
+    needs_you_only: bool,
+    collapsed_groups: &BTreeSet<String>,
     insets: SafeAreaInsets,
+    on_toggle_group: Arc<dyn Fn(String) + Send + Sync>,
     on_open_workstream: Arc<dyn Fn(String) + Send + Sync>,
     on_open_settings: Arc<dyn Fn() + Send + Sync>,
 ) -> View {
     let mut list = vstack()
         .w_full()
-        .gap(px(22.0))
+        .gap(px(20.0))
         .pt(px(content_top_clearance(insets)))
         .pb(px(insets.bottom + HOME_BOTTOM_CLEARANCE_PT))
-        .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
-        .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT));
+        .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT + 4.0))
+        .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT + 4.0));
 
     if workstreams.is_empty() {
         let (headline, subtitle) = if host_label.is_empty() {
@@ -233,20 +216,15 @@ pub fn home_list_view(
         } else {
             (
                 "All Quiet",
-                "Ask Alan below to dispatch a task or check your host connection in Settings.",
+                "Start a new task below or check your host connection in Settings.",
             )
         };
-        let mut card = vstack()
+        let mut empty = vstack()
             .w_full()
             .items_center()
-            .gap(px(10.0))
-            .py(px(40.0))
-            .px(px(20.0))
-            .bg(ThemePalette::SURFACE_CARD)
-            .border_1()
-            .border_color(ThemePalette::BORDER_HAIRLINE)
-            .rounded(px(CARD_RADIUS_PT))
-            .border_curve(BorderCurve::Continuous)
+            .gap(px(12.0))
+            .py(px(56.0))
+            .px(px(12.0))
             .child(
                 text(headline)
                     .text_size(px(18.0))
@@ -256,12 +234,12 @@ pub fn home_list_view(
             )
             .child(
                 text(subtitle)
-                    .text_size(px(14.0))
+                    .text_size(px(14.5))
                     .line_height(LineHeight::Multiple(1.4))
                     .text_color(ThemePalette::TEXT_SECONDARY),
             );
         if host_label.is_empty() {
-            card = card.child(pill_button(
+            empty = empty.child(pill_button(
                 "Pair Machine",
                 Some(icons::QR_CODE),
                 ThemePalette::ACTION_PRIMARY,
@@ -272,120 +250,158 @@ pub fn home_list_view(
                 },
             ));
         }
-        return list.child(card);
+        return list.child(empty);
     }
 
     let (needs_you, active, quiet) = group_workstreams(workstreams);
-    let sections = [
-        ("NEEDS YOU", needs_you, ThemePalette::STATUS_AMBER),
-        ("ACTIVE", active, ThemePalette::STATUS_LIVE),
-        ("QUIET", quiet, ThemePalette::TEXT_TERTIARY),
-    ];
+    let sections: Vec<(&str, &str, Vec<&WorkstreamSummary>)> = if needs_you_only {
+        vec![("needs_you", "Needs You", needs_you)]
+    } else {
+        vec![
+            ("needs_you", "Needs You", needs_you),
+            ("active", "Active", active),
+            ("quiet", "Quiet", quiet),
+        ]
+    };
 
-    for (heading, items, dot_color) in sections {
+    let mut rendered_any = false;
+    for (group_key, heading, items) in sections {
         if items.is_empty() {
             continue;
         }
-        let mut group_card = vstack()
-            .w_full()
-            .bg(ThemePalette::SURFACE_CARD)
-            .border_1()
-            .border_color(ThemePalette::BORDER_HAIRLINE)
-            .rounded(px(CARD_RADIUS_PT))
-            .border_curve(BorderCurve::Continuous)
-            .overflow_hidden();
+        rendered_any = true;
+        let is_collapsed = collapsed_groups.contains(group_key);
+        let toggle_cb = Arc::clone(&on_toggle_group);
+        let key_owned = group_key.to_string();
+        let chevron_svg = if is_collapsed {
+            icons::CHEVRON_RIGHT
+        } else {
+            icons::CHEVRON_DOWN
+        };
+        let header_icon_color = if group_key == "needs_you" {
+            ThemePalette::STATUS_AMBER
+        } else {
+            ThemePalette::TEXT_TERTIARY
+        };
 
-        for (idx, ws) in items.iter().enumerate() {
-            let summary = workstream_row_summary(ws, yields, host_label);
-            let cue = workstream_row_cue(ws);
-            let open_cb = Arc::clone(&on_open_workstream);
-            let agent_path = ws.agent_path.clone();
-
-            let mut row = hstack()
+        let mut section = vstack().w_full().gap(px(2.0)).child(
+            hstack()
                 .w_full()
-                .min_h(px(HIG_MIN_TAP_TARGET_PT))
-                .px(px(16.0))
-                .py(px(14.0))
-                .gap(px(12.0))
+                .min_h(px(34.0))
+                .py(px(6.0))
+                .gap(px(8.0))
                 .cursor_pointer()
                 .on_press(move || {
                     haptic(Haptic::Selection);
-                    open_cb(agent_path.clone());
+                    toggle_cb(key_owned.clone());
                 })
-                .child(
-                    view()
-                        .w(px(8.0))
-                        .h(px(8.0))
-                        .rounded(px(PILL_RADIUS_PT))
-                        .bg(dot_color),
-                )
-                .child(
-                    vstack()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .gap(px(2.0))
-                        .child(
-                            hstack()
-                                .w_full()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .child(
-                                    text(ws.title.clone())
-                                        .flex_1()
-                                        .text_size(px(15.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .letter_spacing(px(-0.2))
-                                        .text_color(ThemePalette::TEXT_PRIMARY)
-                                        .truncate(),
-                                )
-                                .child(
-                                    text(cue)
-                                        .text_size(px(12.0))
-                                        .text_color(ThemePalette::TEXT_TERTIARY),
-                                ),
-                        )
-                        .child(
-                            text(summary)
-                                .text_size(px(13.5))
-                                .number_of_lines(1)
-                                .text_color(ThemePalette::TEXT_SECONDARY)
-                                .truncate(),
-                        ),
-                )
-                .child(icons::symbol_svg(
-                    icons::CHEVRON_RIGHT,
-                    13.0,
-                    ThemePalette::BORDER_STRONG,
-                ));
-
-            if idx > 0 {
-                row = row.border_t_1().border_color(ThemePalette::BORDER_HAIRLINE);
-            }
-            group_card = group_card.child(row);
-        }
-
-        list = list.child(
-            vstack()
-                .w_full()
-                .gap(px(6.0))
+                .child(icons::symbol_svg(icons::FOLDER, 14.0, header_icon_color))
                 .child(
                     text(heading)
-                        .px(px(12.0))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .letter_spacing(px(0.45))
-                        .text_color(ThemePalette::TEXT_TERTIARY),
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemePalette::TEXT_SECONDARY),
                 )
-                .child(group_card),
+                .child(icons::symbol_svg(
+                    chevron_svg,
+                    12.0,
+                    ThemePalette::TEXT_TERTIARY,
+                )),
+        );
+
+        if !is_collapsed {
+            for ws in items {
+                let open_cb = Arc::clone(&on_open_workstream);
+                let agent_path = ws.agent_path.clone();
+                let is_running =
+                    ws.pending_yield_count == 0 && ws.activity == WorkstreamActivity::Running;
+                let is_needs_you =
+                    ws.pending_yield_count > 0 || ws.activity == WorkstreamActivity::Paused;
+
+                let right_indicator = if is_running {
+                    hstack()
+                        .gap(px(6.0))
+                        .child(
+                            view()
+                                .w(px(7.0))
+                                .h(px(7.0))
+                                .rounded(px(PILL_RADIUS_PT))
+                                .bg(ThemePalette::STATUS_LIVE),
+                        )
+                        .child(
+                            text("Live")
+                                .text_size(px(13.0))
+                                .text_color(ThemePalette::TEXT_TERTIARY),
+                        )
+                } else if is_needs_you {
+                    hstack()
+                        .gap(px(6.0))
+                        .child(
+                            view()
+                                .w(px(7.0))
+                                .h(px(7.0))
+                                .rounded(px(PILL_RADIUS_PT))
+                                .bg(ThemePalette::STATUS_AMBER),
+                        )
+                        .child(
+                            text(workstream_row_cue(ws))
+                                .text_size(px(13.0))
+                                .text_color(ThemePalette::STATUS_AMBER),
+                        )
+                } else {
+                    hstack().child(
+                        text(workstream_row_cue(ws))
+                            .text_size(px(13.0))
+                            .text_color(ThemePalette::TEXT_TERTIARY),
+                    )
+                };
+
+                let row = hstack()
+                    .w_full()
+                    .min_h(px(46.0))
+                    .py(px(10.0))
+                    .justify_between()
+                    .gap(px(12.0))
+                    .cursor_pointer()
+                    .on_press(move || {
+                        haptic(Haptic::Selection);
+                        open_cb(agent_path.clone());
+                    })
+                    .child(
+                        text(ws.title.clone())
+                            .flex_1()
+                            .text_size(px(16.0))
+                            .letter_spacing(px(-0.2))
+                            .text_color(ThemePalette::TEXT_PRIMARY)
+                            .truncate(),
+                    )
+                    .child(right_indicator);
+
+                section = section.child(row);
+            }
+        }
+
+        list = list.child(section);
+    }
+
+    if !rendered_any && needs_you_only {
+        list = list.child(
+            vstack().w_full().items_center().py(px(48.0)).child(
+                text("Nothing needs your attention")
+                    .text_size(px(15.0))
+                    .text_color(ThemePalette::TEXT_SECONDARY),
+            ),
         );
     }
 
     list
 }
 
-/// Level 1 Home single bottom element: floating Liquid Glass Quick Dispatch capsule
-/// (`Ask Alan…` + Voice mic button + International Klein Blue circular Send button).
+/// Level 1 Home floating bottom Liquid Glass bar:
+/// - Left/Main: Floating Liquid Glass Pill (`+ New on <host>…` composer input capsule + send).
+/// - Right: Separate circular Liquid Glass button (`48×48pt`, Voice mic action).
 pub fn home_quick_dispatch_dock(
+    host_label: &str,
     draft_value: impl IntoReactive<String>,
     insets: SafeAreaInsets,
     scroll_ref: Option<ElementRef>,
@@ -394,52 +410,46 @@ pub fn home_quick_dispatch_dock(
     let draft_cb = Arc::clone(on_action);
     let voice_cb = Arc::clone(on_action);
     let submit_cb = Arc::clone(on_action);
+    let placeholder = if host_label.is_empty() {
+        "New task…".to_string()
+    } else {
+        format!("New on {host_label}…")
+    };
 
-    let mut capsule = hstack()
-        .w_full()
-        .gap(px(6.0))
-        .p(px(6.0))
-        .pl(px(16.0))
-        .rounded(px(28.0))
+    let composer_pill = hstack()
+        .flex_1()
+        .min_w(px(0.0))
+        .min_h(px(48.0))
+        .gap(px(8.0))
+        .p(px(4.0))
+        .pl(px(14.0))
+        .rounded(px(PILL_RADIUS_PT))
         .border_curve(BorderCurve::Continuous)
         .bg(ThemePalette::glass_chrome_tint())
         .backdrop_blur(px(26.0))
         .glass_effect(GlassEffect::Regular.interactive())
         .border_1()
         .border_color(ThemePalette::BORDER_HAIRLINE)
+        .child(icons::symbol_svg(
+            icons::PLUS,
+            16.0,
+            ThemePalette::TEXT_SECONDARY,
+        ))
         .child(
             input()
-                .placeholder("Ask Alan…")
+                .placeholder(placeholder)
                 .value(draft_value)
                 .on_change(move |next: &str| {
                     draft_cb(UiAction::UpdateCaptureDraft(next.to_owned()));
                 })
                 .flex_1()
-                .min_h(px(HIG_MIN_TAP_TARGET_PT))
+                .min_h(px(40.0))
                 .text_color(ThemePalette::TEXT_PRIMARY),
         )
         .child(
             hstack()
-                .w(px(HIG_MIN_TAP_TARGET_PT))
-                .h(px(HIG_MIN_TAP_TARGET_PT))
-                .justify_center()
-                .rounded(px(PILL_RADIUS_PT))
-                .border_curve(BorderCurve::Continuous)
-                .cursor_pointer()
-                .on_press(move || {
-                    haptic(Haptic::Impact(HapticImpact::Light));
-                    voice_cb(UiAction::CaptureVoice);
-                })
-                .child(icons::symbol_svg(
-                    icons::MIC,
-                    18.0,
-                    ThemePalette::TEXT_SECONDARY,
-                )),
-        )
-        .child(
-            hstack()
-                .w(px(HIG_MIN_TAP_TARGET_PT))
-                .h(px(HIG_MIN_TAP_TARGET_PT))
+                .w(px(38.0))
+                .h(px(38.0))
                 .justify_center()
                 .rounded(px(PILL_RADIUS_PT))
                 .border_curve(BorderCurve::Continuous)
@@ -451,13 +461,42 @@ pub fn home_quick_dispatch_dock(
                 })
                 .child(icons::symbol_svg(
                     icons::ARROW_UP,
-                    16.0,
+                    15.0,
                     ThemePalette::TEXT_ON_ACCENT,
                 )),
         );
 
+    let voice_orb = hstack()
+        .w(px(48.0))
+        .h(px(48.0))
+        .justify_center()
+        .rounded(px(PILL_RADIUS_PT))
+        .border_curve(BorderCurve::Continuous)
+        .bg(ThemePalette::glass_chrome_tint())
+        .backdrop_blur(px(26.0))
+        .glass_effect(GlassEffect::Regular.interactive())
+        .border_1()
+        .border_color(ThemePalette::BORDER_HAIRLINE)
+        .cursor_pointer()
+        .on_press(move || {
+            haptic(Haptic::Impact(HapticImpact::Light));
+            voice_cb(UiAction::CaptureVoice);
+        })
+        .child(icons::symbol_svg(
+            icons::MIC,
+            19.0,
+            ThemePalette::TEXT_PRIMARY,
+        ));
+
+    let mut row = hstack()
+        .w_full()
+        .gap(px(10.0))
+        .pointer_events(PointerEvents::BoxNone)
+        .child(composer_pill)
+        .child(voice_orb);
+
     if let Some(scroll_handle) = scroll_ref {
-        capsule = capsule.scroll_edge_element(Some(scroll_handle), ScrollEdge::Bottom);
+        row = row.scroll_edge_element(Some(scroll_handle), ScrollEdge::Bottom);
     }
 
     vstack()
@@ -469,7 +508,7 @@ pub fn home_quick_dispatch_dock(
         .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
         .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT))
         .pointer_events(PointerEvents::BoxNone)
-        .child(capsule)
+        .child(row)
 }
 
 /// Level 2 Workstream Detail pure continuous editorial Tape:
