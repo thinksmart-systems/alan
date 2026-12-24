@@ -7,7 +7,7 @@
 //! 3. **Workstream Detail Sheet** (`Medium`/`Large`): live output stream, Interrupt / Takeover
 //!    controls, and a floating Liquid Glass steering capsule.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use nsh_core::element::{input, modal};
 use nsh_core::prelude::*;
@@ -268,15 +268,13 @@ pub fn host_settings_sheet_with_slots(
     connection_slot: impl IntoElement,
     update_slot: impl IntoElement,
     token_value: impl IntoReactive<String>,
-    initial_token: String,
+    read_token: Arc<dyn Fn() -> String + Send + Sync>,
     insets: SafeAreaInsets,
     on_action: &ActionCallback,
     on_close: Arc<dyn Fn() + Send + Sync>,
 ) -> Dialog {
     let close_cancel = Arc::clone(&on_close);
     let close_btn = Arc::clone(&on_close);
-    let token_buf = Arc::new(Mutex::new(initial_token));
-    let token_buf_change = Arc::clone(&token_buf);
 
     let qr_cb = Arc::clone(on_action);
     let token_change_cb = Arc::clone(on_action);
@@ -336,8 +334,6 @@ pub fn host_settings_sheet_with_slots(
                                 .placeholder("Paste alan-pair-v1:… token")
                                 .value(token_value)
                                 .on_change(move |next: &str| {
-                                    *token_buf_change.lock().unwrap_or_else(|p| p.into_inner()) =
-                                        next.to_owned();
                                     token_change_cb(UiAction::UpdatePairingTokenDraft(
                                         next.to_owned(),
                                     ));
@@ -359,9 +355,7 @@ pub fn host_settings_sheet_with_slots(
                             ThemePalette::TEXT_ON_ACCENT,
                             move || {
                                 haptic(Haptic::Impact(HapticImpact::Medium));
-                                let tok =
-                                    token_buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                                connect_cb(UiAction::PairWithToken(tok));
+                                connect_cb(UiAction::PairWithToken(read_token()));
                             },
                         )),
                 ),
@@ -403,11 +397,12 @@ pub fn host_settings_sheet(
         on_action,
         Arc::clone(&on_close),
     );
+    let token_snapshot = state.pairing_token_draft.clone();
     host_settings_sheet_with_slots(
         conn,
         update,
         state.pairing_token_draft.clone(),
-        state.pairing_token_draft.clone(),
+        Arc::new(move || token_snapshot.clone()),
         insets,
         on_action,
         on_close,
@@ -661,14 +656,12 @@ pub fn workstream_detail_sheet_with_body(
     body_slot: impl IntoElement,
     agent_path: String,
     guidance_value: impl IntoReactive<String>,
-    initial_guidance: String,
+    read_guidance: Arc<dyn Fn() -> String + Send + Sync>,
     insets: SafeAreaInsets,
     on_action: &ActionCallback,
     on_close: Arc<dyn Fn() + Send + Sync>,
 ) -> Dialog {
     let close_cancel = Arc::clone(&on_close);
-    let guidance_buf = Arc::new(Mutex::new(initial_guidance));
-    let guidance_buf_change = Arc::clone(&guidance_buf);
 
     let draft_cb = Arc::clone(on_action);
     let draft_path = agent_path.clone();
@@ -692,9 +685,6 @@ pub fn workstream_detail_sheet_with_body(
                 .placeholder("Steer this workstream…")
                 .value(guidance_value)
                 .on_change(move |next: &str| {
-                    *guidance_buf_change
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = next.to_owned();
                     draft_cb(UiAction::UpdateGuidanceDraft {
                         agent_path: draft_path.clone(),
                         draft: next.to_owned(),
@@ -714,10 +704,7 @@ pub fn workstream_detail_sheet_with_body(
                 .bg(ThemePalette::ACCENT_BLUE)
                 .cursor_pointer()
                 .on_press(move || {
-                    let guidance = guidance_buf
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone();
+                    let guidance = read_guidance();
                     if !guidance.trim().is_empty() {
                         haptic(Haptic::Impact(HapticImpact::Medium));
                         send_cb(UiAction::SteerWorkstream {
@@ -767,11 +754,12 @@ pub fn workstream_detail_sheet(
     on_close: Arc<dyn Fn() + Send + Sync>,
 ) -> Dialog {
     let body = workstream_detail_body(ws, insets, on_action, Arc::clone(&on_close));
+    let guidance_snapshot = initial_guidance.clone();
     workstream_detail_sheet_with_body(
         body,
         ws.agent_path.clone(),
-        initial_guidance.clone(),
         initial_guidance,
+        Arc::new(move || guidance_snapshot.clone()),
         insets,
         on_action,
         on_close,

@@ -729,8 +729,16 @@ impl AlanIosController {
                 request_id,
                 answer,
             } => {
+                let effective_answer = if answer.is_empty() {
+                    self.yield_drafts
+                        .get(&(agent_path.clone(), request_id.clone()))
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    answer
+                };
                 let res = self
-                    .submit_yield_decision(&agent_path, &request_id, &answer)
+                    .submit_yield_decision(&agent_path, &request_id, &effective_answer)
                     .await
                     .map(|_| ());
                 if res.is_ok() {

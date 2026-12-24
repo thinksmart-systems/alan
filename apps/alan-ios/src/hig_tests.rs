@@ -294,7 +294,7 @@ fn views_and_sheets_construct_cleanly_with_hig_insets_and_update_states() {
     };
     let _yields = yields_view(
         std::slice::from_ref(&card),
-        std::slice::from_ref(&ws),
+        1,
         "Morris's Mac",
         Some("r1"),
         &BTreeMap::new(),
@@ -305,7 +305,7 @@ fn views_and_sheets_construct_cleanly_with_hig_insets_and_update_states() {
     );
     let _empty_yields = yields_view(
         &[],
-        std::slice::from_ref(&ws),
+        1,
         "Morris's Mac",
         None,
         &BTreeMap::new(),

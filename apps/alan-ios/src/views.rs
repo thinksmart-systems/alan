@@ -10,7 +10,7 @@
 //! - Progressive disclosure via native iOS detent sheets ([`crate::sheets`]).
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use nsh_core::element::input;
 use nsh_core::prelude::*;
@@ -154,7 +154,7 @@ pub fn prioritized_yields(yields: &[YieldCard]) -> Vec<&YieldCard> {
 )]
 pub fn yields_view(
     yields: &[YieldCard],
-    workstreams: &[WorkstreamSummary],
+    running_workstream_count: usize,
     host_label: &str,
     focused_yield_id: Option<&str>,
     yield_drafts: &BTreeMap<(String, String), String>,
@@ -172,10 +172,7 @@ pub fn yields_view(
         .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT));
 
     if yields.is_empty() {
-        let running_count = workstreams
-            .iter()
-            .filter(|w| w.activity == WorkstreamActivity::Running)
-            .count();
+        let running_count = running_workstream_count;
         let subtitle = if host_label.is_empty() {
             "Pair your Mac to triage approvals and questions here.".to_string()
         } else {
@@ -425,8 +422,6 @@ pub fn yields_view(
         } else if card.accepts_free_text() {
             let draft_key = (card.agent_path.clone(), card.id.clone());
             let initial_draft = yield_drafts.get(&draft_key).cloned().unwrap_or_default();
-            let draft_buf = Arc::new(Mutex::new(initial_draft.clone()));
-            let draft_buf_change = Arc::clone(&draft_buf);
             let draft_cb = Arc::clone(on_action);
             let draft_agent = card.agent_path.clone();
             let draft_req_id = card.id.clone();
@@ -442,8 +437,6 @@ pub fn yields_view(
                             .placeholder("Reply…")
                             .value(initial_draft)
                             .on_change(move |next: &str| {
-                                *draft_buf_change.lock().unwrap_or_else(|p| p.into_inner()) =
-                                    next.to_owned();
                                 draft_cb(UiAction::UpdateYieldDraft {
                                     agent_path: draft_agent.clone(),
                                     request_id: draft_req_id.clone(),
@@ -466,13 +459,11 @@ pub fn yields_view(
                         ThemePalette::ACCENT_BLUE,
                         ThemePalette::TEXT_ON_ACCENT,
                         move || {
-                            let answer =
-                                draft_buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
                             haptic(Haptic::Notification(HapticNotification::Success));
                             submit_cb(UiAction::ResolveYield {
                                 agent_path: submit_agent.clone(),
                                 request_id: submit_req_id.clone(),
-                                answer,
+                                answer: String::new(),
                             });
                         },
                     )),

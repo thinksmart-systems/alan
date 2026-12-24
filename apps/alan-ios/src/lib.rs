@@ -268,9 +268,18 @@ pub fn AlanIosApp() -> impl IntoElement {
     });
     let yields_memo = computed(move || {
         ui_state.with(|s| {
+            let running_count = if s.snapshot.yields.is_empty() {
+                s.snapshot
+                    .workstreams
+                    .iter()
+                    .filter(|w| w.activity == crate::ap_model::WorkstreamActivity::Running)
+                    .count()
+            } else {
+                0
+            };
             (
                 s.snapshot.yields.clone(),
-                s.snapshot.workstreams.clone(),
+                running_count,
                 s.host_label.clone(),
                 s.focused_yield_id.clone(),
             )
@@ -337,14 +346,14 @@ pub fn AlanIosApp() -> impl IntoElement {
                         },
                         |(r, _)| *r,
                         move |entry, _| {
-                            let (_, ((yields, workstreams, host_label, focused), reported)) =
+                            let (_, ((yields, running_count, host_label, focused), reported)) =
                                 entry.get();
                             let insets =
                                 effective_safe_area_insets(reported, cfg!(target_os = "ios"));
                             let drafts = ui_state.with_untracked(|s| s.yield_drafts.clone());
                             yields_view(
                                 &yields,
-                                &workstreams,
+                                running_count,
                                 &host_label,
                                 focused.as_deref(),
                                 &drafts,
@@ -464,12 +473,13 @@ pub fn AlanIosApp() -> impl IntoElement {
                             )
                         },
                     );
-                    let initial_token = ui_state.with_untracked(|s| s.pairing_token_draft.clone());
                     host_settings_sheet_with_slots(
                         conn_slot,
                         update_slot,
                         move || ui_state.with(|s| s.pairing_token_draft.clone()),
-                        initial_token,
+                        Arc::new(move || {
+                            ui_state.with_untracked(|s| s.pairing_token_draft.clone())
+                        }),
                         insets,
                         &cb,
                         close,
@@ -495,14 +505,9 @@ pub fn AlanIosApp() -> impl IntoElement {
                     }
                 }
                 ActiveSheet::WorkstreamDetail { agent_path } => {
-                    let initial_guidance = ui_state.with_untracked(|s| {
-                        s.guidance_drafts
-                            .get(&agent_path)
-                            .cloned()
-                            .unwrap_or_default()
-                    });
                     let lookup_path = agent_path.clone();
                     let guidance_path = agent_path.clone();
+                    let read_guidance_path = agent_path.clone();
                     let ws_cb = Arc::clone(&sheet_cb);
                     let ws_close = Arc::clone(&sheet_close);
                     let ws_rev = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -532,7 +537,14 @@ pub fn AlanIosApp() -> impl IntoElement {
                                     .unwrap_or_default()
                             })
                         },
-                        initial_guidance,
+                        Arc::new(move || {
+                            ui_state.with_untracked(|s| {
+                                s.guidance_drafts
+                                    .get(&read_guidance_path)
+                                    .cloned()
+                                    .unwrap_or_default()
+                            })
+                        }),
                         insets,
                         &sheet_cb,
                         Arc::clone(&sheet_close),
