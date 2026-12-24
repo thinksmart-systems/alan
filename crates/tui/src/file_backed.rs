@@ -631,10 +631,11 @@ pub async fn run(config: FileBackedRunConfig) -> Result<()> {
                                         .root_agent_pid
                                         .and_then(|pid| root_agent_path_for_pid(&app.agent_path, pid))
                                         .unwrap_or_else(|| app.agent_path.clone());
-                                    project_io::start(
+                                    project_io::start_jit_lease_revoke(
                                         &mut app,
+                                        &shell,
                                         handler,
-                                        ProjectControl::Revoke { grant_id },
+                                        grant_id,
                                         owner,
                                         &mut jobs,
                                         &tx,

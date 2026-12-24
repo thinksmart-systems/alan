@@ -181,10 +181,86 @@ fn status_modal_displays_and_revokes_selected_jit_lease_without_clearing_project
     assert_eq!(app.status_diagnostics.jit_leases[0].id, "hm-10");
     assert_eq!(app.modal.selected, 0);
 
-    // `/leases revoke hm-10` dispatches direct host grant revocation too.
+    // `/leases revoke hm-10` dispatches direct host grant revocation for JIT leases.
     let cmd_action = app.handle_command("/leases revoke hm-10");
     assert!(matches!(
         cmd_action,
         Some(FileBackedAction::RevokeHostGrant { ref grant_id }) if grant_id == "hm-10"
     ));
+
+    // `/leases revoke proj-1` refuses to bypass the active project's cwd handoff.
+    assert!(app.handle_command("/leases revoke proj-1").is_none());
+    assert!(
+        app.notice
+            .as_deref()
+            .is_some_and(|n| n.contains("/project revoke"))
+    );
+}
+
+#[tokio::test]
+async fn jit_lease_revocation_rejects_non_jit_project_grants_fail_closed() {
+    let fs = Arc::new(MemFs::writable());
+    let nodes = [
+        (Fid::ROOT, Fid::new(20), "mnt", FileKind::Dir),
+        (Fid::new(20), Fid::new(21), "host-mount", FileKind::Dir),
+        (Fid::new(21), Fid::new(22), "grants", FileKind::Dir),
+        (Fid::new(22), Fid::new(23), "hm-jit", FileKind::Dir),
+        (Fid::new(23), Fid::new(24), "record", FileKind::File),
+        (Fid::new(22), Fid::new(25), "hm-proj", FileKind::Dir),
+        (Fid::new(25), Fid::new(26), "record", FileKind::File),
+    ];
+    for (parent, fid, name, kind) in nodes {
+        fs.create(parent, fid, name, kind).await.unwrap();
+    }
+    for (_, fid, _, _) in nodes {
+        fs.clunk(fid).await.unwrap();
+    }
+    let shell = alan_shell::Shell::new(InProcessTransport::new(fs));
+
+    shell
+        .write(
+            "/mnt/host-mount/grants/hm-jit/record",
+            &serde_json::to_vec(&serde_json::json!({
+                "id": "hm-jit",
+                "label": "alpha",
+                "namespace_path": "/mnt/workstation/Developer/alpha",
+                "access": "read_only",
+                "provenance": JIT_RO_LEASE_PROVENANCE,
+                "active": true,
+                "owner_pid": 7
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    shell
+        .write(
+            "/mnt/host-mount/grants/hm-proj/record",
+            &serde_json::to_vec(&serde_json::json!({
+                "id": "hm-proj",
+                "label": "work",
+                "namespace_path": "/mnt/work",
+                "access": "read_write",
+                "provenance": "local-user",
+                "active": true
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        project_io::verify_jit_ro_lease_grant(&shell, "hm-jit")
+            .await
+            .is_ok()
+    );
+    let err = project_io::verify_jit_ro_lease_grant(&shell, "hm-proj")
+        .await
+        .expect_err("non-JIT project grant must be rejected by JIT lease revocation");
+    assert!(err.contains("/project revoke"));
+    assert!(
+        project_io::verify_jit_ro_lease_grant(&shell, "../etc")
+            .await
+            .is_err()
+    );
 }

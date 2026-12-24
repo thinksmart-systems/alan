@@ -176,8 +176,19 @@ impl FileBackedApp {
             }
             Some("revoke") => {
                 if let Some(grant_id) = parts.next() {
-                    if parts.next().is_some() {
+                    if parts.next().is_some()
+                        || grant_id.contains('/')
+                        || matches!(grant_id, "." | "..")
+                    {
                         self.notice = Some(Notice::warning("usage: /leases [revoke <grant_id>]"));
+                        return None;
+                    }
+                    if self.retained_project_grant().as_deref() == Some(grant_id)
+                        || self.project_cleanup.as_deref() == Some(grant_id)
+                    {
+                        self.notice = Some(Notice::warning(format!(
+                            "grant `{grant_id}` is the active project mount; use /project revoke"
+                        )));
                         return None;
                     }
                     return Some(FileBackedAction::RevokeHostGrant {
