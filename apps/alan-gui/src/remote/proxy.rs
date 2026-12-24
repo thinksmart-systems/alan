@@ -237,6 +237,7 @@ impl RemoteProxy {
                                 .clone()
                             {
                                 cb(CompanionBridgeEvent::CompanionRevoked {
+                                    request_id: None,
                                     reason: "transport_disconnected".to_string(),
                                 });
                             }
@@ -277,6 +278,7 @@ impl RemoteProxy {
                                 .clone()
                             {
                                 cb(CompanionBridgeEvent::CompanionRevoked {
+                                    request_id: None,
                                     reason: "transport_disconnected".to_string(),
                                 });
                             }

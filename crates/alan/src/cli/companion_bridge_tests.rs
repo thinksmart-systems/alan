@@ -129,7 +129,7 @@ async fn local_companion_bridge_exercises_two_tier_tcc_idle_and_revocation_e2e()
         )
         .unwrap();
     match next_event(&mut reader).await {
-        CompanionBridgeEvent::CompanionError { reason } => {
+        CompanionBridgeEvent::CompanionError { reason, .. } => {
             assert!(
                 reason.contains("TCC"),
                 "expected TCC rejection detail, got: {reason}"
@@ -230,7 +230,7 @@ async fn local_companion_bridge_exercises_two_tier_tcc_idle_and_revocation_e2e()
         .send(json!({ "op": "companion_revoke", "reason": "takeover" }).to_string())
         .unwrap();
     match next_event(&mut reader).await {
-        CompanionBridgeEvent::CompanionRevoked { reason } => {
+        CompanionBridgeEvent::CompanionRevoked { reason, .. } => {
             assert_eq!(reason, "takeover");
         }
         other => panic!("expected CompanionRevoked(takeover), got: {other:?}"),
@@ -257,10 +257,10 @@ async fn local_companion_bridge_exercises_two_tier_tcc_idle_and_revocation_e2e()
     // `CompanionTermFs::revoke(IdleTimeout)` hides the overlay first and then emits `CompanionRevoked`.
     loop {
         match next_event(&mut reader).await {
-            CompanionBridgeEvent::CompanionOverlay { overlay } => {
+            CompanionBridgeEvent::CompanionOverlay { overlay, .. } => {
                 assert!(!overlay.visible, "overlay must hide on idle timeout");
             }
-            CompanionBridgeEvent::CompanionRevoked { reason } => {
+            CompanionBridgeEvent::CompanionRevoked { reason, .. } => {
                 assert_eq!(reason, "idle_timeout");
                 break;
             }
@@ -399,7 +399,7 @@ async fn remote_proxy_bridges_iroh_owner_companion_activate_refresh_and_screen_l
         .send(json!({ "op": "companion_revoke", "reason": "screen_locked" }).to_string())
         .unwrap();
     match next_event(&mut reader).await {
-        CompanionBridgeEvent::CompanionRevoked { reason } => {
+        CompanionBridgeEvent::CompanionRevoked { reason, .. } => {
             assert_eq!(reason, "screen_locked");
         }
         other => panic!("expected CompanionRevoked(screen_locked), got: {other:?}"),
@@ -727,11 +727,11 @@ async fn failed_replacement_activation_emits_error_and_revoked_after_tearing_dow
     while !(saw_error && saw_revoked) {
         match next_event(&mut reader).await {
             CompanionBridgeEvent::CompanionError { .. } => saw_error = true,
-            CompanionBridgeEvent::CompanionRevoked { reason } => {
+            CompanionBridgeEvent::CompanionRevoked { reason, .. } => {
                 assert_eq!(reason, "transport_disconnected");
                 saw_revoked = true;
             }
-            CompanionBridgeEvent::CompanionOverlay { overlay } => {
+            CompanionBridgeEvent::CompanionOverlay { overlay, .. } => {
                 assert!(!overlay.visible);
             }
             other => panic!("unexpected event after failed replacement export: {other:?}"),
@@ -740,4 +740,83 @@ async fn failed_replacement_activation_emits_error_and_revoked_after_tearing_dow
 
     drop(cmd_tx);
     bridge_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn stalled_host_refresh_does_not_block_immediate_takeover_revocation() {
+    use alan_service_manager::companion_term::{
+        CompanionTermConfig, CompanionTermFs, spawn_companion_export,
+    };
+    use tokio::sync::oneshot;
+
+    let (platform, _factory) = seeded_platform_factory();
+    let term_fs = Arc::new(
+        CompanionTermFs::from_platform(
+            platform,
+            Arc::new(MemoryNshAgentBridge::new()),
+            vec!["com.apple.TextEdit".to_string()],
+            CompanionTermConfig::tier2_interactive(),
+        )
+        .expect("build term_fs"),
+    );
+
+    // Refresher that stalls indefinitely simulating an unresponsive remote Workstation Host.
+    let stalled_refresher: alan_service_manager::companion_term::CompanionActivityRefresher =
+        Arc::new(|_session_id| Box::pin(std::future::pending()));
+
+    let (client_stream, _server_stream) = tokio::io::duplex(4096);
+    let (read_half, write_half) = tokio::io::split(client_stream);
+    let handle = spawn_companion_export(
+        Arc::clone(&term_fs),
+        BufReader::new(read_half),
+        write_half,
+        "companion-stalled-refresh".to_string(),
+        "2026-12-24T09:00:00Z".to_string(),
+        stalled_refresher,
+    );
+
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let runtime = tempfile::tempdir_in("/tmp").expect("runtime tempdir");
+    let paths = HostEndpointPaths::from_runtime_dir(runtime.path()).expect("paths");
+    let (_platform2, factory) = seeded_platform_factory();
+    let mut session = super::CompanionBridgeSession::with_platform_factory(
+        super::CompanionExportTarget::Local {
+            paths,
+            default_device_label: "primary-macbook".to_string(),
+        },
+        event_tx,
+        factory,
+    );
+
+    // Install active export directly with the stalled refresher.
+    let (_revoked_tx, revoked_rx) = oneshot::channel();
+    session.install_active_for_test(handle, Some(42), revoked_rx);
+
+    // 1. Trigger human-presence refresh — MUST return promptly without awaiting the stalled host.
+    tokio::time::timeout(
+        Duration::from_millis(200),
+        session.handle_command(super::CompanionBridgeCommand::CompanionTouchActivity),
+    )
+    .await
+    .expect("CompanionTouchActivity must not block the bridge command loop");
+
+    // 2. Immediately send Takeover revocation while host refresh is still stalled — MUST complete
+    //    immediately, cancel the refresh task, revoke term_fs, and emit correlated `request_id`.
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        session.handle_command(super::CompanionBridgeCommand::CompanionRevoke {
+            reason: Some("takeover".to_string()),
+        }),
+    )
+    .await
+    .expect("Takeover revocation must complete immediately despite stalled host refresh");
+
+    assert!(term_fs.is_revoked_or_expired());
+    match event_rx.recv().await.expect("revoked event") {
+        CompanionBridgeEvent::CompanionRevoked { request_id, reason } => {
+            assert_eq!(request_id, Some(42));
+            assert_eq!(reason, "takeover");
+        }
+        other => panic!("expected CompanionRevoked(takeover), got: {other:?}"),
+    }
 }

@@ -51,6 +51,8 @@ pub struct BridgeSelectionPayload {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum CompanionBridgeCommand {
     CompanionActivate {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
         tier: String,
         idle_timeout_secs: u64,
         allow_apps: Vec<String>,
@@ -141,6 +143,8 @@ impl From<BridgeOverlayWire> for CompanionOverlayState {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CompanionBridgeEvent {
     CompanionReady {
+        #[serde(default)]
+        request_id: Option<u64>,
         session_id: String,
         tier: String,
         transport: String,
@@ -150,22 +154,47 @@ pub enum CompanionBridgeEvent {
         allowlisted_apps: Vec<String>,
     },
     CompanionRefreshed {
+        #[serde(default)]
+        request_id: Option<u64>,
         session_id: String,
         lease_expires_at: String,
     },
     CompanionAllowlist {
         #[serde(default)]
+        request_id: Option<u64>,
+        #[serde(default)]
         allowlisted_apps: Vec<String>,
     },
     CompanionOverlay {
+        #[serde(default)]
+        request_id: Option<u64>,
         overlay: BridgeOverlayWire,
     },
     CompanionRevoked {
+        #[serde(default)]
+        request_id: Option<u64>,
         reason: String,
     },
     CompanionError {
+        #[serde(default)]
+        request_id: Option<u64>,
         reason: String,
     },
+}
+
+impl CompanionBridgeEvent {
+    /// Optional activation `request_id` echoed by the bridge to correlate events with their
+    /// originating activation across rapid remote toggle-off -> toggle-on cycles.
+    pub fn request_id(&self) -> Option<u64> {
+        match self {
+            Self::CompanionReady { request_id, .. }
+            | Self::CompanionRefreshed { request_id, .. }
+            | Self::CompanionAllowlist { request_id, .. }
+            | Self::CompanionOverlay { request_id, .. }
+            | Self::CompanionRevoked { request_id, .. }
+            | Self::CompanionError { request_id, .. } => *request_id,
+        }
+    }
 }
 
 /// Encode one [`CompanionBridgeCommand`] as a single LF-terminated JSON line.
@@ -255,6 +284,7 @@ impl LocalCompanionBridge {
                             on_event(
                                 cur_gen,
                                 CompanionBridgeEvent::CompanionRevoked {
+                                    request_id: None,
                                     reason: "transport_disconnected".to_string(),
                                 },
                             );

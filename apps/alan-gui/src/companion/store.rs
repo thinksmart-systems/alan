@@ -48,9 +48,9 @@ enum ActiveBridge {
 /// Unconditionally cleans up bridges, lock monitors, and native overlays on shutdown/drop.
 #[derive(Default)]
 pub struct CompanionRuntimeHandles {
-    active_generation: u64,
+    pub(super) active_generation: u64,
     active_bridge: Option<ActiveBridge>,
-    pending_transport: Option<CompanionTransport>,
+    pub(super) pending_transport: Option<CompanionTransport>,
     overlay: PresenceOverlayController,
     lock_guard: Option<SystemRevocationGuard>,
     inbound_tx: Option<mpsc::UnboundedSender<CompanionInbound>>,
@@ -293,9 +293,22 @@ impl Store {
                 source_window_title: sel.source_window_title,
                 captured_at: now_rfc3339(),
             });
+        self.companion.update(|c| {
+            c.activating = true;
+            c.last_error = None;
+        });
+
+        let (generation, inbound_tx) = self.companion_runtime.with(|rt| {
+            rt.active_generation = rt.active_generation.saturating_add(1);
+            rt.pending_transport = Some(target.clone());
+            rt.last_clipboard = None;
+            (rt.active_generation, rt.inbound_tx.clone())
+        });
+
         let overlay_connected =
             cfg!(target_os = "macos") && tier == CompanionTier::Tier2Interactive;
         let cmd = CompanionBridgeCommand::CompanionActivate {
+            request_id: Some(generation),
             tier: tier_wire.to_string(),
             idle_timeout_secs,
             allow_apps,
@@ -308,18 +321,6 @@ impl Store {
             overlay_owner_pid: overlay_connected.then(std::process::id),
             selection: initial_selection,
         };
-
-        self.companion.update(|c| {
-            c.activating = true;
-            c.last_error = None;
-        });
-
-        let (generation, inbound_tx) = self.companion_runtime.with(|rt| {
-            rt.active_generation = rt.active_generation.saturating_add(1);
-            rt.pending_transport = Some(target.clone());
-            rt.last_clipboard = None;
-            (rt.active_generation, rt.inbound_tx.clone())
-        });
 
         match target {
             CompanionTransport::IrohQuic {
@@ -824,7 +825,7 @@ impl Store {
         });
     }
 
-    fn handle_companion_inbound(&self, msg: CompanionInbound) {
+    pub(super) fn handle_companion_inbound(&self, msg: CompanionInbound) {
         match msg {
             CompanionInbound::OverlayWindowChanged(window_id) => {
                 if self.companion.with_untracked(|c| c.tier.is_active()) {
@@ -848,9 +849,12 @@ impl Store {
                 }
             }
             CompanionInbound::BridgeEvent { generation, event } => {
-                let is_current = self
-                    .companion_runtime
-                    .with(|rt| rt.active_generation == generation);
+                let is_current = self.companion_runtime.with(|rt| {
+                    rt.active_generation == generation
+                        && event
+                            .request_id()
+                            .is_none_or(|rid| rid == rt.active_generation)
+                });
                 if !is_current {
                     return;
                 }
@@ -904,7 +908,9 @@ impl Store {
                             c.lease_expires_at_rfc3339 = Some(lease_expires_at);
                         });
                     }
-                    CompanionBridgeEvent::CompanionAllowlist { allowlisted_apps } => {
+                    CompanionBridgeEvent::CompanionAllowlist {
+                        allowlisted_apps, ..
+                    } => {
                         self.companion.update(|c| {
                             for app in &mut c.apps {
                                 if !app.is_prohibited() {
@@ -915,18 +921,18 @@ impl Store {
                             }
                         });
                     }
-                    CompanionBridgeEvent::CompanionOverlay { overlay } => {
+                    CompanionBridgeEvent::CompanionOverlay { overlay, .. } => {
                         let next_state: CompanionOverlayState = overlay.into();
                         self.companion.update(|c| {
                             c.apply_bridge_overlay(next_state);
                         });
                         self.sync_native_overlay();
                     }
-                    CompanionBridgeEvent::CompanionRevoked { reason } => {
+                    CompanionBridgeEvent::CompanionRevoked { reason, .. } => {
                         let parsed = CompanionRevocationReason::from_wire(&reason);
                         self.revoke_companion(parsed, None);
                     }
-                    CompanionBridgeEvent::CompanionError { reason } => {
+                    CompanionBridgeEvent::CompanionError { reason, .. } => {
                         self.companion.update(|c| {
                             c.activating = false;
                             c.last_error = Some(reason.clone());

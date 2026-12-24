@@ -318,6 +318,7 @@ fn global_takeover_shortcut_and_bridge_jsonl_codec_round_trip() {
     );
 
     let encoded = encode_bridge_command(&CompanionBridgeCommand::CompanionActivate {
+        request_id: Some(7),
         tier: "tier2".into(),
         idle_timeout_secs: 900,
         allow_apps: vec!["com.apple.TextEdit".into()],
@@ -755,4 +756,82 @@ fn changing_idle_timeout_preference_while_active_does_not_desync_active_lease_co
     );
     assert_eq!(state.active_idle_timeout_secs, Some(1800));
     assert_eq!(state.remaining_idle_secs, 1800);
+}
+
+#[test]
+fn stale_remote_revoked_event_with_prior_request_id_does_not_cancel_new_activation() {
+    use super::store::CompanionInbound;
+
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        install_agent_bridge(store);
+        (view(), store)
+    });
+
+    harness.with_agent(move |_| {
+        let mut remote_inst = crate::agent_bridge::tests::mock_live_instance(
+            "remote-boot-macmini",
+            "/agent/10",
+            "/agent/10",
+        );
+        remote_inst.project_name = Some("Mac Mini (remote)".into());
+        store.instances.set(vec![remote_inst]);
+        store.focus.set(Some("remote-boot-macmini".into()));
+        store.remote.update(|r| {
+            r.apply_attach_ready(
+                "peer-macmini",
+                "Mac Mini",
+                "remote-boot-macmini".into(),
+                "lease-99".into(),
+                10,
+                "direct".into(),
+            );
+        });
+
+        // Simulate rapid remote toggle-off (prior request_id = 1) -> toggle-on (new activation
+        // generation = 3) where RemoteProxy's newly installed listener tags a delayed
+        // `CompanionRevoked` from activation #1 with listener generation = 3.
+        store.companion_runtime.with(|rt| {
+            rt.active_generation = 3;
+            rt.pending_transport = Some(remote_transport());
+        });
+        store.companion.update(|c| {
+            c.activating = true;
+            c.tier = CompanionTier::Off;
+        });
+
+        store.handle_companion_inbound(CompanionInbound::BridgeEvent {
+            generation: 3,
+            event: CompanionBridgeEvent::CompanionRevoked {
+                request_id: Some(1),
+                reason: "client_toggle_off".into(),
+            },
+        });
+        // Stale revocation from request_id 1 MUST be ignored; activation #3 stays in-flight.
+        assert!(store.companion.with_untracked(|c| c.activating));
+        assert!(
+            store
+                .companion
+                .with_untracked(|c| c.last_revocation.is_none())
+        );
+
+        // Matching `CompanionReady` for request_id 3 completes activation cleanly.
+        store.handle_companion_inbound(CompanionInbound::BridgeEvent {
+            generation: 3,
+            event: CompanionBridgeEvent::CompanionReady {
+                request_id: Some(3),
+                session_id: "companion-3".into(),
+                tier: "tier1_read_only".into(),
+                transport: "iroh_quic".into(),
+                lease_expires_at: "2026-12-24T08:15:00Z".into(),
+                idle_timeout_secs: 900,
+                allowlisted_apps: Vec::new(),
+            },
+        });
+        assert_eq!(
+            store.companion.with_untracked(|c| c.tier),
+            CompanionTier::Tier1ReadOnly
+        );
+        assert!(!store.companion.with_untracked(|c| c.activating));
+    });
 }

@@ -28,6 +28,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 const STREAM_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const HOST_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Shared mutex holding the active trusted Companion overlay window identity for hit-test exclusion.
 pub(crate) type SharedTrustedOverlay = Arc<std::sync::Mutex<Option<TrustedOverlayWindow>>>;
@@ -52,6 +53,8 @@ pub(crate) type PlatformFactory = Arc<
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum CompanionBridgeCommand {
     CompanionActivate {
+        #[serde(default)]
+        request_id: Option<u64>,
         tier: String,
         #[serde(default)]
         idle_timeout_secs: Option<u64>,
@@ -108,6 +111,8 @@ pub(crate) enum CompanionBridgeCommand {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum CompanionBridgeEvent {
     CompanionReady {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
         session_id: String,
         tier: CompanionTier,
         transport: CompanionTransportKind,
@@ -116,19 +121,29 @@ pub(crate) enum CompanionBridgeEvent {
         allowlisted_apps: Vec<String>,
     },
     CompanionRefreshed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
         session_id: String,
         lease_expires_at: String,
     },
     CompanionAllowlist {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
         allowlisted_apps: Vec<String>,
     },
     CompanionOverlay {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
         overlay: OverlayState,
     },
     CompanionRevoked {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
         reason: String,
     },
     CompanionError {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
         reason: String,
     },
 }
@@ -175,11 +190,13 @@ impl CompanionExportTarget {
 }
 
 struct ActiveExport {
+    request_id: Option<u64>,
     handle: CompanionExportHandle,
     allowlisted_apps: Vec<String>,
     trusted_overlay: SharedTrustedOverlay,
     overlay_task: JoinHandle<()>,
     revoked_task: JoinHandle<()>,
+    refresh_task: Option<JoinHandle<()>>,
     revoked_rx: oneshot::Receiver<CompanionRevocationReason>,
 }
 
@@ -187,6 +204,9 @@ impl ActiveExport {
     fn abort_aux_tasks(&self) {
         self.overlay_task.abort();
         self.revoked_task.abort();
+        if let Some(refresh_task) = self.refresh_task.as_ref() {
+            refresh_task.abort();
+        }
     }
 }
 
@@ -216,6 +236,25 @@ impl CompanionBridgeSession {
         self.active.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn install_active_for_test(
+        &mut self,
+        handle: CompanionExportHandle,
+        request_id: Option<u64>,
+        revoked_rx: oneshot::Receiver<CompanionRevocationReason>,
+    ) {
+        self.active = Some(ActiveExport {
+            request_id,
+            handle,
+            allowlisted_apps: Vec::new(),
+            trusted_overlay: Arc::new(std::sync::Mutex::new(None)),
+            overlay_task: tokio::spawn(async {}),
+            revoked_task: tokio::spawn(async {}),
+            refresh_task: None,
+            revoked_rx,
+        });
+    }
+
     pub(crate) async fn handle_line(&mut self, line: &str) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -225,6 +264,7 @@ impl CompanionBridgeSession {
             Ok(cmd) => self.handle_command(cmd).await,
             Err(err) => {
                 let _ = self.event_tx.send(CompanionBridgeEvent::CompanionError {
+                    request_id: self.active.as_ref().and_then(|a| a.request_id),
                     reason: format!("invalid companion command: {err}"),
                 });
             }
@@ -234,6 +274,7 @@ impl CompanionBridgeSession {
     pub(crate) async fn handle_command(&mut self, cmd: CompanionBridgeCommand) {
         match cmd {
             CompanionBridgeCommand::CompanionActivate {
+                request_id,
                 tier,
                 idle_timeout_secs,
                 idle_timeout_ms,
@@ -245,6 +286,7 @@ impl CompanionBridgeSession {
                 selection,
             } => {
                 self.activate(
+                    request_id,
                     &tier,
                     idle_timeout_secs,
                     idle_timeout_ms,
@@ -283,38 +325,67 @@ impl CompanionBridgeSession {
                 }
             }
             CompanionBridgeCommand::CompanionTouchActivity => {
-                let Some(active) = self.active.as_ref() else {
+                let Some(active) = self.active.as_mut() else {
                     return;
                 };
-                match active.handle.touch_activity().await {
-                    Ok(true) => {
-                        let expires = next_sliding_expiry_rfc3339(active.handle.term_fs());
-                        let _ = self
-                            .event_tx
-                            .send(CompanionBridgeEvent::CompanionRefreshed {
-                                session_id: active.handle.session_id.clone(),
+                if !active.handle.term_fs().touch_activity() {
+                    self.revoke_current(CompanionRevocationReason::IdleTimeout)
+                        .await;
+                    return;
+                }
+                // Run Workstation Host refresh I/O in a cancellable background task so a stalled
+                // remote host acknowledgement never blocks Takeover, screen-lock, or toggle-off.
+                if active
+                    .refresh_task
+                    .as_ref()
+                    .is_some_and(|task| !task.is_finished())
+                {
+                    return;
+                }
+                let refresh_fut = active.handle.refresh_host_future();
+                let term_fs = Arc::clone(active.handle.term_fs());
+                let session_id = active.handle.session_id.clone();
+                let request_id = active.request_id;
+                let event_tx = self.event_tx.clone();
+                active.refresh_task = Some(tokio::spawn(async move {
+                    match tokio::time::timeout(HOST_REFRESH_TIMEOUT, refresh_fut).await {
+                        Ok(Ok(updated_expires_at)) => {
+                            let expires = if updated_expires_at.trim().is_empty() {
+                                next_sliding_expiry_rfc3339(&term_fs)
+                            } else {
+                                updated_expires_at
+                            };
+                            let _ = event_tx.send(CompanionBridgeEvent::CompanionRefreshed {
+                                request_id,
+                                session_id,
                                 lease_expires_at: expires,
                             });
+                        }
+                        Ok(Err(code)) => {
+                            term_fs
+                                .revoke(CompanionRevocationReason::ExplicitHostRevoke(format!(
+                                    "refresh rejected: {code:?}"
+                                )))
+                                .await;
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                session_id,
+                                "companion host activity refresh timed out; waiting for next human activity or lease expiry"
+                            );
+                        }
                     }
-                    Ok(false) => {
-                        self.revoke_current(CompanionRevocationReason::IdleTimeout)
-                            .await;
-                    }
-                    Err(code) => {
-                        self.revoke_current(CompanionRevocationReason::ExplicitHostRevoke(
-                            format!("refresh rejected: {code:?}"),
-                        ))
-                        .await;
-                    }
-                }
+                }));
             }
             CompanionBridgeCommand::CompanionAllowApp { app_id } => {
                 let Some(active) = self.active.as_mut() else {
                     let _ = self.event_tx.send(CompanionBridgeEvent::CompanionError {
+                        request_id: None,
                         reason: "companion mode is not active".into(),
                     });
                     return;
                 };
+                let request_id = active.request_id;
                 match active.handle.term_fs().allow_app(&app_id).await {
                     Ok(normalized) => {
                         if !active
@@ -328,11 +399,13 @@ impl CompanionBridgeSession {
                         let _ = self
                             .event_tx
                             .send(CompanionBridgeEvent::CompanionAllowlist {
+                                request_id,
                                 allowlisted_apps: active.allowlisted_apps.clone(),
                             });
                     }
                     Err(code) => {
                         let _ = self.event_tx.send(CompanionBridgeEvent::CompanionError {
+                            request_id,
                             reason: format!(
                                 "cannot allow app `{app_id}` over /mnt/term ({code:?})"
                             ),
@@ -344,6 +417,7 @@ impl CompanionBridgeSession {
                 let Some(active) = self.active.as_mut() else {
                     return;
                 };
+                let request_id = active.request_id;
                 let _ = active.handle.term_fs().disallow_app(&app_id).await;
                 active
                     .allowlisted_apps
@@ -351,6 +425,7 @@ impl CompanionBridgeSession {
                 let _ = self
                     .event_tx
                     .send(CompanionBridgeEvent::CompanionAllowlist {
+                        request_id,
                         allowlisted_apps: active.allowlisted_apps.clone(),
                     });
             }
@@ -385,6 +460,7 @@ impl CompanionBridgeSession {
     )]
     async fn activate(
         &mut self,
+        request_id: Option<u64>,
         tier_raw: &str,
         idle_timeout_secs: Option<u64>,
         idle_timeout_ms: Option<u64>,
@@ -399,6 +475,7 @@ impl CompanionBridgeSession {
             Ok(tier) => tier,
             Err(_) => {
                 let _ = self.event_tx.send(CompanionBridgeEvent::CompanionError {
+                    request_id,
                     reason: format!("invalid companion tier `{tier_raw}`"),
                 });
                 return;
@@ -449,9 +526,10 @@ impl CompanionBridgeSession {
                 } else {
                     format!("companion configuration rejected ({code:?})")
                 };
-                let _ = self
-                    .event_tx
-                    .send(CompanionBridgeEvent::CompanionError { reason: detail });
+                let _ = self.event_tx.send(CompanionBridgeEvent::CompanionError {
+                    request_id,
+                    reason: detail,
+                });
                 return;
             }
         };
@@ -463,22 +541,24 @@ impl CompanionBridgeSession {
         }
 
         // Tear down any previous export cleanly before installing the replacement.
-        let had_previous = if let Some(prev) = self.active.take() {
+        let prev_request_id = if let Some(prev) = self.active.take() {
             prev.abort_aux_tasks();
             prev.handle.toggle_off().await;
-            true
+            Some(prev.request_id)
         } else {
-            false
+            None
         };
 
         let handle = match self.target.export(Arc::clone(&term_fs), device_label).await {
             Ok(handle) => handle,
             Err(err) => {
                 let _ = self.event_tx.send(CompanionBridgeEvent::CompanionError {
+                    request_id,
                     reason: format!("{err:#}"),
                 });
-                if had_previous {
+                if prev_request_id.is_some() {
                     let _ = self.event_tx.send(CompanionBridgeEvent::CompanionRevoked {
+                        request_id,
                         reason: "transport_disconnected".to_string(),
                     });
                 }
@@ -492,7 +572,10 @@ impl CompanionBridgeSession {
             while overlay_rx.changed().await.is_ok() {
                 let overlay = overlay_rx.borrow().clone();
                 if overlay_tx
-                    .send(CompanionBridgeEvent::CompanionOverlay { overlay })
+                    .send(CompanionBridgeEvent::CompanionOverlay {
+                        request_id,
+                        overlay,
+                    })
                     .is_err()
                 {
                     break;
@@ -513,6 +596,7 @@ impl CompanionBridgeSession {
             Vec::new()
         };
         let _ = self.event_tx.send(CompanionBridgeEvent::CompanionReady {
+            request_id,
             session_id: handle.session_id.clone(),
             tier: handle.tier,
             transport: self.target.transport_kind(),
@@ -522,11 +606,13 @@ impl CompanionBridgeSession {
         });
 
         self.active = Some(ActiveExport {
+            request_id,
             handle,
             allowlisted_apps: effective_apps,
             trusted_overlay,
             overlay_task,
             revoked_task,
+            refresh_task: None,
             revoked_rx,
         });
     }
@@ -581,9 +667,10 @@ impl CompanionBridgeSession {
                 active.handle.close().await;
             }
         }
-        let _ = self
-            .event_tx
-            .send(CompanionBridgeEvent::CompanionRevoked { reason: reason_str });
+        let _ = self.event_tx.send(CompanionBridgeEvent::CompanionRevoked {
+            request_id: active.request_id,
+            reason: reason_str,
+        });
     }
 
     /// Unconditionally revoke and tear down any active export during process exit.
@@ -632,6 +719,7 @@ pub(crate) fn platform_factory_with_discovery_dirs(
                 Arc::new(move |state: &OverlayState| {
                     event_tx
                         .send(CompanionBridgeEvent::CompanionOverlay {
+                            request_id: None,
                             overlay: state.clone(),
                         })
                         .map_err(|_| {
