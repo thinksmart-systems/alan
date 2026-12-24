@@ -380,17 +380,21 @@ pub(super) fn composer(store: Store) -> View {
         .as_ref()
         .map_or_else(element_ref, InputParts::input_ref);
     let active_chip_path = signal::<Option<PathBuf>>(None);
-    let last_target_key = signal::<Option<String>>(None);
+    let last_target_key = stored::<Option<String>>(None);
     effect(move || {
         let cur_key = store
             .with_focused(|i| i.key().to_string())
             .or_else(|| store.focused_project().map(|p| p.project_key));
-        let changed = last_target_key.with_untracked(|prev| *prev != cur_key);
-        if changed {
-            last_target_key.set(cur_key);
-            if !modal_or_substage_active(store) {
-                input_ref.focus();
+        let changed = last_target_key.with(|prev| {
+            if *prev != cur_key {
+                *prev = cur_key;
+                true
+            } else {
+                false
             }
+        });
+        if changed && !modal_or_substage_active(store) {
+            input_ref.focus();
         }
     });
 
@@ -448,7 +452,9 @@ pub(super) fn composer(store: Store) -> View {
         }
         for dismissed in [slash_dismissed_for, mention_dismissed_for] {
             if dismissed.with_untracked(|d| d.as_deref().is_some_and(|prev| prev != cur)) {
-                dismissed.set(None);
+                spawn(async move {
+                    let _ = dismissed.try_set(None);
+                });
             }
         }
     });
@@ -514,7 +520,11 @@ pub(super) fn composer(store: Store) -> View {
             else {
                 mention_scan_gen.set(mention_scan_gen.get().wrapping_add(1));
                 *last_mention_key.borrow_mut() = None;
-                let _ = at_mentions_cache.try_set(Vec::new());
+                if !at_mentions_cache.with_untracked(Vec::is_empty) {
+                    spawn(async move {
+                        let _ = at_mentions_cache.try_set(Vec::new());
+                    });
+                }
                 return;
             };
             let root = store
@@ -541,8 +551,6 @@ pub(super) fn composer(store: Store) -> View {
             *last_mention_key.borrow_mut() = Some(scan_key);
             let next_gen = mention_scan_gen.get().wrapping_add(1);
             mention_scan_gen.set(next_gen);
-            selected.set(0);
-            let _ = at_mentions_cache.try_set(Vec::new());
             let (tx, rx) = tokio::sync::oneshot::channel();
             std::thread::spawn(move || {
                 let found = project_mention_candidates(root.as_deref(), &streams, &chips, &query);
@@ -550,6 +558,10 @@ pub(super) fn composer(store: Store) -> View {
             });
             let scan_gen_done = mention_scan_gen.clone();
             spawn(async move {
+                if scan_gen_done.get() == next_gen {
+                    let _ = selected.try_set(0);
+                    let _ = at_mentions_cache.try_set(Vec::new());
+                }
                 if let Ok(found) = rx.await
                     && scan_gen_done.get() == next_gen
                 {

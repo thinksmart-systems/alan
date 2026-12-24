@@ -54,7 +54,7 @@ pub(crate) fn register_settings_controls(store: Store) {
                 if open {
                     store.open_settings();
                 } else {
-                    store.settings_open.set(false);
+                    store.close_settings();
                 }
             },
         )

@@ -43,6 +43,7 @@ pub(crate) struct Desktop {
     pub resuming: Signal<Option<crate::work::Choice>>,
     pub failed_creations: Signal<Vec<alan_agent_protocol::NewAgentRequest>>,
     pages: Signal<HashMap<String, namespace::Page>>,
+    settings_deactivating_for_focus: Stored<bool>,
 }
 
 impl Desktop {
@@ -124,6 +125,7 @@ impl Desktop {
             resuming: signal(None),
             failed_creations: signal(vec![]),
             pages: signal(HashMap::new()),
+            settings_deactivating_for_focus: stored(false),
         }
     }
 }
@@ -244,79 +246,83 @@ pub(crate) fn install(store: Store) {
         if d.owner.get_untracked() == next {
             return;
         }
-        if let Target::Agent(boot, path) = &next
-            && let Some(i) = store.focused()
-            && (i.agent.is_none() || i.snap.root_agent.is_empty() || i.snap.root_agent == *path)
-        {
-            if i.managed
-                && let Some(project) = store.matched_project_for_instance(boot)
+        untracked(|| {
+            if let Target::Agent(boot, path) = &next
+                && let Some(i) = store.focused()
+                && (i.agent.is_none() || i.snap.root_agent.is_empty() || i.snap.root_agent == *path)
             {
-                d.rebind(Target::Project(project.project_key), &next);
-            }
-            d.rebind(Target::Agent(boot.clone(), "/agent/root".into()), &next);
-        }
-        let prev = d.owner.get_untracked();
-        if prev != next {
-            let draft = Draft {
-                text: store.draft.get_untracked(),
-                mounts: store.mount_chips.get_untracked(),
-                stage: store.stage_tab.get_untracked(),
-                ..Default::default()
-            };
-            let mut saved = None;
-            d.drafts.update(|m| {
-                if prev != Target::Home
-                    && prev.boot().is_none_or(|key| {
-                        store
-                            .instances
-                            .with_untracked(|list| list.iter().any(|i| i.key() == key))
-                    })
+                if i.managed
+                    && let Some(project) = store.matched_project_for_instance(boot)
                 {
-                    m.insert(prev.clone(), draft);
+                    d.rebind(Target::Project(project.project_key), &next);
                 }
-                saved = m.remove(&next);
+                d.rebind(Target::Agent(boot.clone(), "/agent/root".into()), &next);
+            }
+            let prev = d.owner.get_untracked();
+            if prev != next {
+                let draft = Draft {
+                    text: store.draft.get_untracked(),
+                    mounts: store.mount_chips.get_untracked(),
+                    stage: store.stage_tab.get_untracked(),
+                    ..Default::default()
+                };
+                let mut saved = None;
+                d.drafts.update(|m| {
+                    if prev != Target::Home
+                        && prev.boot().is_none_or(|key| {
+                            store
+                                .instances
+                                .with_untracked(|list| list.iter().any(|i| i.key() == key))
+                        })
+                    {
+                        m.insert(prev.clone(), draft);
+                    }
+                    saved = m.remove(&next);
+                });
+                let draft = saved.unwrap_or_default();
+                store.draft.set(draft.text);
+                store.mount_chips.set(draft.mounts);
+                if prev != Target::Home {
+                    store.stage_tab.set(draft.stage);
+                }
+                store.answer_draft.set(String::new());
+                store.viewport_tape_frame.set(None);
+            }
+            d.owner.set(next.clone());
+            d.board.update(|b| {
+                if let Some(tile) = b.active.and_then(|id| b.tile(id))
+                    && (tile.target == next
+                        || (next == Target::Home
+                            && matches!(tile.target, Target::Blank(_) | Target::Welcome))
+                        || matches!(&tile.target, Target::Namespace(k) | Target::Diff(k) if Some(k.as_str()) == next.boot()))
+                {
+                    return;
+                }
+                if next == Target::Home {
+                    b.active = None;
+                    b.overview = false;
+                } else {
+                    b.open(next, false);
+                }
             });
-            let draft = saved.unwrap_or_default();
-            store.draft.set(draft.text);
-            store.mount_chips.set(draft.mounts);
-            if prev != Target::Home {
-                store.stage_tab.set(draft.stage);
-            }
-            store.answer_draft.set(String::new());
-            store.viewport_tape_frame.set(None);
-        }
-        d.owner.set(next.clone());
-        d.board.update(|b| {
-            if let Some(tile) = b.active.and_then(|id| b.tile(id))
-                && (tile.target == next
-                    || (next == Target::Home && matches!(tile.target, Target::Blank(_) | Target::Welcome))
-                    || matches!(&tile.target, Target::Namespace(k) | Target::Diff(k) if Some(k.as_str()) == next.boot()))
-            {
-                return;
-            }
-            if next == Target::Home {
-                b.active = None;
-                b.overview = false;
-            } else {
-                b.open(next, false);
-            }
+            d.reveal.update(|n| *n += 1);
         });
-        d.reveal.update(|n| *n += 1);
     });
     effect(move || {
-        if !store.settings_open.get() {
-            // Only dismiss the Settings tile when it is still the active tile (explicit close /
-            // Esc / Back). Focusing another tile updates `b.active` first so Settings stays open
-            // alongside agent tiles.
-            let active_settings = d.board.with_untracked(|b| {
-                b.active
-                    .and_then(|id| b.tile(id))
-                    .filter(|t| t.target == Target::Settings && !t.hidden)
-                    .map(|t| t.id)
+        if store.settings_open.get() {
+            d.settings_deactivating_for_focus.replace(false);
+        } else if !d.settings_deactivating_for_focus.replace(false)
+            && d.board.with_untracked(|b| {
+                b.tiles
+                    .iter()
+                    .any(|t| t.target == Target::Settings && !t.hidden)
+            })
+        {
+            crate::state::spawn_detached(async move {
+                if !store.settings_open.try_get().unwrap_or(true) {
+                    store.close_settings();
+                }
             });
-            if let Some(id) = active_settings {
-                store.dismiss(id, true);
-            }
         }
     });
 }
@@ -643,6 +649,9 @@ impl Store {
             .with_untracked(|b| b.active.and_then(|id| b.tile(id)).map(|t| t.target.clone()));
         let is_settings = target == Some(Target::Settings);
         if self.settings_open.get_untracked() != is_settings {
+            if !is_settings {
+                d.settings_deactivating_for_focus.replace(true);
+            }
             self.settings_open.set(is_settings);
         }
         match target {
@@ -725,7 +734,7 @@ impl Store {
             self.dismiss(id, true)
         }
     }
-    fn activate(&self, id: Id) {
+    pub(crate) fn activate(&self, id: Id) {
         self.desktop.board.update(|b| b.select(id));
         self.activate_selected();
     }
@@ -798,28 +807,22 @@ impl Store {
     pub(crate) fn open_agent(&self, key: String, path: String, another: bool) {
         self.open_tile(Target::Agent(key, path), another);
     }
+    pub(crate) fn close_settings(&self) {
+        self.settings_open.set(false);
+        let ids: Vec<Id> = self.desktop.board.with_untracked(|b| {
+            b.tiles
+                .iter()
+                .filter(|t| t.target == Target::Settings && !t.hidden)
+                .map(|t| t.id)
+                .collect()
+        });
+        for id in ids {
+            self.dismiss(id, true);
+        }
+    }
     pub(crate) fn toggle_desktop(&self) {
         self.desktop.board.update(|b| b.overview = !b.overview);
         self.desktop.reveal.update(|n| *n += 1);
-    }
-    pub(crate) fn quick(&self, query: &str) {
-        self.desktop.menu.set(None);
-        self.mount_picker_open.set(false);
-        self.palette_query.set(query.into());
-        self.palette_open.set(true);
-    }
-    pub(crate) fn delegate(&self) {
-        self.desktop.menu.set(None);
-        self.desktop.resuming.set(None);
-        self.desktop.delegation.set(true);
-    }
-    pub(crate) fn open_agents_monitor(&self) {
-        self.desktop.menu.set(None);
-        self.desktop.agents_monitor.set(true);
-    }
-    pub(crate) fn toggle_agents_monitor(&self) {
-        self.desktop.menu.set(None);
-        self.desktop.agents_monitor.update(|open| *open = !*open);
     }
 }
 
@@ -946,28 +949,25 @@ mod tests {
             store.open_tile(Target::Agent("boot-1".into(), "/agent/1".into()), false);
             store.open_settings_tab(crate::state::SettingsTab::General);
             let ids = store.desktop.board.with_untracked(|b| {
-                let a = b
-                    .tiles
-                    .iter()
-                    .find(|t| matches!(t.target, Target::Agent(..)))
-                    .map(|t| t.id)
-                    .expect("agent tile");
-                let s = b
-                    .tiles
-                    .iter()
-                    .find(|t| t.target == Target::Settings)
-                    .map(|t| t.id)
-                    .expect("settings tile");
-                (a, s)
+                (
+                    b.tiles
+                        .iter()
+                        .find(|t| matches!(t.target, Target::Agent(..)))
+                        .unwrap()
+                        .id,
+                    b.tiles
+                        .iter()
+                        .find(|t| t.target == Target::Settings)
+                        .unwrap()
+                        .id,
+                )
             });
             assert!(store.settings_open.get_untracked());
-            // Agent tile keeps owning the live canvas even while Settings is focused.
             store
                 .desktop
                 .owner
                 .set(Target::Agent("boot-1".into(), "/agent/1".into()));
             assert!(surface::owns_canvas(store, ids.0));
-            // Focusing the agent tile must keep the Settings tile open on the board.
             store.activate(ids.0);
             ids
         });
@@ -980,11 +980,11 @@ mod tests {
                     .with_untracked(|b| b.tile(settings_id).is_some()),
                 "Settings tile must remain on the board when {agent_id:?} is focused"
             );
-            // Re-focusing Settings and explicitly closing via `settings_open = false` removes it.
             store.activate(settings_id);
             assert!(store.settings_open.get_untracked());
             store.settings_open.set(false);
         });
+        harness.flush_tasks();
         harness.with_agent(move |_| {
             assert!(
                 store

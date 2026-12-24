@@ -409,6 +409,7 @@ pub struct Store {
     pending_start_prompts: Stored<HashMap<PathBuf, Vec<PendingStartPrompt>>>,
     awaiting_root: Stored<HashMap<Key, BoundPrompts>>,
     pub(crate) waking_projects: Signal<HashSet<PathBuf>>,
+    scan_gen: Stored<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl Default for Store {
@@ -501,6 +502,7 @@ impl Store {
             pending_start_prompts: stored(HashMap::new()),
             awaiting_root: stored(HashMap::new()),
             waking_projects: signal(HashSet::new()),
+            scan_gen: stored(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0))),
         }
     }
 
@@ -593,22 +595,86 @@ impl Store {
     }
 
     pub(crate) fn scan_with_feedback(&self, notify: bool) {
-        let attached: Vec<String> = self
-            .instances
-            .with_untracked(|list| list.iter().map(|i| i.key().to_string()).collect());
-        let found = discover(&search_roots())
-            .into_iter()
-            .filter(|c| !attached.contains(&c.status.boot_id))
-            .collect::<Vec<_>>();
-        self.candidates.set(found);
-        if notify {
-            let note = match self.candidates.with_untracked(Vec::len) {
-                0 => "No other running alan found".to_string(),
-                1 => "1 running alan available".to_string(),
-                n => format!("{n} running alan available"),
+        self.scan_with_discover(notify, || discover(&search_roots()));
+    }
+
+    pub(crate) fn scan_with_discover<F>(&self, notify: bool, discover_fn: F)
+    where
+        F: FnOnce() -> Vec<Candidate> + Send + 'static,
+    {
+        let store = *self;
+        let scan_gen = self.scan_gen.with(|g| std::sync::Arc::clone(g));
+        let generation = scan_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        spawn_detached(async move {
+            let Ok(discovered) = blocking(discover_fn).await else {
+                return;
             };
-            self.toast.set(Some((note, true)));
+            if scan_gen.load(std::sync::atomic::Ordering::SeqCst) != generation {
+                return;
+            }
+            let Some(instances) = untracked(|| store.instances.try_get()) else {
+                return;
+            };
+            let attached: HashSet<String> =
+                instances.into_iter().map(|i| i.key().to_string()).collect();
+            let found = discovered
+                .into_iter()
+                .filter(|c| !attached.contains(&c.status.boot_id))
+                .collect::<Vec<_>>();
+            let count = found.len();
+            if !store.candidates.try_set(found) {
+                return;
+            }
+            if notify {
+                let note = match count {
+                    0 => "No other running alan found".to_string(),
+                    1 => "1 running alan available".to_string(),
+                    n => format!("{n} running alan available"),
+                };
+                let _ = store.toast.try_set(Some((note, true)));
+            }
+        });
+    }
+
+    pub(crate) fn open_palette(&self) {
+        self.mount_picker_open.set(false);
+        if self.choosing_boot.get_untracked().is_some() {
+            self.choosing_boot.set(None);
         }
+        self.palette_open.set(true);
+        self.scan_with_feedback(false);
+    }
+
+    pub(crate) fn close_palette(&self) {
+        self.palette_open.set(false);
+        self.palette_query.set(String::new());
+        if self.choosing_boot.get_untracked().is_some() {
+            self.choosing_boot.set(None);
+        }
+    }
+
+    pub(crate) fn quick(&self, query: &str) {
+        self.desktop.menu.set(None);
+        self.mount_picker_open.set(false);
+        self.palette_query.set(query.into());
+        self.palette_open.set(true);
+        self.scan_with_feedback(false);
+    }
+
+    pub(crate) fn delegate(&self) {
+        self.desktop.menu.set(None);
+        self.desktop.resuming.set(None);
+        self.desktop.delegation.set(true);
+    }
+
+    pub(crate) fn open_agents_monitor(&self) {
+        self.desktop.menu.set(None);
+        self.desktop.agents_monitor.set(true);
+    }
+
+    pub(crate) fn toggle_agents_monitor(&self) {
+        self.desktop.menu.set(None);
+        self.desktop.agents_monitor.update(|open| *open = !*open);
     }
 
     pub fn attach(&self, candidate: Candidate) {
@@ -750,3 +816,82 @@ pub use helpers::{collect_attention, compact_path, preview, primary_instance_for
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod async_scan_tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    fn fake_candidate(boot_id: &str) -> Candidate {
+        Candidate {
+            runtime_dir: PathBuf::from(format!("/tmp/alan-{boot_id}")),
+            status: crate::discovery::HostStatus {
+                version: 1,
+                local_attachment_protocol_version: 4,
+                boot_id: boot_id.into(),
+                pid: 4242,
+                owner_kind: "cli".into(),
+                readiness: "ready".into(),
+                socket: PathBuf::from("namespace.ap.sock"),
+            },
+        }
+    }
+
+    #[test]
+    fn async_scan_updates_candidates_and_discards_stale_generations() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _guard = rt.enter();
+        let (mut harness, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        let release_stale = Arc::new(Barrier::new(2));
+        let stale_barrier = Arc::clone(&release_stale);
+
+        harness.with_agent(move |_| {
+            // Start a slow scan (generation 1) that blocks on a barrier.
+            store.scan_with_discover(false, move || {
+                stale_barrier.wait();
+                vec![fake_candidate("stale-boot")]
+            });
+            // Non-blocking: candidates are still empty immediately after scan starts.
+            assert!(store.candidates.get_untracked().is_empty());
+
+            // Start a newer scan (generation 2) that completes immediately.
+            store.scan_with_discover(true, || vec![fake_candidate("fresh-boot")]);
+        });
+
+        // Wait for generation 2 to land on the engine thread.
+        for _ in 0..50 {
+            harness.flush_tasks();
+            let ready = harness.with_agent(move |_| {
+                store
+                    .candidates
+                    .with_untracked(|c| c.iter().any(|x| x.status.boot_id == "fresh-boot"))
+            });
+            if ready {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        harness.with_agent(move |_| {
+            let ids: Vec<String> = store
+                .candidates
+                .with_untracked(|c| c.iter().map(|x| x.status.boot_id.clone()).collect());
+            assert_eq!(ids, vec!["fresh-boot"]);
+            assert_eq!(
+                store.toast.get_untracked(),
+                Some(("1 running alan available".into(), true))
+            );
+        });
+
+        // Now release generation 1 and verify it does NOT overwrite generation 2.
+        release_stale.wait();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        harness.flush_tasks();
+        harness.with_agent(move |_| {
+            let ids: Vec<String> = store
+                .candidates
+                .with_untracked(|c| c.iter().map(|x| x.status.boot_id.clone()).collect());
+            assert_eq!(ids, vec!["fresh-boot"]);
+        });
+    }
+}

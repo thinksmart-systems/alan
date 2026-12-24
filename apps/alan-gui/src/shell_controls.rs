@@ -32,6 +32,14 @@ pub(crate) fn handle_escape(store: Store) {
     {
         return;
     }
+    if store.mount_picker_open.get_untracked() {
+        store.close_mount_picker();
+        return;
+    }
+    if store.palette_open.get_untracked() {
+        store.close_palette();
+        return;
+    }
     if store.workstream_form_open.get_untracked() {
         store.workstream_form_open.set(false);
         return;
@@ -435,8 +443,11 @@ pub(crate) fn register_confirm_action_control(store: Store) {
 
 pub(crate) fn shortcuts(store: Store) {
     on_key("mod+k", move |_| {
-        store.mount_picker_open.set(false);
-        store.palette_open.update(|open| *open = !*open);
+        if store.palette_open.get_untracked() {
+            store.close_palette();
+        } else {
+            store.open_palette();
+        }
     });
     on_key("mod+e", move |_| store.quick("Agent"));
     on_key("mod+shift+e", move |_| store.quick("Go to"));
@@ -445,7 +456,7 @@ pub(crate) fn shortcuts(store: Store) {
     on_key("mod+0", move |_| store.toggle_desktop());
     on_key("mod+,", move |_| {
         if store.settings_open.get_untracked() {
-            store.settings_open.set(false);
+            store.close_settings();
         } else {
             store.open_settings();
         }
@@ -752,4 +763,79 @@ pub(crate) fn yield_notification(store: Store) -> View {
         .left(crate::desktop::monitor_left)
         .top(px(0.))
         .child(notification)
+}
+
+#[cfg(test)]
+mod escape_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn escape_dismisses_mount_picker_and_palette_cleanly_without_layer_stack() {
+        let (mut harness, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        harness.with_agent(move |_| {
+            store.stage_tab.set(state::StageTab::Tape);
+            store.choosing_boot.set(Some(PathBuf::from("/tmp/proj")));
+            store.palette_query.set("agent".into());
+            store.palette_open.set(true);
+            store.mount_picker_query.set("~/src".into());
+            store.mount_picker_open.set(true);
+
+            // First Esc closes Mount Picker only; Palette and StageTab stay untouched.
+            handle_escape(store);
+            assert!(!store.mount_picker_open.get_untracked());
+            assert!(store.mount_picker_query.get_untracked().is_empty());
+            assert!(store.palette_open.get_untracked());
+            assert_eq!(store.stage_tab.get_untracked(), state::StageTab::Tape);
+
+            // Second Esc closes Quick Open and clears query + choosing_boot; StageTab stays Tape.
+            handle_escape(store);
+            assert!(!store.palette_open.get_untracked());
+            assert!(store.palette_query.get_untracked().is_empty());
+            assert!(store.choosing_boot.get_untracked().is_none());
+            assert_eq!(store.stage_tab.get_untracked(), state::StageTab::Tape);
+        });
+    }
+
+    #[test]
+    fn settings_close_dismisses_tile_even_when_adjacent_agent_is_focused() {
+        use crate::desktop::Target;
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            crate::desktop::install(store);
+            (view(), store)
+        });
+        let agent_id = harness.with_agent(move |_| {
+            store.open_tile(Target::Agent("boot-1".into(), "/agent/1".into()), false);
+            let agent_id = store.desktop.active_id().expect("agent tile");
+            store.open_settings_tab(state::SettingsTab::General);
+            assert!(store.desktop.contains(&Target::Settings));
+            // Clicking the agent tile keeps Settings open on the board.
+            store.activate(agent_id);
+            assert!(!store.settings_open.get_untracked());
+            assert!(store.desktop.contains(&Target::Settings));
+            // Explicit close_settings() removes Settings even while focus is on the Agent tile.
+            store.close_settings();
+            assert!(!store.desktop.contains(&Target::Settings));
+            agent_id
+        });
+        // Explicit `settings_open = false` transition also removes Settings when focus is on Agent.
+        harness.with_agent(move |_| {
+            store.open_settings_tab(state::SettingsTab::General);
+            assert!(store.settings_open.get_untracked());
+            store.activate(agent_id);
+        });
+        harness.with_agent(move |_| {
+            assert!(store.desktop.contains(&Target::Settings));
+            store.settings_open.set(true);
+        });
+        harness.with_agent(move |_| {
+            store.settings_open.set(false);
+        });
+        harness.flush_tasks();
+        harness.with_agent(move |_| {
+            assert!(!store.desktop.contains(&Target::Settings));
+        });
+    }
 }
