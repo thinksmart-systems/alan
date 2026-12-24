@@ -14,6 +14,14 @@ use super::*;
 /// call path, so an account must exist for a role bind to resolve. Both
 /// surfaces share one provider through `ReusableLlmClient`, so the Host
 /// credential is resolved once per published profile.
+pub(super) fn fallback_model_for_provider(provider: ProviderId) -> String {
+    let config = alan_agent_engine::Config {
+        llm_provider: provider,
+        ..Default::default()
+    };
+    config.effective_model().to_string()
+}
+
 pub(super) fn project_account(
     llmfs: &alan_llmfs::LlmFs,
     profile_id: &str,
@@ -21,9 +29,14 @@ pub(super) fn project_account(
     settings: &BTreeMap<String, String>,
     client: LlmClient,
 ) {
-    let model = settings.get("model").cloned().unwrap_or_default();
-    let credential_ref = profile.credential_id.clone().unwrap_or_default();
     let provider = profile.provider;
+    let model = settings
+        .get("model")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| fallback_model_for_provider(provider));
+    let credential_ref = profile.credential_id.clone().unwrap_or_default();
     let reusable = client.into_reusable();
     llmfs.register_connection_profile(
         profile_id,
@@ -37,6 +50,16 @@ pub(super) fn project_account(
         }),
     );
     let preset = account_preset(provider, settings);
+    let initial_models = if model.is_empty() {
+        Vec::new()
+    } else {
+        vec![(
+            model,
+            Box::new(super::ConnectionLlmProvider {
+                client: reusable.client(),
+            }) as Box<dyn alan_llm::LlmProvider>,
+        )]
+    };
     llmfs.register_account(
         profile_id,
         preset,
@@ -45,12 +68,7 @@ pub(super) fn project_account(
             .get("base_url")
             .and_then(|url| alan_llmfs::sanitized_base_url(url)),
         Some(credential_ref).filter(|value| !value.is_empty()),
-        vec![(
-            model,
-            Box::new(super::ConnectionLlmProvider {
-                client: reusable.client(),
-            }) as Box<dyn alan_llm::LlmProvider>,
-        )],
+        initial_models,
     );
 }
 

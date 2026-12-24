@@ -182,6 +182,16 @@ fn routing_overview(store: &RoutingStore) -> Result<RoutingOverview> {
                     }
                 }
             }
+            if models.is_empty() {
+                let fallback = alan_agent_engine::Config {
+                    llm_provider: profile.provider,
+                    ..Default::default()
+                };
+                let slug = fallback.effective_model();
+                if !slug.is_empty() {
+                    models.push(slug.to_string());
+                }
+            }
             RoutingAccount {
                 provider,
                 model,
@@ -437,7 +447,7 @@ mod tests {
     }
 
     #[test]
-    fn routing_overview_includes_normalized_default_model_when_profile_omits_model() {
+    fn routing_overview_leaves_account_model_unset_when_profile_omits_model() {
         let temp = tempfile::tempdir().unwrap();
         let system = SystemStorePaths::from_root(&temp.path().join("system")).unwrap();
         let bindings = system.connection_bindings().unwrap();
@@ -461,12 +471,10 @@ mod tests {
         let overview = routing_overview(&store).unwrap();
         assert_eq!(overview.accounts.len(), 1);
         let account = &overview.accounts[0];
+        assert_eq!(account.model, None);
         assert!(
-            account
-                .model
-                .as_deref()
-                .is_some_and(|model| !model.is_empty())
+            !account.models.is_empty(),
+            "terminal routing pickers should still offer a selectable model before catalog cache"
         );
-        assert_eq!(account.models, vec![account.model.clone().unwrap()]);
     }
 }
