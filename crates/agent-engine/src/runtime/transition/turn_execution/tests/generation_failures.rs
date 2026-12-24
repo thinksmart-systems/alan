@@ -586,3 +586,132 @@ async fn stream_error_with_partial_tool_call_leaves_no_dangling_records_for_next
         "next-turn assistant output must be recorded cleanly: {tape_str2}"
     );
 }
+
+/// Records every request and replays scripted responses in order.
+struct RecordingSequenceProvider {
+    responses: VecDeque<GenerationResponse>,
+    requests: Arc<Mutex<Vec<GenerationRequest>>>,
+}
+
+impl RecordingSequenceProvider {
+    fn next(&mut self, request: GenerationRequest) -> anyhow::Result<GenerationResponse> {
+        self.requests.lock().unwrap().push(request);
+        self.responses
+            .pop_front()
+            .ok_or_else(|| anyhow::anyhow!("No more scripted responses"))
+    }
+}
+
+#[async_trait]
+impl LlmProvider for RecordingSequenceProvider {
+    async fn generate(&mut self, request: GenerationRequest) -> anyhow::Result<GenerationResponse> {
+        self.next(request)
+    }
+
+    async fn chat(&mut self, _system: Option<&str>, _user: &str) -> anyhow::Result<String> {
+        Ok(String::new())
+    }
+
+    async fn generate_stream(
+        &mut self,
+        request: GenerationRequest,
+    ) -> anyhow::Result<tokio::sync::mpsc::Receiver<StreamChunk>> {
+        Ok(response_stream(self.next(request)?))
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "openai_responses"
+    }
+}
+
+fn reasoning_exhausted_reply() -> GenerationResponse {
+    GenerationResponse {
+        finish_reason: Some("length".to_string()),
+        ..super::turn_execution::scripted_reply("")
+    }
+}
+
+fn reasoning_exhausted_state(
+    responses: Vec<GenerationResponse>,
+    requests: Arc<Mutex<Vec<GenerationRequest>>>,
+) -> RuntimeLoopState {
+    let mut state = create_test_state_with_provider(RecordingSequenceProvider {
+        responses: responses.into(),
+        requests,
+    });
+    state.runtime_config.request_control_intent = crate::RequestControlIntent::reasoning_effort(
+        Some(alan_agent_protocol::ReasoningEffort::High),
+    );
+    state.runtime_config.max_tokens = 4096;
+    state.runtime_config.context_window_tokens = 200_000;
+    state
+}
+
+#[tokio::test]
+async fn reasoning_exhausted_empty_completion_retries_with_lower_effort_and_larger_budget() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let mut state = reasoning_exhausted_state(
+        vec![
+            reasoning_exhausted_reply(),
+            super::turn_execution::scripted_reply("Recovered answer."),
+        ],
+        Arc::clone(&requests),
+    );
+    let cancel = CancellationToken::new();
+    let mut emit = |_event: Event| async {};
+
+    let result = run_turn_with_cancel(
+        &mut state,
+        TurnRunKind::NewTurn,
+        Some(vec![ContentPart::text("Think hard and answer.")]),
+        &mut emit,
+        &cancel,
+        None,
+    )
+    .await;
+
+    assert!(result.is_ok(), "{:?}", result.err());
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0].reasoning.effort,
+        Some(alan_agent_protocol::ReasoningEffort::High)
+    );
+    assert_eq!(requests[0].max_tokens, Some(4096));
+    assert_eq!(
+        requests[1].reasoning.effort,
+        Some(alan_agent_protocol::ReasoningEffort::Medium)
+    );
+    assert_eq!(requests[1].max_tokens, Some(8192));
+}
+
+#[tokio::test]
+async fn reasoning_exhausted_empty_completion_exhausts_retries_with_truthful_diagnostic() {
+    let attempts = usize::try_from(crate::retry::DEFAULT_MAX_RETRIES).unwrap_or(0) + 1;
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let mut state = reasoning_exhausted_state(
+        (0..attempts).map(|_| reasoning_exhausted_reply()).collect(),
+        Arc::clone(&requests),
+    );
+    let cancel = CancellationToken::new();
+    let mut emit = |_event: Event| async {};
+
+    let error = run_turn_with_cancel(
+        &mut state,
+        TurnRunKind::NewTurn,
+        Some(vec![ContentPart::text("Think hard and answer.")]),
+        &mut emit,
+        &cancel,
+        None,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("exhausted max_tokens during reasoning"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(requests.lock().unwrap().len(), attempts);
+}

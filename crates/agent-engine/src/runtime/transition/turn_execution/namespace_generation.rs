@@ -61,7 +61,9 @@ impl NamespaceTurnGeneration {
     ///
     /// An upstream success that carries neither body text nor tool calls is not a completion
     /// either. Normal stops are retried under the same attempt budget and backoff, and reported once that
-    /// budget is exhausted.
+    /// budget is exhausted. A completion that stopped at the token limit while still reasoning is
+    /// retried with a lower reasoning effort and a larger output budget, and reported truthfully
+    /// once that budget is exhausted.
     pub(super) async fn generate<E, F>(
         &self,
         generation: &NamespaceGeneration,
@@ -77,13 +79,13 @@ impl NamespaceTurnGeneration {
     {
         let max_retries = crate::retry::DEFAULT_MAX_RETRIES;
         let mut last_error = None;
+        let mut attempt_request = request;
 
         for attempt in 0..=max_retries {
             if cancel.is_cancelled() {
                 return Err(anyhow::anyhow!("LLM request cancelled"));
             }
 
-            let attempt_request = request.clone();
             let mut sink = |event: Event| {
                 let mut plan = live.plan_event(event);
                 let forwarded: Vec<F> = plan.take_forward().into_iter().map(&mut *emit).collect();
@@ -107,7 +109,7 @@ impl NamespaceTurnGeneration {
             // An upstream success with neither body text nor tool calls is not a completion. It
             // is retried under the same budget and backoff as a transient failure, but never once
             // text has reached `io/output` or the turn was cancelled.
-            let (error, retryable) = match result {
+            let (error, retryable, reasoning_exhausted) = match result {
                 Ok((response, _saw_text_events)) => {
                     live.record_generation(
                         response.usage.as_ref(),
@@ -117,19 +119,26 @@ impl NamespaceTurnGeneration {
                     if !is_empty_completion(&response) {
                         return Ok(response);
                     }
-                    (
+                    let reasoning_exhausted = is_reasoning_exhausted(&response);
+                    let error = if reasoning_exhausted {
+                        anyhow::anyhow!(
+                            "LLM exhausted max_tokens during reasoning before emitting text or tool calls (finish_reason=length)"
+                        )
+                    } else {
                         anyhow::anyhow!(
                             "LLM returned an empty response with no body text and no tool calls"
-                        ),
-                        matches!(
+                        )
+                    };
+                    let retryable = reasoning_exhausted
+                        || matches!(
                             response.finish_reason.as_deref(),
                             None | Some("stop" | "STOP" | "end_turn" | "completed")
-                        ),
-                    )
+                        );
+                    (error, retryable, reasoning_exhausted)
                 }
                 Err(error) => {
                     let retryable = crate::retry::is_retryable(&error);
-                    (error, retryable)
+                    (error, retryable, false)
                 }
             };
 
@@ -137,6 +146,11 @@ impl NamespaceTurnGeneration {
                 return Err(error);
             }
             last_error = Some(error);
+            if reasoning_exhausted {
+                attempt_request.reasoning.effort =
+                    step_down_reasoning_effort(attempt_request.reasoning.effort);
+                attempt_request.max_tokens = double_max_tokens(attempt_request.max_tokens);
+            }
             live.apply(live.plan_retry()).await;
             generation.wait_before_retry(attempt + 1, cancel).await?;
         }
@@ -149,6 +163,41 @@ impl NamespaceTurnGeneration {
 /// calls. Reasoning-only output counts as empty, because nothing can be delivered from it.
 fn is_empty_completion(response: &crate::llm::GenerationResponse) -> bool {
     response.content.trim().is_empty() && response.tool_calls.is_empty()
+}
+
+/// Whether an empty completion stopped at the token limit while still reasoning: the provider
+/// spent the whole output budget on thinking and never emitted text or tool calls.
+fn is_reasoning_exhausted(response: &crate::llm::GenerationResponse) -> bool {
+    matches!(
+        response.finish_reason.as_deref(),
+        Some("length" | "LENGTH" | "max_tokens" | "MAX_TOKENS")
+    ) && response
+        .thinking
+        .as_deref()
+        .is_some_and(|thinking| !thinking.trim().is_empty())
+}
+
+/// Step reasoning effort down one tier for the next attempt.
+fn step_down_reasoning_effort(
+    effort: Option<alan_agent_protocol::ReasoningEffort>,
+) -> Option<alan_agent_protocol::ReasoningEffort> {
+    use alan_agent_protocol::ReasoningEffort;
+    Some(match effort {
+        None => ReasoningEffort::Low,
+        Some(ReasoningEffort::None) => ReasoningEffort::None,
+        Some(ReasoningEffort::Minimal) => ReasoningEffort::Minimal,
+        Some(ReasoningEffort::Low) => ReasoningEffort::Low,
+        Some(ReasoningEffort::Medium) => ReasoningEffort::Low,
+        Some(ReasoningEffort::High) => ReasoningEffort::Medium,
+        Some(ReasoningEffort::XHigh | ReasoningEffort::Max | ReasoningEffort::Ultra) => {
+            ReasoningEffort::High
+        }
+    })
+}
+
+/// Double the output token budget for the next attempt, clamped to the modern reasoning ceiling.
+fn double_max_tokens(max_tokens: Option<i32>) -> Option<i32> {
+    max_tokens.map(|tokens| tokens.saturating_mul(2).min(131_072))
 }
 
 fn neutralize_namespace_capabilities(
