@@ -517,16 +517,18 @@ impl CompanionBridgeSession {
                 source_app,
                 source_window_title,
             } => {
-                if let Some(active) = self.active.as_ref() {
-                    active
-                        .handle
-                        .term_fs()
-                        .set_selection(CompanionSelectionSnapshot::new(
-                            clipboard_text,
-                            active_selection,
-                            source_app,
-                            source_window_title,
-                        ));
+                let target_fs = self
+                    .active
+                    .as_ref()
+                    .map(|a| a.handle.term_fs())
+                    .or_else(|| self.pending_activation.as_ref().map(|p| &p.term_fs));
+                if let Some(term_fs) = target_fs {
+                    term_fs.set_selection(CompanionSelectionSnapshot::new(
+                        clipboard_text,
+                        active_selection,
+                        source_app,
+                        source_window_title,
+                    ));
                 }
             }
             CompanionBridgeCommand::CompanionRevoke { reason } => {

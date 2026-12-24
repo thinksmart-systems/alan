@@ -609,4 +609,70 @@ mod tests {
             other => panic!("expected CompanionRevoked(takeover, 88), got: {other:?}"),
         }
     }
+
+    #[tokio::test]
+    async fn selection_update_during_pending_activation_applies_to_pending_term_fs() {
+        use alan_os_host::HostEndpointPaths;
+        use alan_service_manager::companion_term::{
+            CompanionTermConfig, CompanionTermFs, spawn_companion_export,
+        };
+        use alan_service_manager::desktopfs::{MemoryDesktopPlatform, MemoryNshAgentBridge};
+        use tokio::io::BufReader;
+
+        let term_fs = Arc::new(
+            CompanionTermFs::from_platform(
+                Arc::new(MemoryDesktopPlatform::new()),
+                Arc::new(MemoryNshAgentBridge::new()),
+                Vec::new(),
+                CompanionTermConfig::tier1_read_only(),
+            )
+            .expect("build term_fs"),
+        );
+        let noop_refresher: alan_service_manager::companion_term::CompanionActivityRefresher =
+            Arc::new(|_| Box::pin(async { Ok(String::new()) }));
+        let (client_stream, _server_stream) = tokio::io::duplex(4096);
+        let (read_half, write_half) = tokio::io::split(client_stream);
+        let handle = spawn_companion_export(
+            Arc::clone(&term_fs),
+            BufReader::new(read_half),
+            write_half,
+            "companion-pending-sel".to_string(),
+            "2026-12-24T16:40:00Z".to_string(),
+            noop_refresher,
+        );
+
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let runtime = tempfile::tempdir_in("/tmp").expect("runtime tempdir");
+        let paths = HostEndpointPaths::from_runtime_dir(runtime.path()).expect("paths");
+        let mut session = super::super::CompanionBridgeSession::with_platform_factory(
+            super::super::CompanionExportTarget::Local {
+                paths,
+                default_device_label: "primary-macbook".to_string(),
+            },
+            event_tx,
+            default_platform_factory(),
+        );
+        session.enqueue_completed_pending_for_test(handle, Some(95));
+        session
+            .handle_command(CompanionBridgeCommand::CompanionSetSelection {
+                clipboard_text: Some("updated-during-handshake".to_string()),
+                active_selection: None,
+                source_app: Some("Notes".to_string()),
+                source_window_title: None,
+            })
+            .await;
+
+        let fs: Arc<dyn alan_ap::FileServer> = term_fs.clone();
+        let shell = alan_shell::Shell::new(alan_ap::InProcessTransport::new(fs));
+        let raw_bytes = shell
+            .cat("/selection")
+            .await
+            .expect("read /selection from pending term_fs");
+        let raw = String::from_utf8(raw_bytes).expect("utf8 /selection");
+        assert!(
+            raw.contains("updated-during-handshake"),
+            "expected updated selection on pending term_fs, got: {raw}"
+        );
+        session.shutdown().await;
+    }
 }

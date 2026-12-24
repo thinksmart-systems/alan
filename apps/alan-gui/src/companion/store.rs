@@ -840,6 +840,9 @@ impl Store {
                             );
                         });
                         self.sync_native_overlay();
+                        if !secure_input && let Some(sel) = read_selection_snapshot(false) {
+                            self.sync_companion_selection(sel);
+                        }
                         self.toast.set(Some((
                             format!(
                                 "Companion active · {} via {transport_label}",
