@@ -395,8 +395,7 @@ impl VmSubstrate for AppleContainerSubstrate {
             std::fs::create_dir_all(&helper_dir)?;
             std::fs::set_permissions(&helper_dir, std::fs::Permissions::from_mode(0o700))?;
             let helper_bin = helper_dir.join("mount");
-            std::fs::write(&helper_bin, helper_bytes)?;
-            std::fs::set_permissions(&helper_bin, std::fs::Permissions::from_mode(0o555))?;
+            super::substrate_linux::write_executable_atomic(&helper_bin, helper_bytes)?;
             // `alan-guest-mount` mounts Guest FUSE then immediately drops ALL capabilities
             // and sets NoNewPrivs before execing the idle workstation loop (ADR-0067).
             create

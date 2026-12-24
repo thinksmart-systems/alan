@@ -15,7 +15,6 @@
 
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
-#[cfg(any(target_os = "linux", test))]
 use std::path::Path;
 #[cfg(any(target_os = "linux", test))]
 use std::process::Stdio;
@@ -26,8 +25,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 #[cfg(any(target_os = "linux", test))]
-use anyhow::{Context, ensure};
-use anyhow::{Result, bail};
+use anyhow::ensure;
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 #[cfg(any(target_os = "linux", test))]
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
@@ -54,8 +53,7 @@ const GUEST_SUSPEND_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 /// parent directory by staging a temp sibling and renaming over `dest`.
 ///
 /// Using atomic `rename(2)` avoids reopening an existing `0o555` binary for write (which fails
-/// with `EACCES` on unprivileged Linux hosts during reboot, rollback, or cancel recovery).
-#[cfg(any(target_os = "linux", test))]
+/// with `EACCES` on unprivileged hosts during reboot, rollback, or cancel recovery).
 pub(crate) fn write_executable_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
