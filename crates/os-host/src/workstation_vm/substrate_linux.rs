@@ -727,15 +727,19 @@ while IFS= read -r line; do
     cmd_file="$tmp_base/alan-cmd-$$"
     out_file="$tmp_base/alan-out-$$"
     err_file="$tmp_base/alan-err-$$"
+    out_snap="$tmp_base/alan-out-snap-$$"
+    err_snap="$tmp_base/alan-err-snap-$$"
     printf '%b' "$cmd_enc" > "$cmd_file"
     rc=0
     /bin/sh "$cmd_file" >"$out_file" 2>"$err_file" </dev/null || rc=$?
-    out_len=$(wc -c < "$out_file" | tr -d ' ')
-    err_len=$(wc -c < "$err_file" | tr -d ' ')
+    dd bs=65536 count=512 if="$out_file" of="$out_snap" 2>/dev/null || : > "$out_snap"
+    dd bs=65536 count=512 if="$err_file" of="$err_snap" 2>/dev/null || : > "$err_snap"
+    out_len=$(wc -c < "$out_snap" | tr -d ' ')
+    err_len=$(wc -c < "$err_snap" | tr -d ' ')
     printf '%s %d %d %d\n' "$sentinel" "$rc" "$out_len" "$err_len"
-    cat "$out_file"
-    cat "$err_file"
-    rm -f "$cmd_file" "$out_file" "$err_file"
+    cat "$out_snap"
+    cat "$err_snap"
+    rm -f "$cmd_file" "$out_file" "$err_file" "$out_snap" "$err_snap"
 done
 "#;
 

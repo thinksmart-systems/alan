@@ -373,6 +373,39 @@ async fn linux_guest_framed_exec_handles_no_trailing_newline_multiline_stderr_ti
     assert_eq!(spoof.stdout, "S_SPOOF 0 0 0");
     assert_eq!(spoof.stderr, "");
 
+    // 3b. Missing `cwd` prefix (`cd '<dir>' || exit $?\n<cmd>`) aborts the ENTIRE command
+    //     (including semicolon-separated and multi-line tail commands) without mutating `/personal`.
+    let missing_cwd = channel
+        .exec(
+            "test-vm",
+            "cd '/nonexistent-subdir-alan-test' || exit $?\ntouch leaked1; printf leaked2 > leaked2",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_ne!(missing_cwd.exit_code, 0);
+    assert!(!work_dir.join("leaked1").exists());
+    assert!(!work_dir.join("leaked2").exists());
+
+    // 3c. Background producer still writing to inherited stdout after foreground exit MUST NOT
+    //     emit surplus bytes past the advertised frame length or corrupt the next invocation.
+    let bg_out = channel
+        .exec(
+            "test-vm",
+            "printf initial; (i=0; while [ \"$i\" -lt 200 ]; do printf 'bg-noise-line-%d\\n' \"$i\"; i=$((i+1)); done) &",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(bg_out.exit_code, 0);
+    assert!(bg_out.stdout.starts_with("initial"));
+    let after_bg = channel
+        .exec("test-vm", "printf framing-still-intact", None)
+        .await
+        .unwrap();
+    assert_eq!(after_bg.exit_code, 0);
+    assert_eq!(after_bg.stdout, "framing-still-intact");
+
     // 4. Bounded timeout atomically terminates and reaps the ENTIRE guest process group
     //    (including spawned subshell descendants) so no descendant can mutate persistent state
     //    after timeout, then cleanly recovers on respawn.

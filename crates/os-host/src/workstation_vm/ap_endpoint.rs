@@ -296,7 +296,7 @@ impl Tool for WorkstationVmBashTool {
             command
         } else {
             let quoted = guest_cwd.replace('\'', "'\\''");
-            format!("cd '{quoted}' && {command}")
+            format!("cd '{quoted}' || exit $?\n{command}")
         };
         let substrate = self.substrate.clone();
         let handle = self.handle.clone();
