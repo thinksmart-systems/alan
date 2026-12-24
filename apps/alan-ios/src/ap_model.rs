@@ -338,6 +338,36 @@ pub struct CaptureTarget {
     pub is_personal: bool,
 }
 
+/// One editorial Tape entry rendered on a Workstream's Detail view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TapeEntry {
+    /// Right-aligned user bubble (Quick Dispatch or Detail reply).
+    User { text: String },
+    /// Single collapsible quiet mono tool/command step summary line.
+    Steps {
+        id: String,
+        label: String,
+        items: Vec<String>,
+    },
+    /// Crisp editorial assistant prose directly on the canvas (no box).
+    Assistant { text: String },
+}
+
+/// Append an incremental `io/output` text chunk to the Workstream's editorial [`TapeEntry`]
+/// stream, coalescing contiguous chunks into the trailing [`TapeEntry::Assistant`] entry so
+/// partial lines, indentation, and ordering are preserved across transport read boundaries.
+pub fn append_output_delta_to_tape(tape: &mut Vec<TapeEntry>, delta: &str) {
+    if delta.is_empty() {
+        return;
+    }
+    match tape.last_mut() {
+        Some(TapeEntry::Assistant { text }) => text.push_str(delta),
+        _ => tape.push(TapeEntry::Assistant {
+            text: delta.to_string(),
+        }),
+    }
+}
+
 /// Complete disposable read-only snapshot projected from the remote `aP` namespace.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MobileSnapshot {
@@ -457,9 +487,20 @@ impl MobileApClient {
 
     /// Send brief Guidance into a running Workstream via `InputMode::Steer`.
     pub async fn send_guidance(&self, agent_path: &str, guidance: &str) -> Result<String> {
-        let trimmed = guidance.trim();
+        self.send_workstream_input(agent_path, guidance, InputMode::Steer)
+            .await
+    }
+
+    /// Send a user reply or steering message into a Workstream's `io/input` with an explicit [`InputMode`].
+    pub async fn send_workstream_input(
+        &self,
+        agent_path: &str,
+        text: &str,
+        mode: InputMode,
+    ) -> Result<String> {
+        let trimmed = text.trim();
         ensure!(!trimmed.is_empty(), "guidance text cannot be empty");
-        let mut record = UserInputRecord::new(InputIntent::Agent, InputMode::Steer, trimmed);
+        let mut record = UserInputRecord::new(InputIntent::Agent, mode, trimmed);
         record.input_source = Some(InputSource::Desktop);
         let payload = record.encode_payload()?;
         let path = format!("{agent_path}/io/input");
@@ -483,6 +524,16 @@ impl MobileApClient {
     pub async fn takeover_workstream(&self, agent_path: &str, revision: u64) -> Result<()> {
         let path = format!("{agent_path}/machine/ctl");
         let cmd = format!("takeover {revision}");
+        self.shell
+            .write(&path, cmd.as_bytes())
+            .await
+            .map_err(|code| anyhow!("write {path}: {code:?}"))
+    }
+
+    /// Exercise ADR-0071 Hand Back on a held Workstream.
+    pub async fn handback_workstream(&self, agent_path: &str, revision: u64) -> Result<()> {
+        let path = format!("{agent_path}/machine/ctl");
+        let cmd = format!("handback {revision}");
         self.shell
             .write(&path, cmd.as_bytes())
             .await

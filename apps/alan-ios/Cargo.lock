@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "alan-ios"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "alan-agent-protocol",
  "alan-ap",
@@ -93,6 +93,7 @@ dependencies = [
  "objc2-foundation",
  "rand 0.10.5",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",

@@ -1,4 +1,5 @@
-//! `alan-ios`: Pure-Rust native `nsh` iOS 26 Liquid Glass HITE companion for Alan Anywhere (ADR-0072 M3).
+//! `alan-ios`: Pure-Rust native `nsh` Two-Layer Apple HIG × Authentic Alan Liquid Glass
+//! companion for Alan Anywhere (ADR-0072 M3).
 //!
 //! Operates strictly over remote `aP` (`alan/ap/1` over Iroh QUIC) with all iOS
 //! system hooks isolated in [`platform_ios`].
@@ -18,26 +19,26 @@ mod hig_tests;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use nsh_core::mobile::tab_bar as native_tab_bar_element;
 use nsh_core::prelude::*;
 
-use crate::controller::{AlanIosController, MobileTab, UiAction};
+use crate::ap_model::{WorkstreamActivity, WorkstreamSummary};
+use crate::controller::{AlanIosController, MobileRoute, UiAction};
 use crate::platform_ios::{AppLifecycleEvent, PlatformIos, default_paired_host_path};
 #[cfg(not(target_os = "ios"))]
 use crate::platform_ios::{default_device_key_path, load_or_create_persisted_device_key};
 use crate::remote_client::IrohApConnector;
 use crate::sheets::{
     ActiveSheet, diff_evidence_sheet, host_connection_section, host_settings_sheet_with_slots,
-    host_update_and_disconnect_section, workstream_detail_body, workstream_detail_sheet_with_body,
+    host_update_and_disconnect_section, workstream_actions_sheet,
 };
 use crate::theme::ThemePalette;
-#[cfg(not(target_os = "ios"))]
-use crate::views::fallback_tab_bar;
 use crate::views::{
-    ActionCallback, MobileUiState, capture_view, effective_safe_area_insets, floating_top_chrome,
-    index_to_tab, native_tab_bar_items, tab_to_index, workstreams_view, yields_view,
+    ActionCallback, MobileUiState, detail_top_chrome, effective_safe_area_insets, home_list_view,
+    home_quick_dispatch_dock, home_top_chrome, select_blocking_yield,
+    workstream_detail_bottom_dock, workstream_detail_tape_view,
 };
 
 /// iOS bundle identifier for the Alan Anywhere companion app.
@@ -192,9 +193,17 @@ pub fn spawn_controller_bridge(
                                     on_state(controller.ui_state());
                                     let done_tx = loop_tx.clone();
                                     tokio::spawn(async move {
-                                        let outcome = crate::ota_update::fetch_manifest(&url)
-                                            .await
-                                            .map_err(|err| err.to_string());
+                                        let handle = tokio::spawn(async move {
+                                            crate::ota_update::fetch_manifest(&url)
+                                                .await
+                                                .map_err(|err| err.to_string())
+                                        });
+                                        let outcome = match handle.await {
+                                            Ok(result) => result,
+                                            Err(join_err) => {
+                                                Err(format!("update check task failed: {join_err}"))
+                                            }
+                                        };
                                         let _ = done_tx.send(UiAction::UpdateCheckCompleted(outcome));
                                     });
                                 }
@@ -219,10 +228,33 @@ pub fn spawn_controller_bridge(
     })
 }
 
-/// Root `nsh` component for the iOS 26 Liquid Glass mobile companion shell,
+fn fallback_workstream_summary(agent_path: &str) -> WorkstreamSummary {
+    let pid = agent_path
+        .strip_prefix("/agent/")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    WorkstreamSummary {
+        pid,
+        agent_path: agent_path.to_string(),
+        title: if agent_path == "/agent/root" {
+            "Personal".to_string()
+        } else {
+            agent_path.to_string()
+        },
+        is_personal: agent_path == "/agent/root",
+        activity: WorkstreamActivity::Idle,
+        delegation: None,
+        pending_yield_count: 0,
+        new_output_delta: String::new(),
+        stream_offset: 0,
+    }
+}
+
+/// Root `nsh` component for the Two-Layer Apple HIG × Authentic Alan Liquid Glass shell,
 /// wired directly to [`AlanIosController`] with fine-grained reactive slices.
 #[component]
 pub fn AlanIosApp() -> impl IntoElement {
+    crate::ota_update::ensure_crypto_provider();
     let controller = AlanIosController::new(
         build_default_platform(),
         Arc::new(IrohApConnector::default()),
@@ -233,7 +265,9 @@ pub fn AlanIosApp() -> impl IntoElement {
     let has_paired_host = controller.paired_host().is_some();
     let ui_state = signal(controller.ui_state());
     let active_sheet = signal(ActiveSheet::None);
-    let scroll_ref = element_ref();
+    let expanded_steps = signal(BTreeSet::<String>::new());
+    let collapsed_groups = signal(BTreeSet::<String>::new());
+    let needs_you_filter = signal(false);
 
     let (state_tx, mut state_rx) = tokio::sync::mpsc::unbounded_channel::<MobileUiState>();
     let dispatch = spawn_controller_bridge(
@@ -252,9 +286,7 @@ pub fn AlanIosApp() -> impl IntoElement {
         dispatch(UiAction::Refresh);
     }
 
-    // Fine-grained reactive slices so typing in Capture/Sheets or polling never rebuilds the whole tree.
-    let active_tab_memo = computed(move || ui_state.with(|s| s.active_tab));
-    let pending_yield_count_memo = computed(move || ui_state.with(|s| s.snapshot.yields.len()));
+    let route_memo = computed(move || ui_state.with(|s| s.route.clone()));
     let chrome_memo = computed(move || {
         ui_state.with(|s| {
             (
@@ -266,36 +298,30 @@ pub fn AlanIosApp() -> impl IntoElement {
             )
         })
     });
-    let yields_memo = computed(move || {
+    let home_memo = computed(move || {
         ui_state.with(|s| {
-            let running_count = if s.snapshot.yields.is_empty() {
-                s.snapshot
-                    .workstreams
-                    .iter()
-                    .filter(|w| w.activity == crate::ap_model::WorkstreamActivity::Running)
-                    .count()
-            } else {
-                0
-            };
             (
+                s.snapshot.workstreams.clone(),
                 s.snapshot.yields.clone(),
-                running_count,
                 s.host_label.clone(),
-                s.focused_yield_id.clone(),
             )
         })
     });
-    let workstreams_memo = computed(move || ui_state.with(|s| s.snapshot.workstreams.clone()));
-    let capture_targets_memo = computed(move || {
+    let detail_memo = computed(move || {
         ui_state.with(|s| {
             (
-                s.snapshot.capture_targets.clone(),
-                s.selected_capture_agent.clone(),
+                s.snapshot.workstreams.clone(),
+                s.snapshot.yields.clone(),
+                s.tape_by_agent.clone(),
+                s.host_label.clone(),
+                s.yield_drafts.clone(),
+                s.focused_yield_id.clone(),
+                s.status_banner.clone(),
             )
         })
     });
 
-    let open_host_sheet: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+    let open_settings_sheet: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         active_sheet.set(ActiveSheet::HostSettings);
     });
     let close_sheet: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -308,118 +334,330 @@ pub fn AlanIosApp() -> impl IntoElement {
                 request_id,
             });
         });
-    let open_workstream_sheet: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |agent_path| {
-        active_sheet.set(ActiveSheet::WorkstreamDetail { agent_path });
+    let open_actions_sheet: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |agent_path| {
+        active_sheet.set(ActiveSheet::WorkstreamActions { agent_path });
+    });
+    let toggle_steps: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |step_id| {
+        expanded_steps.update(|set| {
+            if !set.remove(&step_id) {
+                set.insert(step_id);
+            }
+        });
+    });
+    let toggle_group: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |group_key| {
+        collapsed_groups.update(|set| {
+            if !set.remove(&group_key) {
+                set.insert(group_key);
+            }
+        });
+    });
+    let toggle_filter: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        needs_you_filter.update(|flag| *flag = !*flag);
     });
 
-    let header_cb = Arc::clone(&dispatch);
-    let header_open_host = Arc::clone(&open_host_sheet);
-    let yields_cb = Arc::clone(&dispatch);
-    let yields_open_diff = Arc::clone(&open_diff_sheet);
-    let yields_open_host = Arc::clone(&open_host_sheet);
-    let ws_open_sheet = Arc::clone(&open_workstream_sheet);
-    let capture_cb = Arc::clone(&dispatch);
-    let tab_cb = Arc::clone(&dispatch);
-    let fallback_tab_cb = Arc::clone(&dispatch);
-    let sheet_cb = Arc::clone(&dispatch);
-    let sheet_close = Arc::clone(&close_sheet);
+    let route_dispatch = Arc::clone(&dispatch);
+    let route_open_settings = Arc::clone(&open_settings_sheet);
+    let route_open_diff = Arc::clone(&open_diff_sheet);
+    let route_open_actions = Arc::clone(&open_actions_sheet);
+    let route_toggle_steps = Arc::clone(&toggle_steps);
+    let route_toggle_group = Arc::clone(&toggle_group);
+    let route_toggle_filter = Arc::clone(&toggle_filter);
 
-    let scroll_for_header = scroll_ref;
-    let scroll_for_capture = scroll_ref;
-
-    let body_content = each(
-        move || vec![active_tab_memo.get()],
-        |tab| *tab,
-        move |tab_sig, _| {
-            let tab = tab_sig.get();
-            match tab {
-                MobileTab::Yields => {
-                    let cb = Arc::clone(&yields_cb);
-                    let open_diff = Arc::clone(&yields_open_diff);
-                    let open_host = Arc::clone(&yields_open_host);
-                    let rev = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-                    each(
+    let screen_content = each(
+        move || vec![route_memo.get()],
+        |route| route.clone(),
+        move |route_sig, _| {
+            let route = route_sig.get();
+            match route {
+                MobileRoute::Home => {
+                    let home_scroll_ref = element_ref();
+                    let list_open_ws_cb = Arc::clone(&route_dispatch);
+                    let list_open_settings = Arc::clone(&route_open_settings);
+                    let list_toggle_group = Arc::clone(&route_toggle_group);
+                    let list_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let list_view = each(
                         move || {
-                            let val = (yields_memo.get(), safe_area());
-                            let r = rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let val = (
+                                home_memo.get(),
+                                needs_you_filter.get(),
+                                collapsed_groups.get(),
+                                safe_area(),
+                            );
+                            let r = list_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             vec![(r, val)]
                         },
                         |(r, _)| *r,
                         move |entry, _| {
-                            let (_, ((yields, running_count, host_label, focused), reported)) =
+                            let (
+                                _,
+                                (
+                                    (workstreams, yields, host_label),
+                                    filter_only,
+                                    collapsed,
+                                    reported,
+                                ),
+                            ) = entry.get();
+                            let insets =
+                                effective_safe_area_insets(reported, cfg!(target_os = "ios"));
+                            let open_cb = Arc::clone(&list_open_ws_cb);
+                            home_list_view(
+                                &workstreams,
+                                &yields,
+                                &host_label,
+                                filter_only,
+                                &collapsed,
+                                insets,
+                                Arc::clone(&list_toggle_group),
+                                Arc::new(move |path| open_cb(UiAction::OpenWorkstream(path))),
+                                Arc::clone(&list_open_settings),
+                            )
+                        },
+                    );
+
+                    let top_open_settings = Arc::clone(&route_open_settings);
+                    let top_toggle_filter = Arc::clone(&route_toggle_filter);
+                    let top_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let top_scroll = home_scroll_ref;
+                    let top_chrome = each(
+                        move || {
+                            let val = (chrome_memo.get(), needs_you_filter.get(), safe_area());
+                            let r = top_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            vec![(r, val)]
+                        },
+                        |(r, _)| *r,
+                        move |entry, _| {
+                            let (
+                                _,
+                                ((host_label, transport, update, banner, _), filter_only, reported),
+                            ) = entry.get();
+                            let insets =
+                                effective_safe_area_insets(reported, cfg!(target_os = "ios"));
+                            home_top_chrome(
+                                &host_label,
+                                &transport,
+                                &update,
+                                filter_only,
+                                banner.as_deref(),
+                                insets,
+                                Some(top_scroll),
+                                Arc::clone(&top_toggle_filter),
+                                Arc::clone(&top_open_settings),
+                            )
+                        },
+                    );
+
+                    let dock_cb = Arc::clone(&route_dispatch);
+                    let dock_insets =
+                        effective_safe_area_insets(safe_area(), cfg!(target_os = "ios"));
+                    let dock_host = ui_state.with_untracked(|s| s.host_label.clone());
+                    let bottom_dock = home_quick_dispatch_dock(
+                        &dock_host,
+                        move || ui_state.with(|s| s.capture_draft.clone()),
+                        dock_insets,
+                        Some(home_scroll_ref),
+                        &dock_cb,
+                    );
+
+                    view()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .h_full()
+                        .bg(ThemePalette::BG_CANVAS)
+                        .child(
+                            scroll()
+                                .element_ref(&home_scroll_ref)
+                                .flex_1()
+                                .w_full()
+                                .child(list_view),
+                        )
+                        .child(top_chrome)
+                        .child(bottom_dock)
+                }
+                MobileRoute::WorkstreamDetail { agent_path } => {
+                    let detail_scroll_ref = element_ref();
+                    let tape_agent = agent_path.clone();
+                    let tape_toggle = Arc::clone(&route_toggle_steps);
+                    let tape_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let tape_view = each(
+                        move || {
+                            let val = (detail_memo.get(), expanded_steps.get(), safe_area());
+                            let r = tape_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            vec![(r, val)]
+                        },
+                        |(r, _)| *r,
+                        move |entry, _| {
+                            let (
+                                _,
+                                (
+                                    (workstreams, yields, tapes, _, _, focused_yield_id, _),
+                                    expanded,
+                                    reported,
+                                ),
+                            ) = entry.get();
+                            let insets =
+                                effective_safe_area_insets(reported, cfg!(target_os = "ios"));
+                            let ws = workstreams
+                                .iter()
+                                .find(|w| w.agent_path == tape_agent)
+                                .cloned()
+                                .unwrap_or_else(|| fallback_workstream_summary(&tape_agent));
+                            let ws_yields: Vec<_> = yields
+                                .iter()
+                                .filter(|y| y.agent_path == tape_agent)
+                                .cloned()
+                                .collect();
+                            let blocking =
+                                select_blocking_yield(&ws_yields, focused_yield_id.as_deref());
+                            let tape = tapes.get(&tape_agent).cloned().unwrap_or_default();
+                            workstream_detail_tape_view(
+                                &ws,
+                                blocking,
+                                &tape,
+                                &expanded,
+                                insets,
+                                Arc::clone(&tape_toggle),
+                            )
+                        },
+                    );
+
+                    let top_agent = agent_path.clone();
+                    let back_cb = Arc::clone(&route_dispatch);
+                    let actions_cb = Arc::clone(&route_open_actions);
+                    let top_scroll = detail_scroll_ref;
+                    let top_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let top_chrome = each(
+                        move || {
+                            let val = (detail_memo.get(), safe_area());
+                            let r = top_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            vec![(r, val)]
+                        },
+                        |(r, _)| *r,
+                        move |entry, _| {
+                            let (_, ((workstreams, _, _, host_label, _, _, banner), reported)) =
                                 entry.get();
                             let insets =
                                 effective_safe_area_insets(reported, cfg!(target_os = "ios"));
-                            let drafts = ui_state.with_untracked(|s| s.yield_drafts.clone());
-                            yields_view(
-                                &yields,
-                                running_count,
-                                &host_label,
-                                focused.as_deref(),
-                                &drafts,
+                            let ws = workstreams
+                                .iter()
+                                .find(|w| w.agent_path == top_agent)
+                                .cloned()
+                                .unwrap_or_else(|| fallback_workstream_summary(&top_agent));
+                            let subtitle = if host_label.is_empty() {
+                                ws.agent_path.clone()
+                            } else {
+                                format!("{host_label} · {}", ws.agent_path)
+                            };
+                            let on_back_dispatch = Arc::clone(&back_cb);
+                            let on_actions = Arc::clone(&actions_cb);
+                            let actions_path = ws.agent_path.clone();
+                            detail_top_chrome(
+                                &ws.title,
+                                &subtitle,
+                                banner.as_deref(),
                                 insets,
-                                Arc::clone(&open_diff),
-                                Arc::clone(&open_host),
-                                &cb,
+                                Some(top_scroll),
+                                Arc::new(move || on_back_dispatch(UiAction::NavigateHome)),
+                                Arc::new(move || on_actions(actions_path.clone())),
                             )
                         },
-                    )
-                }
-                MobileTab::Workstreams => {
-                    let open_ws = Arc::clone(&ws_open_sheet);
-                    let rev = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-                    each(
+                    );
+
+                    let dock_agent = agent_path;
+                    let dock_open_diff = Arc::clone(&route_open_diff);
+                    let dock_cb = Arc::clone(&route_dispatch);
+                    let dock_scroll = detail_scroll_ref;
+                    let dock_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let bottom_dock = each(
                         move || {
-                            let val = (workstreams_memo.get(), safe_area());
-                            let r = rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            vec![(r, val)]
+                            let (workstreams, yields, _, _, yield_drafts, focused_yield_id, _) =
+                                detail_memo.get();
+                            let ws = workstreams
+                                .into_iter()
+                                .find(|w| w.agent_path == dock_agent)
+                                .unwrap_or_else(|| fallback_workstream_summary(&dock_agent));
+                            let ws_yields: Vec<_> = yields
+                                .into_iter()
+                                .filter(|y| y.agent_path == dock_agent)
+                                .collect();
+                            let blocking =
+                                select_blocking_yield(&ws_yields, focused_yield_id.as_deref())
+                                    .cloned();
+                            let yield_draft = blocking
+                                .as_ref()
+                                .and_then(|c| {
+                                    yield_drafts
+                                        .get(&(c.agent_path.clone(), c.id.clone()))
+                                        .cloned()
+                                })
+                                .unwrap_or_default();
+                            let reported = safe_area();
+                            let key = (
+                                ws.agent_path.clone(),
+                                blocking.as_ref().map(|c| c.id.clone()),
+                            );
+                            let r = dock_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            vec![(key, r, ws, blocking, yield_draft, reported)]
                         },
-                        |(r, _)| *r,
+                        |(key, _, _, _, _, _)| key.clone(),
                         move |entry, _| {
-                            let (_, (workstreams, reported)) = entry.get();
+                            let (_, _, ws, blocking, yield_draft, reported) = entry.get();
                             let insets =
                                 effective_safe_area_insets(reported, cfg!(target_os = "ios"));
-                            workstreams_view(&workstreams, insets, Arc::clone(&open_ws))
-                        },
-                    )
-                }
-                MobileTab::Capture => {
-                    let cb = Arc::clone(&capture_cb);
-                    let capture_scroll = scroll_for_capture;
-                    let rev = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-                    each(
-                        move || {
-                            let val = (capture_targets_memo.get(), safe_area());
-                            let r = rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            vec![(r, val)]
-                        },
-                        |(r, _)| *r,
-                        move |entry, _| {
-                            let (_, ((targets, selected), reported)) = entry.get();
-                            let insets =
-                                effective_safe_area_insets(reported, cfg!(target_os = "ios"));
-                            capture_view(
-                                &targets,
-                                selected.as_deref(),
-                                move || ui_state.with(|s| s.capture_draft.clone()),
+                            let guidance_agent = ws.agent_path.clone();
+                            let read_guidance_agent = ws.agent_path.clone();
+                            workstream_detail_bottom_dock(
+                                &ws,
+                                blocking.as_ref(),
+                                yield_draft,
+                                move || {
+                                    ui_state.with(|s| {
+                                        s.guidance_drafts
+                                            .get(&guidance_agent)
+                                            .cloned()
+                                            .unwrap_or_default()
+                                    })
+                                },
+                                Arc::new(move || {
+                                    ui_state.with_untracked(|s| {
+                                        s.guidance_drafts
+                                            .get(&read_guidance_agent)
+                                            .cloned()
+                                            .unwrap_or_default()
+                                    })
+                                }),
                                 insets,
-                                Some(capture_scroll),
-                                &cb,
+                                Some(dock_scroll),
+                                Arc::clone(&dock_open_diff),
+                                &dock_cb,
                             )
                         },
-                    )
+                    );
+
+                    view()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .h_full()
+                        .bg(ThemePalette::BG_CANVAS)
+                        .child(
+                            scroll()
+                                .element_ref(&detail_scroll_ref)
+                                .flex_1()
+                                .w_full()
+                                .child(tape_view),
+                        )
+                        .child(top_chrome)
+                        .child(bottom_dock)
                 }
             }
         },
     );
 
-    let native_tab_bar = native_tab_bar_element()
-        .items(move || native_tab_bar_items(pending_yield_count_memo.get()))
-        .selected_index(move || tab_to_index(active_tab_memo.get()))
-        .on_change(move |index: &u32| {
-            haptic(Haptic::Selection);
-            tab_cb(UiAction::SelectTab(index_to_tab(*index)));
-        });
+    let sheet_cb = Arc::clone(&dispatch);
+    let sheet_close = Arc::clone(&close_sheet);
 
     let active_sheet_overlay = each(
         move || {
@@ -439,7 +677,7 @@ pub fn AlanIosApp() -> impl IntoElement {
                 ActiveSheet::HostSettings => {
                     let cb = Arc::clone(&sheet_cb);
                     let close = Arc::clone(&sheet_close);
-                    let conn_rev = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let conn_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
                     let conn_slot = each(
                         move || {
                             let val = chrome_memo.get();
@@ -452,7 +690,7 @@ pub fn AlanIosApp() -> impl IntoElement {
                             host_connection_section(&host_label, &transport, banner.as_deref())
                         },
                     );
-                    let ota_rev = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let ota_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
                     let ota_cb = Arc::clone(&cb);
                     let ota_close = Arc::clone(&close);
                     let update_slot = each(
@@ -504,129 +742,29 @@ pub fn AlanIosApp() -> impl IntoElement {
                         view().hidden().into_element()
                     }
                 }
-                ActiveSheet::WorkstreamDetail { agent_path } => {
-                    let lookup_path = agent_path.clone();
-                    let guidance_path = agent_path.clone();
-                    let read_guidance_path = agent_path.clone();
-                    let ws_cb = Arc::clone(&sheet_cb);
-                    let ws_close = Arc::clone(&sheet_close);
-                    let ws_rev = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-                    let body_slot = each(
-                        move || {
-                            let maybe_ws = workstreams_memo
-                                .get()
-                                .into_iter()
-                                .find(|w| w.agent_path == lookup_path);
-                            let r = ws_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            maybe_ws.into_iter().map(|ws| (r, ws)).collect::<Vec<_>>()
-                        },
-                        |(r, _)| *r,
-                        move |entry, _| {
-                            let (_, ws) = entry.get();
-                            workstream_detail_body(&ws, insets, &ws_cb, Arc::clone(&ws_close))
-                        },
-                    );
-                    workstream_detail_sheet_with_body(
-                        body_slot,
-                        agent_path,
-                        move || {
-                            ui_state.with(|s| {
-                                s.guidance_drafts
-                                    .get(&guidance_path)
-                                    .cloned()
-                                    .unwrap_or_default()
-                            })
-                        },
-                        Arc::new(move || {
-                            ui_state.with_untracked(|s| {
-                                s.guidance_drafts
-                                    .get(&read_guidance_path)
-                                    .cloned()
-                                    .unwrap_or_default()
-                            })
-                        }),
-                        insets,
-                        &sheet_cb,
-                        Arc::clone(&sheet_close),
-                    )
-                    .into_element()
+                ActiveSheet::WorkstreamActions { agent_path } => {
+                    let ws = ui_state.with_untracked(|s| {
+                        s.snapshot
+                            .workstreams
+                            .iter()
+                            .find(|w| w.agent_path == agent_path)
+                            .cloned()
+                            .unwrap_or_else(|| fallback_workstream_summary(&agent_path))
+                    });
+                    workstream_actions_sheet(&ws, insets, &sheet_cb, Arc::clone(&sheet_close))
+                        .into_element()
                 }
             }
         },
     );
 
-    let root = view()
+    view()
         .relative()
         .flex()
         .flex_col()
         .w_full()
         .h_full()
         .bg(ThemePalette::BG_CANVAS)
-        // Full-bleed scroll underneath floating top & bottom Liquid Glass chrome.
-        .child(
-            scroll()
-                .element_ref(&scroll_ref)
-                .flex_1()
-                .w_full()
-                .child(body_content),
-        )
-        // Compact floating ~44pt Liquid Glass top chrome.
-        .child({
-            let chrome_rev = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-            each(
-                move || {
-                    let val = (chrome_memo.get(), safe_area());
-                    let r = chrome_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    vec![(r, val)]
-                },
-                |(r, _)| *r,
-                move |entry, _| {
-                    let (_, ((host_label, transport, update, banner, _), reported)) = entry.get();
-                    let insets = effective_safe_area_insets(reported, cfg!(target_os = "ios"));
-                    floating_top_chrome(
-                        &host_label,
-                        &transport,
-                        &update,
-                        banner.as_deref(),
-                        insets,
-                        Some(scroll_for_header),
-                        Arc::clone(&header_open_host),
-                        &header_cb,
-                    )
-                },
-            )
-        })
-        // Native iOS 26 Liquid Glass UITabBar (renders natively on iOS; hidden on desktop).
-        .child(native_tab_bar)
-        // Native detent sheet overlay.
-        .child(active_sheet_overlay);
-
-    // Desktop / macOS preview fallback tab bar (native UITabBar is hidden on non-iOS).
-    #[cfg(not(target_os = "ios"))]
-    let root = root.child({
-        let tab_rev = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        each(
-            move || {
-                let val = (
-                    active_tab_memo.get(),
-                    pending_yield_count_memo.get(),
-                    safe_area(),
-                );
-                let r = tab_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                vec![(r, val)]
-            },
-            |(r, _)| *r,
-            move |entry, _| {
-                let (_, (active, pending, reported)) = entry.get();
-                let insets = effective_safe_area_insets(reported, false);
-                fallback_tab_bar(active, pending, insets, &fallback_tab_cb)
-            },
-        )
-    });
-    #[cfg(target_os = "ios")]
-    {
-        let _ = fallback_tab_cb;
-    }
-
-    root
+        .child(screen_content)
+        .child(active_sheet_overlay)
 }

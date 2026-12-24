@@ -6,9 +6,27 @@
 //! overwrite-install prompt directly without requiring Safari.
 
 use std::cmp::Ordering;
+use std::sync::Once;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+
+static CRYPTO_PROVIDER_INIT: Once = Once::new();
+
+/// Install `rustls`'s `ring` `CryptoProvider` as the process default once.
+///
+/// Prevents a runtime panic when `reqwest` (`rustls 0.23`) builds a TLS client
+/// in binaries where both `ring` (via `iroh`) and `aws-lc-rs` (via `reqwest`)
+/// are present in `Cargo.lock`.
+pub fn ensure_crypto_provider() {
+    CRYPTO_PROVIDER_INIT.call_once(|| {
+        #[allow(
+            deprecated,
+            reason = "iroh uses tls-ring; installing ring avoids linking aws-lc-rs on iOS cross-builds"
+        )]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
 
 /// Default OTA manifest URL hosted on Morris's Tailscale Serve endpoint.
 pub const DEFAULT_OTA_MANIFEST_URL: &str =
@@ -164,6 +182,7 @@ pub fn build_itms_services_url(manifest_url: &str) -> Result<String> {
 
 /// Fetch and parse the remote OTA `manifest.plist` over HTTPS.
 pub async fn fetch_manifest(manifest_url: &str) -> Result<OtaManifest> {
+    ensure_crypto_provider();
     let trimmed = manifest_url.trim();
     ensure!(
         trimmed.starts_with("https://"),
@@ -349,5 +368,17 @@ mod tests {
             "itms-services://?action=download-manifest&url=https%3A%2F%2Fofficelab.stonecat-goldeye.ts.net%2Falan-ios%2Fmanifest.plist"
         );
         assert!(build_itms_services_url("http://example.com/manifest.plist").is_err());
+    }
+
+    #[test]
+    fn reqwest_client_builds_without_rustls_crypto_provider_panic() {
+        ensure_crypto_provider();
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build();
+        assert!(
+            client.is_ok(),
+            "reqwest::Client::builder().build() must succeed after ensure_crypto_provider: {client:?}"
+        );
     }
 }

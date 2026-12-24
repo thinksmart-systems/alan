@@ -17,7 +17,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 
 use crate::ap_model::WorkstreamActivity;
-use crate::controller::{AlanIosController, MobileTab, YieldCommitOutcome};
+use crate::controller::{AlanIosController, MobileRoute, YieldCommitOutcome};
 use crate::platform_ios::{
     AppLifecycleEvent, BiometricDecision, CONTENT_FREE_WAKE_TITLE, HostStubPlatform, WakeKind,
     parse_apns_user_info,
@@ -404,7 +404,7 @@ async fn apns_wake_deep_link_routes_to_yield_card_and_loads_diff_over_ap() {
         None,
     );
     ctrl.set_paired_host(paired_host_for("host-node-3"));
-    ctrl.set_active_tab(MobileTab::Workstreams);
+    ctrl.set_route(MobileRoute::Home);
 
     // Content-free APNs userInfo matching M3 Section 1 wire contract.
     let apns_payload = serde_json::json!({
@@ -427,7 +427,12 @@ async fn apns_wake_deep_link_routes_to_yield_card_and_loads_diff_over_ap() {
     assert_eq!(link.kind, WakeKind::Yield);
     assert_eq!(link.peer_id, "host-node-3");
     assert_eq!(link.request_id, "r7");
-    assert_eq!(ctrl.active_tab(), MobileTab::Yields);
+    assert_eq!(
+        ctrl.route(),
+        &MobileRoute::WorkstreamDetail {
+            agent_path: "/agent/200".to_string()
+        }
+    );
     assert_eq!(ctrl.focused_yield_id(), Some("r7"));
 
     let card = ctrl
@@ -471,7 +476,7 @@ async fn workstream_guidance_interrupt_and_takeover_write_owner_contracts() {
     assert_eq!(ws200.title, "Alan iOS M3");
     assert_eq!(ws200.activity, WorkstreamActivity::Running);
 
-    // Brief Guidance -> InputMode::Steer in io/input.
+    // Brief Guidance on running workstream -> InputMode::Steer in io/input.
     let sub_id = ctrl
         .send_workstream_guidance("/agent/200", "Focus on unit tests first")
         .await
@@ -484,6 +489,19 @@ async fn workstream_guidance_interrupt_and_takeover_write_owner_contracts() {
     assert_eq!(decoded.mode, InputMode::Steer);
     assert_eq!(decoded.intent, InputIntent::Agent);
     assert_eq!(decoded.body, "Focus on unit tests first");
+
+    // Reply on idle Personal workstream (/agent/100) -> InputMode::FollowUp in io/input.
+    let followup_id = ctrl
+        .send_workstream_guidance("/agent/100", "Start next task")
+        .await
+        .unwrap();
+    let idle_raw = fixture.shell().cat("/agent/100/io/input").await.unwrap();
+    let idle_decoded = UserInputRecord::decode_payload(&idle_raw)
+        .unwrap()
+        .expect("structured UserInputRecord");
+    assert_eq!(idle_decoded.submission_id, followup_id);
+    assert_eq!(idle_decoded.mode, InputMode::FollowUp);
+    assert_eq!(idle_decoded.body, "Start next task");
 
     // Takeover -> `takeover <rev>` in machine/ctl (matching AgentFS AgentRootView::write).
     ctrl.takeover_workstream("/agent/200").await.unwrap();
@@ -511,19 +529,25 @@ async fn quick_capture_voice_and_text_dispatch_to_authorized_workstream_only() {
     ctrl.set_paired_host(paired_host_for("host-node-5"));
     ctrl.connect_or_reattach().await.unwrap();
 
-    // Voice dictation fills Quick Capture draft and focuses Capture tab.
+    // Voice dictation fills Quick Dispatch draft on Home.
     let transcript = ctrl.dictate_quick_capture().unwrap();
     assert_eq!(transcript.as_deref(), Some("Run cargo clippy on alan-ios"));
-    assert_eq!(ctrl.active_tab(), MobileTab::Capture);
+    assert_eq!(ctrl.route(), &MobileRoute::Home);
     assert_eq!(ctrl.capture_draft(), "Run cargo clippy on alan-ios");
 
-    // Dispatch into authorized project Workstream (/agent/200).
+    // Dispatch into authorized project Workstream (/agent/200) and navigate straight into Detail.
     let draft = ctrl.capture_draft().to_string();
     let sub_id = ctrl
         .submit_quick_capture("/agent/200", &draft)
         .await
         .unwrap();
     assert!(ctrl.capture_draft().is_empty());
+    assert_eq!(
+        ctrl.route(),
+        &MobileRoute::WorkstreamDetail {
+            agent_path: "/agent/200".to_string()
+        }
+    );
 
     let raw_input = fixture.shell().cat("/agent/200/io/input").await.unwrap();
     let record = UserInputRecord::decode_payload(&raw_input)
@@ -653,7 +677,7 @@ async fn controller_ui_action_dispatch_drives_pairing_yields_and_capture() {
     let voice_state = controller
         .handle_action(crate::controller::UiAction::CaptureVoice)
         .await;
-    assert_eq!(voice_state.active_tab, MobileTab::Capture);
+    assert_eq!(voice_state.route, MobileRoute::Home);
     assert_eq!(
         voice_state.capture_draft,
         "Typed task:  Check mobile wake bridge"
@@ -663,6 +687,12 @@ async fn controller_ui_action_dispatch_drives_pairing_yields_and_capture() {
         .handle_action(crate::controller::UiAction::SubmitCapture)
         .await;
     assert!(submitted_state.capture_draft.is_empty());
+    assert_eq!(
+        submitted_state.route,
+        MobileRoute::WorkstreamDetail {
+            agent_path: "/agent/100".to_string()
+        }
+    );
     assert!(
         submitted_state
             .status_banner
