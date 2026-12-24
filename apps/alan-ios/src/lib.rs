@@ -29,7 +29,8 @@ use crate::platform_ios::{AppLifecycleEvent, PlatformIos, default_paired_host_pa
 use crate::platform_ios::{default_device_key_path, load_or_create_persisted_device_key};
 use crate::remote_client::IrohApConnector;
 use crate::sheets::{
-    ActiveSheet, diff_evidence_sheet, host_settings_sheet, workstream_detail_sheet,
+    ActiveSheet, diff_evidence_sheet, host_connection_section, host_settings_sheet_with_slots,
+    host_update_and_disconnect_section, workstream_detail_body, workstream_detail_sheet_with_body,
 };
 use crate::theme::ThemePalette;
 #[cfg(not(target_os = "ios"))]
@@ -261,6 +262,7 @@ pub fn AlanIosApp() -> impl IntoElement {
                 s.transport_state.clone(),
                 s.update_status.clone(),
                 s.status_banner.clone(),
+                s.installed_version.clone(),
             )
         })
     });
@@ -326,11 +328,16 @@ pub fn AlanIosApp() -> impl IntoElement {
                     let cb = Arc::clone(&yields_cb);
                     let open_diff = Arc::clone(&yields_open_diff);
                     let open_host = Arc::clone(&yields_open_host);
+                    let rev = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
                     each(
-                        move || vec![(yields_memo.get(), safe_area())],
-                        |_| "yields",
+                        move || {
+                            let val = (yields_memo.get(), safe_area());
+                            let r = rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            vec![(r, val)]
+                        },
+                        |(r, _)| *r,
                         move |entry, _| {
-                            let ((yields, workstreams, host_label, focused), reported) =
+                            let (_, ((yields, workstreams, host_label, focused), reported)) =
                                 entry.get();
                             let insets =
                                 effective_safe_area_insets(reported, cfg!(target_os = "ios"));
@@ -351,11 +358,16 @@ pub fn AlanIosApp() -> impl IntoElement {
                 }
                 MobileTab::Workstreams => {
                     let open_ws = Arc::clone(&ws_open_sheet);
+                    let rev = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
                     each(
-                        move || vec![(workstreams_memo.get(), safe_area())],
-                        |_| "workstreams",
+                        move || {
+                            let val = (workstreams_memo.get(), safe_area());
+                            let r = rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            vec![(r, val)]
+                        },
+                        |(r, _)| *r,
                         move |entry, _| {
-                            let (workstreams, reported) = entry.get();
+                            let (_, (workstreams, reported)) = entry.get();
                             let insets =
                                 effective_safe_area_insets(reported, cfg!(target_os = "ios"));
                             workstreams_view(&workstreams, insets, Arc::clone(&open_ws))
@@ -365,18 +377,22 @@ pub fn AlanIosApp() -> impl IntoElement {
                 MobileTab::Capture => {
                     let cb = Arc::clone(&capture_cb);
                     let capture_scroll = scroll_for_capture;
+                    let rev = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
                     each(
-                        move || vec![(capture_targets_memo.get(), safe_area())],
-                        |_| "capture",
+                        move || {
+                            let val = (capture_targets_memo.get(), safe_area());
+                            let r = rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            vec![(r, val)]
+                        },
+                        |(r, _)| *r,
                         move |entry, _| {
-                            let ((targets, selected), reported) = entry.get();
+                            let (_, ((targets, selected), reported)) = entry.get();
                             let insets =
                                 effective_safe_area_insets(reported, cfg!(target_os = "ios"));
-                            let draft = ui_state.with_untracked(|s| s.capture_draft.clone());
                             capture_view(
                                 &targets,
                                 selected.as_deref(),
-                                &draft,
+                                move || ui_state.with(|s| s.capture_draft.clone()),
                                 insets,
                                 Some(capture_scroll),
                                 &cb,
@@ -414,14 +430,51 @@ pub fn AlanIosApp() -> impl IntoElement {
                 ActiveSheet::HostSettings => {
                     let cb = Arc::clone(&sheet_cb);
                     let close = Arc::clone(&sheet_close);
-                    each(
-                        move || vec![chrome_memo.get()],
-                        |_| "host_settings",
-                        move |_, _| {
-                            let state = ui_state.get_untracked();
-                            host_settings_sheet(&state, insets, &cb, Arc::clone(&close))
+                    let conn_rev = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let conn_slot = each(
+                        move || {
+                            let val = chrome_memo.get();
+                            let r = conn_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            vec![(r, val)]
                         },
+                        |(r, _)| *r,
+                        move |entry, _| {
+                            let (_, (host_label, transport, _, banner, _)) = entry.get();
+                            host_connection_section(&host_label, &transport, banner.as_deref())
+                        },
+                    );
+                    let ota_rev = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let ota_cb = Arc::clone(&cb);
+                    let ota_close = Arc::clone(&close);
+                    let update_slot = each(
+                        move || {
+                            let val = chrome_memo.get();
+                            let r = ota_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            vec![(r, val)]
+                        },
+                        |(r, _)| *r,
+                        move |entry, _| {
+                            let (_, (host_label, _, update_status, _, installed_ver)) = entry.get();
+                            host_update_and_disconnect_section(
+                                &host_label,
+                                &update_status,
+                                &installed_ver,
+                                &ota_cb,
+                                Arc::clone(&ota_close),
+                            )
+                        },
+                    );
+                    let initial_token = ui_state.with_untracked(|s| s.pairing_token_draft.clone());
+                    host_settings_sheet_with_slots(
+                        conn_slot,
+                        update_slot,
+                        move || ui_state.with(|s| s.pairing_token_draft.clone()),
+                        initial_token,
+                        insets,
+                        &cb,
+                        close,
                     )
+                    .into_element()
                 }
                 ActiveSheet::DiffEvidence {
                     agent_path,
@@ -442,32 +495,49 @@ pub fn AlanIosApp() -> impl IntoElement {
                     }
                 }
                 ActiveSheet::WorkstreamDetail { agent_path } => {
-                    let (maybe_ws, initial_guidance) = ui_state.with_untracked(|s| {
-                        let ws = s
-                            .snapshot
-                            .workstreams
-                            .iter()
-                            .find(|w| w.agent_path == agent_path)
-                            .cloned();
-                        let draft = s
-                            .guidance_drafts
+                    let initial_guidance = ui_state.with_untracked(|s| {
+                        s.guidance_drafts
                             .get(&agent_path)
                             .cloned()
-                            .unwrap_or_default();
-                        (ws, draft)
+                            .unwrap_or_default()
                     });
-                    if let Some(ws) = maybe_ws {
-                        workstream_detail_sheet(
-                            &ws,
-                            initial_guidance,
-                            insets,
-                            &sheet_cb,
-                            Arc::clone(&sheet_close),
-                        )
-                        .into_element()
-                    } else {
-                        view().hidden().into_element()
-                    }
+                    let lookup_path = agent_path.clone();
+                    let guidance_path = agent_path.clone();
+                    let ws_cb = Arc::clone(&sheet_cb);
+                    let ws_close = Arc::clone(&sheet_close);
+                    let ws_rev = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let body_slot = each(
+                        move || {
+                            let maybe_ws = workstreams_memo
+                                .get()
+                                .into_iter()
+                                .find(|w| w.agent_path == lookup_path);
+                            let r = ws_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            maybe_ws.into_iter().map(|ws| (r, ws)).collect::<Vec<_>>()
+                        },
+                        |(r, _)| *r,
+                        move |entry, _| {
+                            let (_, ws) = entry.get();
+                            workstream_detail_body(&ws, insets, &ws_cb, Arc::clone(&ws_close))
+                        },
+                    );
+                    workstream_detail_sheet_with_body(
+                        body_slot,
+                        agent_path,
+                        move || {
+                            ui_state.with(|s| {
+                                s.guidance_drafts
+                                    .get(&guidance_path)
+                                    .cloned()
+                                    .unwrap_or_default()
+                            })
+                        },
+                        initial_guidance,
+                        insets,
+                        &sheet_cb,
+                        Arc::clone(&sheet_close),
+                    )
+                    .into_element()
                 }
             }
         },
@@ -489,24 +559,31 @@ pub fn AlanIosApp() -> impl IntoElement {
                 .child(body_content),
         )
         // Compact floating ~44pt Liquid Glass top chrome.
-        .child(each(
-            move || vec![(chrome_memo.get(), safe_area())],
-            |_| "floating_top_chrome",
-            move |entry, _| {
-                let ((host_label, transport, update, banner), reported) = entry.get();
-                let insets = effective_safe_area_insets(reported, cfg!(target_os = "ios"));
-                floating_top_chrome(
-                    &host_label,
-                    &transport,
-                    &update,
-                    banner.as_deref(),
-                    insets,
-                    Some(scroll_for_header),
-                    Arc::clone(&header_open_host),
-                    &header_cb,
-                )
-            },
-        ))
+        .child({
+            let chrome_rev = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            each(
+                move || {
+                    let val = (chrome_memo.get(), safe_area());
+                    let r = chrome_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    vec![(r, val)]
+                },
+                |(r, _)| *r,
+                move |entry, _| {
+                    let (_, ((host_label, transport, update, banner, _), reported)) = entry.get();
+                    let insets = effective_safe_area_insets(reported, cfg!(target_os = "ios"));
+                    floating_top_chrome(
+                        &host_label,
+                        &transport,
+                        &update,
+                        banner.as_deref(),
+                        insets,
+                        Some(scroll_for_header),
+                        Arc::clone(&header_open_host),
+                        &header_cb,
+                    )
+                },
+            )
+        })
         // Native iOS 26 Liquid Glass UITabBar (renders natively on iOS; hidden on desktop).
         .child(native_tab_bar)
         // Native detent sheet overlay.
@@ -514,21 +591,26 @@ pub fn AlanIosApp() -> impl IntoElement {
 
     // Desktop / macOS preview fallback tab bar (native UITabBar is hidden on non-iOS).
     #[cfg(not(target_os = "ios"))]
-    let root = root.child(each(
-        move || {
-            vec![(
-                active_tab_memo.get(),
-                pending_yield_count_memo.get(),
-                safe_area(),
-            )]
-        },
-        |_| "fallback_tab_bar",
-        move |entry, _| {
-            let (active, pending, reported) = entry.get();
-            let insets = effective_safe_area_insets(reported, false);
-            fallback_tab_bar(active, pending, insets, &fallback_tab_cb)
-        },
-    ));
+    let root = root.child({
+        let tab_rev = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        each(
+            move || {
+                let val = (
+                    active_tab_memo.get(),
+                    pending_yield_count_memo.get(),
+                    safe_area(),
+                );
+                let r = tab_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                vec![(r, val)]
+            },
+            |(r, _)| *r,
+            move |entry, _| {
+                let (_, (active, pending, reported)) = entry.get();
+                let insets = effective_safe_area_insets(reported, false);
+                fallback_tab_bar(active, pending, insets, &fallback_tab_cb)
+            },
+        )
+    });
     #[cfg(target_os = "ios")]
     {
         let _ = fallback_tab_cb;

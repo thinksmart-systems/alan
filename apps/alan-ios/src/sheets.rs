@@ -119,32 +119,19 @@ fn section_card(title: &'static str, body: View) -> View {
         )
 }
 
-/// Native iOS Host & Settings Sheet (`Medium`/`Large` detents, grabber).
-pub fn host_settings_sheet(
-    state: &MobileUiState,
-    insets: SafeAreaInsets,
-    on_action: &ActionCallback,
-    on_close: Arc<dyn Fn() + Send + Sync>,
-) -> Dialog {
-    let close_cancel = Arc::clone(&on_close);
-    let close_btn = Arc::clone(&on_close);
-    let token_buf = Arc::new(Mutex::new(state.pairing_token_draft.clone()));
-    let token_buf_change = Arc::clone(&token_buf);
-
-    let qr_cb = Arc::clone(on_action);
-    let token_change_cb = Arc::clone(on_action);
-    let connect_cb = Arc::clone(on_action);
-    let ota_cb = Arc::clone(on_action);
-    let disconnect_cb = Arc::clone(on_action);
-    let close_after_disconnect = Arc::clone(&on_close);
-
-    let dot = status_dot_color(&state.transport_state);
-    let host_name = if state.host_label.is_empty() {
+/// Connection status card inside Host & Settings Sheet.
+pub fn host_connection_section(
+    host_label: &str,
+    transport_state: &TransportState,
+    status_banner: Option<&str>,
+) -> View {
+    let dot = status_dot_color(transport_state);
+    let host_name = if host_label.is_empty() {
         "No Mac Paired".to_string()
     } else {
-        state.host_label.clone()
+        host_label.to_string()
     };
-    let transport_detail = match &state.transport_state {
+    let transport_detail = match transport_state {
         TransportState::Connected { transport_path } => format!("Live · {transport_path}"),
         TransportState::Connecting => "Connecting over Iroh…".to_string(),
         TransportState::Suspended { lease_id } => format!("Suspended · lease {lease_id}"),
@@ -179,16 +166,27 @@ pub fn host_settings_sheet(
                     ),
             ),
     );
-    if let Some(msg) = &state.status_banner {
+    if let Some(msg) = status_banner {
         conn_body = conn_body.child(
-            text(msg.clone())
+            text(msg.to_string())
                 .text_size(px(13.0))
                 .text_color(ThemePalette::TEXT_TERTIARY),
         );
     }
+    section_card("CONNECTION", conn_body)
+}
 
-    let installed_ver = &state.installed_version;
-    let (ota_label, ota_subtitle, ota_bg, ota_fg, ota_action) = match &state.update_status {
+/// Software update & Disconnect section inside Host & Settings Sheet.
+pub fn host_update_and_disconnect_section(
+    host_label: &str,
+    update_status: &UpdateStatus,
+    installed_ver: &str,
+    on_action: &ActionCallback,
+    on_close: Arc<dyn Fn() + Send + Sync>,
+) -> View {
+    let ota_cb = Arc::clone(on_action);
+    let disconnect_cb = Arc::clone(on_action);
+    let (ota_label, ota_subtitle, ota_bg, ota_fg, ota_action) = match update_status {
         UpdateStatus::Available { latest_version, .. } => (
             format!("Install v{latest_version}"),
             format!("New build v{latest_version} ready (current v{installed_ver})"),
@@ -226,7 +224,65 @@ pub fn host_settings_sheet(
         ),
     };
 
-    let mut body = vstack()
+    let mut stack = vstack().w_full().gap(px(16.0)).child(section_card(
+        "SOFTWARE UPDATE",
+        vstack()
+            .w_full()
+            .gap(px(10.0))
+            .child(
+                text(ota_subtitle)
+                    .text_size(px(14.0))
+                    .text_color(ThemePalette::TEXT_SECONDARY),
+            )
+            .child(pill_button(ota_label, None, ota_bg, ota_fg, move || {
+                if let Some(act) = &ota_action {
+                    haptic(Haptic::Impact(HapticImpact::Light));
+                    ota_cb(act.clone());
+                }
+            })),
+    ));
+
+    if !host_label.is_empty() {
+        stack = stack.child(pill_button(
+            "Disconnect Paired Mac",
+            None,
+            ThemePalette::STATUS_DANGER_TINT,
+            ThemePalette::STATUS_DANGER,
+            move || {
+                haptic(Haptic::Notification(HapticNotification::Warning));
+                disconnect_cb(UiAction::DisconnectHost);
+                on_close();
+            },
+        ));
+    }
+    stack
+}
+
+/// Native iOS Host & Settings Sheet (`Medium`/`Large` detents, grabber) accepting
+/// reactive connection/OTA slots so live status & updates refresh without remounting the pairing input.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "sheet builder accepting reactive connection/OTA slots, pairing token value, insets, and callbacks"
+)]
+pub fn host_settings_sheet_with_slots(
+    connection_slot: impl IntoElement,
+    update_slot: impl IntoElement,
+    token_value: impl IntoReactive<String>,
+    initial_token: String,
+    insets: SafeAreaInsets,
+    on_action: &ActionCallback,
+    on_close: Arc<dyn Fn() + Send + Sync>,
+) -> Dialog {
+    let close_cancel = Arc::clone(&on_close);
+    let close_btn = Arc::clone(&on_close);
+    let token_buf = Arc::new(Mutex::new(initial_token));
+    let token_buf_change = Arc::clone(&token_buf);
+
+    let qr_cb = Arc::clone(on_action);
+    let token_change_cb = Arc::clone(on_action);
+    let connect_cb = Arc::clone(on_action);
+
+    let body = vstack()
         .w_full()
         .gap(px(16.0))
         .pt(px(20.0))
@@ -238,7 +294,7 @@ pub fn host_settings_sheet(
             Some("Alan Anywhere over Iroh QUIC".to_string()),
             move || close_btn(),
         ))
-        .child(section_card("CONNECTION", conn_body))
+        .child(connection_slot)
         .child(section_card(
             "PAIRING",
             vstack()
@@ -278,7 +334,7 @@ pub fn host_settings_sheet(
                         .child(
                             input()
                                 .placeholder("Paste alan-pair-v1:… token")
-                                .value(state.pairing_token_draft.clone())
+                                .value(token_value)
                                 .on_change(move |next: &str| {
                                     *token_buf_change.lock().unwrap_or_else(|p| p.into_inner()) =
                                         next.to_owned();
@@ -310,37 +366,7 @@ pub fn host_settings_sheet(
                         )),
                 ),
         ))
-        .child(section_card(
-            "SOFTWARE UPDATE",
-            vstack()
-                .w_full()
-                .gap(px(10.0))
-                .child(
-                    text(ota_subtitle)
-                        .text_size(px(14.0))
-                        .text_color(ThemePalette::TEXT_SECONDARY),
-                )
-                .child(pill_button(ota_label, None, ota_bg, ota_fg, move || {
-                    if let Some(act) = &ota_action {
-                        haptic(Haptic::Impact(HapticImpact::Light));
-                        ota_cb(act.clone());
-                    }
-                })),
-        ));
-
-    if !state.host_label.is_empty() {
-        body = body.child(pill_button(
-            "Disconnect Paired Mac",
-            None,
-            ThemePalette::STATUS_DANGER_TINT,
-            ThemePalette::STATUS_DANGER,
-            move || {
-                haptic(Haptic::Notification(HapticNotification::Warning));
-                disconnect_cb(UiAction::DisconnectHost);
-                close_after_disconnect();
-            },
-        ));
-    }
+        .child(update_slot);
 
     let content = vstack()
         .w_full()
@@ -356,6 +382,36 @@ pub fn host_settings_sheet(
         .close_on_backdrop_press(true)
         .on_cancel(move || close_cancel())
         .child(content)
+}
+
+/// Pure snapshot-based constructor for Host & Settings Sheet (used in headless tests).
+pub fn host_settings_sheet(
+    state: &MobileUiState,
+    insets: SafeAreaInsets,
+    on_action: &ActionCallback,
+    on_close: Arc<dyn Fn() + Send + Sync>,
+) -> Dialog {
+    let conn = host_connection_section(
+        &state.host_label,
+        &state.transport_state,
+        state.status_banner.as_deref(),
+    );
+    let update = host_update_and_disconnect_section(
+        &state.host_label,
+        &state.update_status,
+        &state.installed_version,
+        on_action,
+        Arc::clone(&on_close),
+    );
+    host_settings_sheet_with_slots(
+        conn,
+        update,
+        state.pairing_token_draft.clone(),
+        state.pairing_token_draft.clone(),
+        insets,
+        on_action,
+        on_close,
+    )
 }
 
 /// Full-height native iOS Diff / Evidence Sheet (`Large` detent, grabber).
@@ -487,29 +543,18 @@ pub fn diff_evidence_sheet(
         )
 }
 
-/// Native iOS Workstream Detail Sheet (`Medium`/`Large` detents, grabber)
-/// with live output stream, Interrupt / Takeover controls, and a bottom floating
-/// Liquid Glass steering capsule.
-pub fn workstream_detail_sheet(
+/// Live-updating body of the Workstream Detail Sheet (header, activity badge,
+/// Interrupt/Takeover controls, and LIVE OUTPUT card).
+pub fn workstream_detail_body(
     ws: &WorkstreamSummary,
-    initial_guidance: String,
     insets: SafeAreaInsets,
     on_action: &ActionCallback,
     on_close: Arc<dyn Fn() + Send + Sync>,
-) -> Dialog {
-    let close_cancel = Arc::clone(&on_close);
+) -> View {
     let close_btn = Arc::clone(&on_close);
-    let guidance_buf = Arc::new(Mutex::new(initial_guidance.clone()));
-    let guidance_buf_change = Arc::clone(&guidance_buf);
-
     let agent_path = ws.agent_path.clone();
-    let draft_cb = Arc::clone(on_action);
-    let draft_path = agent_path.clone();
-    let send_cb = Arc::clone(on_action);
-    let send_path = agent_path.clone();
     let interrupt_cb = Arc::clone(on_action);
     let interrupt_path = agent_path.clone();
-
     let (badge_label, badge_bg, badge_fg) = workstream_badge_style(ws);
 
     let output_text = if ws.new_output_delta.trim().is_empty() {
@@ -558,65 +603,7 @@ pub fn workstream_detail_sheet(
         );
     }
 
-    let steering_capsule = hstack()
-        .w_full()
-        .gap(px(HIG_CONTROL_GAP_PT))
-        .p(px(6.0))
-        .pl(px(14.0))
-        .rounded(px(PILL_RADIUS_PT))
-        .border_curve(BorderCurve::Continuous)
-        .bg(ThemePalette::glass_chrome_tint())
-        .backdrop_blur(px(22.0))
-        .glass_effect(GlassEffect::Regular)
-        .border_1()
-        .border_color(ThemePalette::BORDER_HAIRLINE)
-        .child(
-            input()
-                .placeholder("Steer this workstream…")
-                .value(initial_guidance)
-                .on_change(move |next: &str| {
-                    *guidance_buf_change
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = next.to_owned();
-                    draft_cb(UiAction::UpdateGuidanceDraft {
-                        agent_path: draft_path.clone(),
-                        draft: next.to_owned(),
-                    });
-                })
-                .flex_1()
-                .min_h(px(HIG_MIN_TAP_TARGET_PT))
-                .text_color(ThemePalette::TEXT_PRIMARY),
-        )
-        .child(
-            hstack()
-                .w(px(HIG_MIN_TAP_TARGET_PT))
-                .h(px(HIG_MIN_TAP_TARGET_PT))
-                .justify_center()
-                .rounded(px(PILL_RADIUS_PT))
-                .border_curve(BorderCurve::Continuous)
-                .bg(ThemePalette::ACCENT_BLUE)
-                .cursor_pointer()
-                .on_press(move || {
-                    let guidance = guidance_buf
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone();
-                    if !guidance.trim().is_empty() {
-                        haptic(Haptic::Impact(HapticImpact::Medium));
-                        send_cb(UiAction::SteerWorkstream {
-                            agent_path: send_path.clone(),
-                            guidance,
-                        });
-                    }
-                })
-                .child(icons::symbol_svg(
-                    icons::ARROW_UP,
-                    18.0,
-                    ThemePalette::TEXT_ON_ACCENT,
-                )),
-        );
-
-    let scroll_body = vstack()
+    vstack()
         .w_full()
         .gap(px(14.0))
         .pt(px(20.0))
@@ -660,7 +647,91 @@ pub fn workstream_detail_sheet(
                         .line_height(LineHeight::Multiple(1.45))
                         .text_color(ThemePalette::TEXT_SECONDARY),
                 ),
-        ));
+        ))
+}
+
+/// Native iOS Workstream Detail Sheet (`Medium`/`Large` detents, grabber) accepting a
+/// reactive body slot so live output, badge, and Takeover refresh while keeping the
+/// floating Liquid Glass steering capsule mounted and focused.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "sheet builder accepting reactive body slot, agent path, reactive guidance value, insets, and callbacks"
+)]
+pub fn workstream_detail_sheet_with_body(
+    body_slot: impl IntoElement,
+    agent_path: String,
+    guidance_value: impl IntoReactive<String>,
+    initial_guidance: String,
+    insets: SafeAreaInsets,
+    on_action: &ActionCallback,
+    on_close: Arc<dyn Fn() + Send + Sync>,
+) -> Dialog {
+    let close_cancel = Arc::clone(&on_close);
+    let guidance_buf = Arc::new(Mutex::new(initial_guidance));
+    let guidance_buf_change = Arc::clone(&guidance_buf);
+
+    let draft_cb = Arc::clone(on_action);
+    let draft_path = agent_path.clone();
+    let send_cb = Arc::clone(on_action);
+    let send_path = agent_path;
+
+    let steering_capsule = hstack()
+        .w_full()
+        .gap(px(HIG_CONTROL_GAP_PT))
+        .p(px(6.0))
+        .pl(px(14.0))
+        .rounded(px(PILL_RADIUS_PT))
+        .border_curve(BorderCurve::Continuous)
+        .bg(ThemePalette::glass_chrome_tint())
+        .backdrop_blur(px(22.0))
+        .glass_effect(GlassEffect::Regular)
+        .border_1()
+        .border_color(ThemePalette::BORDER_HAIRLINE)
+        .child(
+            input()
+                .placeholder("Steer this workstream…")
+                .value(guidance_value)
+                .on_change(move |next: &str| {
+                    *guidance_buf_change
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = next.to_owned();
+                    draft_cb(UiAction::UpdateGuidanceDraft {
+                        agent_path: draft_path.clone(),
+                        draft: next.to_owned(),
+                    });
+                })
+                .flex_1()
+                .min_h(px(HIG_MIN_TAP_TARGET_PT))
+                .text_color(ThemePalette::TEXT_PRIMARY),
+        )
+        .child(
+            hstack()
+                .w(px(HIG_MIN_TAP_TARGET_PT))
+                .h(px(HIG_MIN_TAP_TARGET_PT))
+                .justify_center()
+                .rounded(px(PILL_RADIUS_PT))
+                .border_curve(BorderCurve::Continuous)
+                .bg(ThemePalette::ACCENT_BLUE)
+                .cursor_pointer()
+                .on_press(move || {
+                    let guidance = guidance_buf
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    if !guidance.trim().is_empty() {
+                        haptic(Haptic::Impact(HapticImpact::Medium));
+                        send_cb(UiAction::SteerWorkstream {
+                            agent_path: send_path.clone(),
+                            guidance,
+                        });
+                    }
+                })
+                .child(icons::symbol_svg(
+                    icons::ARROW_UP,
+                    18.0,
+                    ThemePalette::TEXT_ON_ACCENT,
+                )),
+        );
 
     let bottom_bar = vstack()
         .w_full()
@@ -682,9 +753,29 @@ pub fn workstream_detail_sheet(
                 .w_full()
                 .h_full()
                 .bg(ThemePalette::BG_CANVAS)
-                .child(scroll().flex_1().w_full().child(scroll_body))
+                .child(scroll().flex_1().w_full().child(body_slot))
                 .child(bottom_bar),
         )
+}
+
+/// Pure snapshot-based constructor for Workstream Detail Sheet (used in headless tests).
+pub fn workstream_detail_sheet(
+    ws: &WorkstreamSummary,
+    initial_guidance: String,
+    insets: SafeAreaInsets,
+    on_action: &ActionCallback,
+    on_close: Arc<dyn Fn() + Send + Sync>,
+) -> Dialog {
+    let body = workstream_detail_body(ws, insets, on_action, Arc::clone(&on_close));
+    workstream_detail_sheet_with_body(
+        body,
+        ws.agent_path.clone(),
+        initial_guidance.clone(),
+        initial_guidance,
+        insets,
+        on_action,
+        on_close,
+    )
 }
 
 pub(crate) fn workstream_badge_style(

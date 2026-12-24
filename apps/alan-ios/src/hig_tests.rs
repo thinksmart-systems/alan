@@ -320,7 +320,14 @@ fn views_and_sheets_construct_cleanly_with_hig_insets_and_update_states() {
         label: "Personal".to_string(),
         is_personal: true,
     };
-    let _capture = capture_view(&[target], Some("/agent/100"), "Ship HIG", insets, None, &cb);
+    let _capture = capture_view(
+        &[target],
+        Some("/agent/100"),
+        "Ship HIG".to_string(),
+        insets,
+        None,
+        &cb,
+    );
 
     // Native iOS detent sheets construct cleanly and ActiveSheet state transitions are well-typed.
     let _host_sheet = host_settings_sheet(&state, insets, &cb, Arc::clone(&noop));

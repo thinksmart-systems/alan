@@ -667,7 +667,7 @@ pub fn workstreams_view(
 pub fn capture_view(
     targets: &[CaptureTarget],
     selected_agent: Option<&str>,
-    initial_draft: &str,
+    draft_value: impl IntoReactive<String>,
     insets: SafeAreaInsets,
     scroll_ref: Option<ElementRef>,
     on_action: &ActionCallback,
@@ -716,7 +716,7 @@ pub fn capture_view(
             input()
                 .multiline(true)
                 .placeholder("Capture a task or dictate…")
-                .value(initial_draft.to_string())
+                .value(draft_value)
                 .on_change(move |next: &str| {
                     draft_cb(UiAction::UpdateCaptureDraft(next.to_owned()));
                 })
