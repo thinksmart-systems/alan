@@ -42,6 +42,7 @@ pub(crate) struct DelegatedChildRuntimeInputs {
     workstream_store: Option<ProjectWorkstreamStoreRef>,
     rollouts_dir: Option<PathBuf>,
     memory_store_backing: Option<PathBuf>,
+    goals_dir: Option<PathBuf>,
 }
 
 impl<'a> DelegatedSkillRuntime<'a> {
@@ -121,6 +122,10 @@ impl<'a> DelegatedSkillRuntime<'a> {
         self.child_runtime_inputs.memory_store_backing.as_deref()
     }
 
+    pub(in crate::runtime) fn goals_dir(&self) -> Option<&std::path::Path> {
+        self.child_runtime_inputs.goals_dir.as_deref()
+    }
+
     pub(in crate::runtime) fn write_isolation_queue(&self) -> &SharedWriteQueueRegistry {
         &self.child_runtime_inputs.write_isolation_queue
     }
@@ -184,6 +189,7 @@ impl DelegatedChildRuntimeInputs {
             workstream_store: None,
             rollouts_dir: None,
             memory_store_backing: None,
+            goals_dir: None,
         }
     }
 
@@ -216,6 +222,11 @@ impl DelegatedChildRuntimeInputs {
         memory_store_backing: Option<PathBuf>,
     ) -> Self {
         self.memory_store_backing = memory_store_backing;
+        self
+    }
+
+    pub(crate) fn with_goals_dir(mut self, goals_dir: Option<PathBuf>) -> Self {
+        self.goals_dir = goals_dir;
         self
     }
 

@@ -54,7 +54,7 @@ pub(super) async fn resolve_spawn_pointers(
     let mut resolved = ResolvedSpawnPointers::default();
 
     if let Some(goal) = goal_ref {
-        let section = resolve_owner_goal_objective(runtime.rollouts_dir(), goal, host_mounts)?;
+        let section = resolve_owner_goal_objective(runtime.goals_dir(), goal, host_mounts)?;
         resolved.quoted_sections.push(section);
     }
 
@@ -140,6 +140,9 @@ fn lookup_upstream_run(
         .into_iter()
         .find(|record| {
             record.id == reference
+                || record
+                    .rollout_id
+                    .is_some_and(|id| id.to_string() == reference)
                 || record.state_ref.as_ref().is_some_and(|sr| {
                     sr.path == reference
                         || extract_action_id_from_path(&sr.path).as_deref() == Some(reference)
@@ -243,14 +246,11 @@ fn format_upstream_evidence_block(matched: &MatchedUpstreamRun, raw_body: &str) 
 }
 
 fn resolve_owner_goal_objective(
-    rollouts_dir: Option<&Path>,
+    goals_dir: Option<&Path>,
     goal_ref: &SpawnGoalRef,
     host_mounts: &[SpawnHostMount],
 ) -> std::result::Result<String, Box<PrelaunchFailure>> {
-    let Some(goals_dir) = rollouts_dir
-        .and_then(Path::parent)
-        .map(|root| root.join("goals"))
-    else {
+    let Some(goals_dir) = goals_dir else {
         return Err(Box::new(PrelaunchFailure {
             status: "goal_unavailable".to_string(),
             error_kind: "goal_unavailable".to_string(),

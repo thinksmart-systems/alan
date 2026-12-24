@@ -785,6 +785,7 @@ fn bind_memory(
         Access::ReadWrite,
     );
     process.memory_store_backing = Some(path);
+    process.goals_dir = system_store.service("goals").ok();
     Ok(())
 }
 

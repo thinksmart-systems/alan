@@ -252,6 +252,7 @@ pub(super) fn delegated_skill_runtime(
     let parent_process_path = state.process_path();
     let (workstream_store, rollouts_dir) = state.runtime_config.delegated_workstream_refs();
     let memory_store_backing = state.runtime_config.memory_store_backing.clone();
+    let goals_dir = state.runtime_config.goals_dir.clone();
     let child_runtime_inputs = super::delegated_skill_tool::DelegatedChildRuntimeInputs::new(
         child_launch,
         tool_execution,
@@ -264,7 +265,8 @@ pub(super) fn delegated_skill_runtime(
     .with_task_budget_binding(task_budget_binding)
     .with_workstream_store(workstream_store)
     .with_rollouts_dir(rollouts_dir)
-    .with_memory_store_backing(memory_store_backing);
+    .with_memory_store_backing(memory_store_backing)
+    .with_goals_dir(goals_dir);
     super::delegated_skill_tool::DelegatedSkillRuntime::new(
         &mut state.machine,
         &mut state.prompt_cache,

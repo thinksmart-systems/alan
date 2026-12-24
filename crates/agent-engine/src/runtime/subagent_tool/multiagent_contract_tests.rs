@@ -82,8 +82,10 @@ fn synthetic_child_files(pid: &str) -> (NamespaceAgentFiles, NamespaceProcessFil
 
 fn build_harness() -> ContractHarness {
     let tempdir = tempfile::tempdir().expect("tempdir");
-    let rollouts_dir = tempdir.path().join("rollouts");
+    let rollouts_dir = tempdir.path().join("services/agent-runtime/rollouts");
+    let goals_dir = tempdir.path().join("services/goals");
     std::fs::create_dir_all(&rollouts_dir).expect("create rollouts dir");
+    std::fs::create_dir_all(&goals_dir).expect("create goals dir");
 
     let agentfs = Arc::new(AgentFs::new());
     let mut ns = Namespace::new();
@@ -125,7 +127,8 @@ fn build_harness() -> ContractHarness {
         "/proc/1".to_string(),
     )
     .with_async_workstreams(async_workstreams.clone())
-    .with_rollouts_dir(Some(rollouts_dir));
+    .with_rollouts_dir(Some(rollouts_dir))
+    .with_goals_dir(Some(goals_dir));
 
     let mut prompt_cache = PromptAssemblyCache::new(Vec::new());
     prompt_cache.set_host_capabilities(
@@ -210,6 +213,8 @@ async fn evidence_refs_project_upstream_raw_output_without_summary_loss() {
         Some("AdHocSubagent".to_string()),
     )
     .with_role("researcher");
+    let rollout_uuid = uuid::Uuid::new_v4();
+    upstream_record.rollout_id = Some(rollout_uuid);
     upstream_record.state_ref = Some(crate::skills::DelegatedSkillOutputRef {
         path: format!("/agent/1/actions/{action_id}/output"),
         offset: None,
@@ -223,6 +228,7 @@ async fn evidence_refs_project_upstream_raw_output_without_summary_loss() {
     let cancel = CancellationToken::new();
     let mut emit = |_event: Event| async {};
 
+    // Also verify resolving synchronous upstream runs by rollout_id UUID.
     let call = NormalizedToolCall {
         id: "call_impl_1".to_string(),
         name: "spawn_subagent".to_string(),
@@ -230,7 +236,7 @@ async fn evidence_refs_project_upstream_raw_output_without_summary_loss() {
             "role": "implementer",
             "task": "Apply fix using upstream findings",
             "read_only": true,
-            "evidence_refs": ["run-research-1"]
+            "evidence_refs": [rollout_uuid.to_string()]
         }),
     };
     {
@@ -379,8 +385,7 @@ async fn tainted_upstream_evidence_ref_propagates_taint_to_downstream_child() {
 #[tokio::test]
 async fn goal_ref_projects_objective_only_and_rejects_stale_or_cross_grant() {
     let mut harness = build_harness();
-    let goals_dir = harness._tempdir.path().join("goals");
-    std::fs::create_dir_all(&goals_dir).expect("create goals dir");
+    let goals_dir = harness._tempdir.path().join("services/goals");
     let goal_id = "11111111-2222-3333-4444-555555555555";
     let goal_doc = json!({
         "id": goal_id,
