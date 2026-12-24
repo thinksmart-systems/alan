@@ -6,6 +6,7 @@
 //! 2. Remote ADR-0072 Iroh QUIC attachments (`alan remote proxy <peer>` over the existing
 //!    authenticated `alan/ap/1` connection).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,9 +18,7 @@ use alan_service_manager::companion_term::{
     CompanionTccPermissions, CompanionTermConfig, CompanionTermFs, CompanionTier,
     CompanionTransportKind,
 };
-use alan_service_manager::desktopfs::{
-    DesktopPlatform, NshAgentBridge, TrustedOverlayWindow, UnixNshAgentBridge, default_platform,
-};
+use alan_service_manager::desktopfs::TrustedOverlayWindow;
 use anyhow::{Context, Result};
 use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot};
@@ -28,32 +27,18 @@ use tokio::task::JoinHandle;
 #[path = "companion_bridge_wire.rs"]
 mod wire;
 
-#[cfg(any(target_os = "macos", test))]
-pub(crate) use wire::OVERLAY_ACK_TIMEOUT;
+#[cfg(test)]
+pub(crate) use wire::platform_factory_with_discovery_dirs;
 pub(crate) use wire::{
-    CompanionBridgeCommand, CompanionBridgeEvent, OverlayConfirmationGate,
-    next_sliding_expiry_rfc3339, parse_revocation_reason, spawn_stdin_lines, write_bridge_event,
+    CompanionBridgeCommand, CompanionBridgeEvent, OverlayConfirmationGate, PlatformFactory,
+    SharedTrustedOverlay, default_platform_factory, next_sliding_expiry_rfc3339,
+    parse_revocation_reason, spawn_stdin_lines, write_bridge_event,
 };
 
 const STREAM_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const HOST_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 const ACTIVATION_EXPORT_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// Shared mutex holding the active trusted Companion overlay window identity for hit-test exclusion.
-pub(crate) type SharedTrustedOverlay = Arc<std::sync::Mutex<Option<TrustedOverlayWindow>>>;
-
-/// Factory returning `(DesktopPlatform, NshAgentBridge)` for one companion activation.
-pub(crate) type PlatformFactory = Arc<
-    dyn Fn(
-            Option<u64>,
-            bool,
-            SharedTrustedOverlay,
-            OverlayConfirmationGate,
-            mpsc::UnboundedSender<CompanionBridgeEvent>,
-        ) -> (Arc<dyn DesktopPlatform>, Arc<dyn NshAgentBridge>)
-        + Send
-        + Sync,
->;
+const ALLOW_APP_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// Transport target behind a [`CompanionBridgeSession`].
 #[derive(Clone)]
@@ -100,12 +85,13 @@ impl CompanionExportTarget {
 struct ActiveExport {
     request_id: Option<u64>,
     handle: CompanionExportHandle,
-    allowlisted_apps: Vec<String>,
+    allowlisted_apps: Arc<std::sync::Mutex<Vec<String>>>,
     trusted_overlay: SharedTrustedOverlay,
     overlay_gate: OverlayConfirmationGate,
     overlay_task: Option<JoinHandle<()>>,
     revoked_task: JoinHandle<()>,
     refresh_task: Option<JoinHandle<()>>,
+    allow_tasks: HashMap<String, JoinHandle<()>>,
     revoked_rx: oneshot::Receiver<CompanionRevocationReason>,
 }
 
@@ -117,6 +103,9 @@ impl ActiveExport {
         self.revoked_task.abort();
         if let Some(refresh_task) = self.refresh_task.as_ref() {
             refresh_task.abort();
+        }
+        for task in self.allow_tasks.values() {
+            task.abort();
         }
     }
 }
@@ -213,12 +202,13 @@ impl CompanionBridgeSession {
         self.active = Some(ActiveExport {
             request_id,
             handle,
-            allowlisted_apps: Vec::new(),
+            allowlisted_apps: Arc::new(std::sync::Mutex::new(Vec::new())),
             trusted_overlay: Arc::new(std::sync::Mutex::new(None)),
             overlay_gate: OverlayConfirmationGate::new(),
             overlay_task: None,
             revoked_task: tokio::spawn(async {}),
             refresh_task: None,
+            allow_tasks: HashMap::new(),
             revoked_rx,
         });
     }
@@ -433,48 +423,92 @@ impl CompanionBridgeSession {
                     });
                     return;
                 };
-                let request_id = active.request_id;
-                match active.handle.term_fs().allow_app(&app_id).await {
-                    Ok(normalized) => {
-                        if !active
-                            .allowlisted_apps
-                            .iter()
-                            .any(|existing| existing.eq_ignore_ascii_case(&normalized))
-                        {
-                            active.allowlisted_apps.push(normalized);
-                            active.allowlisted_apps.sort();
-                        }
-                        let _ = self
-                            .event_tx
-                            .send(CompanionBridgeEvent::CompanionAllowlist {
-                                request_id,
-                                allowlisted_apps: active.allowlisted_apps.clone(),
-                            });
-                    }
-                    Err(code) => {
-                        let _ = self.event_tx.send(CompanionBridgeEvent::CompanionError {
-                            request_id,
-                            reason: format!(
-                                "cannot allow app `{app_id}` over /mnt/term ({code:?})"
-                            ),
-                        });
-                    }
+                // Run desktop app/window discovery inside a cancellable background task so a
+                // stalled native discovery subprocess never blocks Takeover, screen-lock, or
+                // toggle-off revocation on the command loop.
+                active.allow_tasks.retain(|_, task| !task.is_finished());
+                let key = app_id.trim().to_ascii_lowercase();
+                if let Some(prev) = active.allow_tasks.remove(&key) {
+                    prev.abort();
                 }
+                let term_fs = Arc::clone(active.handle.term_fs());
+                let allowlisted = Arc::clone(&active.allowlisted_apps);
+                let event_tx = self.event_tx.clone();
+                let request_id = active.request_id;
+                let task = tokio::spawn(async move {
+                    match tokio::time::timeout(ALLOW_APP_TIMEOUT, term_fs.allow_app(&app_id)).await
+                    {
+                        Ok(Ok(normalized)) => {
+                            if term_fs.is_revoked_or_expired() {
+                                return;
+                            }
+                            let updated = {
+                                let mut list = allowlisted
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                if !list
+                                    .iter()
+                                    .any(|existing| existing.eq_ignore_ascii_case(&normalized))
+                                {
+                                    list.push(normalized);
+                                    list.sort();
+                                }
+                                list.clone()
+                            };
+                            let _ = event_tx.send(CompanionBridgeEvent::CompanionAllowlist {
+                                request_id,
+                                allowlisted_apps: updated,
+                            });
+                        }
+                        Ok(Err(code)) => {
+                            if !term_fs.is_revoked_or_expired() {
+                                let _ = event_tx.send(CompanionBridgeEvent::CompanionError {
+                                    request_id,
+                                    reason: format!(
+                                        "cannot allow app `{app_id}` over /mnt/term ({code:?})"
+                                    ),
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            if !term_fs.is_revoked_or_expired() {
+                                let _ = event_tx.send(CompanionBridgeEvent::CompanionError {
+                                    request_id,
+                                    reason: format!(
+                                        "allowing app `{app_id}` timed out after {}s waiting for desktop discovery",
+                                        ALLOW_APP_TIMEOUT.as_secs()
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                });
+                active.allow_tasks.insert(key, task);
             }
             CompanionBridgeCommand::CompanionDisallowApp { app_id } => {
                 let Some(active) = self.active.as_mut() else {
                     return;
                 };
+                let key = app_id.trim().to_ascii_lowercase();
+                if let Some(pending) = active.allow_tasks.remove(&key) {
+                    pending.abort();
+                    let _ = pending.await;
+                }
                 let request_id = active.request_id;
                 let _ = active.handle.term_fs().disallow_app(&app_id).await;
-                active
-                    .allowlisted_apps
-                    .retain(|existing| !existing.eq_ignore_ascii_case(&app_id));
+                let updated = {
+                    let mut list = active
+                        .allowlisted_apps
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    list.retain(|existing| !existing.eq_ignore_ascii_case(&app_id));
+                    list.clone()
+                };
                 let _ = self
                     .event_tx
                     .send(CompanionBridgeEvent::CompanionAllowlist {
                         request_id,
-                        allowlisted_apps: active.allowlisted_apps.clone(),
+                        allowlisted_apps: updated,
                     });
             }
             CompanionBridgeCommand::CompanionSetSelection {
@@ -760,12 +794,13 @@ impl CompanionBridgeSession {
                 self.active = Some(ActiveExport {
                     request_id,
                     handle: completed.handle,
-                    allowlisted_apps: completed.allowlisted_apps,
+                    allowlisted_apps: Arc::new(std::sync::Mutex::new(completed.allowlisted_apps)),
                     trusted_overlay: completed.trusted_overlay,
                     overlay_gate: completed.overlay_gate,
                     overlay_task,
                     revoked_task,
                     refresh_task: None,
+                    allow_tasks: HashMap::new(),
                     revoked_rx,
                 });
             }
@@ -849,62 +884,6 @@ impl CompanionBridgeSession {
             .await;
         }
     }
-}
-
-pub(crate) fn platform_factory_with_discovery_dirs(
-    explicit_discovery_dirs: Vec<PathBuf>,
-) -> PlatformFactory {
-    Arc::new(
-        move |request_id, overlay_connected, trusted_overlay, overlay_gate, event_tx| {
-            #[cfg(target_os = "macos")]
-            let platform: Arc<dyn DesktopPlatform> = if overlay_connected {
-                overlay_gate.mark_sink_attached();
-                let sink: alan_service_manager::desktopfs::platform_macos::OverlaySyncSink =
-                    Arc::new(move |state| {
-                        let overlay = state.clone();
-                        let gate = overlay_gate.clone();
-                        let tx = event_tx.clone();
-                        Box::pin(async move {
-                            gate.sync_and_confirm(request_id, overlay, &tx, OVERLAY_ACK_TIMEOUT)
-                                .await
-                        })
-                    });
-                Arc::new(
-                    alan_service_manager::desktopfs::platform_macos::MacOsDesktopPlatform::with_overlay_host(
-                        sink,
-                        trusted_overlay,
-                    ),
-                )
-            } else {
-                let _ = (request_id, trusted_overlay, overlay_gate, event_tx);
-                default_platform()
-            };
-            #[cfg(not(target_os = "macos"))]
-            let platform: Arc<dyn DesktopPlatform> = {
-                let _ = (
-                    request_id,
-                    overlay_connected,
-                    trusted_overlay,
-                    overlay_gate,
-                    event_tx,
-                );
-                default_platform()
-            };
-            let env_dirs =
-                std::env::var_os(super::fileserver_desktop::ENV_DESKTOPFS_NSH_DISCOVERY_DIRS);
-            let discovery_dirs = super::fileserver_desktop::parse_discovery_dirs(
-                &explicit_discovery_dirs,
-                env_dirs.as_deref(),
-            );
-            let nsh_bridge: Arc<dyn NshAgentBridge> =
-                Arc::new(UnixNshAgentBridge::new(discovery_dirs));
-            (platform, nsh_bridge)
-        },
-    )
-}
-
-pub(crate) fn default_platform_factory() -> PlatformFactory {
-    platform_factory_with_discovery_dirs(Vec::new())
 }
 
 /// Run the local Unix socket Owner Companion bridge (`alan remote companion-bridge`).

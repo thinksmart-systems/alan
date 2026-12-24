@@ -2,6 +2,7 @@
 //! for [`super::CompanionBridgeSession`].
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,7 +12,10 @@ use alan_service_manager::companion_term::{
     CompanionRevocationReason, CompanionSelectionSnapshot, CompanionTccPermissions,
     CompanionTermFs, CompanionTier, CompanionTransportKind,
 };
-use alan_service_manager::desktopfs::{DesktopBackendError, OverlayState};
+use alan_service_manager::desktopfs::{
+    DesktopBackendError, DesktopPlatform, NshAgentBridge, OverlayState, TrustedOverlayWindow,
+    UnixNshAgentBridge, default_platform,
+};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -20,6 +24,22 @@ use tokio::sync::{mpsc, oneshot};
 /// Maximum time desktop actuation will wait for `Alan.app` to confirm that the native
 /// click-through presence overlay window is visible on screen before failing closed.
 pub(crate) const OVERLAY_ACK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Shared mutex holding the active trusted Companion overlay window identity for hit-test exclusion.
+pub(crate) type SharedTrustedOverlay = Arc<std::sync::Mutex<Option<TrustedOverlayWindow>>>;
+
+/// Factory returning `(DesktopPlatform, NshAgentBridge)` for one companion activation.
+pub(crate) type PlatformFactory = Arc<
+    dyn Fn(
+            Option<u64>,
+            bool,
+            SharedTrustedOverlay,
+            OverlayConfirmationGate,
+            mpsc::UnboundedSender<CompanionBridgeEvent>,
+        ) -> (Arc<dyn DesktopPlatform>, Arc<dyn NshAgentBridge>)
+        + Send
+        + Sync,
+>;
 
 /// Inbound JSONL control command received on stdin from `Alan.app`.
 #[allow(
@@ -323,6 +343,63 @@ pub(crate) fn spawn_stdin_lines() -> mpsc::UnboundedReceiver<String> {
     rx
 }
 
+pub(crate) fn platform_factory_with_discovery_dirs(
+    explicit_discovery_dirs: Vec<PathBuf>,
+) -> PlatformFactory {
+    Arc::new(
+        move |request_id, overlay_connected, trusted_overlay, overlay_gate, event_tx| {
+            #[cfg(target_os = "macos")]
+            let platform: Arc<dyn DesktopPlatform> = if overlay_connected {
+                overlay_gate.mark_sink_attached();
+                let sink: alan_service_manager::desktopfs::platform_macos::OverlaySyncSink =
+                    Arc::new(move |state| {
+                        let overlay = state.clone();
+                        let gate = overlay_gate.clone();
+                        let tx = event_tx.clone();
+                        Box::pin(async move {
+                            gate.sync_and_confirm(request_id, overlay, &tx, OVERLAY_ACK_TIMEOUT)
+                                .await
+                        })
+                    });
+                Arc::new(
+                    alan_service_manager::desktopfs::platform_macos::MacOsDesktopPlatform::with_overlay_host(
+                        sink,
+                        trusted_overlay,
+                    ),
+                )
+            } else {
+                let _ = (request_id, trusted_overlay, overlay_gate, event_tx);
+                default_platform()
+            };
+            #[cfg(not(target_os = "macos"))]
+            let platform: Arc<dyn DesktopPlatform> = {
+                let _ = (
+                    request_id,
+                    overlay_connected,
+                    trusted_overlay,
+                    overlay_gate,
+                    event_tx,
+                );
+                default_platform()
+            };
+            let env_dirs = std::env::var_os(
+                super::super::fileserver_desktop::ENV_DESKTOPFS_NSH_DISCOVERY_DIRS,
+            );
+            let discovery_dirs = super::super::fileserver_desktop::parse_discovery_dirs(
+                &explicit_discovery_dirs,
+                env_dirs.as_deref(),
+            );
+            let nsh_bridge: Arc<dyn NshAgentBridge> =
+                Arc::new(UnixNshAgentBridge::new(discovery_dirs));
+            (platform, nsh_bridge)
+        },
+    )
+}
+
+pub(crate) fn default_platform_factory() -> PlatformFactory {
+    platform_factory_with_discovery_dirs(Vec::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,5 +485,128 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn stalled_allow_app_discovery_does_not_block_immediate_takeover_revocation() {
+        use alan_os_host::HostEndpointPaths;
+        use alan_service_manager::companion_term::{
+            CompanionTermConfig, CompanionTermFs, spawn_companion_export,
+        };
+        use alan_service_manager::desktopfs::{
+            DesktopActionRequest, DesktopAppRecord, DesktopCancelSignal, DesktopScreenCapture,
+            DesktopSnapshot, DesktopWindowInfo, MemoryNshAgentBridge,
+        };
+        use async_trait::async_trait;
+        use tokio::io::BufReader;
+
+        struct StalledDiscoveryPlatform;
+
+        #[async_trait]
+        impl DesktopPlatform for StalledDiscoveryPlatform {
+            fn platform_name(&self) -> &'static str {
+                "stalled-test"
+            }
+            async fn list_apps(&self) -> Result<Vec<DesktopAppRecord>, DesktopBackendError> {
+                std::future::pending().await
+            }
+            async fn list_windows(&self) -> Result<Vec<DesktopWindowInfo>, DesktopBackendError> {
+                Ok(Vec::new())
+            }
+            async fn capture_screen(
+                &self,
+                _window_id: Option<u64>,
+            ) -> Result<DesktopScreenCapture, DesktopBackendError> {
+                Err(DesktopBackendError::new(ErrorCode::Unsupported, "test"))
+            }
+            async fn accessibility_snapshot(
+                &self,
+                _app: &DesktopAppRecord,
+            ) -> Result<DesktopSnapshot, DesktopBackendError> {
+                Err(DesktopBackendError::new(ErrorCode::Unsupported, "test"))
+            }
+            async fn accessibility_act(
+                &self,
+                _app: &DesktopAppRecord,
+                _request: &DesktopActionRequest,
+                _cancel: DesktopCancelSignal,
+            ) -> Result<serde_json::Value, DesktopBackendError> {
+                Err(DesktopBackendError::new(ErrorCode::Unsupported, "test"))
+            }
+            async fn is_secure_input_active(&self) -> Result<bool, DesktopBackendError> {
+                Ok(false)
+            }
+            async fn sync_overlay(&self, _state: &OverlayState) -> Result<(), DesktopBackendError> {
+                Ok(())
+            }
+            async fn cancel_pending_actuation(&self) -> Result<(), DesktopBackendError> {
+                Ok(())
+            }
+        }
+
+        let term_fs = Arc::new(
+            CompanionTermFs::from_platform(
+                Arc::new(StalledDiscoveryPlatform),
+                Arc::new(MemoryNshAgentBridge::new()),
+                vec!["com.apple.TextEdit".to_string()],
+                CompanionTermConfig::tier2_interactive(),
+            )
+            .expect("build term_fs"),
+        );
+        let noop_refresher: alan_service_manager::companion_term::CompanionActivityRefresher =
+            Arc::new(|_| Box::pin(async { Ok(String::new()) }));
+        let (client_stream, _server_stream) = tokio::io::duplex(4096);
+        let (read_half, write_half) = tokio::io::split(client_stream);
+        let handle = spawn_companion_export(
+            Arc::clone(&term_fs),
+            BufReader::new(read_half),
+            write_half,
+            "companion-stalled-allow".to_string(),
+            "2026-12-24T16:30:00Z".to_string(),
+            noop_refresher,
+        );
+
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let runtime = tempfile::tempdir_in("/tmp").expect("runtime tempdir");
+        let paths = HostEndpointPaths::from_runtime_dir(runtime.path()).expect("paths");
+        let mut session = super::super::CompanionBridgeSession::with_platform_factory(
+            super::super::CompanionExportTarget::Local {
+                paths,
+                default_device_label: "primary-macbook".to_string(),
+            },
+            event_tx,
+            default_platform_factory(),
+        );
+        let (_revoked_tx, revoked_rx) = oneshot::channel();
+        session.install_active_for_test(handle, Some(88), revoked_rx);
+
+        // 1. Live allow_app with stalled discovery MUST return immediately without blocking loop.
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            session.handle_command(CompanionBridgeCommand::CompanionAllowApp {
+                app_id: "com.apple.Notes".to_string(),
+            }),
+        )
+        .await
+        .expect("CompanionAllowApp must not block the bridge command loop");
+
+        // 2. Takeover revocation MUST abort stalled discovery and revoke `/mnt/term` immediately.
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            session.handle_command(CompanionBridgeCommand::CompanionRevoke {
+                reason: Some("takeover".to_string()),
+            }),
+        )
+        .await
+        .expect("Takeover must complete immediately despite stalled allow_app discovery");
+
+        assert!(term_fs.is_revoked_or_expired());
+        match event_rx.recv().await.expect("revoked event") {
+            CompanionBridgeEvent::CompanionRevoked { request_id, reason } => {
+                assert_eq!(request_id, Some(88));
+                assert_eq!(reason, "takeover");
+            }
+            other => panic!("expected CompanionRevoked(takeover, 88), got: {other:?}"),
+        }
     }
 }
