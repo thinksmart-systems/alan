@@ -418,7 +418,8 @@ impl WorkstationVmManager {
         let lock = layout.try_acquire_lock()?;
         layout.ensure_provisioned(config.disk_size_bytes)?;
 
-        let (handle, projection, ap_endpoint) = self.start_live_layers(&config, &layout).await?;
+        let (handle, projection, ap_endpoint) =
+            Box::pin(self.start_live_layers(&config, &layout)).await?;
 
         Ok(RunningWorkstationVm {
             manager: self.clone(),
@@ -498,7 +499,7 @@ impl WorkstationVmManager {
             }
         };
 
-        let ap_endpoint = match WorkstationApEndpoint::start(
+        let ap_endpoint = match Box::pin(WorkstationApEndpoint::start(
             endpoint_paths,
             ws_state_store,
             &config.name,
@@ -507,7 +508,7 @@ impl WorkstationVmManager {
             &layout.personal_dir,
             projection.as_ref(),
             boot_override,
-        )
+        ))
         .await
         {
             Ok(endpoint) => endpoint,
@@ -796,10 +797,8 @@ impl RunningWorkstationVm {
         substrate::invalidate_apple_container_generation(&self.layout.root);
         update_last_snapshot(&self.layout.root, Some(snapshot_id.to_string()))?;
 
-        let (handle, projection, ap_endpoint) = self
-            .manager
-            .start_live_layers(&self.config, &self.layout)
-            .await?;
+        let (handle, projection, ap_endpoint) =
+            Box::pin(self.manager.start_live_layers(&self.config, &self.layout)).await?;
         self.handle = Some(handle);
         self.projection = projection;
         self.ap_endpoint = Some(ap_endpoint);

@@ -377,7 +377,7 @@ impl WorkstationApEndpoint {
             );
         }
 
-        let host = AlanOsHost::boot(config, paths.clone()).await?;
+        let host = Box::pin(AlanOsHost::boot(config, paths.clone())).await?;
         let status = host.status().clone();
         let root_pid = host.root_pid();
         let host_mount = host.host_mount_service();

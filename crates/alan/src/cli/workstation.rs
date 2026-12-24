@@ -161,7 +161,7 @@ pub(crate) async fn run_with_manager(
             }
 
             if foreground {
-                let vm = manager.boot(config).await?;
+                let vm = Box::pin(manager.boot(config)).await?;
                 let status = vm.status()?;
                 print_status(&status, json)?;
                 shutdown_signal().await;
