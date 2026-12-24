@@ -53,7 +53,9 @@ alan-llmfs = { path = "../llmfs" }
 alan-llm = { workspace = true, features = ["mock"] }
 alan-agent-engine = { workspace = true, features = ["mock"] }
 async-trait.workspace = true
+futures.workspace = true
 tempfile.workspace = true
+tokio-tungstenite.workspace = true
 vt100.workspace = true
 
 [lints]

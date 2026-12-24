@@ -451,6 +451,38 @@ impl FileserverManager {
         };
         Some(read_stderr_lines(&sink).await)
     }
+
+    /// Authenticate and deliver a single-action Host confirmation (`approve` or `reject`) for a
+    /// pending `/mnt/browser` high-impact Yield on the running confined `browser-fileserver`.
+    pub async fn confirm_browser_high_impact_yield(
+        &self,
+        yield_id: &str,
+        approve: bool,
+    ) -> Result<()> {
+        let yield_id = yield_id.trim();
+        ensure!(
+            !yield_id.is_empty() && !yield_id.chars().any(char::is_whitespace),
+            "invalid browser high-impact yield_id"
+        );
+        let (key, transport) = {
+            let guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(ServiceSlot::Running(inst)) = guard.get("browser") else {
+                bail!("browser fileserver is not running");
+            };
+            let key = inst
+                .host_confirm_key
+                .context("browser fileserver lacks a Host confirmation key")?;
+            (key, inst.transport.clone())
+        };
+        let decision = if approve { "approve" } else { "reject" };
+        let mac = crate::browserfs::compute_browser_confirm_mac(&key, yield_id, approve);
+        let cmd = format!("confirm_yield {yield_id} {decision} {mac}\n");
+        let shell = alan_shell::Shell::new(transport);
+        shell
+            .write("/ctl", cmd.as_bytes())
+            .await
+            .map_err(|code| anyhow::anyhow!("browser host confirmation failed: {code:?}"))
+    }
 }
 
 async fn complete_status(
@@ -467,6 +499,7 @@ async fn complete_status(
 struct RunningFileserver {
     base_status: FileserverStatus,
     socket_path: Option<PathBuf>,
+    host_confirm_key: Option<[u8; 32]>,
     proxy: Arc<SupervisedFileserver>,
     transport: InProcessTransport,
     guard: FileserverProcessGuard,
@@ -522,6 +555,9 @@ impl RunningFileserver {
 
         let spec = SandboxSpec::from_host_mounts(&mounts);
         let injected_gh_token = resolve_github_fileserver_token(&export, grant).await;
+        let host_confirm_key = (export.service_id == "browser"
+            && grant.package_id == "browser-fileserver")
+            .then(crate::browserfs::generate_browser_confirm_key);
         let mut command = prepare_confined_command(
             grant,
             &export,
@@ -531,6 +567,12 @@ impl RunningFileserver {
             socket_path.as_deref(),
             injected_gh_token.as_deref(),
         )?;
+        if let Some(key) = host_confirm_key.as_ref() {
+            command.env(
+                crate::browserfs::BROWSER_HOST_CONFIRM_KEY_ENV,
+                hex::encode(key),
+            );
+        }
 
         let sid = &export.service_id;
         let child = command.spawn().with_context(|| format!("spawn `{sid}`"))?;
@@ -612,6 +654,7 @@ impl RunningFileserver {
         Ok(Self {
             base_status,
             socket_path,
+            host_confirm_key,
             transport: InProcessTransport::new(proxy.clone()),
             proxy,
             guard,
@@ -734,19 +777,26 @@ fn prepare_confined_command(
         FileserverTransportSpec::Stdio { args, env, .. } => (args.as_slice(), Some(env)),
         FileserverTransportSpec::UnixSocket { .. } => (&[][..], None),
     };
-    // Installed package content lives under macOS `~/Library/Application Support/Alan/System Store/packages/`.
-    // Re-allow reading only this package's own read-only tree while keeping surrounding `~/Library` denied.
-    let package_roots: Vec<PathBuf> = spec
+    // Installed package content lives under macOS `~/Library/Application Support/Alan/System Store/packages/`,
+    // and isolated browser storage lives under `~/Library/Application Support/Alan/System Store/browser/`.
+    // Re-allow reading only those explicitly Host-mounted trees while keeping surrounding `~/Library`
+    // (including primary browsers and Keychains) and `Alan/Host Store` denied.
+    let staged_roots: Vec<PathBuf> = spec
         .host_mounts
         .iter()
-        .filter(|mount| mount.namespace_path == Path::new("/lib/pkg"))
+        .filter(|mount| {
+            matches!(
+                mount.namespace_path.to_str(),
+                Some("/lib/pkg" | "/host/browser-profile" | "/host/browser-downloads")
+            )
+        })
         .map(|mount| mount.host_path.clone())
         .collect();
     let is_unix_socket = socket_path.is_some();
     let needs_local_unix = is_unix_socket || grant.allow_local_unix_sockets;
     let sandbox = Sandbox::from_spec(spec.clone())
         .with_trust_posture(grant.trust_posture)
-        .with_staged_workspace_roots(package_roots);
+        .with_staged_workspace_roots(staged_roots);
     let mut command = if needs_local_unix && !allow_network {
         sandbox.build_confined_unix_socket_program_command(executable, args, runtime_dir)?
     } else {
@@ -783,6 +833,7 @@ fn prepare_confined_command(
 }
 
 const BAD_ENV: &[&str] = &[
+    "ALAN_BROWSERFS_HOST_CONFIRM_KEY",
     "ALAN_FILESERVER_ID",
     "ALAN_FILESERVER_SOCKET",
     "HOME",

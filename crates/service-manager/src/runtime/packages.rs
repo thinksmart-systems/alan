@@ -661,6 +661,13 @@ pub fn prepare_fileserver_launch_grant(
         }
     }
 
+    if service_id == "browser" && package_id == "browser-fileserver" {
+        crate::browserfs::cdp_ws::configure_browser_fileserver_grant(
+            &mut host_mounts,
+            &mut runtime_env,
+        );
+    }
+
     let allow_host_gh_token =
         package_id == "github-fileserver" && service_id == "github" && allow_network;
 
