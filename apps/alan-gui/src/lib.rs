@@ -383,6 +383,10 @@ fn workbench_root(store: Store) -> View {
             if w > 0.0 && (store.window_width.get_untracked() - w).abs() > 1.0 {
                 store.window_width.set(w);
             }
+            let h = b.size.height.0;
+            if h > 0.0 && (store.window_height.get_untracked() - h).abs() > 1.0 {
+                store.window_height.set(h);
+            }
         })
         .child(desktop::bar(store))
         .child(
@@ -398,58 +402,58 @@ fn workbench_root(store: Store) -> View {
                     move || store.desktop.menu.get().into_iter().collect::<Vec<_>>(),
                     |name| *name,
                     move |name, _| desktop::menu(store, name.get()),
-                ))
-                .child(overlay(
-                    store,
-                    move || store.desktop.delegation.get(),
-                    desktop::delegation::render,
-                ))
-                .child(overlay(
-                    store,
-                    move || store.desktop.agents_monitor.get(),
-                    desktop::agents_monitor::render,
-                ))
-                .child(overlay(
-                    store,
-                    move || store.workstream_form_open.get(),
-                    workstream_form::render,
-                ))
-                .child(overlay(
-                    store,
-                    move || store.palette_open.get(),
-                    palette_overlay,
-                ))
-                .child(overlay(
-                    store,
-                    move || store.mount_picker_open.get(),
-                    mount_picker_overlay,
-                ))
-                .child(overlay(
-                    store,
-                    move || store.open_prompt.get().is_some(),
-                    open_prompt_modal,
-                ))
-                .child(overlay(
-                    store,
-                    move || store.update_modal_open.get(),
-                    update::update_strategy_modal,
-                ))
-                .child(overlay(
-                    store,
-                    move || store.confirm_quit.get(),
-                    session_restore::confirm_quit_modal,
-                ))
-                .child(overlay(
-                    store,
-                    move || store.confirm_action.with(|opt| opt.is_some()),
-                    confirm_action_modal,
-                ))
-                .child(overlay(
-                    store,
-                    move || store.quitting.get() || !store.stop_failures.with(Vec::is_empty),
-                    shutdown_status,
                 )),
         )
+        .child(overlay(
+            store,
+            move || store.desktop.delegation.get(),
+            desktop::delegation::render,
+        ))
+        .child(overlay(
+            store,
+            move || store.desktop.agents_monitor.get(),
+            desktop::agents_monitor::render,
+        ))
+        .child(overlay(
+            store,
+            move || store.workstream_form_open.get(),
+            workstream_form::render,
+        ))
+        .child(overlay(
+            store,
+            move || store.palette_open.get(),
+            palette_overlay,
+        ))
+        .child(overlay(
+            store,
+            move || store.mount_picker_open.get(),
+            mount_picker_overlay,
+        ))
+        .child(overlay(
+            store,
+            move || store.open_prompt.get().is_some(),
+            open_prompt_modal,
+        ))
+        .child(overlay(
+            store,
+            move || store.update_modal_open.get(),
+            update::update_strategy_modal,
+        ))
+        .child(overlay(
+            store,
+            move || store.confirm_quit.get(),
+            session_restore::confirm_quit_modal,
+        ))
+        .child(overlay(
+            store,
+            move || store.confirm_action.with(|opt| opt.is_some()),
+            confirm_action_modal,
+        ))
+        .child(overlay(
+            store,
+            move || store.quitting.get() || !store.stop_failures.with(Vec::is_empty),
+            shutdown_status,
+        ))
         .child(
             AgentPresenceOverlay::new(presence)
                 .style(
@@ -461,12 +465,54 @@ fn workbench_root(store: Store) -> View {
                         .shape(AgentCursorShape::Arrow),
                 )
                 .render_cursor(move |cursor| {
-                    render_agent_cursor(cursor, store.window_width.get_untracked())
+                    render_agent_cursor(
+                        cursor,
+                        store.window_width.get_untracked(),
+                        store.window_height.get_untracked(),
+                    )
                 }),
         )
 }
 
-fn render_agent_cursor(cursor: &AgentCursorState, window_width: f32) -> View {
+#[derive(Debug, PartialEq)]
+struct CursorBadgePlacement {
+    flip_left: bool,
+    flip_above: bool,
+    x_inset: f32,
+    y_inset: f32,
+}
+
+fn cursor_badge_placement(
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    window_width: f32,
+    window_height: f32,
+) -> CursorBadgePlacement {
+    let flip_left = window_width > 0.0 && x + width + 240.0 > window_width;
+    let flip_above = window_height > 0.0 && y + height + 36.0 > window_height;
+    let x_inset = if flip_left {
+        (window_width - (x + width)).max(12.0)
+    } else {
+        (x + width - 2.0).max(0.0)
+    };
+    let y_inset = if flip_above {
+        (window_height - y + 4.0).max(8.0)
+    } else if flip_left {
+        (y + height + 4.0).max(0.0)
+    } else {
+        (y + height - 2.0).max(0.0)
+    };
+    CursorBadgePlacement {
+        flip_left,
+        flip_above,
+        x_inset,
+        y_inset,
+    }
+}
+
+fn render_agent_cursor(cursor: &AgentCursorState, window_width: f32, window_height: f32) -> View {
     let accent = cursor
         .actor
         .color_hint
@@ -534,8 +580,14 @@ fn render_agent_cursor(cursor: &AgentCursorState, window_width: f32) -> View {
                     .focusable(false),
             )
             .child({
-                let near_right_edge =
-                    window_width > 0.0 && bounds.x + bounds.width + 240.0 > window_width;
+                let placement = cursor_badge_placement(
+                    bounds.x,
+                    bounds.y,
+                    bounds.width,
+                    bounds.height,
+                    window_width,
+                    window_height,
+                );
                 let pill = view()
                     .bg(accent)
                     .rounded(px(R_MD))
@@ -556,18 +608,15 @@ fn render_agent_cursor(cursor: &AgentCursorState, window_width: f32) -> View {
                     .transition_all()
                     .pointer_events(PointerEvents::None)
                     .focusable(false);
-                if near_right_edge {
-                    badge
-                        .right(px((window_width - (bounds.x + bounds.width)).max(12.0)))
-                        .top(px(bounds.y + bounds.height + 4.0))
-                        .child(pill)
-                        .child(arrow)
+                let badge = if placement.flip_above {
+                    badge.bottom(px(placement.y_inset))
                 } else {
-                    badge
-                        .left(px((bounds.x + bounds.width - 2.0).max(0.0)))
-                        .top(px((bounds.y + bounds.height - 2.0).max(0.0)))
-                        .child(arrow)
-                        .child(pill)
+                    badge.top(px(placement.y_inset))
+                };
+                if placement.flip_left {
+                    badge.right(px(placement.x_inset)).child(pill).child(arrow)
+                } else {
+                    badge.left(px(placement.x_inset)).child(arrow).child(pill)
                 }
             })
     } else {
@@ -906,4 +955,30 @@ fn modal_backdrop(store: Store, dialog_parts: Option<DialogParts>, dialog: View)
         .pt(px(88.0))
         .child(backdrop)
         .child(dialog)
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+
+    #[test]
+    fn cursor_badge_flips_above_near_bottom_edge() {
+        let p = cursor_badge_placement(4.0, 764.0, 34.0, 32.0, 1280.0, 800.0);
+        assert!(!p.flip_left);
+        assert!(p.flip_above);
+        assert_eq!(p.x_inset, 36.0);
+        assert_eq!(p.y_inset, 40.0);
+
+        let p_mid = cursor_badge_placement(200.0, 300.0, 100.0, 28.0, 1280.0, 800.0);
+        assert!(!p_mid.flip_left);
+        assert!(!p_mid.flip_above);
+        assert_eq!(p_mid.x_inset, 298.0);
+        assert_eq!(p_mid.y_inset, 326.0);
+
+        let p_br = cursor_badge_placement(1240.0, 764.0, 34.0, 32.0, 1280.0, 800.0);
+        assert!(p_br.flip_left);
+        assert!(p_br.flip_above);
+        assert_eq!(p_br.x_inset, 12.0);
+        assert_eq!(p_br.y_inset, 40.0);
+    }
 }

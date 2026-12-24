@@ -156,7 +156,9 @@ pub(crate) fn render(store: Store, attention: Attention) -> View {
     );
 
     let decision_card = card()
-        .rounded(px(0.0))
+        .relative()
+        .rounded(px(R_MD))
+        .overflow_hidden()
         .child(
             view()
                 .absolute()
