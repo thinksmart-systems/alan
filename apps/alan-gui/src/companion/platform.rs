@@ -14,6 +14,10 @@ use super::CompanionTccStatus;
 #[path = "platform_macos.rs"]
 mod macos;
 
+/// Canonical window title set on `Alan.app`'s click-through Companion presence overlay window
+/// (must stay in sync with `desktopfs::COMPANION_OVERLAY_WINDOW_TITLE`).
+pub const COMPANION_OVERLAY_WINDOW_TITLE: &str = "Alan Companion Presence Overlay";
+
 /// macOS System Settings Privacy pane for user-triggered TCC troubleshooting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TccPaneKind {
@@ -316,6 +320,19 @@ impl PresenceOverlayController {
             } else {
                 Some(macos::MacOsPresenceOverlay::new())
             },
+        }
+    }
+
+    /// Register a callback invoked whenever the native overlay window's OS window ID
+    /// (`kCGWindowNumber`) becomes visible or is hidden/closed (`None`).
+    pub fn set_window_id_listener(&mut self, listener: Arc<dyn Fn(Option<u64>) + Send + Sync>) {
+        #[cfg(target_os = "macos")]
+        if let Some(native) = self.native.as_mut() {
+            native.set_window_id_listener(listener);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = listener;
         }
     }
 

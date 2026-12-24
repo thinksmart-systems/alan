@@ -54,7 +54,7 @@ fn seeded_platform_factory() -> (Arc<MemoryDesktopPlatform>, PlatformFactory) {
     let nsh = Arc::new(MemoryNshAgentBridge::new());
     let p_clone = Arc::clone(&platform);
     let factory: PlatformFactory =
-        Arc::new(move |_overlay_connected, _tx| (p_clone.clone(), nsh.clone()));
+        Arc::new(move |_overlay_connected, _trusted_overlay, _tx| (p_clone.clone(), nsh.clone()));
     (platform, factory)
 }
 
@@ -537,7 +537,8 @@ async fn companion_bridge_discovers_nsh_agent_manifest_and_routes_mnt_term_ui_sn
     // Verify `platform_factory_with_discovery_dirs` wires `UnixNshAgentBridge` with discovery dirs.
     let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
     let factory_default = super::platform_factory_with_discovery_dirs(vec![nsh_dir.path().into()]);
-    let (_default_platform, default_bridge) = factory_default(false, ev_tx);
+    let (_default_platform, default_bridge) =
+        factory_default(false, Arc::new(std::sync::Mutex::new(None)), ev_tx);
     let discovered = default_bridge.discover_all().await;
     assert_eq!(discovered.len(), 1);
     assert_eq!(discovered[0].app_id, "systems.thinksmart.cadio");
@@ -582,7 +583,7 @@ async fn companion_bridge_discovers_nsh_agent_manifest_and_routes_mnt_term_ui_sn
     let discovery_dirs =
         crate::cli::fileserver_desktop::parse_discovery_dirs(&[nsh_dir.path().to_path_buf()], None);
     let p_clone = Arc::clone(&platform);
-    let bridge_factory: PlatformFactory = Arc::new(move |_overlay, _tx| {
+    let bridge_factory: PlatformFactory = Arc::new(move |_overlay, _trusted_overlay, _tx| {
         (
             p_clone.clone(),
             Arc::new(UnixNshAgentBridge::new(discovery_dirs.clone())),

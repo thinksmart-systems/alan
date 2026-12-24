@@ -327,6 +327,7 @@ fn global_takeover_shortcut_and_bridge_jsonl_codec_round_trip() {
             accessibility: true,
         },
         overlay_connected: true,
+        overlay_owner_pid: Some(4242),
         selection: None,
     })
     .expect("encode command");
@@ -335,6 +336,17 @@ fn global_takeover_shortcut_and_bridge_jsonl_codec_round_trip() {
     assert_eq!(parsed_cmd["op"], "companion_activate");
     assert_eq!(parsed_cmd["tier"], "tier2");
     assert_eq!(parsed_cmd["overlay_connected"], true);
+    assert_eq!(parsed_cmd["overlay_owner_pid"], 4242);
+
+    let set_ov = encode_bridge_command(&CompanionBridgeCommand::CompanionSetOverlayWindow {
+        owner_pid: Some(4242),
+        window_id: Some(9001),
+    })
+    .expect("encode set_overlay_window");
+    let parsed_ov: Value = serde_json::from_str(set_ov.trim()).unwrap();
+    assert_eq!(parsed_ov["op"], "companion_set_overlay_window");
+    assert_eq!(parsed_ov["owner_pid"], 4242);
+    assert_eq!(parsed_ov["window_id"], 9001);
 
     let ready_ev = parse_bridge_event_line(
         r#"{"type":"companion_ready","session_id":"companion-7","tier":"tier2_interactive","transport":"iroh_quic","lease_expires_at":"2026-12-24T08:15:00Z","idle_timeout_secs":900,"allowlisted_apps":["com.apple.TextEdit"]}"#,

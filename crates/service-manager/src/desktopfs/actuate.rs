@@ -462,6 +462,18 @@ impl DesktopFs {
         }
     }
 
+    /// Register or clear the trusted click-through Companion presence overlay window identity
+    /// so coordinate-hit validation skips ONLY that trusted overlay without weakening occlusion
+    /// checks for `Alan.app`'s normal windows or any unrelated foreground window.
+    pub async fn set_trusted_overlay_window(
+        &self,
+        overlay: Option<super::types::TrustedOverlayWindow>,
+    ) {
+        let mut state = self.state.lock().await;
+        state.trusted_overlay = overlay;
+        state.bump(&super::tree::Node::WindowsDir);
+    }
+
     async fn validate_coordinate_point(
         &self,
         app: &DesktopAppRecord,
@@ -474,13 +486,18 @@ impl DesktopFs {
                 format!("coordinate click failed closed: unable to verify window bounds ({err})"),
             )
         })?;
+        let trusted_overlay = self.state.lock().await.trusted_overlay.clone();
         // `list_windows()` returns visible windows in front-to-back z-order (matching macOS
-        // `CGWindowListCopyWindowInfo`). Inspect the topmost visible window containing `point`
-        // so background windows behind an allowlisted foreground target do not block legitimate
-        // clicks, while foreground/floating windows of another app fail closed.
+        // `CGWindowListCopyWindowInfo`). Skip ONLY the trusted click-through Companion presence
+        // overlay so foreground/floating windows of `Alan.app` or other apps still fail closed.
         let Some(topmost) = windows
             .iter()
-            .filter(|w| w.visible)
+            .filter(|w| {
+                w.visible
+                    && !trusted_overlay
+                        .as_ref()
+                        .is_some_and(|ov| ov.matches_window_info(w))
+            })
             .find(|w| w.bounds.contains(point))
         else {
             return Err((

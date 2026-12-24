@@ -18,7 +18,8 @@ use alan_service_manager::companion_term::{
     CompanionTransportKind,
 };
 use alan_service_manager::desktopfs::{
-    DesktopPlatform, NshAgentBridge, OverlayState, UnixNshAgentBridge, default_platform,
+    DesktopPlatform, NshAgentBridge, OverlayState, TrustedOverlayWindow, UnixNshAgentBridge,
+    default_platform,
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -28,10 +29,14 @@ use tokio::task::JoinHandle;
 
 const STREAM_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(150);
 
+/// Shared mutex holding the active trusted Companion overlay window identity for hit-test exclusion.
+pub(crate) type SharedTrustedOverlay = Arc<std::sync::Mutex<Option<TrustedOverlayWindow>>>;
+
 /// Factory returning `(DesktopPlatform, NshAgentBridge)` for one companion activation.
 pub(crate) type PlatformFactory = Arc<
     dyn Fn(
             bool,
+            SharedTrustedOverlay,
             mpsc::UnboundedSender<CompanionBridgeEvent>,
         ) -> (Arc<dyn DesktopPlatform>, Arc<dyn NshAgentBridge>)
         + Send
@@ -61,7 +66,15 @@ pub(crate) enum CompanionBridgeCommand {
         #[serde(default)]
         overlay_connected: bool,
         #[serde(default)]
+        overlay_owner_pid: Option<u32>,
+        #[serde(default)]
         selection: Option<CompanionSelectionSnapshot>,
+    },
+    CompanionSetOverlayWindow {
+        #[serde(default)]
+        owner_pid: Option<u32>,
+        #[serde(default)]
+        window_id: Option<u64>,
     },
     CompanionTouchActivity,
     CompanionAllowApp {
@@ -164,6 +177,7 @@ impl CompanionExportTarget {
 struct ActiveExport {
     handle: CompanionExportHandle,
     allowlisted_apps: Vec<String>,
+    trusted_overlay: SharedTrustedOverlay,
     overlay_task: JoinHandle<()>,
     revoked_task: JoinHandle<()>,
     revoked_rx: oneshot::Receiver<CompanionRevocationReason>,
@@ -227,6 +241,7 @@ impl CompanionBridgeSession {
                 device_label,
                 tcc,
                 overlay_connected,
+                overlay_owner_pid,
                 selection,
             } => {
                 self.activate(
@@ -237,9 +252,35 @@ impl CompanionBridgeSession {
                     device_label,
                     tcc,
                     overlay_connected,
+                    overlay_owner_pid,
                     selection,
                 )
                 .await;
+            }
+            CompanionBridgeCommand::CompanionSetOverlayWindow {
+                owner_pid,
+                window_id,
+            } => {
+                if let Some(active) = self.active.as_ref() {
+                    let next = if owner_pid.is_some() || window_id.is_some() {
+                        Some(TrustedOverlayWindow {
+                            owner_pid,
+                            window_id,
+                        })
+                    } else {
+                        None
+                    };
+                    *active
+                        .trusted_overlay
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = next.clone();
+                    active
+                        .handle
+                        .term_fs()
+                        .desktop()
+                        .set_trusted_overlay_window(next)
+                        .await;
+                }
             }
             CompanionBridgeCommand::CompanionTouchActivity => {
                 let Some(active) = self.active.as_ref() else {
@@ -351,6 +392,7 @@ impl CompanionBridgeSession {
         device_label: Option<String>,
         tcc: CompanionTccPermissions,
         overlay_connected: bool,
+        overlay_owner_pid: Option<u32>,
         selection: Option<CompanionSelectionSnapshot>,
     ) {
         let tier = match CompanionTier::parse_wire_token(tier_raw) {
@@ -380,8 +422,18 @@ impl CompanionBridgeSession {
             cfg.initial_selection = Some(CompanionSelectionSnapshot::new(None, None, None, None));
         }
 
-        let (platform, nsh_bridge) =
-            (self.platform_factory)(overlay_connected, self.event_tx.clone());
+        let initial_trusted_overlay =
+            (overlay_connected && overlay_owner_pid.is_some()).then_some(TrustedOverlayWindow {
+                owner_pid: overlay_owner_pid,
+                window_id: None,
+            });
+        let trusted_overlay: SharedTrustedOverlay =
+            Arc::new(std::sync::Mutex::new(initial_trusted_overlay.clone()));
+        let (platform, nsh_bridge) = (self.platform_factory)(
+            overlay_connected,
+            Arc::clone(&trusted_overlay),
+            self.event_tx.clone(),
+        );
         let term_fs = match CompanionTermFs::from_platform(
             platform,
             nsh_bridge,
@@ -403,6 +455,12 @@ impl CompanionBridgeSession {
                 return;
             }
         };
+        if initial_trusted_overlay.is_some() {
+            term_fs
+                .desktop()
+                .set_trusted_overlay_window(initial_trusted_overlay)
+                .await;
+        }
 
         // Tear down any previous export cleanly before installing the replacement.
         let had_previous = if let Some(prev) = self.active.take() {
@@ -466,6 +524,7 @@ impl CompanionBridgeSession {
         self.active = Some(ActiveExport {
             handle,
             allowlisted_apps: effective_apps,
+            trusted_overlay,
             overlay_task,
             revoked_task,
             revoked_rx,
@@ -502,6 +561,16 @@ impl CompanionBridgeSession {
             return;
         };
         active.abort_aux_tasks();
+        *active
+            .trusted_overlay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        active
+            .handle
+            .term_fs()
+            .desktop()
+            .set_trusted_overlay_window(None)
+            .await;
         let reason_str = reason.to_string();
         match reason {
             CompanionRevocationReason::ClientToggleOff => active.handle.toggle_off().await,
@@ -521,6 +590,16 @@ impl CompanionBridgeSession {
     pub(crate) async fn shutdown(&mut self) {
         if let Some(active) = self.active.take() {
             active.abort_aux_tasks();
+            *active
+                .trusted_overlay
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            active
+                .handle
+                .term_fs()
+                .desktop()
+                .set_trusted_overlay_window(None)
+                .await;
             active.handle.toggle_off().await;
         }
     }
@@ -546,7 +625,7 @@ fn parse_revocation_reason(raw: Option<&str>) -> CompanionRevocationReason {
 pub(crate) fn platform_factory_with_discovery_dirs(
     explicit_discovery_dirs: Vec<PathBuf>,
 ) -> PlatformFactory {
-    Arc::new(move |overlay_connected, event_tx| {
+    Arc::new(move |overlay_connected, trusted_overlay, event_tx| {
         #[cfg(target_os = "macos")]
         let platform: Arc<dyn DesktopPlatform> = if overlay_connected {
             let sink: alan_service_manager::desktopfs::platform_macos::OverlaySyncSink =
@@ -563,16 +642,18 @@ pub(crate) fn platform_factory_with_discovery_dirs(
                         })
                 });
             Arc::new(
-                alan_service_manager::desktopfs::platform_macos::MacOsDesktopPlatform::with_overlay_sink(
+                alan_service_manager::desktopfs::platform_macos::MacOsDesktopPlatform::with_overlay_host(
                     sink,
+                    trusted_overlay,
                 ),
             )
         } else {
+            let _ = trusted_overlay;
             default_platform()
         };
         #[cfg(not(target_os = "macos"))]
         let platform: Arc<dyn DesktopPlatform> = {
-            let _ = (overlay_connected, event_tx);
+            let _ = (overlay_connected, trusted_overlay, event_tx);
             default_platform()
         };
         let env_dirs =

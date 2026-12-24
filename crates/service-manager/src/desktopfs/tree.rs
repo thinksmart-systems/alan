@@ -15,7 +15,7 @@ use super::policy::{AppAllowlist, normalize_app_key};
 use super::types::{
     DesktopActionReceipt, DesktopFsConfig, DesktopPoint, DesktopStatusSnapshot, DesktopYieldKind,
     DesktopYieldRequirement, MAX_ACT_BYTES, MAX_CTL_BYTES, OverlayState, TakeoverController,
-    TakeoverState,
+    TakeoverState, TrustedOverlayWindow,
 };
 
 /// Drop-safe RAII guard ensuring `active_actuations` and click-through `overlay.visible`
@@ -239,6 +239,7 @@ pub(super) struct FsState {
     pub(super) context_tainted: bool,
     pub(super) secure_input_active: bool,
     pub(super) overlay: OverlayState,
+    pub(super) trusted_overlay: Option<TrustedOverlayWindow>,
     pub(super) active_actuations: usize,
     pub(super) pending_yields: BTreeMap<String, DesktopYieldRequirement>,
     pub(super) pending_confirm_tokens: BTreeMap<String, BTreeMap<usize, String>>,
@@ -278,6 +279,7 @@ impl FsState {
                 cursor_target: None,
                 generation: 0,
             },
+            trusted_overlay: None,
             active_actuations: 0,
             pending_yields: BTreeMap::new(),
             pending_confirm_tokens: BTreeMap::new(),

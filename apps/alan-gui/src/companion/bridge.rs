@@ -59,7 +59,15 @@ pub enum CompanionBridgeCommand {
         tcc: BridgeTccPayload,
         overlay_connected: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
+        overlay_owner_pid: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         selection: Option<BridgeSelectionPayload>,
+    },
+    CompanionSetOverlayWindow {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        owner_pid: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        window_id: Option<u64>,
     },
     CompanionTouchActivity,
     CompanionAllowApp {

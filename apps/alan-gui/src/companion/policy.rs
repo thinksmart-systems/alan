@@ -1,6 +1,29 @@
 //! Pure validation, formatting, and prohibited-surface policy helpers for Primary-Mac
 //! Owner Companion mode (`ADR-0073` §2 & §3).
 
+use crate::platform_chrome::PlatformChrome;
+
+pub(super) fn now_unix_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+pub(super) fn now_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+
+pub(super) fn current_device_label() -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if PlatformChrome::current().macos_shortcuts {
+                "Primary Mac".to_string()
+            } else {
+                "Alan Desktop".to_string()
+            }
+        })
+}
+
 /// Format remaining idle lease seconds as compact tabular countdown (`MM:SS` or `HH:MM:SS`).
 pub fn format_countdown(secs: u64) -> String {
     let hours = secs / 3600;

@@ -24,6 +24,7 @@ use super::platform::{
     hardware_hid_idle_secs, install_system_revocation_monitor, is_secure_input_active,
     list_running_apps, open_tcc_settings, probe_tcc_status, read_selection_snapshot,
 };
+use super::policy::{current_device_label, now_rfc3339, now_unix_ms};
 use super::{
     CompanionOverlayState, CompanionRevocationReason, CompanionTier, CompanionTransport,
     TAKEOVER_SHORTCUT_SPEC, TccPaneKind,
@@ -35,6 +36,7 @@ pub(crate) enum CompanionInbound {
         event: CompanionBridgeEvent,
     },
     SystemRevocation(SystemRevocationEvent),
+    OverlayWindowChanged(Option<u64>),
 }
 
 enum ActiveBridge {
@@ -83,27 +85,6 @@ pub(crate) fn takeover_shortcut_display() -> String {
         })
 }
 
-fn now_unix_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
-}
-
-fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339()
-}
-
-fn current_device_label() -> String {
-    std::env::var("HOSTNAME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            if PlatformChrome::current().macos_shortcuts {
-                "Primary Mac".to_string()
-            } else {
-                "Alan Desktop".to_string()
-            }
-        })
-}
-
 impl Store {
     /// Initialize Companion TCC pre-flight, OS lock/sleep observer, global Takeover hotkey,
     /// inbound event pump, and 1-second idle-lease watchdog.
@@ -136,9 +117,13 @@ impl Store {
             c.screen_lock_guard_armed = lock_armed;
             c.merge_discovered_apps(apps);
         });
+        let overlay_tx = tx.clone();
         self.companion_runtime.with(|rt| {
             rt.inbound_tx = Some(tx);
             rt.lock_guard = Some(lock_guard);
+            rt.overlay.set_window_id_listener(Arc::new(move |wid| {
+                let _ = overlay_tx.send(CompanionInbound::OverlayWindowChanged(wid));
+            }));
         });
 
         let store = *self;
@@ -308,6 +293,8 @@ impl Store {
                 source_window_title: sel.source_window_title,
                 captured_at: now_rfc3339(),
             });
+        let overlay_connected =
+            cfg!(target_os = "macos") && tier == CompanionTier::Tier2Interactive;
         let cmd = CompanionBridgeCommand::CompanionActivate {
             tier: tier_wire.to_string(),
             idle_timeout_secs,
@@ -317,7 +304,8 @@ impl Store {
                 screen_recording: tcc.screen_recording.is_granted(),
                 accessibility: tcc.accessibility.is_granted(),
             },
-            overlay_connected: cfg!(target_os = "macos") && tier == CompanionTier::Tier2Interactive,
+            overlay_connected,
+            overlay_owner_pid: overlay_connected.then(std::process::id),
             selection: initial_selection,
         };
 
@@ -838,6 +826,16 @@ impl Store {
 
     fn handle_companion_inbound(&self, msg: CompanionInbound) {
         match msg {
+            CompanionInbound::OverlayWindowChanged(window_id) => {
+                if self.companion.with_untracked(|c| c.tier.is_active()) {
+                    self.send_active_companion_command(
+                        &CompanionBridgeCommand::CompanionSetOverlayWindow {
+                            owner_pid: window_id.map(|_| std::process::id()),
+                            window_id,
+                        },
+                    );
+                }
+            }
             CompanionInbound::SystemRevocation(ev) => {
                 let active = self
                     .companion

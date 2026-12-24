@@ -516,6 +516,20 @@ fn resolve_target_screen(
 struct MainThreadOverlaySlot {
     window: Option<Retained<NSWindow>>,
     view: Option<Retained<AlanCompanionOverlayView>>,
+    last_reported_window_id: Option<u64>,
+    on_window_id: Option<Arc<dyn Fn(Option<u64>) + Send + Sync>>,
+}
+
+impl MainThreadOverlaySlot {
+    fn report_window_id(&mut self, next: Option<u64>) {
+        if self.last_reported_window_id == next {
+            return;
+        }
+        self.last_reported_window_id = next;
+        if let Some(cb) = self.on_window_id.as_ref() {
+            cb(next);
+        }
+    }
 }
 
 // SAFETY: `MainThreadOverlaySlot` is mutated and dropped ONLY inside `run_on_main_thread`.
@@ -532,8 +546,22 @@ impl MacOsPresenceOverlay {
             slot: Arc::new(Mutex::new(MainThreadOverlaySlot {
                 window: None,
                 view: None,
+                last_reported_window_id: None,
+                on_window_id: None,
             })),
         }
+    }
+
+    pub(super) fn set_window_id_listener(
+        &mut self,
+        listener: Arc<dyn Fn(Option<u64>) + Send + Sync>,
+    ) {
+        let slot = Arc::clone(&self.slot);
+        run_on_main_thread(move |_mtm| {
+            if let Ok(mut guard) = slot.lock() {
+                guard.on_window_id = Some(listener);
+            }
+        });
     }
 
     pub(super) fn sync(&mut self, spec: &OverlayRenderSpec) {
@@ -547,6 +575,7 @@ impl MacOsPresenceOverlay {
                 if let Some(window) = guard.window.as_ref() {
                     window.orderOut(None);
                 }
+                guard.report_window_id(None);
                 return;
             }
             let Some((frame, primary_screen_height, target_screen)) =
@@ -566,6 +595,7 @@ impl MacOsPresenceOverlay {
                         false,
                     )
                 };
+                window.setTitle(&NSString::from_str(super::COMPANION_OVERLAY_WINDOW_TITLE));
                 window.setOpaque(false);
                 window.setBackgroundColor(Some(&NSColor::clearColor()));
                 window.setHasShadow(false);
@@ -594,6 +624,7 @@ impl MacOsPresenceOverlay {
                 guard.window = Some(window);
                 guard.view = Some(overlay_view);
             }
+            let mut active_wid = None;
             if let Some(window) = guard.window.as_ref() {
                 window.setFrame_display(frame, false);
                 window.setIgnoresMouseEvents(true);
@@ -602,7 +633,11 @@ impl MacOsPresenceOverlay {
                     view.update_state(spec, primary_screen_height, target_screen);
                 }
                 window.orderFrontRegardless();
+                active_wid = u64::try_from(window.windowNumber())
+                    .ok()
+                    .filter(|&id| id > 0);
             }
+            guard.report_window_id(active_wid);
         });
     }
 
@@ -615,6 +650,7 @@ impl MacOsPresenceOverlay {
                     window.close();
                 }
                 guard.view = None;
+                guard.report_window_id(None);
             }
         });
     }
