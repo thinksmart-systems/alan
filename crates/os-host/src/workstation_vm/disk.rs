@@ -567,14 +567,19 @@ fn ficlone_dir_recursive(src: &Path, dst: &Path) -> std::result::Result<(), Ficl
             let target = fs::read_link(&src_path).map_err(|e| FicloneError::Other(e.into()))?;
             std::os::unix::fs::symlink(target, &dst_path)
                 .map_err(|e| FicloneError::Other(e.into()))?;
+            preserve_symlink_times(&dst_path, &meta).map_err(|e| FicloneError::Other(e.into()))?;
         } else if meta.is_dir() {
             ficlone_dir_recursive(&src_path, &dst_path)?;
         } else if meta.is_file() {
             let src_file = File::open(&src_path).map_err(|e| FicloneError::Other(e.into()))?;
+            let src_file_meta = src_file
+                .metadata()
+                .map_err(|e| FicloneError::Other(e.into()))?;
             let dst_file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .mode(meta.mode() & 0o7777)
+                .mode(src_file_meta.mode() & 0o7777)
+                .custom_flags(libc::O_NOFOLLOW)
                 .open(&dst_path)
                 .map_err(|e| FicloneError::Other(e.into()))?;
             // SAFETY: valid file descriptors passed to Linux FICLONE ioctl.
@@ -594,17 +599,20 @@ fn ficlone_dir_recursive(src: &Path, dst: &Path) -> std::result::Result<(), Ficl
                     _ => Err(FicloneError::Other(err.into())),
                 };
             }
+            preserve_file_times(&dst_file, &src_file_meta)
+                .map_err(|e| FicloneError::Other(e.into()))?;
             dst_file
                 .sync_all()
                 .map_err(|e| FicloneError::Other(e.into()))?;
         }
     }
+    preserve_path_times(dst, &src_meta).map_err(|e| FicloneError::Other(e.into()))?;
     fs::set_permissions(dst, fs::Permissions::from_mode(src_meta.mode() & 0o7777))
         .map_err(|e| FicloneError::Other(e.into()))?;
     Ok(())
 }
 
-fn copy_dir_sparse_preserving(src: &Path, dst: &Path) -> Result<()> {
+pub(crate) fn copy_dir_sparse_preserving(src: &Path, dst: &Path) -> Result<()> {
     let src_meta = fs::symlink_metadata(src)?;
     fs::create_dir(dst)?;
     for entry in fs::read_dir(src)? {
@@ -615,12 +623,14 @@ fn copy_dir_sparse_preserving(src: &Path, dst: &Path) -> Result<()> {
         if meta.file_type().is_symlink() {
             let target = fs::read_link(&src_path)?;
             std::os::unix::fs::symlink(target, &dst_path)?;
+            preserve_symlink_times(&dst_path, &meta)?;
         } else if meta.is_dir() {
             copy_dir_sparse_preserving(&src_path, &dst_path)?;
         } else if meta.is_file() {
             copy_sparse_file(&src_path, &dst_path, meta.mode() & 0o7777)?;
         }
     }
+    preserve_path_times(dst, &src_meta)?;
     fs::set_permissions(dst, fs::Permissions::from_mode(src_meta.mode() & 0o7777))?;
     Ok(())
 }
@@ -636,39 +646,103 @@ pub(crate) fn copy_sparse_file(src: &Path, dst: &Path, mode: u32) -> Result<()> 
         .custom_flags(libc::O_NOFOLLOW)
         .open(dst)?;
 
-    if meta.blocks() == 0 {
-        writer.set_len(total_len)?;
-        writer.sync_all()?;
-        return Ok(());
+    let copied = if meta.blocks() == 0 {
+        true
+    } else {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            try_copy_sparse_extents(&mut reader, &mut writer, total_len)?
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            false
+        }
+    };
+
+    if !copied {
+        reader.seek(SeekFrom::Start(0))?;
+        let mut buf = vec![0u8; SPARSE_COPY_CHUNK_BYTES];
+        let mut offset = 0u64;
+        loop {
+            let read = reader.read(&mut buf)?;
+            if read == 0 {
+                break;
+            }
+            let slice = &buf[..read];
+            if slice.iter().all(|&b| b == 0) {
+                offset = offset.saturating_add(read as u64);
+                writer.seek(SeekFrom::Start(offset))?;
+            } else {
+                writer.write_all(slice)?;
+                offset = offset.saturating_add(read as u64);
+            }
+        }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if try_copy_sparse_extents(&mut reader, &mut writer, total_len)? {
-        writer.set_len(total_len)?;
-        writer.sync_all()?;
-        return Ok(());
-    }
-
-    reader.seek(SeekFrom::Start(0))?;
-    let mut buf = vec![0u8; SPARSE_COPY_CHUNK_BYTES];
-    let mut offset = 0u64;
-    loop {
-        let read = reader.read(&mut buf)?;
-        if read == 0 {
-            break;
-        }
-        let slice = &buf[..read];
-        if slice.iter().all(|&b| b == 0) {
-            offset = offset.saturating_add(read as u64);
-            writer.seek(SeekFrom::Start(offset))?;
-        } else {
-            writer.write_all(slice)?;
-            offset = offset.saturating_add(read as u64);
-        }
-    }
     writer.set_len(total_len)?;
+    preserve_file_times(&writer, &meta)?;
     writer.sync_all()?;
     Ok(())
+}
+
+fn preserve_file_times(dst: &File, src_meta: &fs::Metadata) -> std::io::Result<()> {
+    let mut times = fs::FileTimes::new();
+    let mut has_times = false;
+    if let Ok(accessed) = src_meta.accessed() {
+        times = times.set_accessed(accessed);
+        has_times = true;
+    }
+    if let Ok(modified) = src_meta.modified() {
+        times = times.set_modified(modified);
+        has_times = true;
+    }
+    if has_times {
+        dst.set_times(times)?;
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::useless_conversion,
+    reason = "libc::time_t and libc::c_long integer width varies across Unix targets"
+)]
+fn preserve_path_times(path: &Path, src_meta: &fs::Metadata) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+    let times = [
+        libc::timespec {
+            tv_sec: src_meta.atime().try_into().unwrap_or(0),
+            tv_nsec: src_meta.atime_nsec().try_into().unwrap_or(0),
+        },
+        libc::timespec {
+            tv_sec: src_meta.mtime().try_into().unwrap_or(0),
+            tv_nsec: src_meta.mtime_nsec().try_into().unwrap_or(0),
+        },
+    ];
+    // SAFETY: `c_path` is a valid NUL-terminated path and `times` is a valid 2-element timespec array.
+    let rc = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn preserve_symlink_times(path: &Path, src_meta: &fs::Metadata) -> std::io::Result<()> {
+    match preserve_path_times(path, src_meta) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -804,4 +878,113 @@ pub(crate) fn now_ms() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn set_mtime(path: &Path, secs: u64) -> SystemTime {
+        let t = UNIX_EPOCH + Duration::from_secs(secs);
+        OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+        t
+    }
+
+    fn mtime(path: &Path) -> SystemTime {
+        fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    #[test]
+    fn sparse_copy_and_snapshot_rollback_preserve_modification_times() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let src_dir = dir.path().join("src");
+        let nested_dir = src_dir.join("build");
+        fs::create_dir_all(&nested_dir).unwrap();
+
+        // 1. Zero-block sparse file (`blocks() == 0` early-return path).
+        let zero_src = src_dir.join("zero.img");
+        File::create(&zero_src)
+            .unwrap()
+            .set_len(2 * 1024 * 1024)
+            .unwrap();
+        let zero_mtime = set_mtime(&zero_src, 1_700_000_050);
+        assert_eq!(fs::metadata(&zero_src).unwrap().blocks(), 0);
+
+        // 2. Populated sparse file with a leading hole (`try_copy_sparse_extents` path).
+        let extent_src = src_dir.join("extents.img");
+        {
+            let mut f = File::create(&extent_src).unwrap();
+            f.seek(SeekFrom::Start(512 * 1024)).unwrap();
+            f.write_all(b"extent-payload").unwrap();
+            f.set_len(2 * 1024 * 1024).unwrap();
+        }
+        let extent_mtime = set_mtime(&extent_src, 1_700_000_075);
+
+        // 3. Source file older than build artifact + read-only file + backdated dir + dangling symlink.
+        let source_path = src_dir.join("lib.rs");
+        fs::write(&source_path, b"pub fn v1() {}\n").unwrap();
+        let source_mtime = set_mtime(&source_path, 1_700_000_100);
+
+        let artifact_path = nested_dir.join("lib.o");
+        fs::write(&artifact_path, b"compiled-v1").unwrap();
+        let artifact_mtime = set_mtime(&artifact_path, 1_700_000_200);
+
+        let readonly_path = src_dir.join("readonly.txt");
+        fs::write(&readonly_path, b"immutable").unwrap();
+        let readonly_mtime = set_mtime(&readonly_path, 1_700_000_120);
+        preserve_path_times(&nested_dir, &fs::metadata(&readonly_path).unwrap()).unwrap();
+        fs::set_permissions(&readonly_path, fs::Permissions::from_mode(0o444)).unwrap();
+        std::os::unix::fs::symlink(
+            "/usr/bin/nonexistent-guest-tool",
+            src_dir.join("guest-link"),
+        )
+        .unwrap();
+
+        let dst_dir = dir.path().join("dst");
+        copy_dir_sparse_preserving(&src_dir, &dst_dir).unwrap();
+
+        let zero_dst = fs::metadata(dst_dir.join("zero.img")).unwrap();
+        assert_eq!(zero_dst.len(), 2 * 1024 * 1024);
+        assert_eq!(zero_dst.blocks(), 0);
+        assert_eq!(zero_dst.modified().unwrap(), zero_mtime);
+
+        let extent_dst = fs::metadata(dst_dir.join("extents.img")).unwrap();
+        assert_eq!(extent_dst.len(), 2 * 1024 * 1024);
+        assert_eq!(extent_dst.modified().unwrap(), extent_mtime);
+
+        assert_eq!(mtime(&dst_dir.join("lib.rs")), source_mtime);
+        assert_eq!(mtime(&dst_dir.join("build/lib.o")), artifact_mtime);
+        assert!(mtime(&dst_dir.join("build/lib.o")) > mtime(&dst_dir.join("lib.rs")));
+        assert_eq!(mtime(&dst_dir.join("readonly.txt")), readonly_mtime);
+        assert_eq!(mtime(&dst_dir.join("build")), readonly_mtime);
+        assert_eq!(
+            fs::read_link(dst_dir.join("guest-link")).unwrap(),
+            Path::new("/usr/bin/nonexistent-guest-tool")
+        );
+
+        // 4. Full snapshot + destructive rewrite + rollback preserves mtime ordering end-to-end.
+        let layout = WorkstationDiskLayout::from_root(dir.path().join("ws-mtime"));
+        layout.ensure_provisioned(MIN_DISK_SIZE_BYTES).unwrap();
+        let ws_src = layout.personal_dir.join("main.rs");
+        let ws_art = layout.personal_dir.join("main.o");
+        fs::write(&ws_src, b"fn main() {}").unwrap();
+        fs::write(&ws_art, b"obj-v1").unwrap();
+        let ws_src_mtime = set_mtime(&ws_src, 1_700_000_100);
+        let ws_art_mtime = set_mtime(&ws_art, 1_700_000_250);
+
+        layout.create_snapshot("snap-mtime", None).unwrap();
+        fs::write(&ws_src, b"fn main() { panic!() }").unwrap();
+        layout.rollback_to_snapshot("snap-mtime").unwrap();
+
+        assert_eq!(mtime(&ws_src), ws_src_mtime);
+        assert_eq!(mtime(&ws_art), ws_art_mtime);
+        assert!(mtime(&ws_art) > mtime(&ws_src));
+    }
 }
