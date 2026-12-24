@@ -720,6 +720,21 @@ pub fn workstream_detail_bottom_dock(
             .border_color(ThemePalette::BORDER_HAIRLINE)
             .child(header_row);
 
+        if let Some(detail) = card
+            .detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty() && *d != card.title.trim())
+        {
+            card_box = card_box.child(
+                text(detail.to_string())
+                    .text_size(px(13.5))
+                    .line_height(LineHeight::Multiple(1.38))
+                    .number_of_lines(3)
+                    .text_color(ThemePalette::TEXT_SECONDARY),
+            );
+        }
+
         let quick_answers = card.quick_answers();
         if !quick_answers.is_empty() {
             let mut actions = hstack().w_full().gap(px(HIG_CONTROL_GAP_PT));

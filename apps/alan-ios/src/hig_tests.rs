@@ -184,26 +184,16 @@ fn yields_prioritize_biometric_approvals_and_home_groups_needs_you_active_quiet(
 }
 
 #[test]
-fn output_delta_groups_tool_steps_separately_from_assistant_prose() {
+fn output_delta_preserves_partial_lines_whitespace_and_prose_order() {
     let mut tape = Vec::new();
-    append_output_delta_to_tape(
-        &mut tape,
-        "read apps/alan-ios/Cargo.lock\ncargo test --offline --locked\nFound the root cause and fixed rustls.",
-        1,
-    );
-    assert_eq!(tape.len(), 2);
+    append_output_delta_to_tape(&mut tape, "Hello ");
+    append_output_delta_to_tape(&mut tape, "world\n  indented\nRead the docs\n• item");
+    assert_eq!(tape.len(), 1);
     match &tape[0] {
-        TapeEntry::Steps { label, items, .. } => {
-            assert_eq!(label, "2 steps");
-            assert_eq!(items.len(), 2);
-        }
-        other => panic!("expected TapeEntry::Steps, got {other:?}"),
-    }
-    match &tape[1] {
         TapeEntry::Assistant { text } => {
-            assert_eq!(text, "Found the root cause and fixed rustls.");
+            assert_eq!(text, "Hello world\n  indented\nRead the docs\n• item");
         }
-        other => panic!("expected TapeEntry::Assistant, got {other:?}"),
+        other => panic!("expected coalesced TapeEntry::Assistant, got {other:?}"),
     }
 }
 

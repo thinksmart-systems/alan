@@ -534,6 +534,20 @@ pub fn diff_evidence_sheet(
             move || close_btn(),
         ));
 
+    if let Some(detail) = card
+        .detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && *d != card.title.trim())
+    {
+        body = body.child(
+            text(detail.to_string())
+                .text_size(px(14.5))
+                .line_height(LineHeight::Multiple(1.42))
+                .text_color(ThemePalette::TEXT_SECONDARY),
+        );
+    }
+
     if let Some(reason) = &card.reason {
         body = body.child(
             hstack()

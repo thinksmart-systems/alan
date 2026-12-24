@@ -353,63 +353,19 @@ pub enum TapeEntry {
     Assistant { text: String },
 }
 
-/// Parse an incremental `io/output` text chunk into editorial [`TapeEntry`] items,
-/// grouping tool/command trace lines into a single collapsible [`TapeEntry::Steps`]
-/// and keeping natural-language prose as [`TapeEntry::Assistant`].
-pub fn append_output_delta_to_tape(tape: &mut Vec<TapeEntry>, delta: &str, seq_hint: usize) {
-    let mut step_lines: Vec<String> = Vec::new();
-    let mut prose_lines: Vec<String> = Vec::new();
-
-    for raw_line in delta.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if is_tool_trace_line(trimmed) {
-            step_lines.push(trimmed.to_string());
-        } else {
-            prose_lines.push(trimmed.to_string());
-        }
+/// Append an incremental `io/output` text chunk to the Workstream's editorial [`TapeEntry`]
+/// stream, coalescing contiguous chunks into the trailing [`TapeEntry::Assistant`] entry so
+/// partial lines, indentation, and ordering are preserved across transport read boundaries.
+pub fn append_output_delta_to_tape(tape: &mut Vec<TapeEntry>, delta: &str) {
+    if delta.is_empty() {
+        return;
     }
-
-    if !step_lines.is_empty() {
-        let count = step_lines.len();
-        let noun = if count == 1 { "step" } else { "steps" };
-        let label = format!("{count} {noun}");
-        match tape.last_mut() {
-            Some(TapeEntry::Steps {
-                label: existing_label,
-                items,
-                ..
-            }) => {
-                items.extend(step_lines);
-                let total = items.len();
-                let total_noun = if total == 1 { "step" } else { "steps" };
-                *existing_label = format!("{total} {total_noun}");
-            }
-            _ => {
-                tape.push(TapeEntry::Steps {
-                    id: format!("steps-{seq_hint}-{}", tape.len()),
-                    label,
-                    items: step_lines,
-                });
-            }
-        }
+    match tape.last_mut() {
+        Some(TapeEntry::Assistant { text }) => text.push_str(delta),
+        _ => tape.push(TapeEntry::Assistant {
+            text: delta.to_string(),
+        }),
     }
-
-    if !prose_lines.is_empty() {
-        let joined = prose_lines.join("\n");
-        tape.push(TapeEntry::Assistant { text: joined });
-    }
-}
-
-fn is_tool_trace_line(line: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "$ ", "> ", "[tool]", "tool:", "read ", "edit ", "write ", "cargo ", "git ", "rg ",
-        "running ", "• ",
-    ];
-    let lower = line.to_ascii_lowercase();
-    PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
 }
 
 /// Complete disposable read-only snapshot projected from the remote `aP` namespace.

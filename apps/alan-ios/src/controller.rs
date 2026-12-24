@@ -374,10 +374,9 @@ impl AlanIosController {
                 .map(|target| target.agent_path.clone());
         }
         for ws in &snap.workstreams {
-            if !ws.new_output_delta.trim().is_empty() {
-                self.tape_seq += 1;
+            if !ws.new_output_delta.is_empty() {
                 let entry = self.tape_by_agent.entry(ws.agent_path.clone()).or_default();
-                append_output_delta_to_tape(entry, &ws.new_output_delta, self.tape_seq);
+                append_output_delta_to_tape(entry, &ws.new_output_delta);
             }
         }
         self.snapshot = snap;
