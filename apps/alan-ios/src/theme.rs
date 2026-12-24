@@ -139,40 +139,147 @@ pub fn core_adaptive_tokens() -> [(&'static str, AdaptiveColor); 13] {
     ]
 }
 
-/// Inline monochrome SVG icons (`currentColor`) sized cleanly for iOS buttons & pills.
+/// Crisp 24×24 vector monochrome icons rendered via native `nsh` `CanvasView` + CoreGraphics
+/// paths using `SvgPaint::CurrentColor` so every glyph adapts dynamically to Light & Dark mode.
 pub mod icons {
+    use nsh_core::SvgPaint;
+    use nsh_core::canvas::{LineCap, LineJoin};
     use nsh_core::prelude::*;
 
-    pub const GEAR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>"##;
+    /// Vector icon specification on a 24×24 coordinate grid.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct IconSpec {
+        /// SVG path data (`d` attribute) on a `0 0 24 24` coordinate box.
+        pub path: &'static str,
+        /// Stroke width in 24×24 grid units (ignored when `filled` is `true`).
+        pub stroke_width: f32,
+        /// Whether to fill the path (`true`) or stroke it with round caps/joins (`false`).
+        pub filled: bool,
+    }
 
-    pub const CHEVRON_LEFT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>"##;
+    pub const GEAR: IconSpec = IconSpec {
+        path: "M15 12a3 3 0 1 1-6 0a3 3 0 0 1 6 0zM19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33a1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z",
+        stroke_width: 1.9,
+        filled: false,
+    };
 
-    pub const CHEVRON_RIGHT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>"##;
+    pub const CHEVRON_LEFT: IconSpec = IconSpec {
+        path: "M15 18L9 12L15 6",
+        stroke_width: 2.3,
+        filled: false,
+    };
 
-    pub const CHEVRON_DOWN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>"##;
+    pub const CHEVRON_RIGHT: IconSpec = IconSpec {
+        path: "M9 18L15 12L9 6",
+        stroke_width: 2.3,
+        filled: false,
+    };
 
-    pub const LAPTOP: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><line x1="2" y1="20" x2="22" y2="20"/></svg>"##;
+    pub const CHEVRON_DOWN: IconSpec = IconSpec {
+        path: "M6 9L12 15L18 9",
+        stroke_width: 2.2,
+        filled: false,
+    };
 
-    pub const FILTER: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="7" y1="12" x2="17" y2="12"/><line x1="10" y1="18" x2="14" y2="18"/></svg>"##;
+    pub const LAPTOP: IconSpec = IconSpec {
+        path: "M5 4H19a2 2 0 0 1 2 2V14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM2 20H22",
+        stroke_width: 1.9,
+        filled: false,
+    };
 
-    pub const FOLDER: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>"##;
+    pub const FILTER: IconSpec = IconSpec {
+        path: "M4 6H20M7 12H17M10 18H14",
+        stroke_width: 1.9,
+        filled: false,
+    };
 
-    pub const PLUS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>"##;
+    pub const FOLDER: IconSpec = IconSpec {
+        path: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z",
+        stroke_width: 1.9,
+        filled: false,
+    };
 
-    pub const ELLIPSIS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.9"/><circle cx="12" cy="12" r="1.9"/><circle cx="19" cy="12" r="1.9"/></svg>"##;
+    pub const PLUS: IconSpec = IconSpec {
+        path: "M12 5V19M5 12H19",
+        stroke_width: 2.2,
+        filled: false,
+    };
 
-    pub const CLOSE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>"##;
+    pub const ELLIPSIS: IconSpec = IconSpec {
+        path: "M6.9 12a1.9 1.9 0 1 1-3.8 0a1.9 1.9 0 0 1 3.8 0zM13.9 12a1.9 1.9 0 1 1-3.8 0a1.9 1.9 0 0 1 3.8 0zM20.9 12a1.9 1.9 0 1 1-3.8 0a1.9 1.9 0 0 1 3.8 0z",
+        stroke_width: 0.0,
+        filled: true,
+    };
 
-    pub const FACE_ID: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8V6a2 2 0 0 1 2-2h2"/><path d="M16 4h2a2 2 0 0 1 2 2v2"/><path d="M4 16v2a2 2 0 0 0 2 2h2"/><path d="M16 20h2a2 2 0 0 0 2-2v-2"/><path d="M9 10v1"/><path d="M15 10v1"/><path d="M12 10v3h-1"/><path d="M9.5 15.5c.8.8 1.6 1.2 2.5 1.2s1.7-.4 2.5-1.2"/></svg>"##;
+    pub const CLOSE: IconSpec = IconSpec {
+        path: "M18 6L6 18M6 6L18 18",
+        stroke_width: 2.2,
+        filled: false,
+    };
 
-    pub const MIC: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>"##;
+    pub const FACE_ID: IconSpec = IconSpec {
+        path: "M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M4 16v2a2 2 0 0 0 2 2h2M16 20h2a2 2 0 0 0 2-2v-2M9 10v1M15 10v1M12 10v3h-1M9.5 15.5c.8.8 1.6 1.2 2.5 1.2s1.7-.4 2.5-1.2",
+        stroke_width: 2.0,
+        filled: false,
+    };
 
-    pub const ARROW_UP: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>"##;
+    pub const MIC: IconSpec = IconSpec {
+        path: "M12 2a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V5a3 3 0 0 1 3-3zM5 10v2a7 7 0 0 0 14 0v-2M12 19v3",
+        stroke_width: 2.0,
+        filled: false,
+    };
 
-    pub const QR_CODE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3z"/><path d="M20 14v3h-3"/><path d="M14 20h6"/></svg>"##;
+    pub const ARROW_UP: IconSpec = IconSpec {
+        path: "M12 19V5M5 12L12 5L19 12",
+        stroke_width: 2.4,
+        filled: false,
+    };
 
-    /// Render an inline SVG icon at `size_pt × size_pt` tinted with `color`.
-    pub fn symbol_svg(markup: &'static str, size_pt: f32, color: AdaptiveColor) -> Svg {
-        svg(markup).w(px(size_pt)).h(px(size_pt)).text_color(color)
+    pub const QR_CODE: IconSpec = IconSpec {
+        path: "M4 3h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM15 3h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM4 14h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1zM14 14h3v3h-3zM20 14v3h-3M14 20h6",
+        stroke_width: 2.0,
+        filled: false,
+    };
+
+    /// All icons defined in the app, exposed for SVG path parser validation tests.
+    pub const ALL: [(&str, IconSpec); 14] = [
+        ("gear", GEAR),
+        ("chevron_left", CHEVRON_LEFT),
+        ("chevron_right", CHEVRON_RIGHT),
+        ("chevron_down", CHEVRON_DOWN),
+        ("laptop", LAPTOP),
+        ("filter", FILTER),
+        ("folder", FOLDER),
+        ("plus", PLUS),
+        ("ellipsis", ELLIPSIS),
+        ("close", CLOSE),
+        ("face_id", FACE_ID),
+        ("mic", MIC),
+        ("arrow_up", ARROW_UP),
+        ("qr_code", QR_CODE),
+    ];
+
+    /// Render a crisp vector icon at `size_pt × size_pt` tinted with `color` via CoreGraphics canvas.
+    pub fn symbol_svg(icon: IconSpec, size_pt: f32, color: AdaptiveColor) -> CanvasView {
+        let scale = size_pt / 24.0;
+        canvas(move || {
+            let painter = Painter::new().scale(scale, scale);
+            if icon.filled {
+                painter
+                    .fill_style_from_view(SvgPaint::CurrentColor)
+                    .fill_svg(icon.path)
+            } else {
+                painter
+                    .stroke_style_from_view(SvgPaint::CurrentColor)
+                    .line_width(icon.stroke_width)
+                    .line_cap(LineCap::Round)
+                    .line_join(LineJoin::Round)
+                    .stroke_svg(icon.path)
+            }
+        })
+        .w(px(size_pt))
+        .h(px(size_pt))
+        .flex_shrink_0()
+        .text_color(color)
     }
 }
