@@ -99,6 +99,20 @@ fn build_harness() -> ContractHarness {
         InProcessTransport::new(crate::runtime::test_host_mount::TestHostMountFs::new()),
         Access::ReadWrite,
     );
+    let grant_record = serde_json::to_vec(&json!({
+        "grant_id": "proj-grant",
+        "active": true,
+        "access": "read_write",
+        "namespace_path": "/mnt/project",
+    }))
+    .expect("serialize proj-grant record");
+    let grant_fs =
+        alan_ap::reference::MemFs::with_read_only_files([("record".to_string(), grant_record)]);
+    ns.mount(
+        "/mnt/host-mount/grants/proj-grant",
+        InProcessTransport::new(Arc::new(grant_fs)),
+        Access::ReadOnly,
+    );
     let root = InProcessTransport::new(Arc::new(MountFs::new(ns)));
 
     let registry = ToolRegistry::new();
