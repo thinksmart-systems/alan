@@ -149,7 +149,7 @@ impl WorkstationDiskLayout {
         if !self.disk_dir.exists() {
             let staged = self.staging_dir.join(format!("init-{}", Uuid::new_v4()));
             if let Err(err) = initialize_fresh_disk_tree(&staged, disk_size_bytes) {
-                let _ = fs::remove_dir_all(&staged);
+                let _ = remove_dir_all_writable(&staged);
                 return Err(err);
             }
             fs::rename(&staged, &self.disk_dir).with_context(|| {
@@ -223,7 +223,7 @@ impl WorkstationDiskLayout {
         let backing = match clone_disk_volume(&self.disk_dir, &staged_disk) {
             Ok(backing) => backing,
             Err(err) => {
-                let _ = fs::remove_dir_all(&stage_dir);
+                let _ = remove_dir_all_writable(&stage_dir);
                 return Err(err);
             }
         };
@@ -244,7 +244,7 @@ impl WorkstationDiskLayout {
             &record,
             "workstation snapshot metadata",
         ) {
-            let _ = fs::remove_dir_all(&stage_dir);
+            let _ = remove_dir_all_writable(&stage_dir);
             return Err(err);
         }
         fs::rename(&stage_dir, &final_dir).with_context(|| {
@@ -277,7 +277,7 @@ impl WorkstationDiskLayout {
 
         let staged_restore = self.staging_dir.join(format!("restore-{}", Uuid::new_v4()));
         if let Err(err) = clone_disk_volume(&snap_disk, &staged_restore) {
-            let _ = fs::remove_dir_all(&staged_restore);
+            let _ = remove_dir_all_writable(&staged_restore);
             return Err(err);
         }
 
@@ -295,14 +295,14 @@ impl WorkstationDiskLayout {
 
         let staged_fresh = self.staging_dir.join(format!("reset-{}", Uuid::new_v4()));
         if let Err(err) = initialize_fresh_disk_tree(&staged_fresh, disk_size_bytes) {
-            let _ = fs::remove_dir_all(&staged_fresh);
+            let _ = remove_dir_all_writable(&staged_fresh);
             return Err(err);
         }
         swap_disk_directory(&self.disk_dir, &staged_fresh, &self.staging_dir)?;
 
         if purge_snapshots && self.snapshots_dir.exists() {
             ensure_not_symlink(&self.snapshots_dir)?;
-            fs::remove_dir_all(&self.snapshots_dir).with_context(|| {
+            remove_dir_all_writable(&self.snapshots_dir).with_context(|| {
                 format!(
                     "purge workstation snapshots {}",
                     self.snapshots_dir.display()
@@ -472,14 +472,49 @@ fn swap_disk_directory(active_disk: &Path, staged_new: &Path, staging_dir: &Path
             .with_context(|| format!("stage previous disk {}", active_disk.display()))?;
         if let Err(err) = fs::rename(staged_new, active_disk) {
             let _ = fs::rename(&backup, active_disk);
-            let _ = fs::remove_dir_all(staged_new);
+            let _ = remove_dir_all_writable(staged_new);
             return Err(err)
                 .with_context(|| format!("activate restored disk at {}", active_disk.display()));
         }
-        let _ = fs::remove_dir_all(&backup);
+        remove_dir_all_writable(&backup).with_context(|| {
+            format!(
+                "remove retired workstation disk backup {}",
+                backup.display()
+            )
+        })?;
     } else {
         fs::rename(staged_new, active_disk)
             .with_context(|| format!("activate disk at {}", active_disk.display()))?;
+    }
+    Ok(())
+}
+
+fn remove_dir_all_writable(path: &Path) -> std::io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            make_dirs_owner_writable(path)?;
+            fs::remove_dir_all(path)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn make_dirs_owner_writable(dir: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Ok(());
+    }
+    let mode = meta.mode() & 0o7777;
+    if mode & 0o700 != 0o700 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700))?;
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            make_dirs_owner_writable(&entry.path())?;
+        }
     }
     Ok(())
 }
@@ -524,11 +559,11 @@ fn try_apfs_clonefile(src: &Path, dst: &Path) -> Result<bool> {
     match clone_dir_tree(src, dst, &mut hard_links, &apfs_clone_single_file) {
         Ok(()) => Ok(true),
         Err(CloneTreeError::Unsupported) => {
-            let _ = fs::remove_dir_all(dst);
+            let _ = remove_dir_all_writable(dst);
             Ok(false)
         }
         Err(CloneTreeError::Other(err)) => {
-            let _ = fs::remove_dir_all(dst);
+            let _ = remove_dir_all_writable(dst);
             Err(err)
         }
     }
@@ -573,11 +608,11 @@ fn try_linux_ficlone_dir(src: &Path, dst: &Path) -> Result<bool> {
     match clone_dir_tree(src, dst, &mut hard_links, &linux_ficlone_single_file) {
         Ok(()) => Ok(true),
         Err(CloneTreeError::Unsupported) => {
-            let _ = fs::remove_dir_all(dst);
+            let _ = remove_dir_all_writable(dst);
             Ok(false)
         }
         Err(CloneTreeError::Other(err)) => {
-            let _ = fs::remove_dir_all(dst);
+            let _ = remove_dir_all_writable(dst);
             Err(err)
         }
     }
@@ -668,26 +703,18 @@ where
                 .map_err(|e| CloneTreeError::Other(e.into()))?;
         } else if file_type.is_dir() {
             clone_dir_tree(&src_path, &dst_path, hard_links, clone_file)?;
-        } else if file_type.is_file() {
+        } else if file_type.is_file() || file_type.is_fifo() {
             let key = (meta.dev(), meta.ino());
             if meta.nlink() > 1
                 && let Some(existing) = hard_links.get(&key)
             {
                 fs::hard_link(existing, &dst_path).map_err(|e| CloneTreeError::Other(e.into()))?;
             } else {
-                clone_file(&src_path, &dst_path, &meta)?;
-                if meta.nlink() > 1 {
-                    hard_links.insert(key, dst_path);
+                if file_type.is_fifo() {
+                    clone_fifo(&dst_path, &meta).map_err(CloneTreeError::Other)?;
+                } else {
+                    clone_file(&src_path, &dst_path, &meta)?;
                 }
-            }
-        } else if file_type.is_fifo() {
-            let key = (meta.dev(), meta.ino());
-            if meta.nlink() > 1
-                && let Some(existing) = hard_links.get(&key)
-            {
-                fs::hard_link(existing, &dst_path).map_err(|e| CloneTreeError::Other(e.into()))?;
-            } else {
-                clone_fifo(&dst_path, &meta).map_err(CloneTreeError::Other)?;
                 if meta.nlink() > 1 {
                     hard_links.insert(key, dst_path);
                 }

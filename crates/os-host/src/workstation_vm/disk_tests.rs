@@ -243,6 +243,48 @@ fn snapshot_clone_preserves_named_pipes_and_rejects_unsupported_sockets() {
     );
 }
 
+#[test]
+fn rollback_and_reset_clean_up_retired_trees_with_read_only_directories() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let layout = WorkstationDiskLayout::from_root(dir.path().join("ws-readonly-dir"));
+    layout.ensure_provisioned(MIN_DISK_SIZE_BYTES).unwrap();
+
+    // Populate a Go-module-style read-only (`0o555`) directory containing a `0o444` file.
+    let ro_dir = layout.personal_dir.join("pkg/mod/v1");
+    let ro_file = ro_dir.join("lib.go");
+    fs::create_dir_all(&ro_dir).unwrap();
+    fs::write(&ro_file, b"package v1\n").unwrap();
+    fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    layout.create_snapshot("snap-ro", None).unwrap();
+
+    // Add a second read-only (`0o555`) directory after snapshot so rollback must retire it.
+    let retired_ro_dir = layout.personal_dir.join("pkg/mod/v2");
+    let retired_ro_file = retired_ro_dir.join("v2.go");
+    fs::create_dir_all(&retired_ro_dir).unwrap();
+    fs::write(&retired_ro_file, b"package v2\n").unwrap();
+    fs::set_permissions(&retired_ro_file, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(&retired_ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    // Rollback MUST restore `v1` AND remove the retired `staging/old-*` tree completely.
+    layout.rollback_to_snapshot("snap-ro").unwrap();
+    assert!(!retired_ro_dir.exists());
+    assert_eq!(fs::read(&ro_file).unwrap(), b"package v1\n");
+    assert_eq!(mode_bits(&ro_dir), 0o555);
+    assert_eq!(
+        fs::read_dir(&layout.staging_dir).unwrap().count(),
+        0,
+        "rollback must not leave orphaned staging/old-* directories behind"
+    );
+
+    // Reset with `purge_snapshots = true` MUST also clean up both active and snapshot `0o555` dirs.
+    layout.reset_disk(MIN_DISK_SIZE_BYTES, true).unwrap();
+    assert!(!ro_dir.exists());
+    assert_eq!(fs::read_dir(&layout.staging_dir).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&layout.snapshots_dir).unwrap().count(), 0);
+}
+
 #[tokio::test]
 async fn workstation_mount_adapter_exempts_personal_root_under_system_store_while_denying_siblings()
 {
