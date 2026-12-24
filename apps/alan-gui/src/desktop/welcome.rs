@@ -274,7 +274,10 @@ fn account_row(label: String, detail: &'static str, action: impl Fn() + 'static)
                     )
                     .child(small(detail).truncate()),
             )
-            .child(accent_glyph("M4 12h16m-7-7 7 7-7 7"))
+            .child(symbol(
+                include_str!("../../assets/iconmcp/arrow-right.path"),
+                ink::accent,
+            ))
             .on_press(action),
     )
 }
@@ -515,7 +518,11 @@ pub(crate) fn picker(
                             .cursor_pointer()
                             .hover(|s| s.bg(ink::hover()))
                             .child(body(m.model.clone()).flex_1().min_w(px(0.)).truncate())
-                            .child(accent_glyph("M9 6L15 12L9 18"))
+                            .child(symbol_sized(
+                                include_str!("../../assets/iconmcp/chevron-right.path"),
+                                14.,
+                                ink::accent,
+                            ))
                             .on_press(move || {
                                 selected.set(Some(model.clone()));
                                 efforts.set(None)

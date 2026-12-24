@@ -481,9 +481,12 @@ fn jev(store: Store, editing: Signal<&'static str>, account: Option<String>) -> 
         );
     };
     let actions = row()
-        .child(button("Get API key ↗", Tone::Quiet, || {
-            crate::update::open_external_url("https://console.typesafe.ai/keys")
-        }))
+        .child(trailing_icon_button(
+            "Get API key",
+            include_str!("../../assets/iconmcp/arrow-up-right.path"),
+            Tone::Quiet,
+            || crate::update::open_external_url("https://console.typesafe.ai/keys"),
+        ))
         .child(view().flex_1())
         .child(button("Cancel", Tone::Quiet, move || {
             key.set(String::new());
@@ -557,32 +560,116 @@ fn decision_pool_requires_an_eligible_candidate_for_generation() {
     assert!(pool_available(&pool, &["chat"]));
 }
 
+pub(super) fn leading_icon_button(
+    icon_path: &'static str,
+    caption: &'static str,
+    tone: Tone,
+    action: impl Fn() + 'static,
+) -> View {
+    icon_button_inner(Some(icon_path), None, caption, tone, action)
+}
+
+pub(super) fn trailing_icon_button(
+    caption: &'static str,
+    icon_path: &'static str,
+    tone: Tone,
+    action: impl Fn() + 'static,
+) -> View {
+    icon_button_inner(None, Some(icon_path), caption, tone, action)
+}
+
+fn icon_button_inner(
+    leading: Option<&'static str>,
+    trailing: Option<&'static str>,
+    caption: &'static str,
+    tone: Tone,
+    action: impl Fn() + 'static,
+) -> View {
+    type ColorFn = fn() -> Hsla;
+    let (fg, border, bg): (ColorFn, ColorFn, ColorFn) = match tone {
+        Tone::Primary => (|| hex(0xffffff), ink::action, ink::action),
+        Tone::Danger => (ink::danger, ink::line_strong, ink::card),
+        Tone::Plain => (ink::text, ink::line_strong, ink::card),
+        Tone::Quiet => (ink::muted, ink::clear, ink::clear),
+    };
+    let mut b = view()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .flex_shrink_0()
+        .px(px(10.0))
+        .h(px(28.0))
+        .rounded(px(R_SM))
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .cursor_pointer();
+    if let Some(icon) = leading {
+        b = b.child(symbol_sized(icon, 14., fg));
+    }
+    b = b.child(
+        text(caption)
+            .text_size(px(ts::BODY))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(fg),
+    );
+    if let Some(icon) = trailing {
+        b = b.child(symbol_sized(icon, 14., fg));
+    }
+    let b = match tone {
+        Tone::Quiet => b
+            .hover(|s| s.bg(ink::hover()).text_color(ink::text()))
+            .active(|s| s.bg(ink::select())),
+        Tone::Primary => b.hover(|s| s.opacity(0.9)).active(|s| s.opacity(0.8)),
+        Tone::Plain | Tone::Danger => b
+            .hover(|s| s.bg(ink::well()))
+            .active(|s| s.bg(ink::select())),
+    };
+    b.on_press(action)
+}
+
 pub(crate) fn symbol(name: &str) -> View {
     let lower = name.to_ascii_lowercase();
-    let path = if lower.starts_with("gpt") || lower == "chatgpt" {
-        "M4.5 7A5.4 5.4 0 0 1 15.3 7V14L12 16M12.6 3A5.4 5.4 0 0 1 18 12.4L12 16 8.6 14M20 8A5.4 5.4 0 0 1 14.6 17.4L8.6 14V10M19.5 17A5.4 5.4 0 0 1 8.7 17V10L12 8M11.4 21A5.4 5.4 0 0 1 6 11.6L12 8 15.4 10M4 16A5.4 5.4 0 0 1 9.4 6.6L15.4 10V14"
-    } else if lower.starts_with("deepseek") {
-        "M2 12Q5 3 14 10L17 13Q20 11 18 7L17 4 20 6 23 5 20 10Q18 22 8 19Q2 18 2 12ZM3 11Q7 8 10 13L14 17Q4 18 3 11"
-    } else {
-        match lower.as_str() {
-            "pool" | "pools" => "M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5",
-            "accounts" => "M4 21a8 8 0 0116 0M16 7a4 4 0 11-8 0 4 4 0 018 0",
-            "openrouter" => {
-                "M2 12H5C11 12 11 5 17 5H22M18 2L22 5 18 8M5 12C11 12 11 19 17 19H22M18 16L22 19 18 22"
-            }
-            "commandcode" => "M3 3V21M8 5L15 12 8 19M15 19H22",
-            _ => "M12 2l9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12V22",
-        }
+    if lower.starts_with("gpt") || lower == "chatgpt" {
+        return view().flex_shrink_0().child(line_glyph(
+            "M4.5 7A5.4 5.4 0 0 1 15.3 7V14L12 16M12.6 3A5.4 5.4 0 0 1 18 12.4L12 16 8.6 14M20 8A5.4 5.4 0 0 1 14.6 17.4L8.6 14V10M19.5 17A5.4 5.4 0 0 1 8.7 17V10L12 8M11.4 21A5.4 5.4 0 0 1 6 11.6L12 8 15.4 10M4 16A5.4 5.4 0 0 1 9.4 6.6L15.4 10V14",
+            ink::text,
+            false,
+        ));
+    }
+    if lower.starts_with("deepseek") {
+        return view().flex_shrink_0().child(line_glyph(
+            "M2 12Q5 3 14 10L17 13Q20 11 18 7L17 4 20 6 23 5 20 10Q18 22 8 19Q2 18 2 12ZM3 11Q7 8 10 13L14 17Q4 18 3 11",
+            ink::text,
+            false,
+        ));
+    }
+    if lower == "openrouter" {
+        return view().flex_shrink_0().child(line_glyph(
+            "M2 12H5C11 12 11 5 17 5H22M18 2L22 5 18 8M5 12C11 12 11 19 17 19H22M18 16L22 19 18 22",
+            ink::text,
+            false,
+        ));
+    }
+    let (path, tint): (&'static str, fn() -> Hsla) = match lower.as_str() {
+        "pool" => (
+            include_str!("../../assets/iconmcp/layers.path"),
+            ink::accent,
+        ),
+        "pools" => (include_str!("../../assets/iconmcp/layers.path"), ink::text),
+        "accounts" => (include_str!("../../assets/iconmcp/user.path"), ink::text),
+        "commandcode" => (
+            include_str!("../../assets/iconmcp/terminal.path"),
+            ink::text,
+        ),
+        _ => (
+            include_str!("../../assets/iconmcp/model-cube.path"),
+            ink::text,
+        ),
     };
-    view().flex_shrink_0().child(line_glyph(
-        path,
-        if lower == "pool" {
-            ink::accent
-        } else {
-            ink::text
-        },
-        false,
-    ))
+    crate::components::symbol(path, tint)
 }
 
 fn save_role(store: Store, role: &'static str, choice: Selection) {
@@ -634,10 +721,10 @@ fn models(store: Store) -> View {
                 .routing
                 .with(|r| Selection::from_role(r.as_ref()?, role))
         };
-        let hint = line_glyph(
-            "M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20M9 9a3 3 0 1 1 5 2.2Q12 12.4 12 14M12 16.5v1.6",
+        let hint = symbol_sized(
+            include_str!("../../assets/iconmcp/help-circle.path"),
+            14.,
             ink::muted,
-            true,
         );
         let label = row()
             .gap(px(4.))
@@ -695,7 +782,11 @@ pub fn render(store: Store) -> View {
                     view()
                         .p(px(6.))
                         .cursor_pointer()
-                        .child(glyph("M15 5L8 12L15 19"))
+                        .child(symbol_sized(
+                            include_str!("../../assets/iconmcp/chevron-left.path"),
+                            15.,
+                            ink::text,
+                        ))
                         .on_press(move || store.open_settings_tab(SettingsTab::General)),
                 );
             for (key, title) in [

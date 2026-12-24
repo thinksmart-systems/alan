@@ -190,30 +190,42 @@ pub fn draft_font(text: &str) -> &'static str {
 
 // IconMCP paths stay on their native 16 pt grid. See assets/iconmcp/LICENSE.
 pub(crate) fn symbol(path: &'static str, tint: impl Fn() -> Hsla + 'static) -> View {
+    symbol_sized(path, 16., tint)
+}
+
+pub(crate) fn symbol_sized(
+    path: &'static str,
+    size: f32,
+    tint: impl Fn() -> Hsla + 'static,
+) -> View {
+    let scale = size / 16.;
     view().flex_shrink_0().child(
         canvas(move || {
-            Painter::new()
+            let mut painter = Painter::new();
+            if (scale - 1.0).abs() > f32::EPSILON {
+                painter = painter.scale(scale, scale);
+            }
+            painter
                 .stroke_color(tint())
                 .line_cap(nsh_core::canvas::LineCap::Round)
                 .line_join(nsh_core::canvas::LineJoin::Round)
-                .line_width(1.25)
+                .line_width(1.25 / scale)
                 .stroke_svg(path)
         })
-        .w(px(16.))
-        .h(px(16.)),
+        .w(px(size))
+        .h(px(size)),
     )
-}
-
-pub fn glyph(path: &'static str) -> impl IntoElement {
-    line_glyph(path, ink::text, false)
 }
 
 /// Shared indicator for the composer model and approval menus.
 pub fn dropdown_chevron(compact: bool) -> View {
     let color = if compact { ink::muted } else { ink::text };
-    view()
-        .flex_shrink_0()
-        .child(line_glyph("M6 9l6 6 6-6", color, compact))
+    let size = if compact { 12. } else { 14. };
+    symbol_sized(
+        include_str!("../assets/iconmcp/chevron-down.path"),
+        size,
+        color,
+    )
 }
 
 pub fn accent_glyph(path: &'static str) -> impl IntoElement {
@@ -631,7 +643,10 @@ pub fn project_tool(
         .cursor_pointer()
         .tooltip(crate::desktop::hint(move || format!("{} · {tip}", name())))
         .on_press(open)
-        .child(view().flex_shrink_0().child(glyph("M12 4v16M4 12h16")))
+        .child(symbol(
+            include_str!("../assets/iconmcp/plus.path"),
+            ink::text,
+        ))
         .child(body(name).min_w(px(0.)).truncate())
 }
 
@@ -678,7 +693,10 @@ pub fn model_tool(
         .child(when(command, || {
             row()
                 .gap(px(5.))
-                .child(accent_glyph("M4 5l7 7-7 7M13 19h8"))
+                .child(symbol(
+                    include_str!("../assets/iconmcp/terminal.path"),
+                    ink::accent,
+                ))
                 .child(body("Shell"))
         }))
         .child(when(

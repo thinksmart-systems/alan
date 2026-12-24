@@ -64,10 +64,10 @@ pub(super) fn routes(p: &Value, draft: Option<Signal<Value>>) -> View {
                             reorder(d, i, (e.translation.y.0 / 53.).round() as isize)
                         }
                     })
-                    .child(line_glyph(
-                        "M8 4v2M16 4v2M8 11v2M16 11v2M8 18v2M16 18v2",
+                    .child(symbol_sized(
+                        include_str!("../../../assets/iconmcp/grip-vertical.path"),
+                        14.,
                         ink::muted,
-                        true,
                     )),
             );
         }
@@ -91,9 +91,21 @@ pub(super) fn routes(p: &Value, draft: Option<Signal<Value>>) -> View {
             );
         if let Some(d) = draft {
             for (delta, path, hint) in [
-                (-1, "M5 16l7-7 7 7", "Move up"),
-                (1, "M5 9l7 7 7-7", "Move down"),
-                (0, "M5 5l14 14M19 5 5 19", "Remove"),
+                (
+                    -1,
+                    include_str!("../../../assets/iconmcp/chevron-up.path"),
+                    "Move up",
+                ),
+                (
+                    1,
+                    include_str!("../../../assets/iconmcp/chevron-down.path"),
+                    "Move down",
+                ),
+                (
+                    0,
+                    include_str!("../../../assets/iconmcp/close.path"),
+                    "Remove",
+                ),
             ] {
                 let disabled = (delta == -1 && i == 0) || (delta == 1 && i + 1 == cs.len());
                 line = line.child(
@@ -102,10 +114,10 @@ pub(super) fn routes(p: &Value, draft: Option<Signal<Value>>) -> View {
                         .cursor_pointer()
                         .hover(|s| s.bg(ink::hover()))
                         .tooltip(crate::desktop::hint(hint))
-                        .child(line_glyph(
+                        .child(symbol_sized(
                             path,
+                            14.,
                             if disabled { ink::faint } else { ink::text },
-                            true,
                         ))
                         .on_press(move || {
                             if delta == 0 {
@@ -171,7 +183,16 @@ fn menu(items: &'static [&'static str], value: Signal<usize>, field: bool) -> Vi
                         .cursor_pointer()
                         .hover(|s| s.bg(ink::hover()))
                         .child(body(*item).flex_1())
-                        .child(small(move || if value.get() == i { "✓" } else { "" }))
+                        .child(when(
+                            move || value.get() == i,
+                            || {
+                                symbol_sized(
+                                    include_str!("../../../assets/iconmcp/check.path"),
+                                    14.,
+                                    ink::accent,
+                                )
+                            },
+                        ))
                         .on_press(move || {
                             value.set(i);
                             open.set(false)
@@ -217,10 +238,22 @@ fn preview(draft: Signal<Value>, cross: Signal<bool>) -> View {
             };
             let hop = |c: &Value, status: &'static str, fail| {
                 let name = account_name(c["account"].as_str().unwrap_or_default());
+                let badge = if fail {
+                    row().child(caption(status).text_color(ink::wait))
+                } else {
+                    row()
+                        .gap(px(3.))
+                        .child(symbol_sized(
+                            include_str!("../../../assets/iconmcp/check.path"),
+                            12.,
+                            ink::run,
+                        ))
+                        .child(caption(status).text_color(ink::run))
+                };
                 column()
                     .min_w(px(0.))
                     .gap(px(2.))
-                    .child(caption(status).text_color(if fail { ink::wait } else { ink::run }))
+                    .child(badge)
                     .child(
                         row()
                             .gap(px(6.))
@@ -230,16 +263,19 @@ fn preview(draft: Signal<Value>, cross: Signal<bool>) -> View {
                     .child(caption(model_name(c["model"].as_str().unwrap_or_default())).truncate())
             };
             match scenario.get() {
-                0 => flow.child(hop(first, "✓ Selected", false)),
+                0 => flow.child(hop(first, "Selected", false)),
                 1 => {
-                    flow = flow
-                        .child(hop(first, "Rate limited", true))
-                        .child(line_glyph("M2 12h19m-6-6 6 6-6 6", ink::muted, false));
+                    flow = flow.child(hop(first, "Rate limited", true)).child(
+                        crate::components::symbol(
+                            include_str!("../../../assets/iconmcp/arrow-right.path"),
+                            ink::muted,
+                        ),
+                    );
                     if let Some(next) = candidates.iter().skip(1).find(|c| {
                         (cross.get() || c["model"] == first["model"])
                             && c["account"] != first["account"]
                     }) {
-                        flow.child(hop(next, "✓ Fallback", false))
+                        flow.child(hop(next, "Fallback", false))
                     } else {
                         flow.child(small("No eligible fallback"))
                     }
@@ -381,15 +417,22 @@ fn editor(
         || None,
         row()
             .cursor_pointer()
+            .gap(px(5.))
             .px(px(6.))
             .h(px(28.))
+            .rounded(px(R_SM))
             .hover(|s| s.bg(ink::hover()))
+            .child(symbol_sized(
+                include_str!("../../../assets/iconmcp/plus.path"),
+                14.,
+                ink::accent,
+            ))
             .child(
                 body(move || {
                     if entries(&draft.get()).is_empty() {
-                        "＋ Add first model"
+                        "Add first model"
                     } else {
-                        "＋ Add model"
+                        "Add model"
                     }
                 })
                 .text_color(ink::accent),
@@ -516,12 +559,14 @@ pub(super) fn render(store: Store) -> View {
         else {
             let mut list = column()
                 .gap(px(4.))
-                .child(
-                    row()
-                        .child(display("Pools"))
-                        .child(view().flex_1())
-                        .child(button("＋ New pool", Tone::Primary, create)),
-                )
+                .child(row().child(display("Pools")).child(view().flex_1()).child(
+                    leading_icon_button(
+                        include_str!("../../../assets/iconmcp/plus.path"),
+                        "New pool",
+                        Tone::Primary,
+                        create,
+                    ),
+                ))
                 .child(small("Set the order Alan tries models and accounts."))
                 .child(hairline().mt(px(14.)));
             for p in &r.pools {
@@ -542,7 +587,11 @@ pub(super) fn render(store: Store) -> View {
                                     )
                                     .child(small(summary(p))),
                             )
-                            .child(line_glyph("M9 6l6 6-6 6", ink::muted, true))
+                            .child(symbol_sized(
+                                include_str!("../../../assets/iconmcp/chevron-right.path"),
+                                14.,
+                                ink::muted,
+                            ))
                             .on_press(move || detail.set(Some(id.clone()))),
                     )
                     .child(hairline())
@@ -579,11 +628,19 @@ pub(super) fn render(store: Store) -> View {
             .gap(px(7.))
             .child(
                 row()
-                    .child(button("‹ All pools", Tone::Quiet, move || {
-                        detail.set(None)
-                    }))
+                    .child(leading_icon_button(
+                        include_str!("../../../assets/iconmcp/chevron-left.path"),
+                        "All pools",
+                        Tone::Quiet,
+                        move || detail.set(None),
+                    ))
                     .child(view().flex_1())
-                    .child(button("＋ New pool", Tone::Quiet, create)),
+                    .child(leading_icon_button(
+                        include_str!("../../../assets/iconmcp/plus.path"),
+                        "New pool",
+                        Tone::Quiet,
+                        create,
+                    )),
             )
             .child(
                 row()
