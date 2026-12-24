@@ -1,0 +1,183 @@
+//! White-box filesystem fidelity tests for Workstation VM disk cloning and snapshots:
+//! sparse extents, modification timestamps, hard links, and umask-independent permissions.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use super::disk::{
+    MIN_DISK_SIZE_BYTES, WorkstationDiskLayout, copy_dir_sparse_preserving, preserve_path_times,
+};
+
+fn set_mtime(path: &Path, secs: u64) -> SystemTime {
+    let t = UNIX_EPOCH + Duration::from_secs(secs);
+    OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(t)
+        .unwrap();
+    t
+}
+
+fn mtime(path: &Path) -> SystemTime {
+    fs::metadata(path).unwrap().modified().unwrap()
+}
+
+fn mode_bits(path: &Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().mode() & 0o7777
+}
+
+#[test]
+fn sparse_copy_and_snapshot_rollback_preserve_timestamps_permissions_and_hard_links() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let src_dir = dir.path().join("src");
+    let nested_dir = src_dir.join("build");
+    fs::create_dir_all(&nested_dir).unwrap();
+
+    // 1. Zero-block sparse file (`blocks() == 0` early-return path) with explicit mode `0o660`.
+    let zero_src = src_dir.join("zero.img");
+    File::create(&zero_src)
+        .unwrap()
+        .set_len(2 * 1024 * 1024)
+        .unwrap();
+    fs::set_permissions(&zero_src, fs::Permissions::from_mode(0o660)).unwrap();
+    let zero_mtime = set_mtime(&zero_src, 1_700_000_050);
+    assert_eq!(fs::metadata(&zero_src).unwrap().blocks(), 0);
+
+    // 2. Populated sparse file (`try_copy_sparse_extents` path) with world-writable mode `0o666`
+    //    (normally stripped to `0o644` by a `022` umask unless fchmod restores it explicitly).
+    let extent_src = src_dir.join("extents.img");
+    {
+        let mut f = File::create(&extent_src).unwrap();
+        f.seek(SeekFrom::Start(512 * 1024)).unwrap();
+        f.write_all(b"extent-payload").unwrap();
+        f.set_len(2 * 1024 * 1024).unwrap();
+    }
+    fs::set_permissions(&extent_src, fs::Permissions::from_mode(0o666)).unwrap();
+    let extent_mtime = set_mtime(&extent_src, 1_700_000_075);
+
+    // 3. Source file older than build artifact, group-writable executable `0o775`, read-only `0o444`,
+    //    backdated nested directory, dangling symlink, and cross-directory hard-link pair.
+    let source_path = src_dir.join("lib.rs");
+    fs::write(&source_path, b"pub fn v1() {}\n").unwrap();
+    fs::set_permissions(&source_path, fs::Permissions::from_mode(0o666)).unwrap();
+    let source_mtime = set_mtime(&source_path, 1_700_000_100);
+
+    let artifact_path = nested_dir.join("lib.o");
+    fs::write(&artifact_path, b"compiled-v1").unwrap();
+    fs::set_permissions(&artifact_path, fs::Permissions::from_mode(0o775)).unwrap();
+    let artifact_mtime = set_mtime(&artifact_path, 1_700_000_200);
+
+    let readonly_path = src_dir.join("readonly.txt");
+    fs::write(&readonly_path, b"immutable").unwrap();
+    let readonly_mtime = set_mtime(&readonly_path, 1_700_000_120);
+    fs::set_permissions(&readonly_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+    // Cross-directory hard links sharing one inode.
+    let hard_a = src_dir.join("shared-a.txt");
+    let hard_b = nested_dir.join("shared-b.txt");
+    fs::write(&hard_a, b"shared-initial").unwrap();
+    fs::set_permissions(&hard_a, fs::Permissions::from_mode(0o664)).unwrap();
+    let hard_mtime = set_mtime(&hard_a, 1_700_000_140);
+    fs::hard_link(&hard_a, &hard_b).unwrap();
+    assert_eq!(
+        fs::metadata(&hard_a).unwrap().ino(),
+        fs::metadata(&hard_b).unwrap().ino()
+    );
+    assert_eq!(fs::metadata(&hard_a).unwrap().nlink(), 2);
+
+    preserve_path_times(&nested_dir, &fs::metadata(&readonly_path).unwrap()).unwrap();
+    std::os::unix::fs::symlink(
+        "/usr/bin/nonexistent-guest-tool",
+        src_dir.join("guest-link"),
+    )
+    .unwrap();
+
+    let dst_dir = dir.path().join("dst");
+    copy_dir_sparse_preserving(&src_dir, &dst_dir).unwrap();
+
+    // Verify sparse layout, mtimes, and umask-independent permissions.
+    let zero_dst = fs::metadata(dst_dir.join("zero.img")).unwrap();
+    assert_eq!(zero_dst.len(), 2 * 1024 * 1024);
+    assert_eq!(zero_dst.blocks(), 0);
+    assert_eq!(zero_dst.modified().unwrap(), zero_mtime);
+    assert_eq!(mode_bits(&dst_dir.join("zero.img")), 0o660);
+
+    let extent_dst = fs::metadata(dst_dir.join("extents.img")).unwrap();
+    assert_eq!(extent_dst.len(), 2 * 1024 * 1024);
+    assert_eq!(extent_dst.modified().unwrap(), extent_mtime);
+    assert_eq!(mode_bits(&dst_dir.join("extents.img")), 0o666);
+
+    assert_eq!(mtime(&dst_dir.join("lib.rs")), source_mtime);
+    assert_eq!(mode_bits(&dst_dir.join("lib.rs")), 0o666);
+    assert_eq!(mtime(&dst_dir.join("build/lib.o")), artifact_mtime);
+    assert_eq!(mode_bits(&dst_dir.join("build/lib.o")), 0o775);
+    assert!(mtime(&dst_dir.join("build/lib.o")) > mtime(&dst_dir.join("lib.rs")));
+    assert_eq!(mtime(&dst_dir.join("readonly.txt")), readonly_mtime);
+    assert_eq!(mode_bits(&dst_dir.join("readonly.txt")), 0o444);
+    assert_eq!(mtime(&dst_dir.join("build")), readonly_mtime);
+    assert_eq!(
+        fs::read_link(dst_dir.join("guest-link")).unwrap(),
+        Path::new("/usr/bin/nonexistent-guest-tool")
+    );
+
+    // Verify copied hard links still share one distinct destination inode (not linked to source).
+    let dst_hard_a = dst_dir.join("shared-a.txt");
+    let dst_hard_b = dst_dir.join("build/shared-b.txt");
+    let meta_a = fs::metadata(&dst_hard_a).unwrap();
+    let meta_b = fs::metadata(&dst_hard_b).unwrap();
+    assert_eq!(meta_a.dev(), meta_b.dev());
+    assert_eq!(meta_a.ino(), meta_b.ino());
+    assert_ne!(meta_a.ino(), fs::metadata(&hard_a).unwrap().ino());
+    assert_eq!(meta_a.nlink(), 2);
+    assert_eq!(meta_a.modified().unwrap(), hard_mtime);
+    assert_eq!(mode_bits(&dst_hard_a), 0o664);
+
+    // Writing through one restored alias updates the other without touching the source.
+    fs::write(&dst_hard_b, b"mutated-via-alias").unwrap();
+    assert_eq!(fs::read(&dst_hard_a).unwrap(), b"mutated-via-alias");
+    assert_eq!(fs::read(&hard_a).unwrap(), b"shared-initial");
+
+    // 4. Full snapshot + destructive rewrite + rollback preserves mtimes, modes, and hard links.
+    let layout = WorkstationDiskLayout::from_root(dir.path().join("ws-fidelity"));
+    layout.ensure_provisioned(MIN_DISK_SIZE_BYTES).unwrap();
+    let ws_src = layout.personal_dir.join("main.rs");
+    let ws_art = layout.personal_dir.join("main.o");
+    let ws_link_a = layout.personal_dir.join("alias-a.txt");
+    let ws_link_b = layout.personal_dir.join("alias-b.txt");
+    fs::write(&ws_src, b"fn main() {}").unwrap();
+    fs::write(&ws_art, b"obj-v1").unwrap();
+    fs::write(&ws_link_a, b"linked-v1").unwrap();
+    fs::hard_link(&ws_link_a, &ws_link_b).unwrap();
+    fs::set_permissions(&ws_src, fs::Permissions::from_mode(0o666)).unwrap();
+    fs::set_permissions(&ws_art, fs::Permissions::from_mode(0o775)).unwrap();
+    let ws_src_mtime = set_mtime(&ws_src, 1_700_000_100);
+    let ws_art_mtime = set_mtime(&ws_art, 1_700_000_250);
+
+    layout.create_snapshot("snap-fidelity", None).unwrap();
+    fs::write(&ws_src, b"fn main() { panic!() }").unwrap();
+    fs::set_permissions(&ws_src, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::remove_file(&ws_link_b).unwrap();
+    fs::write(&ws_link_b, b"unlinked-corrupt").unwrap();
+    layout.rollback_to_snapshot("snap-fidelity").unwrap();
+
+    assert_eq!(mtime(&ws_src), ws_src_mtime);
+    assert_eq!(mtime(&ws_art), ws_art_mtime);
+    assert!(mtime(&ws_art) > mtime(&ws_src));
+    assert_eq!(mode_bits(&ws_src), 0o666);
+    assert_eq!(mode_bits(&ws_art), 0o775);
+    assert_eq!(fs::read(&ws_link_a).unwrap(), b"linked-v1");
+    assert_eq!(fs::read(&ws_link_b).unwrap(), b"linked-v1");
+    // Hard-link identity MUST be preserved across snapshot/rollback on EVERY backing
+    // (macOS APFS per-file clonefile, Linux FICLONE, and SparseCopy fallback).
+    let m_a = fs::metadata(&ws_link_a).unwrap();
+    let m_b = fs::metadata(&ws_link_b).unwrap();
+    assert_eq!(m_a.dev(), m_b.dev());
+    assert_eq!(m_a.ino(), m_b.ino());
+    assert_eq!(m_a.nlink(), 2);
+    fs::write(&ws_link_b, b"linked-after-rollback").unwrap();
+    assert_eq!(fs::read(&ws_link_a).unwrap(), b"linked-after-rollback");
+}

@@ -28,6 +28,8 @@ mod substrate_linux;
 #[cfg(test)]
 mod apple_substrate_tests;
 #[cfg(test)]
+mod disk_tests;
+#[cfg(test)]
 mod execution_tests;
 #[cfg(test)]
 mod tests;
