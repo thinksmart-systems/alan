@@ -17,6 +17,41 @@ pub const MAX_ACT_BYTES: usize = 256 * 1024;
 pub const MAX_SCREEN_CAPTURE_BYTES: usize = 10 * 1024 * 1024;
 /// Canonical `nsh-agent/0.3` semantic bridge protocol prefix.
 pub const NSH_AGENT_PROTOCOL_PREFIX: &str = "nsh-agent/0.3";
+/// Canonical title set on `Alan.app`'s click-through Companion presence overlay window.
+pub const COMPANION_OVERLAY_WINDOW_TITLE: &str = "Alan Companion Presence Overlay";
+
+/// OS identity of the active trusted click-through Companion presence overlay window.
+///
+/// Used to exclude ONLY the trusted click-through presence overlay from front-to-back
+/// coordinate occlusion checks while preserving strict rejection of `Alan.app`'s normal
+/// interactive windows and all unrelated foreground windows.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedOverlayWindow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<u64>,
+}
+
+impl TrustedOverlayWindow {
+    /// Whether `win` matches this trusted click-through Companion overlay window.
+    pub fn matches_window_info(&self, win: &DesktopWindowInfo) -> bool {
+        if let Some(wid) = self.window_id {
+            return wid != 0 && win.window_id == wid;
+        }
+        if self.owner_pid.is_some() {
+            let owned_by_alan = win
+                .bundle_id
+                .as_deref()
+                .is_some_and(|b| b.eq_ignore_ascii_case("systems.thinksmart.alan"))
+                || win.app_id.eq_ignore_ascii_case("systems.thinksmart.alan")
+                || win.app_id.eq_ignore_ascii_case("alan-gui")
+                || win.app_name.eq_ignore_ascii_case("Alan");
+            return owned_by_alan && win.title == COMPANION_OVERLAY_WINDOW_TITLE;
+        }
+        false
+    }
+}
 
 /// Structured backend error carrying an aP [`ErrorCode`] and diagnostic detail.
 #[derive(Debug, Clone, PartialEq, Eq)]

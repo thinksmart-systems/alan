@@ -85,6 +85,11 @@ pub mod ids {
     pub const SETTINGS_REMOTE_PAIR_TOKEN: &str = "alan.settings.remote_pair_token";
     pub const SETTINGS_REMOTE_JOIN_TOKEN: &str = "alan.settings.remote_join_token";
     pub const SETTINGS_REMOTE_PEERS: &str = "alan.settings.remote_peers";
+    pub const SETTINGS_COMPANION_STATUS: &str = "alan.settings.companion_status";
+    pub const SETTINGS_COMPANION_TIER: &str = "alan.settings.companion_tier";
+    pub const SETTINGS_COMPANION_TAKEOVER: &str = "alan.settings.companion_takeover";
+    pub const SETTINGS_COMPANION_CUSTOM_APP: &str = "alan.settings.companion_custom_app";
+    pub const SETTINGS_COMPANION_ALLOWLIST: &str = "alan.settings.companion_allowlist";
     pub const PALETTE_OPEN: &str = "alan.palette.open";
     pub const PALETTE_QUERY: &str = "alan.palette.query";
     pub const OPEN_PROMPT_DIALOG: &str = "alan.open_prompt.open";

@@ -41,6 +41,9 @@ pub enum RemoteAction {
         /// Bypass direct IP addresses and pair strictly over relay (used with `--join`)
         #[arg(long = "relay-only", requires = "join")]
         relay_only: bool,
+        /// Pair as an authorized primary-Mac Owner Companion permitted to project `/mnt/term`
+        #[arg(long, requires = "join")]
+        companion: bool,
         /// Runtime directory of the live Alan host (defaults to canonical host)
         #[arg(long = "runtime-dir", value_name = "PATH")]
         runtime_dir: Option<PathBuf>,
@@ -147,6 +150,16 @@ pub enum RemoteAction {
         #[arg(long, default_value_t = 15)]
         timeout: u64,
     },
+    /// Bridge Owner Companion `/mnt/term` over a local Unix socket using JSONL stdin/stdout
+    #[command(name = "companion-bridge", hide = true)]
+    CompanionBridge {
+        /// Runtime directory of the live local Alan host (defaults to canonical host)
+        #[arg(long = "runtime-dir", value_name = "PATH")]
+        runtime_dir: Option<PathBuf>,
+        /// Optional device label advertised for `/mnt/term`
+        #[arg(long, value_name = "LABEL")]
+        label: Option<String>,
+    },
     /// List active directional `/mnt/peer/<name>` mounts on the live Alan host
     Mounts {
         /// Runtime directory of the live Alan host (defaults to canonical host)
@@ -172,6 +185,7 @@ pub(crate) async fn run_with_store(store: &RemoteHostStore, args: RemoteArgs) ->
             ttl,
             relays,
             relay_only,
+            companion,
             runtime_dir,
             json,
         } => {
@@ -179,15 +193,27 @@ pub(crate) async fn run_with_store(store: &RemoteHostStore, args: RemoteArgs) ->
                 let token = PairingToken::parse(&raw_token)?;
                 let device_label = label.unwrap_or_else(default_device_label);
                 let relay_cfg = resolve_relay_config(store, relays)?;
-                let paired = IrohRemoteClient::pair_with_token_relay_only(
-                    store,
-                    &token,
-                    &device_label,
-                    relay_cfg,
-                    relay_only,
-                    PAIR_CONNECT_TIMEOUT,
-                )
-                .await?;
+                let paired = if companion {
+                    IrohRemoteClient::pair_companion_with_token_relay_only(
+                        store,
+                        &token,
+                        &device_label,
+                        relay_cfg,
+                        relay_only,
+                        PAIR_CONNECT_TIMEOUT,
+                    )
+                    .await?
+                } else {
+                    IrohRemoteClient::pair_with_token_relay_only(
+                        store,
+                        &token,
+                        &device_label,
+                        relay_cfg,
+                        relay_only,
+                        PAIR_CONNECT_TIMEOUT,
+                    )
+                    .await?
+                };
                 if json {
                     println!("{}", super::encode_cli_json(&paired)?);
                 } else {
@@ -429,6 +455,9 @@ pub(crate) async fn run_with_store(store: &RemoteHostStore, args: RemoteArgs) ->
             relays,
             timeout,
         } => super::remote_proxy::run_proxy(store, peer, lease, relays, timeout).await,
+        RemoteAction::CompanionBridge { runtime_dir, label } => {
+            super::companion_bridge::run_local_bridge(runtime_dir, label).await
+        }
         RemoteAction::Mounts { runtime_dir, json } => {
             let paths = super::attach::resolve_runtime_paths(runtime_dir.as_deref())?;
             let mounts = HostCommandPlane::new(paths).list_peer_mounts().await?;

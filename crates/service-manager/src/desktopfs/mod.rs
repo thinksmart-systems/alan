@@ -50,12 +50,13 @@ pub use policy::{
     valid_app_id,
 };
 pub use types::{
-    CancelSnapshot, DesktopActionOutcome, DesktopActionReceipt, DesktopActionRequest,
-    DesktopAppDriver, DesktopAppRecord, DesktopBackendError, DesktopBounds, DesktopCancelSignal,
-    DesktopFsConfig, DesktopPoint, DesktopScreenCapture, DesktopScreenPayload, DesktopSnapshot,
-    DesktopStatusSnapshot, DesktopUiElement, DesktopWindowInfo, DesktopYieldKind,
+    COMPANION_OVERLAY_WINDOW_TITLE, CancelSnapshot, DesktopActionOutcome, DesktopActionReceipt,
+    DesktopActionRequest, DesktopAppDriver, DesktopAppRecord, DesktopBackendError, DesktopBounds,
+    DesktopCancelSignal, DesktopFsConfig, DesktopPoint, DesktopScreenCapture, DesktopScreenPayload,
+    DesktopSnapshot, DesktopStatusSnapshot, DesktopUiElement, DesktopWindowInfo, DesktopYieldKind,
     DesktopYieldRequirement, MAX_ACT_BYTES, MAX_CTL_BYTES, MAX_SCREEN_CAPTURE_BYTES,
     NSH_AGENT_PROTOCOL_PREFIX, NshActionStep, OverlayState, TakeoverController, TakeoverState,
+    TrustedOverlayWindow,
 };
 
 use tree::{

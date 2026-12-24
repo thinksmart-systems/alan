@@ -501,6 +501,53 @@ pub fn render(store: Store) -> View {
                     row()
                         .items_center()
                         .gap(px(8.0))
+                        .items_center()
+                        .cursor_pointer()
+                        .on_press(move || {
+                            store
+                                .remote
+                                .update(|r| r.join_as_companion = !r.join_as_companion);
+                        })
+                        .child(
+                            view()
+                                .w(px(15.0))
+                                .h(px(15.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(move || {
+                                    if store.remote.with(|r| r.join_as_companion) {
+                                        ink::accent()
+                                    } else {
+                                        ink::line_strong()
+                                    }
+                                })
+                                .bg(move || {
+                                    if store.remote.with(|r| r.join_as_companion) {
+                                        ink::accent()
+                                    } else {
+                                        ink::well()
+                                    }
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    text(move || {
+                                        if store.remote.with(|r| r.join_as_companion) {
+                                            "✓"
+                                        } else {
+                                            ""
+                                        }
+                                    })
+                                    .text_size(px(11.0))
+                                    .text_color(ink::card),
+                                ),
+                        )
+                        .child(small("Pair as Primary-Mac Owner Companion (allows opt-in /mnt/term)")),
+                )
+                .child(
+                    row()
+                        .gap(px(8.0))
                         .child(
                             view()
                                 .flex()

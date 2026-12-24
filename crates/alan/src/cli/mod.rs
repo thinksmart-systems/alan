@@ -2,6 +2,7 @@ pub mod about;
 pub mod account;
 pub mod attach;
 pub mod attachments;
+pub(crate) mod companion_bridge;
 pub mod connection;
 pub(crate) mod connection_setup;
 pub(crate) mod custom_endpoint;

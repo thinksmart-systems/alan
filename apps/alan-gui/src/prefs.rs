@@ -29,6 +29,8 @@ pub struct GuiPrefs {
     pub steer_on_return: bool,
     pub reopen_on_launch: bool,
     pub update_policy: Option<String>,
+    pub companion_idle_timeout_secs: Option<u64>,
+    pub companion_allowlisted_apps: Vec<String>,
 }
 
 impl Default for GuiPrefs {
@@ -42,6 +44,8 @@ impl Default for GuiPrefs {
             steer_on_return: false,
             reopen_on_launch: true,
             update_policy: None,
+            companion_idle_timeout_secs: None,
+            companion_allowlisted_apps: Vec::new(),
         }
     }
 }
@@ -128,6 +132,8 @@ mod tests {
             steer_on_return: true,
             reopen_on_launch: false,
             update_policy: Some("auto_when_idle".into()),
+            companion_idle_timeout_secs: Some(900),
+            companion_allowlisted_apps: vec!["com.apple.TextEdit".into()],
         };
         save_to_path(&path, &expected);
         assert_eq!(load_from_path(&path), expected);

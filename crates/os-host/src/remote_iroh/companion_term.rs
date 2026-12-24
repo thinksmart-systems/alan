@@ -37,6 +37,27 @@ impl IrohRemoteClient {
         relay: IrohRelayConfig,
         timeout: Duration,
     ) -> Result<PairedPeerRecord> {
+        Self::pair_companion_with_token_relay_only(
+            store,
+            token,
+            device_label,
+            relay,
+            false,
+            timeout,
+        )
+        .await
+    }
+
+    /// Complete zero-account mutual Ed25519 pairing as an authorized `owner_companion`
+    /// primary Mac (`Alan.app`), optionally dialing strictly over the configured relay.
+    pub async fn pair_companion_with_token_relay_only(
+        store: &RemoteHostStore,
+        token: &PairingToken,
+        device_label: &str,
+        relay: IrohRelayConfig,
+        relay_only: bool,
+        timeout: Duration,
+    ) -> Result<PairedPeerRecord> {
         Self::pair_with_role_and_mobile(
             store,
             token,
@@ -44,7 +65,7 @@ impl IrohRemoteClient {
             PeerRole::OwnerCompanion,
             None,
             relay,
-            false,
+            relay_only,
             timeout,
         )
         .await

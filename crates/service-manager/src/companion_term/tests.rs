@@ -492,3 +492,164 @@ async fn allowlist_scoped_screen_read_invalidates_nonzero_chunks_on_disallow_app
     );
     let _ = term_fs.clunk(screen_fid).await;
 }
+
+#[tokio::test]
+async fn coordinate_click_excludes_only_trusted_companion_overlay_and_rejects_other_occluders() {
+    use crate::desktopfs::{
+        COMPANION_OVERLAY_WINDOW_TITLE, DesktopAppDriver, DesktopBounds, DesktopWindowInfo,
+        TrustedOverlayWindow,
+    };
+
+    // Helper: full-screen Companion presence overlay at front of z-order above Notes.
+    let overlay_win = DesktopWindowInfo {
+        window_id: 9999,
+        app_id: "systems.thinksmart.alan".to_string(),
+        bundle_id: Some("systems.thinksmart.alan".to_string()),
+        app_name: "Alan".to_string(),
+        title: COMPANION_OVERLAY_WINDOW_TITLE.to_string(),
+        bounds: DesktopBounds {
+            x: 0,
+            y: 0,
+            width: 1440,
+            height: 900,
+        },
+        focused: false,
+        visible: true,
+        driver: DesktopAppDriver::Accessibility,
+    };
+    let notes_win = DesktopWindowInfo {
+        window_id: 501,
+        app_id: "com.apple.Notes".to_string(),
+        bundle_id: Some("com.apple.Notes".to_string()),
+        app_name: "Notes".to_string(),
+        title: "Scratchpad".to_string(),
+        bounds: DesktopBounds {
+            x: 100,
+            y: 100,
+            width: 600,
+            height: 400,
+        },
+        focused: true,
+        visible: true,
+        driver: DesktopAppDriver::Accessibility,
+    };
+
+    let make_shell = |windows: Vec<DesktopWindowInfo>| {
+        let p = Arc::new(MemoryDesktopPlatform::new());
+        p.seed_app(DesktopAppRecord {
+            id: "com.apple.Notes".to_string(),
+            bundle_id: Some("com.apple.Notes".to_string()),
+            display_name: "Notes".to_string(),
+            pid: Some(4102),
+            driver: DesktopAppDriver::Accessibility,
+            nsh_protocol: None,
+            allowlisted: false,
+            sensitive_surface: None,
+            active_window_count: 1,
+        });
+        for win in windows {
+            p.seed_window(win);
+        }
+        let desktop = Arc::new(DesktopFs::new(
+            p,
+            Arc::new(MemoryNshAgentBridge::new()),
+            DesktopFsConfig::new().with_allowlisted_apps(["com.apple.Notes"]),
+        ));
+        let term_fs = Arc::new(
+            CompanionTermFs::new(
+                Arc::clone(&desktop),
+                CompanionTermConfig::tier2_interactive(),
+            )
+            .unwrap(),
+        );
+        (desktop, Shell::new(InProcessTransport::new(term_fs)))
+    };
+
+    let click_req = br#"{"action":"click","point":{"x":250,"y":250},"window_id":501}"#;
+
+    // 1. Before registering the trusted overlay window, the full-screen overlay occludes Notes.
+    let (desktop, shell) = make_shell(vec![overlay_win.clone(), notes_win.clone()]);
+    assert!(
+        shell
+            .write("/ui/com.apple.Notes/act", click_req)
+            .await
+            .is_err()
+    );
+
+    // 2. Registering the trusted overlay window excludes ONLY window_id 9999 -> click succeeds.
+    desktop
+        .set_trusted_overlay_window(Some(TrustedOverlayWindow {
+            owner_pid: Some(4242),
+            window_id: Some(9999),
+        }))
+        .await;
+    shell
+        .write("/ui/com.apple.Notes/act", click_req)
+        .await
+        .expect("coordinate click through trusted Companion overlay succeeds");
+
+    // 3. Alan.app's normal interactive window (different window_id 8888) STILL fails closed!
+    let alan_normal = DesktopWindowInfo {
+        window_id: 8888,
+        app_id: "systems.thinksmart.alan".to_string(),
+        bundle_id: Some("systems.thinksmart.alan".to_string()),
+        app_name: "Alan".to_string(),
+        title: "Alan Workbench".to_string(),
+        bounds: DesktopBounds {
+            x: 150,
+            y: 150,
+            width: 400,
+            height: 300,
+        },
+        focused: false,
+        visible: true,
+        driver: DesktopAppDriver::Accessibility,
+    };
+    let (desktop_normal, shell_normal) =
+        make_shell(vec![overlay_win.clone(), alan_normal, notes_win.clone()]);
+    desktop_normal
+        .set_trusted_overlay_window(Some(TrustedOverlayWindow {
+            owner_pid: Some(4242),
+            window_id: Some(9999),
+        }))
+        .await;
+    assert!(
+        shell_normal
+            .write("/ui/com.apple.Notes/act", click_req)
+            .await
+            .is_err(),
+        "Alan.app's normal interactive window must still occlude clicks"
+    );
+
+    // 4. An unrelated foreground window (Finder) below the overlay STILL fails closed!
+    let finder_win = DesktopWindowInfo {
+        window_id: 7777,
+        app_id: "com.apple.finder".to_string(),
+        bundle_id: Some("com.apple.finder".to_string()),
+        app_name: "Finder".to_string(),
+        title: "Desktop".to_string(),
+        bounds: DesktopBounds {
+            x: 150,
+            y: 150,
+            width: 400,
+            height: 300,
+        },
+        focused: false,
+        visible: true,
+        driver: DesktopAppDriver::Accessibility,
+    };
+    let (desktop_finder, shell_finder) = make_shell(vec![overlay_win, finder_win, notes_win]);
+    desktop_finder
+        .set_trusted_overlay_window(Some(TrustedOverlayWindow {
+            owner_pid: Some(4242),
+            window_id: Some(9999),
+        }))
+        .await;
+    assert!(
+        shell_finder
+            .write("/ui/com.apple.Notes/act", click_req)
+            .await
+            .is_err(),
+        "unrelated foreground windows must remain rejected"
+    );
+}

@@ -15,6 +15,7 @@ mod canvas;
 mod changes_view;
 pub mod cli_bridge;
 pub mod client;
+pub mod companion;
 mod components;
 pub mod control_ipc;
 mod decision;
@@ -78,7 +79,7 @@ pub fn theme_on_launch(theme: &str) {
     let _ = LAUNCH_THEME.set(state::parse_theme_mode(theme));
 }
 
-/// Explicit launch-time Settings Hub tab (`--settings general|remote|mcp|routing|accounts|pools|skills|memory|integrations`).
+/// Explicit launch-time Settings Hub tab (`--settings general|remote|companion|mcp|routing|accounts|pools|skills|memory|integrations`).
 pub fn settings_on_launch(tab: &str) {
     let parsed = state::SettingsTab::from_wire(tab).unwrap_or_default();
     let _ = LAUNCH_SETTINGS.set(parsed);
@@ -177,6 +178,12 @@ pub fn App() -> impl IntoElement {
     {
         store.update.update(|st| st.policy = policy);
     }
+    store.companion.update(|c| {
+        c.apply_saved_prefs(
+            saved_prefs.companion_idle_timeout_secs,
+            &saved_prefs.companion_allowlisted_apps,
+        );
+    });
     let initial_dark = initial_theme.resolve(dark());
     components::bind_dark_signal(signal(initial_dark));
     components::set_dark(initial_dark);
@@ -194,6 +201,7 @@ pub fn App() -> impl IntoElement {
     store.start();
     store.start_update_bootstrap();
     store.install_idle_update_monitor();
+    store.install_companion_runtime();
     if let Some(dir) = LAUNCH_ATTACH.get() {
         match discovery::inspect_live(dir) {
             Ok(candidate) => store.attach(candidate),

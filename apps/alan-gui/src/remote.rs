@@ -18,6 +18,7 @@ use crate::worker::Intent;
 
 mod proxy;
 use proxy::shutdown_proxies;
+pub(crate) use proxy::spawn_stderr_drain;
 pub use proxy::{
     ParsedRemoteReady, RemoteProxy, fetch_remote_peers_sync, fetch_remote_status_sync,
     issue_pairing_token_sync, join_remote_peer_sync, parse_proxy_error_line,
@@ -101,10 +102,10 @@ impl PairedPeerDto {
     }
 
     pub fn role_label(&self) -> &'static str {
-        if self.role == "owner_mobile" {
-            "Owner Mobile"
-        } else {
-            "Paired Device"
+        match self.role.as_str() {
+            "owner_mobile" => "Owner Mobile",
+            "owner_companion" => "Owner Companion",
+            _ => "Paired Device",
         }
     }
 }
@@ -222,6 +223,7 @@ pub struct RemoteState {
     pub local_node_id: Option<String>,
     pub pairing: Option<PairingTokenDto>,
     pub join_token_draft: String,
+    pub join_as_companion: bool,
     pub attachments: Vec<RemoteAttachmentEntry>,
     pub busy: bool,
     pub reachability_toggling: bool,
@@ -713,8 +715,9 @@ impl Store {
             r.busy = true;
             r.last_error = None;
         });
+        let as_companion = self.remote.with_untracked(|r| r.join_as_companion);
         spawn_detached(async move {
-            let res = blocking(move || join_remote_peer_sync(&trimmed, None)).await;
+            let res = blocking(move || join_remote_peer_sync(&trimmed, None, as_companion)).await;
             store.remote.update(|r| r.busy = false);
             match res {
                 Ok(Ok(peer)) => {

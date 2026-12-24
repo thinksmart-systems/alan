@@ -58,6 +58,15 @@ impl CompanionExportHandle {
         Ok(true)
     }
 
+    /// Build a standalone `'static` future that notifies the Workstation Host to extend the
+    /// sliding idle deadline without borrowing [`CompanionExportHandle`], so callers can run
+    /// refresh I/O in a cancellable background task without blocking revocation commands.
+    pub fn refresh_host_future(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<String, ErrorCode>> + Send>> {
+        (self.on_refresh)(self.session_id.clone())
+    }
+
     /// Immediately tear down the reverse export stream and wait for the exporter task to exit.
     pub async fn close(mut self) {
         self.term_fs

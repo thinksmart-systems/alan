@@ -22,9 +22,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::platform::DesktopPlatform;
 use super::types::{
-    DesktopActionRequest, DesktopAppDriver, DesktopAppRecord, DesktopBackendError, DesktopBounds,
-    DesktopCancelSignal, DesktopScreenCapture, DesktopSnapshot, DesktopUiElement,
-    DesktopWindowInfo, MAX_SCREEN_CAPTURE_BYTES, OverlayState,
+    COMPANION_OVERLAY_WINDOW_TITLE, DesktopActionRequest, DesktopAppDriver, DesktopAppRecord,
+    DesktopBackendError, DesktopBounds, DesktopCancelSignal, DesktopScreenCapture, DesktopSnapshot,
+    DesktopUiElement, DesktopWindowInfo, MAX_SCREEN_CAPTURE_BYTES, OverlayState,
+    TrustedOverlayWindow,
 };
 
 const MACOS_CMD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -75,50 +76,63 @@ JSON.stringify(out);
 "#;
 
 const JXA_LIST_WINDOWS: &str = r#"
-ObjC.import('CoreGraphics');
-ObjC.import('AppKit');
-const byPid = {};
-const running = $.NSWorkspace.sharedWorkspace.runningApplications;
-for (let i = 0; i < running.count; i++) {
-  const a = running.objectAtIndex(i);
-  const b = a.bundleIdentifier ? (ObjC.unwrap(a.bundleIdentifier) || null) : null;
-  byPid[Number(a.processIdentifier)] = {
-    bundle: b,
-    active: Boolean(a.active),
-  };
+function isTrustedCompanionOverlay(w, req) {
+  if (!req || req.overlay_owner_pid === null || req.overlay_owner_pid === undefined) return false;
+  if (Number(w.kCGWindowOwnerPID || 0) !== Number(req.overlay_owner_pid)) return false;
+  if (req.overlay_window_id !== null && req.overlay_window_id !== undefined) {
+    return Number(w.kCGWindowNumber || 0) === Number(req.overlay_window_id);
+  }
+  return Number(w.kCGWindowLayer || 0) > 0 && String(w.kCGWindowName || '') === String(req.overlay_title || '');
 }
-const cfArr = $.CGWindowListCopyWindowInfo(1 | 16, 0);
-const raw = cfArr ? (ObjC.deepUnwrap(ObjC.castRefToObject(cfArr)) || []) : [];
-const out = [];
-for (const w of raw) {
-  // Keep layer >= 0 so elevated-layer auth/Touch ID modals (`SecurityAgent`,
-  // `LocalAuthenticationUIAgent`) remain visible to sensitive-surface detection.
-  if (Number(w.kCGWindowLayer || 0) < 0) continue;
-  const b = w.kCGWindowBounds || {};
-  const width = Math.max(0, Math.round(Number(b.Width || 0)));
-  const height = Math.max(0, Math.round(Number(b.Height || 0)));
-  if (width === 0 || height === 0) continue;
-  const pid = Number(w.kCGWindowOwnerPID || 0);
-  const info = byPid[pid] || { bundle: null, active: false };
-  const owner = String(w.kCGWindowOwnerName || 'unknown');
-  const appId = info.bundle || owner.toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
-  out.push({
-    window_id: Number(w.kCGWindowNumber || 0),
-    app_id: appId,
-    bundle_id: info.bundle || null,
-    app_name: owner,
-    title: String(w.kCGWindowName || ''),
-    bounds: {
-      x: Math.round(Number(b.X || 0)),
-      y: Math.round(Number(b.Y || 0)),
-      width: width,
-      height: height,
-    },
-    focused: Boolean(info.active),
-    visible: Boolean(w.kCGWindowIsOnscreen !== false),
-  });
+function run(argv) {
+  const req = argv && argv.length > 0 && argv[0] ? JSON.parse(argv[0]) : {};
+  ObjC.import('CoreGraphics');
+  ObjC.import('AppKit');
+  const byPid = {};
+  const running = $.NSWorkspace.sharedWorkspace.runningApplications;
+  for (let i = 0; i < running.count; i++) {
+    const a = running.objectAtIndex(i);
+    const b = a.bundleIdentifier ? (ObjC.unwrap(a.bundleIdentifier) || null) : null;
+    byPid[Number(a.processIdentifier)] = {
+      bundle: b,
+      active: Boolean(a.active),
+    };
+  }
+  const cfArr = $.CGWindowListCopyWindowInfo(1 | 16, 0);
+  const raw = cfArr ? (ObjC.deepUnwrap(ObjC.castRefToObject(cfArr)) || []) : [];
+  const out = [];
+  for (const w of raw) {
+    // Keep layer >= 0 so elevated-layer auth/Touch ID modals (`SecurityAgent`,
+    // `LocalAuthenticationUIAgent`) remain visible to sensitive-surface detection, while
+    // skipping ONLY the trusted click-through Companion presence overlay window.
+    if (Number(w.kCGWindowLayer || 0) < 0) continue;
+    if (isTrustedCompanionOverlay(w, req)) continue;
+    const b = w.kCGWindowBounds || {};
+    const width = Math.max(0, Math.round(Number(b.Width || 0)));
+    const height = Math.max(0, Math.round(Number(b.Height || 0)));
+    if (width === 0 || height === 0) continue;
+    const pid = Number(w.kCGWindowOwnerPID || 0);
+    const info = byPid[pid] || { bundle: null, active: false };
+    const owner = String(w.kCGWindowOwnerName || 'unknown');
+    const appId = info.bundle || owner.toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
+    out.push({
+      window_id: Number(w.kCGWindowNumber || 0),
+      app_id: appId,
+      bundle_id: info.bundle || null,
+      app_name: owner,
+      title: String(w.kCGWindowName || ''),
+      bounds: {
+        x: Math.round(Number(b.X || 0)),
+        y: Math.round(Number(b.Y || 0)),
+        width: width,
+        height: height,
+      },
+      focused: Boolean(info.active),
+      visible: Boolean(w.kCGWindowIsOnscreen !== false),
+    });
+  }
+  return JSON.stringify(out);
 }
-JSON.stringify(out);
 "#;
 
 const JXA_AX_SNAPSHOT: &str = r#"
@@ -190,6 +204,14 @@ function run(argv) {
 "#;
 
 const JXA_AX_ACT: &str = r#"
+function isTrustedCompanionOverlay(w, req) {
+  if (!req || req.overlay_owner_pid === null || req.overlay_owner_pid === undefined) return false;
+  if (Number(w.kCGWindowOwnerPID || 0) !== Number(req.overlay_owner_pid)) return false;
+  if (req.overlay_window_id !== null && req.overlay_window_id !== undefined) {
+    return Number(w.kCGWindowNumber || 0) === Number(req.overlay_window_id);
+  }
+  return Number(w.kCGWindowLayer || 0) > 0 && String(w.kCGWindowName || '') === String(req.overlay_title || '');
+}
 function run(argv) {
   const req = JSON.parse(argv[0]);
   const se = Application('System Events');
@@ -259,6 +281,7 @@ function run(argv) {
     for (const w of rawWins) {
       if (Number(w.kCGWindowLayer || 0) < 0) continue;
       if (w.kCGWindowIsOnscreen === false) continue;
+      if (isTrustedCompanionOverlay(w, req)) continue;
       const b = w.kCGWindowBounds || {};
       const x = Number(b.X || 0);
       const y = Number(b.Y || 0);
@@ -293,12 +316,38 @@ function run(argv) {
 }
 "#;
 
+/// Async future returned by [`OverlaySyncSink`] once the native overlay host has confirmed
+/// (or rejected) rendering the requested [`OverlayState`].
+pub type OverlaySyncFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), DesktopBackendError>> + Send>>;
+
+/// Callback invoked whenever `DesktopFs` updates click-through visible presence overlay state
+/// on macOS (for example, connected to `Alan.app`'s native click-through overlay host).
+///
+/// When `state.visible` is true, the sink MUST confirm that the native click-through overlay
+/// window is actually displayed on screen before returning `Ok(())`, failing closed with
+/// [`ErrorCode::NoAccess`] otherwise.
+pub type OverlaySyncSink = Arc<dyn Fn(&OverlayState) -> OverlaySyncFuture + Send + Sync>;
+
 /// Isolated macOS desktop platform adapter (Accessibility + `screencapture` + Secure Input).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MacOsDesktopPlatform {
     /// Serializes focus-dependent native Accessibility actions across applications so
     /// concurrent `aP` requests cannot interleave `frontmost = true` and `keystroke`/`click`.
     actuation_gate: Arc<Semaphore>,
+    /// Optional connected click-through presence overlay renderer sink (e.g. `Alan.app` bridge).
+    overlay_sink: Option<OverlaySyncSink>,
+    /// Shared identity of the active click-through Companion presence overlay window so
+    /// `CGWindowListCopyWindowInfo` hit tests exclude ONLY that overlay window.
+    trusted_overlay: Arc<std::sync::Mutex<Option<TrustedOverlayWindow>>>,
+}
+
+impl std::fmt::Debug for MacOsDesktopPlatform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MacOsDesktopPlatform")
+            .field("overlay_connected", &self.overlay_sink.is_some())
+            .finish()
+    }
 }
 
 impl Default for MacOsDesktopPlatform {
@@ -308,11 +357,40 @@ impl Default for MacOsDesktopPlatform {
 }
 
 impl MacOsDesktopPlatform {
-    /// Construct a new [`MacOsDesktopPlatform`].
+    /// Construct a new [`MacOsDesktopPlatform`] with no overlay host attached (fails closed
+    /// on visible overlay activation until a presence overlay host connects).
     pub fn new() -> Self {
         Self {
             actuation_gate: Arc::new(Semaphore::new(1)),
+            overlay_sink: None,
+            trusted_overlay: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// Construct a [`MacOsDesktopPlatform`] connected to a live click-through presence overlay
+    /// host sink (such as `Alan.app`'s companion bridge).
+    pub fn with_overlay_sink(sink: OverlaySyncSink) -> Self {
+        Self::with_overlay_host(sink, Arc::new(std::sync::Mutex::new(None)))
+    }
+
+    /// Construct a [`MacOsDesktopPlatform`] connected to a live click-through presence overlay
+    /// host sink and shared [`TrustedOverlayWindow`] tracker.
+    pub fn with_overlay_host(
+        sink: OverlaySyncSink,
+        trusted_overlay: Arc<std::sync::Mutex<Option<TrustedOverlayWindow>>>,
+    ) -> Self {
+        Self {
+            actuation_gate: Arc::new(Semaphore::new(1)),
+            overlay_sink: Some(sink),
+            trusted_overlay,
+        }
+    }
+
+    fn current_trusted_overlay(&self) -> Option<TrustedOverlayWindow> {
+        self.trusted_overlay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     async fn acquire_actuation_permit(
@@ -511,8 +589,15 @@ impl DesktopPlatform for MacOsDesktopPlatform {
     }
 
     async fn list_windows(&self) -> Result<Vec<DesktopWindowInfo>, DesktopBackendError> {
+        let trusted = self.current_trusted_overlay();
+        let arg = json!({
+            "overlay_owner_pid": trusted.as_ref().and_then(|t| t.owner_pid),
+            "overlay_window_id": trusted.as_ref().and_then(|t| t.window_id),
+            "overlay_title": COMPANION_OVERLAY_WINDOW_TITLE,
+        })
+        .to_string();
         let raw = self
-            .run_jxa(JXA_LIST_WINDOWS, None, DesktopCancelSignal::never())
+            .run_jxa(JXA_LIST_WINDOWS, Some(&arg), DesktopCancelSignal::never())
             .await?;
         let parsed: Vec<RawMacWindow> = serde_json::from_str(raw.trim()).map_err(|err| {
             DesktopBackendError::new(ErrorCode::Io, format!("parse macOS window list: {err}"))
@@ -655,6 +740,7 @@ impl DesktopPlatform for MacOsDesktopPlatform {
             ));
         }
         let _permit = self.acquire_actuation_permit(&mut cancel).await?;
+        let trusted = self.current_trusted_overlay();
         let arg = json!({
             "pid": pid,
             "action": request.action,
@@ -662,6 +748,9 @@ impl DesktopPlatform for MacOsDesktopPlatform {
             "point": request.point,
             "target_ref": request.target_ref,
             "window_id": request.window_id,
+            "overlay_owner_pid": trusted.as_ref().and_then(|t| t.owner_pid),
+            "overlay_window_id": trusted.as_ref().and_then(|t| t.window_id),
+            "overlay_title": COMPANION_OVERLAY_WINDOW_TITLE,
         })
         .to_string();
         let raw = self.run_jxa(JXA_AX_ACT, Some(&arg), cancel).await?;
@@ -681,6 +770,9 @@ impl DesktopPlatform for MacOsDesktopPlatform {
     }
 
     async fn sync_overlay(&self, state: &OverlayState) -> Result<(), DesktopBackendError> {
+        if let Some(sink) = &self.overlay_sink {
+            return sink(state).await;
+        }
         if state.visible {
             return Err(DesktopBackendError::new(
                 ErrorCode::NoAccess,
@@ -714,6 +806,7 @@ mod tests {
         // without requiring Accessibility TCC permissions.
         let platform = MacOsDesktopPlatform::new();
         for (name, script) in [
+            ("JXA_LIST_WINDOWS", JXA_LIST_WINDOWS),
             ("JXA_AX_SNAPSHOT", JXA_AX_SNAPSHOT),
             ("JXA_AX_ACT", JXA_AX_ACT),
         ] {
@@ -724,6 +817,33 @@ mod tests {
                 .unwrap_or_else(|err| panic!("{name} failed JXA syntax parse: {err}"));
             assert_eq!(out.trim(), "ok");
         }
+        // Verify `isTrustedCompanionOverlay` skips ONLY the trusted Companion overlay window
+        // while preserving occlusion checks for Alan.app's normal windows and unrelated apps.
+        let overlay_test_harness = format!(
+            "{JXA_AX_ACT}\nfunction run() {{\n\
+             const reqExact = {{ overlay_owner_pid: 4242, overlay_window_id: 9001, overlay_title: '{COMPANION_OVERLAY_WINDOW_TITLE}' }};\n\
+             const reqFallback = {{ overlay_owner_pid: 4242, overlay_window_id: null, overlay_title: '{COMPANION_OVERLAY_WINDOW_TITLE}' }};\n\
+             return JSON.stringify({{\n\
+               exact_match: isTrustedCompanionOverlay({{ kCGWindowOwnerPID: 4242, kCGWindowNumber: 9001, kCGWindowLayer: 26, kCGWindowName: '' }}, reqExact),\n\
+               same_pid_other_win: isTrustedCompanionOverlay({{ kCGWindowOwnerPID: 4242, kCGWindowNumber: 9002, kCGWindowLayer: 0, kCGWindowName: 'Alan' }}, reqExact),\n\
+               other_pid_same_wid: isTrustedCompanionOverlay({{ kCGWindowOwnerPID: 9999, kCGWindowNumber: 9001, kCGWindowLayer: 26, kCGWindowName: '{COMPANION_OVERLAY_WINDOW_TITLE}' }}, reqExact),\n\
+               fallback_elevated: isTrustedCompanionOverlay({{ kCGWindowOwnerPID: 4242, kCGWindowNumber: 9001, kCGWindowLayer: 26, kCGWindowName: '{COMPANION_OVERLAY_WINDOW_TITLE}' }}, reqFallback),\n\
+               fallback_layer0_rejected: isTrustedCompanionOverlay({{ kCGWindowOwnerPID: 4242, kCGWindowNumber: 9002, kCGWindowLayer: 0, kCGWindowName: '{COMPANION_OVERLAY_WINDOW_TITLE}' }}, reqFallback),\n\
+               no_overlay_rejected: isTrustedCompanionOverlay({{ kCGWindowOwnerPID: 4242, kCGWindowNumber: 9001, kCGWindowLayer: 26, kCGWindowName: '{COMPANION_OVERLAY_WINDOW_TITLE}' }}, {{}}),\n\
+             }});\n\
+             }}"
+        );
+        let probe = platform
+            .run_jxa(&overlay_test_harness, None, DesktopCancelSignal::never())
+            .await
+            .expect("evaluate JXA overlay filter");
+        let parsed: Value = serde_json::from_str(probe.trim()).expect("parse overlay filter probe");
+        assert_eq!(parsed["exact_match"], json!(true));
+        assert_eq!(parsed["same_pid_other_win"], json!(false));
+        assert_eq!(parsed["other_pid_same_wid"], json!(false));
+        assert_eq!(parsed["fallback_elevated"], json!(true));
+        assert_eq!(parsed["fallback_layer0_rejected"], json!(false));
+        assert_eq!(parsed["no_overlay_rejected"], json!(false));
         assert!(JXA_AX_SNAPSHOT.contains("'ax-win-' + w + '-el-' + i"));
         assert!(JXA_AX_SNAPSHOT.contains("bounds: readBounds(el)"));
         assert!(JXA_AX_ACT.contains("/^ax-win-(\\d+)-el-(\\d+)$/"));
@@ -820,5 +940,26 @@ mod tests {
             .await
             .expect_err("visible overlay without connected renderer must fail closed");
         assert_eq!(err.code, ErrorCode::NoAccess);
+
+        // Connected overlay host sink receives visible updates and propagates fail-closed errors.
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+        let seen_clone = Arc::clone(&seen);
+        let connected = MacOsDesktopPlatform::with_overlay_sink(Arc::new(move |state| {
+            let visible = state.visible;
+            let seen_clone = Arc::clone(&seen_clone);
+            Box::pin(async move {
+                seen_clone.lock().unwrap().push(visible);
+                Ok(())
+            })
+        }));
+        connected
+            .sync_overlay(&visible)
+            .await
+            .expect("connected overlay host accepts visible state");
+        connected
+            .sync_overlay(&hidden)
+            .await
+            .expect("connected overlay host accepts hidden state");
+        assert_eq!(*seen.lock().unwrap(), vec![true, false]);
     }
 }

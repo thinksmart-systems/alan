@@ -53,6 +53,7 @@ pub enum SettingsTab {
     #[default]
     General,
     Remote,
+    Companion,
     Routing,
     Accounts,
     Pools,
@@ -64,6 +65,7 @@ pub enum SettingsTab {
 impl_agent_choice!(SettingsTab {
     General => "general", "General";
     Remote => "remote", "Remote";
+    Companion => "companion", "Companion";
     Routing => "routing", "Models";
     Accounts => "accounts", "Accounts";
     Pools => "pools", "Pools";

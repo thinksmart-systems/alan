@@ -1,6 +1,7 @@
 //! Full-page Settings (`⌘,`): General first (appearance, defaults for new
 //! projects, command line), then connections and extensions.
 
+pub(crate) mod companion;
 mod custom_endpoint;
 mod general;
 mod integrations;
@@ -45,6 +46,70 @@ pub(crate) fn register_settings_controls(store: Store) {
         .section("Settings"),
     );
 
+    let mut off_page = vec![
+        OffPageDescriptor::new("tabs")
+            .id(ids::SETTINGS_TAB)
+            .label("Settings Tab")
+            .closed(true)
+            .reveals(true)
+            .items(<SettingsTab as nsh_ui_sdk::AgentChoice>::agent_items())
+            .actions(["setValue"]),
+        OffPageDescriptor::new("select")
+            .id(ids::SETTINGS_LAUNCH_MODE)
+            .label("Default Launch Mode")
+            .closed(true)
+            .items(vec![
+                AgentItem::new("fresh", "Standard"),
+                AgentItem::new("ephemeral", "Ephemeral"),
+            ])
+            .actions(["setValue"]),
+        OffPageDescriptor::new("select")
+            .id(ids::SETTINGS_POSTURE)
+            .label("Approvals for new chats")
+            .closed(true)
+            .confirm("Change approvals for new chats?")
+            .items(crate::host_runner::Posture::agent_items())
+            .actions(["setValue"]),
+        OffPageDescriptor::new("input")
+            .id(ids::SETTINGS_MCP_JSON)
+            .label("Quick Add mcp.json")
+            .secret(true)
+            .actions(["setValue", "clear"]),
+        OffPageDescriptor::new("switch")
+            .id(ids::SETTINGS_MCP_ALLOW_NET)
+            .label("Allow Stdio Network")
+            .actions(["setChecked"]),
+        OffPageDescriptor::new("button")
+            .id(ids::SETTINGS_MCP)
+            .label("Quartermaster MCP")
+            .confirm("Modify Quartermaster MCP package configuration?")
+            .actions(["install", "enable", "disable", "uninstall"]),
+        OffPageDescriptor::new("search-field")
+            .id(ids::SETTINGS_MEMORY_QUERY)
+            .label("Memory Search Query")
+            .actions(["setQuery", "setValue", "clear"]),
+        OffPageDescriptor::new("switch")
+            .id(ids::SETTINGS_REMOTE_REACHABILITY)
+            .label("Remote Reachability")
+            .confirm("Enable or disable Remote Reachability on this host?")
+            .actions(["setChecked"]),
+        OffPageDescriptor::new("input")
+            .id(ids::SETTINGS_REMOTE_JOIN_TOKEN)
+            .label("Remote Pairing Token Input")
+            .secret(true)
+            .actions(["setValue", "clear"]),
+        OffPageDescriptor::new("button")
+            .id(ids::SETTINGS_REMOTE_PAIR_TOKEN)
+            .label("Generate Remote Pairing QR")
+            .actions(["generate", "clear"]),
+        OffPageDescriptor::new("button")
+            .id(ids::SETTINGS_REMOTE_PEERS)
+            .label("Paired Remote Peers")
+            .confirm("Modify paired remote peer trust or attachment?")
+            .actions(["refresh", "attach", "disconnect", "revoke"]),
+    ];
+    off_page.extend(companion::off_page_descriptors());
+
     let _ = use_dialog_parts(
         DialogPartsConfig::new(
             ids::SETTINGS_OPEN,
@@ -60,68 +125,7 @@ pub(crate) fn register_settings_controls(store: Store) {
         )
         .close_on_backdrop(false)
         .section("Settings")
-        .off_page(vec![
-            OffPageDescriptor::new("tabs")
-                .id(ids::SETTINGS_TAB)
-                .label("Settings Tab")
-                .closed(true)
-                .reveals(true)
-                .items(<SettingsTab as nsh_ui_sdk::AgentChoice>::agent_items())
-                .actions(["setValue"]),
-            OffPageDescriptor::new("select")
-                .id(ids::SETTINGS_LAUNCH_MODE)
-                .label("Default Launch Mode")
-                .closed(true)
-                .items(vec![
-                    AgentItem::new("fresh", "Standard"),
-                    AgentItem::new("ephemeral", "Ephemeral"),
-                ])
-                .actions(["setValue"]),
-            OffPageDescriptor::new("select")
-                .id(ids::SETTINGS_POSTURE)
-                .label("Approvals for new chats")
-                .closed(true)
-                .confirm("Change approvals for new chats?")
-                .items(crate::host_runner::Posture::agent_items())
-                .actions(["setValue"]),
-            OffPageDescriptor::new("input")
-                .id(ids::SETTINGS_MCP_JSON)
-                .label("Quick Add mcp.json")
-                .secret(true)
-                .actions(["setValue", "clear"]),
-            OffPageDescriptor::new("switch")
-                .id(ids::SETTINGS_MCP_ALLOW_NET)
-                .label("Allow Stdio Network")
-                .actions(["setChecked"]),
-            OffPageDescriptor::new("button")
-                .id(ids::SETTINGS_MCP)
-                .label("Quartermaster MCP")
-                .confirm("Modify Quartermaster MCP package configuration?")
-                .actions(["install", "enable", "disable", "uninstall"]),
-            OffPageDescriptor::new("search-field")
-                .id(ids::SETTINGS_MEMORY_QUERY)
-                .label("Memory Search Query")
-                .actions(["setQuery", "setValue", "clear"]),
-            OffPageDescriptor::new("switch")
-                .id(ids::SETTINGS_REMOTE_REACHABILITY)
-                .label("Remote Reachability")
-                .confirm("Enable or disable Remote Reachability on this host?")
-                .actions(["setChecked"]),
-            OffPageDescriptor::new("input")
-                .id(ids::SETTINGS_REMOTE_JOIN_TOKEN)
-                .label("Remote Pairing Token Input")
-                .secret(true)
-                .actions(["setValue", "clear"]),
-            OffPageDescriptor::new("button")
-                .id(ids::SETTINGS_REMOTE_PAIR_TOKEN)
-                .label("Generate Remote Pairing QR")
-                .actions(["generate", "clear"]),
-            OffPageDescriptor::new("button")
-                .id(ids::SETTINGS_REMOTE_PEERS)
-                .label("Paired Remote Peers")
-                .confirm("Modify paired remote peer trust or attachment?")
-                .actions(["refresh", "attach", "disconnect", "revoke"]),
-        ]),
+        .off_page(off_page),
     );
 
     use_revealed_scope_unit(
@@ -457,6 +461,7 @@ pub(crate) fn register_settings_controls(store: Store) {
                     )
                 },
             );
+            companion::register_controls(store);
         },
     );
 }
@@ -488,6 +493,13 @@ pub fn render_rail(store: Store) -> View {
             "remote",
             "Remote",
             SettingsTab::Remote,
+        ))
+        .child(nav_item(
+            store,
+            tab_parts.as_ref(),
+            "companion",
+            "Companion",
+            SettingsTab::Companion,
         ))
         .child(group("Intelligence", false))
         .child(nav_item(
@@ -608,6 +620,10 @@ pub fn render_page(store: Store) -> View {
         .child(when(
             move || store.settings_tab.get() == SettingsTab::Remote,
             move || remote::render(store),
+        ))
+        .child(when(
+            move || store.settings_tab.get() == SettingsTab::Companion,
+            move || companion::render(store),
         ));
     if let Some(d) = &dialog {
         (stage, _) = d.bind_content(stage);
@@ -625,6 +641,7 @@ fn nav_item(
     let icon_path = match tab {
         SettingsTab::General => include_str!("../../assets/iconmcp/sliders.path"),
         SettingsTab::Remote => include_str!("../../assets/iconmcp/globe.path"),
+        SettingsTab::Companion => include_str!("../../assets/iconmcp/monitor.path"),
         SettingsTab::Routing => include_str!("../../assets/iconmcp/model-cube.path"),
         SettingsTab::Accounts => include_str!("../../assets/iconmcp/user.path"),
         SettingsTab::Pools => include_str!("../../assets/iconmcp/layers.path"),

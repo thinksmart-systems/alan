@@ -1,6 +1,6 @@
 //! CLI bridge and `alan remote proxy` child-process runner for `apps/alan-gui`.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +11,9 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::cli_bridge::run_alan_sync;
+use crate::companion::bridge::{
+    CompanionBridgeCommand, CompanionBridgeEvent, encode_bridge_command, parse_bridge_event_line,
+};
 use crate::discovery::{Candidate, HostStatus, MIN_CLIENT_PROTOCOL};
 use crate::host_runner::{await_exit, resolve_alan_bin};
 
@@ -148,10 +151,14 @@ pub fn parse_proxy_error_line(line: &str) -> Option<(bool, String)> {
     (wire.event_type == "remote_error").then_some((wire.offline, wire.reason))
 }
 
-/// Child `alan remote proxy` bridge carrying raw `aP` over Iroh QUIC for one attached remote peer.
+type CompanionListenerSlot = Arc<Mutex<Option<Arc<dyn Fn(CompanionBridgeEvent) + Send + Sync>>>>;
+
+/// Child `alan remote proxy` bridge carrying raw `aP` over Iroh QUIC for one attached remote peer
+/// (and optional opt-in Owner Companion `/mnt/term` streams over the same authenticated connection).
 pub struct RemoteProxy {
     pub ready: ParsedRemoteReady,
     stdin: Option<ChildStdin>,
+    companion_listener: CompanionListenerSlot,
     child: Child,
 }
 
@@ -197,50 +204,84 @@ impl RemoteProxy {
         let (tx, rx) =
             std::sync::mpsc::channel::<std::result::Result<ParsedRemoteReady, ProxySpawnFailure>>();
         let capture_flag = Arc::clone(&capture_stderr);
+        let companion_listener: CompanionListenerSlot = Arc::new(Mutex::new(None));
+        let listener_for_reader = Arc::clone(&companion_listener);
         std::thread::Builder::new()
             .name("alan-remote-proxy-wait".into())
             .spawn(move || {
                 let mut reader = BufReader::new(stdout);
                 let mut line = String::new();
+                let mut sent_ready = false;
                 loop {
                     line.clear();
                     match reader.read_line(&mut line) {
                         Ok(0) => {
-                            if let Some(handle) = stderr_thread {
-                                let _ = handle.join();
-                            }
-                            let raw_tail = stderr_tail
+                            if !sent_ready {
+                                if let Some(handle) = stderr_thread {
+                                    let _ = handle.join();
+                                }
+                                let raw_tail = stderr_tail
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .clone();
+                                let err_text = String::from_utf8_lossy(&raw_tail);
+                                let (offline, reason) = if err_text.trim().is_empty() {
+                                    (true, "remote host is offline or unreachable".to_string())
+                                } else {
+                                    (false, err_text.trim().to_string())
+                                };
+                                let _ = tx.send(Err(ProxySpawnFailure { offline, reason }));
+                            } else if let Some(cb) = listener_for_reader
                                 .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                .clone();
-                            let err_text = String::from_utf8_lossy(&raw_tail);
-                            let (offline, reason) = if err_text.trim().is_empty() {
-                                (true, "remote host is offline or unreachable".to_string())
-                            } else {
-                                (false, err_text.trim().to_string())
-                            };
-                            let _ = tx.send(Err(ProxySpawnFailure { offline, reason }));
+                                .unwrap_or_else(|p| p.into_inner())
+                                .clone()
+                            {
+                                cb(CompanionBridgeEvent::CompanionRevoked {
+                                    request_id: None,
+                                    reason: "transport_disconnected".to_string(),
+                                });
+                            }
                             break;
                         }
                         Ok(_) => {
-                            if let Ok(ready) = parse_proxy_ready_line(&line) {
-                                capture_flag.store(false, Ordering::Relaxed);
-                                let _ = tx.send(Ok(ready));
-                                let _ = std::io::copy(&mut reader, &mut std::io::sink());
-                                break;
-                            }
-                            if let Some((offline, reason)) = parse_proxy_error_line(&line) {
-                                capture_flag.store(false, Ordering::Relaxed);
-                                let _ = tx.send(Err(ProxySpawnFailure { offline, reason }));
-                                break;
+                            if !sent_ready {
+                                if let Ok(ready) = parse_proxy_ready_line(&line) {
+                                    capture_flag.store(false, Ordering::Relaxed);
+                                    sent_ready = true;
+                                    let _ = tx.send(Ok(ready));
+                                    continue;
+                                }
+                                if let Some((offline, reason)) = parse_proxy_error_line(&line) {
+                                    capture_flag.store(false, Ordering::Relaxed);
+                                    let _ = tx.send(Err(ProxySpawnFailure { offline, reason }));
+                                    break;
+                                }
+                            } else if let Some(event) = parse_bridge_event_line(&line)
+                                && let Some(cb) = listener_for_reader
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .clone()
+                            {
+                                cb(event);
                             }
                         }
                         Err(err) => {
                             capture_flag.store(false, Ordering::Relaxed);
-                            let _ = tx.send(Err(ProxySpawnFailure {
-                                offline: false,
-                                reason: format!("read remote proxy stdout: {err}"),
-                            }));
+                            if !sent_ready {
+                                let _ = tx.send(Err(ProxySpawnFailure {
+                                    offline: false,
+                                    reason: format!("read remote proxy stdout: {err}"),
+                                }));
+                            } else if let Some(cb) = listener_for_reader
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .clone()
+                            {
+                                cb(CompanionBridgeEvent::CompanionRevoked {
+                                    request_id: None,
+                                    reason: "transport_disconnected".to_string(),
+                                });
+                            }
                             break;
                         }
                     }
@@ -272,8 +313,36 @@ impl RemoteProxy {
         Ok(Self {
             ready,
             stdin,
+            companion_listener,
             child,
         })
+    }
+
+    /// Register or clear the listener receiving Owner Companion `/mnt/term` events emitted
+    /// over this remote proxy's stdout channel.
+    pub fn set_companion_listener(
+        &mut self,
+        listener: Option<Arc<dyn Fn(CompanionBridgeEvent) + Send + Sync>>,
+    ) {
+        *self
+            .companion_listener
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = listener;
+    }
+
+    /// Forward an Owner Companion `/mnt/term` JSONL control command over this active Iroh proxy.
+    pub fn send_companion_command(&mut self, cmd: &CompanionBridgeCommand) -> Result<()> {
+        let line = encode_bridge_command(cmd)?;
+        let Some(stdin) = self.stdin.as_mut() else {
+            bail!("remote proxy stdin is closed");
+        };
+        stdin
+            .write_all(line.as_bytes())
+            .context("write companion command to remote proxy")?;
+        stdin
+            .flush()
+            .context("flush companion command to remote proxy")?;
+        Ok(())
     }
 
     pub fn shutdown(mut self, deadline: Instant) -> Result<()> {
@@ -307,8 +376,15 @@ pub fn issue_pairing_token_sync() -> Result<PairingTokenDto> {
     serde_json::from_str(&raw).context("decode `alan remote pair --json`")
 }
 
-pub fn join_remote_peer_sync(token: &str, label: Option<&str>) -> Result<PairedPeerDto> {
+pub fn join_remote_peer_sync(
+    token: &str,
+    label: Option<&str>,
+    as_companion: bool,
+) -> Result<PairedPeerDto> {
     let mut args = vec!["remote", "pair", "--join", token.trim(), "--json"];
+    if as_companion {
+        args.push("--companion");
+    }
     let clean_label = label.map(str::trim).filter(|s| !s.is_empty());
     if let Some(l) = clean_label {
         args.push("--label");
