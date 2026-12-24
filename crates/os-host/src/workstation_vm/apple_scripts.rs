@@ -167,7 +167,9 @@ pub(crate) fn apple_controlled_init_with_proj_sh() -> String {
          (\n\
              i=0\n\
              while [ \"$i\" -lt 200 ]; do\n\
-                 if [ -d /mnt/personal ] && [ ! /mnt/personal -ef /personal ]; then\n\
+                 if grep -q '^[^ ]* /mnt fuse' /proc/mounts 2>/dev/null \\\n\
+                     && [ -d /mnt/personal ] \\\n\
+                     && [ ! /mnt/personal -ef /personal ]; then\n\
                      if mount --bind /personal /mnt/personal 2>/dev/null; then\n\
                          exit 0\n\
                      fi\n\

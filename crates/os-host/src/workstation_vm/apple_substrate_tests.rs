@@ -91,6 +91,26 @@ fn apple_container_start_plan_preserves_existing_container_and_restores_overlay_
             capture_existing_before_delete: false
         }
     );
+
+    // 5. Protocol-version bump (e.g. v2 container before `/mnt/personal` mount) -> capture & recreate.
+    let mut legacy_v2_fp = fp.clone();
+    legacy_v2_fp.init_protocol_version = 2;
+    fs::write(
+        rootfs.join(".alan-apple-instance.json"),
+        serde_json::to_vec(&AppleInstanceMeta {
+            generation: gen_id,
+            fingerprint: legacy_v2_fp,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(ws_root.join(".alan-apple-gen"), format!("{gen_id}\n")).unwrap();
+    assert_eq!(
+        apple_container_start_plan(&ws_root, &rootfs, &fp, true),
+        AppleStartPlan::RecreateAndRestoreOverlay {
+            capture_existing_before_delete: true
+        }
+    );
 }
 
 #[test]
@@ -183,11 +203,13 @@ fn apple_container_create_args_enforce_controlled_init_and_capability_drop() {
     assert!(inner_loop.contains("^NoNewPrivs:[[:space:]]*1$"));
     assert!(inner_loop.contains("/mnt/personal"));
 
-    // Linux KVM boot script exposes `/mnt/personal` in both offline and projected (`--vsock`) modes.
+    // Linux KVM boot script exposes `/mnt/personal` in both offline and projected (`--vsock`) modes,
+    // waiting for Guest FUSE on `/mnt` in `/proc/mounts` before binding `/personal`.
     assert!(
         LIBKRUN_GUEST_BOOT_SH.contains("mount -t virtiofs personal /mnt/personal")
+            && LIBKRUN_GUEST_BOOT_SH.contains("grep -q '^[^ ]* /mnt fuse' /proc/mounts")
             && LIBKRUN_GUEST_BOOT_SH.contains("mount --bind /personal /mnt/personal"),
-        "Linux KVM boot script must expose /mnt/personal in offline and projected modes"
+        "Linux KVM boot script must wait for Guest FUSE on /mnt before binding /mnt/personal"
     );
 
     // With Host projection: adds `CAP_SYS_ADMIN`, spawns bounded init bind-mount helper for
@@ -200,6 +222,7 @@ fn apple_container_create_args_enforce_controlled_init_and_capability_drop() {
         "projected Apple VM bind-mounts /mnt/personal onto Guest FUSE /mnt rather than a shadowed VirtioFS bind"
     );
     let with_proj_init = apple_controlled_init_with_proj_sh();
+    assert!(with_proj_init.contains("grep -q '^[^ ]* /mnt fuse' /proc/mounts"));
     assert!(with_proj_init.contains("mount --bind /personal /mnt/personal"));
     assert!(with_proj_init.contains("ALAN_MOUNT_HELPER_PID"));
     assert!(

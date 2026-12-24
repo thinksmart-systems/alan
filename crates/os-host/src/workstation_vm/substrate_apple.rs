@@ -37,7 +37,7 @@ pub(crate) const APPLE_ROOTFS_OVERLAY_ARCHIVE: &str = "rootfs-overlay.tar";
 pub(crate) const APPLE_RESTORE_PENDING_FILE: &str = ".restore-pending";
 /// Bump whenever container entrypoint or init-phase protocol changes so existing containers
 /// capture their overlay and recreate cleanly under the new protocol.
-const APPLE_INIT_PROTOCOL_VERSION: u32 = 2;
+const APPLE_INIT_PROTOCOL_VERSION: u32 = 3;
 
 fn read_uuid_file(path: &Path) -> Option<Uuid> {
     std::fs::read_to_string(path)

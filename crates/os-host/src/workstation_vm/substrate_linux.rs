@@ -700,7 +700,9 @@ else
     (
         i=0
         while [ "$i" -lt 200 ]; do
-            if [ -d /mnt/personal ] && [ ! /mnt/personal -ef /personal ]; then
+            if grep -q '^[^ ]* /mnt fuse' /proc/mounts 2>/dev/null \
+                && [ -d /mnt/personal ] \
+                && [ ! /mnt/personal -ef /personal ]; then
                 if /sbin/alan-busybox mount --bind /personal /mnt/personal 2>/dev/null; then
                     exit 0
                 fi
