@@ -94,9 +94,35 @@ fn build_harness() -> ContractHarness {
         InProcessTransport::new(agentfs),
         Access::ReadWrite,
     );
+    let host_mount = crate::runtime::test_host_mount::TestHostMountFs::with_grants([
+        (
+            "proj-grant".to_string(),
+            json!({
+                "id": "proj-grant",
+                "label": "project",
+                "namespace_path": "/mnt/project",
+                "access": "read_write",
+                "provenance": "test",
+                "active": true,
+                "owner_pid": 1,
+            }),
+        ),
+        (
+            "other-grant".to_string(),
+            json!({
+                "id": "other-grant",
+                "label": "other",
+                "namespace_path": "/mnt/project",
+                "access": "read_only",
+                "provenance": "test",
+                "active": true,
+                "owner_pid": 1,
+            }),
+        ),
+    ]);
     ns.mount(
         "/mnt/host-mount",
-        InProcessTransport::new(crate::runtime::test_host_mount::TestHostMountFs::new()),
+        InProcessTransport::new(host_mount),
         Access::ReadWrite,
     );
     let grant_record = serde_json::to_vec(&json!({

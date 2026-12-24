@@ -68,6 +68,17 @@ impl TestHostMountFs {
         })
     }
 
+    pub(crate) fn with_grants(
+        grants: impl IntoIterator<Item = (String, serde_json::Value)>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(State {
+                grants: grants.into_iter().collect(),
+                ..State::default()
+            }),
+        })
+    }
+
     pub(crate) fn with_jit_ro_lease(catalog_target: &str, resolved_workstation: &str) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State {
