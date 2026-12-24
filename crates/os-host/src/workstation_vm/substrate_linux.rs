@@ -398,7 +398,7 @@ impl LibkrunKvmSubstrate {
     }
 
     #[cfg(target_os = "linux")]
-    fn prepare_persistent_rootfs(rootfs: &Path) -> Result<()> {
+    fn prepare_persistent_rootfs(rootfs: &Path, network_enabled: bool) -> Result<()> {
         // Idempotently ensure base FHS and Alan mountpoint directories exist inside the
         // persistent `disk/data/rootfs/` tree without ever deleting user-installed files.
         for sub in [
@@ -434,7 +434,42 @@ impl LibkrunKvmSubstrate {
         std::fs::write(sbin.join("alan-boot.sh"), LIBKRUN_GUEST_BOOT_SH)?;
         // `alan-guest-mount` invokes `/bin/sh /start` after mounting Guest FUSE and dropping caps.
         std::fs::write(rootfs.join("start"), LIBKRUN_GUEST_AGENT_LOOP_SH)?;
+        if network_enabled {
+            let guest_resolv = rootfs.join("etc/resolv.conf");
+            if !guest_resolv.exists()
+                && let Ok(host_resolv) = std::fs::read("/etc/resolv.conf")
+            {
+                let _ = std::fs::write(&guest_resolv, host_resolv);
+            }
+        }
         Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn build_unshare_launch_args(spec: &VmLaunchSpec) -> Vec<std::ffi::OsString> {
+        let mut args: Vec<std::ffi::OsString> =
+            vec!["--user".into(), "--map-root-user".into(), "--mount".into()];
+        if !spec.network_enabled {
+            args.push("--net".into());
+        }
+        args.extend([
+            "/usr/bin/python3".into(),
+            "-IS".into(),
+            "-c".into(),
+            LIBKRUN_PERSISTENT_BOOTSTRAP_PY.into(),
+            spec.rootfs_dir.as_os_str().to_os_string(),
+            spec.personal_dir.as_os_str().to_os_string(),
+            spec.cache_dir.as_os_str().to_os_string(),
+            spec.browser_profile_dir.as_os_str().to_os_string(),
+            spec.disk_image_path.as_os_str().to_os_string(),
+            spec.cpus.to_string().into(),
+            spec.memory_mib.to_string().into(),
+            if spec.network_enabled { "1" } else { "0" }.into(),
+        ]);
+        if let Some(ap_sock) = &spec.projection_ap_socket {
+            args.push(ap_sock.as_os_str().to_os_string());
+        }
+        args
     }
 
     #[cfg(target_os = "linux")]
@@ -444,30 +479,10 @@ impl LibkrunKvmSubstrate {
             "libkrun persistent rootfs directory missing: {}",
             spec.rootfs_dir.display()
         );
-        Self::prepare_persistent_rootfs(&spec.rootfs_dir)?;
+        Self::prepare_persistent_rootfs(&spec.rootfs_dir, spec.network_enabled)?;
 
         let mut launch = Command::new("/usr/bin/unshare");
-        launch.args(["--user", "--map-root-user", "--mount"]);
-        if !spec.network_enabled {
-            launch.arg("--net");
-        }
-        launch
-            .args([
-                "/usr/bin/python3",
-                "-IS",
-                "-c",
-                LIBKRUN_PERSISTENT_BOOTSTRAP_PY,
-            ])
-            .arg(&spec.rootfs_dir)
-            .arg(&spec.personal_dir)
-            .arg(&spec.cache_dir)
-            .arg(&spec.browser_profile_dir)
-            .arg(&spec.disk_image_path)
-            .arg(spec.cpus.to_string())
-            .arg(spec.memory_mib.to_string());
-        if let Some(ap_sock) = &spec.projection_ap_socket {
-            launch.arg(ap_sock);
-        }
+        launch.args(Self::build_unshare_launch_args(spec));
         launch.current_dir("/").env_clear();
 
         FramedGuestChannel::spawn(launch).await
@@ -763,9 +778,10 @@ while IFS= read -r line; do
 done
 "#;
 
-#[cfg(target_os = "linux")]
-const LIBKRUN_PERSISTENT_BOOTSTRAP_PY: &str = r#"
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const LIBKRUN_PERSISTENT_BOOTSTRAP_PY: &str = r#"
 import ctypes as c, os, sys
+KRUN_TSI_HIJACK_INET = 1 << 0
 lib = c.CDLL("libkrun.so.1")
 def checked(r):
     if r < 0:
@@ -780,10 +796,14 @@ checked(lib.krun_add_virtiofs(ctx, b"personal", os.fsencode(sys.argv[2])))
 checked(lib.krun_add_virtiofs(ctx, b"alan_cache", os.fsencode(sys.argv[3])))
 checked(lib.krun_add_virtiofs(ctx, b"alan_browser", os.fsencode(sys.argv[4])))
 checked(lib.krun_add_disk(ctx, b"alandisk", os.fsencode(sys.argv[5]), False))
+network_enabled = sys.argv[8] == "1"
+ap_sock = sys.argv[9] if len(sys.argv) >= 10 else None
 mode = b"--offline"
-if len(sys.argv) >= 9:
-    checked(lib.krun_add_vsock(ctx, 0))
-    checked(lib.krun_add_vsock_port(ctx, 9100, os.fsencode(sys.argv[8])))
+if network_enabled or ap_sock is not None:
+    tsi_features = KRUN_TSI_HIJACK_INET if network_enabled else 0
+    checked(lib.krun_add_vsock(ctx, tsi_features))
+if ap_sock is not None:
+    checked(lib.krun_add_vsock_port(ctx, 9100, os.fsencode(ap_sock)))
     mode = b"--vsock"
 args = (c.c_char_p * 4)(b"sh", b"/sbin/alan-boot.sh", mode, None)
 env = (c.c_char_p * 2)(b"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", None)

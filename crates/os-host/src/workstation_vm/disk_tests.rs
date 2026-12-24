@@ -285,6 +285,149 @@ fn rollback_and_reset_clean_up_retired_trees_with_read_only_directories() {
     assert_eq!(fs::read_dir(&layout.snapshots_dir).unwrap().count(), 0);
 }
 
+#[test]
+fn libkrun_bootstrap_configures_tsi_inet_networking_only_when_network_enabled() {
+    use std::path::PathBuf;
+
+    use super::substrate::VmLaunchSpec;
+    use super::substrate_linux::{LIBKRUN_PERSISTENT_BOOTSTRAP_PY, LibkrunKvmSubstrate};
+
+    let make_spec = |network_enabled: bool, ap_sock: Option<&str>| VmLaunchSpec {
+        workstation_name: "net-box".to_string(),
+        workstation_root: PathBuf::from("/ws"),
+        vm_id: "alan-ws-net-box".to_string(),
+        runtime_dir: PathBuf::from("/rt"),
+        disk_image_path: PathBuf::from("/ws/disk/image/private.img"),
+        personal_dir: PathBuf::from("/ws/disk/data/personal"),
+        cache_dir: PathBuf::from("/ws/disk/data/cache"),
+        browser_profile_dir: PathBuf::from("/ws/disk/data/browser-profile"),
+        rootfs_dir: PathBuf::from("/ws/disk/data/rootfs"),
+        projection_ap_socket: ap_sock.map(PathBuf::from),
+        projection_mount_point: ap_sock.map(|_| "/mnt/workstation".to_string()),
+        cpus: 2,
+        memory_mib: 2048,
+        network_enabled,
+    };
+
+    let run_py = |spec: &VmLaunchSpec| -> (Vec<String>, Vec<serde_json::Value>) {
+        let launch_args: Vec<String> = LibkrunKvmSubstrate::build_unshare_launch_args(spec)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let script_idx = launch_args
+            .iter()
+            .position(|a| a == LIBKRUN_PERSISTENT_BOOTSTRAP_PY)
+            .expect("bootstrap script in argv");
+        let py_args = &launch_args[script_idx + 1..];
+        let harness = r#"
+import ctypes, json, sys
+calls = []
+class FakeLib:
+    def __getattr__(self, name):
+        def fn(*args):
+            norm = []
+            for a in args:
+                if isinstance(a, bytes):
+                    norm.append(a.decode())
+                elif hasattr(a, "_length_"):
+                    norm.append([x.decode() if isinstance(x, bytes) else x for x in a])
+                else:
+                    norm.append(a)
+            calls.append([name, norm])
+            return 7 if name == "krun_create_ctx" else 0
+        return fn
+ctypes.CDLL = lambda name: FakeLib()
+sys.argv = ["bootstrap.py"] + sys.argv[2:]
+try:
+    exec(sys.argv_script, {"__name__": "__main__"})
+except SystemExit as exc:
+    assert exc.code == 125
+print(json.dumps(calls))
+"#;
+        let wrapper = format!(
+            "import sys\nsys.argv_script = {script:?}\n{harness}",
+            script = LIBKRUN_PERSISTENT_BOOTSTRAP_PY,
+        );
+        let out = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(&wrapper)
+            .arg("--")
+            .args(py_args)
+            .output()
+            .expect("run python3 libkrun bootstrap harness");
+        assert!(
+            out.status.success(),
+            "bootstrap harness failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let calls: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+        (launch_args, calls)
+    };
+
+    // 1. Offline without projection: `--net` present, NO `krun_add_vsock`, mode `--offline`.
+    let (args_off, calls_off) = run_py(&make_spec(false, None));
+    assert!(args_off.iter().any(|a| a == "--net"));
+    assert!(!calls_off.iter().any(|c| c[0] == "krun_add_vsock"));
+    assert!(
+        calls_off
+            .iter()
+            .any(|c| c[0] == "krun_set_exec" && c[1][2][2] == "--offline")
+    );
+
+    // 2. Offline with projection: `--net` present, `krun_add_vsock(ctx, 0)` + port 9100 + `--vsock`.
+    let (args_off_p, calls_off_p) = run_py(&make_spec(false, Some("/rt/ap.sock")));
+    assert!(args_off_p.iter().any(|a| a == "--net"));
+    assert!(
+        calls_off_p
+            .iter()
+            .any(|c| c[0] == "krun_add_vsock" && c[1][1] == 0)
+    );
+    assert!(
+        calls_off_p
+            .iter()
+            .any(|c| c[0] == "krun_add_vsock_port" && c[1][1] == 9100)
+    );
+    assert!(
+        calls_off_p
+            .iter()
+            .any(|c| c[0] == "krun_set_exec" && c[1][2][2] == "--vsock")
+    );
+
+    // 3. Network enabled without projection: `--net` omitted, `krun_add_vsock(ctx, 1)` (TSI INET only).
+    let (args_net, calls_net) = run_py(&make_spec(true, None));
+    assert!(!args_net.iter().any(|a| a == "--net"));
+    assert!(
+        calls_net
+            .iter()
+            .any(|c| c[0] == "krun_add_vsock" && c[1][1] == 1)
+    );
+    assert!(!calls_net.iter().any(|c| c[0] == "krun_add_vsock_port"));
+    assert!(
+        calls_net
+            .iter()
+            .any(|c| c[0] == "krun_set_exec" && c[1][2][2] == "--offline")
+    );
+
+    // 4. Network enabled with projection: `--net` omitted, `krun_add_vsock(ctx, 1)` + port 9100 + `--vsock`.
+    let (args_net_p, calls_net_p) = run_py(&make_spec(true, Some("/rt/ap.sock")));
+    assert!(!args_net_p.iter().any(|a| a == "--net"));
+    assert!(
+        calls_net_p
+            .iter()
+            .any(|c| c[0] == "krun_add_vsock" && c[1][1] == 1)
+    );
+    assert!(
+        calls_net_p
+            .iter()
+            .any(|c| c[0] == "krun_add_vsock_port" && c[1][1] == 9100)
+    );
+    assert!(
+        calls_net_p
+            .iter()
+            .any(|c| c[0] == "krun_set_exec" && c[1][2][2] == "--vsock")
+    );
+}
+
 #[tokio::test]
 async fn workstation_mount_adapter_exempts_personal_root_under_system_store_while_denying_siblings()
 {
