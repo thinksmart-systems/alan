@@ -1,5 +1,5 @@
 #![cfg_attr(
-    any(target_os = "linux", test),
+    unix,
     allow(
         unsafe_code,
         reason = "process-group SIGSTOP/SIGCONT/SIGKILL for crash-consistent online snapshots and cancelled/timed-out guest workload termination"
@@ -16,21 +16,14 @@
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
 use std::path::Path;
-#[cfg(any(target_os = "linux", test))]
 use std::process::Stdio;
-#[cfg(any(target_os = "linux", test))]
 use std::sync::Arc;
-#[cfg(any(target_os = "linux", test))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-#[cfg(any(target_os = "linux", test))]
-use anyhow::ensure;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
-#[cfg(any(target_os = "linux", test))]
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
-#[cfg(any(target_os = "linux", test))]
 use tokio::process::Command;
 
 use super::host_projection::ProjectionBridgeMode;
@@ -39,12 +32,9 @@ use super::substrate::{
 };
 
 /// Maximum single-stream output captured per framed guest command (32 MiB).
-#[cfg(any(target_os = "linux", test))]
 const MAX_GUEST_EXEC_STREAM_BYTES: usize = 32 * 1024 * 1024;
 /// Startup readiness line emitted once by the guest agent loop after mounting persistent volumes.
-#[cfg(any(target_os = "linux", test))]
 pub(crate) const GUEST_READY_MARKER: &str = "alan-workstation-ready";
-#[cfg(any(target_os = "linux", test))]
 const GUEST_BOOT_TIMEOUT: Duration = Duration::from_secs(20);
 #[cfg(target_os = "linux")]
 const GUEST_SUSPEND_POLL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -96,7 +86,6 @@ pub(crate) fn write_executable_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
 ///
 /// Escapes `\`, `\n`, and `\r` so arbitrary multi-line shell commands, leading/trailing spaces,
 /// quotes, and `%` characters cross the pipe verbatim with zero octal ambiguity.
-#[cfg(any(target_os = "linux", test))]
 pub(crate) fn encode_guest_exec_wire_line(sentinel: &str, command: &str) -> Result<String> {
     ensure!(
         !sentinel.is_empty() && !sentinel.contains([' ', '\t', '\n', '\r']),
@@ -123,7 +112,6 @@ pub(crate) fn encode_guest_exec_wire_line(sentinel: &str, command: &str) -> Resu
 
 /// Read one byte-length framed response `<sentinel> <exit_code> <stdout_len> <stderr_len>\n`
 /// followed by exact `stdout_len` + `stderr_len` raw bytes.
-#[cfg(any(target_os = "linux", test))]
 pub(crate) async fn read_framed_guest_exec_response<R>(
     reader: &mut R,
     expected_sentinel: &str,
@@ -136,7 +124,7 @@ where
         .read_line(&mut header)
         .await
         .context("read framed guest exec header")?;
-    ensure!(n > 0, "libkrun guest closed stdout unexpectedly");
+    ensure!(n > 0, "persistent VM guest closed stdout unexpectedly");
     let parts: Vec<&str> = header.trim_end_matches(['\r', '\n']).split(' ').collect();
     ensure!(
         parts.len() == 4 && parts[0] == expected_sentinel,
@@ -175,7 +163,6 @@ where
     })
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn signal_process_group(pid: u32, sig: libc::c_int) -> Result<()> {
     let pgid = i32::try_from(pid).context("guest process pid exceeds pid_t")?;
     // SAFETY: `pgid` was launched with `process_group(0)` so `-pgid` targets only this isolated
@@ -190,14 +177,12 @@ fn signal_process_group(pid: u32, sig: libc::c_int) -> Result<()> {
 
 /// Drop guard that immediately terminates a guest process group and marks the channel for
 /// clean restart if an in-flight `exec` future is cancelled or fails mid-frame.
-#[cfg(any(target_os = "linux", test))]
 struct ExecCancelGuard {
     pid: u32,
     needs_restart: Arc<AtomicBool>,
     completed: bool,
 }
 
-#[cfg(any(target_os = "linux", test))]
 impl Drop for ExecCancelGuard {
     fn drop(&mut self) {
         if !self.completed {
@@ -209,9 +194,8 @@ impl Drop for ExecCancelGuard {
 
 /// Cancel-safe, byte-length framed stdio channel over an isolated process-group guest process.
 ///
-/// Used directly by [`LibkrunKvmSubstrate`] on Linux and tested end-to-end against `/bin/sh` on
-/// both macOS and Linux CI.
-#[cfg(any(target_os = "linux", test))]
+/// Shared across [`LibkrunKvmSubstrate`] on Linux and [`super::substrate_apple::AppleContainerSubstrate`]
+/// on macOS, and tested end-to-end against `/bin/sh` on both macOS and Linux CI.
 pub(crate) struct FramedGuestChannel {
     child: tokio::process::Child,
     pid: u32,
@@ -220,7 +204,6 @@ pub(crate) struct FramedGuestChannel {
     needs_restart: Arc<AtomicBool>,
 }
 
-#[cfg(any(target_os = "linux", test))]
 impl FramedGuestChannel {
     pub(crate) async fn spawn(mut cmd: Command) -> Result<Self> {
         // Isolate the child into its own process group so `SIGSTOP`/`SIGCONT` snapshots and
@@ -267,6 +250,7 @@ impl FramedGuestChannel {
         })
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn pid(&self) -> u32 {
         self.pid
     }
@@ -710,12 +694,12 @@ fi
 exec /sbin/alan-mount "$1"
 "#;
 
-/// Byte-length framed POSIX shell execution loop run inside the Linux KVM guest.
+/// Byte-length framed POSIX shell execution loop run inside persistent Workstation VM guests.
 ///
-/// Compiled on Linux and in tests so unit tests execute the exact guest script against a real
-/// `/bin/sh` child process on both macOS and Linux CI. Timeouts and host cancellations terminate
-/// and reap the isolated guest process group atomically so no descendant can outlive a command.
-#[cfg(any(target_os = "linux", test))]
+/// Shared across Linux KVM (`libkrun`) and macOS Apple Silicon (`apple/container`) after their
+/// controlled initialization phase drops all Linux capabilities and sets `NoNewPrivs=1`.
+/// Timeouts and host cancellations terminate and reap the isolated guest process group atomically
+/// so no descendant can outlive a command.
 pub(crate) const LIBKRUN_GUEST_AGENT_LOOP_SH: &str = r#"cd "${ALAN_GUEST_WORKDIR:-/personal}" || exit 1
 printf 'alan-workstation-ready\n'
 while IFS= read -r line; do

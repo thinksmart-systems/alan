@@ -21,8 +21,11 @@ mod mount_adapter;
 #[cfg(any(test, feature = "test-utils"))]
 mod simulated_substrate;
 pub mod substrate;
+mod substrate_apple;
 mod substrate_linux;
 
+#[cfg(test)]
+mod apple_substrate_tests;
 #[cfg(test)]
 mod execution_tests;
 #[cfg(test)]
