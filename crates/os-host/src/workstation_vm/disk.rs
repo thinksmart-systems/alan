@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -659,15 +659,16 @@ where
         let src_path = entry.path();
         let dst_path = dst.join(entry.file_name());
         let meta = fs::symlink_metadata(&src_path).map_err(|e| CloneTreeError::Other(e.into()))?;
-        if meta.file_type().is_symlink() {
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
             let target = fs::read_link(&src_path).map_err(|e| CloneTreeError::Other(e.into()))?;
             std::os::unix::fs::symlink(target, &dst_path)
                 .map_err(|e| CloneTreeError::Other(e.into()))?;
             preserve_symlink_times(&dst_path, &meta)
                 .map_err(|e| CloneTreeError::Other(e.into()))?;
-        } else if meta.is_dir() {
+        } else if file_type.is_dir() {
             clone_dir_tree(&src_path, &dst_path, hard_links, clone_file)?;
-        } else if meta.is_file() {
+        } else if file_type.is_file() {
             let key = (meta.dev(), meta.ino());
             if meta.nlink() > 1
                 && let Some(existing) = hard_links.get(&key)
@@ -679,11 +680,47 @@ where
                     hard_links.insert(key, dst_path);
                 }
             }
+        } else if file_type.is_fifo() {
+            let key = (meta.dev(), meta.ino());
+            if meta.nlink() > 1
+                && let Some(existing) = hard_links.get(&key)
+            {
+                fs::hard_link(existing, &dst_path).map_err(|e| CloneTreeError::Other(e.into()))?;
+            } else {
+                clone_fifo(&dst_path, &meta).map_err(CloneTreeError::Other)?;
+                if meta.nlink() > 1 {
+                    hard_links.insert(key, dst_path);
+                }
+            }
+        } else {
+            return Err(CloneTreeError::Other(anyhow::anyhow!(
+                "unsupported persistent filesystem entry type at {}",
+                src_path.display()
+            )));
         }
     }
     preserve_path_times(dst, &src_meta).map_err(|e| CloneTreeError::Other(e.into()))?;
     fs::set_permissions(dst, fs::Permissions::from_mode(src_meta.mode() & 0o7777))
         .map_err(|e| CloneTreeError::Other(e.into()))?;
+    Ok(())
+}
+
+fn clone_fifo(dst: &Path, src_meta: &fs::Metadata) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    const FIFO_CREATE_MODE: libc::mode_t = 0o600;
+    let dst_c = CString::new(dst.as_os_str().as_bytes()).context("NUL byte in FIFO path")?;
+    // SAFETY: `dst_c` is a valid NUL-terminated path; `mkfifo` creates a new named pipe.
+    let rc = unsafe { libc::mkfifo(dst_c.as_ptr(), FIFO_CREATE_MODE) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("create named pipe {}", dst.display()));
+    }
+    fs::set_permissions(dst, fs::Permissions::from_mode(src_meta.mode() & 0o7777))
+        .with_context(|| format!("restore named pipe permissions {}", dst.display()))?;
+    preserve_path_times(dst, src_meta)
+        .with_context(|| format!("restore named pipe timestamps {}", dst.display()))?;
     Ok(())
 }
 

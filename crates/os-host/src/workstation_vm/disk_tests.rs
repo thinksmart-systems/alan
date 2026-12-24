@@ -182,6 +182,67 @@ fn sparse_copy_and_snapshot_rollback_preserve_timestamps_permissions_and_hard_li
     assert_eq!(fs::read(&ws_link_a).unwrap(), b"linked-after-rollback");
 }
 
+#[test]
+fn snapshot_clone_preserves_named_pipes_and_rejects_unsupported_sockets() {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::net::UnixListener;
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let layout = WorkstationDiskLayout::from_root(dir.path().join("ws-fifo"));
+    layout.ensure_provisioned(MIN_DISK_SIZE_BYTES).unwrap();
+
+    // Create a named pipe with explicit mode `0o664`, backdated mtime, and a hard-link alias.
+    let ref_file = dir.path().join("ref-time");
+    fs::write(&ref_file, b"t").unwrap();
+    let fifo_mtime = set_mtime(&ref_file, 1_700_000_180);
+    let fifo_a = layout.personal_dir.join("jobs.fifo");
+    let fifo_b = layout.personal_dir.join("jobs-alias.fifo");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo_a)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    fs::set_permissions(&fifo_a, fs::Permissions::from_mode(0o664)).unwrap();
+    preserve_path_times(&fifo_a, &fs::metadata(&ref_file).unwrap()).unwrap();
+    fs::hard_link(&fifo_a, &fifo_b).unwrap();
+
+    // 1. Direct sparse-copy traversal preserves FIFO type, mode, mtime, and hard-link inode.
+    let copied = dir.path().join("sparse-fifo-copy");
+    copy_dir_sparse_preserving(&layout.personal_dir, &copied).unwrap();
+    let c_a = fs::symlink_metadata(copied.join("jobs.fifo")).unwrap();
+    let c_b = fs::symlink_metadata(copied.join("jobs-alias.fifo")).unwrap();
+    assert!(c_a.file_type().is_fifo());
+    assert_eq!(c_a.mode() & 0o7777, 0o664);
+    assert_eq!(c_a.modified().unwrap(), fifo_mtime);
+    assert_eq!(c_a.ino(), c_b.ino());
+    assert_eq!(c_a.nlink(), 2);
+
+    // 2. Full snapshot + destructive removal + rollback restores the FIFO intact.
+    layout.create_snapshot("snap-fifo", None).unwrap();
+    fs::remove_file(&fifo_a).unwrap();
+    fs::remove_file(&fifo_b).unwrap();
+    layout.rollback_to_snapshot("snap-fifo").unwrap();
+    let r_a = fs::symlink_metadata(&fifo_a).unwrap();
+    let r_b = fs::symlink_metadata(&fifo_b).unwrap();
+    assert!(r_a.file_type().is_fifo());
+    assert_eq!(r_a.mode() & 0o7777, 0o664);
+    assert_eq!(r_a.modified().unwrap(), fifo_mtime);
+    assert_eq!(r_a.ino(), r_b.ino());
+    assert_eq!(r_a.nlink(), 2);
+
+    // 3. Unsupported Unix domain socket fails closed instead of silently producing an incomplete snapshot.
+    let sock_path = layout.personal_dir.join("ephemeral.sock");
+    let _listener = UnixListener::bind(&sock_path).unwrap();
+    let err = layout
+        .create_snapshot("snap-with-socket", None)
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("unsupported persistent filesystem entry type"),
+        "expected explicit error for unsupported socket entry, got {err:#}"
+    );
+}
+
 #[tokio::test]
 async fn workstation_mount_adapter_exempts_personal_root_under_system_store_while_denying_siblings()
 {
