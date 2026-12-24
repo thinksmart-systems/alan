@@ -50,6 +50,12 @@ impl ThemePalette {
     /// Root full-bleed canvas (`#FFFFFF` pure white light / `#000000` OLED dark).
     pub const BG_CANVAS: AdaptiveColor = AdaptiveColor::rgb(0xFFFFFF, 0x000000);
 
+    /// Native iOS Inset Grouped sheet background (`#F2F2F7` light / `#000000` OLED dark).
+    pub const BG_GROUPED: AdaptiveColor = AdaptiveColor::rgb(0xF2F2F7, 0x000000);
+
+    /// Native iOS Inset Grouped card fill (`#FFFFFF` light / `#1C1C1E` dark).
+    pub const SURFACE_GROUPED_CARD: AdaptiveColor = AdaptiveColor::rgb(0xFFFFFF, 0x1C1C1E);
+
     /// Elevated sheet / grouped section fill (`#F9F9FB` light / `#1C1C1E` dark).
     pub const SURFACE_CARD: AdaptiveColor = AdaptiveColor::rgb(0xF9F9FB, 0x1C1C1E);
 
@@ -258,6 +264,26 @@ pub mod icons {
         ("arrow_up", ARROW_UP),
         ("qr_code", QR_CODE),
     ];
+
+    /// Canonical desktop `Alan` wordmark vector outline (Go Medium, 22pt, tracking -1.1pt,
+    /// `43×22` coordinate box), shared directly with `apps/alan-gui/src/desktop/alan.path`.
+    pub const ALAN_WORDMARK_PATH: &str = include_str!("../../alan-gui/src/desktop/alan.path");
+
+    /// Render the canonical desktop `Alan` wordmark at `height_pt` tall tinted with `color`.
+    pub fn alan_wordmark(height_pt: f32, color: AdaptiveColor) -> CanvasView {
+        let scale = height_pt / 22.0;
+        let width_pt = 43.0 * scale;
+        canvas(move || {
+            Painter::new()
+                .scale(scale, scale)
+                .fill_style_from_view(SvgPaint::CurrentColor)
+                .fill_svg(ALAN_WORDMARK_PATH)
+        })
+        .w(px(width_pt))
+        .h(px(height_pt))
+        .flex_shrink_0()
+        .text_color(color)
+    }
 
     /// Render a crisp vector icon at `size_pt × size_pt` tinted with `color` via CoreGraphics canvas.
     pub fn symbol_svg(icon: IconSpec, size_pt: f32, color: AdaptiveColor) -> CanvasView {

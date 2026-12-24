@@ -215,6 +215,7 @@ pub fn home_list_view(
     on_toggle_group: Arc<dyn Fn(String) + Send + Sync>,
     on_open_workstream: Arc<dyn Fn(String) + Send + Sync>,
     on_open_settings: Arc<dyn Fn() + Send + Sync>,
+    on_clear_filter: Arc<dyn Fn() + Send + Sync>,
 ) -> View {
     let mut list = vstack()
         .w_full()
@@ -275,6 +276,41 @@ pub fn home_list_view(
     }
 
     let (needs_you, active, quiet) = group_workstreams(workstreams);
+    if needs_you_only {
+        let clear_cb = Arc::clone(&on_clear_filter);
+        list = list.child(
+            hstack()
+                .w_full()
+                .justify_between()
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(INNER_PREVIEW_RADIUS_PT))
+                .border_curve(BorderCurve::Continuous)
+                .bg(ThemePalette::ACCENT_BLUE_TINT)
+                .child(
+                    text("Filtered · Needs You")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemePalette::ACCENT_BLUE),
+                )
+                .child(
+                    hstack()
+                        .min_h(px(28.0))
+                        .px(px(8.0))
+                        .cursor_pointer()
+                        .on_press(move || {
+                            haptic(Haptic::Selection);
+                            clear_cb();
+                        })
+                        .child(
+                            text("Show All")
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ThemePalette::ACCENT_BLUE),
+                        ),
+                ),
+        );
+    }
     let sections: Vec<(&str, &str, Vec<&WorkstreamSummary>)> = if needs_you_only {
         vec![("needs_you", "Needs You", needs_you)]
     } else {

@@ -32,7 +32,7 @@ use crate::platform_ios::{default_device_key_path, load_or_create_persisted_devi
 use crate::remote_client::IrohApConnector;
 use crate::sheets::{
     ActiveSheet, diff_evidence_sheet, host_connection_section, host_settings_sheet_with_slots,
-    host_update_and_disconnect_section, workstream_actions_sheet,
+    host_update_and_disconnect_section, manual_token_section, workstream_actions_sheet,
 };
 use crate::theme::ThemePalette;
 use crate::views::{
@@ -268,6 +268,7 @@ pub fn AlanIosApp() -> impl IntoElement {
     let expanded_steps = signal(BTreeSet::<String>::new());
     let collapsed_groups = signal(BTreeSet::<String>::new());
     let needs_you_filter = signal(false);
+    let manual_token_expanded = signal(false);
 
     let (state_tx, mut state_rx) = tokio::sync::mpsc::unbounded_channel::<MobileUiState>();
     let dispatch = spawn_controller_bridge(
@@ -354,6 +355,12 @@ pub fn AlanIosApp() -> impl IntoElement {
     let toggle_filter: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         needs_you_filter.update(|flag| *flag = !*flag);
     });
+    let clear_filter: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        needs_you_filter.set(false);
+    });
+    let toggle_manual_token: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        manual_token_expanded.update(|open| *open = !*open);
+    });
 
     let route_dispatch = Arc::clone(&dispatch);
     let route_open_settings = Arc::clone(&open_settings_sheet);
@@ -362,6 +369,7 @@ pub fn AlanIosApp() -> impl IntoElement {
     let route_toggle_steps = Arc::clone(&toggle_steps);
     let route_toggle_group = Arc::clone(&toggle_group);
     let route_toggle_filter = Arc::clone(&toggle_filter);
+    let route_clear_filter = Arc::clone(&clear_filter);
 
     let screen_content = each(
         move || vec![route_memo.get()],
@@ -374,6 +382,7 @@ pub fn AlanIosApp() -> impl IntoElement {
                     let list_open_ws_cb = Arc::clone(&route_dispatch);
                     let list_open_settings = Arc::clone(&route_open_settings);
                     let list_toggle_group = Arc::clone(&route_toggle_group);
+                    let list_clear_filter = Arc::clone(&route_clear_filter);
                     let list_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
                     let list_view = each(
                         move || {
@@ -410,6 +419,7 @@ pub fn AlanIosApp() -> impl IntoElement {
                                 Arc::clone(&list_toggle_group),
                                 Arc::new(move |path| open_cb(UiAction::OpenWorkstream(path))),
                                 Arc::clone(&list_open_settings),
+                                Arc::clone(&list_clear_filter),
                             )
                         },
                     );
@@ -426,10 +436,8 @@ pub fn AlanIosApp() -> impl IntoElement {
                         },
                         |(r, _)| *r,
                         move |entry, _| {
-                            let (
-                                _,
-                                ((host_label, transport, update, banner, _), filter_only, reported),
-                            ) = entry.get();
+                            let (_, ((host_label, transport, update, _, _), filter_only, reported)) =
+                                entry.get();
                             let insets =
                                 effective_safe_area_insets(reported, cfg!(target_os = "ios"));
                             home_top_chrome(
@@ -437,7 +445,6 @@ pub fn AlanIosApp() -> impl IntoElement {
                                 &transport,
                                 &update,
                                 filter_only,
-                                banner.as_deref(),
                                 insets,
                                 Some(top_scroll),
                                 Arc::clone(&top_toggle_filter),
@@ -549,7 +556,7 @@ pub fn AlanIosApp() -> impl IntoElement {
                         },
                         |(r, _)| *r,
                         move |entry, _| {
-                            let (_, ((workstreams, _, _, host_label, _, _, banner), reported)) =
+                            let (_, ((workstreams, _, _, host_label, _, _, _), reported)) =
                                 entry.get();
                             let insets =
                                 effective_safe_area_insets(reported, cfg!(target_os = "ios"));
@@ -569,7 +576,6 @@ pub fn AlanIosApp() -> impl IntoElement {
                             detail_top_chrome(
                                 &ws.title,
                                 &subtitle,
-                                banner.as_deref(),
                                 insets,
                                 Some(top_scroll),
                                 Arc::new(move || on_back_dispatch(UiAction::NavigateHome)),
@@ -725,13 +731,27 @@ pub fn AlanIosApp() -> impl IntoElement {
                             )
                         },
                     );
+                    let manual_cb = Arc::clone(&cb);
+                    let manual_toggle = Arc::clone(&toggle_manual_token);
+                    let manual_slot = each(
+                        move || vec![manual_token_expanded.get()],
+                        |expanded| *expanded,
+                        move |expanded_sig, _| {
+                            manual_token_section(
+                                expanded_sig.get(),
+                                move || ui_state.with(|s| s.pairing_token_draft.clone()),
+                                Arc::new(move || {
+                                    ui_state.with_untracked(|s| s.pairing_token_draft.clone())
+                                }),
+                                Arc::clone(&manual_toggle),
+                                &manual_cb,
+                            )
+                        },
+                    );
                     host_settings_sheet_with_slots(
                         conn_slot,
+                        manual_slot,
                         update_slot,
-                        move || ui_state.with(|s| s.pairing_token_draft.clone()),
-                        Arc::new(move || {
-                            ui_state.with_untracked(|s| s.pairing_token_draft.clone())
-                        }),
                         insets,
                         &cb,
                         close,
