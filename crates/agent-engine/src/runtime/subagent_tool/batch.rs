@@ -199,11 +199,16 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
                 // background capacity/backoff limits) BEFORE `prepare_workstream_launch` so a
                 // rejected launch never leaves a persisted workstream stuck in `Running` or
                 // validates `goal_ref` against a rewritten CoW workspace grant.
-                let pointers_result = super::evidence_refs::resolve_spawn_pointers(
+                if runtime.machine.is_context_tainted() {
+                    spec.runtime_overrides.inherited_taint_provenance =
+                        Some(runtime.machine.context_taint().provenance_summary());
+                }
+                let pointers_result = super::evidence_refs::apply_spawn_pointers(
                     runtime,
                     &request.evidence_refs,
                     request.goal_ref.as_ref(),
                     &request.host_mounts,
+                    &mut spec,
                 )
                 .await;
                 let capacity_result = if request.background {
@@ -239,7 +244,7 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
                 };
                 match (pointers_result, capacity_result) {
                     (Err(failure), _) | (_, Err(failure)) => Err(*failure),
-                    (Ok(pointers), Ok(())) => {
+                    (Ok(()), Ok(())) => {
                         let fork = tool_call.arguments.get("fork_from");
                         let source = fork.and_then(|v| {
                             let id = uuid::Uuid::parse_str(&tool_call.id).ok()?;
@@ -297,19 +302,6 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
                                     prepared_ws.write_isolation.isolated_workspace.as_ref()
                                 {
                                     apply_isolated_workspace_to_spawn_spec(&mut spec, isolated);
-                                }
-                                if runtime.machine.is_context_tainted() {
-                                    spec.runtime_overrides.inherited_taint_provenance =
-                                        Some(runtime.machine.context_taint().provenance_summary());
-                                }
-                                for section in pointers.quoted_sections {
-                                    spec.launch.task.push_str("\n\n");
-                                    spec.launch.task.push_str(&section);
-                                }
-                                if let Some(taint) = pointers.tainted_provenance
-                                    && spec.runtime_overrides.inherited_taint_provenance.is_none()
-                                {
-                                    spec.runtime_overrides.inherited_taint_provenance = Some(taint);
                                 }
                                 let lease = if request.background {
                                     match runtime.authorize_async_workstream().await {

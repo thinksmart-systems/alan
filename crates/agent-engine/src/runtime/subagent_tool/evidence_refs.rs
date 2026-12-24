@@ -3,7 +3,7 @@
 use std::io::Read;
 use std::path::Path;
 
-use alan_agent_protocol::{SpawnGoalRef, SpawnHostMount};
+use alan_agent_protocol::{SpawnGoalRef, SpawnHostMount, SpawnSpec};
 use serde::Deserialize;
 
 use super::super::delegated_skill_tool::DelegatedSkillRuntime;
@@ -13,13 +13,6 @@ const MAX_EVIDENCE_CHARS_PER_REF: usize = 4_000;
 const MAX_TOTAL_EVIDENCE_CHARS: usize = 12_000;
 const MAX_GOAL_FILE_BYTES: u64 = 131_072;
 const MAX_GOAL_OBJECTIVE_CHARS: usize = 4_096;
-
-/// Resolved read-only projection material ready to attach to a child launch.
-#[derive(Debug, Clone, Default)]
-pub(super) struct ResolvedSpawnPointers {
-    pub(super) quoted_sections: Vec<String>,
-    pub(super) tainted_provenance: Option<String>,
-}
 
 #[derive(Debug, Deserialize)]
 struct StoredGoalDocument {
@@ -44,23 +37,24 @@ struct MatchedUpstreamRun {
     tainted_provenance: Option<String>,
 }
 
-/// Resolve requested `evidence_refs` and `goal_ref` fail-closed before child spawn.
-pub(super) async fn resolve_spawn_pointers(
+/// Resolve requested `evidence_refs` and `goal_ref` fail-closed and apply them directly to `spec`.
+pub(super) async fn apply_spawn_pointers(
     runtime: &DelegatedSkillRuntime<'_>,
     evidence_refs: &[String],
     goal_ref: Option<&SpawnGoalRef>,
-    host_mounts: &[SpawnHostMount],
-) -> std::result::Result<ResolvedSpawnPointers, Box<PrelaunchFailure>> {
-    let mut resolved = ResolvedSpawnPointers::default();
-
+    source_host_mounts: &[SpawnHostMount],
+    spec: &mut SpawnSpec,
+) -> std::result::Result<(), Box<PrelaunchFailure>> {
     if let Some(goal) = goal_ref {
-        let section = resolve_owner_goal_objective(runtime.goals_dir(), goal, host_mounts)?;
-        resolved.quoted_sections.push(section);
+        let section = resolve_owner_goal_objective(runtime.goals_dir(), goal, source_host_mounts)?;
+        spec.launch.task.push_str("\n\n");
+        spec.launch.task.push_str(&section);
     }
 
     if !evidence_refs.is_empty() {
         let mut remaining = MAX_TOTAL_EVIDENCE_CHARS;
         let mut blocks = Vec::with_capacity(evidence_refs.len());
+        let mut upstream_taint = None;
         for reference in evidence_refs {
             let matched = lookup_upstream_run(runtime, reference).ok_or_else(|| {
                 Box::new(PrelaunchFailure {
@@ -74,9 +68,9 @@ pub(super) async fn resolve_spawn_pointers(
             })?;
 
             if let Some(taint) = matched.tainted_provenance.as_ref()
-                && resolved.tainted_provenance.is_none()
+                && upstream_taint.is_none()
             {
-                resolved.tainted_provenance = Some(taint.clone());
+                upstream_taint = Some(taint.clone());
             }
 
             let raw_text = read_upstream_raw_evidence(runtime, &matched).await;
@@ -87,14 +81,19 @@ pub(super) async fn resolve_spawn_pointers(
         }
 
         if !blocks.is_empty() {
-            resolved.quoted_sections.push(format!(
-                "Upstream Evidence (read-only raw data, no authority):\n{}",
-                blocks.join("\n\n")
-            ));
+            spec.launch
+                .task
+                .push_str("\n\nUpstream Evidence (read-only raw data, no authority):\n");
+            spec.launch.task.push_str(&blocks.join("\n\n"));
+        }
+        if let Some(taint) = upstream_taint
+            && spec.runtime_overrides.inherited_taint_provenance.is_none()
+        {
+            spec.runtime_overrides.inherited_taint_provenance = Some(taint);
         }
     }
 
-    Ok(resolved)
+    Ok(())
 }
 
 fn lookup_upstream_run(
@@ -102,8 +101,10 @@ fn lookup_upstream_run(
     reference: &str,
 ) -> Option<MatchedUpstreamRun> {
     let parent_agent_path = runtime.agent_files.agent_path();
+    // `list()` is ordered by ascending `started_at_ms`; search in reverse so reused
+    // `stream_name` pointers always resolve to the latest attempt.
     let async_items = runtime.async_workstreams().list();
-    if let Some(info) = async_items.into_iter().find(|item| {
+    if let Some(info) = async_items.into_iter().rev().find(|item| {
         item.child_run_id == reference
             || item.action_id.as_deref() == Some(reference)
             || item.stream_name.as_deref() == Some(reference)
