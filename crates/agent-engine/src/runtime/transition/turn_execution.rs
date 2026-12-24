@@ -652,6 +652,12 @@ where
                     return Ok(TurnExecutionOutcome::Finished);
                 }
                 log_generation_failure(request_start, &error);
+                if let Some((duration, reason)) = crate::retry::rate_limit_backoff(&error) {
+                    state
+                        .environment
+                        .async_workstreams()
+                        .record_rate_limit_backoff(duration, reason);
+                }
                 let message = generation_error_message(&error);
                 emit(Event::Error {
                     message: message.clone(),
