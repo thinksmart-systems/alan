@@ -226,17 +226,18 @@ pub(super) async fn handle_mount_companion_term(
     };
 
     let ack_result: Result<()> = match writer_guard.as_mut() {
-        Some(writer) => {
-            write_local_response(
-                writer,
-                LocalResponse {
-                    companion_term: Some(mount.status.clone()),
-                    ..LocalResponse::empty(boot_id)
-                },
-            )
-            .await?;
-            writer.flush().await.map_err(anyhow::Error::from)
-        }
+        Some(writer) => match write_local_response(
+            writer,
+            LocalResponse {
+                companion_term: Some(mount.status.clone()),
+                ..LocalResponse::empty(boot_id)
+            },
+        )
+        .await
+        {
+            Ok(()) => writer.flush().await.map_err(anyhow::Error::from),
+            Err(error) => Err(error),
+        },
         None => Err(anyhow::anyhow!(
             "local companion writer closed before acknowledgement"
         )),

@@ -379,26 +379,6 @@ impl CompanionTermFs {
         Ok(())
     }
 
-    async fn read_desktop_file(&self, names: &[String]) -> Result<Vec<u8>, ErrorCode> {
-        let fid = Fid::fresh();
-        self.desktop.walk(Fid::ROOT, fid, names).await?;
-        let res = async {
-            self.desktop.open(fid, OpenMode::Read).await?;
-            let mut out = Vec::new();
-            loop {
-                let chunk = self.desktop.read(fid, out.len() as u64, 64 * 1024).await?;
-                if chunk.is_empty() {
-                    break;
-                }
-                out.extend_from_slice(&chunk);
-            }
-            Ok::<_, ErrorCode>(out)
-        }
-        .await;
-        let _ = self.desktop.clunk(fid).await;
-        res
-    }
-
     async fn render_status_bytes(&self) -> Result<Vec<u8>, ErrorCode> {
         let secure_input = self
             .desktop
@@ -535,20 +515,13 @@ impl CompanionTermFs {
                 bytes.push(b'\n');
                 Ok(bytes)
             }
-            TermNode::Screen => {
-                self.ensure_active()?;
-                if !self.tcc.screen_recording {
-                    return Err(ErrorCode::NoAccess);
-                }
-                self.read_desktop_file(&["screen".to_string()]).await
-            }
             TermNode::UiDir => {
                 self.ensure_active()?;
                 let apps = self.list_allowed_ui_apps().await?;
                 Ok(apps.join("\n").into_bytes())
             }
             TermNode::UiAppDir(_) => Ok(b"meta.json\nsnapshot\nact\nctl".to_vec()),
-            TermNode::UiAppLeaf(_, _) => Err(ErrorCode::Unsupported),
+            TermNode::Screen | TermNode::UiAppLeaf(_, _) => Err(ErrorCode::Unsupported),
         }
     }
 }
@@ -577,6 +550,16 @@ impl FileServer for CompanionTermFs {
         }
 
         let backing_desktop_fid = match &node {
+            TermNode::Screen => {
+                if !self.tcc.screen_recording {
+                    return Err(ErrorCode::NoAccess);
+                }
+                let dfid = Fid::fresh();
+                self.desktop
+                    .walk(Fid::ROOT, dfid, &["screen".to_string()])
+                    .await?;
+                Some(dfid)
+            }
             TermNode::UiAppDir(app_id) => {
                 self.ensure_app_not_prohibited(app_id).await?;
                 let dfid = Fid::fresh();
@@ -653,7 +636,12 @@ impl FileServer for CompanionTermFs {
             )
         };
 
-        let result_qid = if let (TermNode::UiAppLeaf(_, _), Some(dfid)) = (node, backing_fid) {
+        let result_qid = if let (TermNode::Screen | TermNode::UiAppLeaf(_, _), Some(dfid)) =
+            (&node, backing_fid)
+        {
+            if matches!(node, TermNode::Screen) && !self.tcc.screen_recording {
+                return Err(ErrorCode::NoAccess);
+            }
             self.desktop.open(dfid, mode).await?
         } else {
             qid
@@ -692,7 +680,10 @@ impl FileServer for CompanionTermFs {
             )
         };
 
-        if let (TermNode::UiAppLeaf(_, _), Some(dfid)) = (&node, backing_fid) {
+        if let (TermNode::Screen | TermNode::UiAppLeaf(_, _), Some(dfid)) = (&node, backing_fid) {
+            if matches!(node, TermNode::Screen) && !self.tcc.screen_recording {
+                return Err(ErrorCode::NoAccess);
+            }
             let data = self.desktop.read(dfid, offset, count).await?;
             self.ensure_active()?;
             return Ok(data);
@@ -700,7 +691,7 @@ impl FileServer for CompanionTermFs {
 
         if let Some(bytes) = cached {
             self.ensure_active()?;
-            if matches!(node, TermNode::Selection | TermNode::Screen)
+            if matches!(node, TermNode::Selection)
                 && self.desktop.check_secure_input_active().await?
             {
                 return Err(ErrorCode::NoAccess);
@@ -760,7 +751,7 @@ impl FileServer for CompanionTermFs {
                 state.qid(&entry.node),
             )
         };
-        if let (TermNode::UiAppLeaf(_, _), Some(dfid)) = (&node, backing_fid) {
+        if let (TermNode::Screen | TermNode::UiAppLeaf(_, _), Some(dfid)) = (&node, backing_fid) {
             let mut st = self.desktop.stat(dfid).await?;
             self.ensure_active()?;
             st.writable &= node.is_writable();

@@ -457,3 +457,38 @@ async fn metadata_prohibited_apps_and_ui_app_dir_listing_are_enforced() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn allowlist_scoped_screen_read_invalidates_nonzero_chunks_on_disallow_app() {
+    let platform = seed_notes_and_terminal_platform();
+    let nsh = Arc::new(MemoryNshAgentBridge::new());
+    // Allowlist-scoped DesktopFs (full-screen capture disabled; screen authorized solely by Notes).
+    let desktop = Arc::new(DesktopFs::new(
+        platform,
+        nsh,
+        DesktopFsConfig::new()
+            .with_allow_full_screen_capture(false)
+            .with_allowlisted_apps(["com.apple.Notes"]),
+    ));
+    let term_fs =
+        Arc::new(CompanionTermFs::new(desktop, CompanionTermConfig::tier2_interactive()).unwrap());
+
+    // Open `/mnt/term/screen` and read only the first 16 bytes (partial chunk).
+    let screen_fid = Fid::new(91);
+    term_fs
+        .walk(Fid::ROOT, screen_fid, &["screen".to_string()])
+        .await
+        .unwrap();
+    term_fs.open(screen_fid, OpenMode::Read).await.unwrap();
+    let first_chunk = term_fs.read(screen_fid, 0, 16).await.unwrap();
+    assert_eq!(first_chunk.len(), 16);
+
+    // Revoking the sole allowlisted app MUST invalidate subsequent nonzero-offset reads on the
+    // already-open screen fid via the backing DesktopFs fid's observation authority checks.
+    assert!(term_fs.disallow_app("com.apple.Notes").await);
+    assert_eq!(
+        term_fs.read(screen_fid, 16, 64).await.unwrap_err(),
+        ErrorCode::NoAccess
+    );
+    let _ = term_fs.clunk(screen_fid).await;
+}

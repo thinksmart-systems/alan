@@ -141,3 +141,62 @@ fn host_endpoint_rejects_socket_paths_that_exceed_the_platform_limit() {
     assert!(HostEndpointPaths::from_runtime_dir(&runtime).is_err());
     assert!(HostEndpointPaths::from_endpoint_dir(&runtime).is_err());
 }
+
+#[tokio::test]
+async fn mount_companion_term_cleans_up_on_ack_write_failure() {
+    let mock = alan_llm::MockLlmProvider::new();
+    let service_manager = Arc::new(
+        crate::HostBootConfig::ephemeral(
+            alan_agent_engine::AgentProcessConfig::default(),
+            alan_agent_engine::LlmClient::new(mock),
+            alan_agent_engine::ToolRegistry::new(),
+        )
+        .boot_foreground()
+        .await
+        .unwrap(),
+    );
+    let root_pid = service_manager.root_pid();
+    let root_ns = service_manager
+        .live_namespace_for_pid(root_pid)
+        .await
+        .unwrap();
+
+    // Drop the client half before calling `handle_mount_companion_term` so writing the JSON
+    // acknowledgement fails deterministically with BrokenPipe AFTER mount installation.
+    let (client_stream, server_stream) = UnixStream::pair().unwrap();
+    drop(client_stream);
+    let (read, write) = server_stream.into_split();
+    let result = companion_term::handle_mount_companion_term(
+        &service_manager,
+        Uuid::new_v4(),
+        alan_service_manager::CompanionMountRequest {
+            tier: alan_service_manager::CompanionTier::Tier1ReadOnly,
+            idle_timeout_ms: Some(60_000),
+            device_label: "disconnected-client".to_string(),
+        },
+        read,
+        write,
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "ACK write to a closed peer stream must surface an error"
+    );
+
+    // Cleanup path MUST have immediately unmounted `/mnt/term` and cleared mounted status.
+    let status = service_manager.companion_term().status().await;
+    assert!(!status.mounted);
+    let root_shell = alan_shell::Shell::new(InProcessTransport::new(Arc::new(
+        alan_kernel::MountFs::from_live_namespace(root_ns),
+    )));
+    assert!(
+        root_shell
+            .ls(alan_service_manager::COMPANION_TERM_MOUNT_PATH)
+            .await
+            .is_err()
+    );
+
+    if let Ok(manager) = Arc::try_unwrap(service_manager) {
+        manager.shutdown().await.unwrap();
+    }
+}
