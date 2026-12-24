@@ -168,6 +168,45 @@ while chunk := (sys.stdin.buffer.read1(64) if hasattr(sys.stdin.buffer, "read1")
             self.assertEqual(yielded["tool_calls"], 0)
             self.assertEqual(yielded["errors"], [])
 
+    def test_submit_and_collect_ignores_historical_attach_replay(self) -> None:
+        attach_collect_mock = r"""
+import json, sys
+
+def send(obj):
+    sys.stdout.buffer.write(json.dumps(obj).encode("utf-8") + b"\n")
+    sys.stdout.buffer.flush()
+
+send({"type": "text_delta", "submission_id": "sub-old", "chunk": "HISTORICAL ANSWER ", "is_final": True})
+send({"type": "tool_start", "submission_id": "sub-old", "name": "read_file"})
+send({"type": "error", "error_code": "RUNTIME_ERROR", "message": "old untagged error"})
+send({"type": "turn_finished", "submission_id": "sub-old", "status": "completed"})
+send({"type": "agent_settled", "quiesced": True, "active_children": 0, "pending_requests": 0})
+
+buf = bytearray()
+while chunk := (sys.stdin.buffer.read1(64) if hasattr(sys.stdin.buffer, "read1") else sys.stdin.buffer.read(1)):
+    buf.extend(chunk)
+    while b"\n" in buf:
+        idx = buf.index(b"\n")
+        line = bytes(buf[:idx]).rstrip(b"\r")
+        del buf[: idx + 1]
+        if not line:
+            continue
+        req = json.loads(line.decode("utf-8"))
+        send({"type": "response", "id": req["id"], "command": req["command"], "success": True, "data": {"submission_id": "sub-new"}})
+        send({"type": "text_delta", "submission_id": "sub-new", "chunk": "fresh answer", "is_final": True})
+        send({"type": "tool_start", "submission_id": "sub-new", "name": "grep"})
+        send({"type": "turn_finished", "submission_id": "sub-new", "status": "completed"})
+        send({"type": "agent_settled", "quiesced": True, "active_children": 0, "pending_requests": 0})
+"""
+        client = AlanRpcClient(command_override=[sys.executable, "-u", "-c", attach_collect_mock])
+        with client.attach("/tmp/mock-rt"):
+            result = client.submit_and_collect("new task", timeout=5.0)
+            self.assertEqual(result["submission_id"], "sub-new")
+            self.assertEqual(result["text"], "fresh answer")
+            self.assertEqual(result["tool_calls"], 1)
+            self.assertEqual(result["errors"], [])
+            self.assertTrue(result["settled"])
+
     def test_attach_arguments_and_clean_eof_close(self) -> None:
         client = AlanRpcClient(alan_bin="echo")
         with unittest.mock.patch("subprocess.Popen") as popen_mock:

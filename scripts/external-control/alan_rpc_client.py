@@ -341,10 +341,21 @@ class AlanRpcClient:
         tool_calls = 0
         errors: list[dict[str, Any]] = []
         turn_finished: dict[str, Any] | None = None
+        in_turn = not isinstance(submission_id, str)
 
         def on_event(ev: dict[str, Any]) -> None:
-            nonlocal tool_calls, turn_finished
+            nonlocal tool_calls, turn_finished, in_turn
             ev_type = ev.get("type")
+            ev_sub = ev.get("submission_id")
+            if isinstance(submission_id, str):
+                if isinstance(ev_sub, str):
+                    if ev_sub != submission_id:
+                        return
+                    in_turn = True
+                elif not in_turn:
+                    return
+            if turn_finished is not None:
+                return
             if ev_type == "text_delta":
                 for key in ("chunk", "text", "delta", "content"):
                     value = ev.get(key)
