@@ -509,8 +509,16 @@ async fn root_model_selection_persists_across_restarts_while_child_and_restore_d
         Some("chatgpt-main")
     );
     assert_eq!(
-        on_disk_same.profiles["chatgpt-main"].settings["model"],
-        "gpt-5.4"
+        service
+            .role_bindings()
+            .default
+            .as_ref()
+            .map(|r| r.target.as_str()),
+        Some("accounts/chatgpt-main/call/gpt-5.4")
+    );
+    assert_eq!(
+        on_disk_same.profiles["chatgpt-main"].settings["model"], "gpt-5.3-codex",
+        "persisting Root selection must update roles.toml without mutating account files"
     );
 
     // Earlier admitted binding (from before /model) still restores cleanly!
@@ -534,8 +542,16 @@ async fn root_model_selection_persists_across_restarts_while_child_and_restore_d
         Some("openrouter-main")
     );
     assert_eq!(
+        service
+            .role_bindings()
+            .default
+            .as_ref()
+            .map(|r| r.target.as_str()),
+        Some("accounts/openrouter-main/call/auto%2Fqwen-3.5")
+    );
+    assert_eq!(
         on_disk_cross.profiles["openrouter-main"].settings["model"],
-        "auto/qwen-3.5"
+        "auto/deepseek-v4"
     );
 
     // 4. `restore()` (used by `/resume`) stays session-local and MUST NOT overwrite disk defaults.
@@ -547,8 +563,16 @@ async fn root_model_selection_persists_across_restarts_while_child_and_restore_d
         Some("openrouter-main")
     );
     assert_eq!(
+        service
+            .role_bindings()
+            .default
+            .as_ref()
+            .map(|r| r.target.as_str()),
+        Some("accounts/openrouter-main/call/auto%2Fqwen-3.5")
+    );
+    assert_eq!(
         on_disk_after_restore.profiles["openrouter-main"].settings["model"],
-        "auto/qwen-3.5"
+        "auto/deepseek-v4"
     );
 
     // 5. Fresh `ConnectionService::open(...)` boots directly into the persisted profile + model.

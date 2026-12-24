@@ -427,7 +427,6 @@ impl ProcessConnection {
                 self.service
                     .persist_root_model_selection(&profile, &model, &mut persisted)
                     .await;
-                self.service.persist_root_default_role(&target);
             }
             target
         };
@@ -460,9 +459,9 @@ impl ConnectionService {
         }
     }
 
-    /// Persist a validated Root interactive `/model` selection into the Connection Store
-    /// and update `published_profiles` / `llmfs` in-place without dropping live catalogs
-    /// or bumping `reload_epoch`.
+    /// Persist a validated Root interactive `/model` selection into `roles.toml`
+    /// and update `llmfs` in-place without mutating account files, dropping live
+    /// catalogs, or bumping `reload_epoch`.
     pub(crate) async fn persist_root_model_selection(
         &self,
         profile_id: &str,
@@ -473,60 +472,28 @@ impl ConnectionService {
         let Some(registry) = callables.as_mut() else {
             return;
         };
-        let (candidate_profile, model_changed, default_changed) = {
+        let target = store::RoleTarget::account_call(profile_id, model);
+        let role_changed = self.role_bindings().default.as_ref() != Some(&target);
+        let (candidate_profile, default_changed) = {
             let mut committed = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(existing) = committed.connections.profiles.get(profile_id) else {
+            let Some(existing) = committed.connections.profiles.get(profile_id).cloned() else {
                 return;
             };
             if !existing.provider.supports_generation() {
                 return;
             }
-            let model_changed = existing.settings.get("model").map(String::as_str) != Some(model);
             let default_changed =
                 committed.connections.default_profile.as_deref() != Some(profile_id);
-            if !model_changed && !default_changed {
+            if !role_changed && !default_changed {
                 return;
             }
-            let mut next_connections = committed.connections.clone();
-            let Some(updated_profile) = next_connections.profiles.get_mut(profile_id) else {
-                return;
-            };
-            updated_profile
-                .settings
-                .insert("model".into(), model.to_string());
-            next_connections.default_profile = Some(profile_id.to_string());
-            if validate_connections(&next_connections).is_err() {
-                return;
-            }
-            let save_result = match &self.metadata_path {
-                Some(metadata_path) => next_connections
-                    .save_directory_if_unchanged(metadata_path, &committed.connections, true)
-                    .context("persist Root model selection"),
-                None => Ok(()),
-            };
-            match save_result {
-                Ok(()) => {
-                    let updated = next_connections.profiles[profile_id].clone();
-                    committed.connections = next_connections;
-                    (updated, model_changed, default_changed)
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        profile_id,
-                        model,
-                        "failed to persist Root model selection"
-                    );
-                    return;
-                }
-            }
+            committed.connections.default_profile = Some(profile_id.to_string());
+            (existing, default_changed)
         };
 
-        registry
-            .published_profiles
-            .insert(profile_id.to_string(), candidate_profile.clone());
+        self.persist_root_default_role(&target);
 
-        if model_changed {
+        if role_changed {
             let connections = self.metadata();
             let packages = self.package_service();
             let hydrated = provider_packages::hydrate_connections_with_package_defaults(
@@ -562,15 +529,11 @@ impl ConnectionService {
                     [model],
                     published.as_ref(),
                 );
-                let settings = crate::connection_profile::normalize_profile_settings(
-                    candidate_profile.provider,
-                    &routed.profiles[profile_id].settings,
-                );
                 registry.llmfs.register_connection_profile(
                     profile_id,
                     alan_llmfs::ConnectionProfile::new(
                         routed.profiles[profile_id].provider.as_str(),
-                        settings.get("model").cloned().unwrap_or_default(),
+                        model.to_string(),
                         candidate_profile.credential_id.clone().unwrap_or_default(),
                     ),
                     Box::new(ConnectionLlmProvider { client }),
@@ -582,7 +545,7 @@ impl ConnectionService {
         }
 
         if default_changed
-            || (model_changed && registry.published_default.as_deref() == Some(profile_id))
+            || (role_changed && registry.published_default.as_deref() == Some(profile_id))
         {
             if registry.published_fallbacks.remove("default")
                 || registry.published_default.take().is_some()

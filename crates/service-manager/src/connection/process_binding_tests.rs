@@ -785,13 +785,29 @@ async fn root_generation_role_syncs_after_first_login_and_store_clear() {
     let mut selected = root.capture(Some("openai-main::gpt-5.2")).await.unwrap();
     root.persist_selection(&mut selected).await;
     assert_eq!(
-        root.service.metadata().profiles["openai-main"].settings["model"],
-        "gpt-5.2"
+        root.service
+            .role_bindings()
+            .default
+            .as_ref()
+            .map(|r| r.target.as_str()),
+        Some("accounts/openai-main/call/gpt-5.2")
+    );
+    assert_eq!(
+        root.service.metadata().profiles["openai-main"]
+            .settings
+            .get("model"),
+        None
     );
     assert_eq!(
         root.restore(&selected.identity).await.unwrap().identity,
         selected.identity
     );
+    // Reloading callables must still project the persisted role model even for
+    // providers without background catalog discovery (such as OpenAI Responses).
+    root.service.reload_connections().await.unwrap();
+    let reloaded = root.capture_initial().await.unwrap().unwrap();
+    assert_eq!(reloaded.identity.profile, "openai-main");
+    assert_eq!(reloaded.identity.model, "gpt-5.2");
 
     root.service
         .apply(ConnectionCommand::ReplaceMetadata {
@@ -899,15 +915,28 @@ async fn first_chatgpt_login_selects_and_restores_while_discovery_is_pending() {
         assert_eq!(catalog["profiles"][0]["profile"], "chatgpt-main");
         assert_eq!(catalog["profiles"][0]["models"][0]["model"], "gpt-5.4");
         assert_eq!(catalog["profiles"][1]["profile"], "openrouter-main");
+        let before_model =
+            ConnectionsFile::load_from_path(&path).unwrap().0.profiles["chatgpt-main"]
+                .settings
+                .get("model")
+                .cloned();
         root.persist_selection(&mut selected).await;
         assert_eq!(
             root.restore(&selected.identity).await.unwrap().identity,
             selected.identity
         );
+        assert_eq!(
+            root.service
+                .role_bindings()
+                .default
+                .as_ref()
+                .map(|r| r.target.as_str()),
+            Some("accounts/chatgpt-main/call/gpt-5.4")
+        );
         let (persisted, _) = ConnectionsFile::load_from_path(&path).unwrap();
         assert_eq!(
-            persisted.profiles["chatgpt-main"].settings["model"],
-            "gpt-5.4"
+            persisted.profiles["chatgpt-main"].settings.get("model"),
+            before_model.as_ref()
         );
         gate.add_permits(1);
         root.service.wait_for_catalog_discovery().await;

@@ -152,8 +152,18 @@ impl ConnectionAuthority for ProcessConnection {
                     .await
             }
             None => {
+                let role_model = self
+                    .service
+                    .role_bindings()
+                    .default
+                    .and_then(|role| {
+                        let rest = role.target.strip_prefix("accounts/")?;
+                        let (account, encoded) = rest.split_once("/call/")?;
+                        (account == target_id).then(|| alan_llmfs::decode_model_id(encoded))
+                    })
+                    .filter(|model| !model.is_empty());
                 self.service
-                    .capture_model(&target_id, None, &self.namespace)
+                    .capture_model(&target_id, role_model.as_deref(), &self.namespace)
                     .await
             }
         }

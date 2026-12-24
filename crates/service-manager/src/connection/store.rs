@@ -472,7 +472,15 @@ impl ConnectionStore {
         self.write_accounts(connections)?;
         let previous_default = default_roles(previous).default;
         let next_default = default_roles(connections).default;
-        if set_default || (roles.default == previous_default && previous_default != next_default) {
+        let default_account_removed = roles
+            .default
+            .as_ref()
+            .and_then(RoleTarget::account)
+            .is_some_and(|account| !connections.profiles.contains_key(account));
+        if set_default
+            || default_account_removed
+            || (roles.default == previous_default && previous_default != next_default)
+        {
             roles.default = next_default;
             self.write_roles(&roles)?;
         }
