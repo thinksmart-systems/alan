@@ -755,6 +755,8 @@ fn build_delegated_spawn_spec(
                     .unwrap_or(DEFAULT_DELEGATED_TIMEOUT_SECS),
             ),
             output_dir: None,
+            evidence_refs: Vec::new(),
+            goal_ref: None,
         },
         handles: vec![SpawnHandle::ApprovalScope],
         host_mounts: request.host_mounts.clone(),

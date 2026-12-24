@@ -125,6 +125,8 @@ fn sample_triage_subagent(stream_name: &str, background: bool) -> PreparedSubage
             write_mode: None,
             long_running: false,
             read_memory: false,
+            evidence_refs: Vec::new(),
+            goal_ref: None,
         },
         persisted_arguments: json!({"role": "triage"}),
         workstream: None,

@@ -300,6 +300,20 @@ impl NamespaceAgentFiles {
             provenance,
         );
     }
+
+    pub(in crate::runtime) async fn try_read_action_file(
+        &self,
+        action_id: &str,
+        file: &str,
+    ) -> Option<String> {
+        let path = format!("{}/actions/{action_id}/{file}", self.agent_path);
+        let bytes = client::NamespaceClient::new(self.root.clone())
+            .try_read_snapshot(&path)
+            .await
+            .ok()??;
+        let text = String::from_utf8_lossy(&bytes).trim().to_string();
+        (!text.is_empty()).then_some(text)
+    }
 }
 
 /// Narrow handle for lifecycle and stream files owned by the Process table.

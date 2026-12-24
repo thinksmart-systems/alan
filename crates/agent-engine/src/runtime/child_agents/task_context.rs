@@ -184,6 +184,8 @@ mod tests {
                 cwd: None,
                 timeout_secs: None,
                 output_dir: None,
+                evidence_refs: Vec::new(),
+                goal_ref: None,
             },
             handles,
             host_mounts: Vec::new(),

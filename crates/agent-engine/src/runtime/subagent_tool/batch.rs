@@ -122,6 +122,8 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
                     write_mode: None,
                     long_running: false,
                     read_memory: false,
+                    evidence_refs: Vec::new(),
+                    goal_ref: None,
                 },
                 persisted_arguments: tool_arguments.clone(),
                 workstream: None,
@@ -248,41 +250,79 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
                             spec.runtime_overrides.inherited_taint_provenance =
                                 Some(runtime.machine.context_taint().provenance_summary());
                         }
-                        let lease = if request.background {
-                            match runtime.authorize_async_workstream().await {
-                                Ok(lease) => Ok(lease),
-                                Err(err) => Err(PrelaunchFailure {
-                                    status: "task_budget_exhausted".to_string(),
-                                    error_kind: "task_budget_exhausted".to_string(),
-                                    message: err.to_string(),
-                                    delegated_result: None,
-                                }),
-                            }
+                        let pointers_result = super::evidence_refs::resolve_spawn_pointers(
+                            runtime,
+                            &request.evidence_refs,
+                            request.goal_ref.as_ref(),
+                            &spec.host_mounts,
+                        )
+                        .await;
+                        let capacity_result = if request.background {
+                            let effective_mode = Some(prepared_ws.write_isolation.write_mode);
+                            runtime
+                                .async_workstreams()
+                                .check_launch_capacity(effective_mode)
+                                .map_err(|rej| {
+                                    Box::new(PrelaunchFailure {
+                                        status: rej.status().to_string(),
+                                        error_kind: rej.status().to_string(),
+                                        message: rej.message(),
+                                        delegated_result: None,
+                                    })
+                                })
                         } else {
-                            Ok(None)
+                            Ok(())
                         };
-                        match lease {
-                            Ok(lease) => {
-                                let child_runtime = runtime.child_launch_runtime_with_lease(
-                                    &spec,
-                                    lease,
-                                    request.stream_name.clone(),
-                                );
-                                let resume = if matches!(guard, LaunchGuard::Normal) {
-                                    crate::agent_machine::pending_resume::resume_target_for(
-                                        &runtime.machine.pending_delegated_resumes,
-                                        &tool_call.id,
-                                    )
-                                } else {
-                                    None
+                        match (pointers_result, capacity_result) {
+                            (Err(failure), _) | (_, Err(failure)) => Err(*failure),
+                            (Ok(pointers), Ok(())) => {
+                                for section in pointers.quoted_sections {
+                                    spec.launch.task.push_str("\n\n");
+                                    spec.launch.task.push_str(&section);
                                 }
-                                .or(prepared_ws.checkpoint_resume);
-                                tracked_workstream = prepared_ws.tracked;
-                                prepared_write_isolation =
-                                    Some(Box::new(prepared_ws.write_isolation));
-                                Ok((child_runtime, spec, resume))
+                                if let Some(taint) = pointers.tainted_provenance
+                                    && spec.runtime_overrides.inherited_taint_provenance.is_none()
+                                {
+                                    spec.runtime_overrides.inherited_taint_provenance = Some(taint);
+                                }
+                                let lease = if request.background {
+                                    match runtime.authorize_async_workstream().await {
+                                        Ok(lease) => Ok(lease),
+                                        Err(err) => Err(PrelaunchFailure {
+                                            status: "task_budget_exhausted".to_string(),
+                                            error_kind: "task_budget_exhausted".to_string(),
+                                            message: err.to_string(),
+                                            delegated_result: None,
+                                        }),
+                                    }
+                                } else {
+                                    Ok(None)
+                                };
+                                match lease {
+                                    Ok(lease) => {
+                                        let child_runtime = runtime
+                                            .child_launch_runtime_with_lease(
+                                                &spec,
+                                                lease,
+                                                request.stream_name.clone(),
+                                            );
+                                        let resume = if matches!(guard, LaunchGuard::Normal) {
+                                            crate::agent_machine::pending_resume::resume_target_for(
+                                                &runtime.machine.pending_delegated_resumes,
+                                                &tool_call.id,
+                                            )
+                                        } else {
+                                            None
+                                        }
+                                        .or(prepared_ws.checkpoint_resume);
+                                        tracked_workstream = prepared_ws.tracked;
+                                        prepared_write_isolation =
+                                            Some(Box::new(prepared_ws.write_isolation));
+                                        Ok((child_runtime, spec, resume))
+                                    }
+                                    Err(failure) => Err(failure),
+                                }
                             }
-                            Err(failure) => Err(failure),
                         }
                     }
                     Err(failure) => Err(*failure),
@@ -568,6 +608,25 @@ where
                 propagated_taint.as_ref(),
             )
             .await;
+            if let (Some(run_id), Some(action_id)) = (
+                child_result.child_run_id.as_deref(),
+                slot.action_id.as_deref(),
+            ) {
+                let state_ref = output_reference.clone().unwrap_or_else(|| {
+                    crate::skills::DelegatedSkillOutputRef {
+                        path: format!(
+                            "{}/actions/{action_id}/output",
+                            runtime.agent_files.agent_path()
+                        ),
+                        offset: None,
+                        length: None,
+                        debug: None,
+                    }
+                });
+                runtime
+                    .child_run_registry()
+                    .set_state_ref(run_id, state_ref);
+            }
             let updated_workstream = finalize_tracked_workstream(
                 tracked,
                 runtime.rollouts_dir(),

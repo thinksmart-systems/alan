@@ -785,6 +785,8 @@ async fn delegated_skill_child_launch_through_proc_clone_with_role_mounts_and_mu
             cwd: Some(PathBuf::from("/mnt/grants/alan-gui-wt")),
             timeout_secs: Some(300),
             output_dir: None,
+            evidence_refs: Vec::new(),
+            goal_ref: None,
         },
         handles: vec![SpawnHandle::ApprovalScope],
         host_mounts: vec![
