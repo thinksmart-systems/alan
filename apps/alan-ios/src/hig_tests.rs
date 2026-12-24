@@ -34,7 +34,7 @@ use crate::sheets::{
 use crate::theme::{
     CARD_PADDING_PT, CARD_RADIUS_PT, DETAIL_BOTTOM_CLEARANCE_PT, HOME_BOTTOM_CLEARANCE_PT,
     INNER_PREVIEW_RADIUS_PT, PILL_RADIUS_PT, TOP_CHROME_HEIGHT_PT, ThemePalette,
-    core_adaptive_tokens,
+    core_adaptive_tokens, icons,
 };
 use crate::views::{
     ActionCallback, HIG_CONTROL_GAP_PT, HIG_HORIZONTAL_MARGIN_PT, HIG_IOS_FALLBACK_BOTTOM_INSET_PT,
@@ -69,6 +69,18 @@ impl RemoteNamespaceConnector for NoopConnector {
         _: Option<&str>,
     ) -> Result<RemoteAttachment> {
         anyhow::bail!("unused in OTA unit test")
+    }
+}
+
+#[test]
+fn all_vector_icons_parse_to_non_empty_canvas_paths() {
+    for (name, spec) in icons::ALL {
+        let ops = nsh_core::canvas::parse_svg_path(spec.path);
+        assert!(
+            !ops.is_empty(),
+            "icon `{name}` must parse into non-empty SVG path operations"
+        );
+        let _canvas = icons::symbol_svg(spec, 18.0, ThemePalette::TEXT_PRIMARY);
     }
 }
 

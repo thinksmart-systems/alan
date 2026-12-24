@@ -1,7 +1,7 @@
 //! Native iOS detent sheets (`UISheetPresentationController` via `nsh_core::element::modal`)
 //! for progressive disclosure in `apps/alan-ios`:
 //! 1. **Settings & Hosts Sheet** (`Medium`/`Large`): Paired Machines, QR pairing,
-//!    paste `alan-pair-v1:...` token, `Version 0.2.1`, and OTA `Check for Updates` / `Install`.
+//!    paste `alan-pair-v1:...` token, `Version 0.2.2`, and OTA `Check for Updates` / `Install`.
 //! 2. **Diff Sheet** (`Large`): full-height unified diff viewer with green/red lines
 //!    and `Approve with Face ID`.
 //! 3. **Workstream Actions Sheet** (`Medium`): `Takeover` / `Hand Back` (ADR-0071) and

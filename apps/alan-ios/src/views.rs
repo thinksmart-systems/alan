@@ -108,10 +108,10 @@ fn vstack() -> View {
     view().flex().flex_col()
 }
 
-/// HIG-compliant capsule pill button guaranteed >= 44×44pt with optional monochrome SVG icon.
+/// HIG-compliant capsule pill button guaranteed >= 44×44pt with optional monochrome vector icon.
 pub(crate) fn pill_button(
     label: impl Into<SharedString>,
-    icon_svg: Option<&'static str>,
+    icon_svg: Option<icons::IconSpec>,
     bg_color: AdaptiveColor,
     text_color: AdaptiveColor,
     on_press: impl Fn() + 'static,
@@ -119,17 +119,17 @@ pub(crate) fn pill_button(
     let mut btn = hstack()
         .min_w(px(HIG_MIN_TAP_TARGET_PT))
         .min_h(px(HIG_MIN_TAP_TARGET_PT))
-        .px(px(16.0))
+        .px(px(18.0))
         .py(px(10.0))
-        .gap(px(6.0))
+        .gap(px(8.0))
         .justify_center()
         .rounded(px(PILL_RADIUS_PT))
         .border_curve(BorderCurve::Continuous)
         .bg(bg_color)
         .cursor_pointer()
         .on_press(on_press);
-    if let Some(svg_markup) = icon_svg {
-        btn = btn.child(icons::symbol_svg(svg_markup, 16.0, text_color));
+    if let Some(icon_spec) = icon_svg {
+        btn = btn.child(icons::symbol_svg(icon_spec, 16.0, text_color));
     }
     btn.child(
         text(label.into())
@@ -240,23 +240,27 @@ pub fn home_list_view(
             .w_full()
             .items_center()
             .gap(px(12.0))
-            .py(px(56.0))
-            .px(px(12.0))
+            .pt(px(140.0))
+            .pb(px(56.0))
+            .px(px(24.0))
             .child(
                 text(headline)
-                    .text_size(px(18.0))
+                    .text_size(px(20.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .letter_spacing(px(-0.3))
+                    .letter_spacing(px(-0.35))
+                    .text_center()
                     .text_color(ThemePalette::TEXT_PRIMARY),
             )
             .child(
                 text(subtitle)
+                    .max_w(px(300.0))
                     .text_size(px(14.5))
-                    .line_height(LineHeight::Multiple(1.4))
+                    .line_height(LineHeight::Multiple(1.42))
+                    .text_center()
                     .text_color(ThemePalette::TEXT_SECONDARY),
             );
         if host_label.is_empty() {
-            empty = empty.child(pill_button(
+            empty = empty.child(view().pt(px(8.0)).child(pill_button(
                 "Pair Machine",
                 Some(icons::QR_CODE),
                 ThemePalette::ACTION_PRIMARY,
@@ -265,7 +269,7 @@ pub fn home_list_view(
                     haptic(Haptic::Selection);
                     on_open_settings();
                 },
-            ));
+            )));
         }
         return list.child(empty);
     }
@@ -438,15 +442,13 @@ pub fn home_quick_dispatch_dock(
         .min_w(px(0.0))
         .min_h(px(48.0))
         .gap(px(8.0))
-        .p(px(4.0))
-        .pl(px(14.0))
+        .p(px(5.0))
+        .pl(px(16.0))
         .rounded(px(PILL_RADIUS_PT))
         .border_curve(BorderCurve::Continuous)
         .bg(ThemePalette::glass_chrome_tint())
         .backdrop_blur(px(26.0))
         .glass_effect(GlassEffect::Regular.interactive())
-        .border_1()
-        .border_color(ThemePalette::BORDER_HAIRLINE)
         .child(icons::symbol_svg(
             icons::PLUS,
             16.0,
@@ -461,6 +463,7 @@ pub fn home_quick_dispatch_dock(
                 })
                 .flex_1()
                 .min_h(px(40.0))
+                .px(px(4.0))
                 .text_color(ThemePalette::TEXT_PRIMARY),
         )
         .child(
@@ -492,8 +495,6 @@ pub fn home_quick_dispatch_dock(
         .bg(ThemePalette::glass_chrome_tint())
         .backdrop_blur(px(26.0))
         .glass_effect(GlassEffect::Regular.interactive())
-        .border_1()
-        .border_color(ThemePalette::BORDER_HAIRLINE)
         .cursor_pointer()
         .on_press(move || {
             haptic(Haptic::Impact(HapticImpact::Light));
@@ -733,8 +734,6 @@ pub fn workstream_detail_bottom_dock(
             .bg(ThemePalette::glass_chrome_tint())
             .backdrop_blur(px(26.0))
             .glass_effect(GlassEffect::Regular.interactive())
-            .border_1()
-            .border_color(ThemePalette::BORDER_HAIRLINE)
             .child(header_row);
 
         if let Some(detail) = card
@@ -872,8 +871,6 @@ pub fn workstream_detail_bottom_dock(
             .bg(ThemePalette::glass_chrome_tint())
             .backdrop_blur(px(26.0))
             .glass_effect(GlassEffect::Regular.interactive())
-            .border_1()
-            .border_color(ThemePalette::BORDER_HAIRLINE)
             .child(
                 input()
                     .placeholder(placeholder)

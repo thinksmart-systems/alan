@@ -97,8 +97,6 @@ pub fn home_top_chrome(
         .bg(ThemePalette::glass_chrome_tint())
         .backdrop_blur(px(24.0))
         .glass_effect(GlassEffect::Regular.interactive())
-        .border_1()
-        .border_color(ThemePalette::BORDER_HAIRLINE)
         .cursor_pointer()
         .on_press(move || {
             haptic(Haptic::Selection);
@@ -189,8 +187,6 @@ pub fn home_top_chrome(
         .bg(ThemePalette::glass_chrome_tint())
         .backdrop_blur(px(24.0))
         .glass_effect(GlassEffect::Regular.interactive())
-        .border_1()
-        .border_color(ThemePalette::BORDER_HAIRLINE)
         .child(filter_btn)
         .child(gear_btn);
 
@@ -280,8 +276,6 @@ pub fn detail_top_chrome(
         .bg(ThemePalette::glass_chrome_tint())
         .backdrop_blur(px(24.0))
         .glass_effect(GlassEffect::Regular.interactive())
-        .border_1()
-        .border_color(ThemePalette::BORDER_HAIRLINE)
         .cursor_pointer()
         .on_press(move || {
             haptic(Haptic::Selection);
@@ -330,8 +324,6 @@ pub fn detail_top_chrome(
         .bg(ThemePalette::glass_chrome_tint())
         .backdrop_blur(px(24.0))
         .glass_effect(GlassEffect::Regular.interactive())
-        .border_1()
-        .border_color(ThemePalette::BORDER_HAIRLINE)
         .cursor_pointer()
         .on_press(move || {
             haptic(Haptic::Selection);

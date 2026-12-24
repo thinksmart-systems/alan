@@ -447,15 +447,29 @@ pub fn AlanIosApp() -> impl IntoElement {
                     );
 
                     let dock_cb = Arc::clone(&route_dispatch);
-                    let dock_insets =
-                        effective_safe_area_insets(safe_area(), cfg!(target_os = "ios"));
-                    let dock_host = ui_state.with_untracked(|s| s.host_label.clone());
-                    let bottom_dock = home_quick_dispatch_dock(
-                        &dock_host,
-                        move || ui_state.with(|s| s.capture_draft.clone()),
-                        dock_insets,
-                        Some(home_scroll_ref),
-                        &dock_cb,
+                    let dock_scroll = home_scroll_ref;
+                    let bottom_dock = each(
+                        move || {
+                            let host = ui_state.with(|s| s.host_label.clone());
+                            if host.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![host]
+                            }
+                        },
+                        |host| host.clone(),
+                        move |host_sig, _| {
+                            let dock_host = host_sig.get();
+                            let dock_insets =
+                                effective_safe_area_insets(safe_area(), cfg!(target_os = "ios"));
+                            home_quick_dispatch_dock(
+                                &dock_host,
+                                move || ui_state.with(|s| s.capture_draft.clone()),
+                                dock_insets,
+                                Some(dock_scroll),
+                                &dock_cb,
+                            )
+                        },
                     );
 
                     view()
