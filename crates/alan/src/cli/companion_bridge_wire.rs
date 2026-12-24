@@ -5,16 +5,20 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(any(target_os = "macos", test))]
 use std::time::Duration;
 
+#[cfg(any(target_os = "macos", test))]
 use alan_ap::ErrorCode;
 use alan_service_manager::companion_term::{
     CompanionRevocationReason, CompanionSelectionSnapshot, CompanionTccPermissions,
     CompanionTermFs, CompanionTier, CompanionTransportKind,
 };
+#[cfg(any(target_os = "macos", test))]
+use alan_service_manager::desktopfs::DesktopBackendError;
 use alan_service_manager::desktopfs::{
-    DesktopBackendError, DesktopPlatform, NshAgentBridge, OverlayState, TrustedOverlayWindow,
-    UnixNshAgentBridge, default_platform,
+    DesktopPlatform, NshAgentBridge, OverlayState, TrustedOverlayWindow, UnixNshAgentBridge,
+    default_platform,
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -23,6 +27,7 @@ use tokio::sync::{mpsc, oneshot};
 
 /// Maximum time desktop actuation will wait for `Alan.app` to confirm that the native
 /// click-through presence overlay window is visible on screen before failing closed.
+#[cfg(target_os = "macos")]
 pub(crate) const OVERLAY_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Shared mutex holding the active trusted Companion overlay window identity for hit-test exclusion.
@@ -159,6 +164,7 @@ pub(crate) enum CompanionBridgeEvent {
 
 #[derive(Default)]
 struct OverlayConfirmationState {
+    #[cfg(any(target_os = "macos", test))]
     cancelled: bool,
     pending: HashMap<u64, oneshot::Sender<bool>>,
 }
@@ -176,6 +182,7 @@ impl OverlayConfirmationGate {
         Self::default()
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) fn mark_sink_attached(&self) {
         self.sink_attached.store(true, Ordering::Release);
     }
@@ -186,6 +193,7 @@ impl OverlayConfirmationGate {
 
     /// Forward `overlay` to `Alan.app` and, when `overlay.visible` is true, wait up to `timeout`
     /// for a matching `CompanionOverlayAck { displayed: true }` before allowing actuation.
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) async fn sync_and_confirm(
         &self,
         request_id: Option<u64>,
@@ -272,7 +280,10 @@ impl OverlayConfirmationGate {
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.cancelled = true;
+            #[cfg(any(target_os = "macos", test))]
+            {
+                state.cancelled = true;
+            }
             state.pending.drain().map(|(_, tx)| tx).collect()
         };
         for tx in waiters {
@@ -280,6 +291,7 @@ impl OverlayConfirmationGate {
         }
     }
 
+    #[cfg(any(target_os = "macos", test))]
     fn remove_pending(&self, generation: u64) {
         self.inner
             .lock()
