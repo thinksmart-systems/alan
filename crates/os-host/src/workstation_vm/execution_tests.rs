@@ -2,21 +2,18 @@
 //! suspend/resume online snapshots, and byte-length framed Linux guest exec.
 
 use std::fs;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use alan_agent_engine::tools::Tool;
 use alan_agent_engine::{AgentProcessConfig, LlmClient, ToolCall, ToolRegistry, TrustPosture};
 use alan_llm::{GenerationResponse, MockLlmProvider};
 use alan_shell::Shell;
 use serde_json::json;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-use super::substrate_linux::{
-    GUEST_READY_MARKER, LIBKRUN_GUEST_AGENT_LOOP_SH, encode_guest_exec_wire_line,
-    read_framed_guest_exec_response,
-};
+use super::ap_endpoint::WorkstationVmBashTool;
+use super::substrate_linux::{FramedGuestChannel, LIBKRUN_GUEST_AGENT_LOOP_SH};
 use super::*;
 use crate::boot::HostBootConfig;
 use crate::cow_workspaces::{CowWorkspaceConfig, CowWorkspaceManager};
@@ -164,6 +161,21 @@ async fn attached_workstation_root_agent_routes_bash_execution_through_vm_backen
         recorded.contains("outside the Local VM Workstation mounts"),
         "expected fail-closed out-of-VM cwd error in tool results: {recorded}"
     );
+    // Verify `WorkstationVmBashTool` preserves `BashTool`'s 600s registry timeout override.
+    let vm_tool = WorkstationVmBashTool::new_for_test(
+        substrate.clone(),
+        VmInstanceHandle {
+            backend: VmBackendKind::Simulated,
+            vm_id: "alan-ws-exec-box".to_string(),
+            pid: None,
+            detail: "test".to_string(),
+        },
+    );
+    assert_eq!(
+        vm_tool.timeout_secs(),
+        alan_tools::BashTool::new().timeout_secs()
+    );
+    assert_eq!(vm_tool.timeout_secs(), 600);
 
     let _ = events.close().await;
     drop(shell);
@@ -312,87 +324,94 @@ async fn online_snapshot_suspends_guest_throughout_clone_and_resumes_on_error() 
 }
 
 #[tokio::test]
-async fn linux_guest_framed_exec_handles_no_trailing_newline_multiline_stderr_and_sentinel_output()
-{
+async fn linux_guest_framed_exec_handles_no_trailing_newline_multiline_stderr_timeout_and_cancel_recovery()
+ {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let tmp_dir = dir.path().join("tmp");
     let work_dir = dir.path().join("personal");
     fs::create_dir_all(&tmp_dir).unwrap();
     fs::create_dir_all(&work_dir).unwrap();
 
-    let mut child = Command::new("/bin/sh")
-        .args(["-c", LIBKRUN_GUEST_AGENT_LOOP_SH])
-        .env("ALAN_GUEST_WORKDIR", &work_dir)
-        .env("TMPDIR", &tmp_dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let build_cmd = || {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", LIBKRUN_GUEST_AGENT_LOOP_SH])
+            .env("ALAN_GUEST_WORKDIR", &work_dir)
+            .env("TMPDIR", &tmp_dir);
+        cmd
+    };
 
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-
-    let mut ready = String::new();
-    tokio::time::timeout(Duration::from_secs(5), stdout.read_line(&mut ready))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(ready.trim(), GUEST_READY_MARKER);
-
-    async fn run_framed(
-        stdin: &mut tokio::process::ChildStdin,
-        stdout: &mut BufReader<tokio::process::ChildStdout>,
-        sentinel: &str,
-        cmd: &str,
-    ) -> VmExecOutput {
-        let wire = encode_guest_exec_wire_line(sentinel, cmd).unwrap();
-        stdin.write_all(wire.as_bytes()).await.unwrap();
-        stdin.flush().await.unwrap();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            read_framed_guest_exec_response(stdout, sentinel),
-        )
-        .await
-        .expect("framed guest command timed out")
-        .unwrap()
-    }
+    let mut channel = FramedGuestChannel::spawn(build_cmd()).await.unwrap();
+    let initial_pid = channel.pid();
 
     // 1. Output without trailing newline MUST terminate cleanly and preserve exact bytes.
-    let no_nl = run_framed(&mut stdin, &mut stdout, "S_NONL", "printf foo").await;
+    let no_nl = channel.exec("test-vm", "printf foo", None).await.unwrap();
     assert_eq!(no_nl.exit_code, 0);
     assert_eq!(no_nl.stdout, "foo");
     assert_eq!(no_nl.stderr, "");
 
     // 2. Multi-line command with leading/trailing spaces, stderr, and non-zero exit code.
-    let multi = run_framed(
-        &mut stdin,
-        &mut stdout,
-        "S_MULTI",
-        "  printf 'line1 %s\\n' ok\nprintf 'err-msg' >&2\nexit 7",
-    )
-    .await;
+    let multi = channel
+        .exec(
+            "test-vm",
+            "  printf 'line1 %s\\n' ok\nprintf 'err-msg' >&2\nexit 7",
+            None,
+        )
+        .await
+        .unwrap();
     assert_eq!(multi.exit_code, 7);
     assert_eq!(multi.stdout, "line1 ok\n");
     assert_eq!(multi.stderr, "err-msg");
 
-    // 3. Output literally mimicking the sentinel framing header MUST NOT confuse the reader.
-    let spoof = run_framed(&mut stdin, &mut stdout, "S_SPOOF", "printf 'S_SPOOF 0 0 0'").await;
+    // 3. Output literally mimicking a framing header MUST NOT confuse the reader.
+    let spoof = channel
+        .exec("test-vm", "printf 'S_SPOOF 0 0 0 0'", None)
+        .await
+        .unwrap();
     assert_eq!(spoof.exit_code, 0);
-    assert_eq!(spoof.stdout, "S_SPOOF 0 0 0");
+    assert_eq!(spoof.stdout, "S_SPOOF 0 0 0 0");
     assert_eq!(spoof.stderr, "");
 
-    // 4. Subsequent command after non-zero exit code and spoofed output still executes cleanly.
-    let follow = run_framed(&mut stdin, &mut stdout, "S_AFTER", "printf ok").await;
+    // 4. Bounded timeout fires inside the guest watchdog, preserving framing on the same session.
+    let timed_err = channel
+        .exec("test-vm", "sleep 30", Some(Duration::from_secs(1)))
+        .await
+        .unwrap_err();
+    assert!(
+        timed_err.to_string().contains("timed out"),
+        "expected timeout error, got {timed_err:?}"
+    );
+    assert!(!channel.needs_restart());
+    let after_timeout = channel
+        .exec("test-vm", "printf after-timeout", None)
+        .await
+        .unwrap();
+    assert_eq!(after_timeout.exit_code, 0);
+    assert_eq!(after_timeout.stdout, "after-timeout");
+
+    // 5. Abrupt host future cancellation kills the abandoned workload and schedules clean
+    //    session recovery so the next execution NEVER reads stale framing bytes.
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(150),
+        channel.exec("test-vm", "sleep 30; printf stale-late-output", None),
+    )
+    .await;
+    assert!(cancelled.is_err(), "outer cancellation timeout should fire");
+    assert!(
+        channel.needs_restart(),
+        "abruptly cancelled exec must mark channel for recovery"
+    );
+
+    // Recover the channel (same path `LibkrunKvmSubstrate::ensure_healthy_channel` runs).
+    channel.kill_and_wait(false).await;
+    let mut recovered = FramedGuestChannel::spawn(build_cmd()).await.unwrap();
+    assert_ne!(recovered.pid(), initial_pid);
+    let follow = recovered
+        .exec("test-vm", "printf recovered-after-cancel", None)
+        .await
+        .unwrap();
     assert_eq!(follow.exit_code, 0);
-    assert_eq!(follow.stdout, "ok");
+    assert_eq!(follow.stdout, "recovered-after-cancel");
     assert_eq!(follow.stderr, "");
 
-    drop(stdin);
-    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(status.success(), "guest loop exited with {status}");
+    recovered.kill_and_wait(false).await;
 }

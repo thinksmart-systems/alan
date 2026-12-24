@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
@@ -118,6 +119,31 @@ pub trait VmSubstrate: Send + Sync {
 
     /// Execute a command inside the running VM's private persistent space.
     async fn exec(&self, handle: &VmInstanceHandle, command: &str) -> Result<VmExecOutput>;
+
+    /// Execute a command inside the running VM with an optional bounded timeout.
+    ///
+    /// Substrates with persistent stdio framing (`LibkrunKvmSubstrate`) override this so
+    /// timeouts terminate the guest workload cleanly and cancellation restores framing before
+    /// any subsequent execution.
+    async fn exec_with_timeout(
+        &self,
+        handle: &VmInstanceHandle,
+        command: &str,
+        timeout: Option<Duration>,
+    ) -> Result<VmExecOutput> {
+        match timeout {
+            Some(dur) => tokio::time::timeout(dur, self.exec(handle, command))
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "Local VM Workstation command timed out after {}s in `{}`",
+                        dur.as_secs(),
+                        handle.vm_id
+                    )
+                })?,
+            None => self.exec(handle, command).await,
+        }
+    }
 
     /// Flush guest buffers and suspend all guest execution/mutations for the duration of an
     /// online snapshot clone so background guest writers cannot mutate `disk/` mid-clone.
@@ -455,6 +481,8 @@ impl VmSubstrate for AppleContainerSubstrate {
         let output = Command::new(&cli)
             .env_clear()
             .current_dir("/")
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
             .args(["exec", &handle.vm_id, "/bin/sh", "-c", command])
             .output()
             .await

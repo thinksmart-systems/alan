@@ -134,6 +134,11 @@ impl WorkstationVmBashTool {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_for_test(substrate: Arc<dyn VmSubstrate>, handle: VmInstanceHandle) -> Self {
+        Self::new(substrate, handle, Arc::new(RwLock::new(())), None)
+    }
+
     fn resolve_guest_cwd(&self, ctx_cwd: &Path, explicit_cwd: Option<&str>) -> Result<String> {
         let default_base = self
             .map_namespace_dir_to_guest(ctx_cwd)
@@ -238,6 +243,10 @@ impl Tool for WorkstationVmBashTool {
         alan_tools::BashTool::new().capability(args)
     }
 
+    fn timeout_secs(&self) -> usize {
+        alan_tools::BashTool::new().timeout_secs()
+    }
+
     fn execute(&self, args: Value, ctx: &ToolContext) -> ToolResult {
         if let Some(raw_cwd) = args.get("cwd")
             && !raw_cwd.is_null()
@@ -295,17 +304,13 @@ impl Tool for WorkstationVmBashTool {
 
         Box::pin(async move {
             let _quiesce_guard = quiesce_gate.read().await;
-            let output = tokio::time::timeout(
-                Duration::from_secs(timeout_secs),
-                substrate.exec(&handle, &guest_command),
-            )
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "Local VM Workstation command timed out after {timeout_secs}s in `{}`",
-                    handle.vm_id
+            let output = substrate
+                .exec_with_timeout(
+                    &handle,
+                    &guest_command,
+                    Some(Duration::from_secs(timeout_secs)),
                 )
-            })??;
+                .await?;
             Ok(json!({
                 "stdout": output.stdout,
                 "stderr": output.stderr,

@@ -1,12 +1,12 @@
 #![cfg_attr(
-    target_os = "linux",
+    any(target_os = "linux", test),
     allow(
         unsafe_code,
-        reason = "Linux process-group SIGSTOP/SIGCONT/SIGKILL for crash-consistent online VM snapshots"
+        reason = "process-group SIGSTOP/SIGCONT/SIGKILL for crash-consistent online snapshots and cancelled guest workload recovery"
     )
 )]
-//! Linux KVM / `libkrun` persistent Workstation VM substrate and byte-length framed guest exec
-//! protocol (ADR-0067 / ADR-0073).
+//! Linux KVM / `libkrun` persistent Workstation VM substrate and cancel-safe byte-length framed
+//! guest exec protocol (ADR-0067 / ADR-0073).
 //!
 //! The guest root filesystem is backed by the managed persistent `disk/data/rootfs/` directory
 //! (never recreated or wiped on boot) so packages, configs, and binaries installed outside
@@ -17,22 +17,21 @@
 use std::collections::HashMap;
 #[cfg(target_os = "linux")]
 use std::path::Path;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 use std::process::Stdio;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 #[cfg(any(target_os = "linux", test))]
-use anyhow::Context;
-#[cfg(any(target_os = "linux", test))]
-use anyhow::ensure;
+use anyhow::{Context, ensure};
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 #[cfg(any(target_os = "linux", test))]
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
-#[cfg(target_os = "linux")]
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+#[cfg(any(target_os = "linux", test))]
 use tokio::process::Command;
 
 use super::host_projection::ProjectionBridgeMode;
@@ -46,18 +45,32 @@ const MAX_GUEST_EXEC_STREAM_BYTES: usize = 32 * 1024 * 1024;
 /// Startup readiness line emitted once by the guest agent loop after mounting persistent volumes.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) const GUEST_READY_MARKER: &str = "alan-workstation-ready";
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const GUEST_BOOT_TIMEOUT: Duration = Duration::from_secs(20);
+#[cfg(any(target_os = "linux", test))]
+const GUEST_TIMEOUT_GRACE: Duration = Duration::from_secs(5);
 #[cfg(target_os = "linux")]
 const GUEST_SUSPEND_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Encode one guest command onto a single wire line `<sentinel> :<escaped>\n` decoded via
-/// POSIX `printf '%b'` inside the guest agent loop.
+/// Parsed byte-length framed response from the guest agent loop.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct FramedGuestExecResponse {
+    pub output: VmExecOutput,
+    pub timed_out: bool,
+}
+
+/// Encode one guest command onto a single wire line `<sentinel> <timeout_secs> :<escaped>\n`
+/// decoded via POSIX `printf '%b'` inside the guest agent loop.
 ///
 /// Escapes `\`, `\n`, and `\r` so arbitrary multi-line shell commands, leading/trailing spaces,
 /// quotes, and `%` characters cross the pipe verbatim with zero octal ambiguity.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn encode_guest_exec_wire_line(sentinel: &str, command: &str) -> Result<String> {
+pub(crate) fn encode_guest_exec_wire_line(
+    sentinel: &str,
+    timeout_secs: u64,
+    command: &str,
+) -> Result<String> {
     ensure!(
         !sentinel.is_empty() && !sentinel.contains([' ', '\t', '\n', '\r']),
         "invalid guest exec sentinel"
@@ -66,8 +79,10 @@ pub(crate) fn encode_guest_exec_wire_line(sentinel: &str, command: &str) -> Resu
         !command.contains('\0'),
         "guest exec command must not contain NUL bytes"
     );
-    let mut out = String::with_capacity(sentinel.len() + command.len() + 4);
+    let mut out = String::with_capacity(sentinel.len() + command.len() + 24);
     out.push_str(sentinel);
+    out.push(' ');
+    out.push_str(&timeout_secs.to_string());
     out.push_str(" :");
     for ch in command.chars() {
         match ch {
@@ -81,17 +96,14 @@ pub(crate) fn encode_guest_exec_wire_line(sentinel: &str, command: &str) -> Resu
     Ok(out)
 }
 
-/// Read one byte-length framed response `<sentinel> <exit_code> <stdout_len> <stderr_len>\n`
-/// followed by exact `stdout_len` + `stderr_len` raw bytes.
-///
-/// Framing completion by exact byte counts guarantees commands whose output omits a trailing
-/// newline (e.g. `printf foo`) or prints text resembling a sentinel terminate cleanly and
-/// preserve exact stdout/stderr boundaries.
+/// Read one byte-length framed response
+/// `<sentinel> <exit_code> <stdout_len> <stderr_len> <timed_out>\n` followed by exact
+/// `stdout_len` + `stderr_len` raw bytes.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) async fn read_framed_guest_exec_response<R>(
     reader: &mut R,
     expected_sentinel: &str,
-) -> Result<VmExecOutput>
+) -> Result<FramedGuestExecResponse>
 where
     R: AsyncBufRead + Unpin,
 {
@@ -103,7 +115,7 @@ where
     ensure!(n > 0, "libkrun guest closed stdout unexpectedly");
     let parts: Vec<&str> = header.trim_end_matches(['\r', '\n']).split(' ').collect();
     ensure!(
-        parts.len() == 4 && parts[0] == expected_sentinel,
+        parts.len() == 5 && parts[0] == expected_sentinel,
         "unexpected guest exec framing header: {:?}",
         header.trim_end()
     );
@@ -116,6 +128,11 @@ where
     let err_len = parts[3]
         .parse::<usize>()
         .with_context(|| format!("invalid guest stderr length {:?}", parts[3]))?;
+    let timed_out = match parts[4] {
+        "0" => false,
+        "1" => true,
+        other => bail!("invalid guest timed_out flag {other:?}"),
+    };
     ensure!(
         out_len <= MAX_GUEST_EXEC_STREAM_BYTES && err_len <= MAX_GUEST_EXEC_STREAM_BYTES,
         "guest command output exceeds {MAX_GUEST_EXEC_STREAM_BYTES} byte framing cap (stdout={out_len}, stderr={err_len})"
@@ -132,19 +149,188 @@ where
         .await
         .context("read framed guest stderr bytes")?;
 
-    Ok(VmExecOutput {
-        exit_code,
-        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+    Ok(FramedGuestExecResponse {
+        output: VmExecOutput {
+            exit_code,
+            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        },
+        timed_out,
     })
 }
 
-#[cfg(target_os = "linux")]
-struct LiveLibkrunSession {
+#[cfg(any(target_os = "linux", test))]
+fn signal_process_group(pid: u32, sig: libc::c_int) -> Result<()> {
+    let pgid = i32::try_from(pid).context("guest process pid exceeds pid_t")?;
+    // SAFETY: `pgid` was launched with `process_group(0)` so `-pgid` targets only this isolated
+    // guest process group.
+    let rc = unsafe { libc::kill(-pgid, sig) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(err).with_context(|| format!("signal {sig} to guest process group {pid}"));
+    }
+    Ok(())
+}
+
+/// Drop guard that immediately terminates a guest process group and marks the channel for
+/// clean restart if an in-flight `exec` future is cancelled or fails mid-frame.
+#[cfg(any(target_os = "linux", test))]
+struct ExecCancelGuard {
+    pid: u32,
+    needs_restart: Arc<AtomicBool>,
+    completed: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Drop for ExecCancelGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.needs_restart.store(true, Ordering::SeqCst);
+            let _ = signal_process_group(self.pid, libc::SIGKILL);
+        }
+    }
+}
+
+/// Cancel-safe, byte-length framed stdio channel over an isolated process-group guest process.
+///
+/// Used directly by [`LibkrunKvmSubstrate`] on Linux and tested end-to-end against `/bin/sh` on
+/// both macOS and Linux CI.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) struct FramedGuestChannel {
     child: tokio::process::Child,
     pid: u32,
     stdin: tokio::process::ChildStdin,
     stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
+    needs_restart: Arc<AtomicBool>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl FramedGuestChannel {
+    pub(crate) async fn spawn(mut cmd: Command) -> Result<Self> {
+        // Isolate the child into its own process group so both `SIGSTOP`/`SIGCONT` snapshots and
+        // `SIGKILL` cancellation recovery atomically affect the entire guest workload tree.
+        cmd.process_group(0)
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .context("launch persistent framed guest process")?;
+        let pid = child.id().context("missing framed guest process pid")?;
+        let stdin = child.stdin.take().context("missing framed guest stdin")?;
+        let stdout = child.stdout.take().context("missing framed guest stdout")?;
+        let mut reader = tokio::io::BufReader::new(stdout);
+
+        let mut ready_line = String::new();
+        let ready =
+            tokio::time::timeout(GUEST_BOOT_TIMEOUT, reader.read_line(&mut ready_line)).await;
+        match ready {
+            Ok(Ok(n)) if n > 0 && ready_line.trim() == GUEST_READY_MARKER => {}
+            _ => {
+                let _ = signal_process_group(pid, libc::SIGKILL);
+                let _ = child.kill().await;
+                let out = child.wait_with_output().await.ok();
+                let stderr = out
+                    .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
+                    .unwrap_or_default();
+                bail!(
+                    "guest failed readiness handshake (got {:?}, stderr: {})",
+                    ready_line.trim(),
+                    stderr
+                );
+            }
+        }
+
+        Ok(Self {
+            child,
+            pid,
+            stdin,
+            stdout: reader,
+            needs_restart: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub(crate) fn needs_restart(&self) -> bool {
+        self.needs_restart.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn exec(
+        &mut self,
+        vm_id: &str,
+        command: &str,
+        timeout: Option<Duration>,
+    ) -> Result<VmExecOutput> {
+        let sentinel = format!("__ALAN_DONE_{}__", uuid::Uuid::new_v4().simple());
+        let guest_timeout_secs = timeout.map_or(0, |d| d.as_secs().max(1));
+        let wire_line = encode_guest_exec_wire_line(&sentinel, guest_timeout_secs, command)?;
+
+        let mut guard = ExecCancelGuard {
+            pid: self.pid,
+            needs_restart: Arc::clone(&self.needs_restart),
+            completed: false,
+        };
+
+        let exchange = async {
+            self.stdin.write_all(wire_line.as_bytes()).await?;
+            self.stdin.flush().await?;
+            read_framed_guest_exec_response(&mut self.stdout, &sentinel).await
+        };
+
+        let response = match timeout {
+            Some(dur) => {
+                let outer = dur.saturating_add(GUEST_TIMEOUT_GRACE);
+                match tokio::time::timeout(outer, exchange).await {
+                    Ok(res) => res?,
+                    Err(_) => {
+                        // Drop `guard` with `completed = false` to SIGKILL the wedged guest and
+                        // trigger a clean respawn on the next invocation.
+                        bail!(
+                            "Local VM Workstation command timed out after {}s in `{vm_id}` (guest session scheduled for recovery)",
+                            dur.as_secs()
+                        );
+                    }
+                }
+            }
+            None => exchange.await?,
+        };
+
+        guard.completed = true;
+        if response.timed_out {
+            bail!(
+                "Local VM Workstation command timed out after {guest_timeout_secs}s in `{vm_id}`"
+            );
+        }
+        Ok(response.output)
+    }
+
+    pub(crate) async fn kill_and_wait(&mut self, was_suspended: bool) {
+        if was_suspended {
+            let _ = signal_process_group(self.pid, libc::SIGCONT);
+        }
+        let _ = signal_process_group(self.pid, libc::SIGKILL);
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn kill_sync(&mut self, was_suspended: bool) {
+        if was_suspended {
+            let _ = signal_process_group(self.pid, libc::SIGCONT);
+        }
+        let _ = signal_process_group(self.pid, libc::SIGKILL);
+        let _ = self.child.start_kill();
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct LiveLibkrunSession {
+    spec: VmLaunchSpec,
+    channel: FramedGuestChannel,
     suspended: bool,
 }
 
@@ -258,15 +444,49 @@ impl LibkrunKvmSubstrate {
     }
 
     #[cfg(target_os = "linux")]
-    fn signal_process_group(pid: u32, sig: libc::c_int) -> Result<()> {
-        let pgid = i32::try_from(pid).context("libkrun VM pid exceeds pid_t")?;
-        // SAFETY: `pgid` was launched with `process_group(0)` so `-pgid` targets only this VM's
-        // isolated process group.
-        let rc = unsafe { libc::kill(-pgid, sig) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            return Err(err)
-                .with_context(|| format!("signal {sig} to libkrun process group {pid}"));
+    async fn spawn_channel(spec: &VmLaunchSpec) -> Result<FramedGuestChannel> {
+        ensure!(
+            spec.rootfs_dir.is_dir(),
+            "libkrun persistent rootfs directory missing: {}",
+            spec.rootfs_dir.display()
+        );
+        Self::prepare_persistent_rootfs(&spec.rootfs_dir)?;
+
+        let mut launch = Command::new("/usr/bin/unshare");
+        launch.args(["--user", "--map-root-user", "--mount"]);
+        if !spec.network_enabled {
+            launch.arg("--net");
+        }
+        launch
+            .args([
+                "/usr/bin/python3",
+                "-IS",
+                "-c",
+                LIBKRUN_PERSISTENT_BOOTSTRAP_PY,
+            ])
+            .arg(&spec.rootfs_dir)
+            .arg(&spec.personal_dir)
+            .arg(&spec.cache_dir)
+            .arg(&spec.browser_profile_dir)
+            .arg(&spec.disk_image_path)
+            .arg(spec.cpus.to_string())
+            .arg(spec.memory_mib.to_string());
+        if let Some(ap_sock) = &spec.projection_ap_socket {
+            launch.arg(ap_sock);
+        }
+        launch.current_dir("/").env_clear();
+
+        FramedGuestChannel::spawn(launch).await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn ensure_healthy_channel(session: &mut LiveLibkrunSession) -> Result<()> {
+        if session.channel.needs_restart() {
+            session.channel.kill_and_wait(session.suspended).await;
+            session.suspended = false;
+            session.channel = Self::spawn_channel(&session.spec)
+                .await
+                .context("recover libkrun persistent VM session after cancelled execution")?;
         }
         Ok(())
     }
@@ -313,83 +533,14 @@ impl VmSubstrate for LibkrunKvmSubstrate {
 
     #[cfg(target_os = "linux")]
     async fn start(&self, spec: &VmLaunchSpec) -> Result<VmInstanceHandle> {
-        ensure!(
-            spec.rootfs_dir.is_dir(),
-            "libkrun persistent rootfs directory missing: {}",
-            spec.rootfs_dir.display()
-        );
         Self::check_prerequisites()?;
-        Self::prepare_persistent_rootfs(&spec.rootfs_dir)?;
-
-        let mut launch = Command::new("/usr/bin/unshare");
-        launch.args(["--user", "--map-root-user", "--mount"]);
-        if !spec.network_enabled {
-            launch.arg("--net");
-        }
-        launch
-            .args([
-                "/usr/bin/python3",
-                "-IS",
-                "-c",
-                LIBKRUN_PERSISTENT_BOOTSTRAP_PY,
-            ])
-            .arg(&spec.rootfs_dir)
-            .arg(&spec.personal_dir)
-            .arg(&spec.cache_dir)
-            .arg(&spec.browser_profile_dir)
-            .arg(&spec.disk_image_path)
-            .arg(spec.cpus.to_string())
-            .arg(spec.memory_mib.to_string());
-        if let Some(ap_sock) = &spec.projection_ap_socket {
-            launch.arg(ap_sock);
-        }
-
-        // Isolate the VM into its own process group so `suspend_for_snapshot` can atomically
-        // freeze all vCPU and VirtioFS threads via `SIGSTOP` on `-pgid`.
-        launch.process_group(0);
-
-        let mut child = launch
-            .current_dir("/")
-            .env_clear()
-            .kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("launch rootless libkrun persistent Workstation VM")?;
-        let pid = child.id().context("missing libkrun VM process pid")?;
-        let stdin = child.stdin.take().context("missing libkrun stdin")?;
-        let stdout = child.stdout.take().context("missing libkrun stdout")?;
-        let mut reader = tokio::io::BufReader::new(stdout);
-
-        // Confirm live guest execution before reporting `linux-kvm` running (container-execution-arena).
-        let mut ready_line = String::new();
-        let ready =
-            tokio::time::timeout(GUEST_BOOT_TIMEOUT, reader.read_line(&mut ready_line)).await;
-        match ready {
-            Ok(Ok(n)) if n > 0 && ready_line.trim() == GUEST_READY_MARKER => {}
-            _ => {
-                let _ = Self::signal_process_group(pid, libc::SIGKILL);
-                let _ = child.kill().await;
-                let out = child.wait_with_output().await.ok();
-                let stderr = out
-                    .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
-                    .unwrap_or_default();
-                bail!(
-                    "libkrun KVM guest failed readiness handshake (got {:?}, stderr: {})",
-                    ready_line.trim(),
-                    stderr
-                );
-            }
-        }
-
+        let channel = Self::spawn_channel(spec).await?;
+        let pid = channel.pid();
         self.sessions.lock().await.insert(
             spec.vm_id.clone(),
             LiveLibkrunSession {
-                child,
-                pid,
-                stdin,
-                stdout: reader,
+                spec: spec.clone(),
+                channel,
                 suspended: false,
             },
         );
@@ -410,13 +561,17 @@ impl VmSubstrate for LibkrunKvmSubstrate {
         unreachable!()
     }
 
-    #[cfg(target_os = "linux")]
     async fn exec(&self, handle: &VmInstanceHandle, command: &str) -> Result<VmExecOutput> {
-        use tokio::io::AsyncWriteExt;
+        self.exec_with_timeout(handle, command, None).await
+    }
 
-        let sentinel = format!("__ALAN_DONE_{}__", uuid::Uuid::new_v4().simple());
-        let wire_line = encode_guest_exec_wire_line(&sentinel, command)?;
-
+    #[cfg(target_os = "linux")]
+    async fn exec_with_timeout(
+        &self,
+        handle: &VmInstanceHandle,
+        command: &str,
+        timeout: Option<Duration>,
+    ) -> Result<VmExecOutput> {
         let mut sessions = self.sessions.lock().await;
         let session = sessions
             .get_mut(&handle.vm_id)
@@ -426,14 +581,17 @@ impl VmSubstrate for LibkrunKvmSubstrate {
             "libkrun VM `{}` is currently suspended for snapshot",
             handle.vm_id
         );
-
-        session.stdin.write_all(wire_line.as_bytes()).await?;
-        session.stdin.flush().await?;
-        read_framed_guest_exec_response(&mut session.stdout, &sentinel).await
+        Self::ensure_healthy_channel(session).await?;
+        session.channel.exec(&handle.vm_id, command, timeout).await
     }
 
     #[cfg(not(target_os = "linux"))]
-    async fn exec(&self, _handle: &VmInstanceHandle, _command: &str) -> Result<VmExecOutput> {
+    async fn exec_with_timeout(
+        &self,
+        _handle: &VmInstanceHandle,
+        _command: &str,
+        _timeout: Option<Duration>,
+    ) -> Result<VmExecOutput> {
         Self::check_prerequisites()?;
         unreachable!()
     }
@@ -456,12 +614,13 @@ impl VmSubstrate for LibkrunKvmSubstrate {
                 "libkrun VM `{}` is already suspended",
                 handle.vm_id
             );
-            Self::signal_process_group(session.pid, libc::SIGSTOP)?;
+            let pid = session.channel.pid();
+            signal_process_group(pid, libc::SIGSTOP)?;
             session.suspended = true;
-            session.pid
+            pid
         };
         if let Err(err) = Self::wait_until_stopped(pid).await {
-            let _ = Self::signal_process_group(pid, libc::SIGCONT);
+            let _ = signal_process_group(pid, libc::SIGCONT);
             if let Some(session) = self.sessions.lock().await.get_mut(&handle.vm_id) {
                 session.suspended = false;
             }
@@ -484,7 +643,7 @@ impl VmSubstrate for LibkrunKvmSubstrate {
                 .get_mut(&handle.vm_id)
                 .with_context(|| format!("libkrun VM `{}` is not running", handle.vm_id))?;
             if session.suspended {
-                Self::signal_process_group(session.pid, libc::SIGCONT)?;
+                signal_process_group(session.channel.pid(), libc::SIGCONT)?;
                 session.suspended = false;
             }
         }
@@ -506,12 +665,7 @@ impl VmSubstrate for LibkrunKvmSubstrate {
     async fn stop(&self, handle: &VmInstanceHandle) -> Result<()> {
         #[cfg(target_os = "linux")]
         if let Some(mut session) = self.sessions.lock().await.remove(&handle.vm_id) {
-            if session.suspended {
-                let _ = Self::signal_process_group(session.pid, libc::SIGCONT);
-            }
-            let _ = Self::signal_process_group(session.pid, libc::SIGKILL);
-            let _ = session.child.kill().await;
-            let _ = session.child.wait().await;
+            session.channel.kill_and_wait(session.suspended).await;
         }
         let _ = handle;
         Ok(())
@@ -522,11 +676,7 @@ impl VmSubstrate for LibkrunKvmSubstrate {
         if let Ok(mut guard) = self.sessions.try_lock()
             && let Some(mut session) = guard.remove(&handle.vm_id)
         {
-            if session.suspended {
-                let _ = Self::signal_process_group(session.pid, libc::SIGCONT);
-            }
-            let _ = Self::signal_process_group(session.pid, libc::SIGKILL);
-            let _ = session.child.start_kill();
+            session.channel.kill_sync(session.suspended);
         }
         let _ = handle;
     }
@@ -534,12 +684,7 @@ impl VmSubstrate for LibkrunKvmSubstrate {
     async fn delete(&self, vm_id: &str) -> Result<()> {
         #[cfg(target_os = "linux")]
         if let Some(mut session) = self.sessions.lock().await.remove(vm_id) {
-            if session.suspended {
-                let _ = Self::signal_process_group(session.pid, libc::SIGCONT);
-            }
-            let _ = Self::signal_process_group(session.pid, libc::SIGKILL);
-            let _ = session.child.kill().await;
-            let _ = session.child.wait().await;
+            session.channel.kill_and_wait(session.suspended).await;
         }
         let _ = vm_id;
         Ok(())
@@ -557,9 +702,9 @@ fi
 exec /sbin/alan-mount "$1"
 "#;
 
-/// Byte-length framed POSIX shell execution loop run inside the Linux KVM guest.
+/// Cancel-safe, byte-length framed POSIX shell execution loop run inside the Linux KVM guest.
 ///
-/// Compiled on all Unix platforms so unit tests can execute the exact guest script against a real
+/// Compiled on Linux and in tests so unit tests execute the exact guest script against a real
 /// `/bin/sh` child process on both macOS and Linux CI.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) const LIBKRUN_GUEST_AGENT_LOOP_SH: &str = r#"cd "${ALAN_GUEST_WORKDIR:-/personal}" || exit 1
@@ -567,21 +712,49 @@ printf 'alan-workstation-ready\n'
 while IFS= read -r line; do
     [ -z "$line" ] && continue
     sentinel="${line%% *}"
-    cmd_enc="${line#* }"
+    rest="${line#* }"
+    timeout_secs="${rest%% *}"
+    cmd_enc="${rest#* }"
     cmd_enc="${cmd_enc#:}"
     tmp_base="${TMPDIR:-/tmp}"
     cmd_file="$tmp_base/alan-cmd-$$"
     out_file="$tmp_base/alan-out-$$"
     err_file="$tmp_base/alan-err-$$"
+    to_file="$tmp_base/alan-to-$$"
+    rm -f "$to_file"
     printf '%b' "$cmd_enc" > "$cmd_file"
     rc=0
-    /bin/sh "$cmd_file" >"$out_file" 2>"$err_file" || rc=$?
+    timed_out=0
+    if [ "$timeout_secs" -gt 0 ] 2>/dev/null; then
+        /bin/sh "$cmd_file" >"$out_file" 2>"$err_file" </dev/null &
+        cmd_pid=$!
+        (
+            sleep "$timeout_secs" &
+            sp=$!
+            trap 'kill -KILL "$sp" 2>/dev/null || true; exit 0' TERM
+            wait "$sp" 2>/dev/null || true
+            : > "$to_file"
+            kill -TERM "$cmd_pid" 2>/dev/null || true
+            sleep 1
+            kill -KILL "$cmd_pid" 2>/dev/null || true
+        ) </dev/null >/dev/null 2>&1 &
+        wd_pid=$!
+        wait "$cmd_pid" || rc=$?
+        kill -TERM "$wd_pid" 2>/dev/null || true
+        wait "$wd_pid" 2>/dev/null || true
+        if [ -f "$to_file" ]; then
+            timed_out=1
+            rc=124
+        fi
+    else
+        /bin/sh "$cmd_file" >"$out_file" 2>"$err_file" </dev/null || rc=$?
+    fi
     out_len=$(wc -c < "$out_file" | tr -d ' ')
     err_len=$(wc -c < "$err_file" | tr -d ' ')
-    printf '%s %d %d %d\n' "$sentinel" "$rc" "$out_len" "$err_len"
+    printf '%s %d %d %d %d\n' "$sentinel" "$rc" "$out_len" "$err_len" "$timed_out"
     cat "$out_file"
     cat "$err_file"
-    rm -f "$cmd_file" "$out_file" "$err_file"
+    rm -f "$cmd_file" "$out_file" "$err_file" "$to_file"
 done
 "#;
 
