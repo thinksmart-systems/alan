@@ -177,7 +177,7 @@ fn main() -> std::process::ExitCode {
                 ..Default::default()
             },
         );
-        std::process::ExitCode::from(code.value())
+        std::process::ExitCode::from(code.get())
     }
 }
 
