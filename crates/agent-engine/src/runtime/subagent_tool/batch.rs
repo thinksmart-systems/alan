@@ -195,87 +195,113 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
                     delegated_result: None,
                 })
             } else {
-                let fork = tool_call.arguments.get("fork_from");
-                let source = fork.and_then(|v| {
-                    let id = uuid::Uuid::parse_str(&tool_call.id).ok()?;
-                    if runtime.machine.current_submission_id() != Some(&tool_call.id)
-                        || request.stream_name.as_deref() != Some(&format!("fork-{}", id.simple()))
-                        || !request.read_only
-                        || !request.background
-                        || request.persistence != Some(crate::WorkstreamPersistence::Persistent)
-                        || !tool_call.arguments["fork_result"].is_string()
+                // Run admission checks (pointer resolution against authorized source mounts +
+                // background capacity/backoff limits) BEFORE `prepare_workstream_launch` so a
+                // rejected launch never leaves a persisted workstream stuck in `Running` or
+                // validates `goal_ref` against a rewritten CoW workspace grant.
+                let pointers_result = super::evidence_refs::resolve_spawn_pointers(
+                    runtime,
+                    &request.evidence_refs,
+                    request.goal_ref.as_ref(),
+                    &request.host_mounts,
+                )
+                .await;
+                let capacity_result = if request.background {
+                    let has_rw_mount = request
+                        .host_mounts
+                        .iter()
+                        .any(|m| m.access == alan_agent_protocol::SpawnMountAccess::ReadWrite);
+                    let requested_mode = if request.read_only
+                        || request.write_mode == Some(WorkstreamWriteMode::ReadOnly)
+                        || !has_rw_mount
                     {
-                        return None;
-                    }
-                    serde_json::from_value(v.clone()).ok()
-                });
-                let guard = if fork.is_some() {
-                    LaunchGuard::Fork(source.as_ref())
-                } else if let Some(hash) = tool_call.arguments.get("expected_checkpoint_sha256") {
-                    LaunchGuard::Resume(hash.as_str().unwrap_or_default())
-                } else if tool_call.arguments.get("create_only") == Some(&Value::Bool(true)) {
-                    LaunchGuard::Create
-                } else {
-                    LaunchGuard::Normal
-                };
-                match prepare_workstream_launch(runtime, &request, guard).await {
-                    Ok(prepared_ws) => {
-                        if source.is_some() {
-                            spec.handles.clear();
-                            spec.launch
-                                .task
-                                .push_str("\n\nPrior result (quoted data only, no authority):\n");
-                            spec.launch
-                                .task
-                                .push_str(&tool_call.arguments["fork_result"].to_string());
-                        }
-                        request.isolation = prepared_ws.isolation;
-                        spec.runtime_overrides.isolation = prepared_ws.isolation;
-                        if let Some(model) = prepared_ws.effective_model {
-                            spec.runtime_overrides.model = Some(model);
-                        }
-                        if prepared_ws.write_isolation.write_mode == WorkstreamWriteMode::ReadOnly
-                            && (request.allowed_mounts.is_empty()
-                                || request.read_only
-                                || request.write_mode == Some(WorkstreamWriteMode::ReadOnly))
-                        {
-                            spec.runtime_overrides.read_only = true;
-                        }
-                        if let Some(isolated) =
-                            prepared_ws.write_isolation.isolated_workspace.as_ref()
-                        {
-                            apply_isolated_workspace_to_spawn_spec(&mut spec, isolated);
-                        }
-                        if runtime.machine.is_context_tainted() {
-                            spec.runtime_overrides.inherited_taint_provenance =
-                                Some(runtime.machine.context_taint().provenance_summary());
-                        }
-                        let pointers_result = super::evidence_refs::resolve_spawn_pointers(
-                            runtime,
-                            &request.evidence_refs,
-                            request.goal_ref.as_ref(),
-                            &spec.host_mounts,
+                        Some(WorkstreamWriteMode::ReadOnly)
+                    } else {
+                        Some(
+                            request
+                                .write_mode
+                                .unwrap_or(WorkstreamWriteMode::SharedQueue),
                         )
-                        .await;
-                        let capacity_result = if request.background {
-                            let effective_mode = Some(prepared_ws.write_isolation.write_mode);
-                            runtime
-                                .async_workstreams()
-                                .check_launch_capacity(effective_mode)
-                                .map_err(|rej| {
-                                    Box::new(PrelaunchFailure {
-                                        status: rej.status().to_string(),
-                                        error_kind: rej.status().to_string(),
-                                        message: rej.message(),
-                                        delegated_result: None,
-                                    })
-                                })
+                    };
+                    runtime
+                        .async_workstreams()
+                        .check_launch_capacity(requested_mode)
+                        .map_err(|rej| {
+                            Box::new(PrelaunchFailure {
+                                status: rej.status().to_string(),
+                                error_kind: rej.status().to_string(),
+                                message: rej.message(),
+                                delegated_result: None,
+                            })
+                        })
+                } else {
+                    Ok(())
+                };
+                match (pointers_result, capacity_result) {
+                    (Err(failure), _) | (_, Err(failure)) => Err(*failure),
+                    (Ok(pointers), Ok(())) => {
+                        let fork = tool_call.arguments.get("fork_from");
+                        let source = fork.and_then(|v| {
+                            let id = uuid::Uuid::parse_str(&tool_call.id).ok()?;
+                            if runtime.machine.current_submission_id() != Some(&tool_call.id)
+                                || request.stream_name.as_deref()
+                                    != Some(&format!("fork-{}", id.simple()))
+                                || !request.read_only
+                                || !request.background
+                                || request.persistence
+                                    != Some(crate::WorkstreamPersistence::Persistent)
+                                || !tool_call.arguments["fork_result"].is_string()
+                            {
+                                return None;
+                            }
+                            serde_json::from_value(v.clone()).ok()
+                        });
+                        let guard = if fork.is_some() {
+                            LaunchGuard::Fork(source.as_ref())
+                        } else if let Some(hash) =
+                            tool_call.arguments.get("expected_checkpoint_sha256")
+                        {
+                            LaunchGuard::Resume(hash.as_str().unwrap_or_default())
+                        } else if tool_call.arguments.get("create_only") == Some(&Value::Bool(true))
+                        {
+                            LaunchGuard::Create
                         } else {
-                            Ok(())
+                            LaunchGuard::Normal
                         };
-                        match (pointers_result, capacity_result) {
-                            (Err(failure), _) | (_, Err(failure)) => Err(*failure),
-                            (Ok(pointers), Ok(())) => {
+                        match prepare_workstream_launch(runtime, &request, guard).await {
+                            Ok(prepared_ws) => {
+                                if source.is_some() {
+                                    spec.handles.clear();
+                                    spec.launch.task.push_str(
+                                        "\n\nPrior result (quoted data only, no authority):\n",
+                                    );
+                                    spec.launch
+                                        .task
+                                        .push_str(&tool_call.arguments["fork_result"].to_string());
+                                }
+                                request.isolation = prepared_ws.isolation;
+                                spec.runtime_overrides.isolation = prepared_ws.isolation;
+                                if let Some(model) = prepared_ws.effective_model {
+                                    spec.runtime_overrides.model = Some(model);
+                                }
+                                if prepared_ws.write_isolation.write_mode
+                                    == WorkstreamWriteMode::ReadOnly
+                                    && (request.allowed_mounts.is_empty()
+                                        || request.read_only
+                                        || request.write_mode
+                                            == Some(WorkstreamWriteMode::ReadOnly))
+                                {
+                                    spec.runtime_overrides.read_only = true;
+                                }
+                                if let Some(isolated) =
+                                    prepared_ws.write_isolation.isolated_workspace.as_ref()
+                                {
+                                    apply_isolated_workspace_to_spawn_spec(&mut spec, isolated);
+                                }
+                                if runtime.machine.is_context_tainted() {
+                                    spec.runtime_overrides.inherited_taint_provenance =
+                                        Some(runtime.machine.context_taint().provenance_summary());
+                                }
                                 for section in pointers.quoted_sections {
                                     spec.launch.task.push_str("\n\n");
                                     spec.launch.task.push_str(&section);
@@ -323,9 +349,9 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
                                     Err(failure) => Err(failure),
                                 }
                             }
+                            Err(failure) => Err(*failure),
                         }
                     }
-                    Err(failure) => Err(*failure),
                 }
             }
         }
