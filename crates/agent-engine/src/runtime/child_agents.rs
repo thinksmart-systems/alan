@@ -53,16 +53,30 @@ struct ChildProcessLaunch<'a> {
 
 impl ChildNamespacePlan {
     fn validate_cwd_scope(&self) -> Result<()> {
-        ensure!(
-            self.cwd == Path::new("/")
-                || self
-                    .effective_mounts
-                    .iter()
-                    .any(|mount| self.cwd.starts_with(&mount.path)),
-            "Child Agent Process cwd '{}' is outside its delegated namespace",
-            self.cwd.display()
+        if self.cwd == Path::new("/")
+            || self
+                .effective_mounts
+                .iter()
+                .any(|mount| self.cwd.starts_with(&mount.path))
+        {
+            return Ok(());
+        }
+        let mounts = if self.effective_mounts.is_empty() {
+            "none".to_string()
+        } else {
+            self.effective_mounts
+                .iter()
+                .map(|mount| mount.path.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        bail!(
+            "Child Agent Process cwd '{}' is outside its delegated namespace; delegated mounts: {}. \
+             Parent project mounts are not implicitly inherited: pass explicit `host_mounts` matching the parent grant, \
+             or omit `cwd` to default to '/'.",
+            self.cwd.display(),
+            mounts
         );
-        Ok(())
     }
 
     fn namespace_summary(&self) -> alan_agent_protocol::DelegatedNamespaceSummary {

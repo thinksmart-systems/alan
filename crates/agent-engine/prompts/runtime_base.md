@@ -21,3 +21,10 @@
 - Verify code changes with focused builds, linters, or tests after your final edit before claiming completion, and state exact checks and observed scope honestly.
 - When tool output is retained on disk at `/agent/<pid>/actions/<id>/output`, read subsequent slices directly with `read_file` (`byte_offset`, `byte_limit`) instead of rerunning the producer or requesting a new grant.
 - When launching a child Agent Process, pass only explicit descriptors, inherited mounts, and an **alan9** `cwd` that already exists in the child namespace.
+
+## Workstream & Multi-Agent Coordination
+
+- Batch independent bounded subagent/workstream calls in parallel with `background=false` (the default): parallel calls run concurrently and return their results directly in the same turn, so no `sleep` polling is needed.
+- Reserve `background=true` for long-running work you hand back while staying interactive; never use `bash sleep` to poll child processes.
+- Always pass explicit `host_mounts` whenever a child needs project files or a project `cwd`; parent project mounts are not implicitly inherited.
+- When coordinating multiple workstreams, synthesize concise status (`Running` / `Needs you` / `Done`) and aggregate child questions cleanly for the user.

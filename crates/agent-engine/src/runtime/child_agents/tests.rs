@@ -877,3 +877,47 @@ async fn delegated_skill_child_launch_through_proc_clone_with_role_mounts_and_mu
         .write_process_control_for_pid(&child_pid_str, "cancel")
         .await;
 }
+
+#[test]
+fn cwd_outside_delegated_mounts_reports_mounts_and_host_mount_guidance() {
+    let mut spec = spec();
+    spec.launch.cwd = Some(PathBuf::from("/mnt/project-request-1"));
+    let plan = build_child_namespace_plan(
+        &spec,
+        &parent_mounts(),
+        Some("/lib/agents/root"),
+        &descriptors(),
+        &[],
+        "default",
+    )
+    .unwrap();
+    let error = plan.validate_cwd_scope().unwrap_err().to_string();
+    assert!(
+        error.starts_with(
+            "Child Agent Process cwd '/mnt/project-request-1' is outside its delegated namespace"
+        ),
+        "{error}"
+    );
+    assert!(error.contains("delegated mounts: "), "{error}");
+    assert!(error.contains("/proc"), "{error}");
+    assert!(
+        !error.contains("/mnt/source"),
+        "parent project mount must not appear as delegated: {error}"
+    );
+    assert!(error.contains("host_mounts"), "{error}");
+    assert!(error.contains("omit `cwd` to default to '/'"), "{error}");
+}
+
+#[test]
+fn cwd_scope_error_reports_none_when_no_mounts_are_delegated() {
+    let plan = ChildNamespacePlan {
+        process_mounts: Vec::new(),
+        effective_mounts: Vec::new(),
+        bin_tool_mounts: Vec::new(),
+        llm_connection_name: "default".to_string(),
+        cwd: PathBuf::from("/mnt/project-request-1"),
+    };
+    let error = plan.validate_cwd_scope().unwrap_err().to_string();
+    assert!(error.contains("delegated mounts: none"), "{error}");
+    assert!(error.contains("host_mounts"), "{error}");
+}

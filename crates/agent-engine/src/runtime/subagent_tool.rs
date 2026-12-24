@@ -222,7 +222,7 @@ pub(super) fn spawn_subagent_tool_definition() -> ToolDefinition {
                 },
                 "host_mounts": {
                     "type": "array",
-                    "description": "Explicit parent-held Host Mount grants for the child (equal-or-narrower than parent posture; read_write rejected when read_only=true).",
+                    "description": "Explicit parent-held Host Mount grants for the child (equal-or-narrower than parent posture; read_write rejected when read_only=true). Parent project mounts are NOT implicitly inherited: pass them here whenever the child needs project files or a project cwd.",
                     "maxItems": MAX_DELEGATED_HOST_MOUNTS,
                     "items": {
                         "type": "object",
@@ -260,7 +260,7 @@ pub(super) fn spawn_subagent_tool_definition() -> ToolDefinition {
                 },
                 "background": {
                     "type": "boolean",
-                    "description": "When true, launch this workstream asynchronously on an in-instance background task backed by a child Agent Process and return immediately with its running handle (/proc/<pid>, /agent/<pid>, stream_name) while Root remains interactive."
+                    "description": "When true, launch this workstream asynchronously on an in-instance background task backed by a child Agent Process and return immediately with its running handle (/proc/<pid>, /agent/<pid>, stream_name) while Root remains interactive. background=false (default) already runs parallel spawn_subagent tool calls concurrently and returns their results directly in the same turn; use background=true ONLY for long-running work you want to leave running while returning to the user. Never poll a background child with `bash sleep`; inspect /agent/root/actions/<action_id>/result or /mnt/work/catalog instead."
                 },
                 "write_mode": {
                     "type": "string",

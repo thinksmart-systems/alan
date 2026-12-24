@@ -294,10 +294,7 @@ impl Sandbox {
         }
 
         if token.starts_with('~') {
-            return Err(anyhow!(
-                "Command references HOME paths outside host_mount: {}",
-                token
-            ));
+            return Err(home_path_outside_host_mount_error(token));
         }
 
         if token.contains("://") {
@@ -362,10 +359,7 @@ impl Sandbox {
         }
 
         if token.starts_with('~') {
-            return Err(anyhow!(
-                "Command references HOME paths outside host_mount: {}",
-                token
-            ));
+            return Err(home_path_outside_host_mount_error(token));
         }
 
         let candidate = if Path::new(token).is_absolute() {
@@ -498,6 +492,14 @@ impl Sandbox {
     }
 }
 
+/// Reject `~`/`$HOME` command paths with actionable remediation guidance.
+fn home_path_outside_host_mount_error(token: &str) -> anyhow::Error {
+    anyhow!(
+        "Command references HOME paths outside host_mount: {}. Use repo-relative paths inside the mounted project, or request an explicit read-only Host Mount grant for external caches/stores (such as pnpm/npm stores) instead of `~/` or `$HOME`.",
+        token
+    )
+}
+
 pub(super) fn validate_bash_command_shape(cmd: &str) -> Result<()> {
     let normalized = normalize_shell_line_continuations(cmd);
     let trimmed = normalized.trim();
@@ -511,4 +513,33 @@ pub(super) fn validate_bash_command_shape(cmd: &str) -> Result<()> {
     validate_shell_features(trimmed, Sandbox::backend_name_static())?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::SandboxBackendKind;
+
+    #[test]
+    fn home_path_rejection_keeps_prefix_and_adds_actionable_guidance() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let sandbox =
+            Sandbox::with_backend(temp.path().to_path_buf(), SandboxBackendKind::Seatbelt);
+        let err = sandbox
+            .validate_command_paths(
+                "pnpm install --store-dir ~/.pnpm-store",
+                temp.path(),
+                PathCheckMode::Full,
+                Some(alan_agent_protocol::ToolCapability::Write),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("Command references HOME paths outside host_mount: ~/.pnpm-store"),
+            "{err}"
+        );
+        assert!(err.contains("repo-relative paths"), "{err}");
+        assert!(err.contains("read-only Host Mount grant"), "{err}");
+        assert!(err.contains("pnpm/npm stores"), "{err}");
+    }
 }
