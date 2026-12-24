@@ -386,6 +386,24 @@ pub fn button_sized_view(
     tone: Tone,
     size: BtnSize,
 ) -> View {
+    button_view_inner(caption, tone, size, None)
+}
+
+pub(crate) fn leading_icon_button(
+    icon_path: &'static str,
+    caption: impl IntoReactive<SharedString>,
+    tone: Tone,
+    action: impl Fn() + 'static,
+) -> View {
+    button_view_inner(caption, tone, BtnSize::Sm, Some(icon_path)).on_press(action)
+}
+
+fn button_view_inner(
+    caption: impl IntoReactive<SharedString>,
+    tone: Tone,
+    size: BtnSize,
+    leading_icon: Option<&'static str>,
+) -> View {
     type ColorFn = fn() -> Hsla;
     let (fg, border, bg): (ColorFn, ColorFn, ColorFn) = match tone {
         Tone::Primary => (|| hex(0xffffff), ink::action, ink::action),
@@ -398,7 +416,7 @@ pub fn button_sized_view(
         BtnSize::Sm => (28.0, 12.0, ts::BODY),
         BtnSize::Md => (32.0, 14.0, ts::BODY),
     };
-    let b = view()
+    let mut b = view()
         .flex()
         .flex_row()
         .items_center()
@@ -411,13 +429,16 @@ pub fn button_sized_view(
         .border_1()
         .border_color(border)
         .bg(bg)
-        .cursor_pointer()
-        .child(
-            text(caption)
-                .text_size(px(font))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(fg),
-        );
+        .cursor_pointer();
+    if let Some(icon) = leading_icon {
+        b = b.child(symbol_sized(icon, 14., fg));
+    }
+    let b = b.child(
+        text(caption)
+            .text_size(px(font))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(fg),
+    );
     match tone {
         Tone::Quiet => b
             .hover(|s| s.bg(ink::hover()).text_color(ink::text()))

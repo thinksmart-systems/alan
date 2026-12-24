@@ -481,12 +481,15 @@ fn jev(store: Store, editing: Signal<&'static str>, account: Option<String>) -> 
         );
     };
     let actions = row()
-        .child(trailing_icon_button(
-            "Get API key",
-            include_str!("../../assets/iconmcp/arrow-up-right.path"),
-            Tone::Quiet,
-            || crate::update::open_external_url("https://console.typesafe.ai/keys"),
-        ))
+        .child(
+            button_sized_view("Get API key", Tone::Quiet, BtnSize::Sm)
+                .child(symbol_sized(
+                    include_str!("../../assets/iconmcp/arrow-up-right.path"),
+                    14.,
+                    ink::muted,
+                ))
+                .on_press(|| crate::update::open_external_url("https://console.typesafe.ai/keys")),
+        )
         .child(view().flex_1())
         .child(button("Cancel", Tone::Quiet, move || {
             key.set(String::new());
@@ -558,76 +561,6 @@ fn decision_pool_requires_an_eligible_candidate_for_generation() {
     assert!(!pool_available(&pool, &["chat"]));
     pool["cross_model_fallback"] = true.into();
     assert!(pool_available(&pool, &["chat"]));
-}
-
-pub(super) fn leading_icon_button(
-    icon_path: &'static str,
-    caption: &'static str,
-    tone: Tone,
-    action: impl Fn() + 'static,
-) -> View {
-    icon_button_inner(Some(icon_path), None, caption, tone, action)
-}
-
-pub(super) fn trailing_icon_button(
-    caption: &'static str,
-    icon_path: &'static str,
-    tone: Tone,
-    action: impl Fn() + 'static,
-) -> View {
-    icon_button_inner(None, Some(icon_path), caption, tone, action)
-}
-
-fn icon_button_inner(
-    leading: Option<&'static str>,
-    trailing: Option<&'static str>,
-    caption: &'static str,
-    tone: Tone,
-    action: impl Fn() + 'static,
-) -> View {
-    type ColorFn = fn() -> Hsla;
-    let (fg, border, bg): (ColorFn, ColorFn, ColorFn) = match tone {
-        Tone::Primary => (|| hex(0xffffff), ink::action, ink::action),
-        Tone::Danger => (ink::danger, ink::line_strong, ink::card),
-        Tone::Plain => (ink::text, ink::line_strong, ink::card),
-        Tone::Quiet => (ink::muted, ink::clear, ink::clear),
-    };
-    let mut b = view()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .gap(px(5.0))
-        .flex_shrink_0()
-        .px(px(10.0))
-        .h(px(28.0))
-        .rounded(px(R_SM))
-        .border_1()
-        .border_color(border)
-        .bg(bg)
-        .cursor_pointer();
-    if let Some(icon) = leading {
-        b = b.child(symbol_sized(icon, 14., fg));
-    }
-    b = b.child(
-        text(caption)
-            .text_size(px(ts::BODY))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(fg),
-    );
-    if let Some(icon) = trailing {
-        b = b.child(symbol_sized(icon, 14., fg));
-    }
-    let b = match tone {
-        Tone::Quiet => b
-            .hover(|s| s.bg(ink::hover()).text_color(ink::text()))
-            .active(|s| s.bg(ink::select())),
-        Tone::Primary => b.hover(|s| s.opacity(0.9)).active(|s| s.opacity(0.8)),
-        Tone::Plain | Tone::Danger => b
-            .hover(|s| s.bg(ink::well()))
-            .active(|s| s.bg(ink::select())),
-    };
-    b.on_press(action)
 }
 
 pub(crate) fn symbol(name: &str) -> View {
