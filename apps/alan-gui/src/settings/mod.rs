@@ -463,37 +463,18 @@ pub(crate) fn register_settings_controls(store: Store) {
 
 /// Settings navigation, separate from desktop navigation.
 pub fn render_rail(store: Store) -> View {
-    let dialog = use_part::<DialogParts>(ids::SETTINGS_OPEN);
     let tab_parts = use_part::<TabsParts>(ids::SETTINGS_TAB);
 
-    let back_row = {
-        let v = row()
-            .h(px(28.0))
-            .px(px(8.0))
-            .gap(px(8.0))
-            .rounded(px(R_SM))
-            .cursor_pointer()
-            .hover(|s| s.bg(ink::hover()))
-            .child(text("‹").text_size(px(ts::TITLE)).text_color(ink::muted))
-            .child(body("Back").flex_1())
-            .child(kbd("Esc"));
-        if let Some(d) = &dialog {
-            d.bind_close(v, "Back to workspace")
-        } else {
-            v.on_press(move || store.settings_open.set(false))
-        }
-    };
-
-    let group = |label: &'static str| {
+    let group = |label: &'static str, first: bool| {
         view()
             .px(px(8.0))
-            .pt(px(12.0))
+            .pt(px(if first { 4.0 } else { 12.0 }))
             .pb(px(4.0))
             .child(group_label(label))
     };
     let mut nav_groups = column()
         .gap(px(1.0))
-        .child(group("Preferences"))
+        .child(group("Preferences", true))
         .child(nav_item(
             store,
             tab_parts.as_ref(),
@@ -508,7 +489,7 @@ pub fn render_rail(store: Store) -> View {
             "Remote",
             SettingsTab::Remote,
         ))
-        .child(group("Intelligence"))
+        .child(group("Intelligence", false))
         .child(nav_item(
             store,
             tab_parts.as_ref(),
@@ -530,7 +511,7 @@ pub fn render_rail(store: Store) -> View {
             "Pools",
             SettingsTab::Pools,
         ))
-        .child(group("Extensions"))
+        .child(group("Extensions", false))
         .child(nav_item(
             store,
             tab_parts.as_ref(),
@@ -578,7 +559,6 @@ pub fn render_rail(store: Store) -> View {
         .gap(px(0.0))
         .p(px(8.0))
         .bg(ink::sidebar)
-        .child(back_row)
         .child(nav_groups)
         .child(view().flex_1())
         .child(when(
@@ -642,9 +622,21 @@ fn nav_item(
     label: &'static str,
     tab: SettingsTab,
 ) -> View {
-    let mut item = row()
-        .h(px(28.0))
+    let icon_path = match tab {
+        SettingsTab::General => include_str!("../../assets/iconmcp/sliders.path"),
+        SettingsTab::Remote => include_str!("../../assets/iconmcp/globe.path"),
+        SettingsTab::Routing => include_str!("../../assets/iconmcp/model-cube.path"),
+        SettingsTab::Accounts => include_str!("../../assets/iconmcp/user.path"),
+        SettingsTab::Pools => include_str!("../../assets/iconmcp/layers.path"),
+        SettingsTab::Mcp => include_str!("../../assets/iconmcp/mcp-server.path"),
+        SettingsTab::Skills => include_str!("../../assets/iconmcp/box.path"),
+        SettingsTab::Memory => include_str!("../../assets/iconmcp/memory-drawers.path"),
+        SettingsTab::Integrations => include_str!("../../assets/iconmcp/app-integration.path"),
+    };
+    let item = row()
+        .h(px(30.0))
         .px(px(8.0))
+        .gap(px(8.0))
         .rounded(px(R_SM))
         .cursor_pointer()
         .bg(move || {
@@ -654,20 +646,21 @@ fn nav_item(
                 ink::clear()
             }
         })
-        .hover(|s| s.bg(ink::hover()));
-    if matches!(
-        tab,
-        SettingsTab::Routing | SettingsTab::Accounts | SettingsTab::Pools
-    ) {
-        item = item.h(px(32.)).gap(px(8.)).child(routing::symbol(label));
-    }
-    let item = item.child(body(label).text_color(move || {
-        if store.settings_tab.get() == tab {
-            ink::accent()
-        } else {
-            ink::text()
-        }
-    }));
+        .hover(|s| s.bg(ink::hover()))
+        .child(symbol(icon_path, move || {
+            if store.settings_tab.get() == tab {
+                ink::accent()
+            } else {
+                ink::muted()
+            }
+        }))
+        .child(body(label).text_color(move || {
+            if store.settings_tab.get() == tab {
+                ink::accent()
+            } else {
+                ink::text()
+            }
+        }));
     if let Some(t) = tabs {
         t.bind_trigger(item, key, label)
     } else {

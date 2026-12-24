@@ -114,7 +114,11 @@ pub(crate) fn chooser(
                         .p(px(4.))
                         .cursor_pointer()
                         .on_press(close)
-                        .child(glyph("M5 5l14 14M19 5 5 19")),
+                        .child(symbol_sized(
+                            include_str!("../../../assets/iconmcp/close.path"),
+                            14.,
+                            ink::muted,
+                        )),
                 );
             let choose = move |mut choice: Selection| {
                 if role == "member" {
@@ -374,7 +378,11 @@ pub(crate) fn chooser(
                                 .child(small(source).max_w(px(145.)).truncate());
                             let mut mark = view().w(px(14.));
                             if yes {
-                                mark = mark.child(line_glyph("M3 12l6 6L21 6", ink::accent, true))
+                                mark = mark.child(symbol_sized(
+                                    include_str!("../../../assets/iconmcp/check.path"),
+                                    14.,
+                                    ink::accent,
+                                ))
                             }
                             item = item.child(mark);
                             list = list.child(item)
@@ -426,8 +434,9 @@ pub(crate) fn chooser(
                         }
                         list
                     });
-                    let mut footer = row().px(px(4.)).h(px(38.)).child(button(
-                        "＋ Connect account",
+                    let mut footer = row().px(px(4.)).h(px(38.)).child(leading_icon_button(
+                        include_str!("../../../assets/iconmcp/plus.path"),
+                        "Connect account",
                         Tone::Quiet,
                         move || {
                             close();
@@ -450,7 +459,10 @@ pub(crate) fn chooser(
                             row()
                                 .px(px(13.))
                                 .h(px(39.))
-                                .child(glyph("M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0m-2 5 6 6"))
+                                .child(crate::components::symbol(
+                                    include_str!("../../../assets/iconmcp/search.path"),
+                                    ink::muted,
+                                ))
                                 .child(search),
                         )
                         .child(hairline())

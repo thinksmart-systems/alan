@@ -75,10 +75,15 @@ pub(super) fn render(store: Store) -> View {
                 "Chat and checks"
             };
             list = list
-                .child(row().child(button("‹ Accounts", Tone::Quiet, move || {
-                    status.set(String::new());
-                    detail.set(None)
-                })))
+                .child(row().child(leading_icon_button(
+                    include_str!("../../../assets/iconmcp/chevron-left.path"),
+                    "Accounts",
+                    Tone::Quiet,
+                    move || {
+                        status.set(String::new());
+                        detail.set(None)
+                    },
+                )))
                 .child(
                     row()
                         .child(symbol(&account_name(&id)))
@@ -141,11 +146,16 @@ pub(super) fn render(store: Store) -> View {
                 row()
                     .child(display(if add { "Connect account" } else { "Accounts" }))
                     .child(view().flex_1())
-                    .child(button(
-                        if add { "Back" } else { "＋ Connect" },
-                        if add { Tone::Quiet } else { Tone::Primary },
-                        move || editing.set(if add { "" } else { "add" }),
-                    )),
+                    .child(if add {
+                        button("Back", Tone::Quiet, move || editing.set(""))
+                    } else {
+                        leading_icon_button(
+                            include_str!("../../../assets/iconmcp/plus.path"),
+                            "Connect",
+                            Tone::Primary,
+                            move || editing.set("add"),
+                        )
+                    }),
             )
             .child(small("Connect an account to make its models available."));
         if !add {
@@ -195,7 +205,11 @@ pub(super) fn render(store: Store) -> View {
                                         },
                                     )),
                             )
-                            .child(line_glyph("M9 6l6 6-6 6", ink::muted, true))
+                            .child(symbol_sized(
+                                include_str!("../../../assets/iconmcp/chevron-right.path"),
+                                14.,
+                                ink::muted,
+                            ))
                             .on_press(move || detail.set(Some(key.clone()))),
                     )
                     .child(hairline());

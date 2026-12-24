@@ -22,16 +22,7 @@ pub(crate) fn send_control(
 }
 
 fn send_arrow(tint: impl Fn() -> Hsla + 'static) -> impl IntoElement {
-    canvas(move || {
-        Painter::new()
-            .stroke_color(tint())
-            .line_cap(nsh_core::canvas::LineCap::Round)
-            .line_join(nsh_core::canvas::LineJoin::Round)
-            .line_width(1.7)
-            .stroke_svg("M9 15V3M3.5 8.5L9 3l5.5 5.5")
-    })
-    .w(px(18.))
-    .h(px(18.))
+    symbol(include_str!("../../assets/iconmcp/arrow-up.path"), tint)
 }
 
 fn should_steer(running: bool, command: bool, steer_on_return: bool) -> bool {
