@@ -56,6 +56,23 @@ pub fn render(store: Store) -> View {
     let results = computed(move || filter(items(store), &store.palette_query.get()));
     let visible = move || results.get();
     let selected_idx = signal(0usize);
+    let last_query = stored(store.palette_query.get_untracked());
+    effect(move || {
+        let cur = store.palette_query.get();
+        let changed = last_query.with(|prev| {
+            if *prev != cur {
+                *prev = cur;
+                true
+            } else {
+                false
+            }
+        });
+        if changed && selected_idx.get_untracked() != 0 {
+            crate::state::spawn_detached(async move {
+                let _ = selected_idx.try_set(0);
+            });
+        }
+    });
     let run_highlighted = move || {
         let list = visible();
         let idx = selected_idx.get_untracked();
