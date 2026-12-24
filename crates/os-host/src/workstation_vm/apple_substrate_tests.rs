@@ -9,13 +9,17 @@ use std::time::Duration;
 use crate::paths::SystemStorePaths;
 
 use super::WorkstationVmManager;
+use super::apple_scripts::{
+    APPLE_CAPTURE_OVERLAY_SH, APPLE_RESTORE_ROOTFS_FN_SH, apple_controlled_init_no_proj_sh,
+    apple_controlled_init_with_proj_sh, build_apple_capability_free_loop_script,
+    build_apple_create_args,
+};
 use super::simulated_substrate::SimulatedVmSubstrate;
 use super::substrate::VmLaunchSpec;
 use super::substrate_apple::{
-    APPLE_CAPTURE_OVERLAY_SH, APPLE_CONTROLLED_INIT_NO_PROJ_SH, APPLE_CONTROLLED_INIT_WITH_PROJ_SH,
     AppleContainerFingerprint, AppleContainerSubstrate, AppleInstanceMeta, AppleStartPlan,
-    apple_container_start_plan, build_apple_capability_free_loop_script, build_apple_create_args,
-    invalidate_apple_container_generation, invalidate_apple_rootfs_capture_freshness,
+    apple_container_start_plan, invalidate_apple_container_generation,
+    invalidate_apple_rootfs_capture_freshness,
 };
 use super::substrate_linux::FramedGuestChannel;
 
@@ -149,19 +153,21 @@ fn apple_container_create_args_enforce_controlled_init_and_capability_drop() {
         )),
         "rootfs metadata volume must be mounted read-only inside the guest"
     );
+    let no_proj_init = apple_controlled_init_no_proj_sh();
     let init_idx = no_proj_args
         .iter()
-        .position(|a| a == APPLE_CONTROLLED_INIT_NO_PROJ_SH)
+        .position(|a| a == &no_proj_init)
         .expect("controlled init script");
     let inner_loop = &no_proj_args[init_idx + 2];
-    let restore_pos = APPLE_CONTROLLED_INIT_NO_PROJ_SH
-        .find("tar --numeric-owner -xpf /var/lib/alan-rootfs/rootfs-overlay.tar -C /")
-        .expect("tar restore");
+    let restore_pos = no_proj_init
+        .find("restore_rootfs /var/lib/alan-rootfs /")
+        .expect("restore_rootfs invocation");
     assert!(
-        !APPLE_CONTROLLED_INIT_NO_PROJ_SH.contains("--unlink-first"),
-        "must not pass --unlink-first over populated rootfs directories"
+        no_proj_init.contains("tar --numeric-owner -xpf \"$archive\" -C \"$target_root\"")
+            && !no_proj_init.contains("--unlink-first"),
+        "must preserve populated dirs on tar restore without --unlink-first"
     );
-    let drop_pos = APPLE_CONTROLLED_INIT_NO_PROJ_SH
+    let drop_pos = no_proj_init
         .find("exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs")
         .expect("setpriv cap drop");
     assert!(
@@ -176,20 +182,17 @@ fn apple_container_create_args_enforce_controlled_init_and_capability_drop() {
     spec.projection_ap_socket = Some(ap_sock);
     spec.projection_mount_point = Some("/mnt/workstation".to_string());
     let proj_args = build_apple_create_args(&spec, "img@sha256:aaa", Some(&helper_dir)).unwrap();
+    let with_proj_init = apple_controlled_init_with_proj_sh();
     assert!(
         proj_args
             .windows(2)
             .any(|w| w[0] == "--cap-add" && w[1] == "CAP_SYS_ADMIN")
     );
-    assert!(proj_args.contains(&APPLE_CONTROLLED_INIT_WITH_PROJ_SH.to_string()));
-    let proj_restore_pos = APPLE_CONTROLLED_INIT_WITH_PROJ_SH
-        .find("tar --numeric-owner -xpf /var/lib/alan-rootfs/rootfs-overlay.tar -C /")
-        .expect("tar restore");
-    assert!(
-        !APPLE_CONTROLLED_INIT_WITH_PROJ_SH.contains("--unlink-first"),
-        "must not pass --unlink-first over populated rootfs directories"
-    );
-    let proj_mount_pos = APPLE_CONTROLLED_INIT_WITH_PROJ_SH
+    assert!(proj_args.contains(&with_proj_init));
+    let proj_restore_pos = with_proj_init
+        .find("restore_rootfs /var/lib/alan-rootfs /")
+        .expect("restore_rootfs invocation");
+    let proj_mount_pos = with_proj_init
         .find("exec /opt/alan/mount \"$1\"")
         .expect("alan-guest-mount exec");
     assert!(proj_restore_pos < proj_mount_pos);
@@ -325,21 +328,37 @@ async fn apple_controlled_init_restores_overlay_before_dropping_caps_and_fails_c
     fs::create_dir_all(&overlay_dir).unwrap();
     fs::create_dir_all(&mock_bin).unwrap();
 
-    // Populate BOTH source rootfs (with installed package payload + metadata) AND destination
-    // rootfs (simulating a populated base OCI container with existing non-empty `/usr/bin`,
-    // `/usr/lib`, `/etc`, and an older binary inode at `/usr/bin/tool` that must be replaced
-    // cleanly without failing `Directory not empty` or overwriting the live inode in place).
+    // Populate BOTH source rootfs (snapshot state where `/usr/bin/removed-base-bin` and
+    // `/etc/obsolete.d/old.conf` were deleted) AND destination rootfs (simulating a populated
+    // base OCI container containing those deleted base files, an older `/usr/bin/tool` inode,
+    // AND runtime/separately managed mounts like `/etc/resolv.conf` and `/personal/keep.txt`
+    // that MUST survive restoration untouched).
     for sub in ["etc", "usr/bin", "usr/lib", "var/lib/dpkg"] {
         fs::create_dir_all(src_root.join(sub)).unwrap();
         fs::create_dir_all(dst_root.join(sub)).unwrap();
     }
+    fs::create_dir_all(dst_root.join("etc/obsolete.d")).unwrap();
+    fs::create_dir_all(dst_root.join("personal")).unwrap();
+    fs::create_dir_all(dst_root.join("var/lib/alan-rootfs")).unwrap();
     fs::write(src_root.join("etc/shadow-fixture"), "root:preserved\n").unwrap();
     fs::write(src_root.join("usr/bin/tool"), "#!/bin/sh\necho v2\n").unwrap();
     fs::write(src_root.join("usr/lib/libtool.so"), "v2-lib\n").unwrap();
     fs::write(src_root.join("var/lib/dpkg/status"), "Package: tool\n").unwrap();
 
     fs::write(dst_root.join("etc/shadow-fixture"), "root:base\n").unwrap();
-    fs::write(dst_root.join("usr/bin/base-only"), "keep-base-dir\n").unwrap();
+    fs::write(
+        dst_root.join("usr/bin/removed-base-bin"),
+        "deleted-in-snap\n",
+    )
+    .unwrap();
+    fs::write(dst_root.join("etc/obsolete.d/old.conf"), "deleted-dir\n").unwrap();
+    fs::write(dst_root.join("etc/resolv.conf"), "nameserver 1.1.1.1\n").unwrap();
+    fs::write(dst_root.join("personal/keep.txt"), "managed-volume\n").unwrap();
+    fs::write(
+        dst_root.join("var/lib/alan-rootfs/marker"),
+        "managed-rootfs-mount\n",
+    )
+    .unwrap();
     let dst_tool = dst_root.join("usr/bin/tool");
     fs::write(&dst_tool, "#!/bin/sh\necho v1\n").unwrap();
     let old_tool_inode = fs::metadata(&dst_tool).unwrap().ino();
@@ -384,15 +403,18 @@ exec "$@"
     fs::set_permissions(&mock_setpriv, fs::Permissions::from_mode(0o755)).unwrap();
 
     let inner_loop = build_apple_capability_free_loop_script(None).unwrap();
+    // Execute the exact production `APPLE_RESTORE_ROOTFS_FN_SH` helper verbatim!
     let test_init = format!(
         r#"set -eu
+{restore_fn}
 if [ -f '{overlay}/.restore-pending' ]; then
     grep -q '^CapEff:[[:space:]]*000000000000010f$' "$ALAN_PROC_STATUS_FILE"
     printf 'tar-restore-with-init-caps\n' >> "$INIT_LOG"
-    tar --numeric-owner -xpf '{overlay}/rootfs-overlay.tar' -C '{dst}'
+    restore_rootfs '{overlay}' '{dst}'
 fi
 exec '{setpriv}' --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs -- /bin/sh -c "$1"
 "#,
+        restore_fn = APPLE_RESTORE_ROOTFS_FN_SH,
         overlay = overlay_dir.display(),
         dst = dst_root.display(),
         setpriv = mock_setpriv.display()
@@ -408,7 +430,8 @@ exec '{setpriv}' --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-ne
 
     // Verify restore ran BEFORE capability drop onto the populated destination tree, replaced
     // `/usr/bin/tool` on a fresh inode, restored `/usr/lib/libtool.so` + `/var/lib/dpkg/status`,
-    // preserved pre-existing `/usr/bin/base-only`, and runs workloads capability-free.
+    // pruned deleted base-image files/dirs (`/usr/bin/removed-base-bin`, `/etc/obsolete.d`),
+    // preserved excluded runtime & managed mounts, and runs workloads capability-free.
     assert_eq!(
         fs::read_to_string(&init_log).unwrap(),
         "tar-restore-with-init-caps\nsetpriv-drop\n"
@@ -434,9 +457,28 @@ exec '{setpriv}' --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-ne
         fs::read_to_string(dst_root.join("var/lib/dpkg/status")).unwrap(),
         "Package: tool\n"
     );
+    assert!(
+        !dst_root.join("usr/bin/removed-base-bin").exists(),
+        "deleted base-image binary must not be resurrected after restore"
+    );
+    assert!(
+        !dst_root.join("etc/obsolete.d").exists(),
+        "deleted base-image directory hierarchy must be pruned cleanly"
+    );
     assert_eq!(
-        fs::read_to_string(dst_root.join("usr/bin/base-only")).unwrap(),
-        "keep-base-dir\n"
+        fs::read_to_string(dst_root.join("etc/resolv.conf")).unwrap(),
+        "nameserver 1.1.1.1\n",
+        "excluded runtime /etc/resolv.conf must be preserved"
+    );
+    assert_eq!(
+        fs::read_to_string(dst_root.join("personal/keep.txt")).unwrap(),
+        "managed-volume\n",
+        "excluded /personal volume must be preserved"
+    );
+    assert_eq!(
+        fs::read_to_string(dst_root.join("var/lib/alan-rootfs/marker")).unwrap(),
+        "managed-rootfs-mount\n",
+        "excluded /var/lib/alan-rootfs mount must be preserved"
     );
     let out = channel
         .exec(

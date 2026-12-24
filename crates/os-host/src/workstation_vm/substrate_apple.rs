@@ -18,13 +18,12 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use uuid::Uuid;
 
+use super::apple_scripts::{APPLE_CAPTURE_OVERLAY_SH, build_apple_create_args};
 use super::host_projection::ProjectionBridgeMode;
 use super::substrate::{
     VmBackendKind, VmBackendProbe, VmExecOutput, VmInstanceHandle, VmLaunchSpec, VmSubstrate,
 };
-use super::substrate_linux::{
-    FramedGuestChannel, LIBKRUN_GUEST_AGENT_LOOP_SH, write_executable_atomic,
-};
+use super::substrate_linux::{FramedGuestChannel, write_executable_atomic};
 
 #[cfg(target_os = "macos")]
 const APPLE_CONTAINER_CODESIGN_REQ: &str = r#"-R=anchor apple generic and identifier "com.apple.container.cli" and certificate leaf[subject.OU] = "UPBK2H6LZM""#;
@@ -39,94 +38,6 @@ pub(crate) const APPLE_RESTORE_PENDING_FILE: &str = ".restore-pending";
 /// Bump whenever container entrypoint or init-phase protocol changes so existing containers
 /// capture their overlay and recreate cleanly under the new protocol.
 const APPLE_INIT_PROTOCOL_VERSION: u32 = 2;
-
-/// Minimal capabilities granted strictly for PID 1 controlled initialization (restoring
-/// non-root ownership/permissions from `rootfs-overlay.tar`, Host-controlled read-only archive
-/// capture of `_apt`-owned directories, and dropping the bounding set via `CAP_SETPCAP`).
-/// All capabilities are permanently dropped + `NoNewPrivs=1` before any user/agent workload runs.
-const APPLE_CONTROLLED_INIT_CAPS: &[&str] = &[
-    "CAP_CHOWN",
-    "CAP_FOWNER",
-    "CAP_DAC_OVERRIDE",
-    "CAP_DAC_READ_SEARCH",
-    "CAP_SETPCAP",
-];
-
-/// Host-controlled complete persistent rootfs capture script streamed to Host stdout into a
-/// staged archive.
-///
-/// Captures the entire root filesystem (`--one-file-system -cpf - .`) so installed packages keep
-/// both their `/var/lib/dpkg` metadata AND their `/usr/bin`, `/usr/lib`, `/bin`, `/etc`, `/opt`,
-/// and `/usr/local` payloads across snapshot rollback and container reconfiguration, while
-/// excluding runtime virtual filesystems (`/proc`, `/sys`, `/dev`, `/run`, `/tmp`), runtime
-/// `/etc` bind-mounts, `/opt/alan`, and separately managed Alan/projection mounts. Uses
-/// `--numeric-owner` and narrows to `CAP_DAC_READ_SEARCH` + `NoNewPrivs` via `setpriv` when
-/// available.
-pub(crate) const APPLE_CAPTURE_OVERLAY_SH: &str = r#"set -eu
-PATH=/usr/sbin:/usr/bin:/sbin:/bin
-export PATH
-sync
-set -- -C / --one-file-system --numeric-owner \
-    --exclude=./proc \
-    --exclude=./sys \
-    --exclude=./dev \
-    --exclude=./run \
-    --exclude=./tmp \
-    --exclude=./mnt \
-    --exclude=./agent \
-    --exclude=./personal \
-    --exclude=./opt/alan \
-    --exclude=./var/lib/alan-cache \
-    --exclude=./var/lib/alan-browser-profile \
-    --exclude=./var/lib/alan-rootfs \
-    --exclude=./var/lib/alan-disk \
-    --exclude=./etc/resolv.conf \
-    --exclude=./etc/hosts \
-    --exclude=./etc/hostname \
-    --exclude=./etc/mtab \
-    -cpf - .
-if command -v setpriv >/dev/null 2>&1; then
-    exec setpriv --bounding-set=-all,+dac_read_search --inh-caps=-all --ambient-caps=-all --no-new-privs -- tar "$@"
-fi
-exec tar "$@"
-"#;
-
-/// Controlled PID 1 initialization phase run before dropping capabilities (without Host projection).
-///
-/// Restores `/var/lib/alan-rootfs/rootfs-overlay.tar` via default extraction (`tar --numeric-owner
-/// -xpf`, which preserves existing non-empty directories while unlinking and recreating existing
-/// regular files on `EEXIST` without in-place `O_TRUNC` / `ETXTBSY`) while holding init
-/// capabilities when Host staged `.restore-pending`, then permanently drops all capabilities via
-/// `setpriv --bounding-set=-all ... --no-new-privs` before executing `$1`.
-pub(crate) const APPLE_CONTROLLED_INIT_NO_PROJ_SH: &str = r#"set -eu
-PATH=/usr/sbin:/usr/bin:/sbin:/bin
-export PATH
-if [ -f /var/lib/alan-rootfs/.restore-pending ]; then
-    if [ -f /var/lib/alan-rootfs/rootfs-overlay.tar ]; then
-        tar --numeric-owner -xpf /var/lib/alan-rootfs/rootfs-overlay.tar -C /
-        sync
-    fi
-fi
-exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs -- /bin/sh -c "$1"
-"#;
-
-/// Controlled PID 1 initialization phase run before dropping capabilities (with Host projection).
-///
-/// Restores `/var/lib/alan-rootfs/rootfs-overlay.tar` via `tar --numeric-owner -xpf` when Host
-/// staged `.restore-pending`, then execs `/opt/alan/mount "$1"` (`alan-guest-mount`), which
-/// mounts Guest FUSE `/mnt` + `/agent/self` and immediately drops all capabilities + sets
-/// `NoNewPrivs=1` before running `$1`.
-pub(crate) const APPLE_CONTROLLED_INIT_WITH_PROJ_SH: &str = r#"set -eu
-PATH=/usr/sbin:/usr/bin:/sbin:/bin
-export PATH
-if [ -f /var/lib/alan-rootfs/.restore-pending ]; then
-    if [ -f /var/lib/alan-rootfs/rootfs-overlay.tar ]; then
-        tar --numeric-owner -xpf /var/lib/alan-rootfs/rootfs-overlay.tar -C /
-        sync
-    fi
-fi
-exec /opt/alan/mount "$1"
-"#;
 
 fn read_uuid_file(path: &Path) -> Option<Uuid> {
     std::fs::read_to_string(path)
@@ -287,142 +198,6 @@ fn record_apple_instance_meta(
         format!("{generation}\n"),
     )?;
     Ok(())
-}
-
-/// Build the post-capability-drop inner workload script executed after controlled initialization.
-///
-/// Fails closed if `CapEff`, `CapPrm`, or `CapBnd` is non-zero or `NoNewPrivs` is not `1` before
-/// emitting `alan-workstation-ready` and entering the shared byte-length framed execution loop.
-pub(crate) fn build_apple_capability_free_loop_script(
-    projection_mount_point: Option<&str>,
-) -> Result<String> {
-    let mut script = String::from(
-        "set -u\n\
-         status_file=\"${ALAN_PROC_STATUS_FILE:-/proc/self/status}\"\n\
-         grep -q '^CapEff:[[:space:]]*0*$' \"$status_file\" || { echo 'workstation capability drop failed: CapEff non-zero' >&2; exit 111; }\n\
-         grep -q '^CapPrm:[[:space:]]*0*$' \"$status_file\" || { echo 'workstation capability drop failed: CapPrm non-zero' >&2; exit 111; }\n\
-         grep -q '^CapBnd:[[:space:]]*0*$' \"$status_file\" || { echo 'workstation capability drop failed: CapBnd non-zero' >&2; exit 111; }\n\
-         grep -q '^NoNewPrivs:[[:space:]]*1$' \"$status_file\" || { echo 'workstation capability drop failed: NoNewPrivs unset' >&2; exit 111; }\n\
-         test -d \"${ALAN_GUEST_WORKDIR:-/personal}\" || { echo 'missing /personal volume' >&2; exit 112; }\n",
-    );
-    if let Some(mount_point) = projection_mount_point {
-        ensure!(
-            mount_point.starts_with('/')
-                && !mount_point.contains(['\'', '"', '$', '`', '\n', '\r', '\0']),
-            "invalid Apple container projection mount point `{mount_point}`"
-        );
-        script.push_str(&format!(
-            "test -d '{mount_point}' || {{ echo 'missing projection mount' >&2; exit 113; }}\n"
-        ));
-    }
-    script.push_str(LIBKRUN_GUEST_AGENT_LOOP_SH);
-    Ok(script)
-}
-
-/// Construct deterministic `apple/container create ...` arguments enforcing controlled-init
-/// rootfs restoration before dropping all capabilities and mounting `/var/lib/alan-rootfs`
-/// read-only so guest workloads cannot tamper with snapshot metadata or overlay archives.
-pub(crate) fn build_apple_create_args(
-    spec: &VmLaunchSpec,
-    image: &str,
-    helper_dir: Option<&Path>,
-) -> Result<Vec<String>> {
-    fn path_str<'a>(p: &'a Path, label: &str) -> Result<&'a str> {
-        let s = p
-            .to_str()
-            .with_context(|| format!("invalid workstation {label} path"))?;
-        ensure!(
-            !s.contains([':', ',']),
-            "unsupported colon or comma in workstation {label} path"
-        );
-        Ok(s)
-    }
-    let personal_dir = path_str(&spec.personal_dir, "personal directory")?;
-    let cache_dir = path_str(&spec.cache_dir, "cache directory")?;
-    let browser_dir = path_str(&spec.browser_profile_dir, "browser profile directory")?;
-    let rootfs_dir = path_str(&spec.rootfs_dir, "rootfs directory")?;
-    let image_parent = spec
-        .disk_image_path
-        .parent()
-        .context("invalid workstation disk image directory")?;
-    let image_dir = path_str(image_parent, "disk image directory")?;
-
-    let mut args: Vec<String> = [
-        "create",
-        "--name",
-        spec.vm_id.as_str(),
-        "--interactive",
-        "--cpus",
-        &spec.cpus.to_string(),
-        "--memory",
-        &format!("{}M", spec.memory_mib),
-        "--cap-drop",
-        "ALL",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
-    for cap in APPLE_CONTROLLED_INIT_CAPS {
-        args.extend(["--cap-add".into(), (*cap).into()]);
-    }
-    args.extend([
-        "--volume".into(),
-        format!("{personal_dir}:/personal"),
-        "--volume".into(),
-        format!("{cache_dir}:/var/lib/alan-cache"),
-        "--volume".into(),
-        format!("{browser_dir}:/var/lib/alan-browser-profile"),
-        "--mount".into(),
-        format!("type=bind,source={rootfs_dir},target=/var/lib/alan-rootfs,readonly"),
-        "--volume".into(),
-        format!("{image_dir}:/var/lib/alan-disk"),
-        "--workdir".into(),
-        "/personal".into(),
-    ]);
-    if !spec.network_enabled {
-        args.extend(["--network".into(), "none".into(), "--no-dns".into()]);
-    }
-
-    let proj_mount = spec
-        .projection_ap_socket
-        .as_ref()
-        .and(spec.projection_mount_point.as_deref());
-    let inner_loop = build_apple_capability_free_loop_script(proj_mount)?;
-
-    let init_script = if let Some(ap_sock) = &spec.projection_ap_socket {
-        let dir = helper_dir
-            .and_then(Path::to_str)
-            .context("invalid Apple guest helper directory path")?;
-        let sock_str = ap_sock
-            .to_str()
-            .context("invalid Apple projection socket path")?;
-        ensure!(
-            !dir.contains([':', ',']) && !sock_str.contains([':', ',']),
-            "unsupported colon or comma in workstation projection path"
-        );
-        args.extend([
-            "--cap-add".into(),
-            "CAP_SYS_ADMIN".into(),
-            "--mount".into(),
-            format!("type=bind,source={dir},target=/opt/alan,readonly"),
-            "--publish-socket".into(),
-            format!("{sock_str}:/run/alan/ap.sock"),
-        ]);
-        APPLE_CONTROLLED_INIT_WITH_PROJ_SH
-    } else {
-        APPLE_CONTROLLED_INIT_NO_PROJ_SH
-    };
-    args.extend([
-        "--entrypoint".into(),
-        "/bin/sh".into(),
-        image.into(),
-        "-c".into(),
-        init_script.into(),
-        "alan-init".into(),
-        inner_loop,
-    ]);
-
-    Ok(args)
 }
 
 struct LiveAppleSession {

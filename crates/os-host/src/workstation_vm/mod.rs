@@ -15,6 +15,7 @@
 //!   back only after explicit Host review (`CowWorkspaceManager` + `HostCommandPlane`).
 
 mod ap_endpoint;
+mod apple_scripts;
 pub mod disk;
 pub mod host_projection;
 mod mount_adapter;
