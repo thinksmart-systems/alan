@@ -26,6 +26,7 @@ mod inspector;
 mod integrations;
 pub mod model;
 mod palette;
+pub(crate) mod platform_chrome;
 mod prefs;
 pub mod remote;
 pub mod session_restore;
@@ -119,10 +120,13 @@ fn native(registry: &mut Registry) {
 }
 
 fn window_attributes() -> WindowAttributes {
+    let chrome = platform_chrome::PlatformChrome::current();
     let mut bar = TitleBarOptions::default();
     bar.style = TitleBarStyle::Hidden;
-    bar.height = Some(px(BAR));
-    bar.controls_offset = Some(point(px(14.0), px(12.0)));
+    bar.height = Some(px(chrome.bar_height));
+    if chrome.leading_inset > 0.0 {
+        bar.controls_offset = Some(point(px(14.0), px(12.0)));
+    }
     let mut attrs = WindowAttributes::default();
     attrs.title_bar = Some(bar);
     attrs.min_size = Some(Some(size(px(820.0), px(700.0))));

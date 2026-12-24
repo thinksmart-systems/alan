@@ -74,24 +74,44 @@ pub(super) fn handle_dropped_files(store: Store, uris: &[String]) {
 }
 
 pub(super) const SLASH_COMMANDS: &[(&str, &str, &str, &str)] = &[
-    ("/model", "Switch model or provider routing", "Core", "⌘,"),
+    (
+        "/model",
+        "Switch model or provider routing",
+        "Core",
+        "mod+,",
+    ),
     ("/posture", "Set approvals for new chats", "Core", "▾"),
     ("/stop", "Stop the active run", "Core", "Esc"),
     ("/discard", "Discard queued follow-up prompts", "Core", "✕"),
-    ("/mount", "Mount a host folder (RO)", "Workspace", "⌘⇧M"),
-    ("/project", "Switch bound project", "Workspace", "⌘O"),
-    ("/new", "Start a new chat", "Workspace", "⌘N"),
-    ("/tape", "Show the tape and checkpoints", "Workspace", "⌘T"),
-    ("/diff", "Open Diff", "Workspace", "⌘D"),
+    (
+        "/mount",
+        "Mount a host folder (RO)",
+        "Workspace",
+        "shift+mod+M",
+    ),
+    ("/project", "Switch bound project", "Workspace", "mod+O"),
+    ("/new", "Start a new chat", "Workspace", "mod+N"),
+    (
+        "/tape",
+        "Show the tape and checkpoints",
+        "Workspace",
+        "mod+T",
+    ),
+    ("/diff", "Open Diff", "Workspace", "mod+D"),
     (
         "/attach",
         "Copy terminal attach command",
         "Workspace",
-        "⌘⇧C",
+        "shift+mod+C",
     ),
-    ("/memory", "Inspect persistent memory", "Extensions", "⌘,"),
+    (
+        "/memory",
+        "Inspect persistent memory",
+        "Extensions",
+        "mod+,",
+    ),
     ("/resume", "Browse session history", "Extensions", "hist"),
-    ("/settings", "Open Settings tile", "Extensions", "⌘,"),
+    ("/settings", "Open Settings tile", "Extensions", "mod+,"),
 ];
 
 pub(super) fn slash_popover_items(
@@ -138,10 +158,11 @@ pub(super) fn slash_popover_items(
     if trimmed.contains(char::is_whitespace) {
         return Vec::new();
     }
+    let chrome = crate::platform_chrome::PlatformChrome::current();
     let mut out: Vec<(String, String, String, String)> = SLASH_COMMANDS
         .iter()
         .filter(|(cmd, _, _, _)| cmd.starts_with(&lower))
-        .map(|&(c, d, g, h)| (c.into(), d.into(), g.into(), h.into()))
+        .map(|&(c, d, g, h)| (c.into(), d.into(), g.into(), chrome.format_hint(h)))
         .collect();
     store.packages.with(|pkgs| {
         for pkg in pkgs.iter().filter(|p| p.export_kind == "skill") {
@@ -745,7 +766,11 @@ pub(super) fn composer(store: Store) -> View {
                                     .flatten()
                                     .unwrap_or_else(|| "Mount".into())
                             },
-                            "Mount a folder  ⇧⌘M",
+                            format!(
+                                "Mount a folder  {}",
+                                crate::platform_chrome::PlatformChrome::current()
+                                    .shift_mod_key("M")
+                            ),
                             move || store.open_mount_picker(),
                         ))
                         .child(view().flex_1())

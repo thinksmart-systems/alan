@@ -169,12 +169,13 @@ fn split_send(
         .hover(|s| s.bg(hexa(0xffffff1f)))
         .active(|s| s.bg(hexa(0x00000020)))
         .tooltip(hint(move || {
+            let chrome = crate::platform_chrome::PlatformChrome::current();
             if !can_steer {
-                "Run command  ↩"
+                format!("Run command  {}", chrome.return_key())
             } else if store.steer_on_return.get() {
-                "Follow up  ⌘↩"
+                format!("Follow up  {}", chrome.mod_return())
             } else {
-                "Follow up  ↩"
+                format!("Follow up  {}", chrome.return_key())
             }
         }))
         .child(send_arrow(|| hex(0xffffff)));
@@ -231,10 +232,12 @@ fn split_send(
                                 .child(view().flex_1())
                                 .child(
                                     kbd(move || {
+                                        let chrome =
+                                            crate::platform_chrome::PlatformChrome::current();
                                         if store.steer_on_return.get() {
-                                            "↩"
+                                            chrome.return_key()
                                         } else {
-                                            "⌘↩"
+                                            chrome.mod_return()
                                         }
                                     })
                                     .rounded(px(4.)),

@@ -177,10 +177,11 @@ pub fn items(store: Store) -> Vec<Item> {
                 .collect()
         });
     }
+    let chrome = crate::platform_chrome::PlatformChrome::current();
     let mut out = vec![
         Item {
             label: "Show or restore desktop".into(),
-            hint: "⌘0".into(),
+            hint: chrome.mod_key("0"),
             command: Command::ToggleDesktop,
         },
         Item {
@@ -190,22 +191,22 @@ pub fn items(store: Store) -> Vec<Item> {
         },
         Item {
             label: "New chat".into(),
-            hint: "Draft  ·  ⌘N".into(),
+            hint: format!("Draft  ·  {}", chrome.mod_key("N")),
             command: Command::NewView,
         },
         Item {
             label: "Chat without a project".into(),
-            hint: "⇧⌘N".into(),
+            hint: chrome.shift_mod_key("N"),
             command: Command::UnboundView,
         },
         Item {
             label: "Open project…".into(),
-            hint: "⌘O".into(),
+            hint: chrome.mod_key("O"),
             command: Command::OpenProject,
         },
         Item {
             label: "Mount folder…".into(),
-            hint: "⌘⇧M".into(),
+            hint: chrome.shift_mod_key("M"),
             command: Command::OpenMountPicker,
         },
     ];
@@ -330,7 +331,7 @@ pub fn items(store: Store) -> Vec<Item> {
     if !store.attention().is_empty() {
         out.push(Item {
             label: "Go to next decision waiting for you".into(),
-            hint: "⌘J".into(),
+            hint: chrome.mod_key("J"),
             command: Command::NextYield,
         });
     }
@@ -406,27 +407,47 @@ pub fn items(store: Store) -> Vec<Item> {
         }
     });
     for (label, hint, command) in [
-        ("Rescan projects and Hosts", "⌘R", Command::Scan),
-        ("Show Chat", "Esc", Command::Stage(StageTab::Conversation)),
-        ("Show Tape", "⌘T", Command::Stage(StageTab::Tape)),
+        (
+            "Rescan projects and Hosts",
+            chrome.mod_key("R"),
+            Command::Scan,
+        ),
+        (
+            "Show Chat",
+            "Esc".into(),
+            Command::Stage(StageTab::Conversation),
+        ),
+        (
+            "Show Tape",
+            chrome.mod_key("T"),
+            Command::Stage(StageTab::Tape),
+        ),
         (
             "Show Context",
-            "⌘I · mounts · memory · inbox",
+            format!("{} · mounts · memory · inbox", chrome.mod_key("I")),
             Command::Stage(StageTab::Context),
         ),
         (
             "Show Usage",
-            "tokens · cost · limits",
+            "tokens · cost · limits".into(),
             Command::Stage(StageTab::Usage),
         ),
-        ("Open settings", "⌘,", Command::OpenSettings),
-        ("Models", "Jev · System 1 · System 2", Command::Models),
-        ("Accounts", "Connect · Jev · Sign in", Command::Accounts),
-        ("Pools", "Routing · Fallback", Command::Pools),
+        ("Open settings", chrome.mod_key(","), Command::OpenSettings),
+        (
+            "Models",
+            "Jev · System 1 · System 2".into(),
+            Command::Models,
+        ),
+        (
+            "Accounts",
+            "Connect · Jev · Sign in".into(),
+            Command::Accounts,
+        ),
+        ("Pools", "Routing · Fallback".into(), Command::Pools),
     ] {
         out.push(Item {
             label: label.into(),
-            hint: hint.into(),
+            hint,
             command,
         });
     }
@@ -437,7 +458,7 @@ pub fn items(store: Store) -> Vec<Item> {
     {
         out.push(Item {
             label: "Open Diff".into(),
-            hint: "Changes  ⌘D".into(),
+            hint: format!("Changes  {}", chrome.mod_key("D")),
             command: Command::Diff(key),
         });
     }
@@ -460,7 +481,7 @@ pub fn items(store: Store) -> Vec<Item> {
         if mode != current {
             out.push(Item {
                 label: format!("Theme: {}", mode.label()),
-                hint: "⌘⇧L cycles".into(),
+                hint: format!("{} cycles", chrome.shift_mod_key("L")),
                 command: Command::SetTheme(mode),
             });
         }

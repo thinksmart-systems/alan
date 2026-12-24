@@ -19,11 +19,12 @@ use super::{page_header, page_shell, section_head, setting_row, status_pill};
 pub fn render(store: Store) -> View {
     let launch_parts = use_part::<SelectParts>(ids::SETTINGS_LAUNCH_MODE);
     let posture_parts = use_part::<SelectParts>(ids::SETTINGS_POSTURE);
+    let chrome = crate::platform_chrome::PlatformChrome::current();
     let resolved_cli = resolve_alan_bin();
     let resolved_ok = resolved_cli.is_some();
     let resolved_text = resolved_cli
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "Not found. Reinstall Alan.app or run scripts/install-app.sh.".into());
+        .unwrap_or_else(|| chrome.cli_install_hint.into());
 
     let local_bin = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -135,9 +136,17 @@ pub fn render(store: Store) -> View {
             "Return while running",
             move || {
                 if store.steer_on_return.get() {
-                    "⌘↩  Follow up     ⇧↩  New line"
+                    format!(
+                        "{}  Follow up     {}  New line",
+                        chrome.mod_return(),
+                        chrome.shift_return()
+                    )
                 } else {
-                    "⌘↩  Steer     ⇧↩  New line"
+                    format!(
+                        "{}  Steer     {}  New line",
+                        chrome.mod_return(),
+                        chrome.shift_return()
+                    )
                 }
             },
             enter,

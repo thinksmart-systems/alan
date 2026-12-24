@@ -166,7 +166,8 @@ pub(super) fn owns_canvas(store: Store, id: Id) -> bool {
         })
 }
 
-fn tag_button(label: &'static str, click: impl Fn() + 'static) -> View {
+fn tag_button(label: impl Into<SharedString>, click: impl Fn() + 'static) -> View {
+    let label: SharedString = label.into();
     view()
         .p(px(6.))
         .rounded(px(R_SM))
@@ -174,7 +175,7 @@ fn tag_button(label: &'static str, click: impl Fn() + 'static) -> View {
         .hover(|s| s.bg(ink::select()))
         .accessible(true)
         .role(AccessibilityRole::Button)
-        .label(label)
+        .label(label.clone())
         .tooltip(hint(label))
         .on_press(click)
 }
@@ -309,14 +310,16 @@ fn tag(store: Store, id: Id) -> View {
         bar = bar.child(stage_tabs);
     }
     let leading = bar;
+    let chrome = crate::platform_chrome::PlatformChrome::current();
     let bar = group(1).gap(px(1.)).pl(px(7.)).pr(px(4.));
     let trailing = bar
         .child(when(
             move || d.board.with(|b| b.visible().nth(1).is_some()),
             move || {
-                tag_button("Toggle full width   ⇧⌘F", move || {
-                    store.toggle_width(id)
-                })
+                tag_button(
+                    chrome.hint_with_shortcut("Toggle full width", &chrome.shift_mod_key("F")),
+                    move || store.toggle_width(id),
+                )
                 .child(each(
                     move || vec![d.board.with(|b| b.tile(id).is_some_and(|t| t.zoom))],
                     |z| *z,
@@ -336,9 +339,12 @@ fn tag(store: Store, id: Id) -> View {
         .child(
             tag_button(
                 if is_agent_like {
-                    "Close view · Agent keeps running   ⇧⌘W"
+                    chrome.hint_with_shortcut(
+                        "Close view · Agent keeps running",
+                        &chrome.shift_mod_key("W"),
+                    )
                 } else {
-                    "Close view   ⇧⌘W"
+                    chrome.hint_with_shortcut("Close view", &chrome.shift_mod_key("W"))
                 },
                 move || store.close_view(id),
             )
@@ -734,7 +740,10 @@ pub(crate) fn render(store: Store) -> View {
                 .accessible(true)
                 .role(AccessibilityRole::Button)
                 .label("Quick Open")
-                .tooltip(hint("Quick Open   ⌘K"))
+                .tooltip(hint({
+                    let chrome = crate::platform_chrome::PlatformChrome::current();
+                    chrome.hint_with_shortcut("Quick Open", &chrome.mod_key("K"))
+                }))
                 .on_press(move || store.quick(""))
                 .agent_presence_target(ids::PALETTE_OPEN)
                 .child(symbol(
@@ -766,7 +775,10 @@ pub(crate) fn render(store: Store) -> View {
                 .accessible(true)
                 .role(AccessibilityRole::Button)
                 .label("Show or restore desktop")
-                .tooltip(hint("Show or restore desktop   ⌘0"))
+                .tooltip(hint({
+                    let chrome = crate::platform_chrome::PlatformChrome::current();
+                    chrome.hint_with_shortcut("Show or restore desktop", &chrome.mod_key("0"))
+                }))
                 .on_press(move || store.toggle_desktop())
                 .hover(move |s| s.bg(d.frame_hover()))
                 .child(symbol(

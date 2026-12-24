@@ -617,9 +617,10 @@ pub fn composer_tools() -> View {
 
 pub fn project_tool(
     name: impl Fn() -> String + Copy + 'static,
-    tip: &'static str,
+    tip: impl Into<SharedString>,
     open: impl Fn() + 'static,
 ) -> View {
+    let tip: SharedString = tip.into();
     row()
         .min_w(px(0.))
         .h(px(28.))

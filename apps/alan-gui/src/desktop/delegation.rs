@@ -58,7 +58,10 @@ pub(crate) fn guide_item(store: Store) -> Option<crate::palette::Item> {
     };
     item.command = crate::palette::Command::Guide(key, path, revision);
     item.label = "Add to current turn".into();
-    item.hint = "Send this draft to the current turn  ⌘↩".into();
+    item.hint = format!(
+        "Send this draft to the current turn  {}",
+        crate::platform_chrome::PlatformChrome::current().mod_return()
+    );
     Some(item)
 }
 
