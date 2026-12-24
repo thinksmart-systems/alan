@@ -484,3 +484,153 @@ fn resolve_mcp_alan_bin_prefers_bundled_app_path() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_link_status_detects_bundle_unavailable_missing_and_linked() {
+    use std::os::unix::fs::symlink;
+
+    let dir = unique_test_dir("cli-link-status");
+    let bundle = dir.join("Alan.app/Contents/Resources/bin/alan");
+    let link = dir.join(".local/bin/alan");
+
+    // No bundled CLI on disk: nothing to link to, whatever the link path holds.
+    assert_eq!(
+        inspect_cli_link_at(&link, &bundle),
+        CliLinkStatus::BundleUnavailable {
+            link_path: link.clone(),
+            expected_target: bundle.clone(),
+        }
+    );
+
+    atomic_write_file(&bundle, b"#!/bin/sh\necho bundled\n").expect("create fake bundled alan");
+
+    // Bundle present, link absent.
+    assert_eq!(
+        inspect_cli_link_at(&link, &bundle),
+        CliLinkStatus::Missing {
+            link_path: link.clone(),
+            expected_target: bundle.clone(),
+        }
+    );
+
+    fs::create_dir_all(link.parent().expect("link parent")).expect("create link parent");
+    symlink(&bundle, &link).expect("create cli symlink");
+    assert_eq!(
+        inspect_cli_link_at(&link, &bundle),
+        CliLinkStatus::Linked {
+            link_path: link.clone(),
+            target_path: bundle.clone(),
+        }
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_link_status_reports_drift_for_standalone_copy_wrong_and_broken_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let dir = unique_test_dir("cli-link-drift");
+    let bundle = dir.join("Alan.app/Contents/Resources/bin/alan");
+    let link = dir.join(".local/bin/alan");
+    atomic_write_file(&bundle, b"#!/bin/sh\necho bundled\n").expect("create fake bundled alan");
+    fs::create_dir_all(link.parent().expect("link parent")).expect("create link parent");
+
+    // Unowned standalone binary copy (e.g. an older `alan` installed by curl).
+    atomic_write_file(&link, b"#!/bin/sh\necho stale\n").expect("write standalone copy");
+    assert_eq!(
+        inspect_cli_link_at(&link, &bundle),
+        CliLinkStatus::Drifted {
+            link_path: link.clone(),
+            actual_target: None,
+            expected_target: bundle.clone(),
+        }
+    );
+
+    // Symlink pointing at a different binary.
+    let other = dir.join("other/alan");
+    atomic_write_file(&other, b"#!/bin/sh\necho other\n").expect("create other alan");
+    fs::remove_file(&link).expect("remove standalone copy");
+    symlink(&other, &link).expect("link to other alan");
+    assert_eq!(
+        inspect_cli_link_at(&link, &bundle),
+        CliLinkStatus::Drifted {
+            link_path: link.clone(),
+            actual_target: Some(other.clone()),
+            expected_target: bundle.clone(),
+        }
+    );
+
+    // Broken symlink: target deleted, link still points at it.
+    fs::remove_file(&other).expect("remove other alan");
+    assert_eq!(
+        inspect_cli_link_at(&link, &bundle),
+        CliLinkStatus::Drifted {
+            link_path: link.clone(),
+            actual_target: Some(other),
+            expected_target: bundle.clone(),
+        }
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn relink_cli_replaces_unowned_standalone_copy_atomically() {
+    let dir = unique_test_dir("cli-relink");
+    let bundle = dir.join("Alan.app/Contents/Resources/bin/alan");
+    let link = dir.join(".local/bin/alan");
+    atomic_write_file(&bundle, b"#!/bin/sh\necho bundled\n").expect("create fake bundled alan");
+
+    // Missing parent directory and missing link: relink creates both.
+    relink_cli_to_bundle_at(&link, &bundle).expect("relink into fresh directory");
+    assert_eq!(
+        inspect_cli_link_at(&link, &bundle),
+        CliLinkStatus::Linked {
+            link_path: link.clone(),
+            target_path: bundle.clone(),
+        }
+    );
+    assert_eq!(fs::read_link(&link).expect("read link"), bundle);
+
+    // Unowned standalone copy is replaced by a symlink in a single rename.
+    fs::remove_file(&link).expect("remove link");
+    atomic_write_file(&link, b"#!/bin/sh\necho unowned copy\n").expect("write standalone copy");
+    assert!(matches!(
+        inspect_cli_link_at(&link, &bundle),
+        CliLinkStatus::Drifted {
+            actual_target: None,
+            ..
+        }
+    ));
+
+    relink_cli_to_bundle_at(&link, &bundle).expect("relink over standalone copy");
+    assert_eq!(fs::read_link(&link).expect("read relinked"), bundle);
+    assert_eq!(
+        fs::read_to_string(&link).expect("read through link"),
+        "#!/bin/sh\necho bundled\n"
+    );
+
+    // No temporary symlinks left behind next to the link.
+    let entries: Vec<_> = fs::read_dir(link.parent().expect("link parent"))
+        .expect("read link dir")
+        .collect::<std::io::Result<Vec<_>>>()
+        .expect("entries");
+    assert_eq!(entries.len(), 1);
+
+    // Refuses to link to a bundle that is not an existing file, leaving the link intact.
+    let missing_bundle = dir.join("Missing.app/Contents/Resources/bin/alan");
+    assert!(relink_cli_to_bundle_at(&link, &missing_bundle).is_err());
+    assert_eq!(fs::read_link(&link).expect("link untouched"), bundle);
+
+    // Refuses to replace a directory at the link path.
+    let dir_link = dir.join(".local/bin/alan-dir");
+    fs::create_dir_all(&dir_link).expect("create directory at link path");
+    assert!(relink_cli_to_bundle_at(&dir_link, &bundle).is_err());
+    assert!(dir_link.is_dir());
+
+    let _ = fs::remove_dir_all(&dir);
+}
