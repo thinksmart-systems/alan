@@ -33,6 +33,7 @@ pub enum UiAction {
     UpdatePairingTokenDraft(String),
     PairWithToken(String),
     PairViaQr,
+    DisconnectHost,
     Refresh,
     UpdateYieldDraft {
         agent_path: String,
@@ -668,6 +669,7 @@ impl AlanIosController {
             }),
             status_banner: self.last_status.clone(),
             update_status: self.update_status.clone(),
+            installed_version: self.installed_version.clone(),
         }
     }
 
@@ -690,6 +692,19 @@ impl AlanIosController {
                 Ok(_) => self.connect_or_reattach().await.map(|_| ()),
                 Err(err) => Err(err),
             },
+            UiAction::DisconnectHost => {
+                self.attachment = None;
+                self.paired_host = None;
+                self.session = LeaseSessionState::default();
+                self.snapshot = MobileSnapshot::default();
+                self.focused_yield_id = None;
+                self.pairing_token_draft.clear();
+                if let Some(path) = &self.paired_host_path {
+                    let _ = std::fs::remove_file(path);
+                }
+                self.last_status = Some("Disconnected from paired Mac".to_string());
+                Ok(())
+            }
             UiAction::Refresh => {
                 if self.attachment.is_some() {
                     self.refresh().await.map(|_| ())
@@ -714,8 +729,16 @@ impl AlanIosController {
                 request_id,
                 answer,
             } => {
+                let effective_answer = if answer.is_empty() {
+                    self.yield_drafts
+                        .get(&(agent_path.clone(), request_id.clone()))
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    answer
+                };
                 let res = self
-                    .submit_yield_decision(&agent_path, &request_id, &answer)
+                    .submit_yield_decision(&agent_path, &request_id, &effective_answer)
                     .await
                     .map(|_| ());
                 if res.is_ok() {
