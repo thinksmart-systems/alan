@@ -219,7 +219,8 @@ pub(super) async fn run_bare_in_foreground_instance(
     let attach_trust_options = trust_options.clone();
     let attach_resume_rollout_id = resume_rollout_id.clone();
     let attach_shadow_evaluator = shadow_evaluator.clone();
-    let base_config = cli::trust::apply_boot_trust_options(
+    let external_trigger = external_trigger_env();
+    let mut base_config = cli::trust::apply_boot_trust_options(
         HostBootConfig::product_with_root_resume(resume_root)?.with_owner_kind(owner_kind),
         trust_options,
         resume_rollout_id,
@@ -228,6 +229,9 @@ pub(super) async fn run_bare_in_foreground_instance(
         shadow_evaluator,
         shadow_surface,
     )?;
+    if external_trigger {
+        base_config = base_config.without_workstation_read_root();
+    }
     let config = if ephemeral {
         base_config
     } else {
@@ -529,60 +533,10 @@ async fn run_bare_client_session(
                             }
                         })
                     }));
-                    let project_paths = paths.clone();
-                    let project_control: alan_tui::ProjectControlHandler = Arc::new(move |command| {
-                        let paths = project_paths.clone();
-                        Box::pin(async move {
-                            let host = alan_os_host::HostCommandPlane::new(paths);
-                            match command {
-                                alan_tui::ProjectControl::Mount { operation_id, host_path, access } => {
-                                    let access = match access {
-                                        alan_tui::ProjectAccess::ReadOnly => {
-                                            alan_service_manager::HostMountAccess::ReadOnly
-                                        }
-                                        alan_tui::ProjectAccess::ReadWrite => {
-                                            alan_service_manager::HostMountAccess::ReadWrite
-                                        }
-                                    };
-                                    let mounted = match host.mount_project(uuid::Uuid::parse_str(&operation_id)?, project_boot, host_path, access).await {
-                                        Ok(mounted) => mounted,
-                                        Err(error) => return Ok(if let Some(rejected) = error.downcast_ref::<alan_os_host::ProjectMountRejected>() {
-                                            alan_tui::ProjectControlResult::MountRejected { message: rejected.to_string() }
-                                        } else {
-                                            alan_tui::ProjectControlResult::MountUncertain { message: error.to_string() }
-                                        }),
-                                    };
-                                    let label = mounted
-                                        .host_path
-                                        .file_name()
-                                        .and_then(|name| name.to_str())
-                                        .unwrap_or("project")
-                                        .to_string();
-                                    Ok(alan_tui::ProjectControlResult::Mounted {
-                                        receipt: alan_tui::ProjectMountReceipt {
-                                            grant_id: mounted.grant.id,
-                                            namespace_path: mounted.grant.namespace_path,
-                                            label,
-                                            access: match access {
-                                                alan_service_manager::HostMountAccess::ReadOnly => {
-                                                    alan_tui::ProjectAccess::ReadOnly
-                                                }
-                                                alan_service_manager::HostMountAccess::ReadWrite => {
-                                                    alan_tui::ProjectAccess::ReadWrite
-                                                }
-                                            },
-                                        },
-                                        completion_root: mounted.host_path,
-                                    })
-                                }
-                                alan_tui::ProjectControl::Revoke { grant_id } => {
-                                    host.revoke_host_mount(grant_id).await?;
-                                    Ok(alan_tui::ProjectControlResult::Revoked)
-                                }
-                            }
-                        })
-                    });
-                    config.project_control = Some(project_control);
+                    config.project_control = Some(cli::attach::build_local_project_control_handler(
+                        paths.clone(),
+                        project_boot,
+                    ));
                     tokio::select! {
                         result = alan_tui::run_file_backed(config) => {
                             result?;
@@ -605,6 +559,7 @@ async fn run_bare_client_session(
                                 llm_connection: None,
                                 ephemeral_rollout: Some(ephemeral),
                                 host_mounts: Vec::new(),
+                                external_trigger: external_trigger_env(),
                             })
                             .await?;
                         scoped_session_pid = Some(session.pid);
@@ -827,4 +782,8 @@ pub(crate) fn validate_attached_root_posture(
         actual.as_str()
     );
     Ok(actual)
+}
+
+fn external_trigger_env() -> bool {
+    std::env::var_os("ALAN_EXTERNAL_TRIGGER").is_some_and(|v| !v.is_empty() && v != "0")
 }

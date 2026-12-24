@@ -426,7 +426,8 @@ impl FileServer for HostMountFs {
                     let pid = self.requesting_pid.ok_or(ErrorCode::NoAccess)?;
                     let request_id = state.clone_id.ok_or(ErrorCode::BadRequest)?;
                     self.service
-                        .commit_request(pid, request_id, &state.write_buf)?;
+                        .commit_request(pid, request_id, &state.write_buf)
+                        .await?;
                 }
                 Node::RequestField(request_id, RequestField::Status) => {
                     let pid = self.requesting_pid.ok_or(ErrorCode::NoAccess)?;

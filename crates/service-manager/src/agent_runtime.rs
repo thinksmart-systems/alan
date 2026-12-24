@@ -84,6 +84,7 @@ struct PendingRootLaunch {
     stop: tokio::sync::oneshot::Receiver<()>,
     is_primary_root: bool,
     parent_for_host_mounts: Option<Pid>,
+    external_trigger: bool,
 }
 
 struct AgentLaunch {
@@ -94,6 +95,7 @@ struct AgentLaunch {
     stop: Option<tokio::sync::oneshot::Receiver<()>>,
     is_primary_root: bool,
     parent_for_host_mounts: Option<Pid>,
+    external_trigger: bool,
 }
 
 impl AgentRuntimeService {
@@ -201,6 +203,7 @@ impl AgentRuntimeService {
                     stop: stop_rx,
                     is_primary_root: true,
                     parent_for_host_mounts: None,
+                    external_trigger: false,
                 },
             );
         let descriptors = unit
@@ -296,6 +299,7 @@ impl AgentRuntimeService {
                 stop: Some(pending.stop),
                 is_primary_root: pending.is_primary_root,
                 parent_for_host_mounts: pending.parent_for_host_mounts,
+                external_trigger: pending.external_trigger,
             });
         }
         ensure!(
@@ -368,6 +372,7 @@ impl AgentRuntimeService {
             &invocation.namespace,
             &policy.allowed_mounts,
         )?;
+        let external_trigger = request.spawn.runtime_overrides.external_trigger;
         Ok(AgentLaunch {
             template,
             namespace: LiveNamespace::new(ns),
@@ -376,6 +381,7 @@ impl AgentRuntimeService {
             stop: None,
             is_primary_root: false,
             parent_for_host_mounts: Some(parent_pid),
+            external_trigger,
         })
     }
 
@@ -441,21 +447,27 @@ impl AgentRuntimeService {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .mount(&launch.namespace);
+        let launch_origin =
+            crate::ProcessLaunchOrigin::from_external_trigger(launch.external_trigger);
         if let Some(parent) = launch.parent_for_host_mounts {
             let requested_mounts = launch
                 .request
                 .as_ref()
                 .map(|request| request.spawn.host_mounts.as_slice())
                 .unwrap_or(&[]);
-            self.host_mount.register_child_process(
+            self.host_mount.register_child_process_with_origin(
                 parent,
                 pid,
                 launch.namespace.clone(),
                 requested_mounts,
+                launch_origin,
             )?;
         } else {
-            self.host_mount
-                .register_process(pid, launch.namespace.clone());
+            self.host_mount.register_process_with_origin(
+                pid,
+                launch.namespace.clone(),
+                launch_origin,
+            );
             if launch.is_primary_root
                 && let Some(export) = self.workstation_read_root.get()
             {

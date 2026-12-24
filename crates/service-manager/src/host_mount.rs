@@ -1,5 +1,5 @@
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, OnceLock, Weak,
     atomic::{AtomicU32, Ordering},
 };
 use std::{
@@ -21,10 +21,13 @@ mod authority;
 mod delegation;
 mod file_server;
 mod guest;
+mod jit_lease;
 mod secret_guard;
 mod workstation;
 
 pub use authority::{PackageScriptProjection, UnavailableHostMountExportAdapter};
+pub use guest::{GuestProjection, GuestProjectionGuard};
+pub use jit_lease::{JIT_RO_LEASE_PROVENANCE, ProcessLaunchOrigin};
 pub use secret_guard::SecretReadOverrideRequest;
 pub(crate) use secret_guard::is_unambiguous_layer1_relative_components;
 pub use workstation::{
@@ -32,12 +35,11 @@ pub use workstation::{
     WORKSTATION_GRANT_PROVENANCE, WORKSTATION_MOUNT_PATH,
 };
 
-use delegation::{ensure_no_ambient_child_projections, resolve_child_delegations};
 use file_server::{HostMountEventStreams, HostMountFs};
+use jit_lease::ProcessEntry;
 use secret_guard::{
     SecretReadOverrideTarget, classify_request_secret_guard, concise_terminal_reason,
-    default_label, namespace_paths_strictly_overlap, validate_mount_namespace_path,
-    validate_request,
+    namespace_paths_strictly_overlap, validate_mount_namespace_path, validate_request,
 };
 use workstation::audit;
 
@@ -103,6 +105,20 @@ pub trait HostMountExport: std::fmt::Debug + Send + Sync {
     fn discover_workstation_repositories(&self) -> Vec<CatalogWorkstationRepoHint> {
         Vec::new()
     }
+    /// Whether this export represents the default `$HOME` Workstation Read Root
+    /// (as opposed to an explicitly narrowed directory).
+    fn is_default_home_workstation_root(&self) -> bool {
+        false
+    }
+    /// Derive a strictly read-only, Secret-Guard-enforced subtree export for `relative_path`
+    /// inside an active Workstation Read Root without exposing raw Host OS paths.
+    fn derive_workstation_read_only_subtree(
+        &self,
+        _namespace_path: &str,
+        _relative_path: &[String],
+    ) -> std::result::Result<Arc<dyn HostMountExport>, ErrorCode> {
+        Err(ErrorCode::Unsupported)
+    }
 }
 
 /// One service-owned projection passed opaquely back to its Host adapter.
@@ -143,6 +159,15 @@ pub trait HostMountExportAdapter: std::fmt::Debug + Send + Sync {
         requested_namespace_cwd: &Path,
     ) -> Result<Arc<dyn ToolExecutionAdapter>> {
         self.tool_execution_adapter(projections, requested_namespace_cwd)
+    }
+    /// Verify whether projecting `candidate` alongside `existing` is valid for native Tool
+    /// sandbox construction without overlapping incompatible native backing roots.
+    fn validate_additional_projection(
+        &self,
+        _existing: &[HostMountToolProjection],
+        _candidate: &HostMountToolProjection,
+    ) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -201,6 +226,9 @@ pub struct HostMountGrantRecord {
     pub access: HostMountAccess,
     pub provenance: String,
     pub active: bool,
+    /// Owning Workstream PID for lifecycle-bound grants (such as JIT Read-Only Leases).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_pid: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -224,6 +252,8 @@ struct Grant {
     history_id: uuid::Uuid,
     public: HostMountGrantRecord,
     owner: Pid,
+    lifecycle_bound_pid: Option<Pid>,
+    derived_from_grant: Option<String>,
     export: Arc<dyn HostMountExport>,
     projections: Vec<Projection>,
     git_push_scopes: Vec<alan_agent_engine::GitPushDelegationScope>,
@@ -250,8 +280,7 @@ pub(super) struct HostMountRequestSnapshot {
 struct State {
     requests: BTreeMap<String, RequestState>,
     grants: BTreeMap<String, Grant>,
-    // An eligible Workstream pins the generation of its checked service bindings.
-    processes: BTreeMap<Pid, (LiveNamespace, Option<u32>)>,
+    processes: BTreeMap<Pid, ProcessEntry>,
     package_scripts: BTreeMap<Pid, Vec<PackageScriptProjection>>,
     audit: Vec<AuditRecord>,
     next_id: u64,
@@ -260,6 +289,7 @@ struct State {
 /// Alan OS-visible Host Mount authority. Raw Host paths remain private here.
 pub struct HostMountService {
     adapter: Arc<dyn HostMountExportAdapter>,
+    catalog: OnceLock<Weak<crate::CatalogService>>,
     state: Mutex<State>,
     generation: AtomicU32,
     request_events: HostMountEventStreams,
@@ -276,6 +306,7 @@ impl HostMountService {
     pub fn new(adapter: Arc<dyn HostMountExportAdapter>) -> Arc<Self> {
         Arc::new(Self {
             adapter,
+            catalog: OnceLock::new(),
             state: Mutex::new(State::default()),
             generation: AtomicU32::new(0),
             request_events: HostMountEventStreams::new(),
@@ -297,11 +328,7 @@ impl HostMountService {
     }
 
     pub fn register_process(&self, pid: Pid, namespace: LiveNamespace) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .processes
-            .insert(pid, (namespace, None));
+        self.register_process_with_origin(pid, namespace, ProcessLaunchOrigin::UserInitiated);
     }
 
     #[cfg(test)]
@@ -311,7 +338,7 @@ impl HostMountService {
             .unwrap_or_else(|e| e.into_inner())
             .processes
             .get(&pid)
-            .map(|(ns, _)| ns.clone())
+            .map(|entry| entry.namespace.clone())
     }
 
     /// Register a child Process and project only handles explicitly delegated by its parent.
@@ -322,50 +349,17 @@ impl HostMountService {
         namespace: LiveNamespace,
         requested: &[SpawnHostMount],
     ) -> Result<()> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        ensure!(
-            !state.processes.contains_key(&pid),
-            "Process {pid:?} is already registered with Host Mount Service"
-        );
-        ensure_no_ambient_child_projections(&state, parent_pid, &namespace.snapshot())?;
-        let delegated = resolve_child_delegations(&state, parent_pid, requested)?;
-
-        state.processes.insert(pid, (namespace.clone(), None));
-        for projection in delegated {
-            namespace.replace_mount(
-                &projection.target,
-                projection.export.file_tree_for_process(pid.as_u64()),
-                projection.access.kernel(),
-            );
-            state
-                .grants
-                .get_mut(&projection.grant_id)
-                .context("validated delegated grant missing")?
-                .projections
-                .push(Projection {
-                    pid,
-                    namespace: namespace.clone(),
-                    namespace_path: projection.target,
-                    access: projection.access,
-                });
-            audit(
-                &mut state,
-                "pass",
-                &projection.grant_id,
-                "service-manager".to_string(),
-                vec![pid.as_u64()],
-            );
-        }
-        Ok(())
+        self.register_child_process_with_origin(
+            parent_pid,
+            pid,
+            namespace,
+            requested,
+            ProcessLaunchOrigin::UserInitiated,
+        )
     }
 
     pub fn unregister_process(&self, pid: Pid) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.processes.remove(&pid);
-        state.package_scripts.remove(&pid);
-        for grant in state.grants.values_mut() {
-            grant.projections.retain(|projection| projection.pid != pid);
-        }
+        self.revoke_lifecycle_bound_on_exit(pid);
     }
 
     pub fn pending_request(&self, request_id: &str) -> Option<HostMountRequest> {
@@ -426,6 +420,7 @@ impl HostMountService {
             access: request.access,
             provenance: provenance.into(),
             active: true,
+            owner_pid: None,
         };
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.grants.insert(
@@ -434,6 +429,8 @@ impl HostMountService {
                 history_id: uuid::Uuid::new_v4(),
                 public: record.clone(),
                 owner: Pid::new(request.requesting_pid),
+                lifecycle_bound_pid: None,
+                derived_from_grant: None,
                 export,
                 projections: Vec::new(),
                 git_push_scopes: Vec::new(),
@@ -577,7 +574,7 @@ impl HostMountService {
         let namespace = state
             .processes
             .get(&pid)
-            .map(|(ns, _)| ns.clone())
+            .map(|entry| entry.namespace.clone())
             .with_context(|| format!("unknown Process {pid:?}"))?;
         let (namespace_path, access, export) = {
             let grant = state
@@ -609,18 +606,40 @@ impl HostMountService {
             }),
             "Host Mount namespace path overlaps an active Process projection"
         );
+        let mut replaced_jit_lease = false;
         for (id, grant) in &mut state.grants {
             if id != grant_id {
-                grant.projections.retain(|projection| {
-                    projection.pid != pid || projection.namespace_path != namespace_path
+                let had = grant.projections.iter().any(|projection| {
+                    projection.pid == pid && projection.namespace_path == namespace_path
                 });
+                if had {
+                    if grant.public.provenance == JIT_RO_LEASE_PROVENANCE {
+                        replaced_jit_lease = true;
+                    }
+                    grant.projections.retain(|projection| {
+                        projection.pid != pid || projection.namespace_path != namespace_path
+                    });
+                    if grant.lifecycle_bound_pid == Some(pid) && grant.projections.is_empty() {
+                        grant.export.revoke();
+                        grant.public.active = false;
+                    }
+                }
             }
         }
+        let prev_gen = namespace.generation();
         namespace.replace_mount(
             &namespace_path,
             export.file_tree_for_process(pid.as_u64()),
             access.kernel(),
         );
+        if replaced_jit_lease {
+            let next_gen = namespace.generation();
+            if let Some(entry) = state.processes.get_mut(&pid)
+                && entry.pinned_guest_services == Some(prev_gen)
+            {
+                entry.pinned_guest_services = Some(next_gen);
+            }
+        }
         let grant = state
             .grants
             .get_mut(grant_id)
@@ -650,6 +669,7 @@ impl HostMountService {
 
     /// Revoke an existing grant; retries of an inactive grant have no further effects.
     pub fn revoke(&self, grant_id: &str, actor: impl Into<String>) -> Result<()> {
+        let actor = actor.into();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let grant = state
             .grants
@@ -658,23 +678,36 @@ impl HostMountService {
         if !grant.public.active {
             return Ok(());
         }
+        let is_jit_lease = grant.public.provenance == JIT_RO_LEASE_PROVENANCE;
         grant.export.revoke();
         grant.public.active = false;
-        let affected = grant
-            .projections
-            .iter()
-            .map(|projection| {
-                projection.namespace.unmount(&projection.namespace_path);
-                projection.pid.as_u64()
-            })
-            .collect::<Vec<_>>();
+        let projections = std::mem::take(&mut grant.projections);
+        let mut affected = Vec::with_capacity(projections.len());
+        let mut guest_pin_updates = Vec::new();
+        for projection in projections {
+            let prev_gen = projection.namespace.generation();
+            projection.namespace.unmount(&projection.namespace_path);
+            let next_gen = projection.namespace.generation();
+            if is_jit_lease {
+                guest_pin_updates.push((projection.pid, prev_gen, next_gen));
+            }
+            affected.push(projection.pid.as_u64());
+        }
+        for (pid, prev_gen, next_gen) in guest_pin_updates {
+            if let Some(entry) = state.processes.get_mut(&pid)
+                && entry.pinned_guest_services == Some(prev_gen)
+            {
+                entry.pinned_guest_services = Some(next_gen);
+            }
+        }
         audit(
             &mut state,
             "revoke",
             grant_id,
-            actor.into(),
+            actor.clone(),
             affected.clone(),
         );
+        let derived_revoked = Self::collect_and_revoke_derived_grants(&mut state, grant_id, &actor);
         drop(state);
         self.bump_generation();
         self.append_service_event(
@@ -684,6 +717,16 @@ impl HostMountService {
             }),
             &affected,
         );
+        for (derived_id, derived_affected) in derived_revoked {
+            self.append_service_event(
+                serde_json::json!({
+                    "type": "grant_revoked",
+                    "grant_id": derived_id,
+                    "reason": "parent_grant_revoked",
+                }),
+                &derived_affected,
+            );
+        }
         Ok(())
     }
 
@@ -755,36 +798,6 @@ impl HostMountService {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.next_id += 1;
         format!("request-{}", state.next_id)
-    }
-
-    pub(super) fn commit_request(
-        &self,
-        requesting_pid: u64,
-        request_id: String,
-        bytes: &[u8],
-    ) -> Result<(), ErrorCode> {
-        let document: HostMountRequestDocument =
-            serde_json::from_slice(bytes).map_err(|_| ErrorCode::BadRequest)?;
-        let label = match document.label {
-            Some(label) => {
-                let label = label.trim();
-                if label.is_empty() {
-                    return Err(ErrorCode::BadRequest);
-                }
-                label.to_string()
-            }
-            None => default_label(&document.namespace_path),
-        };
-        let request = HostMountRequest {
-            id: request_id,
-            label,
-            namespace_path: document.namespace_path,
-            access: document.access,
-            reason: document.reason.trim().to_string(),
-            requesting_pid,
-        };
-        self.enqueue_with_code(request).map_err(|(code, _)| code)?;
-        Ok(())
     }
 
     pub(crate) fn generation(&self) -> u32 {

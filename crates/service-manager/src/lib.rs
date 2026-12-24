@@ -67,9 +67,10 @@ pub use control_fs::{
 };
 pub use fileserver_service::{FileserverLaunchGrant, FileserverManager, FileserverStatus};
 pub use host_mount::{
-    CatalogWorkstationRepoHint, HostMountAccess, HostMountExport, HostMountExportAdapter,
-    HostMountGrantRecord, HostMountRequest, HostMountService, HostMountStatus,
-    HostMountToolProjection, PackageScriptProjection, SecretReadOverrideRequest,
+    CatalogWorkstationRepoHint, GuestProjection, GuestProjectionGuard, HostMountAccess,
+    HostMountExport, HostMountExportAdapter, HostMountGrantRecord, HostMountRequest,
+    HostMountService, HostMountStatus, HostMountToolProjection, JIT_RO_LEASE_PROVENANCE,
+    PackageScriptProjection, ProcessLaunchOrigin, SecretReadOverrideRequest,
     UnavailableHostMountExportAdapter, WORKSTATION_GRANT_ID, WORKSTATION_GRANT_LABEL,
     WORKSTATION_GRANT_PROVENANCE, WORKSTATION_MOUNT_PATH,
 };

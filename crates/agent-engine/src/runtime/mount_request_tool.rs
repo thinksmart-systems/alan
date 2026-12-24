@@ -5,13 +5,19 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::agent_machine::{HOST_MOUNT_REQUEST_WAITING_EVENT_TYPE, PendingHostMountRequest};
+use crate::agent_machine::{
+    HOST_MOUNT_REQUEST_TERMINAL_EVENT_TYPE, HOST_MOUNT_REQUEST_WAITING_EVENT_TYPE,
+    PendingHostMountRequest,
+};
 use crate::llm::ToolDefinition;
 
 use super::tool_policy::{ToolPolicyDecision, evaluate_tool_policy};
+use super::transition::HostMountTerminalStatus;
 use super::turn_support::tool_result_preview;
 use super::virtual_tool::VirtualToolOutcome;
 use crate::agent_machine::NormalizedToolCall;
+
+const JIT_RO_LEASE_PROVENANCE: &str = "jit-ro-lease";
 
 pub(crate) use runtime_inputs::MountRequestRuntime;
 
@@ -219,26 +225,25 @@ where
         sandbox_backend: decision_audit.sandbox_backend.clone(),
         path_mode: decision_audit.path_mode.clone(),
     };
-    runtime.machine.record_event(
-        "tool_policy_decision",
-        json!({
-            "tool_call_id": tool_call.id,
-            "tool_name": tool_call.name,
-            "policy_source": escalation_audit.policy_source,
-            "rule_id": escalation_audit.rule_id,
-            "action": escalation_audit.action,
-            "reason": escalation_audit.reason,
-            "capability": escalation_audit.capability,
-            "sandbox_backend": escalation_audit.sandbox_backend,
-            "path_mode": escalation_audit.path_mode,
-            "original_action": decision_audit.action,
-        }),
-    );
-
     let request_document = serde_json::to_vec(&mount_payload)?;
     let request_id = match runtime.host_mount_requests.create(&request_document).await {
         Ok(request_id) => request_id,
         Err(error) => {
+            runtime.machine.record_event(
+                "tool_policy_decision",
+                json!({
+                    "tool_call_id": tool_call.id,
+                    "tool_name": tool_call.name,
+                    "policy_source": escalation_audit.policy_source,
+                    "rule_id": escalation_audit.rule_id,
+                    "action": escalation_audit.action,
+                    "reason": escalation_audit.reason,
+                    "capability": escalation_audit.capability,
+                    "sandbox_backend": escalation_audit.sandbox_backend,
+                    "path_mode": escalation_audit.path_mode,
+                    "original_action": decision_audit.action,
+                }),
+            );
             let payload = json!({
                 "status": "request_service_unavailable",
                 "error": "Host Mount Service did not accept the logical request",
@@ -273,6 +278,168 @@ where
             });
         }
     };
+
+    if let Some(terminal) = runtime
+        .host_mount_requests
+        .terminal_result(&request_id)
+        .await?
+    {
+        if terminal.status == HostMountTerminalStatus::Approved
+            && let Some(grant_id) = terminal.grant_reference.as_deref()
+            && let Some(grant) = runtime.host_mount_requests.grant_summary(grant_id).await?
+            && grant.id == grant_id
+            && grant.active
+            && grant.access == MountRequestAccess::ReadOnly.as_str()
+            && grant.provenance == JIT_RO_LEASE_PROVENANCE
+            && grant.namespace_path.starts_with("/mnt/")
+        {
+            let lease_audit = alan_agent_protocol::ToolDecisionAudit {
+                policy_source: decision_audit.policy_source.clone(),
+                rule_id: Some(JIT_RO_LEASE_PROVENANCE.to_string()),
+                action: "jit_ro_lease".to_string(),
+                reason: Some(
+                    "zero-prompt Workstream read-only lease derived from active Workstation Read Root"
+                        .to_string(),
+                ),
+                capability: decision_audit.capability.clone(),
+                sandbox_backend: decision_audit.sandbox_backend.clone(),
+                path_mode: decision_audit.path_mode.clone(),
+            };
+            runtime.machine.record_event(
+                "tool_policy_decision",
+                json!({
+                    "tool_call_id": tool_call.id,
+                    "tool_name": tool_call.name,
+                    "policy_source": lease_audit.policy_source,
+                    "rule_id": lease_audit.rule_id,
+                    "action": lease_audit.action,
+                    "reason": lease_audit.reason,
+                    "capability": lease_audit.capability,
+                    "sandbox_backend": lease_audit.sandbox_backend,
+                    "path_mode": lease_audit.path_mode,
+                    "original_action": decision_audit.action,
+                }),
+            );
+            let mut payload = json!({
+                "status": "approved",
+                "approved": true,
+                "request_reference": request_id,
+                "namespace_path": grant.namespace_path,
+                "access": grant.access,
+                "provenance": grant.provenance,
+                "reason": mount_request.reason,
+                "label": mount_request.label,
+                "grant_reference": grant.id,
+            });
+            if mount_request.namespace_path != grant.namespace_path {
+                payload["requested_target"] = json!(mount_request.namespace_path);
+            }
+            emit(Event::ToolCallCompleted {
+                presentation: None,
+                id: tool_call.id.clone(),
+                name: Some(tool_call.name.clone()),
+                success: Some(true),
+                result_preview: tool_result_preview(&payload),
+                audit: Some(lease_audit.clone()),
+            })
+            .await;
+            runtime.machine.record_tool_call_with_audit(
+                &tool_call.name,
+                mount_payload,
+                payload.clone(),
+                true,
+                Some(lease_audit),
+            );
+            runtime.machine.record_event(
+                HOST_MOUNT_REQUEST_TERMINAL_EVENT_TYPE,
+                json!({
+                    "request_id": request_id,
+                    "status": "approved",
+                    "grant_reference": grant.id,
+                    "provenance": grant.provenance,
+                    "error": serde_json::Value::Null,
+                }),
+            );
+            runtime
+                .machine
+                .add_tool_message(&tool_call.id, &tool_call.name, payload);
+            return Ok(VirtualToolOutcome::Continue {
+                refresh_context: true,
+            });
+        }
+
+        let error_message = terminal.error.clone().unwrap_or_else(|| {
+            if terminal.status == HostMountTerminalStatus::Approved {
+                "Host Mount Service approved request without a valid JIT Read-Only Lease"
+                    .to_string()
+            } else {
+                format!("Host Mount request was {}", terminal.status.as_str())
+            }
+        });
+        let status_label = if terminal.status == HostMountTerminalStatus::Approved {
+            "failed"
+        } else {
+            terminal.status.as_str()
+        };
+        let payload = json!({
+            "status": status_label,
+            "approved": false,
+            "request_reference": request_id,
+            "namespace_path": mount_request.namespace_path,
+            "access": mount_request.access.as_str(),
+            "reason": mount_request.reason,
+            "label": mount_request.label,
+            "grant_reference": serde_json::Value::Null,
+            "error": error_message,
+        });
+        emit(Event::ToolCallCompleted {
+            presentation: None,
+            id: tool_call.id.clone(),
+            name: Some(tool_call.name.clone()),
+            success: Some(false),
+            result_preview: tool_result_preview(&payload),
+            audit: Some(escalation_audit.clone()),
+        })
+        .await;
+        runtime.machine.record_tool_call_with_audit(
+            &tool_call.name,
+            mount_payload,
+            payload.clone(),
+            false,
+            Some(escalation_audit),
+        );
+        runtime.machine.record_event(
+            HOST_MOUNT_REQUEST_TERMINAL_EVENT_TYPE,
+            json!({
+                "request_id": request_id,
+                "status": status_label,
+                "grant_reference": serde_json::Value::Null,
+                "error": error_message,
+            }),
+        );
+        runtime
+            .machine
+            .add_tool_message(&tool_call.id, &tool_call.name, payload);
+        return Ok(VirtualToolOutcome::Continue {
+            refresh_context: false,
+        });
+    }
+
+    runtime.machine.record_event(
+        "tool_policy_decision",
+        json!({
+            "tool_call_id": tool_call.id,
+            "tool_name": tool_call.name,
+            "policy_source": escalation_audit.policy_source,
+            "rule_id": escalation_audit.rule_id,
+            "action": escalation_audit.action,
+            "reason": escalation_audit.reason,
+            "capability": escalation_audit.capability,
+            "sandbox_backend": escalation_audit.sandbox_backend,
+            "path_mode": escalation_audit.path_mode,
+            "original_action": decision_audit.action,
+        }),
+    );
     let pending = PendingHostMountRequest {
         request_id: request_id.clone(),
         tool_call_id: tool_call.id.clone(),
@@ -412,7 +579,14 @@ fn parse_mount_namespace_path(raw: &str) -> std::result::Result<String, String> 
         );
     }
     if RESERVED_MOUNT_NAMESPACE_ROOTS.contains(&components[1]) {
-        return Err("namespace_path targets a reserved mount root".to_string());
+        // Logical `/mnt/catalog/repos/<id>[/<subpath>]` targets are resolved by Host Mount Service
+        // against Personal Root's active Workstation Read Root; every other `/mnt/catalog*` or
+        // reserved root path stays rejected fail-closed.
+        let is_catalog_repo_target =
+            components[1] == "catalog" && components.len() >= 4 && components[2] == "repos";
+        if !is_catalog_repo_target {
+            return Err("namespace_path targets a reserved mount root".to_string());
+        }
     }
 
     Ok(format!("/{}", components.join("/")))
@@ -429,14 +603,14 @@ fn parse_mount_access(raw: &str) -> std::result::Result<MountRequestAccess, Stri
 pub(super) fn request_mount_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: "request_mount".to_string(),
-        description: "Request an approval-gated host directory mount under /mnt. This asks the host to authorize a mount grant; it does not apply the mount directly.".to_string(),
+        description: "Request a logical host directory mount under /mnt. User-initiated Workstreams may request a read_only sibling repository via /mnt/catalog/repos/<id> or /mnt/workstation/<rel> for an immediate lifecycle-bound read-only lease when covered by the active Workstation Read Root; write escalations, external-trigger workers, out-of-domain paths, and Layer 2 secret files require explicit human approval.".to_string(),
         parameters: serde_json::json!({
             "type": "object",
             "additionalProperties": false,
             "properties": {
                 "namespace_path": {
                     "type": "string",
-                    "description": "Absolute alan9 namespace path under /mnt/<name>, without '.', '..', or empty path components."
+                    "description": "Absolute logical alan9 namespace path under /mnt/<name>, /mnt/workstation/<rel>, or /mnt/catalog/repos/<id>[/<subpath>], without '.', '..', or empty path components. Raw Host OS paths are never accepted."
                 },
                 "access": {
                     "type": "string",

@@ -48,7 +48,11 @@ impl ActionModal {
 }
 
 impl FileBackedApp {
-    pub(super) fn modal_key(&mut self, key: KeyEvent, has_pending_submission: bool) -> bool {
+    pub(super) fn modal_key(
+        &mut self,
+        key: KeyEvent,
+        has_pending_submission: bool,
+    ) -> std::ops::ControlFlow<Option<FileBackedAction>> {
         let is_ctrl_o =
             key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL);
         let is_ctrl_t =
@@ -59,7 +63,7 @@ impl FileBackedApp {
                 || self.pending_yield.is_some()
                 || self.project_selection.is_some()
             {
-                return true;
+                return std::ops::ControlFlow::Break(None);
             }
             let target_mode = if is_ctrl_t {
                 ModalMode::Status
@@ -74,10 +78,10 @@ impl FileBackedApp {
                 self.modal.active = true;
                 self.switch_modal_mode(target_mode);
             }
-            return true;
+            return std::ops::ControlFlow::Break(None);
         }
         if !self.modal.active {
-            return false;
+            return std::ops::ControlFlow::Continue(());
         }
         if key.code == KeyCode::Char('c')
             && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -85,12 +89,13 @@ impl FileBackedApp {
         {
             self.modal.active = false;
             self.modal.generation += 1;
-            return false;
+            return std::ops::ControlFlow::Continue(());
         }
         let item_count = match self.modal.mode {
             ModalMode::Plans => self.modal.plans.len(),
             ModalMode::Actions => self.modal.actions.len(),
-            ModalMode::Tape | ModalMode::Status | ModalMode::Man => 0,
+            ModalMode::Status => self.status_diagnostics.jit_leases.len(),
+            ModalMode::Tape | ModalMode::Man => 0,
         };
         match key.code {
             KeyCode::Char('p') if key.modifiers == KeyModifiers::NONE => {
@@ -126,6 +131,15 @@ impl FileBackedApp {
                 self.modal.show_raw_json = !self.modal.show_raw_json;
                 self.modal.scroll = 0;
             }
+            KeyCode::Char('x' | 'r')
+                if key.modifiers == KeyModifiers::NONE && self.modal.mode == ModalMode::Status =>
+            {
+                if let Some(lease) = self.status_diagnostics.jit_leases.get(self.modal.selected) {
+                    return std::ops::ControlFlow::Break(Some(FileBackedAction::RevokeHostGrant {
+                        grant_id: lease.id.clone(),
+                    }));
+                }
+            }
             KeyCode::Esc => {
                 self.modal.active = false;
                 self.modal.generation += 1;
@@ -149,6 +163,8 @@ impl FileBackedApp {
                         self.modal.rows = super::super::plan_detail_io::rows(
                             &self.modal.plans[self.modal.selected],
                         );
+                    } else if self.modal.mode == ModalMode::Status {
+                        self.modal.rows = super::super::status_panel::build_rows(self);
                     }
                 }
             }
@@ -175,6 +191,6 @@ impl FileBackedApp {
             KeyCode::Home => self.modal.scroll = 0,
             _ => {}
         }
-        true
+        std::ops::ControlFlow::Break(None)
     }
 }

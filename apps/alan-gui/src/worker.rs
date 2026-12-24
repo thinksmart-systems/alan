@@ -101,6 +101,10 @@ pub enum Intent {
         request_id: String,
         bytes: Vec<u8>,
     },
+    RevokeHostGrant {
+        key: Key,
+        grant_id: String,
+    },
 }
 
 #[derive(Debug)]
@@ -240,6 +244,7 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
                     | Intent::NewAgent { key, .. }
                     | Intent::Submit { key, .. }
                     | Intent::Respond { key, .. }
+                    | Intent::RevokeHostGrant { key, .. }
                     | Intent::FocusAgent { key, .. }
                     | Intent::Control { key, .. } => key.clone(),
                     _ => continue,
@@ -283,7 +288,8 @@ fn reject_write(intent: Intent, updates: &mpsc::UnboundedSender<Update>) {
         Intent::Resume { key, .. }
         | Intent::Keep { key, .. }
         | Intent::Control { key, .. }
-        | Intent::Respond { key, .. } => Update::Receipt {
+        | Intent::Respond { key, .. }
+        | Intent::RevokeHostGrant { key, .. } => Update::Receipt {
             key,
             message,
             ok: false,
@@ -411,6 +417,11 @@ async fn follow(
             dirty.clone(),
         )));
     }
+    tails.push(tokio::spawn(hint_tail(
+        session.clone(),
+        "/mnt/host-mount/events".to_string(),
+        dirty.clone(),
+    )));
     tails.push(tokio::spawn(output_tail(
         session.clone(),
         agent.to_string(),
@@ -574,6 +585,14 @@ async fn refresh_loop(
                     Intent::Namespace{path,seq,..}=>{
                         let page=crate::desktop::read_page(session,&path).await;
                         let _=updates.send(Update::Namespace{key:key.into(),seq,page});
+                    }
+                    Intent::RevokeHostGrant { key: req_key, grant_id } => {
+                        let res = if req_key == session.boot_id { session.revoke_host_mount(&grant_id).await } else { Err(anyhow::anyhow!("Host changed before revocation")) };
+                        let (ok, message) = match res {
+                            Ok(()) => { dirty.notify_one(); (true, format!("Revoked host mount lease {grant_id}")) }
+                            Err(err) => (false, format!("Revoke failed: {err:#}")),
+                        };
+                        let _ = updates.send(Update::Receipt { key: req_key, message, ok });
                     }
                     other if last.as_ref().is_some_and(|s|s.child_issue.is_some())=>{
                         reject_write(other,updates);

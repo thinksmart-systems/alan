@@ -30,8 +30,10 @@ use crate::model::{
 };
 
 mod actions;
+mod grants;
 pub(crate) use actions::fresh_uuid_v4;
 pub use actions::{OpenedSession, close_session_sync, open_session_sync};
+pub use grants::HostMountGrantItem;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const ROOT_PID_PATH: &str = "/mnt/service-manager/units/root-agent/pid";
@@ -179,7 +181,11 @@ impl Session {
         let system1 = parse_system1(&sh.cat(&ui("system1")).await.unwrap_or_default());
         let usage = parse_usage(&sh.cat(&ui("usage")).await.unwrap_or_default());
         let budget = parse_budget(&sh.cat(&ui("budget")).await.unwrap_or_default());
-        let grants = self.grants().await;
+        let grant_items = self.grant_items().await;
+        let grants: Vec<String> = grant_items
+            .iter()
+            .map(HostMountGrantItem::legacy_summary)
+            .collect();
         let command = match alan_agent_protocol::CommandIsolation::path_for(agent) {
             Some(path) => sh
                 .cat(&path)
@@ -231,6 +237,7 @@ impl Session {
             notice,
             history: crate::session_snapshot::read_history_continuity(sh).await,
             grants,
+            grant_items,
             processes,
             routes,
             branches,
@@ -607,39 +614,6 @@ impl Session {
         (out, complete)
     }
 
-    /// Visible Host Mount grants as namespace identity only, never host paths.
-    async fn grants(&self) -> Vec<String> {
-        let Ok(ids) = self.shell.ls("/mnt/host-mount/grants").await else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for id in ids
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .take(16)
-        {
-            let path = format!("/mnt/host-mount/grants/{id}/record");
-            let Ok(v) = self
-                .shell
-                .cat(&path)
-                .await
-                .map_err(|_| ())
-                .and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|_| ()))
-            else {
-                continue;
-            };
-            let field = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
-            if v.get("active").and_then(Value::as_bool) == Some(false) {
-                continue;
-            }
-            let ns = field("namespace_path").unwrap_or_else(|| id.to_string());
-            let access = field("access").unwrap_or_else(|| "unknown".into());
-            out.push(format!("{ns} · {access}"));
-        }
-        out
-    }
-
     /// Directory entries like `a0, a1 …` sorted numerically.
     async fn numbered(&self, dir: &str, prefix: char) -> Option<Vec<(String, u64)>> {
         let mut ids: Vec<(String, u64)> = self
@@ -882,6 +856,7 @@ pub struct Snapshot {
     pub(crate) history: Option<crate::session_snapshot::HistoryContinuity>,
     pub(crate) rollback_event: Option<u64>,
     pub grants: Vec<String>,
+    pub grant_items: Vec<HostMountGrantItem>,
     pub processes: Vec<ProcessNode>,
     pub routes: Vec<RouteEdge>,
     pub branches: Vec<BranchInfo>,

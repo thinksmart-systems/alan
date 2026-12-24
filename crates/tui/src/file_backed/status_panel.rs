@@ -15,6 +15,27 @@ use super::model::safe;
 use super::summary_view::{HISTORY_SUMMARY_PATH, ProjectSummaryViewDto};
 use crate::history::clean_text;
 
+/// Provenance label recorded on Workstream-lifecycle-bound JIT read-only leases.
+pub(in crate::file_backed) const JIT_RO_LEASE_PROVENANCE: &str = "jit-ro-lease";
+
+/// Structured Host Mount grant record observed over `aP` (`/mnt/host-mount/grants/<id>/record`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::file_backed) struct HostGrantEntry {
+    pub id: String,
+    pub label: String,
+    pub namespace_path: String,
+    pub access: String,
+    pub provenance: String,
+    pub active: bool,
+    pub owner_pid: Option<u64>,
+}
+
+impl HostGrantEntry {
+    pub(in crate::file_backed) fn is_jit_ro_lease(&self) -> bool {
+        self.active && self.provenance == JIT_RO_LEASE_PROVENANCE
+    }
+}
+
 /// Live namespace diagnostics fetched asynchronously when the Status panel opens.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::file_backed) struct StatusDiagnostics {
@@ -22,6 +43,7 @@ pub(in crate::file_backed) struct StatusDiagnostics {
     pub command: Option<(String, alan_agent_protocol::CommandIsolation)>,
     pub mnt_entries: Vec<String>,
     pub host_grants: Vec<String>,
+    pub jit_leases: Vec<HostGrantEntry>,
     pub fileserver_packages: Vec<String>,
     pub cow_branches: Vec<String>,
     pub summary_line: Option<String>,
@@ -144,13 +166,41 @@ pub(in crate::file_backed) fn build_rows(app: &FileBackedApp) -> Vec<Line<'stati
         rows.push(kv_row("project", "none mounted", label_style));
     }
     let diag = &app.status_diagnostics;
+    if !diag.jit_leases.is_empty() {
+        rows.push(Line::from(vec![
+            Span::styled("  JIT Read-Only Leases ", header_style),
+            Span::styled("(←/→ select · x/r revoke)", label_style),
+        ]));
+        for (idx, lease) in diag.jit_leases.iter().enumerate() {
+            let selected = idx == app.modal.selected;
+            let cursor = if selected { "▸" } else { " " };
+            let owner = lease
+                .owner_pid
+                .map(|pid| format!(" · /agent/{pid}"))
+                .unwrap_or_default();
+            let detail = format!(
+                "{} [RO]{owner} ({})",
+                safe(&lease.namespace_path),
+                safe(&lease.id)
+            );
+            let style = if selected {
+                theme.accent_bold()
+            } else {
+                theme.accent_style()
+            };
+            rows.push(Line::from(vec![
+                Span::styled(format!("  {cursor} {:<10}", "jit lease"), label_style),
+                Span::styled(clean_text(&detail), style),
+            ]));
+        }
+    }
     if !diag.host_grants.is_empty() {
         for grant in &diag.host_grants {
             rows.push(kv_row("grant", grant, label_style));
         }
-    } else if diag.loaded {
+    } else if diag.jit_leases.is_empty() && diag.loaded {
         rows.push(kv_row("grants", "none active", label_style));
-    } else {
+    } else if !diag.loaded {
         rows.push(kv_row("grants", "loading…", label_style));
     }
     if !diag.mnt_entries.is_empty() {
@@ -421,26 +471,26 @@ pub(in crate::file_backed) async fn collect_diagnostics(
 
     // Host mounts under /mnt/host-mount/grants
     let mut host_grants = Vec::new();
+    let mut jit_leases = Vec::new();
     if let Ok(grant_ids) = shell.ls("/mnt/host-mount/grants").await {
-        for grant_id in grant_ids.into_iter().take(32) {
+        for grant_id in grant_ids.into_iter().take(64) {
             let grant_id = grant_id.trim();
             if grant_id.is_empty() {
                 continue;
             }
             let record_path = format!("/mnt/host-mount/grants/{grant_id}/record");
             if let Ok(bytes) = shell.cat(&record_path).await
-                && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+                && let Some(entry) = parse_host_grant_record(grant_id, &bytes)
             {
-                let ns = val
-                    .get("namespace_path")
-                    .and_then(Value::as_str)
-                    .unwrap_or(grant_id);
-                let access = val
-                    .get("access")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown");
-                let state = val.get("state").and_then(Value::as_str).unwrap_or("active");
-                host_grants.push(format!("{ns} ({access}, {state})"));
+                if entry.is_jit_ro_lease() {
+                    jit_leases.push(entry);
+                } else {
+                    let state = if entry.active { "active" } else { "revoked" };
+                    host_grants.push(format!(
+                        "{} ({}, {state})",
+                        entry.namespace_path, entry.access
+                    ));
+                }
             } else {
                 host_grants.push(grant_id.to_string());
             }
@@ -536,8 +586,64 @@ pub(in crate::file_backed) async fn collect_diagnostics(
         command,
         mnt_entries,
         host_grants,
+        jit_leases,
         fileserver_packages,
         cow_branches,
         summary_line,
     }
 }
+
+pub(in crate::file_backed) fn parse_host_grant_record(
+    fallback_id: &str,
+    bytes: &[u8],
+) -> Option<HostGrantEntry> {
+    let val = serde_json::from_slice::<Value>(bytes).ok()?;
+    let id = val
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_id)
+        .to_string();
+    let label = val
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or(&id)
+        .to_string();
+    let namespace_path = val
+        .get("namespace_path")
+        .and_then(Value::as_str)
+        .unwrap_or(&id)
+        .to_string();
+    let access = val
+        .get("access")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    let provenance = val
+        .get("provenance")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let active = val
+        .get("active")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| {
+            val.get("state")
+                .and_then(Value::as_str)
+                .is_none_or(|state| state == "active")
+        });
+    let owner_pid = val.get("owner_pid").and_then(Value::as_u64);
+    Some(HostGrantEntry {
+        id,
+        label,
+        namespace_path,
+        access,
+        provenance,
+        active,
+        owner_pid,
+    })
+}
+
+#[cfg(test)]
+#[path = "status_panel_jit_tests.rs"]
+mod jit_tests;

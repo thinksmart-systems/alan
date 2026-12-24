@@ -98,7 +98,7 @@ impl HostMountService {
                 let namespace = state
                     .processes
                     .get(&pid)
-                    .map(|(ns, _)| ns.clone())
+                    .map(|entry| entry.namespace.clone())
                     .with_context(|| format!("unknown Process {pid:?}"))?;
                 let grant = state
                     .grants

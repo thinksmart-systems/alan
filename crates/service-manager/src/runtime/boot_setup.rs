@@ -314,6 +314,7 @@ pub(super) fn init_and_mount_catalog(
         Arc::downgrade(agent_runtime),
     );
     let _ = agent_runtime.catalog.set(catalog.clone());
+    host_mount.attach_catalog(&catalog);
     system_namespace.replace_mount(
         crate::catalog::MOUNT_PATH,
         catalog.mount_transport(),

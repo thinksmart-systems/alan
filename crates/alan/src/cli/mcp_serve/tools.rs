@@ -321,6 +321,7 @@ async fn start_scoped_canonical_session(
             llm_connection: None,
             ephemeral_rollout: Some(args.ephemeral),
             host_mounts,
+            external_trigger: false,
         })
         .await?;
 

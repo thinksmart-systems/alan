@@ -304,6 +304,12 @@ impl FileBackedApp {
                 {
                     self.cow_branch_count = diagnostics.cow_branches.len();
                     self.status_diagnostics = diagnostics;
+                    let lease_count = self.status_diagnostics.jit_leases.len();
+                    if lease_count == 0 {
+                        self.modal.selected = 0;
+                    } else {
+                        self.modal.selected = self.modal.selected.min(lease_count - 1);
+                    }
                     self.modal.rows = super::status_panel::build_rows(self);
                 }
                 None
@@ -620,8 +626,8 @@ impl FileBackedApp {
         }
         // Ctrl+C from a drill-in stops the run; the hidden draft is not its target.
         let from_modal = self.modal.active;
-        if self.modal_key(key, has_pending_submission) {
-            return None;
+        if let std::ops::ControlFlow::Break(action) = self.modal_key(key, has_pending_submission) {
+            return action;
         }
         let pending_input =
             self.form.is_some() || self.pending_yield.is_some() || self.project_selection.is_some();

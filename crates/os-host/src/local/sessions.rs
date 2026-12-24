@@ -39,6 +39,9 @@ pub struct OpenSessionRequest {
     pub ephemeral_rollout: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_mounts: Vec<SessionMountSpec>,
+    /// Mark this session as externally or event-triggered (refuses zero-prompt JIT Read-Only Leases).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external_trigger: bool,
 }
 
 mod option_trust_posture_serde {
@@ -158,6 +161,9 @@ async fn open_session_inner(
         if ephemeral_rollout {
             process.set_ephemeral_context(true);
         }
+    }
+    if request.external_trigger {
+        options = options.with_external_trigger(true);
     }
     options = options.with_process(process);
 

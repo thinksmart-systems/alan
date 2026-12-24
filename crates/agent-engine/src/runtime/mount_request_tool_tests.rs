@@ -295,3 +295,110 @@ async fn policy_deny_does_not_create_service_request() {
         vec!["clone".to_string()]
     );
 }
+
+#[test]
+fn parse_mount_request_accepts_catalog_repo_targets_and_rejects_catalog_index_paths() {
+    for valid in [
+        "/mnt/catalog/repos/developer-alpha",
+        "/mnt/catalog/repos/developer-alpha/src",
+        "/mnt/workstation/Developer/alpha",
+    ] {
+        let parsed = parse_mount_request(&json!({
+            "namespace_path": valid,
+            "access": "read_only",
+            "reason": "Inspect sibling repo"
+        }))
+        .expect("logical catalog/workstation target should parse");
+        assert_eq!(parsed.namespace_path, valid);
+    }
+
+    for invalid in [
+        "/mnt/catalog",
+        "/mnt/catalog/repos",
+        "/mnt/catalog/summary.json",
+        "/mnt/catalog/fileservers.json",
+        "/mnt/catalog/repos/developer-alpha/../beta",
+    ] {
+        assert!(
+            parse_mount_request(&json!({
+                "namespace_path": invalid,
+                "access": "read_only",
+                "reason": "Inspect sibling repo"
+            }))
+            .is_err(),
+            "reserved or invalid catalog path {invalid} must be rejected"
+        );
+    }
+}
+
+#[tokio::test]
+async fn jit_ro_lease_settles_immediately_without_human_yield() {
+    let mut state = create_test_transition_state();
+    state.runtime_config.policy_engine = crate::policy::PolicyEngine::allow_all();
+    let agentfs = Arc::new(AgentFs::new());
+    let mut namespace = Namespace::new();
+    namespace.mount(
+        "/agent/1",
+        InProcessTransport::new(agentfs),
+        Access::ReadWrite,
+    );
+    namespace.mount(
+        "/mnt/host-mount",
+        InProcessTransport::new(
+            crate::runtime::test_host_mount::TestHostMountFs::with_jit_ro_lease(
+                "/mnt/catalog/repos/developer-alpha",
+                "/mnt/workstation/Developer/alpha",
+            ),
+        ),
+        Access::ReadWrite,
+    );
+    let root = InProcessTransport::new(Arc::new(MountFs::new(namespace)));
+    state.environment =
+        NamespaceRuntimeEnvironment::new(root, "/agent/1", "default").with_namespace_cwd("/");
+
+    let tool_call = NormalizedToolCall {
+        id: "call_jit_lease".to_string(),
+        name: "request_mount".to_string(),
+        arguments: json!({
+            "namespace_path": "/mnt/catalog/repos/developer-alpha",
+            "access": "read_only",
+            "reason": "Inspect sibling repository types",
+            "label": "alpha"
+        }),
+    };
+    let mut events = Vec::new();
+    let mut emit = |event: Event| {
+        events.push(event);
+        async {}
+    };
+
+    let outcome = dispatch_virtual_tool_call_for_test(&mut state, &tool_call, &mut emit)
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        VirtualToolOutcome::Continue {
+            refresh_context: true
+        }
+    ));
+    assert!(!state.machine.has_pending_interaction());
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::Yield { .. })),
+        "eligible JIT RO Lease must not emit a human Yield"
+    );
+    let result: serde_json::Value =
+        serde_json::from_str(&tool_result_text_for_call(&state, "call_jit_lease")).unwrap();
+    assert_eq!(result["status"], "approved");
+    assert_eq!(result["approved"], true);
+    assert_eq!(result["grant_reference"], "request-1");
+    assert_eq!(result["provenance"], "jit-ro-lease");
+    assert_eq!(result["namespace_path"], "/mnt/workstation/Developer/alpha");
+    assert_eq!(
+        result["requested_target"],
+        "/mnt/catalog/repos/developer-alpha"
+    );
+    assert_eq!(result["access"], "read_only");
+    assert!(!result.to_string().contains("host_path"));
+}

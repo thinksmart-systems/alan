@@ -88,7 +88,9 @@ impl CowWorkspaceIsolationAdapter {
                 let authorized = || {
                     service.process_holds_grant(owner, &grant)
                         && service.active_grant_export(&source).is_some()
-                        && (guest.is_none() || service.guest_services_live(owner))
+                        && guest
+                            .as_ref()
+                            .is_none_or(|(_, guard)| service.guest_projection_live(owner, guard))
                 };
                 ensure!(!tx.is_closed() && authorized(), "guest authority revoked");
                 let mut launch = Command::new("/usr/bin/unshare");
@@ -139,7 +141,7 @@ impl CowWorkspaceIsolationAdapter {
                     .context("cannot launch rootless guest")?;
                 let vmm = child.id().context("missing guest process")?;
                 let broker = async {
-                    if let (Some(listener), Some(tree)) = (listener, &guest) {
+                    if let (Some(listener), Some((tree, _))) = (listener, &guest) {
                         let (peer, _) = listener.accept().await?;
                         ensure!(
                             peer.peer_cred()?.pid() == Some(vmm as i32),
@@ -149,7 +151,7 @@ impl CowWorkspaceIsolationAdapter {
                         let (read, write) = peer.into_split();
                         serve_guest(tokio::io::BufReader::new(read), write, tree, authorized)
                             .await?;
-                    } else if let (Some(dir), Some(tree)) = (&bridge, &guest) {
+                    } else if let (Some(dir), Some((tree, _))) = (&bridge, &guest) {
                         connect_guest(&dir.path().join("ap.sock"), tree, authorized).await?;
                     }
                     std::future::pending::<Result<ExecResult>>().await
@@ -167,7 +169,7 @@ impl CowWorkspaceIsolationAdapter {
                 result
             }
             .await;
-            if let Some(tree) = guest {
+            if let Some((tree, _)) = guest {
                 tree.clunk_all().await;
             }
             drop(input);

@@ -306,9 +306,16 @@ pub async fn run(config: FileBackedRunConfig) -> Result<()> {
                 }
                 match event {
                     FileBackedEvent::ProjectHostCompleted { owner, command, result } => {
+                        let is_revoke = matches!(command, ProjectControl::Revoke { .. });
                         let current = watchers.root_agent_pid.and_then(|pid| root_agent_path_for_pid(&app.agent_path, pid));
                         if let Some((owner, id, command)) = project_io::finish(&mut app, owner, current, command, result) {
                             project_io::write_cwd(&mut app, &shell, owner, id, command, &mut jobs, &tx);
+                        }
+                        if is_revoke
+                            && app.modal.active
+                            && app.modal.mode == app::action_modal::ModalMode::Status
+                        {
+                            status_panel::start(&shell, &mut app, &tx);
                         }
                     }
                     FileBackedEvent::ProjectCwdWritten { owner, id, result, owner_current } => {
@@ -611,6 +618,28 @@ pub async fn run(config: FileBackedRunConfig) -> Result<()> {
                                         }
                                         _ => unreachable!(),
                                     }
+                                }
+                                FileBackedAction::RevokeHostGrant { grant_id } => {
+                                    let Some(handler) = config.project_control.as_ref() else {
+                                        app.push_error(
+                                            "host mount revocation is unavailable in this Host".into(),
+                                        );
+                                        dirty = true;
+                                        continue;
+                                    };
+                                    let owner = watchers
+                                        .root_agent_pid
+                                        .and_then(|pid| root_agent_path_for_pid(&app.agent_path, pid))
+                                        .unwrap_or_else(|| app.agent_path.clone());
+                                    project_io::start_jit_lease_revoke(
+                                        &mut app,
+                                        &shell,
+                                        handler,
+                                        grant_id,
+                                        owner,
+                                        &mut jobs,
+                                        &tx,
+                                    );
                                 }
                                 FileBackedAction::OpenExternalEditor => {
                                     reader_stop.store(true, std::sync::atomic::Ordering::SeqCst);

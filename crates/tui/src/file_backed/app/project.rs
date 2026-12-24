@@ -14,6 +14,7 @@ pub(super) fn default_commands() -> Vec<CompletionCandidate> {
         ),
         ("help", "show key bindings"),
         ("project", "select or revoke a project directory"),
+        ("leases", "inspect or revoke active JIT read-only leases"),
         ("man", "read alan9 manual pages"),
         ("tape", "inspect Turing Tape timeline"),
         ("summary", "inspect, edit, or delete project summary"),

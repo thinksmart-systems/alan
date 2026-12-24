@@ -137,17 +137,19 @@ pub(super) async fn capture(
     })
 }
 
+pub(super) type ScopedGuestMount = (Arc<MountFs>, alan_service_manager::GuestProjectionGuard);
+
 pub(super) fn guest_scope(
     service: &HostMountService,
     owner: Pid,
-) -> Result<(Option<Arc<MountFs>>, Vec<String>)> {
-    let guest = service.guest_namespace(owner)?;
-    let services = guest
+) -> Result<(Option<ScopedGuestMount>, Vec<String>)> {
+    let projection = service.guest_projection(owner)?;
+    let services = projection
         .iter()
-        .flat_map(|ns| ns.describe())
+        .flat_map(|proj| proj.namespace.describe())
         .map(|(path, _)| path)
         .collect();
-    let guest = guest.map(|ns| Arc::new(MountFs::new(ns)));
+    let guest = projection.map(|proj| (Arc::new(MountFs::new(proj.namespace)), proj.guard));
     Ok((guest, services))
 }
 
@@ -373,7 +375,9 @@ impl CowWorkspaceIsolationAdapter {
                     service.process_holds_grant(owner, &grant)
                         && (source_grant == grant
                             || service.active_grant_export(&source_grant).is_some())
-                        && (guest.is_none() || service.guest_services_live(owner))
+                        && guest
+                            .as_ref()
+                            .is_none_or(|(_, guard)| service.guest_projection_live(owner, guard))
                 };
                 ensure!(authorized(), "guest authority revoked");
                 let created = create
@@ -386,7 +390,7 @@ impl CowWorkspaceIsolationAdapter {
                     .await?;
                 ensure!(created.status.success(), "Apple VM creation failed");
                 let broker = async {
-                    if let (Some(socket), Some(root)) = (&socket, &guest) {
+                    if let (Some(socket), Some((root, _))) = (&socket, &guest) {
                         connect_guest(socket, root, authorized).await?;
                     }
                     std::future::pending::<Result<ExecResult>>().await
@@ -407,7 +411,7 @@ impl CowWorkspaceIsolationAdapter {
                     result = run => result,
                     error = broker => error,
                 };
-                if let Some(root) = &guest {
+                if let Some((root, _)) = &guest {
                     root.clunk_all().await;
                 }
                 let deleted = apple().args(["delete", "--force", &name]).output().await?;
@@ -424,3 +428,7 @@ impl CowWorkspaceIsolationAdapter {
         rx.await?
     }
 }
+
+#[cfg(test)]
+#[path = "guest_jit_tests.rs"]
+mod jit_tests;

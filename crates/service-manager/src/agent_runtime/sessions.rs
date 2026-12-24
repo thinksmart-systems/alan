@@ -37,6 +37,8 @@ pub struct SessionLaunchOptions {
     pub llm_connection: Option<String>,
     /// Override whether this session keeps rollouts ephemeral (`true` by default for opened sessions).
     pub ephemeral_rollout: Option<bool>,
+    /// Mark this session as externally or event-triggered (refuses zero-prompt JIT Read-Only Leases).
+    pub external_trigger: bool,
 }
 
 impl SessionLaunchOptions {
@@ -85,6 +87,12 @@ impl SessionLaunchOptions {
     /// Control whether this session writes to durable rollouts (`false`) or stays ephemeral (`true`).
     pub fn with_ephemeral_rollout(mut self, ephemeral: bool) -> Self {
         self.ephemeral_rollout = Some(ephemeral);
+        self
+    }
+
+    /// Mark this session as externally or event-triggered (disables zero-prompt JIT Read-Only Leases).
+    pub fn with_external_trigger(mut self, external_trigger: bool) -> Self {
+        self.external_trigger = external_trigger;
         self
     }
 }
@@ -160,6 +168,7 @@ impl AgentRuntimeService {
         unit: &BootUnit,
         template: &RootAgentTemplate,
         parent_for_host_mounts: Option<Pid>,
+        external_trigger: bool,
     ) -> Result<(Pid, InProcessTransport)> {
         ensure!(
             unit.executable == AGENT_EXECUTABLE,
@@ -207,6 +216,7 @@ impl AgentRuntimeService {
                     stop: stop_rx,
                     is_primary_root: false,
                     parent_for_host_mounts,
+                    external_trigger,
                 },
             );
         let descriptors = unit

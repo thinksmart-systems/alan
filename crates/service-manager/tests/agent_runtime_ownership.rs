@@ -38,7 +38,7 @@ fn agent_runtime_service_owns_the_alan_agent_process_image() {
         "set_root_process(",
         "spawn_with_namespace_environment(",
         "register_process_authority(",
-        "register_child_process(",
+        "register_child_process_with_origin(",
         "async fn release_process",
     ] {
         assert!(

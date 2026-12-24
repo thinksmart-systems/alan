@@ -97,7 +97,7 @@ impl HostMountService {
         let namespace = state
             .processes
             .get(&pid)
-            .map(|(ns, _)| ns.clone())
+            .map(|entry| entry.namespace.clone())
             .with_context(|| format!("unknown Process {pid:?}"))?;
         ensure!(
             !state.requests.contains_key(&id),
@@ -148,6 +148,7 @@ impl HostMountService {
                 access,
                 provenance,
                 active: true,
+                owner_pid: None,
             };
             namespace.replace_mount(
                 &namespace_path,
@@ -160,6 +161,8 @@ impl HostMountService {
                     history_id: uuid::Uuid::new_v4(),
                     public: record.clone(),
                     owner: pid,
+                    lifecycle_bound_pid: None,
+                    derived_from_grant: None,
                     export,
                     projections: vec![Projection {
                         pid,
