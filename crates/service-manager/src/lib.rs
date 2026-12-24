@@ -9,6 +9,7 @@ mod agent_runtime;
 mod agent_work;
 mod boot_unit;
 pub mod catalog;
+pub mod companion_term;
 mod connection;
 mod connection_profile;
 mod control_fs;
@@ -43,6 +44,15 @@ pub use catalog::{
     CatalogInstalledPackageEntry, CatalogReposDocument, CatalogRepositoryEntry, CatalogService,
     CatalogServicesDocument, CatalogSummary, CatalogWorkstationStatus, CatalogWorkstreamEntry,
     CatalogWorkstreamsDocument, MOUNT_PATH as CATALOG_MOUNT_PATH, ResolvedWorkstationTarget,
+};
+pub use companion_term::{
+    ActiveCompanionMountHandle, COMPANION_TERM_MOUNT_PATH, CompanionExportHandle,
+    CompanionMountRequest, CompanionMountSpec, CompanionMountStatus, CompanionRevocationReason,
+    CompanionSelectionSnapshot, CompanionTccPermissions, CompanionTermBoundary,
+    CompanionTermConfig, CompanionTermFs, CompanionTermStatus, CompanionTier,
+    CompanionTransportKind, DEFAULT_COMPANION_IDLE_TIMEOUT, MAX_COMPANION_IDLE_TIMEOUT,
+    MIN_COMPANION_IDLE_TIMEOUT, OwnerCompanionManager, is_prohibited_companion_app,
+    spawn_companion_export, validate_companion_path,
 };
 pub use connection::quota::{
     probe_and_persist_account_quotas, probe_and_persist_account_quotas_with_managed_auth,

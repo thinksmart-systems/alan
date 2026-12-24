@@ -76,6 +76,7 @@ pub struct ServiceManager {
     local_entry: Arc<LocalEntryService>,
     remote_access: std::sync::Mutex<Option<Arc<crate::RemoteAccessService>>>,
     remote_access_reaper: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    companion_term: Arc<crate::OwnerCompanionManager>,
     host_mount: Arc<HostMountService>,
     connection: Arc<ConnectionService>,
     package: Arc<PackageService>,
@@ -299,6 +300,7 @@ impl ServiceManager {
             local_entry,
             remote_access: std::sync::Mutex::new(None),
             remote_access_reaper: std::sync::Mutex::new(None),
+            companion_term: crate::OwnerCompanionManager::new(),
             host_mount,
             connection,
             package,
@@ -336,70 +338,7 @@ impl ServiceManager {
     /// if it is not already running, posting its handle in `/srv` and mounting a
     /// local inspection view at `/mnt/remote-access`.
     pub async fn enable_remote_access(&self) -> Result<Arc<crate::RemoteAccessService>> {
-        if let Some(existing) = self.remote_access() {
-            return Ok(existing);
-        }
-        let pid = spawn_process(
-            &self.procfs,
-            Some(self.manager_pid),
-            self.system_namespace.clone(),
-            Credentials::system(),
-            crate::REMOTE_ACCESS_EXECUTABLE,
-        )
-        .await
-        .context("spawn Remote Access Service Process")?;
-        let service = crate::RemoteAccessService::new_with_runner(
-            self.procfs.clone(),
-            self.local_entry.login_namespace(),
-            self.local_entry.agent_root(),
-            crate::RemoteAccessConfig::default(),
-            self.agent_runtime.process_runner(),
-        );
-        service.set_service_pid(pid).await;
-        service.init_local_view().await;
-
-        let winning = {
-            let mut slot = self
-                .remote_access
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(existing) = slot.as_ref() {
-                (false, Arc::clone(existing))
-            } else {
-                *slot = Some(Arc::clone(&service));
-                (true, Arc::clone(&service))
-            }
-        };
-        if !winning.0 {
-            self.procfs.record_exit(pid, 0).await;
-            return Ok(winning.1);
-        }
-
-        let transport = InProcessTransport::new(service.clone());
-        self.srvfs
-            .post(
-                crate::RemoteAccessService::SRV_HANDLE,
-                transport.clone(),
-                Access::ReadWrite,
-            )
-            .await;
-        self.system_namespace.replace_mount(
-            "/mnt/remote-access",
-            transport.clone(),
-            Access::ReadWrite,
-        );
-        self.local_entry
-            .mount_service("/mnt/remote-access", transport, Access::ReadWrite);
-
-        let reaper = service.spawn_lease_reaper(Duration::from_secs(5));
-        let mut reaper_slot = self
-            .remote_access_reaper
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(previous) = reaper_slot.replace(reaper) {
-            previous.abort();
-        }
-        Ok(service)
+        self.enable_remote_access_inner().await
     }
 
     /// Return the active Remote Access Service (`/srv/remote-access`), if enabled.
@@ -408,6 +347,11 @@ impl ServiceManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// Active Owner Companion `/mnt/term` mount controller for `Personal` Root.
+    pub fn companion_term(&self) -> Arc<crate::OwnerCompanionManager> {
+        self.companion_term.clone()
     }
 
     /// Look up the bound [`LiveNamespace`] for a running Process PID, if present.
@@ -515,6 +459,11 @@ impl ServiceManager {
             None
         };
         let _ = self.fileserver_manager.stop_all().await;
+        self.companion_term
+            .revoke_active(crate::CompanionRevocationReason::ExplicitHostRevoke(
+                "shutdown".into(),
+            ))
+            .await;
         self.connection.shutdown_quota_worker().await?;
         if let Some(res) = task_res {
             res??;

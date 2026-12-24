@@ -18,12 +18,16 @@ const MAX_LEASE_TTL: Duration = Duration::from_secs(86_400);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PeerRole {
-    /// Standard remote peer (e.g., another Mac). Cannot resolve ADR-0071 human-only Yields.
+    /// Standard remote peer (e.g., another Mac). Cannot resolve ADR-0071 human-only Yields
+    /// or mount Owner Companion `/mnt/term` into `Personal` Root.
     #[default]
     Standard,
     /// Hardware-key + biometric owner mobile device (`alan-ios`).
     /// Permitted to resolve ADR-0071 human-only Yields after local biometric confirmation.
     OwnerMobile,
+    /// Owner's primary desktop companion (`Alan.app` on primary MacBook, ADR-0073 §3).
+    /// Explicitly authorized to project opt-in, human-present `/mnt/term` into `Personal` Root.
+    OwnerCompanion,
 }
 
 impl PeerRole {
@@ -32,11 +36,18 @@ impl PeerRole {
         matches!(self, Self::OwnerMobile)
     }
 
+    /// Whether this peer role is explicitly authorized to project Owner Companion `/mnt/term`
+    /// into `Personal` Root (ADR-0073 §3).
+    pub fn can_mount_owner_companion(self) -> bool {
+        matches!(self, Self::OwnerCompanion)
+    }
+
     /// Canonical snake_case role label.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Standard => "standard",
             Self::OwnerMobile => "owner_mobile",
+            Self::OwnerCompanion => "owner_companion",
         }
     }
 }
@@ -57,6 +68,12 @@ impl RemotePeerProvenance {
     /// Whether this authenticated remote peer holds Owner Human authority for ADR-0071 human-only Yields.
     pub fn is_owner_mobile(&self) -> bool {
         self.role.can_resolve_human_only_yield()
+    }
+
+    /// Whether this authenticated remote peer is authorized to project Owner Companion `/mnt/term`
+    /// into `Personal` Root (ADR-0073 §3).
+    pub fn is_owner_companion(&self) -> bool {
+        self.role.can_mount_owner_companion()
     }
 }
 

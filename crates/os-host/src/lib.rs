@@ -18,7 +18,13 @@ pub mod remote_iroh;
 pub mod reset;
 mod secret_store;
 
-pub use alan_service_manager::{CATALOG_MOUNT_PATH, WORKSTATION_GRANT_ID, WORKSTATION_MOUNT_PATH};
+pub use alan_service_manager::{
+    CATALOG_MOUNT_PATH, COMPANION_TERM_MOUNT_PATH, CompanionExportHandle, CompanionMountRequest,
+    CompanionMountStatus, CompanionRevocationReason, CompanionSelectionSnapshot,
+    CompanionTccPermissions, CompanionTermConfig, CompanionTermFs, CompanionTermStatus,
+    CompanionTier, CompanionTransportKind, DEFAULT_COMPANION_IDLE_TIMEOUT, WORKSTATION_GRANT_ID,
+    WORKSTATION_MOUNT_PATH,
+};
 pub use boot::HostBootConfig;
 pub use cow_workspaces::{
     CloneFallbackPolicy, ConflictReason, CowArenaWorkspaceAdapter, CowBranchWorkspaceAdapter,

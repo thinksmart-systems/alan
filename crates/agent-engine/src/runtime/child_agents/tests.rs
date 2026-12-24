@@ -196,6 +196,58 @@ fn child_service_selection_uses_exact_parent_mounts_and_child_policy() {
 }
 
 #[test]
+fn child_namespace_never_inherits_reverse_terminal_mount() {
+    use ProcessNamespaceAccess::{ReadOnly, ReadWrite};
+    let mut parent = parent_mounts();
+    parent.push(mount("/mnt/term", ReadWrite));
+
+    let plan = |spec: &SpawnSpec| {
+        build_child_namespace_plan(spec, &parent, None, &descriptors(), &[], "default")
+    };
+
+    // Default Sandboxed Workstream spawn strips /mnt/term even when mounted on Personal Root.
+    let default_plan = plan(&spec()).unwrap();
+    assert!(
+        !default_plan
+            .process_mounts
+            .iter()
+            .any(|m| m.path == "/mnt/term" || m.path.starts_with("/mnt/term/"))
+    );
+    assert!(
+        !default_plan
+            .effective_mounts
+            .iter()
+            .any(|m| m.path == "/mnt/term" || m.path.starts_with("/mnt/term/"))
+    );
+
+    // Explicitly requesting /mnt/term in allowed_mounts or host_mounts fails closed.
+    let mut via_allowed = spec();
+    via_allowed.runtime_overrides.allowed_mounts = vec!["/mnt/term".into()];
+    assert!(plan(&via_allowed).is_err());
+
+    let mut via_host_mount = spec();
+    via_host_mount.host_mounts.push(SpawnHostMount {
+        grant: "grant-term".to_string(),
+        target: PathBuf::from("/mnt/term/ui"),
+        access: SpawnMountAccess::ReadOnly,
+    });
+    assert!(plan(&via_host_mount).is_err());
+
+    // Even when parent mounted /mnt/term read-only (Tier 1), child still omits it.
+    let mut ro_parent = parent_mounts();
+    ro_parent.push(mount("/mnt/term", ReadOnly));
+    let ro_plan =
+        build_child_namespace_plan(&spec(), &ro_parent, None, &descriptors(), &[], "default")
+            .unwrap();
+    assert!(
+        !ro_plan
+            .process_mounts
+            .iter()
+            .any(|m| m.path == "/mnt/term" || m.path.starts_with("/mnt/term/"))
+    );
+}
+
+#[test]
 fn child_namespace_projects_only_explicit_host_mount_with_narrower_access() {
     let mut spec = spec();
     spec.launch.cwd = Some(PathBuf::from("/mnt/review"));

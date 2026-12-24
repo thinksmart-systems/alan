@@ -111,4 +111,77 @@ impl ServiceManager {
             .await
             .context("Service Manager dropped reset_session reply")?
     }
+
+    pub(super) async fn enable_remote_access_inner(
+        &self,
+    ) -> Result<std::sync::Arc<crate::RemoteAccessService>> {
+        if let Some(existing) = self.remote_access() {
+            return Ok(existing);
+        }
+        let pid = crate::process_spawn::spawn_process(
+            &self.procfs,
+            Some(self.manager_pid),
+            self.system_namespace.clone(),
+            alan_kernel::Credentials::system(),
+            crate::REMOTE_ACCESS_EXECUTABLE,
+        )
+        .await
+        .context("spawn Remote Access Service Process")?;
+        let service = crate::RemoteAccessService::new_with_runner(
+            self.procfs.clone(),
+            self.local_entry.login_namespace(),
+            self.local_entry.agent_root(),
+            crate::RemoteAccessConfig::default(),
+            self.agent_runtime.process_runner(),
+        );
+        service.set_service_pid(pid).await;
+        service.bind_owner_companion(self.root_pid.clone(), self.companion_term.clone());
+        service.init_local_view().await;
+
+        let winning = {
+            let mut slot = self
+                .remote_access
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(existing) = slot.as_ref() {
+                (false, std::sync::Arc::clone(existing))
+            } else {
+                *slot = Some(std::sync::Arc::clone(&service));
+                (true, std::sync::Arc::clone(&service))
+            }
+        };
+        if !winning.0 {
+            self.procfs.record_exit(pid, 0).await;
+            return Ok(winning.1);
+        }
+
+        let transport = InProcessTransport::new(service.clone());
+        self.srvfs
+            .post(
+                crate::RemoteAccessService::SRV_HANDLE,
+                transport.clone(),
+                alan_kernel::Access::ReadWrite,
+            )
+            .await;
+        self.system_namespace.replace_mount(
+            "/mnt/remote-access",
+            transport.clone(),
+            alan_kernel::Access::ReadWrite,
+        );
+        self.local_entry.mount_service(
+            "/mnt/remote-access",
+            transport,
+            alan_kernel::Access::ReadWrite,
+        );
+
+        let reaper = service.spawn_lease_reaper(std::time::Duration::from_secs(5));
+        let mut reaper_slot = self
+            .remote_access_reaper
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(previous) = reaper_slot.replace(reaper) {
+            previous.abort();
+        }
+        Ok(service)
+    }
 }

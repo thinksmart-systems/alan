@@ -119,6 +119,11 @@ impl DesktopFs {
         self.yields_tx.subscribe()
     }
 
+    /// Refresh and report whether OS secure input (password field / Touch ID) is currently active.
+    pub async fn check_secure_input_active(&self) -> Result<bool, ErrorCode> {
+        self.refresh_secure_input().await
+    }
+
     /// Host-only control: add an application ID or bundle ID to the explicit per-app allowlist.
     pub async fn allow_app(&self, app_id: &str) -> Result<String, ErrorCode> {
         let mut state = self.state.lock().await;
