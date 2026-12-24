@@ -895,3 +895,91 @@ fn tier2_allowlist_edits_during_activation_reconcile_or_revoke_when_empty() {
         );
     });
 }
+
+#[test]
+fn companion_overlay_fails_closed_before_ready_and_acks_after_tier2_ready() {
+    use super::bridge::{BridgeOverlayWire, CompanionInbound};
+
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        install_agent_bridge(store);
+        (view(), store)
+    });
+
+    harness.with_agent(move |_| {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        store.companion_runtime.with(|rt| {
+            rt.active_generation = 7;
+            rt.pending_transport = Some(remote_transport());
+            rt.inbound_tx = Some(tx);
+            rt.test_sent_commands.clear();
+        });
+        store.companion.update(|c| {
+            c.tcc = CompanionTccStatus::macos(true, true);
+            c.activating = true;
+            c.tier = CompanionTier::Off;
+            let _ = c.add_custom_app("com.apple.TextEdit");
+        });
+
+        let mk_overlay = |generation: u64| CompanionInbound::BridgeEvent {
+            generation: 7,
+            event: CompanionBridgeEvent::CompanionOverlay {
+                request_id: Some(7),
+                overlay: BridgeOverlayWire {
+                    enabled: true,
+                    visible: true,
+                    click_through: true,
+                    suspended_for_secure_input: false,
+                    active_app_id: Some("com.apple.TextEdit".into()),
+                    active_action: Some("click".into()),
+                    cursor_target: None,
+                    generation,
+                },
+            },
+        };
+
+        // 1. Overlay event before CompanionReady MUST reply `displayed: false` fail-closed.
+        store.handle_companion_inbound(mk_overlay(1));
+        let sent_before = store
+            .companion_runtime
+            .with(|rt| std::mem::take(&mut rt.test_sent_commands));
+        assert!(sent_before.iter().any(|cmd| matches!(
+            cmd,
+            CompanionBridgeCommand::CompanionOverlayAck {
+                request_id: Some(7),
+                generation: 1,
+                displayed: false,
+                ..
+            }
+        )));
+
+        // 2. Once Tier 2 is ready, visible overlay sync confirms `displayed: true`.
+        store.handle_companion_inbound(CompanionInbound::BridgeEvent {
+            generation: 7,
+            event: CompanionBridgeEvent::CompanionReady {
+                request_id: Some(7),
+                session_id: "companion-7".into(),
+                tier: "tier2_interactive".into(),
+                transport: "iroh_quic".into(),
+                lease_expires_at: "2026-12-24T16:15:00Z".into(),
+                idle_timeout_secs: 900,
+                allowlisted_apps: vec!["com.apple.TextEdit".into()],
+            },
+        });
+        store.handle_companion_inbound(mk_overlay(2));
+        let ack_msg = rx.try_recv().expect("OverlayAckReady queued");
+        store.handle_companion_inbound(ack_msg);
+        let sent_after = store
+            .companion_runtime
+            .with(|rt| std::mem::take(&mut rt.test_sent_commands));
+        assert!(sent_after.iter().any(|cmd| matches!(
+            cmd,
+            CompanionBridgeCommand::CompanionOverlayAck {
+                request_id: Some(7),
+                generation: 2,
+                displayed: true,
+                ..
+            }
+        )));
+    });
+}

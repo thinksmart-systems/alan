@@ -33,8 +33,9 @@ use nsh_platform_macos::objc2_foundation::{
 
 use super::super::CompanionTccStatus;
 use super::{
-    OverlayRenderSpec, PlatformAppSummary, ScreenFrame, SelectionPayload, SystemRevocationEvent,
-    TccPaneKind, cg_point_to_overlay_view_point, select_overlay_screen_index,
+    OverlayAckCallback, OverlayRenderSpec, PlatformAppSummary, ScreenFrame, SelectionPayload,
+    SystemRevocationEvent, TccPaneKind, cg_point_to_overlay_view_point,
+    select_overlay_screen_index,
 };
 
 /// `kCGEventSourceStateHIDSystemState`: counts ONLY authentic hardware HID keyboard/mouse events,
@@ -564,11 +565,18 @@ impl MacOsPresenceOverlay {
         });
     }
 
-    pub(super) fn sync(&mut self, spec: &OverlayRenderSpec) {
+    pub(super) fn sync_with_ack(
+        &mut self,
+        spec: &OverlayRenderSpec,
+        on_ack: Option<OverlayAckCallback>,
+    ) {
         let slot = Arc::clone(&self.slot);
         let spec = spec.clone();
         run_on_main_thread(move |mtm| {
             let Ok(mut guard) = slot.lock() else {
+                if let Some(cb) = on_ack {
+                    cb(false, None);
+                }
                 return;
             };
             if !spec.visible || spec.suspended_for_secure_input {
@@ -576,11 +584,17 @@ impl MacOsPresenceOverlay {
                     window.orderOut(None);
                 }
                 guard.report_window_id(None);
+                if let Some(cb) = on_ack {
+                    cb(false, None);
+                }
                 return;
             }
             let Some((frame, primary_screen_height, target_screen)) =
                 resolve_target_screen(mtm, spec.cursor_target)
             else {
+                if let Some(cb) = on_ack {
+                    cb(false, None);
+                }
                 return;
             };
             if guard.window.is_none() {
@@ -625,6 +639,7 @@ impl MacOsPresenceOverlay {
                 guard.view = Some(overlay_view);
             }
             let mut active_wid = None;
+            let mut displayed = false;
             if let Some(window) = guard.window.as_ref() {
                 window.setFrame_display(frame, false);
                 window.setIgnoresMouseEvents(true);
@@ -636,8 +651,13 @@ impl MacOsPresenceOverlay {
                 active_wid = u64::try_from(window.windowNumber())
                     .ok()
                     .filter(|&id| id > 0);
+                displayed = active_wid.is_some() && window.isVisible();
             }
-            guard.report_window_id(active_wid);
+            let confirmed_wid = if displayed { active_wid } else { None };
+            guard.report_window_id(confirmed_wid);
+            if let Some(cb) = on_ack {
+                cb(displayed, confirmed_wid);
+            }
         });
     }
 

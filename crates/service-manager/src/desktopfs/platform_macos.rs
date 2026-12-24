@@ -316,10 +316,18 @@ function run(argv) {
 }
 "#;
 
+/// Async future returned by [`OverlaySyncSink`] once the native overlay host has confirmed
+/// (or rejected) rendering the requested [`OverlayState`].
+pub type OverlaySyncFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), DesktopBackendError>> + Send>>;
+
 /// Callback invoked whenever `DesktopFs` updates click-through visible presence overlay state
 /// on macOS (for example, connected to `Alan.app`'s native click-through overlay host).
-pub type OverlaySyncSink =
-    Arc<dyn Fn(&OverlayState) -> Result<(), DesktopBackendError> + Send + Sync>;
+///
+/// When `state.visible` is true, the sink MUST confirm that the native click-through overlay
+/// window is actually displayed on screen before returning `Ok(())`, failing closed with
+/// [`ErrorCode::NoAccess`] otherwise.
+pub type OverlaySyncSink = Arc<dyn Fn(&OverlayState) -> OverlaySyncFuture + Send + Sync>;
 
 /// Isolated macOS desktop platform adapter (Accessibility + `screencapture` + Secure Input).
 #[derive(Clone)]
@@ -763,7 +771,7 @@ impl DesktopPlatform for MacOsDesktopPlatform {
 
     async fn sync_overlay(&self, state: &OverlayState) -> Result<(), DesktopBackendError> {
         if let Some(sink) = &self.overlay_sink {
-            return sink(state);
+            return sink(state).await;
         }
         if state.visible {
             return Err(DesktopBackendError::new(
@@ -937,8 +945,12 @@ mod tests {
         let seen = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
         let seen_clone = Arc::clone(&seen);
         let connected = MacOsDesktopPlatform::with_overlay_sink(Arc::new(move |state| {
-            seen_clone.lock().unwrap().push(state.visible);
-            Ok(())
+            let visible = state.visible;
+            let seen_clone = Arc::clone(&seen_clone);
+            Box::pin(async move {
+                seen_clone.lock().unwrap().push(visible);
+                Ok(())
+            })
         }));
         connected
             .sync_overlay(&visible)

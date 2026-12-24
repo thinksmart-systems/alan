@@ -18,14 +18,22 @@ use alan_service_manager::companion_term::{
     CompanionTransportKind,
 };
 use alan_service_manager::desktopfs::{
-    DesktopPlatform, NshAgentBridge, OverlayState, TrustedOverlayWindow, UnixNshAgentBridge,
-    default_platform,
+    DesktopPlatform, NshAgentBridge, TrustedOverlayWindow, UnixNshAgentBridge, default_platform,
 };
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+
+#[path = "companion_bridge_wire.rs"]
+mod wire;
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use wire::OVERLAY_ACK_TIMEOUT;
+pub(crate) use wire::{
+    CompanionBridgeCommand, CompanionBridgeEvent, OverlayConfirmationGate,
+    next_sliding_expiry_rfc3339, parse_revocation_reason, spawn_stdin_lines, write_bridge_event,
+};
 
 const STREAM_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const HOST_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -37,117 +45,15 @@ pub(crate) type SharedTrustedOverlay = Arc<std::sync::Mutex<Option<TrustedOverla
 /// Factory returning `(DesktopPlatform, NshAgentBridge)` for one companion activation.
 pub(crate) type PlatformFactory = Arc<
     dyn Fn(
+            Option<u64>,
             bool,
             SharedTrustedOverlay,
+            OverlayConfirmationGate,
             mpsc::UnboundedSender<CompanionBridgeEvent>,
         ) -> (Arc<dyn DesktopPlatform>, Arc<dyn NshAgentBridge>)
         + Send
         + Sync,
 >;
-
-/// Inbound JSONL control command received on stdin from `Alan.app`.
-#[allow(
-    clippy::enum_variant_names,
-    reason = "serde snake_case wire tags share the companion_ prefix on the shared remote proxy JSONL stream"
-)]
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub(crate) enum CompanionBridgeCommand {
-    CompanionActivate {
-        #[serde(default)]
-        request_id: Option<u64>,
-        tier: String,
-        #[serde(default)]
-        idle_timeout_secs: Option<u64>,
-        #[serde(default)]
-        idle_timeout_ms: Option<u64>,
-        #[serde(default)]
-        allow_apps: Vec<String>,
-        #[serde(default)]
-        device_label: Option<String>,
-        #[serde(default)]
-        tcc: CompanionTccPermissions,
-        #[serde(default)]
-        overlay_connected: bool,
-        #[serde(default)]
-        overlay_owner_pid: Option<u32>,
-        #[serde(default)]
-        selection: Option<CompanionSelectionSnapshot>,
-    },
-    CompanionSetOverlayWindow {
-        #[serde(default)]
-        owner_pid: Option<u32>,
-        #[serde(default)]
-        window_id: Option<u64>,
-    },
-    CompanionTouchActivity,
-    CompanionAllowApp {
-        app_id: String,
-    },
-    CompanionDisallowApp {
-        app_id: String,
-    },
-    CompanionSetSelection {
-        #[serde(default)]
-        clipboard_text: Option<String>,
-        #[serde(default)]
-        active_selection: Option<String>,
-        #[serde(default)]
-        source_app: Option<String>,
-        #[serde(default)]
-        source_window_title: Option<String>,
-    },
-    CompanionRevoke {
-        #[serde(default)]
-        reason: Option<String>,
-    },
-}
-
-/// Outbound JSONL lifecycle/overlay event emitted on stdout to `Alan.app`.
-#[allow(
-    clippy::enum_variant_names,
-    reason = "serde snake_case wire tags share the companion_ prefix on the shared remote proxy JSONL stream"
-)]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub(crate) enum CompanionBridgeEvent {
-    CompanionReady {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        request_id: Option<u64>,
-        session_id: String,
-        tier: CompanionTier,
-        transport: CompanionTransportKind,
-        lease_expires_at: String,
-        idle_timeout_secs: u64,
-        allowlisted_apps: Vec<String>,
-    },
-    CompanionRefreshed {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        request_id: Option<u64>,
-        session_id: String,
-        lease_expires_at: String,
-    },
-    CompanionAllowlist {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        request_id: Option<u64>,
-        allowlisted_apps: Vec<String>,
-    },
-    CompanionOverlay {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        request_id: Option<u64>,
-        overlay: OverlayState,
-    },
-    CompanionRevoked {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        request_id: Option<u64>,
-        reason: String,
-    },
-    CompanionError {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        request_id: Option<u64>,
-        reason: String,
-    },
-}
 
 /// Transport target behind a [`CompanionBridgeSession`].
 #[derive(Clone)]
@@ -196,7 +102,8 @@ struct ActiveExport {
     handle: CompanionExportHandle,
     allowlisted_apps: Vec<String>,
     trusted_overlay: SharedTrustedOverlay,
-    overlay_task: JoinHandle<()>,
+    overlay_gate: OverlayConfirmationGate,
+    overlay_task: Option<JoinHandle<()>>,
     revoked_task: JoinHandle<()>,
     refresh_task: Option<JoinHandle<()>>,
     revoked_rx: oneshot::Receiver<CompanionRevocationReason>,
@@ -204,7 +111,9 @@ struct ActiveExport {
 
 impl ActiveExport {
     fn abort_aux_tasks(&self) {
-        self.overlay_task.abort();
+        if let Some(overlay_task) = self.overlay_task.as_ref() {
+            overlay_task.abort();
+        }
         self.revoked_task.abort();
         if let Some(refresh_task) = self.refresh_task.as_ref() {
             refresh_task.abort();
@@ -217,6 +126,7 @@ struct CompletedActivation {
     handle: CompanionExportHandle,
     allowlisted_apps: Vec<String>,
     trusted_overlay: SharedTrustedOverlay,
+    overlay_gate: OverlayConfirmationGate,
     idle_timeout: Duration,
 }
 
@@ -224,7 +134,34 @@ struct PendingActivation {
     seq: u64,
     request_id: Option<u64>,
     had_previous: bool,
+    term_fs: Arc<CompanionTermFs>,
+    trusted_overlay: SharedTrustedOverlay,
+    overlay_gate: OverlayConfirmationGate,
     task: JoinHandle<()>,
+}
+
+async fn teardown_export_handle(
+    handle: CompanionExportHandle,
+    trusted_overlay: &SharedTrustedOverlay,
+    reason: CompanionRevocationReason,
+) {
+    *trusted_overlay
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    handle
+        .term_fs()
+        .desktop()
+        .set_trusted_overlay_window(None)
+        .await;
+    match reason {
+        CompanionRevocationReason::ClientToggleOff => handle.toggle_off().await,
+        CompanionRevocationReason::ScreenLocked => handle.on_screen_lock().await,
+        CompanionRevocationReason::Takeover => handle.on_takeover().await,
+        other => {
+            handle.term_fs().revoke(other).await;
+            handle.close().await;
+        }
+    }
 }
 
 /// Live state machine managing at most one active `/mnt/term` export per bridge process.
@@ -278,10 +215,42 @@ impl CompanionBridgeSession {
             handle,
             allowlisted_apps: Vec::new(),
             trusted_overlay: Arc::new(std::sync::Mutex::new(None)),
-            overlay_task: tokio::spawn(async {}),
+            overlay_gate: OverlayConfirmationGate::new(),
+            overlay_task: None,
             revoked_task: tokio::spawn(async {}),
             refresh_task: None,
             revoked_rx,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enqueue_completed_pending_for_test(
+        &mut self,
+        handle: CompanionExportHandle,
+        request_id: Option<u64>,
+    ) {
+        self.next_activation_seq = self.next_activation_seq.saturating_add(1);
+        let seq = self.next_activation_seq;
+        let term_fs = Arc::clone(handle.term_fs());
+        let trusted_overlay: SharedTrustedOverlay = Arc::new(std::sync::Mutex::new(None));
+        let overlay_gate = OverlayConfirmationGate::new();
+        let completed = CompletedActivation {
+            request_id,
+            handle,
+            allowlisted_apps: Vec::new(),
+            trusted_overlay: Arc::clone(&trusted_overlay),
+            overlay_gate: overlay_gate.clone(),
+            idle_timeout: Duration::from_secs(60),
+        };
+        let _ = self.activation_tx.send((seq, Ok(completed)));
+        self.pending_activation = Some(PendingActivation {
+            seq,
+            request_id,
+            had_previous: false,
+            term_fs,
+            trusted_overlay,
+            overlay_gate,
+            task: tokio::spawn(async {}),
         });
     }
 
@@ -333,25 +302,74 @@ impl CompanionBridgeSession {
                 owner_pid,
                 window_id,
             } => {
-                if let Some(active) = self.active.as_ref() {
-                    let next = if owner_pid.is_some() || window_id.is_some() {
-                        Some(TrustedOverlayWindow {
-                            owner_pid,
-                            window_id,
-                        })
-                    } else {
-                        None
-                    };
-                    *active
-                        .trusted_overlay
+                let next =
+                    (owner_pid.is_some() || window_id.is_some()).then_some(TrustedOverlayWindow {
+                        owner_pid,
+                        window_id,
+                    });
+                let target = self
+                    .active
+                    .as_ref()
+                    .map(|a| {
+                        (
+                            Arc::clone(&a.trusted_overlay),
+                            Arc::clone(a.handle.term_fs()),
+                        )
+                    })
+                    .or_else(|| {
+                        self.pending_activation
+                            .as_ref()
+                            .map(|p| (Arc::clone(&p.trusted_overlay), Arc::clone(&p.term_fs)))
+                    });
+                if let Some((trusted_overlay, term_fs)) = target {
+                    *trusted_overlay
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner()) = next.clone();
-                    active
-                        .handle
-                        .term_fs()
-                        .desktop()
-                        .set_trusted_overlay_window(next)
-                        .await;
+                    term_fs.desktop().set_trusted_overlay_window(next).await;
+                }
+            }
+            CompanionBridgeCommand::CompanionOverlayAck {
+                request_id,
+                generation,
+                displayed,
+                owner_pid,
+                window_id,
+            } => {
+                let target = self
+                    .active
+                    .as_ref()
+                    .filter(|a| request_id.is_none_or(|rid| a.request_id == Some(rid)))
+                    .map(|a| {
+                        (
+                            a.overlay_gate.clone(),
+                            Arc::clone(&a.trusted_overlay),
+                            Arc::clone(a.handle.term_fs()),
+                        )
+                    })
+                    .or_else(|| {
+                        self.pending_activation
+                            .as_ref()
+                            .filter(|p| request_id.is_none_or(|rid| p.request_id == Some(rid)))
+                            .map(|p| {
+                                (
+                                    p.overlay_gate.clone(),
+                                    Arc::clone(&p.trusted_overlay),
+                                    Arc::clone(&p.term_fs),
+                                )
+                            })
+                    });
+                if let Some((overlay_gate, trusted_overlay, term_fs)) = target {
+                    if displayed && (owner_pid.is_some() || window_id.is_some()) {
+                        let next = Some(TrustedOverlayWindow {
+                            owner_pid,
+                            window_id,
+                        });
+                        *trusted_overlay
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = next.clone();
+                        term_fs.desktop().set_trusted_overlay_window(next).await;
+                    }
+                    overlay_gate.resolve(generation, displayed);
                 }
             }
             CompanionBridgeCommand::CompanionTouchActivity => {
@@ -484,6 +502,32 @@ impl CompanionBridgeSession {
         }
     }
 
+    async fn cancel_and_drain_pending_activation(
+        &mut self,
+        reason: CompanionRevocationReason,
+    ) -> Option<Option<u64>> {
+        let cancelled_request_id = if let Some(pending) = self.pending_activation.take() {
+            pending.overlay_gate.cancel_all();
+            pending.task.abort();
+            let _ = pending.task.await;
+            Some(pending.request_id)
+        } else {
+            None
+        };
+        while let Ok((_seq, outcome)) = self.activation_rx.try_recv() {
+            if let Ok(completed) = outcome {
+                completed.overlay_gate.cancel_all();
+                teardown_export_handle(
+                    completed.handle,
+                    &completed.trusted_overlay,
+                    reason.clone(),
+                )
+                .await;
+            }
+        }
+        cancelled_request_id
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "wire fields unpacked directly from CompanionBridgeCommand::CompanionActivate"
@@ -536,9 +580,12 @@ impl CompanionBridgeSession {
             });
         let trusted_overlay: SharedTrustedOverlay =
             Arc::new(std::sync::Mutex::new(initial_trusted_overlay.clone()));
+        let overlay_gate = OverlayConfirmationGate::new();
         let (platform, nsh_bridge) = (self.platform_factory)(
+            request_id,
             overlay_connected,
             Arc::clone(&trusted_overlay),
+            overlay_gate.clone(),
             self.event_tx.clone(),
         );
         let term_fs = match CompanionTermFs::from_platform(
@@ -570,24 +617,21 @@ impl CompanionBridgeSession {
                 .await;
         }
 
-        // Cancel any in-flight activation and tear down any previous export cleanly before
+        // Cancel & drain any in-flight activation and tear down any previous export cleanly before
         // starting the replacement export asynchronously so `listener.accept()`, revocation,
         // and shutdown remain responsive while awaiting host acknowledgement.
-        if let Some(prev_pending) = self.pending_activation.take() {
-            prev_pending.task.abort();
-        }
+        let _ = self
+            .cancel_and_drain_pending_activation(CompanionRevocationReason::ClientToggleOff)
+            .await;
         let had_previous = if let Some(prev) = self.active.take() {
+            prev.overlay_gate.cancel_all();
             prev.abort_aux_tasks();
-            *prev
-                .trusted_overlay
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-            prev.handle
-                .term_fs()
-                .desktop()
-                .set_trusted_overlay_window(None)
-                .await;
-            prev.handle.toggle_off().await;
+            teardown_export_handle(
+                prev.handle,
+                &prev.trusted_overlay,
+                CompanionRevocationReason::ClientToggleOff,
+            )
+            .await;
             true
         } else {
             false
@@ -602,10 +646,13 @@ impl CompanionBridgeSession {
         let seq = self.next_activation_seq;
         let target = self.target.clone();
         let activation_tx = self.activation_tx.clone();
+        let export_fs = Arc::clone(&term_fs);
+        let export_trusted_overlay = Arc::clone(&trusted_overlay);
+        let export_overlay_gate = overlay_gate.clone();
         let task = tokio::spawn(async move {
             let exported = tokio::time::timeout(
                 ACTIVATION_EXPORT_TIMEOUT,
-                target.export(Arc::clone(&term_fs), device_label),
+                target.export(export_fs, device_label),
             )
             .await;
             let outcome = match exported {
@@ -613,7 +660,8 @@ impl CompanionBridgeSession {
                     request_id,
                     handle,
                     allowlisted_apps: effective_apps,
-                    trusted_overlay,
+                    trusted_overlay: export_trusted_overlay,
+                    overlay_gate: export_overlay_gate,
                     idle_timeout,
                 }),
                 Ok(Err(err)) => Err(format!("{err:#}")),
@@ -628,6 +676,9 @@ impl CompanionBridgeSession {
             seq,
             request_id,
             had_previous,
+            term_fs,
+            trusted_overlay,
+            overlay_gate,
             task,
         });
     }
@@ -643,35 +694,51 @@ impl CompanionBridgeSession {
             .is_some_and(|pending| pending.seq == seq);
         if !is_current {
             if let Ok(completed) = outcome {
-                completed.handle.toggle_off().await;
+                completed.overlay_gate.cancel_all();
+                teardown_export_handle(
+                    completed.handle,
+                    &completed.trusted_overlay,
+                    CompanionRevocationReason::ClientToggleOff,
+                )
+                .await;
             }
             return;
         }
         let Some(pending) = self.pending_activation.take() else {
             if let Ok(completed) = outcome {
-                completed.handle.toggle_off().await;
+                completed.overlay_gate.cancel_all();
+                teardown_export_handle(
+                    completed.handle,
+                    &completed.trusted_overlay,
+                    CompanionRevocationReason::ClientToggleOff,
+                )
+                .await;
             }
             return;
         };
         match outcome {
             Ok(completed) => {
                 let request_id = completed.request_id;
-                let mut overlay_rx = completed.handle.term_fs().desktop().subscribe_overlay();
-                let overlay_tx = self.event_tx.clone();
-                let overlay_task = tokio::spawn(async move {
-                    while overlay_rx.changed().await.is_ok() {
-                        let overlay = overlay_rx.borrow().clone();
-                        if overlay_tx
-                            .send(CompanionBridgeEvent::CompanionOverlay {
-                                request_id,
-                                overlay,
-                            })
-                            .is_err()
-                        {
-                            break;
+                let overlay_task = if completed.overlay_gate.is_sink_attached() {
+                    None
+                } else {
+                    let mut overlay_rx = completed.handle.term_fs().desktop().subscribe_overlay();
+                    let overlay_tx = self.event_tx.clone();
+                    Some(tokio::spawn(async move {
+                        while overlay_rx.changed().await.is_ok() {
+                            let overlay = overlay_rx.borrow().clone();
+                            if overlay_tx
+                                .send(CompanionBridgeEvent::CompanionOverlay {
+                                    request_id,
+                                    overlay,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
-                    }
-                });
+                    }))
+                };
 
                 let (revoked_tx, revoked_rx) = oneshot::channel();
                 let watch_fs = Arc::clone(completed.handle.term_fs());
@@ -695,6 +762,7 @@ impl CompanionBridgeSession {
                     handle: completed.handle,
                     allowlisted_apps: completed.allowlisted_apps,
                     trusted_overlay: completed.trusted_overlay,
+                    overlay_gate: completed.overlay_gate,
                     overlay_task,
                     revoked_task,
                     refresh_task: None,
@@ -702,6 +770,7 @@ impl CompanionBridgeSession {
                 });
             }
             Err(reason) => {
+                pending.overlay_gate.cancel_all();
                 let _ = self.event_tx.send(CompanionBridgeEvent::CompanionError {
                     request_id: pending.request_id,
                     reason,
@@ -742,40 +811,22 @@ impl CompanionBridgeSession {
     }
 
     pub(crate) async fn revoke_current(&mut self, reason: CompanionRevocationReason) {
-        let cancelled_pending = self.pending_activation.take().map(|pending| {
-            pending.task.abort();
-            pending.request_id
-        });
+        let reason_str = reason.to_string();
+        let cancelled_pending = self
+            .cancel_and_drain_pending_activation(reason.clone())
+            .await;
         let Some(active) = self.active.take() else {
             if let Some(request_id) = cancelled_pending {
                 let _ = self.event_tx.send(CompanionBridgeEvent::CompanionRevoked {
                     request_id,
-                    reason: reason.to_string(),
+                    reason: reason_str,
                 });
             }
             return;
         };
+        active.overlay_gate.cancel_all();
         active.abort_aux_tasks();
-        *active
-            .trusted_overlay
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        active
-            .handle
-            .term_fs()
-            .desktop()
-            .set_trusted_overlay_window(None)
-            .await;
-        let reason_str = reason.to_string();
-        match reason {
-            CompanionRevocationReason::ClientToggleOff => active.handle.toggle_off().await,
-            CompanionRevocationReason::ScreenLocked => active.handle.on_screen_lock().await,
-            CompanionRevocationReason::Takeover => active.handle.on_takeover().await,
-            other => {
-                active.handle.term_fs().revoke(other).await;
-                active.handle.close().await;
-            }
-        }
+        teardown_export_handle(active.handle, &active.trusted_overlay, reason).await;
         let _ = self.event_tx.send(CompanionBridgeEvent::CompanionRevoked {
             request_id: active.request_id,
             reason: reason_str,
@@ -784,134 +835,76 @@ impl CompanionBridgeSession {
 
     /// Unconditionally revoke and tear down any pending or active export during process exit.
     pub(crate) async fn shutdown(&mut self) {
-        if let Some(pending) = self.pending_activation.take() {
-            pending.task.abort();
-            let _ = pending.task.await;
-        }
-        while let Ok((_seq, outcome)) = self.activation_rx.try_recv() {
-            if let Ok(completed) = outcome {
-                completed.handle.toggle_off().await;
-            }
-        }
+        let _ = self
+            .cancel_and_drain_pending_activation(CompanionRevocationReason::ClientToggleOff)
+            .await;
         if let Some(active) = self.active.take() {
+            active.overlay_gate.cancel_all();
             active.abort_aux_tasks();
-            *active
-                .trusted_overlay
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-            active
-                .handle
-                .term_fs()
-                .desktop()
-                .set_trusted_overlay_window(None)
-                .await;
-            active.handle.toggle_off().await;
+            teardown_export_handle(
+                active.handle,
+                &active.trusted_overlay,
+                CompanionRevocationReason::ClientToggleOff,
+            )
+            .await;
         }
-    }
-}
-
-fn next_sliding_expiry_rfc3339(term_fs: &CompanionTermFs) -> String {
-    let deadline =
-        chrono::Utc::now() + chrono::Duration::from_std(term_fs.idle_timeout()).unwrap_or_default();
-    deadline.to_rfc3339()
-}
-
-fn parse_revocation_reason(raw: Option<&str>) -> CompanionRevocationReason {
-    match raw.map(str::trim).unwrap_or("client_toggle_off") {
-        "screen_locked" | "screen_lock" => CompanionRevocationReason::ScreenLocked,
-        "idle_timeout" => CompanionRevocationReason::IdleTimeout,
-        "takeover" => CompanionRevocationReason::Takeover,
-        "transport_disconnected" => CompanionRevocationReason::TransportDisconnected,
-        "client_toggle_off" | "" => CompanionRevocationReason::ClientToggleOff,
-        other => CompanionRevocationReason::ExplicitHostRevoke(other.to_string()),
     }
 }
 
 pub(crate) fn platform_factory_with_discovery_dirs(
     explicit_discovery_dirs: Vec<PathBuf>,
 ) -> PlatformFactory {
-    Arc::new(move |overlay_connected, trusted_overlay, event_tx| {
-        #[cfg(target_os = "macos")]
-        let platform: Arc<dyn DesktopPlatform> = if overlay_connected {
-            let sink: alan_service_manager::desktopfs::platform_macos::OverlaySyncSink =
-                Arc::new(move |state: &OverlayState| {
-                    event_tx
-                        .send(CompanionBridgeEvent::CompanionOverlay {
-                            request_id: None,
-                            overlay: state.clone(),
+    Arc::new(
+        move |request_id, overlay_connected, trusted_overlay, overlay_gate, event_tx| {
+            #[cfg(target_os = "macos")]
+            let platform: Arc<dyn DesktopPlatform> = if overlay_connected {
+                overlay_gate.mark_sink_attached();
+                let sink: alan_service_manager::desktopfs::platform_macos::OverlaySyncSink =
+                    Arc::new(move |state| {
+                        let overlay = state.clone();
+                        let gate = overlay_gate.clone();
+                        let tx = event_tx.clone();
+                        Box::pin(async move {
+                            gate.sync_and_confirm(request_id, overlay, &tx, OVERLAY_ACK_TIMEOUT)
+                                .await
                         })
-                        .map_err(|_| {
-                            alan_service_manager::desktopfs::DesktopBackendError::new(
-                                alan_ap::ErrorCode::NoAccess,
-                                "presence overlay host disconnected",
-                            )
-                        })
-                });
-            Arc::new(
-                alan_service_manager::desktopfs::platform_macos::MacOsDesktopPlatform::with_overlay_host(
-                    sink,
+                    });
+                Arc::new(
+                    alan_service_manager::desktopfs::platform_macos::MacOsDesktopPlatform::with_overlay_host(
+                        sink,
+                        trusted_overlay,
+                    ),
+                )
+            } else {
+                let _ = (request_id, trusted_overlay, overlay_gate, event_tx);
+                default_platform()
+            };
+            #[cfg(not(target_os = "macos"))]
+            let platform: Arc<dyn DesktopPlatform> = {
+                let _ = (
+                    request_id,
+                    overlay_connected,
                     trusted_overlay,
-                ),
-            )
-        } else {
-            let _ = trusted_overlay;
-            default_platform()
-        };
-        #[cfg(not(target_os = "macos"))]
-        let platform: Arc<dyn DesktopPlatform> = {
-            let _ = (overlay_connected, trusted_overlay, event_tx);
-            default_platform()
-        };
-        let env_dirs =
-            std::env::var_os(super::fileserver_desktop::ENV_DESKTOPFS_NSH_DISCOVERY_DIRS);
-        let discovery_dirs = super::fileserver_desktop::parse_discovery_dirs(
-            &explicit_discovery_dirs,
-            env_dirs.as_deref(),
-        );
-        let nsh_bridge: Arc<dyn NshAgentBridge> = Arc::new(UnixNshAgentBridge::new(discovery_dirs));
-        (platform, nsh_bridge)
-    })
+                    overlay_gate,
+                    event_tx,
+                );
+                default_platform()
+            };
+            let env_dirs =
+                std::env::var_os(super::fileserver_desktop::ENV_DESKTOPFS_NSH_DISCOVERY_DIRS);
+            let discovery_dirs = super::fileserver_desktop::parse_discovery_dirs(
+                &explicit_discovery_dirs,
+                env_dirs.as_deref(),
+            );
+            let nsh_bridge: Arc<dyn NshAgentBridge> =
+                Arc::new(UnixNshAgentBridge::new(discovery_dirs));
+            (platform, nsh_bridge)
+        },
+    )
 }
 
 pub(crate) fn default_platform_factory() -> PlatformFactory {
     platform_factory_with_discovery_dirs(Vec::new())
-}
-
-/// Write one serialized [`CompanionBridgeEvent`] JSON line to `out` and flush.
-pub(crate) async fn write_bridge_event<W: AsyncWrite + Unpin>(
-    out: &mut W,
-    event: &CompanionBridgeEvent,
-) -> Result<()> {
-    let mut line = serde_json::to_string(event).context("serialize companion bridge event")?;
-    line.push('\n');
-    out.write_all(line.as_bytes())
-        .await
-        .context("write companion bridge event")?;
-    out.flush().await.context("flush companion bridge event")?;
-    Ok(())
-}
-
-/// Spawn a blocking stdin reader task yielding newline-delimited command strings until EOF.
-pub(crate) fn spawn_stdin_lines() -> mpsc::UnboundedReceiver<String> {
-    let (tx, rx) = mpsc::unbounded_channel();
-    std::thread::spawn(move || {
-        use std::io::BufRead;
-        let stdin = std::io::stdin();
-        let mut lock = stdin.lock();
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match lock.read_line(&mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    if tx.send(line.clone()).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-    rx
 }
 
 /// Run the local Unix socket Owner Companion bridge (`alan remote companion-bridge`).

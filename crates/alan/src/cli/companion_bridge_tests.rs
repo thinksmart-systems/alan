@@ -53,8 +53,11 @@ fn seeded_platform_factory() -> (Arc<MemoryDesktopPlatform>, PlatformFactory) {
     });
     let nsh = Arc::new(MemoryNshAgentBridge::new());
     let p_clone = Arc::clone(&platform);
-    let factory: PlatformFactory =
-        Arc::new(move |_overlay_connected, _trusted_overlay, _tx| (p_clone.clone(), nsh.clone()));
+    let factory: PlatformFactory = Arc::new(
+        move |_req_id, _overlay_connected, _trusted_overlay, _gate, _tx| {
+            (p_clone.clone(), nsh.clone())
+        },
+    );
     (platform, factory)
 }
 
@@ -537,8 +540,13 @@ async fn companion_bridge_discovers_nsh_agent_manifest_and_routes_mnt_term_ui_sn
     // Verify `platform_factory_with_discovery_dirs` wires `UnixNshAgentBridge` with discovery dirs.
     let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
     let factory_default = super::platform_factory_with_discovery_dirs(vec![nsh_dir.path().into()]);
-    let (_default_platform, default_bridge) =
-        factory_default(false, Arc::new(std::sync::Mutex::new(None)), ev_tx);
+    let (_default_platform, default_bridge) = factory_default(
+        Some(1),
+        false,
+        Arc::new(std::sync::Mutex::new(None)),
+        super::OverlayConfirmationGate::new(),
+        ev_tx,
+    );
     let discovered = default_bridge.discover_all().await;
     assert_eq!(discovered.len(), 1);
     assert_eq!(discovered[0].app_id, "systems.thinksmart.cadio");
@@ -583,12 +591,13 @@ async fn companion_bridge_discovers_nsh_agent_manifest_and_routes_mnt_term_ui_sn
     let discovery_dirs =
         crate::cli::fileserver_desktop::parse_discovery_dirs(&[nsh_dir.path().to_path_buf()], None);
     let p_clone = Arc::clone(&platform);
-    let bridge_factory: PlatformFactory = Arc::new(move |_overlay, _trusted_overlay, _tx| {
-        (
-            p_clone.clone(),
-            Arc::new(UnixNshAgentBridge::new(discovery_dirs.clone())),
-        )
-    });
+    let bridge_factory: PlatformFactory =
+        Arc::new(move |_req_id, _overlay, _trusted_overlay, _gate, _tx| {
+            (
+                p_clone.clone(),
+                Arc::new(UnixNshAgentBridge::new(discovery_dirs.clone())),
+            )
+        });
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (mut writer, reader) = tokio::io::duplex(16 * 1024);
@@ -892,4 +901,77 @@ async fn stalled_activation_does_not_block_loop_or_immediate_takeover_revoke() {
         .unwrap()
         .unwrap();
     stalled_server.abort();
+}
+
+#[tokio::test]
+async fn revoke_during_queued_completed_activation_tears_down_export_before_acknowledging() {
+    use alan_service_manager::companion_term::{
+        CompanionTermConfig, CompanionTermFs, spawn_companion_export,
+    };
+    use tokio::io::AsyncReadExt;
+
+    let (platform, factory) = seeded_platform_factory();
+    let term_fs = Arc::new(
+        CompanionTermFs::from_platform(
+            platform,
+            Arc::new(MemoryNshAgentBridge::new()),
+            vec!["com.apple.TextEdit".to_string()],
+            CompanionTermConfig::tier2_interactive(),
+        )
+        .expect("build term_fs"),
+    );
+    let noop_refresher: alan_service_manager::companion_term::CompanionActivityRefresher =
+        Arc::new(|_| Box::pin(async { Ok(String::new()) }));
+    let (client_stream, mut server_stream) = tokio::io::duplex(4096);
+    let (read_half, write_half) = tokio::io::split(client_stream);
+    let handle = spawn_companion_export(
+        Arc::clone(&term_fs),
+        BufReader::new(read_half),
+        write_half,
+        "companion-queued-91".to_string(),
+        "2026-12-24T16:00:00Z".to_string(),
+        noop_refresher,
+    );
+
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let runtime = tempfile::tempdir_in("/tmp").expect("runtime tempdir");
+    let paths = HostEndpointPaths::from_runtime_dir(runtime.path()).expect("paths");
+    let mut session = super::CompanionBridgeSession::with_platform_factory(
+        super::CompanionExportTarget::Local {
+            paths,
+            default_device_label: "primary-macbook".to_string(),
+        },
+        event_tx,
+        factory,
+    );
+
+    // Queue a completed activation into `activation_rx` before `poll_pending_activation` runs,
+    // then immediately process a Takeover revoke.
+    session.enqueue_completed_pending_for_test(handle, Some(91));
+    assert!(session.has_pending_activation());
+    session
+        .handle_command(super::CompanionBridgeCommand::CompanionRevoke {
+            reason: Some("takeover".to_string()),
+        })
+        .await;
+
+    assert!(!session.has_pending_activation());
+    assert!(
+        term_fs.is_revoked_or_expired(),
+        "queued completed export must be revoked immediately"
+    );
+    // Reverse export stream must be closed so Workstation Host unmounts `/mnt/term` immediately.
+    let mut buf = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_millis(500), server_stream.read(&mut buf))
+        .await
+        .expect("reverse stream must close promptly on revoke")
+        .expect("read stream");
+    assert_eq!(n, 0, "reverse export stream should reach EOF on teardown");
+    match event_rx.recv().await.expect("revoked event") {
+        CompanionBridgeEvent::CompanionRevoked { request_id, reason } => {
+            assert_eq!(request_id, Some(91));
+            assert_eq!(reason, "takeover");
+        }
+        other => panic!("expected CompanionRevoked(takeover, 91), got: {other:?}"),
+    }
 }

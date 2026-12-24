@@ -72,6 +72,16 @@ pub enum CompanionBridgeCommand {
         #[serde(skip_serializing_if = "Option::is_none")]
         window_id: Option<u64>,
     },
+    CompanionOverlayAck {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
+        generation: u64,
+        displayed: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        owner_pid: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        window_id: Option<u64>,
+    },
     CompanionTouchActivity,
     CompanionAllowApp {
         app_id: String,
@@ -364,6 +374,12 @@ pub(crate) enum CompanionInbound {
     },
     SystemRevocation(SystemRevocationEvent),
     OverlayWindowChanged(Option<u64>),
+    OverlayAckReady {
+        generation: u64,
+        overlay_generation: u64,
+        displayed: bool,
+        window_id: Option<u64>,
+    },
 }
 
 pub(super) enum ActiveBridge {
@@ -383,6 +399,8 @@ pub struct CompanionRuntimeHandles {
     pub(super) inbound_tx: Option<tokio::sync::mpsc::UnboundedSender<CompanionInbound>>,
     pub(super) last_clipboard: Option<String>,
     pub(super) installed: bool,
+    #[cfg(test)]
+    pub(super) test_sent_commands: Vec<CompanionBridgeCommand>,
 }
 
 impl CompanionRuntimeHandles {

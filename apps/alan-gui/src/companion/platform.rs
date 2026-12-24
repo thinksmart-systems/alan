@@ -296,6 +296,9 @@ pub fn install_system_revocation_monitor(
     }
 }
 
+/// Callback invoked once the native click-through overlay confirms whether it is visible.
+pub type OverlayAckCallback = Box<dyn FnOnce(bool, Option<u64>) + Send>;
+
 /// Owned controller for the click-through translucent presence overlay window.
 /// Enforces `click_through = true` and hides/closes unconditionally on revocation or `Drop`.
 pub struct PresenceOverlayController {
@@ -339,19 +342,33 @@ impl PresenceOverlayController {
     /// Synchronize the click-through overlay with `spec`. Suspends automatically when
     /// `spec.suspended_for_secure_input` is true or `!spec.visible`.
     pub fn sync(&mut self, spec: &OverlayRenderSpec) {
+        self.sync_with_ack(spec, None);
+    }
+
+    /// Synchronize the click-through overlay with `spec` and invoke `on_ack(displayed, window_id)`
+    /// once the native overlay window confirms whether it is visibly displayed on screen.
+    pub fn sync_with_ack(&mut self, spec: &OverlayRenderSpec, on_ack: Option<OverlayAckCallback>) {
         let mut effective = spec.clone();
         // Enforce non-bypassable click-through invariant and secure-input auto-suspension.
         effective.click_through = true;
         if effective.suspended_for_secure_input {
             effective.visible = false;
         }
-        if self.last_spec == effective {
+        if on_ack.is_none() && self.last_spec == effective {
             return;
         }
         self.last_spec = effective.clone();
         #[cfg(target_os = "macos")]
         if let Some(native) = self.native.as_mut() {
-            native.sync(&effective);
+            native.sync_with_ack(&effective, on_ack);
+            return;
+        }
+        if let Some(cb) = on_ack {
+            // Headless tests (`cfg!(test)`) and non-macOS builds have no native AppKit overlay:
+            // confirm only when testing with a visible, non-suspended overlay spec.
+            let displayed =
+                cfg!(test) && effective.visible && !effective.suspended_for_secure_input;
+            cb(displayed, None);
         }
     }
 

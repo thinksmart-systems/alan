@@ -13,9 +13,9 @@ use crate::remote::RemoteAttachPhase;
 use crate::state::{Link, Store, spawn_detached};
 
 use super::bridge::{
-    ActiveBridge, BridgeSelectionPayload, BridgeTccPayload, CompanionBridgeCommand,
-    CompanionBridgeEvent, CompanionInbound, CompanionRuntimeHandles, LocalCompanionBridge,
-    parse_bridge_tier,
+    ActiveBridge, BridgeOverlayWire, BridgeSelectionPayload, BridgeTccPayload,
+    CompanionBridgeCommand, CompanionBridgeEvent, CompanionInbound, CompanionRuntimeHandles,
+    LocalCompanionBridge, parse_bridge_tier,
 };
 use super::platform::{
     hardware_hid_idle_secs, install_system_revocation_monitor, is_secure_input_active,
@@ -36,27 +36,23 @@ impl Store {
     ///
     /// Always starts in Mode B (`CompanionTier::Off`) with `/mnt/term` unmounted.
     pub(crate) fn install_companion_runtime(&self) {
-        let already = self.companion_runtime.with(|rt| {
-            if rt.installed {
-                true
-            } else {
-                rt.installed = true;
-                false
-            }
-        });
-        if already {
+        if self.companion_runtime.with(|rt| {
+            let was = rt.installed;
+            rt.installed = true;
+            was
+        }) {
             return;
         }
-
         let (tx, mut rx) = mpsc::unbounded_channel::<CompanionInbound>();
         let lock_tx = tx.clone();
         let lock_guard = install_system_revocation_monitor(Arc::new(move |event| {
             let _ = lock_tx.send(CompanionInbound::SystemRevocation(event));
         }));
-        let lock_armed = lock_guard.is_armed();
-
-        let tcc = probe_tcc_status();
-        let apps = list_running_apps();
+        let (lock_armed, tcc, apps) = (
+            lock_guard.is_armed(),
+            probe_tcc_status(),
+            list_running_apps(),
+        );
         self.companion.update(|c| {
             c.tcc = tcc;
             c.screen_lock_guard_armed = lock_armed;
@@ -70,14 +66,10 @@ impl Store {
                 let _ = overlay_tx.send(CompanionInbound::OverlayWindowChanged(wid));
             }));
         });
-
         let store = *self;
-        // Register OS-level global Takeover shortcut (works even when Alan.app is unfocused).
         let global_answer = nsh_core::element::desktop::register_global_shortcut(
             TAKEOVER_SHORTCUT_SPEC,
-            move || {
-                store.trigger_companion_takeover("global Takeover shortcut");
-            },
+            move || store.trigger_companion_takeover("global Takeover shortcut"),
         );
         spawn_detached(async move {
             let registered = global_answer.await;
@@ -87,8 +79,6 @@ impl Store {
                     .update(|c| c.takeover_shortcut_registered = registered);
             }
         });
-
-        // Always keep an in-app fallback shortcut active as well.
         on_key_with(
             TAKEOVER_SHORTCUT_SPEC,
             KeyOptions {
@@ -98,8 +88,6 @@ impl Store {
             },
             move |_| store.trigger_companion_takeover("Takeover shortcut"),
         );
-
-        // Pump bridge & OS lock/sleep events onto the NSH engine thread.
         spawn_detached(async move {
             while let Some(msg) = rx.recv().await {
                 if store.quitting.try_get().unwrap_or(true) {
@@ -108,9 +96,6 @@ impl Store {
                 store.handle_companion_inbound(msg);
             }
         });
-
-        // 1-second watchdog for countdown display, secure-input overlay suspension,
-        // authentic human HID activity tracking, and hard idle timeout expiry.
         spawn_detached(async move {
             loop {
                 nsh_core::element::timer(Duration::from_secs(1)).await;
@@ -276,9 +261,7 @@ impl Store {
                 // Close any prior local bridge before switching to remote Iroh transport.
                 if let Some(old_local) = self.companion_runtime.with(|rt| rt.take_local_bridge()) {
                     self.clear_live_state_for_transport_switch();
-                    spawn_detached(async move {
-                        let _ = blocking(move || old_local.shutdown()).await;
-                    });
+                    shutdown_local_async(old_local);
                 }
                 // Switching to a different remote peer also stops any prior remote stream first.
                 let switching_remote_peer = self.companion_runtime.with(|rt| {
@@ -346,9 +329,7 @@ impl Store {
                 });
                 if let Some(old_local) = displaced_local {
                     self.clear_live_state_for_transport_switch();
-                    spawn_detached(async move {
-                        let _ = blocking(move || old_local.shutdown()).await;
-                    });
+                    shutdown_local_async(old_local);
                 }
                 if existing_local_reused {
                     return;
@@ -429,66 +410,47 @@ impl Store {
     /// when Tier 2 is currently active.
     pub fn toggle_companion_app(&self, app_id: &str, allow: bool) -> Result<bool, String> {
         let mut result = Ok(false);
-        self.companion.update(|c| {
-            result = c.toggle_app(app_id, allow);
-        });
-        match result {
-            Ok(now_allowed) => {
-                self.persist_prefs();
-                let is_tier2 = self
-                    .companion
-                    .with_untracked(|c| c.tier == CompanionTier::Tier2Interactive);
-                if is_tier2 {
-                    let cmd = if now_allowed {
-                        CompanionBridgeCommand::CompanionAllowApp {
-                            app_id: app_id.to_string(),
-                        }
-                    } else {
-                        CompanionBridgeCommand::CompanionDisallowApp {
-                            app_id: app_id.to_string(),
-                        }
-                    };
-                    self.send_active_companion_command(&cmd);
-                    self.record_companion_human_presence();
+        self.companion
+            .update(|c| result = c.toggle_app(app_id, allow));
+        let now_allowed = result.inspect_err(|err| self.toast.set(Some((err.clone(), false))))?;
+        self.persist_prefs();
+        if self
+            .companion
+            .with_untracked(|c| c.tier == CompanionTier::Tier2Interactive)
+        {
+            let cmd = if now_allowed {
+                CompanionBridgeCommand::CompanionAllowApp {
+                    app_id: app_id.to_string(),
                 }
-                Ok(now_allowed)
-            }
-            Err(err) => {
-                self.toast.set(Some((err.clone(), false)));
-                Err(err)
-            }
+            } else {
+                CompanionBridgeCommand::CompanionDisallowApp {
+                    app_id: app_id.to_string(),
+                }
+            };
+            self.send_active_companion_command(&cmd);
+            self.record_companion_human_presence();
         }
+        Ok(now_allowed)
     }
 
     /// Add a custom app/bundle ID to the Tier 2 allowlist (rejecting prohibited apps fail-closed).
     pub fn add_custom_companion_app(&self, raw: &str) -> Result<String, String> {
         let mut result = Err(String::new());
-        self.companion.update(|c| {
-            result = c.add_custom_app(raw);
-        });
-        match result {
-            Ok(added) => {
-                self.persist_prefs();
-                let is_tier2 = self
-                    .companion
-                    .with_untracked(|c| c.tier == CompanionTier::Tier2Interactive);
-                if is_tier2 {
-                    self.send_active_companion_command(
-                        &CompanionBridgeCommand::CompanionAllowApp {
-                            app_id: added.clone(),
-                        },
-                    );
-                    self.record_companion_human_presence();
-                }
-                self.toast
-                    .set(Some((format!("Added `{added}` to Tier 2 allowlist"), true)));
-                Ok(added)
-            }
-            Err(err) => {
-                self.toast.set(Some((err.clone(), false)));
-                Err(err)
-            }
+        self.companion.update(|c| result = c.add_custom_app(raw));
+        let added = result.inspect_err(|err| self.toast.set(Some((err.clone(), false))))?;
+        self.persist_prefs();
+        if self
+            .companion
+            .with_untracked(|c| c.tier == CompanionTier::Tier2Interactive)
+        {
+            self.send_active_companion_command(&CompanionBridgeCommand::CompanionAllowApp {
+                app_id: added.clone(),
+            });
+            self.record_companion_human_presence();
         }
+        self.toast
+            .set(Some((format!("Added `{added}` to Tier 2 allowlist"), true)));
+        Ok(added)
     }
 
     /// Update the configurable idle timeout preference (in seconds).
@@ -503,28 +465,21 @@ impl Store {
                 active_timeout = Some(c.effective_active_idle_timeout_secs());
             }
         });
-        match result {
-            Ok(()) => {
-                self.persist_prefs();
-                if let Some(current_active) = active_timeout
-                    && current_active != secs
-                {
-                    self.toast.set(Some((
-                        format!(
-                            "Idle timeout saved ({}) · applies on next activation (current lease stays {})",
-                            super::format_timeout_preset(secs),
-                            super::format_timeout_preset(current_active),
-                        ),
-                        true,
-                    )));
-                }
-                Ok(())
-            }
-            Err(err) => {
-                self.toast.set(Some((err.clone(), false)));
-                Err(err)
-            }
+        result.inspect_err(|err| self.toast.set(Some((err.clone(), false))))?;
+        self.persist_prefs();
+        if let Some(current_active) = active_timeout
+            && current_active != secs
+        {
+            self.toast.set(Some((
+                format!(
+                    "Idle timeout saved ({}) · applies on next activation (current lease stays {})",
+                    super::format_timeout_preset(secs),
+                    super::format_timeout_preset(current_active),
+                ),
+                true,
+            )));
         }
+        Ok(())
     }
 
     /// Record explicit authenticated human interaction in `Alan.app` to refresh the sliding
@@ -549,16 +504,15 @@ impl Store {
     /// Global Takeover emergency stop: immediately halts pending actuation, hides the overlay,
     /// and revokes `/mnt/term` without disrupting background Workstation Workstreams.
     pub fn trigger_companion_takeover(&self, source: &str) {
-        let active = self
+        if self
             .companion
-            .with_untracked(|c| c.tier.is_active() || c.activating);
-        if !active {
-            return;
+            .with_untracked(|c| c.tier.is_active() || c.activating)
+        {
+            self.revoke_companion(
+                CompanionRevocationReason::Takeover,
+                Some(source.to_string()),
+            );
         }
-        self.revoke_companion(
-            CompanionRevocationReason::Takeover,
-            Some(source.to_string()),
-        );
     }
 
     /// Immediately revoke `/mnt/term`, close the click-through overlay, and tear down the
@@ -568,7 +522,6 @@ impl Store {
         let was_active = self
             .companion
             .with_untracked(|c| c.tier.is_active() || c.activating);
-
         // 1. Hide and destroy the click-through presence overlay unconditionally first.
         let old_local = self.companion_runtime.with(|rt| {
             rt.active_generation = rt.active_generation.saturating_add(1);
@@ -578,29 +531,20 @@ impl Store {
             self.detach_active_bridge(rt, Some(&reason_wire))
         });
         if let Some(local) = old_local {
-            spawn_detached(async move {
-                let _ = blocking(move || local.shutdown()).await;
-            });
+            shutdown_local_async(local);
         }
-
         let summary = reason.label();
-        self.companion.update(|c| {
-            c.apply_revoked(reason, detail, now_rfc3339());
-        });
-
-        if was_active {
-            let has_error = self.companion.with_untracked(|c| c.last_error.is_some());
-            if !has_error {
-                self.toast
-                    .set(Some((format!("Companion stopped · {summary}"), true)));
-            }
+        self.companion
+            .update(|c| c.apply_revoked(reason, detail, now_rfc3339()));
+        if was_active && self.companion.with_untracked(|c| c.last_error.is_none()) {
+            self.toast
+                .set(Some((format!("Companion stopped · {summary}"), true)));
         }
     }
 
     fn clear_live_state_for_transport_switch(&self) {
-        self.companion_runtime.with(|rt| {
-            rt.overlay.hide_and_close();
-        });
+        self.companion_runtime
+            .with(|rt| rt.overlay.hide_and_close());
         self.companion.update(|c| {
             if c.tier.is_active() {
                 c.apply_revoked(
@@ -623,9 +567,7 @@ impl Store {
             self.detach_active_bridge(rt, None)
         });
         if let Some(local) = stale_local {
-            spawn_detached(async move {
-                let _ = blocking(move || local.shutdown()).await;
-            });
+            shutdown_local_async(local);
         }
         self.companion.update(|c| {
             if had_active_or_overlay {
@@ -702,22 +644,25 @@ impl Store {
                 Some(bridge)
             }
             Some(ActiveBridge::Remote { boot_id }) => {
-                self.remote_proxies.with(|map| {
-                    if let Some(proxy) = map.get_mut(&boot_id) {
-                        if let Some(reason) = revoke_reason {
-                            let _ = proxy.send_companion_command(
-                                &CompanionBridgeCommand::CompanionRevoke {
-                                    reason: reason.to_string(),
-                                },
-                            );
-                        }
-                        proxy.set_companion_listener(None);
-                    }
-                });
+                self.detach_remote_proxy_stream(&boot_id, revoke_reason);
                 None
             }
             None => None,
         }
+    }
+
+    fn detach_remote_proxy_stream(&self, boot_id: &str, revoke_reason: Option<&str>) {
+        self.remote_proxies.with(|map| {
+            if let Some(proxy) = map.get_mut(boot_id) {
+                if let Some(reason) = revoke_reason {
+                    let _ =
+                        proxy.send_companion_command(&CompanionBridgeCommand::CompanionRevoke {
+                            reason: reason.to_string(),
+                        });
+                }
+                proxy.set_companion_listener(None);
+            }
+        });
     }
 
     fn stop_active_remote_companion_stream(&self, reason: &str) -> bool {
@@ -731,33 +676,45 @@ impl Store {
                 }
             });
         if let Some(boot_id) = remote_boot {
-            self.remote_proxies.with(|map| {
-                if let Some(proxy) = map.get_mut(&boot_id) {
-                    let _ =
-                        proxy.send_companion_command(&CompanionBridgeCommand::CompanionRevoke {
-                            reason: reason.to_string(),
-                        });
-                    proxy.set_companion_listener(None);
-                }
-            });
+            self.detach_remote_proxy_stream(&boot_id, Some(reason));
             return true;
         }
         false
     }
 
     fn send_active_companion_command(&self, cmd: &CompanionBridgeCommand) {
-        self.companion_runtime.with(|rt| match &rt.active_bridge {
-            Some(ActiveBridge::Local(bridge)) => {
-                let _ = bridge.send_command(cmd);
+        self.companion_runtime.with(|rt| {
+            #[cfg(test)]
+            rt.test_sent_commands.push(cmd.clone());
+            match &rt.active_bridge {
+                Some(ActiveBridge::Local(bridge)) => {
+                    let _ = bridge.send_command(cmd);
+                }
+                Some(ActiveBridge::Remote { boot_id }) => {
+                    self.remote_proxies.with(|map| {
+                        if let Some(proxy) = map.get_mut(boot_id) {
+                            let _ = proxy.send_companion_command(cmd);
+                        }
+                    });
+                }
+                None => {}
             }
-            Some(ActiveBridge::Remote { boot_id }) => {
-                self.remote_proxies.with(|map| {
-                    if let Some(proxy) = map.get_mut(boot_id) {
-                        let _ = proxy.send_companion_command(cmd);
-                    }
-                });
-            }
-            None => {}
+        });
+    }
+
+    fn send_overlay_ack(
+        &self,
+        generation: u64,
+        overlay_generation: u64,
+        displayed: bool,
+        window_id: Option<u64>,
+    ) {
+        self.send_active_companion_command(&CompanionBridgeCommand::CompanionOverlayAck {
+            request_id: Some(generation),
+            generation: overlay_generation,
+            displayed,
+            owner_pid: displayed.then(std::process::id),
+            window_id: displayed.then_some(window_id).flatten(),
         });
     }
 
@@ -780,6 +737,19 @@ impl Store {
                             window_id,
                         },
                     );
+                }
+            }
+            CompanionInbound::OverlayAckReady {
+                generation,
+                overlay_generation,
+                displayed,
+                window_id,
+            } => {
+                if self
+                    .companion_runtime
+                    .with(|rt| rt.active_generation == generation)
+                {
+                    self.send_overlay_ack(generation, overlay_generation, displayed, window_id);
                 }
             }
             CompanionInbound::SystemRevocation(ev) => {
@@ -897,11 +867,7 @@ impl Store {
                         });
                     }
                     CompanionBridgeEvent::CompanionOverlay { overlay, .. } => {
-                        let next_state: CompanionOverlayState = overlay.into();
-                        self.companion.update(|c| {
-                            c.apply_bridge_overlay(next_state);
-                        });
-                        self.sync_native_overlay();
+                        self.handle_bridge_overlay_event(generation, overlay);
                     }
                     CompanionBridgeEvent::CompanionRevoked { reason, .. } => {
                         let parsed = CompanionRevocationReason::from_wire(&reason);
@@ -916,6 +882,57 @@ impl Store {
                     }
                 }
             }
+        }
+    }
+
+    fn handle_bridge_overlay_event(&self, generation: u64, overlay: BridgeOverlayWire) {
+        let (overlay_gen, wants_visible) = (overlay.generation, overlay.visible);
+        let next_state: CompanionOverlayState = overlay.into();
+        let (tier, already_suspended) = self
+            .companion
+            .with_untracked(|c| (c.tier, c.overlay.suspended_for_secure_input));
+        let secure_input =
+            already_suspended || next_state.suspended_for_secure_input || is_secure_input_active();
+        if !wants_visible {
+            self.companion
+                .update(|c| c.apply_bridge_overlay(next_state));
+            self.sync_native_overlay();
+            return;
+        }
+        if tier != CompanionTier::Tier2Interactive || secure_input {
+            if tier == CompanionTier::Tier2Interactive && secure_input {
+                let mut suspended = next_state;
+                suspended.suspended_for_secure_input = true;
+                self.companion.update(|c| c.apply_bridge_overlay(suspended));
+                self.sync_native_overlay();
+            }
+            self.send_overlay_ack(generation, overlay_gen, false, None);
+            return;
+        }
+        self.companion
+            .update(|c| c.apply_bridge_overlay(next_state));
+        let spec = self
+            .companion
+            .with_untracked(|c| c.overlay_render_spec(takeover_shortcut_display()));
+        let dispatched = self.companion_runtime.with(|rt| {
+            let Some(tx) = rt.inbound_tx.clone() else {
+                return false;
+            };
+            rt.overlay.sync_with_ack(
+                &spec,
+                Some(Box::new(move |displayed, window_id| {
+                    let _ = tx.send(CompanionInbound::OverlayAckReady {
+                        generation,
+                        overlay_generation: overlay_gen,
+                        displayed,
+                        window_id,
+                    });
+                })),
+            );
+            true
+        });
+        if !dispatched {
+            self.send_overlay_ack(generation, overlay_gen, false, None);
         }
     }
 
@@ -966,4 +983,10 @@ impl Store {
             }
         }
     }
+}
+
+fn shutdown_local_async(local: LocalCompanionBridge) {
+    spawn_detached(async move {
+        let _ = blocking(move || local.shutdown()).await;
+    });
 }

@@ -725,19 +725,26 @@ impl DesktopFs {
         let injected_confirm_tokens = claimed.confirm_tokens;
 
         // 7. Arm drop-safe click-through overlay guard and verify a visible presence overlay
-        //    renderer actually displays the indicator before dispatching any GUI mutation.
+        //    renderer actually displays the indicator before dispatching any GUI mutation,
+        //    racing against Takeover/allowlist cancellation so waiting never blocks revocation.
         let overlay_guard = ActuationOverlayGuard::arm(self);
-        if let Err(err) = self.try_activate_overlay(&active_overlay).await {
+        let overlay_res = tokio::select! {
+            biased;
+            () = cancel_signal.cancelled() => Err(DesktopBackendError::new(
+                ErrorCode::NoAccess,
+                "actuation cancelled while awaiting visible presence overlay confirmation",
+            )),
+            res = self.try_activate_overlay(&active_overlay) => res,
+        };
+        if let Err(err) = overlay_res {
             overlay_guard.finish().await;
-            self.record_terminal_receipt(
-                req_id,
-                &app.id,
-                driver,
-                DesktopActionOutcome::Denied,
-                None,
-                err.message,
-            )
-            .await;
+            let outcome = if self.takeover.is_active() || cancel_signal.is_cancelled() {
+                DesktopActionOutcome::CancelledByTakeover
+            } else {
+                DesktopActionOutcome::Denied
+            };
+            self.record_terminal_receipt(req_id, &app.id, driver, outcome, None, err.message)
+                .await;
             return Err(err.code);
         }
 
