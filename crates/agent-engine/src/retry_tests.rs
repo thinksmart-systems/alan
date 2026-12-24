@@ -188,3 +188,50 @@ fn decision_failures_are_terminal_even_when_wrapped() {
         assert!(!super::is_retryable(&error));
     }
 }
+
+#[test]
+fn rate_limit_backoff_classifies_429_and_arms_workstream_registry() {
+    let pf_err = anyhow::Error::new(alan_llm::ProviderFailure {
+        kind: alan_llm::ProviderFailureKind::RateLimited,
+        http_status: Some(429),
+        retry_after_secs: Some(45),
+        context_length_exceeded: false,
+    });
+    let (dur, reason) = super::rate_limit_backoff(&pf_err).expect("provider rate limit");
+    assert_eq!(dur, Duration::from_secs(45));
+    assert_eq!(reason, "provider_rate_limit");
+
+    let cause_err = anyhow::Error::new(GenerationCause::new("stream_error:rate_limit"));
+    let (dur, reason) = super::rate_limit_backoff(&cause_err).expect("generation rate limit");
+    assert_eq!(dur, Duration::from_secs(30));
+    assert_eq!(reason, "llm_rate_limit");
+
+    let mcp_err =
+        anyhow::anyhow!("MCP HTTP server returned status 429 Too Many Requests (Retry-After: 18)")
+            .context("MCP tools/call 'search' failed for server 'github'");
+    let (dur, reason) = super::rate_limit_backoff(&mcp_err).expect("wrapped mcp 429");
+    assert_eq!(dur, Duration::from_secs(18));
+    assert_eq!(reason, "http_429_rate_limit");
+
+    // Non-rate-limit failures must not arm backoff.
+    for non_rl in [
+        anyhow::Error::new(GenerationCause::new("stream_error:usage_limit")),
+        anyhow::Error::new(GenerationCause::new("stream_error:credit_exhausted")),
+        anyhow::Error::new(alan_llm::ChatgptSubscriptionLimitError {
+            kind: alan_llm::ChatgptSubscriptionLimitKind::SharedUsageLimitExceeded,
+        })
+        .context("429 Too Many Requests"),
+        anyhow::anyhow!("HTTP 500 internal server error"),
+    ] {
+        assert!(super::rate_limit_backoff(&non_rl).is_none(), "{non_rl:?}");
+    }
+
+    // Arming the registry via the extracted backoff rejects subsequent background fan-out.
+    let registry = crate::AsyncWorkstreamRegistry::new();
+    let (dur, reason) = super::rate_limit_backoff(&mcp_err).expect("mcp 429");
+    registry.record_rate_limit_backoff(dur, reason);
+    let rejection = registry
+        .check_launch_capacity(None)
+        .expect_err("backoff must reject fan-out");
+    assert_eq!(rejection.status(), "rate_limit_backoff");
+}

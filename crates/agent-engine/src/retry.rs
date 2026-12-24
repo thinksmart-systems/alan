@@ -110,6 +110,58 @@ pub fn is_retryable(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Extract a bounded `(duration, reason)` backoff window when `error` represents
+/// HTTP 429 / transient rate-limit pressure from an LLM provider or MCP server.
+pub(crate) fn rate_limit_backoff(error: &anyhow::Error) -> Option<(Duration, String)> {
+    for source in error.chain() {
+        if source.is::<alan_llm::ChatgptSubscriptionLimitError>() {
+            return None;
+        }
+        if let Some(failure) = source.downcast_ref::<alan_llm::ProviderFailure>() {
+            if failure.kind == alan_llm::ProviderFailureKind::RateLimited {
+                let secs = failure.retry_after_secs.unwrap_or(MAX_BACKOFF_SECS).max(1);
+                return Some((Duration::from_secs(secs), "provider_rate_limit".to_string()));
+            }
+            return None;
+        }
+        if let Some(cause) = source.downcast_ref::<GenerationCause>() {
+            if cause.0 == "stream_error:rate_limit" {
+                return Some((
+                    Duration::from_secs(MAX_BACKOFF_SECS),
+                    "llm_rate_limit".to_string(),
+                ));
+            }
+            return None;
+        }
+    }
+
+    for source in error.chain() {
+        let lowered = source.to_string().to_ascii_lowercase();
+        if lowered.contains("429")
+            || lowered.contains("too many requests")
+            || lowered.contains("rate limit")
+            || lowered.contains("rate_limit")
+        {
+            let secs = extract_retry_after_secs(&lowered)
+                .unwrap_or(MAX_BACKOFF_SECS)
+                .max(1);
+            return Some((Duration::from_secs(secs), "http_429_rate_limit".to_string()));
+        }
+    }
+    None
+}
+
+fn extract_retry_after_secs(lowered: &str) -> Option<u64> {
+    let idx = lowered.find("retry-after")?;
+    let rest = &lowered[idx + "retry-after".len()..];
+    let digits: String = rest
+        .chars()
+        .skip_while(|ch| matches!(ch, ':' | '=' | ' ' | '\t'))
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect();
+    (!digits.is_empty()).then(|| digits.parse::<u64>().ok())?
+}
+
 #[cfg(test)]
 #[path = "retry_tests.rs"]
 mod tests;

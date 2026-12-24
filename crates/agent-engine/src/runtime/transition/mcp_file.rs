@@ -168,10 +168,23 @@ where
     })
     .await;
     let capability = p.effect.capability();
-    let result = tokio::select! {
+    let outcome = tokio::select! {
         biased;
-        _ = cancel.cancelled()=>None,
-        result = p.effect.dispatch()=>result.ok()
+        _ = cancel.cancelled() => None,
+        result = p.effect.dispatch() => Some(result),
+    };
+    let result = match outcome {
+        Some(Ok(ok)) => Some(ok),
+        Some(Err(error)) => {
+            if let Some((duration, reason)) = crate::retry::rate_limit_backoff(&error) {
+                state
+                    .environment
+                    .async_workstreams()
+                    .record_rate_limit_backoff(duration, reason);
+            }
+            None
+        }
+        None => None,
     };
     let payload = json!({"success":result==Some(true),"status":match result {
         Some(true)=>"succeeded",Some(false)=>"failed",None=>"unconfirmed"
