@@ -46,13 +46,13 @@ pub use catalog::{
     CatalogWorkstreamsDocument, MOUNT_PATH as CATALOG_MOUNT_PATH, ResolvedWorkstationTarget,
 };
 pub use companion_term::{
-    ActiveCompanionMountHandle, COMPANION_TERM_MOUNT_PATH, CompanionExportHandle,
-    CompanionMountRequest, CompanionMountSpec, CompanionMountStatus, CompanionRevocationReason,
-    CompanionSelectionSnapshot, CompanionTccPermissions, CompanionTermBoundary,
-    CompanionTermConfig, CompanionTermFs, CompanionTermStatus, CompanionTier,
-    CompanionTransportKind, DEFAULT_COMPANION_IDLE_TIMEOUT, MAX_COMPANION_IDLE_TIMEOUT,
-    MIN_COMPANION_IDLE_TIMEOUT, OwnerCompanionManager, is_prohibited_companion_app,
-    spawn_companion_export, validate_companion_path,
+    ActiveCompanionMountHandle, COMPANION_TERM_MOUNT_PATH, CompanionActivityRefresher,
+    CompanionExportHandle, CompanionMountRequest, CompanionMountSpec, CompanionMountStatus,
+    CompanionRevocationReason, CompanionSelectionSnapshot, CompanionTccPermissions,
+    CompanionTermBoundary, CompanionTermConfig, CompanionTermFs, CompanionTermStatus,
+    CompanionTier, CompanionTransportKind, DEFAULT_COMPANION_IDLE_TIMEOUT,
+    MAX_COMPANION_IDLE_TIMEOUT, MIN_COMPANION_IDLE_TIMEOUT, OwnerCompanionManager,
+    is_prohibited_companion_app, spawn_companion_export, validate_companion_path,
 };
 pub use connection::quota::{
     probe_and_persist_account_quotas, probe_and_persist_account_quotas_with_managed_auth,

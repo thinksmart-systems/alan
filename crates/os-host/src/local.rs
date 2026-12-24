@@ -105,6 +105,9 @@ enum LocalRequest {
     },
     ListPeerMounts,
     MountCompanionTerm(alan_service_manager::CompanionMountRequest),
+    RefreshCompanionTerm {
+        session_id: String,
+    },
     RevokeCompanionTerm {
         reason: String,
     },
@@ -580,6 +583,15 @@ impl AlanOsHost {
                                     write,
                                 )
                                 .await
+                            }
+                            LocalRequest::RefreshCompanionTerm { session_id } => {
+                                let response = companion_term::handle_refresh_companion_term(
+                                    &service_manager,
+                                    boot_id,
+                                    &session_id,
+                                )
+                                .await;
+                                write_local_response(&mut write, response).await
                             }
                             LocalRequest::RevokeCompanionTerm { reason } => {
                                 let response = companion_term::handle_revoke_companion_term(

@@ -16,6 +16,7 @@
 //! prohibited on both client (`CompanionTermFs`) and server (`CompanionTermBoundary`).
 
 mod boundary;
+mod export;
 mod manager;
 mod term_fs;
 #[cfg(test)]
@@ -23,8 +24,9 @@ mod tests;
 mod types;
 
 pub use boundary::{CompanionTermBoundary, validate_companion_path};
+pub use export::{CompanionActivityRefresher, CompanionExportHandle, spawn_companion_export};
 pub use manager::{ActiveCompanionMountHandle, OwnerCompanionManager};
-pub use term_fs::{CompanionExportHandle, CompanionTermFs, spawn_companion_export};
+pub use term_fs::CompanionTermFs;
 pub use types::{
     COMPANION_TERM_MOUNT_PATH, CompanionMountRequest, CompanionMountSpec, CompanionMountStatus,
     CompanionRevocationReason, CompanionSelectionSnapshot, CompanionTccPermissions,

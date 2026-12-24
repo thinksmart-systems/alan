@@ -11,25 +11,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use alan_ap::{
-    ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, Qid, Stat, VersionTable,
-    export_file_server,
-};
+use alan_ap::{ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, Qid, Stat, VersionTable};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use tokio::io::{AsyncBufRead, AsyncWrite};
 use tokio::sync::{Mutex, watch};
-use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::desktopfs::{
-    DesktopFs, DesktopFsConfig, DesktopPlatform, NshAgentBridge, OverlayState, valid_app_id,
+    DesktopFs, DesktopFsConfig, DesktopPlatform, NshAgentBridge, OverlayState, normalize_app_key,
+    valid_app_id,
 };
 
 use super::types::{
-    COMPANION_TERM_MOUNT_PATH, CompanionRevocationReason, CompanionSelectionSnapshot,
-    CompanionTccPermissions, CompanionTermConfig, CompanionTermStatus, CompanionTier,
-    is_prohibited_companion_app, validate_idle_timeout,
+    CompanionRevocationReason, CompanionSelectionSnapshot, CompanionTccPermissions,
+    CompanionTermConfig, CompanionTermStatus, CompanionTier, is_prohibited_companion_app,
+    validate_idle_timeout,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -205,7 +201,8 @@ impl CompanionTermFs {
     /// Explicitly add an allowlisted app for Tier 2 `/mnt/term/ui/<app>`.
     ///
     /// Rejects Tier 1 calls and structurally rejects primary-Mac terminals, shells, Keychain,
-    /// password managers, and System Settings with [`ErrorCode::NoAccess`].
+    /// password managers, and System Settings (checking both identifier strings and resolved
+    /// `DesktopAppRecord` bundle ID / display name metadata) with [`ErrorCode::NoAccess`].
     pub async fn allow_app(&self, app_id: &str) -> Result<String, ErrorCode> {
         if self.tier != CompanionTier::Tier2Interactive {
             return Err(ErrorCode::NoAccess);
@@ -213,10 +210,30 @@ impl CompanionTermFs {
         if !valid_app_id(app_id) {
             return Err(ErrorCode::BadRequest);
         }
+        self.ensure_app_not_prohibited(app_id).await?;
+        self.desktop.allow_app(app_id).await
+    }
+
+    async fn ensure_app_not_prohibited(&self, app_id: &str) -> Result<(), ErrorCode> {
         if is_prohibited_companion_app(app_id, None, app_id).is_some() {
             return Err(ErrorCode::NoAccess);
         }
-        self.desktop.allow_app(app_id).await
+        let target_key = normalize_app_key(app_id);
+        let apps = self.desktop.discovered_apps().await?;
+        for app in apps {
+            let matches_id = normalize_app_key(&app.id) == target_key;
+            let matches_bundle = app
+                .bundle_id
+                .as_deref()
+                .is_some_and(|bundle| normalize_app_key(bundle) == target_key);
+            if (matches_id || matches_bundle)
+                && is_prohibited_companion_app(&app.id, app.bundle_id.as_deref(), &app.display_name)
+                    .is_some()
+            {
+                return Err(ErrorCode::NoAccess);
+            }
+        }
+        Ok(())
     }
 
     /// Remove an app from the Tier 2 allowlist and cancel any in-flight actuation.
@@ -440,17 +457,20 @@ impl CompanionTermFs {
     }
 
     async fn list_allowed_ui_apps(&self) -> Result<Vec<String>, ErrorCode> {
-        let raw = self.read_desktop_file(&["apps".to_string()]).await?;
-        let text = String::from_utf8(raw).map_err(|_| ErrorCode::Io)?;
-        Ok(text
-            .lines()
-            .map(str::trim)
-            .filter(|name| {
-                !name.is_empty()
-                    && valid_app_id(name)
-                    && is_prohibited_companion_app(name, None, name).is_none()
+        let apps = self.desktop.discovered_apps().await?;
+        Ok(apps
+            .into_iter()
+            .filter(|app| {
+                app.allowlisted
+                    && valid_app_id(&app.id)
+                    && is_prohibited_companion_app(
+                        &app.id,
+                        app.bundle_id.as_deref(),
+                        &app.display_name,
+                    )
+                    .is_none()
             })
-            .map(str::to_string)
+            .map(|app| app.id)
             .collect())
     }
 
@@ -558,6 +578,7 @@ impl FileServer for CompanionTermFs {
 
         let backing_desktop_fid = match &node {
             TermNode::UiAppDir(app_id) => {
+                self.ensure_app_not_prohibited(app_id).await?;
                 let dfid = Fid::fresh();
                 self.desktop
                     .walk(Fid::ROOT, dfid, &["apps".to_string(), app_id.clone()])
@@ -565,6 +586,7 @@ impl FileServer for CompanionTermFs {
                 Some(dfid)
             }
             TermNode::UiAppLeaf(app_id, leaf) => {
+                self.ensure_app_not_prohibited(app_id).await?;
                 let dfid = Fid::fresh();
                 self.desktop
                     .walk(
@@ -798,126 +820,6 @@ impl FileServer for CompanionTermFs {
             return Err(ErrorCode::NoAccess);
         }
         Ok(())
-    }
-}
-
-/// Client-side handle to an active Owner Companion `/mnt/term` reverse export stream
-/// (shared across local Unix socket and ADR-0072 Iroh QUIC transports).
-///
-/// Closing, revoking, or dropping this handle immediately stops the reverse `aP` server
-/// and closes the underlying stream so the Workstation Host unmounts `/mnt/term` immediately.
-pub struct CompanionExportHandle {
-    /// Server-assigned companion session identifier.
-    pub session_id: String,
-    /// Remote mount path (always `/mnt/term`).
-    pub mount_path: String,
-    /// Active activation tier.
-    pub tier: CompanionTier,
-    /// Initial RFC-3339 idle-expiry timestamp reported by the Workstation Host.
-    pub lease_expires_at: String,
-    term_fs: Arc<CompanionTermFs>,
-    stop_tx: Option<watch::Sender<bool>>,
-    task: Option<JoinHandle<()>>,
-}
-
-impl CompanionExportHandle {
-    /// Underlying [`CompanionTermFs`] being exported over this stream.
-    pub fn term_fs(&self) -> &Arc<CompanionTermFs> {
-        &self.term_fs
-    }
-
-    /// Record local human presence activity on the primary Mac to extend the client idle window.
-    ///
-    /// Note that the Workstation Host independently enforces a bounded server-side lease ceiling
-    /// (`lease_expires_at`); renewing beyond that ceiling requires re-mounting the companion stream.
-    pub fn touch_activity(&self) -> bool {
-        self.term_fs.touch_activity()
-    }
-
-    /// Immediately tear down the reverse export stream and wait for the exporter task to exit.
-    pub async fn close(mut self) {
-        self.term_fs
-            .revoke(CompanionRevocationReason::ClientToggleOff)
-            .await;
-        self.stop_task().await;
-    }
-
-    /// Toggle companion mode off cleanly and tear down the reverse stream immediately.
-    pub async fn toggle_off(mut self) {
-        self.term_fs.toggle_off().await;
-        self.stop_task().await;
-    }
-
-    /// Handle primary-Mac screen lock / sleep: revoke immediately and close the reverse stream.
-    pub async fn on_screen_lock(mut self) {
-        self.term_fs.on_screen_lock().await;
-        self.stop_task().await;
-    }
-
-    /// Handle global Takeover hotkey: halt GUI actuation, revoke immediately, and close stream.
-    pub async fn on_takeover(mut self) {
-        self.term_fs.on_takeover().await;
-        self.stop_task().await;
-    }
-
-    async fn stop_task(&mut self) {
-        if let Some(tx) = self.stop_tx.take() {
-            let _ = tx.send_replace(true);
-        }
-        if let Some(task) = self.task.take() {
-            task.abort();
-            let _ = task.await;
-        }
-    }
-}
-
-impl Drop for CompanionExportHandle {
-    fn drop(&mut self) {
-        if let Some(tx) = self.stop_tx.take() {
-            let _ = tx.send_replace(true);
-        }
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
-    }
-}
-
-/// Spawn the client-side reverse `aP` exporter for `term_fs` over `(reader, writer)`,
-/// automatically stopping on explicit handle close, revocation, screen lock, Takeover, or
-/// client-side idle-timeout expiry.
-pub fn spawn_companion_export<R, W>(
-    term_fs: Arc<CompanionTermFs>,
-    reader: R,
-    writer: W,
-    session_id: String,
-    lease_expires_at: String,
-) -> CompanionExportHandle
-where
-    R: AsyncBufRead + Send + Unpin + 'static,
-    W: AsyncWrite + Send + Unpin + 'static,
-{
-    let tier = term_fs.tier();
-    let (stop_tx, mut stop_rx) = watch::channel(false);
-    let fs_for_task = Arc::clone(&term_fs);
-    let task = tokio::spawn(async move {
-        let server: Arc<dyn FileServer> = fs_for_task.clone();
-        let export_fut = export_file_server(server, reader, writer);
-        tokio::pin!(export_fut);
-        tokio::select! {
-            biased;
-            _ = stop_rx.changed() => {}
-            _ = fs_for_task.wait_until_revoked_or_idle_expired() => {}
-            _ = &mut export_fut => {}
-        }
-    });
-    CompanionExportHandle {
-        session_id,
-        mount_path: COMPANION_TERM_MOUNT_PATH.to_string(),
-        tier,
-        lease_expires_at,
-        term_fs,
-        stop_tx: Some(stop_tx),
-        task: Some(task),
     }
 }
 

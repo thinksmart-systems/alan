@@ -272,7 +272,9 @@ impl ServiceManager {
         let fileserver_manager = assembled.fileserver_manager.clone();
         let catalog = assembled.catalog.clone();
         let root = assembled.root.namespace();
-        let mut runtime = SupervisorRuntime::from_assembled(assembled, root_pid.clone());
+        let companion_term = crate::OwnerCompanionManager::new();
+        let mut runtime =
+            SupervisorRuntime::from_assembled(assembled, root_pid.clone(), companion_term.clone());
         if let Err(error) = runtime.settle_initial_root().await {
             let _ = fileserver_manager.stop_all().await;
             return Err(error);
@@ -300,7 +302,7 @@ impl ServiceManager {
             local_entry,
             remote_access: std::sync::Mutex::new(None),
             remote_access_reaper: std::sync::Mutex::new(None),
-            companion_term: crate::OwnerCompanionManager::new(),
+            companion_term,
             host_mount,
             connection,
             package,

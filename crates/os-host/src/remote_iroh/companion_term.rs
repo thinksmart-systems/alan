@@ -10,11 +10,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use alan_ap::{FileServer, ImportedFileServer};
+use alan_ap::{ErrorCode, FileServer, ImportedFileServer};
 use alan_service_manager::{
-    CompanionExportHandle, CompanionMountSpec, CompanionRevocationReason, CompanionTermFs,
-    CompanionTier, CompanionTransportKind, MAX_COMPANION_IDLE_TIMEOUT, MIN_COMPANION_IDLE_TIMEOUT,
-    PeerRole, RemoteAccessService, RemotePeerProvenance, spawn_companion_export,
+    CompanionActivityRefresher, CompanionExportHandle, CompanionMountSpec,
+    CompanionRevocationReason, CompanionTermFs, CompanionTier, CompanionTransportKind,
+    MAX_COMPANION_IDLE_TIMEOUT, MIN_COMPANION_IDLE_TIMEOUT, PeerRole, RemoteAccessService,
+    RemotePeerProvenance, spawn_companion_export,
 };
 use anyhow::{Context, Result, ensure};
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -97,14 +98,90 @@ impl RemoteAttachedNamespace {
             anyhow::bail!("malformed Owner Companion acknowledgement: {status_line}");
         };
 
+        let refresh_conn = self.connection().clone();
+        let refresh_lease_id = self.lease_id.clone();
+        let on_refresh: CompanionActivityRefresher = Arc::new(move |sid: String| {
+            let conn = refresh_conn.clone();
+            let lease_id = refresh_lease_id.clone();
+            Box::pin(async move {
+                let (mut send, recv) = conn.open_bi().await.map_err(|_| ErrorCode::Io)?;
+                let line = format!("companion-refresh {lease_id} {sid}\n");
+                send.write_all(line.as_bytes())
+                    .await
+                    .map_err(|_| ErrorCode::Io)?;
+                send.flush().await.map_err(|_| ErrorCode::Io)?;
+                let _ = send.finish();
+                let mut reader = BufReader::new(recv);
+                let reply = read_stream_header(&mut reader)
+                    .await
+                    .map_err(|_| ErrorCode::Io)?;
+                reply
+                    .strip_prefix("ok ")
+                    .map(str::to_string)
+                    .ok_or(ErrorCode::NoAccess)
+            })
+        });
+
         Ok(spawn_companion_export(
             term_fs,
             reader,
             send,
             session_id.to_string(),
             lease_expires_at.to_string(),
+            on_refresh,
         ))
     }
+}
+
+/// Server-side handler for `companion-refresh <lease_id> <session_id>\n` human-presence
+/// sliding idle-timeout renewal streams on `alan/ap/1`.
+pub(super) async fn handle_companion_refresh_stream(
+    service: Arc<RemoteAccessService>,
+    provenance: RemotePeerProvenance,
+    args: &str,
+    mut send: iroh::endpoint::SendStream,
+) -> Result<()> {
+    let mut parts = args.split_whitespace();
+    let (Some(lease_id), Some(session_id), None) = (parts.next(), parts.next(), parts.next())
+    else {
+        let _ = send.write_all(b"err invalid_refresh_header\n").await;
+        let _ = send.finish();
+        return Ok(());
+    };
+    if let Err(code) = service
+        .verify_active_companion_lease(&provenance, lease_id)
+        .await
+    {
+        let _ = send.write_all(format!("err {code:?}\n").as_bytes()).await;
+        let _ = send.finish();
+        return Ok(());
+    }
+    let (_, _, companion) = match service.owner_companion_target().await {
+        Ok(target) => target,
+        Err(code) => {
+            let _ = send.write_all(format!("err {code:?}\n").as_bytes()).await;
+            let _ = send.finish();
+            return Ok(());
+        }
+    };
+    match companion
+        .refresh_activity(
+            session_id,
+            CompanionTransportKind::IrohQuic,
+            Some(&provenance.peer_id),
+        )
+        .await
+    {
+        Ok(status) => {
+            let expires = status.lease_expires_at.unwrap_or_default();
+            let _ = send.write_all(format!("ok {expires}\n").as_bytes()).await;
+        }
+        Err(code) => {
+            let _ = send.write_all(format!("err {code:?}\n").as_bytes()).await;
+        }
+    }
+    let _ = send.finish();
+    Ok(())
 }
 
 /// Server-side handler for `companion <lease_id> <tier1|tier2> <idle_timeout_ms>\n`

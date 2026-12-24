@@ -124,6 +124,11 @@ impl DesktopFs {
         self.refresh_secure_input().await
     }
 
+    /// Return current discovered desktop applications with allowlist and bundle/display metadata.
+    pub async fn discovered_apps(&self) -> Result<Vec<DesktopAppRecord>, ErrorCode> {
+        Ok(self.resolve_discovered_apps().await?.0)
+    }
+
     /// Host-only control: add an application ID or bundle ID to the explicit per-app allowlist.
     pub async fn allow_app(&self, app_id: &str) -> Result<String, ErrorCode> {
         let mut state = self.state.lock().await;

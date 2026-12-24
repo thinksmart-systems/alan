@@ -576,6 +576,12 @@ async fn handle_ap_stream(
         )
         .await;
     }
+    if let Some(args) = header.strip_prefix("companion-refresh ") {
+        return super::companion_term::handle_companion_refresh_stream(
+            service, provenance, args, send,
+        )
+        .await;
+    }
     let _ = send.write_all(b"err invalid_header\n").await;
     let _ = send.finish();
     Ok(())

@@ -9,7 +9,10 @@ use alan_kernel::{Access, LiveNamespace, Pid};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use super::{LeaseEntry, RemoteAccessService, RemotePeerProvenance, RemoteRevocationSignal};
+use super::{
+    LeaseEntry, RemoteAccessService, RemoteLeaseStatus, RemotePeerProvenance,
+    RemoteRevocationSignal,
+};
 
 /// Mount root prefix for explicit reverse-exported client trees inside a remote lease.
 pub const REVERSE_EXPORT_MOUNT_PREFIX: &str = "/mnt/term";
@@ -213,12 +216,31 @@ impl RemoteAccessService {
         state.next_reverse_export_gen = state.next_reverse_export_gen.saturating_add(1);
         let bind_id = state.next_reverse_export_gen;
         let lease = state.leases.get_mut(lease_id).ok_or(ErrorCode::NotFound)?;
-        if lease.peer_id != peer.peer_id || !lease.status.is_reattachable() {
+        if lease.peer_id != peer.peer_id || lease.status != RemoteLeaseStatus::Active {
             return Err(ErrorCode::NoAccess);
         }
         let (cancel_tx, cancel_rx) = watch::channel(false);
         lease.companion_cancels.insert(bind_id, cancel_tx);
         Ok((bind_id, RemoteRevocationSignal::new(cancel_rx)))
+    }
+
+    /// Verify that `peer` holds `PeerRole::OwnerCompanion` and owns an actively attached
+    /// (`RemoteLeaseStatus::Active`) lease for `lease_id`.
+    pub async fn verify_active_companion_lease(
+        &self,
+        peer: &RemotePeerProvenance,
+        lease_id: &str,
+    ) -> Result<(), ErrorCode> {
+        if !peer.is_owner_companion() {
+            return Err(ErrorCode::NoAccess);
+        }
+        self.expire_due_leases().await;
+        let state = self.state.lock().await;
+        let lease = state.leases.get(lease_id).ok_or(ErrorCode::NotFound)?;
+        if lease.peer_id != peer.peer_id || lease.status != RemoteLeaseStatus::Active {
+            return Err(ErrorCode::NoAccess);
+        }
+        Ok(())
     }
 
     /// Release a previously bound companion lease cancellation slot.

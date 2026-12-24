@@ -44,6 +44,9 @@ use alan_os_host::{
     LocalAttachment, OpenSessionRequest,
 };
 use alan_service_manager::desktopfs::{DesktopAppDriver, DesktopScreenPayload, DesktopSnapshot};
+use alan_service_manager::{
+    CompanionMountSpec, CompanionRevocationReason, CompanionTransportKind, SessionLaunchOptions,
+};
 use alan_shell::Shell;
 use alan_tools::{ReadFileTool, WriteFileTool};
 use serde_json::json;
@@ -314,20 +317,48 @@ async fn local_unix_companion_two_tier_activation_non_inheritance_and_hard_revoc
     wait_until_unmounted(&root_shell, "client drop").await;
     assert!(fid_fs.read(Fid::new(24), 0, 256).await.is_err());
 
-    // (e) Configurable idle timeout expiry (100 ms)
+    // (e) Configurable sliding idle timeout: authenticated human presence `touch_activity()`
+    //     keeps `/mnt/term` alive past initial `idle_timeout`, then true inactivity expires and
+    //     immediately invalidates already-open fids.
     let fs_idle = make_term_fs(
         &platform,
         &nsh,
         &[],
-        CompanionTermConfig::tier1_read_only().with_idle_timeout(Duration::from_millis(100)),
+        CompanionTermConfig::tier1_read_only()
+            .with_idle_timeout(Duration::from_millis(200))
+            .with_initial_selection(CompanionSelectionSnapshot::new(
+                Some("sliding-window".to_string()),
+                None,
+                None,
+                None,
+            )),
     );
-    let _handle_idle = local_attach
+    let handle_idle = local_attach
         .export_companion_term(fs_idle, "primary-macbook")
         .await
         .unwrap();
     open_term_fid(&fid_fs, Fid::new(25), &["selection"], OpenMode::Read).await;
-    wait_until_unmounted(&root_shell, "idle timeout").await;
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert!(
+            handle_idle.touch_activity().await.unwrap(),
+            "human-presence touch_activity must extend both client and Host idle deadlines"
+        );
+    }
+    // 270ms > 200ms initial idle_timeout: still mounted and open fid still readable!
+    assert!(
+        !fid_fs.read(Fid::new(25), 0, 256).await.unwrap().is_empty(),
+        "/mnt/term must stay alive while touch_activity refreshes human presence"
+    );
+    assert!(cmd.companion_term_status().await.unwrap().mounted);
+
+    // Stop touching activity -> true inactivity expires cleanly and fails closed on open fid.
+    wait_until_unmounted(&root_shell, "idle timeout after inactivity").await;
     assert!(fid_fs.read(Fid::new(25), 0, 256).await.is_err());
+    assert!(
+        !handle_idle.touch_activity().await.unwrap_or(false),
+        "expired companion handle must never revive after idle expiry"
+    );
 
     // Background Workstation Workstream survived every single /mnt/term revocation unaffected!
     let ws_status = String::from_utf8(
@@ -589,10 +620,20 @@ async fn iroh_quic_owner_companion_projection_m4_isolation_and_revocation() {
         &platform,
         &nsh,
         &["com.apple.Notes"],
-        CompanionTermConfig::tier2_interactive(),
+        CompanionTermConfig::tier2_interactive().with_idle_timeout(Duration::from_millis(220)),
     );
-    let _t2_handle = comp_attached.export_companion_term(t2_fs).await.unwrap();
+    let t2_handle = comp_attached.export_companion_term(t2_fs).await.unwrap();
     drop(t1_handle);
+
+    // Authenticated human-presence `touch_activity()` over Iroh QUIC keeps `/mnt/term` alive
+    // past the initial 220ms idle timeout.
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(95)).await;
+        assert!(
+            t2_handle.touch_activity().await.unwrap(),
+            "Iroh OwnerCompanion touch_activity must extend Host sliding idle deadline"
+        );
+    }
 
     root_shell
         .write(
@@ -827,4 +868,101 @@ async fn tainted_personal_root_gates_term_ui_mutation_behind_single_action_human
 
     shutdown.cancel();
     server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn root_session_reset_revokes_active_companion_mount_and_restores_mode_b() {
+    let mock = MockLlmProvider::new();
+    let manager = HostBootConfig::ephemeral(
+        AgentProcessConfig::default(),
+        LlmClient::new(mock),
+        ToolRegistry::new(),
+    )
+    .boot_foreground()
+    .await
+    .unwrap();
+
+    let old_root_pid = manager.root_pid();
+    let old_root_ns = manager.live_namespace_for_pid(old_root_pid).await.unwrap();
+    let (platform, nsh) = seed_companion_platform();
+    let term_fs = make_term_fs(
+        &platform,
+        &nsh,
+        &[],
+        CompanionTermConfig::tier1_read_only().with_initial_selection(
+            CompanionSelectionSnapshot::new(
+                Some("pre-reset-clipboard".to_string()),
+                None,
+                None,
+                None,
+            ),
+        ),
+    );
+    let mut mount_handle = manager
+        .companion_term()
+        .mount_companion(
+            old_root_pid,
+            old_root_ns.clone(),
+            CompanionMountSpec {
+                tier: CompanionTier::Tier1ReadOnly,
+                transport: CompanionTransportKind::LocalUnix,
+                peer_id: None,
+                device_label: "primary-macbook".to_string(),
+                lease_id: None,
+                idle_timeout: Duration::from_secs(900),
+            },
+            term_fs,
+        )
+        .await
+        .unwrap();
+
+    let old_fid_fs = MountFs::from_live_namespace(old_root_ns.clone());
+    open_term_fid(&old_fid_fs, Fid::new(41), &["selection"], OpenMode::Read).await;
+    assert!(
+        !old_fid_fs
+            .read(Fid::new(41), 0, 256)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(manager.companion_term().status().await.mounted);
+
+    // Reset Personal Root session -> active /mnt/term MUST immediately revoke and unmount.
+    let new_root_pid = manager
+        .reset_session(SessionLaunchOptions::default())
+        .await
+        .unwrap();
+    assert_ne!(new_root_pid, old_root_pid);
+
+    let reason = tokio::time::timeout(Duration::from_secs(2), mount_handle.cancelled())
+        .await
+        .expect("companion mount handle cancelled on Root reset");
+    assert_eq!(
+        reason,
+        CompanionRevocationReason::ExplicitHostRevoke("root_session_reset".to_string())
+    );
+    assert_eq!(
+        old_fid_fs.read(Fid::new(41), 0, 256).await.unwrap_err(),
+        ErrorCode::NoAccess
+    );
+
+    let status = manager.companion_term().status().await;
+    assert!(!status.mounted);
+    assert!(
+        status
+            .last_revocation_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("root_session_reset")),
+        "unexpected revocation reason: {:?}",
+        status.last_revocation_reason
+    );
+
+    // New Personal Root starts clean in Mode B default (no orphaned /mnt/term).
+    let new_root_ns = manager.live_namespace_for_pid(new_root_pid).await.unwrap();
+    let new_root_shell = Shell::new(InProcessTransport::new(Arc::new(
+        MountFs::from_live_namespace(new_root_ns),
+    )));
+    assert!(new_root_shell.ls(COMPANION_TERM_MOUNT_PATH).await.is_err());
+
+    manager.shutdown().await.unwrap();
 }

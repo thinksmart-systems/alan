@@ -79,12 +79,19 @@ struct BoundaryFid {
     mode: Option<OpenMode>,
 }
 
+#[derive(Clone, Copy)]
+enum SanitizeDirKind {
+    Root,
+    UiDir,
+    UiAppDir,
+}
+
 /// Server-side fail-closed `FileServer` boundary mounted at `/mnt/term` in `Personal` Root.
 pub struct CompanionTermBoundary {
     inner: Arc<dyn FileServer>,
     tier: CompanionTier,
     revoked: Arc<AtomicBool>,
-    deadline: Instant,
+    deadline_rx: watch::Receiver<Instant>,
     cancel_tx: watch::Sender<Option<CompanionRevocationReason>>,
     fids: Mutex<HashMap<Fid, BoundaryFid>>,
 }
@@ -96,14 +103,14 @@ impl CompanionTermBoundary {
         inner: Arc<dyn FileServer>,
         tier: CompanionTier,
         revoked: Arc<AtomicBool>,
-        deadline: Instant,
+        deadline_rx: watch::Receiver<Instant>,
         cancel_tx: watch::Sender<Option<CompanionRevocationReason>>,
     ) -> Self {
         Self {
             inner,
             tier,
             revoked,
-            deadline,
+            deadline_rx,
             cancel_tx,
             fids: Mutex::new(HashMap::new()),
         }
@@ -113,7 +120,8 @@ impl CompanionTermBoundary {
         if self.revoked.load(Ordering::Acquire) {
             return Err(ErrorCode::NoAccess);
         }
-        if Instant::now() >= self.deadline {
+        let deadline = *self.deadline_rx.borrow();
+        if Instant::now() >= deadline {
             if !self.revoked.swap(true, Ordering::AcqRel) {
                 let _ = self
                     .cancel_tx
@@ -129,7 +137,7 @@ impl CompanionTermBoundary {
         fid: Fid,
         offset: Offset,
         count: u32,
-        is_ui_dir: bool,
+        kind: SanitizeDirKind,
     ) -> Result<Vec<u8>, ErrorCode> {
         let mut raw = Vec::new();
         loop {
@@ -150,16 +158,20 @@ impl CompanionTermBoundary {
             if name.is_empty() || filtered.iter().any(|existing| existing == name) {
                 continue;
             }
-            let allowed = if is_ui_dir {
-                valid_app_id(name) && is_prohibited_companion_app(name, None, name).is_none()
-            } else {
-                match self.tier {
+            let allowed = match kind {
+                SanitizeDirKind::Root => match self.tier {
                     CompanionTier::Tier1ReadOnly => {
                         matches!(name, "status" | "selection" | "screen")
                     }
                     CompanionTier::Tier2Interactive => {
                         matches!(name, "status" | "selection" | "screen" | "ui")
                     }
+                },
+                SanitizeDirKind::UiDir => {
+                    valid_app_id(name) && is_prohibited_companion_app(name, None, name).is_none()
+                }
+                SanitizeDirKind::UiAppDir => {
+                    matches!(name, "meta.json" | "snapshot" | "act" | "ctl")
                 }
             };
             if allowed {
@@ -266,10 +278,19 @@ impl FileServer for CompanionTermBoundary {
                 .ok_or(ErrorCode::NotFound)?
         };
         if path.is_empty() {
-            return self.read_sanitized_dir(fid, offset, count, false).await;
+            return self
+                .read_sanitized_dir(fid, offset, count, SanitizeDirKind::Root)
+                .await;
         }
         if path.len() == 1 && path[0] == "ui" {
-            return self.read_sanitized_dir(fid, offset, count, true).await;
+            return self
+                .read_sanitized_dir(fid, offset, count, SanitizeDirKind::UiDir)
+                .await;
+        }
+        if path.len() == 2 && path[0] == "ui" {
+            return self
+                .read_sanitized_dir(fid, offset, count, SanitizeDirKind::UiAppDir)
+                .await;
         }
         let data = self.inner.read(fid, offset, count).await?;
         self.ensure_active()?;

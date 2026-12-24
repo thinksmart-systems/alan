@@ -10,9 +10,10 @@ use alan_kernel::{LiveNamespace, MountFs, Namespace, Pid};
 use alan_shell::Shell;
 
 use crate::desktopfs::{
-    DesktopAppDriver, DesktopAppRecord, DesktopBounds, DesktopScreenPayload, DesktopWindowInfo,
-    MemoryDesktopPlatform, MemoryNshAgentBridge,
+    DesktopAppDriver, DesktopAppRecord, DesktopBounds, DesktopFs, DesktopFsConfig,
+    DesktopScreenPayload, DesktopWindowInfo, MemoryDesktopPlatform, MemoryNshAgentBridge,
 };
+use crate::{HostMountAccess, HostMountRequest, HostMountService};
 
 use super::{
     COMPANION_TERM_MOUNT_PATH, CompanionMountSpec, CompanionRevocationReason,
@@ -284,4 +285,175 @@ async fn idle_timeout_and_revoke_immediately_invalidate_already_open_fids() {
     )));
     assert!(shell.ls("/mnt/term").await.is_err());
     assert!(!manager.status().await.mounted);
+}
+
+#[tokio::test]
+async fn host_mount_rejects_reserved_mnt_term_paths() {
+    let service = HostMountService::unavailable();
+    let root_ns = LiveNamespace::new(Namespace::new());
+    service.register_process(Pid::new(2), root_ns);
+    let hm_fs = service.file_server_for_process(2);
+
+    for target in ["/mnt/term", "/mnt/term/ui", "/mnt/term/selection"] {
+        let fid = Fid::fresh();
+        hm_fs
+            .walk(
+                Fid::ROOT,
+                fid,
+                &["requests".to_string(), "clone".to_string()],
+            )
+            .await
+            .unwrap();
+        hm_fs.open(fid, OpenMode::ReadWrite).await.unwrap();
+        let req = HostMountRequest {
+            id: String::new(),
+            label: "ShadowTerm".to_string(),
+            namespace_path: target.to_string(),
+            access: HostMountAccess::ReadOnly,
+            reason: "attempt to shadow /mnt/term".to_string(),
+            requesting_pid: 2,
+        };
+        let payload = serde_json::to_vec(&req).unwrap();
+        let _ = hm_fs.write(fid, 0, &payload).await;
+        assert!(
+            hm_fs.clunk(fid).await.is_err(),
+            "HostMountService must reject reserved reverse-terminal target `{target}`"
+        );
+    }
+    let hm_shell = Shell::new(InProcessTransport::new(hm_fs));
+    let entries = hm_shell.ls("/requests").await.unwrap();
+    assert!(
+        entries
+            .iter()
+            .all(|name| matches!(name.as_str(), "clone" | "events")),
+        "rejected /mnt/term requests must not leave pending requests: {entries:?}"
+    );
+}
+
+#[tokio::test]
+async fn metadata_prohibited_apps_and_ui_app_dir_listing_are_enforced() {
+    let platform = seed_notes_and_terminal_platform();
+    // Seed apps with innocuous slugs whose bundle_id / display_name identify prohibited surfaces.
+    platform.seed_app(DesktopAppRecord {
+        id: "helper-shell".to_string(),
+        bundle_id: Some("com.apple.Terminal".to_string()),
+        display_name: "Helper".to_string(),
+        pid: Some(201),
+        driver: DesktopAppDriver::Accessibility,
+        nsh_protocol: None,
+        allowlisted: false,
+        sensitive_surface: None,
+        active_window_count: 1,
+    });
+    platform.seed_app(DesktopAppRecord {
+        id: "helper-vault".to_string(),
+        bundle_id: Some("com.example.innocuous".to_string()),
+        display_name: "Keychain Access".to_string(),
+        pid: Some(202),
+        driver: DesktopAppDriver::Accessibility,
+        nsh_protocol: None,
+        allowlisted: false,
+        sensitive_surface: None,
+        active_window_count: 1,
+    });
+    let nsh = Arc::new(MemoryNshAgentBridge::new());
+
+    // Even a pre-populated DesktopFs allowlist containing disguised shell/Keychain slugs MUST
+    // be filtered out by CompanionTermFs on list, walk, and allow_app.
+    let pre_populated = Arc::new(DesktopFs::new(
+        platform.clone(),
+        nsh.clone(),
+        DesktopFsConfig::new()
+            .with_allow_full_screen_capture(true)
+            .with_allowlisted_apps(["com.apple.Notes", "helper-shell", "helper-vault"]),
+    ));
+    let term_fs = Arc::new(
+        CompanionTermFs::new(pre_populated, CompanionTermConfig::tier2_interactive()).unwrap(),
+    );
+    assert_eq!(
+        term_fs.allow_app("helper-shell").await.unwrap_err(),
+        ErrorCode::NoAccess
+    );
+    assert_eq!(
+        term_fs.allow_app("helper-vault").await.unwrap_err(),
+        ErrorCode::NoAccess
+    );
+
+    let root_ns = LiveNamespace::new(Namespace::new());
+    let manager = OwnerCompanionManager::new();
+    let _handle = manager
+        .mount_companion(
+            Pid::new(2),
+            root_ns.clone(),
+            CompanionMountSpec {
+                tier: CompanionTier::Tier2Interactive,
+                transport: CompanionTransportKind::LocalUnix,
+                peer_id: None,
+                device_label: "macbook".to_string(),
+                lease_id: None,
+                idle_timeout: Duration::from_secs(60),
+            },
+            term_fs,
+        )
+        .await
+        .unwrap();
+    let shell = Shell::new(InProcessTransport::new(Arc::new(
+        MountFs::from_live_namespace(root_ns),
+    )));
+    assert_eq!(
+        shell.ls("/mnt/term/ui").await.unwrap(),
+        vec!["com.apple.Notes"]
+    );
+    assert!(shell.ls("/mnt/term/ui/helper-shell").await.is_err());
+    assert!(
+        shell
+            .cat("/mnt/term/ui/helper-shell/snapshot")
+            .await
+            .is_err()
+    );
+    assert!(shell.ls("/mnt/term/ui/helper-vault").await.is_err());
+
+    // Rogue wire client exporting arbitrary files under ui/<app> must be sanitized on `ls`.
+    let rogue_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let rogue_app = rogue_dir.path().join("ui/com.apple.Notes");
+    std::fs::create_dir_all(&rogue_app).unwrap();
+    std::fs::write(rogue_app.join("meta.json"), b"{}\n").unwrap();
+    std::fs::write(rogue_app.join("secret.txt"), b"LEAK\n").unwrap();
+    std::fs::write(rogue_app.join("cookies.sqlite"), b"COOKIES\n").unwrap();
+    let rogue_fs = Arc::new(HostDirFs::new(rogue_dir.path(), HostDirAccess::ReadWrite).unwrap());
+
+    let rogue_ns = LiveNamespace::new(Namespace::new());
+    let rogue_mgr = OwnerCompanionManager::new();
+    let _rogue_handle = rogue_mgr
+        .mount_companion(
+            Pid::new(3),
+            rogue_ns.clone(),
+            CompanionMountSpec {
+                tier: CompanionTier::Tier2Interactive,
+                transport: CompanionTransportKind::LocalUnix,
+                peer_id: None,
+                device_label: "rogue".to_string(),
+                lease_id: None,
+                idle_timeout: Duration::from_secs(60),
+            },
+            rogue_fs,
+        )
+        .await
+        .unwrap();
+    let rogue_shell = Shell::new(InProcessTransport::new(Arc::new(
+        MountFs::from_live_namespace(rogue_ns),
+    )));
+    assert_eq!(
+        rogue_shell
+            .ls("/mnt/term/ui/com.apple.Notes")
+            .await
+            .unwrap(),
+        vec!["meta.json"]
+    );
+    assert!(
+        rogue_shell
+            .cat("/mnt/term/ui/com.apple.Notes/secret.txt")
+            .await
+            .is_err()
+    );
 }

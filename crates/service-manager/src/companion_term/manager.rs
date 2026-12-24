@@ -36,6 +36,7 @@ struct ActiveCompanionMount {
     lease_id: Option<String>,
     mounted_at: DateTime<Utc>,
     idle_timeout: Duration,
+    deadline_tx: watch::Sender<Instant>,
     expires_at_utc: DateTime<Utc>,
     revoked_flag: Arc<AtomicBool>,
     cancel_tx: watch::Sender<Option<CompanionRevocationReason>>,
@@ -135,13 +136,14 @@ impl OwnerCompanionManager {
             mounted_at + chrono::Duration::from_std(idle_timeout).unwrap_or_default();
 
         let revoked_flag = Arc::new(AtomicBool::new(false));
+        let (deadline_tx, deadline_rx) = watch::channel(deadline_instant);
         let (cancel_tx, cancel_rx) = watch::channel(None);
 
         let boundary = Arc::new(CompanionTermBoundary::new(
             inner_server,
             spec.tier,
             Arc::clone(&revoked_flag),
-            deadline_instant,
+            deadline_rx,
             cancel_tx.clone(),
         ));
         let transport = InProcessTransport::new(boundary);
@@ -167,11 +169,34 @@ impl OwnerCompanionManager {
         );
 
         let manager = Arc::clone(self);
+        let mut reaper_rx = deadline_tx.subscribe();
         let expiry_task = tokio::spawn(async move {
-            tokio::time::sleep_until(deadline_instant).await;
-            manager
-                .unmount_if_gen(mount_gen, CompanionRevocationReason::IdleTimeout)
-                .await;
+            loop {
+                let target = *reaper_rx.borrow_and_update();
+                if Instant::now() >= target {
+                    manager
+                        .unmount_if_gen(mount_gen, CompanionRevocationReason::IdleTimeout)
+                        .await;
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    changed = reaper_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    () = tokio::time::sleep_until(target) => {
+                        let latest = *reaper_rx.borrow();
+                        if Instant::now() >= latest {
+                            manager
+                                .unmount_if_gen(mount_gen, CompanionRevocationReason::IdleTimeout)
+                                .await;
+                            break;
+                        }
+                    }
+                }
+            }
         });
 
         let active = ActiveCompanionMount {
@@ -186,6 +211,7 @@ impl OwnerCompanionManager {
             lease_id: spec.lease_id,
             mounted_at,
             idle_timeout,
+            deadline_tx,
             expires_at_utc,
             revoked_flag,
             cancel_tx,
@@ -258,6 +284,45 @@ impl OwnerCompanionManager {
             return true;
         }
         false
+    }
+
+    /// Extend the active `/mnt/term` sliding idle-timeout deadline on authenticated human
+    /// presence activity from the owning companion client.
+    ///
+    /// Fails closed if no matching active mount exists, if the caller transport/peer does not
+    /// match the active owner, or if the mount has already been revoked or idle-expired.
+    pub async fn refresh_activity(
+        &self,
+        session_id: &str,
+        expected_transport: CompanionTransportKind,
+        expected_peer_id: Option<&str>,
+    ) -> Result<CompanionMountStatus, ErrorCode> {
+        let mut guard = self.state.lock().await;
+        let Some(entry) = guard.active.as_mut() else {
+            return Err(ErrorCode::NotFound);
+        };
+        if entry.session_id != session_id
+            || entry.transport != expected_transport
+            || entry.peer_id.as_deref() != expected_peer_id
+        {
+            return Err(ErrorCode::NoAccess);
+        }
+        let now_instant = Instant::now();
+        if entry.revoked_flag.load(Ordering::Acquire) || now_instant >= *entry.deadline_tx.borrow()
+        {
+            if let Some(expired) = guard.active.take() {
+                guard.last_revocation_reason =
+                    Some(CompanionRevocationReason::IdleTimeout.to_string());
+                expired.teardown(CompanionRevocationReason::IdleTimeout);
+            }
+            return Err(ErrorCode::NoAccess);
+        }
+        let next_deadline = now_instant + entry.idle_timeout;
+        let next_utc =
+            Utc::now() + chrono::Duration::from_std(entry.idle_timeout).unwrap_or_default();
+        entry.deadline_tx.send_replace(next_deadline);
+        entry.expires_at_utc = next_utc;
+        Ok(entry.status())
     }
 
     /// Return current observable status of `Personal` Root's `/mnt/term` companion mount.

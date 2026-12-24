@@ -8,11 +8,11 @@
 
 use std::sync::Arc;
 
-use alan_ap::{FileServer, ImportedFileServer};
+use alan_ap::{ErrorCode, FileServer, ImportedFileServer};
 use alan_service_manager::{
-    CompanionExportHandle, CompanionMountRequest, CompanionMountSpec, CompanionMountStatus,
-    CompanionRevocationReason, CompanionTermFs, CompanionTransportKind, ServiceManager,
-    spawn_companion_export,
+    CompanionActivityRefresher, CompanionExportHandle, CompanionMountRequest, CompanionMountSpec,
+    CompanionMountStatus, CompanionRevocationReason, CompanionTermFs, CompanionTransportKind,
+    ServiceManager, spawn_companion_export,
 };
 use anyhow::{Context, Result, ensure};
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -89,6 +89,17 @@ impl LocalAttachment {
             .session_id
             .unwrap_or_else(|| "companion-local".to_string());
         let lease_expires_at = status.lease_expires_at.unwrap_or_default();
+        let refresh_paths = self.paths.clone();
+        let on_refresh: CompanionActivityRefresher = Arc::new(move |sid: String| {
+            let paths = refresh_paths.clone();
+            Box::pin(async move {
+                let updated = HostCommandPlane::new(paths)
+                    .refresh_companion_term(&sid)
+                    .await
+                    .map_err(|_| ErrorCode::NoAccess)?;
+                Ok(updated.lease_expires_at.unwrap_or_default())
+            })
+        });
         let (read, write) = stream.into_split();
         Ok(spawn_companion_export(
             term_fs,
@@ -96,6 +107,7 @@ impl LocalAttachment {
             write,
             session_id,
             lease_expires_at,
+            on_refresh,
         ))
     }
 }
@@ -107,6 +119,19 @@ impl HostCommandPlane {
         response
             .companion_term
             .context("Host response did not include companion mount status")
+    }
+
+    /// Extend the active local Owner Companion `/mnt/term` sliding idle deadline on authenticated
+    /// human presence activity.
+    pub async fn refresh_companion_term(&self, session_id: &str) -> Result<CompanionMountStatus> {
+        let response = self
+            .call(LocalRequest::RefreshCompanionTerm {
+                session_id: session_id.to_string(),
+            })
+            .await?;
+        response
+            .companion_term
+            .context("Host response did not include refreshed companion mount status")
     }
 
     /// Immediately revoke and unmount any active Owner Companion `/mnt/term` projection
@@ -246,6 +271,27 @@ pub(super) async fn handle_companion_term_status(
     LocalResponse {
         companion_term: Some(service_manager.companion_term().status().await),
         ..LocalResponse::empty(boot_id)
+    }
+}
+
+pub(super) async fn handle_refresh_companion_term(
+    service_manager: &ServiceManager,
+    boot_id: Uuid,
+    session_id: &str,
+) -> LocalResponse {
+    match service_manager
+        .companion_term()
+        .refresh_activity(session_id, CompanionTransportKind::LocalUnix, None)
+        .await
+    {
+        Ok(status) => LocalResponse {
+            companion_term: Some(status),
+            ..LocalResponse::empty(boot_id)
+        },
+        Err(code) => LocalResponse {
+            error: Some(format!("companion activity refresh rejected: {code:?}")),
+            ..LocalResponse::empty(boot_id)
+        },
     }
 }
 

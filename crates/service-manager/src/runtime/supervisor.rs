@@ -112,6 +112,7 @@ pub(super) struct SupervisorRuntime {
     package: Arc<PackageService>,
     supervised_handles: BTreeMap<String, Arc<SupervisedHandle>>,
     local_entry: Arc<LocalEntryService>,
+    companion_term: Arc<crate::OwnerCompanionManager>,
     root: Option<RootAgentProcess>,
     root_pid: Arc<AtomicU64>,
     root_template: RootAgentTemplate,
@@ -228,6 +229,7 @@ impl SupervisorRuntime {
     pub(super) fn from_assembled(
         assembled: SupervisorEnvironment,
         root_pid: Arc<AtomicU64>,
+        companion_term: Arc<crate::OwnerCompanionManager>,
     ) -> Self {
         let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
@@ -252,6 +254,7 @@ impl SupervisorRuntime {
             package: assembled.package,
             supervised_handles: assembled.supervised_handles,
             local_entry: assembled.local_entry,
+            companion_term,
             root: Some(assembled.root),
             root_pid,
             root_template: assembled.root_template,
@@ -453,6 +456,11 @@ impl SupervisorRuntime {
         self.watchers.remove("root-agent");
         self.active.remove("root-agent");
         self.pending.remove("root-agent");
+        self.companion_term
+            .revoke_active(crate::CompanionRevocationReason::ExplicitHostRevoke(
+                "root_session_reset".to_string(),
+            ))
+            .await;
         self.root_pid.store(0, Ordering::Release);
         if let Some(root) = self.root.take() {
             self.agent_runtime.shutdown_root(root).await?;
@@ -528,6 +536,11 @@ impl SupervisorRuntime {
         self.active.remove(name);
         self.invalidate_handles(name).await;
         if name == "root-agent" {
+            self.companion_term
+                .revoke_active(crate::CompanionRevocationReason::ExplicitHostRevoke(
+                    "root_process_exited".to_string(),
+                ))
+                .await;
             let detach_result = if let Some(root) = self.root.take() {
                 self.agent_runtime.detach_root(root, exit_code).await
             } else {
@@ -554,6 +567,11 @@ impl SupervisorRuntime {
             self.procfs.record_exit(Pid::new(pid), 1).await;
             self.active.remove(name);
             if name == "root-agent" {
+                self.companion_term
+                    .revoke_active(crate::CompanionRevocationReason::ExplicitHostRevoke(
+                        "root_launch_failed".to_string(),
+                    ))
+                    .await;
                 self.root_pid.store(0, Ordering::Release);
                 self.agent_runtime.release_process(Pid::new(pid)).await?;
             }
@@ -605,6 +623,11 @@ impl SupervisorRuntime {
             self.pending.remove(dep);
             let active = self.active.remove(dep);
             if dep == "root-agent" {
+                self.companion_term
+                    .revoke_active(crate::CompanionRevocationReason::ExplicitHostRevoke(
+                        "root_cascade_stopped".to_string(),
+                    ))
+                    .await;
                 self.root_pid.store(0, Ordering::Release);
                 if let Some(root) = self.root.take() {
                     self.agent_runtime.shutdown_root(root).await?;
@@ -742,6 +765,11 @@ impl SupervisorRuntime {
         let active = self.active.remove(name);
         let was_running = active.is_some() || (name == "root-agent" && self.root.is_some());
         if name == "root-agent" {
+            self.companion_term
+                .revoke_active(crate::CompanionRevocationReason::ExplicitHostRevoke(
+                    "root_shutdown".to_string(),
+                ))
+                .await;
             self.root_pid.store(0, Ordering::Release);
             if let Some(root) = self.root.take() {
                 self.agent_runtime.shutdown_root(root).await?;
