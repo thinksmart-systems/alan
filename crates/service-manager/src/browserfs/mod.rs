@@ -42,6 +42,10 @@ use async_trait::async_trait;
 use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::sync::Mutex;
 
+pub use act::{
+    BROWSER_HOST_CONFIRM_KEY_ENV, compute_browser_confirm_mac, generate_browser_confirm_key,
+    parse_browser_confirm_key_hex, verify_browser_confirm_mac,
+};
 use bridge::PrimaryBridgeSlot;
 pub use cdp::{CdpBrowserBackend, CdpTargetInfo, CdpTransport};
 pub use cdp_ws::{IsolatedChromiumConfig, WsCdpTransport, resolve_chromium_binary};
@@ -73,6 +77,7 @@ pub struct BrowserFs<B: BrowserBackend> {
     primary_bridge: Option<PrimaryBridgeSlot<B>>,
     active_backend: RwLock<BrowserBackendKind>,
     pending_tab_opens: [Arc<AtomicUsize>; 2],
+    host_confirm_key: Option<[u8; 32]>,
     state: Mutex<FsState>,
 }
 
@@ -100,8 +105,16 @@ impl<B: BrowserBackend> BrowserFs<B> {
                 .map(|(relay, policy)| PrimaryBridgeSlot::new(relay, policy)),
             active_backend: RwLock::new(BrowserBackendKind::Isolated),
             pending_tab_opens: [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))],
+            host_confirm_key: None,
             state: Mutex::new(FsState::new(read_only)),
         }
+    }
+
+    /// Configure the Host-only per-launch HMAC key authenticating `/ctl confirm_yield` commands
+    /// delivered from `FileserverManager` into a confined `browser-fileserver` subprocess.
+    pub fn with_host_confirm_key(mut self, key: [u8; 32]) -> Self {
+        self.host_confirm_key = Some(key);
+        self
     }
 
     pub(super) fn pending_open_counter(&self, backend: BrowserBackendKind) -> &Arc<AtomicUsize> {

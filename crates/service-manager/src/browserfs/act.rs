@@ -2,6 +2,7 @@
 //! high-impact confirmation gating for [`BrowserFs`].
 
 use alan_ap::ErrorCode;
+use sha2::{Digest, Sha256};
 
 use super::BrowserFs;
 use super::policy::{build_high_impact_yield, classify_action_impact, sanitize_url_for_record};
@@ -402,4 +403,71 @@ fn element_identity_matches(prev: &BrowserElement, live: &BrowserElement) -> boo
         && prev.href == live.href
         && prev.sensitive == live.sensitive
         && prev.in_form == live.in_form
+}
+
+/// Host-only environment variable carrying the per-launch 256-bit confirmation HMAC key into
+/// a confined `browser-fileserver` subprocess (never exposed in AgentFS, status, or child Chrome).
+pub const BROWSER_HOST_CONFIRM_KEY_ENV: &str = "ALAN_BROWSERFS_HOST_CONFIRM_KEY";
+
+/// Generate a fresh per-launch 32-byte random key for Host-authenticated yield confirmations.
+pub fn generate_browser_confirm_key() -> [u8; 32] {
+    let mut key = [0u8; 32];
+    key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    key
+}
+
+/// Parse a 64-character hex-encoded 32-byte Host confirmation key.
+pub fn parse_browser_confirm_key_hex(raw: &str) -> Option<[u8; 32]> {
+    let bytes = hex::decode(raw.trim()).ok()?;
+    bytes.try_into().ok()
+}
+
+/// Compute an RFC 2104 HMAC-SHA256 hex tag authenticating a Host `confirm_yield` decision.
+pub fn compute_browser_confirm_mac(key: &[u8; 32], yield_id: &str, approve: bool) -> String {
+    hex::encode(hmac_sha256_confirm(key, yield_id, approve))
+}
+
+/// Constant-time verification of a Host `confirm_yield` HMAC-SHA256 hex tag.
+pub fn verify_browser_confirm_mac(
+    key: &[u8; 32],
+    yield_id: &str,
+    approve: bool,
+    provided_hex: &str,
+) -> bool {
+    let Ok(provided) = hex::decode(provided_hex.trim()) else {
+        return false;
+    };
+    if provided.len() != 32 {
+        return false;
+    }
+    let expected = hmac_sha256_confirm(key, yield_id, approve);
+    let mut diff = 0u8;
+    for (a, b) in expected.iter().zip(provided.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn hmac_sha256_confirm(key: &[u8; 32], yield_id: &str, approve: bool) -> [u8; 32] {
+    const BLOCK_LEN: usize = 64;
+    let mut ipad = [0x36u8; BLOCK_LEN];
+    let mut opad = [0x5cu8; BLOCK_LEN];
+    for (i, byte) in key.iter().enumerate() {
+        ipad[i] ^= byte;
+        opad[i] ^= byte;
+    }
+    let decision = if approve { "approve" } else { "reject" };
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(b"alan-browser-confirm-v1\0");
+    inner.update(yield_id.as_bytes());
+    inner.update(b"\0");
+    inner.update(decision.as_bytes());
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    outer.finalize().into()
 }

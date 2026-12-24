@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use alan_ap::ErrorCode;
 
 use super::BrowserFs;
+use super::act::verify_browser_confirm_mac;
 use super::policy::{sanitize_url_for_record, validate_browser_url};
 use super::tree::{
     Node, TabState, ctl_failure_receipt, ctl_takeover_receipt, parse_single_line_ctl,
@@ -218,6 +219,45 @@ impl<B: BrowserBackend> BrowserFs<B> {
                         Err(err.code)
                     }
                 }
+            }
+            ["confirm_yield", yield_id, decision, mac_hex] => {
+                let approve = match *decision {
+                    "approve" => true,
+                    "reject" => false,
+                    _ => return Err(ErrorCode::BadRequest),
+                };
+                let authenticated = self
+                    .host_confirm_key
+                    .as_ref()
+                    .is_some_and(|key| verify_browser_confirm_mac(key, yield_id, approve, mac_hex));
+                if !authenticated {
+                    let err = BrowserBackendError::new(
+                        ErrorCode::NoAccess,
+                        "BROWSER_CONFIRM_AUTH_FAILED",
+                        "confirming a high-impact browser yield requires Host authentication",
+                    );
+                    self.record_ctl_failure("confirm_yield", None, active_backend, &err)
+                        .await;
+                    return Err(err.code);
+                }
+                if approve {
+                    self.approve_high_impact_yield(yield_id).await?;
+                } else {
+                    self.reject_high_impact_yield(yield_id).await?;
+                }
+                let mut state = self.state.lock().await;
+                state.last_ctl_result = Some(BrowserCtlReceipt::ok(
+                    "confirm_yield",
+                    None,
+                    active_backend,
+                    format!(
+                        "host {} high-impact yield `{yield_id}`",
+                        if approve { "approved" } else { "rejected" }
+                    ),
+                ));
+                state.last_error = None;
+                state.bump(&Node::Status);
+                Ok(())
             }
             _ => Err(ErrorCode::BadRequest),
         }

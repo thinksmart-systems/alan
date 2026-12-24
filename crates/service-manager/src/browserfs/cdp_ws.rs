@@ -419,7 +419,8 @@ async fn spawn_isolated_chromium(
     })?;
 
     let mut cmd = Command::new(&bin);
-    cmd.arg(format!("--user-data-dir={}", profile_dir.display()))
+    cmd.env_remove(super::act::BROWSER_HOST_CONFIRM_KEY_ENV)
+        .arg(format!("--user-data-dir={}", profile_dir.display()))
         .arg("--remote-debugging-address=127.0.0.1")
         .arg("--remote-debugging-port=0")
         .arg("--no-first-run")

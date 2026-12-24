@@ -510,6 +510,72 @@ async fn q_install_browser_fileserver_confined_start_isolated_takeover_and_scope
         b"staged-download-ok\n"
     );
 
+    // High-impact submission on the real confined stdio subprocess fails closed until Host
+    // authenticates single-action approval via `FileserverManager::confirm_browser_high_impact_yield`.
+    rw_shell
+        .write("/mnt/browser/ctl", b"open https://app.example.com/publish")
+        .await
+        .unwrap();
+    assert_eq!(
+        rw_shell
+            .write("/mnt/browser/tabs/iso-tab-2/act", b"click e2")
+            .await,
+        Err(ErrorCode::NoAccess)
+    );
+    let hi_receipt: BrowserActionReceipt = serde_json::from_slice(
+        &rw_shell
+            .cat("/mnt/browser/tabs/iso-tab-2/act")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(hi_receipt.status, "confirmation_required");
+    let hi_yield_id = hi_receipt
+        .high_impact_yield
+        .expect("confined subprocess must emit high_impact_yield")
+        .yield_id;
+
+    // Untrusted agent cannot self-approve over `/mnt/browser/ctl` with a forged MAC.
+    let forged = format!("confirm_yield {hi_yield_id} approve {}\n", "0".repeat(64));
+    assert_eq!(
+        rw_shell.write("/mnt/browser/ctl", forged.as_bytes()).await,
+        Err(ErrorCode::NoAccess)
+    );
+
+    // Host authenticates single-action confirmation via per-launch HMAC key on `FileserverManager`.
+    fs_manager
+        .confirm_browser_high_impact_yield(&hi_yield_id, true)
+        .await
+        .expect("Host HMAC confirmation should succeed on confined subprocess");
+    // Replaying the consumed yield_id must fail closed.
+    assert!(
+        fs_manager
+            .confirm_browser_high_impact_yield(&hi_yield_id, true)
+            .await
+            .is_err()
+    );
+
+    // Retrying the exact approved click now succeeds on the confined subprocess; a second click
+    // without a fresh Host confirmation fails closed again.
+    rw_shell
+        .write("/mnt/browser/tabs/iso-tab-2/act", b"click e2")
+        .await
+        .expect("Host-confirmed high-impact submit must succeed on confined subprocess");
+    let completed: BrowserActionReceipt = serde_json::from_slice(
+        &rw_shell
+            .cat("/mnt/browser/tabs/iso-tab-2/act")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(completed.status, "completed");
+    assert_eq!(
+        rw_shell
+            .write("/mnt/browser/tabs/iso-tab-2/act", b"click e2")
+            .await,
+        Err(ErrorCode::NoAccess)
+    );
+
     // Switch to opt-in scoped primary bridge: ONLY `docs.example.com` tab is visible with indicator!
     rw_shell
         .write("/mnt/browser/ctl", b"switch_backend primary_bridge")

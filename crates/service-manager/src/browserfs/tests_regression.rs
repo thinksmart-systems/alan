@@ -503,3 +503,90 @@ async fn press_populates_native_cdp_key_codes_text_and_rejects_unsupported_keys(
     assert_eq!(bad.code, ErrorCode::BadRequest);
     assert_eq!(bad.error_code, "BROWSER_UNSUPPORTED_KEY");
 }
+
+#[tokio::test]
+async fn host_confirm_yield_ctl_requires_valid_hmac_and_prevents_decision_flip_or_replay() {
+    let tmp = tempfile::tempdir().unwrap();
+    let transport = Arc::new(StubCdpTransport::new());
+    transport.seed_tab(StubTab {
+        id: "tab-hi".to_string(),
+        url: "https://forum.example.com/new".to_string(),
+        title: "New Post".to_string(),
+        elements: vec![BrowserElement {
+            ref_id: "e1".to_string(),
+            role: "button".to_string(),
+            name: "Publish Post".to_string(),
+            value: None,
+            input_type: Some("submit".to_string()),
+            autocomplete: None,
+            href: Some("https://forum.example.com/post".to_string()),
+            sensitive: None,
+            high_impact: None,
+            in_form: true,
+            disabled: false,
+        }],
+        text: "Compose".to_string(),
+        png: vec![0x89, b'P', b'N', b'G'],
+    });
+    let backend = Arc::new(
+        CdpBrowserBackend::isolated(
+            Arc::clone(&transport),
+            &tmp.path().join("profile"),
+            &tmp.path().join("downloads"),
+        )
+        .unwrap(),
+    );
+    let key = generate_browser_confirm_key();
+    assert_eq!(parse_browser_confirm_key_hex(&hex::encode(key)), Some(key));
+    let fs = Arc::new(BrowserFs::new(backend).with_host_confirm_key(key));
+    let server: Arc<dyn FileServer> = fs.clone();
+    let shell = Shell::new(InProcessTransport::new(server));
+
+    assert_eq!(
+        shell.write("/tabs/tab-hi/act", b"click e1").await,
+        Err(ErrorCode::NoAccess)
+    );
+    let receipt: BrowserActionReceipt =
+        serde_json::from_slice(&shell.cat("/tabs/tab-hi/act").await.unwrap()).unwrap();
+    let yield_id = receipt.high_impact_yield.unwrap().yield_id;
+
+    // Forged MAC and decision-flipped MAC (`reject` MAC presented as `approve`) both fail closed.
+    let bad_mac = format!("confirm_yield {yield_id} approve {}\n", "a".repeat(64));
+    assert_eq!(
+        shell.write("/ctl", bad_mac.as_bytes()).await,
+        Err(ErrorCode::NoAccess)
+    );
+    let reject_mac = compute_browser_confirm_mac(&key, &yield_id, false);
+    let flipped = format!("confirm_yield {yield_id} approve {reject_mac}\n");
+    assert_eq!(
+        shell.write("/ctl", flipped.as_bytes()).await,
+        Err(ErrorCode::NoAccess)
+    );
+
+    // Valid Host MAC approves once; replay fails closed with NotFound; status never leaks MAC.
+    let approve_mac = compute_browser_confirm_mac(&key, &yield_id, true);
+    let valid = format!("confirm_yield {yield_id} approve {approve_mac}\n");
+    shell.write("/ctl", valid.as_bytes()).await.unwrap();
+    assert_eq!(
+        shell.write("/ctl", valid.as_bytes()).await,
+        Err(ErrorCode::NotFound)
+    );
+    let status_text = String::from_utf8(shell.cat("/status").await.unwrap()).unwrap();
+    assert!(!status_text.contains(&approve_mac));
+
+    // Action succeeds exactly once, then fails closed again.
+    shell.write("/tabs/tab-hi/act", b"click e1").await.unwrap();
+    assert_eq!(
+        shell.write("/tabs/tab-hi/act", b"click e1").await,
+        Err(ErrorCode::NoAccess)
+    );
+}
+
+#[test]
+fn snapshot_extractor_excludes_hidden_controls_and_closed_dialogs() {
+    let js = cdp::SNAPSHOT_EXTRACTOR_JS;
+    assert!(js.contains("isHiddenTree"));
+    assert!(js.contains(".filter(el => !isHiddenTree(el))"));
+    assert!(js.contains("tag === 'dialog'"));
+    assert!(js.contains("=== 'hidden'"));
+}

@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use alan_service_manager::browserfs::{
-    BrowserFs, CdpBrowserBackend, IsolatedChromiumConfig, PrimaryBridgePolicy, WsCdpTransport,
+    BROWSER_HOST_CONFIRM_KEY_ENV, BrowserFs, CdpBrowserBackend, IsolatedChromiumConfig,
+    PrimaryBridgePolicy, WsCdpTransport, parse_browser_confirm_key_hex,
     resolve_browser_storage_dirs, serve_stdio,
 };
 use anyhow::{Context, Result};
@@ -132,11 +133,13 @@ pub async fn run(args: FileserverBrowserArgs) -> Result<()> {
         None
     };
 
-    let server = Arc::new(BrowserFs::with_primary_bridge(
-        isolated_backend,
-        primary_bridge,
-        args.read_only,
-    ));
+    let mut fs = BrowserFs::with_primary_bridge(isolated_backend, primary_bridge, args.read_only);
+    if let Some(raw_key) = env_non_empty(BROWSER_HOST_CONFIRM_KEY_ENV) {
+        let key = parse_browser_confirm_key_hex(&raw_key)
+            .context("invalid ALAN_BROWSERFS_HOST_CONFIRM_KEY hex")?;
+        fs = fs.with_host_confirm_key(key);
+    }
+    let server = Arc::new(fs);
     serve_stdio(server)
         .await
         .map_err(|err| anyhow::anyhow!("browserfs stdio server failed: {err}"))

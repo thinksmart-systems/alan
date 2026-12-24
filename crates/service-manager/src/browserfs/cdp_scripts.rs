@@ -17,15 +17,55 @@ use super::types::BrowserBackendError;
 pub(super) const SNAPSHOT_EXTRACTOR_JS: &str = r#"(() => {
   const MAX_EL = 256;
   const MAX_TEXT = 8192;
-  const selector = 'a,button,input,textarea,select,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="menuitem"],[role="combobox"],[contenteditable]:not([contenteditable="false"]),form';
-  const nodes = Array.from(document.querySelectorAll(selector)).slice(0, MAX_EL);
-  if (typeof window.__alanNextRef !== 'number' || !Number.isFinite(window.__alanNextRef) || window.__alanNextRef < 1) {
-    window.__alanNextRef = 1;
-  }
   const getStrAttr = (node, attr) => {
     const v = node && node.getAttribute ? node.getAttribute(attr) : null;
     return typeof v === 'string' ? v : null;
   };
+  const isHidden = (node, checkVisibility) => {
+    if (!node || (node.nodeType !== undefined && node.nodeType !== 1)) return false;
+    if (node.hidden) return true;
+    const tag = (node.tagName || '').toLowerCase();
+    if (tag === 'dialog' && !node.open && getStrAttr(node, 'open') === null) return true;
+    if (tag === 'input' && (getStrAttr(node, 'type') || '').toLowerCase() === 'hidden') return true;
+    if (getStrAttr(node, 'aria-hidden') === 'true' || getStrAttr(node, 'hidden') !== null) return true;
+    const checkVis = checkVisibility !== false;
+    if (node.style) {
+      if (node.style.display === 'none' || node.style.contentVisibility === 'hidden') return true;
+      if (checkVis && (node.style.visibility === 'hidden' || node.style.visibility === 'collapse')) return true;
+    }
+    if (typeof window.getComputedStyle === 'function') {
+      try {
+        const st = window.getComputedStyle(node);
+        if (st) {
+          if (st.display === 'none' || st.contentVisibility === 'hidden') return true;
+          if (checkVis && (st.visibility === 'hidden' || st.visibility === 'collapse')) return true;
+        }
+      } catch (_) {}
+    }
+    return false;
+  };
+  const hasComputedStyle = typeof window.getComputedStyle === 'function';
+  const isHiddenTree = (node) => {
+    let cur = node;
+    let prev = null;
+    while (cur && (cur.nodeType === undefined || cur.nodeType === 1)) {
+      const checkVis = (cur === node) || !hasComputedStyle;
+      if (isHidden(cur, checkVis)) return true;
+      if (prev && (cur.tagName || '').toLowerCase() === 'details' && !cur.open && getStrAttr(cur, 'open') === null) {
+        if ((prev.tagName || '').toLowerCase() !== 'summary') return true;
+      }
+      prev = cur;
+      cur = cur.parentElement || cur.parentNode || null;
+    }
+    return false;
+  };
+  const selector = 'a,button,input,textarea,select,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="menuitem"],[role="combobox"],[contenteditable]:not([contenteditable="false"]),form';
+  const nodes = Array.from(document.querySelectorAll(selector))
+    .filter(el => !isHiddenTree(el))
+    .slice(0, MAX_EL);
+  if (typeof window.__alanNextRef !== 'number' || !Number.isFinite(window.__alanNextRef) || window.__alanNextRef < 1) {
+    window.__alanNextRef = 1;
+  }
   const refRe = /^e([1-9][0-9]*)$/;
   const refCounts = new Map();
   for (const el of nodes) {
@@ -63,18 +103,6 @@ pub(super) const SNAPSHOT_EXTRACTOR_JS: &str = r#"(() => {
     return Boolean(el.isContentEditable || (ceAttr !== null && ceAttr.toLowerCase() !== 'false'));
   };
   const skipTags = new Set(['script', 'style', 'noscript', 'template', 'input', 'textarea', 'select', 'option']);
-  const isHidden = (node) => {
-    if (!node || node.nodeType !== 1) return false;
-    if (node.hidden) return true;
-    if (getStrAttr(node, 'aria-hidden') === 'true' || getStrAttr(node, 'hidden') !== null) return true;
-    if (typeof window.getComputedStyle === 'function') {
-      try {
-        const st = window.getComputedStyle(node);
-        if (st && (st.display === 'none' || st.visibility === 'hidden')) return true;
-      } catch (_) {}
-    }
-    return false;
-  };
   const sensitiveNodes = new Set();
   const sensitiveTexts = new Set();
   const extractSafeSubtreeText = (root, maxLen, sep, skipAllEditable) => {
