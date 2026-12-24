@@ -410,7 +410,10 @@ async fn apple_controlled_init_restores_overlay_before_dropping_caps_and_fails_c
     .unwrap();
     let dst_tool = dst_root.join("usr/bin/tool");
     fs::write(&dst_tool, "#!/bin/sh\necho v1\n").unwrap();
-    let old_tool_inode = fs::metadata(&dst_tool).unwrap().ino();
+    // Keep the previous inode open across `tar` extraction (mirroring a running binary)
+    // so filesystems like ext4 cannot immediately recycle the unlinked inode number.
+    let mut old_tool_handle = fs::File::open(&dst_tool).unwrap();
+    let old_tool_inode = old_tool_handle.metadata().unwrap().ino();
 
     let archive_path = overlay_dir.join("rootfs-overlay.tar");
     let tar_status = std::process::Command::new("tar")
@@ -499,6 +502,10 @@ exec '{setpriv}' --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-ne
         old_tool_inode,
         "default tar extraction must unlink-and-recreate existing files onto a fresh inode"
     );
+    let mut old_bytes = String::new();
+    std::io::Read::read_to_string(&mut old_tool_handle, &mut old_bytes).unwrap();
+    assert_eq!(old_bytes, "#!/bin/sh\necho v1\n");
+    drop(old_tool_handle);
     assert_eq!(
         fs::read_to_string(dst_root.join("usr/lib/libtool.so")).unwrap(),
         "v2-lib\n"
