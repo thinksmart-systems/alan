@@ -561,8 +561,7 @@ impl Store {
                         return;
                     }
                     let msg = format!("{err:#}");
-                    store.remote.update(|r| r.last_error = Some(msg.clone()));
-                    store.toast.set(Some((msg, false)));
+                    store.remote.update(|r| r.last_error = Some(msg));
                 }
                 Err(err) => {
                     if store
@@ -572,8 +571,7 @@ impl Store {
                         return;
                     }
                     let msg = format!("{err}");
-                    store.remote.update(|r| r.last_error = Some(msg.clone()));
-                    store.toast.set(Some((msg, false)));
+                    store.remote.update(|r| r.last_error = Some(msg));
                 }
             }
         });

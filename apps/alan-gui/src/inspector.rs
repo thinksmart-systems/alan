@@ -115,54 +115,12 @@ fn policy_pill(label: impl IntoReactive<SharedString>) -> View {
 }
 
 fn mnt_tab(store: Store) -> View {
-    let chrome = crate::platform_chrome::PlatformChrome::current();
     let body_view = view()
         .flex()
         .flex_col()
         .gap(px(20.0))
         .p(px(16.0))
         .child(project_mounts_section(store))
-        .child(when(
-            move || chrome.supports_namespace_reify && store.focus.get().is_some(),
-            move || {
-                let mounted = move || {
-                    store
-                        .focus
-                        .get()
-                        .and_then(|key| store.mounted_paths.with(|m| m.get(&key).cloned()))
-                };
-                let label = move || chrome.mount_action_label(mounted().is_some());
-                view()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        if let Some(parts) = use_part::<ButtonParts>(ids::INSPECTOR_FINDER_MOUNT) {
-                            parts.bind_trigger_with_presence(button_sized_view(
-                                label,
-                                Tone::Plain,
-                                BtnSize::Xs,
-                            ))
-                        } else {
-                            button_sized(label, Tone::Plain, BtnSize::Xs, move || {
-                                if let Some(key) = store.focus.get_untracked() {
-                                    store.toggle_finder_mount(&key);
-                                }
-                            })
-                        },
-                    )
-                    .child(when(
-                        move || mounted().is_some(),
-                        move || {
-                            path(move || {
-                                mounted()
-                                    .map(|p| p.display().to_string())
-                                    .unwrap_or_default()
-                            })
-                        },
-                    ))
-            },
-        ))
         .child(memory_section(store))
         .child(inbox_section(store));
 
@@ -234,27 +192,35 @@ fn project_mounts_section(store: Store) -> View {
             move || store.focused_project().is_some(),
             move || {
                 card()
-                    .p(px(10.0))
-                    .gap(px(4.0))
+                    .p(px(12.0))
+                    .gap(px(8.0))
                     .child(path(move || {
                         store
                             .focused_project()
                             .map(|p| p.canonical_root_path.display().to_string())
                             .unwrap_or_default()
                     }))
-                    .child(caption(move || {
-                        store
-                            .focused_project()
-                            .and_then(|p| p.grant_ref)
-                            .map(|g| format!("grant: {g}"))
-                            .unwrap_or_else(|| "grant: workspace default".into())
-                    }))
-                    .child(button_sized(
-                        "Remove Project",
-                        Tone::Danger,
-                        BtnSize::Xs,
-                        move || store.request_unbind(),
-                    ))
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                caption(move || {
+                                    store
+                                        .focused_project()
+                                        .and_then(|p| p.grant_ref)
+                                        .map(|g| format!("grant: {g}"))
+                                        .unwrap_or_else(|| "grant: workspace default".into())
+                                })
+                                .flex_1(),
+                            )
+                            .child(button_sized(
+                                "Remove Project",
+                                Tone::Danger,
+                                BtnSize::Xs,
+                                move || store.request_unbind(),
+                            )),
+                    )
             },
         ))
         .child(each(
@@ -426,24 +392,70 @@ fn project_mounts_section(store: Store) -> View {
                             ))
                         },
                     ))
-                    .child(
-                        row()
-                            .pt(px(2.0))
-                            .gap(px(6.0))
-                            .child(button_sized(
-                                "Copy attach",
-                                Tone::Plain,
-                                BtnSize::Xs,
-                                move || store.copy_attach(),
-                            ))
-                            .child(when(is_managed, move || {
-                                button_sized("Stop host", Tone::Danger, BtnSize::Xs, move || {
+                    .child({
+                        let chrome = crate::platform_chrome::PlatformChrome::current();
+                        let mounted = move || {
+                            store
+                                .focus
+                                .get()
+                                .and_then(|key| store.mounted_paths.with(|m| m.get(&key).cloned()))
+                        };
+                        let mut actions = row().flex_wrap().gap(px(8.0));
+                        if chrome.supports_namespace_reify {
+                            let finder_label =
+                                move || chrome.mount_action_label(mounted().is_some());
+                            let finder_btn = if let Some(parts) =
+                                use_part::<ButtonParts>(ids::INSPECTOR_FINDER_MOUNT)
+                            {
+                                parts.bind_trigger_with_presence(button_sized_view(
+                                    finder_label,
+                                    Tone::Plain,
+                                    BtnSize::Xs,
+                                ))
+                            } else {
+                                button_sized(finder_label, Tone::Plain, BtnSize::Xs, move || {
                                     if let Some(key) = store.focus.get_untracked() {
-                                        store.request_stop(&key);
+                                        store.toggle_finder_mount(&key);
                                     }
                                 })
-                            })),
-                    )
+                            };
+                            actions = actions.child(finder_btn);
+                        }
+                        column()
+                            .pt(px(4.0))
+                            .gap(px(6.0))
+                            .child(
+                                actions
+                                    .child(button_sized(
+                                        "Copy attach",
+                                        Tone::Plain,
+                                        BtnSize::Xs,
+                                        move || store.copy_attach(),
+                                    ))
+                                    .child(when(is_managed, move || {
+                                        button_sized(
+                                            "Stop host",
+                                            Tone::Danger,
+                                            BtnSize::Xs,
+                                            move || {
+                                                if let Some(key) = store.focus.get_untracked() {
+                                                    store.request_stop(&key);
+                                                }
+                                            },
+                                        )
+                                    })),
+                            )
+                            .child(when(
+                                move || mounted().is_some(),
+                                move || {
+                                    path(move || {
+                                        mounted()
+                                            .map(|p| p.display().to_string())
+                                            .unwrap_or_default()
+                                    })
+                                },
+                            ))
+                    })
             },
         ))
         .child(when(
@@ -748,34 +760,48 @@ fn usage_lines(i: &crate::state::Instance) -> (Vec<UsageLine>, Vec<UsageLine>) {
             });
         }
     }
-    let mut limits = Vec::new();
-    if let Some(b) = &i.snap.budget {
-        limits.push(UsageLine {
-            label: "Run time",
-            value: if b.max_secs > 0 {
-                format!(
-                    "{} / {}",
-                    compact_secs(b.elapsed_secs),
-                    compact_secs(b.max_secs)
-                )
-            } else {
-                compact_secs(b.elapsed_secs)
-            },
-            ratio: (b.max_secs > 0)
-                .then(|| ratio(b.elapsed_secs, b.max_secs))
-                .flatten(),
-        });
-        limits.push(UsageLine {
-            label: "Tool calls",
-            value: format!("{} / {}", b.tool_calls, b.max_tool_calls),
-            ratio: ratio(b.tool_calls, b.max_tool_calls),
-        });
-        limits.push(UsageLine {
-            label: "Model calls",
-            value: format!("{} / {}", b.model_calls, b.max_model_calls),
-            ratio: ratio(b.model_calls, b.max_model_calls),
-        });
-    }
+    let limits = i
+        .snap
+        .budget
+        .as_ref()
+        .map(|b| {
+            vec![
+                UsageLine {
+                    label: "Run time",
+                    value: if b.max_secs > 0 {
+                        format!(
+                            "{} / {}",
+                            compact_secs(b.elapsed_secs),
+                            compact_secs(b.max_secs)
+                        )
+                    } else {
+                        format!("{} / unlimited", compact_secs(b.elapsed_secs))
+                    },
+                    ratio: (b.max_secs > 0)
+                        .then(|| ratio(b.elapsed_secs, b.max_secs))
+                        .flatten(),
+                },
+                UsageLine {
+                    label: "Tool calls",
+                    value: if b.max_tool_calls > 0 {
+                        format!("{} / {}", b.tool_calls, b.max_tool_calls)
+                    } else {
+                        format!("{} / unlimited", b.tool_calls)
+                    },
+                    ratio: ratio(b.tool_calls, b.max_tool_calls),
+                },
+                UsageLine {
+                    label: "Model calls",
+                    value: if b.max_model_calls > 0 {
+                        format!("{} / {}", b.model_calls, b.max_model_calls)
+                    } else {
+                        format!("{} / unlimited", b.model_calls)
+                    },
+                    ratio: ratio(b.model_calls, b.max_model_calls),
+                },
+            ]
+        })
+        .unwrap_or_default();
     (tokens, limits)
 }
 
@@ -786,28 +812,37 @@ fn usage_group_reactive(
     view().child(when(
         move || !lines().is_empty(),
         move || {
-            column()
-                .gap(px(0.0))
-                .child(section(heading).pb(px(4.0)))
-                .child(each(
+            column().gap(px(6.0)).child(section(heading)).child(
+                card().px(px(12.0)).py(px(4.0)).gap(px(0.0)).child(each(
                     lines,
                     |line: &UsageLine| line.label,
-                    |item, _| {
+                    |item, idx| {
                         let label = item.with_untracked(|l| l.label);
                         column()
-                            .gap(px(4.0))
-                            .py(px(6.0))
+                            .gap(px(0.0))
+                            .child(when(move || idx.get() > 0, hairline))
                             .child(
-                                row().child(small(label)).child(view().flex_1()).child(
-                                    mono_small(move || item.get().value).text_color(ink::text),
-                                ),
+                                column()
+                                    .gap(px(5.0))
+                                    .py(px(8.0))
+                                    .child(
+                                        row()
+                                            .gap(px(8.0))
+                                            .child(small(label))
+                                            .child(view().flex_1())
+                                            .child(
+                                                mono_small(move || item.get().value)
+                                                    .text_color(ink::text),
+                                            ),
+                                    )
+                                    .child(when(
+                                        move || item.get().ratio.is_some(),
+                                        move || meter(move || item.get().ratio.unwrap_or(0.0)),
+                                    )),
                             )
-                            .child(when(
-                                move || item.get().ratio.is_some(),
-                                move || meter(move || item.get().ratio.unwrap_or(0.0)),
-                            ))
                     },
-                ))
+                )),
+            )
         },
     ))
 }
@@ -835,15 +870,19 @@ fn usage_tab(store: Store) -> View {
                     .unwrap_or_default()
             };
             column()
-                .gap(px(20.0))
+                .gap(px(16.0))
                 .p(px(16.0))
                 .child(when(
                     move || tokens().is_empty() && limits().is_empty(),
-                    || small("No usage reported yet."),
+                    || card().p(px(12.0)).child(small("No usage reported yet.")),
                 ))
                 .child(usage_group_reactive("Tokens", tokens))
                 .child(usage_group_reactive("Limits", limits))
-                .child(crate::settings::routing::usage_routing_section(store))
+                .child(
+                    card()
+                        .p(px(12.0))
+                        .child(crate::settings::routing::usage_routing_section(store)),
+                )
         },
     ));
     view()
@@ -854,9 +893,11 @@ fn usage_tab(store: Store) -> View {
         .child(when(
             move || store.focused().is_none(),
             || {
-                view()
-                    .p(px(16.0))
-                    .child(small("Usage appears once a session is running."))
+                view().p(px(16.0)).child(
+                    card()
+                        .p(px(12.0))
+                        .child(small("Usage appears once a session is running.")),
+                )
             },
         ))
         .child(
@@ -909,5 +950,29 @@ mod tests {
             parse_grant_row("/mnt/host/repo · read_write"),
             ("/mnt/host/repo".to_string(), "RW".to_string())
         );
+    }
+
+    #[test]
+    fn budget_limits_format_unlimited_execution_seconds_cleanly() {
+        let mut inst = crate::agent_bridge::tests::mock_live_instance("b", "/agent/1", "/agent/1");
+        inst.snap.budget = Some(crate::model::Budget {
+            elapsed_secs: 42,
+            max_secs: 0,
+            tool_calls: 3,
+            max_tool_calls: 50,
+            model_calls: 2,
+            max_model_calls: 0,
+        });
+        let (_, limits) = usage_lines(&inst);
+        assert_eq!(limits.len(), 3);
+        assert_eq!(limits[0].label, "Run time");
+        assert_eq!(limits[0].value, "42s / unlimited");
+        assert_eq!(limits[0].ratio, None);
+        assert_eq!(limits[1].label, "Tool calls");
+        assert_eq!(limits[1].value, "3 / 50");
+        assert!(limits[1].ratio.is_some());
+        assert_eq!(limits[2].label, "Model calls");
+        assert_eq!(limits[2].value, "2 / unlimited");
+        assert_eq!(limits[2].ratio, None);
     }
 }

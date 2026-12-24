@@ -67,6 +67,28 @@ fn code_block(snippet: impl IntoReactive<SharedString>) -> View {
         .child(mono_small(snippet).text_color(ink::text))
 }
 
+/// Stacked integration row: title + status badge on top, full-width description below,
+/// and action buttons cleanly aligned on their own row so long labels never squeeze copy.
+fn integration_row(
+    title: impl IntoReactive<SharedString>,
+    status: impl IntoElement,
+    description: impl IntoReactive<SharedString>,
+    actions: impl IntoElement,
+) -> View {
+    column()
+        .py(px(8.0))
+        .gap(px(8.0))
+        .child(
+            row()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(body(title).font_weight(FontWeight::MEDIUM))
+                .child(status),
+        )
+        .child(small(description))
+        .child(row().pt(px(2.0)).flex_wrap().gap(px(8.0)).child(actions))
+}
+
 pub fn render(store: Store) -> View {
     let state: Signal<IntegrationsSnapshot> = signal(inspect_default());
 
@@ -224,8 +246,9 @@ pub fn render(store: Store) -> View {
                 "External Control Skill",
                 Some("~/.agents/skills/alan-external-control/SKILL.md"),
             ))
-            .child(setting_row(
+            .child(integration_row(
                 "alan-external-control",
+                status_view,
                 move || {
                     state.with(|s| match s.skill_status {
                         SkillStatus::Installed => {
@@ -241,7 +264,7 @@ pub fn render(store: Store) -> View {
                         }
                     })
                 },
-                row().gap(px(8.0)).child(status_view).child(action_btn),
+                action_btn,
             ))
     };
 
@@ -298,8 +321,9 @@ pub fn render(store: Store) -> View {
         column()
             .gap(px(8.0))
             .child(section_head("Codex MCP", Some("~/.codex/config.toml")))
-            .child(setting_row(
+            .child(integration_row(
                 "[mcp_servers.alan]",
+                status_view,
                 move || {
                     state.with(|s| match &s.codex_status {
                         CodexMcpStatus::Configured => {
@@ -318,11 +342,7 @@ pub fn render(store: Store) -> View {
                         }
                     })
                 },
-                row()
-                    .gap(px(8.0))
-                    .child(status_view)
-                    .child(copy_btn)
-                    .child(configure_btn),
+                row().flex_wrap().gap(px(8.0)).child(configure_btn).child(copy_btn),
             ))
             .child(code_block(move || {
                 state.with(|s| integrations::format_codex_toml_snippet(&s.alan_bin))
@@ -351,8 +371,9 @@ pub fn render(store: Store) -> View {
                 "Antigravity MCP",
                 Some("~/.gemini/config/mcp_config.json"),
             ))
-            .child(setting_row(
+            .child(integration_row(
                 "mcpServers.alan",
+                status_view,
                 move || {
                     state.with(|s| match &s.antigravity_status {
                         AntigravityMcpStatus::Configured { path, server_name } => {
@@ -384,7 +405,7 @@ pub fn render(store: Store) -> View {
                         },
                     })
                 },
-                row().gap(px(8.0)).child(status_view).child(copy_btn),
+                copy_btn,
             ))
             .child(code_block(move || {
                 state.with(|s| integrations::format_antigravity_mcp_json(&s.alan_bin))
