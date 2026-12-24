@@ -60,60 +60,62 @@ fn qr_card(store: Store, token: PairingTokenDto) -> View {
         view()
     };
 
-    card()
-        .p(px(16.0))
-        .gap(px(14.0))
-        .child(
-            row()
-                .items_start()
-                .gap(px(16.0))
-                .child(qr_graphic)
+    card().p(px(16.0)).gap(px(14.0)).child(
+        row().items_start().gap(px(16.0)).child(qr_graphic).child(
+            column()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(8.0))
                 .child(
-                    column()
-                        .flex_1()
-                        .min_w(px(0.0))
+                    row()
                         .gap(px(8.0))
-                        .child(
-                            row()
-                                .gap(px(8.0))
-                                .child(body("Pairing QR & Token").font_weight(FontWeight::SEMIBOLD))
-                                .child(pill_tag(ttl_label, true)),
-                        )
-                        .child(small(
-                            "Scan on another device or paste this single-use token into `Alan.app` or `alan remote pair --join`.",
+                        .child(body("Pairing QR & Token").font_weight(FontWeight::SEMIBOLD))
+                        .child(pill_tag(ttl_label, true)),
+                )
+                .child(small(
+                    crate::platform_chrome::PlatformChrome::current().remote_pairing_hint(),
+                ))
+                .child(
+                    view()
+                        .w_full()
+                        .p(px(10.0))
+                        .rounded(px(R_MD))
+                        .border_1()
+                        .border_color(ink::line)
+                        .bg(ink::well)
+                        .child(mono_small(encoded).text_color(ink::text)),
+                )
+                .child(
+                    row()
+                        .gap(px(8.0))
+                        .child(button_sized(
+                            "Copy Token",
+                            Tone::Primary,
+                            BtnSize::Sm,
+                            move || {
+                                drop(set_clipboard_text(copy_token.clone()));
+                                store.toast.set(Some(("Copied pairing token".into(), true)));
+                            },
                         ))
-                        .child(
-                            view()
-                                .w_full()
-                                .p(px(10.0))
-                                .rounded(px(R_MD))
-                                .border_1()
-                                .border_color(ink::line)
-                                .bg(ink::well)
-                                .child(mono_small(encoded).text_color(ink::text)),
-                        )
-                        .child(
-                            row()
-                                .gap(px(8.0))
-                                .child(button_sized("Copy Token", Tone::Primary, BtnSize::Sm, move || {
-                                    drop(set_clipboard_text(copy_token.clone()));
-                                    store
-                                        .toast
-                                        .set(Some(("Copied pairing token".into(), true)));
-                                }))
-                                .child(button_sized("Copy CLI Command", Tone::Plain, BtnSize::Sm, move || {
-                                    drop(set_clipboard_text(copy_cmd.clone()));
-                                    store
-                                        .toast
-                                        .set(Some(("Copied `alan remote pair --join` command".into(), true)));
-                                }))
-                                .child(view().flex_1())
-                                .child(button_sized("Clear", Tone::Quiet, BtnSize::Sm, move || {
-                                    store.clear_remote_pairing_token();
-                                })),
-                        ),
+                        .child(button_sized(
+                            "Copy CLI Command",
+                            Tone::Plain,
+                            BtnSize::Sm,
+                            move || {
+                                drop(set_clipboard_text(copy_cmd.clone()));
+                                store.toast.set(Some((
+                                    "Copied `alan remote pair --join` command".into(),
+                                    true,
+                                )));
+                            },
+                        ))
+                        .child(view().flex_1())
+                        .child(button_sized("Clear", Tone::Quiet, BtnSize::Sm, move || {
+                            store.clear_remote_pairing_token();
+                        })),
                 ),
-        )
+        ),
+    )
 }
 
 fn peer_row(store: Store, peer: PairedPeerDto, idx: usize) -> View {
@@ -398,9 +400,9 @@ pub fn render(store: Store) -> View {
             move || {
                 store.remote.with(|r| {
                     if r.status.enabled {
-                        "Paired Macs and iPhones can attach over encrypted Iroh QUIC (`alan/ap/1`). On AC power, idle system sleep is prevented.".to_string()
+                        "Paired devices can attach over encrypted Iroh QUIC (`alan/ap/1`). On AC power, idle system sleep is prevented.".to_string()
                     } else if r.status.host_running {
-                        "Disabled by default. Turn on to allow paired peers to reach this Mac.".to_string()
+                        crate::platform_chrome::PlatformChrome::current().remote_disabled_copy()
                     } else {
                         "Disabled by default. Turning on starts the canonical Alan host with Remote Reachability enabled.".to_string()
                     }
@@ -448,11 +450,11 @@ pub fn render(store: Store) -> View {
             Some("Zero-account Ed25519 · alan/pair/1"),
         ))
         .child(setting_row(
-            "Share this Mac",
+            crate::platform_chrome::PlatformChrome::current().remote_share_heading(),
             move || {
                 store.remote.with(|r| {
                     if r.status.enabled {
-                        "Generate a short-lived single-use QR code and pairing token for another Mac or iPhone.".to_string()
+                        "Generate a short-lived single-use QR code and pairing token for another device.".to_string()
                     } else {
                         "Enable Remote Reachability above before generating a pairing code.".to_string()
                     }
@@ -490,9 +492,9 @@ pub fn render(store: Store) -> View {
         .child(
             column()
                 .gap(px(8.0))
-                .child(body("Pair with another Mac").font_weight(FontWeight::MEDIUM))
+                .child(body("Pair with another device").font_weight(FontWeight::MEDIUM))
                 .child(small(
-                    "Paste an `alan-pair-v1:...` token generated on your home or office Mac to add mutual Ed25519 trust.",
+                    "Paste an `alan-pair-v1:...` token generated on another Alan host to add mutual Ed25519 trust.",
                 ))
                 .child(
                     row()
@@ -542,7 +544,7 @@ pub fn render(store: Store) -> View {
             move || store.remote.with(|r| r.peers.is_empty()),
             || {
                 view().py(px(16.0)).child(small(
-                    "No paired remote devices yet. Generate a pairing QR above or paste a token from another Mac.",
+                    "No paired remote devices yet. Generate a pairing QR above or paste a token from another device.",
                 ))
             },
         ))

@@ -129,16 +129,20 @@ pub(super) fn controls(
                     &steer,
                     &interrupt,
                 ),
-                Action::Empty => send_control(|| true, "Send  ↩"),
+                Action::Empty => send_control(
+                    || true,
+                    crate::platform_chrome::PlatformChrome::current().send_label(),
+                ),
                 Action::Send => bind(
                     &submit,
                     send_control(
                         || false,
                         move || {
+                            let chrome = crate::platform_chrome::PlatformChrome::current();
                             if command() {
-                                "Run command  ↩"
+                                chrome.run_command_label()
                             } else {
-                                "Send  ↩"
+                                chrome.send_label()
                             }
                         },
                     ),
