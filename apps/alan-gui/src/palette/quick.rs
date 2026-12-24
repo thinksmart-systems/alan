@@ -1,22 +1,25 @@
 use super::*;
 
 pub(super) fn agent_items(store: Store, out: &mut Vec<Item>) {
+    let chrome = crate::platform_chrome::PlatformChrome::current();
     out.extend(crate::desktop::delegation::control_item(store));
     out.extend(crate::desktop::delegation::guide_item(store));
     if store.focused().is_some() {
-        out.push(Item {
-            label: "Mount or unmount namespace in Finder".into(),
-            hint: "alan ns reify".into(),
-            command: Command::ToggleMountFinder,
-        });
+        if chrome.supports_namespace_reify {
+            out.push(Item {
+                label: format!("Mount or unmount namespace in {}", chrome.file_manager),
+                hint: "alan ns reify".into(),
+                command: Command::ToggleMountFinder,
+            });
+        }
         out.push(Item {
             label: "Copy terminal attach command".into(),
-            hint: "⌘⇧C".into(),
+            hint: chrome.shift_mod_key("C"),
             command: Command::CopyAttach,
         });
         out.push(Item {
             label: "Stop the focused run".into(),
-            hint: "⌘.".into(),
+            hint: chrome.mod_key("."),
             command: Command::Stop,
         });
     }

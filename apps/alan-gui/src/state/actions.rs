@@ -384,6 +384,14 @@ impl Store {
     }
 
     pub fn toggle_finder_mount(&self, key: &str) {
+        let chrome = crate::platform_chrome::PlatformChrome::current();
+        if !chrome.supports_namespace_reify {
+            self.toast.set(Some((
+                "Namespace mount is currently supported on macOS only.".into(),
+                false,
+            )));
+            return;
+        }
         if self.quitting.get_untracked() || self.mounting.with_untracked(|m| m.contains(key)) {
             return;
         }
@@ -391,8 +399,10 @@ impl Store {
             self.mounted_paths.update(|m| {
                 m.remove(key);
             });
-            self.toast
-                .set(Some(("Unmounting Finder view…".into(), true)));
+            self.toast.set(Some((
+                format!("Unmounting {} view…", chrome.file_manager),
+                true,
+            )));
             self.drain_resources(vec![mount], None);
             return;
         }
@@ -410,8 +420,10 @@ impl Store {
         let runtime_dir = instance.candidate.runtime_dir;
         let store = *self;
         let k = key.to_string();
-        self.toast
-            .set(Some(("Mounting namespace in Finder…".into(), true)));
+        self.toast.set(Some((
+            format!("Mounting namespace in {}…", chrome.file_manager),
+            true,
+        )));
         let suppress_reveal = nsh_ui_sdk::is_agent_action_in_progress();
         spawn_detached(async move {
             let target = mount_dir.clone();

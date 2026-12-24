@@ -115,6 +115,7 @@ fn policy_pill(label: impl IntoReactive<SharedString>) -> View {
 }
 
 fn mnt_tab(store: Store) -> View {
+    let chrome = crate::platform_chrome::PlatformChrome::current();
     let body_view = view()
         .flex()
         .flex_col()
@@ -122,7 +123,7 @@ fn mnt_tab(store: Store) -> View {
         .p(px(16.0))
         .child(project_mounts_section(store))
         .child(when(
-            move || store.focus.get().is_some(),
+            move || chrome.supports_namespace_reify && store.focus.get().is_some(),
             move || {
                 let mounted = move || {
                     store
@@ -130,13 +131,7 @@ fn mnt_tab(store: Store) -> View {
                         .get()
                         .and_then(|key| store.mounted_paths.with(|m| m.get(&key).cloned()))
                 };
-                let label = move || {
-                    if mounted().is_some() {
-                        "Unmount from Finder"
-                    } else {
-                        "Mount in Finder"
-                    }
-                };
+                let label = move || chrome.mount_action_label(mounted().is_some());
                 view()
                     .flex()
                     .flex_col()
@@ -316,7 +311,12 @@ fn project_mounts_section(store: Store) -> View {
         ))
         .child(when(
             move || store.mount_chips.with(Vec::is_empty),
-            || caption("Mount more folders with ⌘⇧M or /mount. New mounts start read-only."),
+            || {
+                let shortcut = crate::platform_chrome::PlatformChrome::current().shift_mod_key("M");
+                caption(format!(
+                    "Mount more folders with {shortcut} or /mount. New mounts start read-only."
+                ))
+            },
         ))
         .child(when(
             move || store.focused().is_some(),

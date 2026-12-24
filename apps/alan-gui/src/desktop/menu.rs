@@ -1,9 +1,10 @@
 use super::{Store, Target, instance, layout::Environment, namespace, surface::hint};
-use crate::components::*;
+use crate::{components::*, platform_chrome::PlatformChrome};
 use nsh_core::prelude::*;
 pub(crate) fn menu(store: Store, name: &'static str) -> View {
     let d = store.desktop;
-    let item = move |label: &str, detail: &'static str, click: fn(Store)| {
+    let chrome = PlatformChrome::current();
+    let item = move |label: &str, detail: String, click: fn(Store)| {
         row()
             .gap(px(12.))
             .px(px(11.))
@@ -38,7 +39,7 @@ pub(crate) fn menu(store: Store, name: &'static str) -> View {
         .shadow(floating());
     let list = list.rounded(px(R_MD)).left(move || {
         px(if name == "Ask" {
-            80.
+            monitor_left().0
         } else {
             ((store.window_width.get() - 252.) / 2.).max(0.)
         })
@@ -46,53 +47,69 @@ pub(crate) fn menu(store: Store, name: &'static str) -> View {
     let list = match name {
         "Ask" => namespace::reference::destinations(store, list),
         "Window" => list
-            .child(item("Previous window", "⌥[", |s| s.step(-1)))
-            .child(item("Next window", "⌥]", |s| s.step(1)))
-            .child(item("Fit windows", "", |s| {
+            .child(item("Previous window", chrome.alt_key("["), |s| s.step(-1)))
+            .child(item("Next window", chrome.alt_key("]"), |s| s.step(1)))
+            .child(item("Fit windows", String::new(), |s| {
                 s.desktop.board.update(|b| b.retile())
             }))
-            .child(item("Hide window", "", |s| {
+            .child(item("Hide window", String::new(), |s| {
                 if let Some(id) = s.desktop.board.with_untracked(|b| b.active) {
                     s.dismiss(id, false)
                 }
             }))
-            .child(item("Show or restore desktop", "⌘0", |s| {
+            .child(item("Show or restore desktop", chrome.mod_key("0"), |s| {
                 s.toggle_desktop()
             }))
-            .child(item("Agents Monitor", "", |s| s.open_agents_monitor())),
+            .child(item("Agents Monitor", String::new(), |s| {
+                s.open_agents_monitor()
+            })),
         _ => {
-            let mut list = list.child(item(&new_title, "⌘N", |s| s.new_view()));
+            let mut list = list.child(item(&new_title, chrome.mod_key("N"), |s| s.new_view()));
             if bound {
-                list = list.child(item("Chat without project", "⇧⌘N", |s| {
-                    s.new_unbound_view()
-                }));
+                list = list.child(item(
+                    "Chat without project",
+                    chrome.shift_mod_key("N"),
+                    |s| s.new_unbound_view(),
+                ));
             }
             if file {
-                list = list.child(item("Ask about file or selection", "⌘↩", |s| {
-                    s.ask_alan()
-                }));
+                list = list.child(item(
+                    "Ask about file or selection",
+                    chrome.mod_return().into(),
+                    |s| s.ask_alan(),
+                ));
             }
-            list.child(item("Open project…", "⌘O", |s| s.pick_project()))
-                .child(divider_h())
-                .child(item("Quick Open", "⌘K", |s| s.quick("")))
-                .child(item("Agents Monitor", "", |s| s.open_agents_monitor()))
-                .child(item("Namespace", "⇧⌘B", |s| s.browse_active("/")))
-                .child(item("Session history", "", |s| {
-                    s.browse_active(namespace::HISTORY)
-                }))
-                .child(item("Window", "›", |s| {
-                    s.desktop.menu.set(Some("Window"))
-                }))
-                .child(divider_h())
-                .child(item("Cycle appearance", "⇧⌘L", |s| s.cycle_theme()))
-                .child(item("Welcome to Alan", "", |s| {
-                    s.open_tile(Target::Welcome, false)
-                }))
-                .child(item("Check for Updates", "", |s| {
-                    s.open_settings_tab(crate::state::SettingsTab::General);
-                    s.start_update_check(true);
-                }))
-                .child(item("Settings…", "⌘,", |s| s.open_settings()))
+            list.child(item("Open project…", chrome.mod_key("O"), |s| {
+                s.pick_project()
+            }))
+            .child(divider_h())
+            .child(item("Quick Open", chrome.mod_key("K"), |s| s.quick("")))
+            .child(item("Agents Monitor", String::new(), |s| {
+                s.open_agents_monitor()
+            }))
+            .child(item("Namespace", chrome.shift_mod_key("B"), |s| {
+                s.browse_active("/")
+            }))
+            .child(item("Session history", String::new(), |s| {
+                s.browse_active(namespace::HISTORY)
+            }))
+            .child(item("Window", "›".into(), |s| {
+                s.desktop.menu.set(Some("Window"))
+            }))
+            .child(divider_h())
+            .child(item("Cycle appearance", chrome.shift_mod_key("L"), |s| {
+                s.cycle_theme()
+            }))
+            .child(item("Welcome to Alan", String::new(), |s| {
+                s.open_tile(Target::Welcome, false)
+            }))
+            .child(item("Check for Updates", String::new(), |s| {
+                s.open_settings_tab(crate::state::SettingsTab::General);
+                s.start_update_check(true);
+            }))
+            .child(item("Settings…", chrome.mod_key(","), |s| {
+                s.open_settings()
+            }))
         }
     };
     view()
@@ -137,7 +154,10 @@ pub(super) fn selection(store: Store) -> View {
                                 .gap(px(8.))
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(store.desktop.frame_hover()))
-                                .tooltip(hint("Add reference to the original draft   ⌘↩"))
+                                .tooltip(hint(PlatformChrome::current().hint_with_shortcut(
+                                    "Add reference to the original draft",
+                                    PlatformChrome::current().mod_return(),
+                                )))
                                 .on_press(move || store.ask_alan())
                                 .child(
                                     styled("Ask Alan", ts::BODY, 18., move || {
@@ -330,11 +350,18 @@ pub(super) fn update_pill(store: Store) -> View {
 }
 
 pub(crate) fn monitor_left() -> Points {
-    px(nsh_core::element::desktop::title_bar().left.0.max(76.) + 6.)
+    let left = nsh_core::element::desktop::title_bar().left.0;
+    px(PlatformChrome::current().bar_leading_padding(left))
+}
+
+fn bar_right() -> Points {
+    let right = nsh_core::element::desktop::title_bar().right.0;
+    px(PlatformChrome::current().bar_trailing_padding(right))
 }
 
 pub(crate) fn bar(store: Store) -> View {
     let d = store.desktop;
+    let chrome = PlatformChrome::current();
 
     let now = || chrono::Local::now().format("%H:%M").to_string();
     let clock = signal(now());
@@ -347,10 +374,10 @@ pub(crate) fn bar(store: Store) -> View {
     }));
     row()
         .relative()
-        .h(px(crate::BAR))
+        .h(px(chrome.bar_height))
         .flex_shrink_0()
         .pl(monitor_left)
-        .pr(px(14.))
+        .pr(bar_right)
         .gap(px(8.))
         .bg(move || d.frame())
         .child(agents_monitor_capsule(store))
@@ -367,7 +394,9 @@ pub(crate) fn bar(store: Store) -> View {
                 .accessible(true)
                 .role(AccessibilityRole::Button)
                 .label("Settings")
-                .tooltip(hint("Settings   ⌘,"))
+                .tooltip(hint(
+                    chrome.hint_with_shortcut("Settings", &chrome.mod_key(",")),
+                ))
                 .hover(move |s| s.bg(d.frame_hover()))
                 .on_press(move || store.open_settings())
                 .child(symbol(

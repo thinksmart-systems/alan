@@ -684,7 +684,9 @@ pub(crate) fn yield_notification(store: Store) -> View {
                 .child(view().flex_1())
                 .child(inspect_btn)
                 .child(jump_btn)
-                .child(kbd("⌘J"));
+                .child(kbd(
+                    crate::platform_chrome::PlatformChrome::current().mod_key("J")
+                ));
             let mut bar = column()
                 .px(px(10.))
                 .pt(px(6.))

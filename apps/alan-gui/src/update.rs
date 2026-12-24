@@ -531,7 +531,7 @@ impl UpdateState {
             if self.pending_auto_restart {
                 format!("v{ver} installed — waiting for idle to restart")
             } else {
-                format!("v{ver} installed — restart Alan.app to apply")
+                crate::platform_chrome::PlatformChrome::current().restart_to_apply_copy(ver)
             }
         } else if self.applying {
             format!(
@@ -832,16 +832,20 @@ impl Store {
     }
 
     pub fn restart_after_update(self) {
+        let chrome = crate::platform_chrome::PlatformChrome::current();
+        if !chrome.supports_app_bundle_relaunch {
+            self.toast
+                .set(Some((chrome.manual_relaunch_copy().into(), true)));
+            return;
+        }
         let reported = self.update.with_untracked(|st| st.applied_app_path.clone());
         let current_exe = std::env::current_exe().ok();
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let Some(bundle) =
             resolve_target_app_bundle(reported.as_deref(), current_exe.as_deref(), home.as_deref())
         else {
-            self.toast.set(Some((
-                "Alan.app bundle not found — please relaunch manually.".into(),
-                false,
-            )));
+            self.toast
+                .set(Some((chrome.manual_relaunch_copy().into(), false)));
             return;
         };
         self.update.update(|st| {
@@ -865,10 +869,9 @@ impl Store {
         if let Some(path) = bundle
             && let Err(err) = relaunch_app_bundle(&path)
         {
-            self.toast.set(Some((
-                format!("Failed to relaunch Alan.app: {err:#}"),
-                false,
-            )));
+            let app = crate::platform_chrome::PlatformChrome::current().app_label;
+            self.toast
+                .set(Some((format!("Failed to relaunch {app}: {err:#}"), false)));
         }
     }
 }
