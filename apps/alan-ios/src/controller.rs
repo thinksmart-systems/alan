@@ -33,6 +33,7 @@ pub enum UiAction {
     UpdatePairingTokenDraft(String),
     PairWithToken(String),
     PairViaQr,
+    DisconnectHost,
     Refresh,
     UpdateYieldDraft {
         agent_path: String,
@@ -668,6 +669,7 @@ impl AlanIosController {
             }),
             status_banner: self.last_status.clone(),
             update_status: self.update_status.clone(),
+            installed_version: self.installed_version.clone(),
         }
     }
 
@@ -690,6 +692,19 @@ impl AlanIosController {
                 Ok(_) => self.connect_or_reattach().await.map(|_| ()),
                 Err(err) => Err(err),
             },
+            UiAction::DisconnectHost => {
+                self.attachment = None;
+                self.paired_host = None;
+                self.session = LeaseSessionState::default();
+                self.snapshot = MobileSnapshot::default();
+                self.focused_yield_id = None;
+                self.pairing_token_draft.clear();
+                if let Some(path) = &self.paired_host_path {
+                    let _ = std::fs::remove_file(path);
+                }
+                self.last_status = Some("Disconnected from paired Mac".to_string());
+                Ok(())
+            }
             UiAction::Refresh => {
                 if self.attachment.is_some() {
                     self.refresh().await.map(|_| ())
