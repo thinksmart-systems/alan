@@ -816,8 +816,12 @@ impl AlanIosController {
                 Ok(_) => self.connect_or_reattach().await.map(|_| ()),
                 Err(err) => Err(err),
             },
-            UiAction::PairViaQr => match self.pair_via_qr().await {
-                Ok(_) => self.connect_or_reattach().await.map(|_| ()),
+            UiAction::PairViaQr => match self.platform.scan_pairing_qr() {
+                Ok(Some(raw_qr)) => match self.pair_with_raw_token(&raw_qr).await {
+                    Ok(_) => self.connect_or_reattach().await.map(|_| ()),
+                    Err(err) => Err(err),
+                },
+                Ok(None) => Ok(()),
                 Err(err) => Err(err),
             },
             UiAction::DisconnectHost => {

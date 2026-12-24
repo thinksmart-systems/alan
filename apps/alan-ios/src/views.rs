@@ -215,6 +215,7 @@ pub fn home_list_view(
     on_toggle_group: Arc<dyn Fn(String) + Send + Sync>,
     on_open_workstream: Arc<dyn Fn(String) + Send + Sync>,
     on_open_settings: Arc<dyn Fn() + Send + Sync>,
+    on_clear_filter: Arc<dyn Fn() + Send + Sync>,
 ) -> View {
     let mut list = vstack()
         .w_full()
@@ -275,6 +276,41 @@ pub fn home_list_view(
     }
 
     let (needs_you, active, quiet) = group_workstreams(workstreams);
+    if needs_you_only {
+        let clear_cb = Arc::clone(&on_clear_filter);
+        list = list.child(
+            hstack()
+                .w_full()
+                .justify_between()
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(INNER_PREVIEW_RADIUS_PT))
+                .border_curve(BorderCurve::Continuous)
+                .bg(ThemePalette::ACCENT_BLUE_TINT)
+                .child(
+                    text("Filtered · Needs You")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemePalette::ACCENT_BLUE),
+                )
+                .child(
+                    hstack()
+                        .min_h(px(28.0))
+                        .px(px(8.0))
+                        .cursor_pointer()
+                        .on_press(move || {
+                            haptic(Haptic::Selection);
+                            clear_cb();
+                        })
+                        .child(
+                            text("Show All")
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ThemePalette::ACCENT_BLUE),
+                        ),
+                ),
+        );
+    }
     let sections: Vec<(&str, &str, Vec<&WorkstreamSummary>)> = if needs_you_only {
         vec![("needs_you", "Needs You", needs_you)]
     } else {
@@ -661,6 +697,7 @@ pub fn workstream_detail_tape_view(
 pub fn workstream_detail_bottom_dock(
     ws: &WorkstreamSummary,
     blocking_yield: Option<&YieldCard>,
+    status_feedback: Option<&str>,
     yield_draft: String,
     guidance_value: impl IntoReactive<String>,
     read_guidance: Arc<dyn Fn() -> String + Send + Sync>,
@@ -916,7 +953,7 @@ pub fn workstream_detail_bottom_dock(
         dock = dock.scroll_edge_element(Some(scroll_handle), ScrollEdge::Bottom);
     }
 
-    vstack()
+    let mut container = vstack()
         .absolute()
         .bottom(px(0.0))
         .left(px(0.0))
@@ -924,6 +961,34 @@ pub fn workstream_detail_bottom_dock(
         .pb(px(insets.bottom + 14.0))
         .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
         .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT))
-        .pointer_events(PointerEvents::BoxNone)
-        .child(dock)
+        .gap(px(8.0))
+        .pointer_events(PointerEvents::BoxNone);
+
+    if let Some(msg) = status_feedback.map(str::trim).filter(|m| !m.is_empty()) {
+        container = container.child(
+            hstack()
+                .w_full()
+                .justify_center()
+                .pointer_events(PointerEvents::None)
+                .child(
+                    hstack()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(PILL_RADIUS_PT))
+                        .border_curve(BorderCurve::Continuous)
+                        .bg(ThemePalette::SURFACE_GROUPED_CARD)
+                        .border_1()
+                        .border_color(ThemePalette::BORDER_HAIRLINE)
+                        .child(
+                            text(msg.to_string())
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemePalette::TEXT_SECONDARY)
+                                .number_of_lines(2),
+                        ),
+                ),
+        );
+    }
+
+    container.child(dock)
 }

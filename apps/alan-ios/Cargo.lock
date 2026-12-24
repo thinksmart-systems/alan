@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "alan-ios"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "alan-agent-protocol",
  "alan-ap",
@@ -83,6 +83,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "block2",
+ "cc",
  "hex",
  "iroh",
  "nsh-core",

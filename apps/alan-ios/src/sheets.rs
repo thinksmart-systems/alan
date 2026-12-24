@@ -18,8 +18,8 @@ use crate::controller::UiAction;
 use crate::ota_update::UpdateStatus;
 use crate::remote_client::TransportState;
 use crate::theme::{
-    CARD_RADIUS_PT, HIG_CONTROL_GAP_PT, HIG_HORIZONTAL_MARGIN_PT, HIG_MIN_TAP_TARGET_PT,
-    INNER_PREVIEW_RADIUS_PT, PILL_RADIUS_PT, ThemePalette, icons,
+    HIG_CONTROL_GAP_PT, HIG_HORIZONTAL_MARGIN_PT, HIG_MIN_TAP_TARGET_PT, INNER_PREVIEW_RADIUS_PT,
+    PILL_RADIUS_PT, ThemePalette, icons,
 };
 use crate::views::{ActionCallback, MobileUiState, SafeAreaInsets, pill_button};
 
@@ -81,7 +81,7 @@ fn sheet_header(
                 .justify_center()
                 .rounded(px(PILL_RADIUS_PT))
                 .border_curve(BorderCurve::Continuous)
-                .bg(ThemePalette::SURFACE_ELEVATED)
+                .bg(ThemePalette::BORDER_HAIRLINE)
                 .cursor_pointer()
                 .on_press(move || {
                     haptic(Haptic::Selection);
@@ -98,62 +98,80 @@ fn sheet_header(
 fn grouped_section(title: &'static str, card_content: View) -> View {
     vstack()
         .w_full()
-        .gap(px(6.0))
+        .gap(px(7.0))
         .child(
             text(title)
-                .px(px(8.0))
-                .text_size(px(11.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .letter_spacing(px(0.45))
-                .text_color(ThemePalette::TEXT_TERTIARY),
+                .px(px(16.0))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .letter_spacing(px(0.3))
+                .text_color(ThemePalette::TEXT_SECONDARY),
         )
         .child(
             vstack()
                 .w_full()
-                .bg(ThemePalette::SURFACE_CARD)
-                .border_1()
-                .border_color(ThemePalette::BORDER_HAIRLINE)
-                .rounded(px(CARD_RADIUS_PT))
+                .bg(ThemePalette::SURFACE_GROUPED_CARD)
+                .rounded(px(16.0))
                 .border_curve(BorderCurve::Continuous)
                 .overflow_hidden()
                 .child(card_content),
         )
 }
 
-/// Paired machine status row inside Settings & Hosts Sheet.
+fn inset_divider() -> View {
+    view()
+        .w_full()
+        .pl(px(16.0))
+        .child(view().w_full().h(px(0.5)).bg(ThemePalette::BORDER_HAIRLINE))
+}
+
+/// Paired machine hero card inside Settings & Hosts Sheet.
 pub fn host_connection_section(
     host_label: &str,
     transport_state: &TransportState,
     status_banner: Option<&str>,
 ) -> View {
-    let host_name = if host_label.is_empty() {
-        "No Machine Paired".to_string()
-    } else {
+    let is_paired = !host_label.is_empty();
+    let host_name = if is_paired {
         host_label.to_string()
+    } else {
+        "No Machine Paired".to_string()
     };
-    let (transport_detail, status_text, status_color) = match transport_state {
+    let (transport_detail, status_text, status_color, badge_bg, badge_fg) = match transport_state {
         TransportState::Connected { transport_path } => (
-            format!("Iroh QUIC · {transport_path}"),
-            "Connected",
+            format!("Connected · {transport_path}"),
+            "Online",
+            ThemePalette::STATUS_LIVE,
+            ThemePalette::STATUS_LIVE_TINT,
             ThemePalette::STATUS_LIVE,
         ),
         TransportState::Connecting => (
             "Connecting over Iroh…".to_string(),
             "Connecting",
             ThemePalette::STATUS_AMBER,
+            ThemePalette::STATUS_AMBER_TINT,
+            ThemePalette::STATUS_AMBER,
         ),
         TransportState::Suspended { lease_id } => (
-            format!("Lease {lease_id}"),
+            format!("Standby · {lease_id}"),
             "Standby",
             ThemePalette::TEXT_TERTIARY,
+            ThemePalette::SURFACE_ELEVATED,
+            ThemePalette::TEXT_SECONDARY,
         ),
-        TransportState::Offline { reason } => {
-            (reason.clone(), "Offline", ThemePalette::STATUS_DANGER)
-        }
+        TransportState::Offline { reason } => (
+            reason.clone(),
+            "Offline",
+            ThemePalette::STATUS_DANGER,
+            ThemePalette::STATUS_DANGER_TINT,
+            ThemePalette::STATUS_DANGER,
+        ),
         TransportState::Disconnected => (
-            "Scan QR or paste pairing token below".to_string(),
-            "Unpaired",
+            "Scan QR to connect".to_string(),
+            "Not Paired",
             ThemePalette::TEXT_TERTIARY,
+            ThemePalette::SURFACE_ELEVATED,
+            ThemePalette::TEXT_SECONDARY,
         ),
     };
 
@@ -161,9 +179,18 @@ pub fn host_connection_section(
         hstack()
             .w_full()
             .px(px(16.0))
-            .py(px(13.0))
-            .justify_between()
-            .gap(px(10.0))
+            .py(px(14.0))
+            .gap(px(12.0))
+            .child(
+                hstack()
+                    .w(px(40.0))
+                    .h(px(40.0))
+                    .justify_center()
+                    .rounded(px(11.0))
+                    .border_curve(BorderCurve::Continuous)
+                    .bg(badge_bg)
+                    .child(icons::symbol_svg(icons::LAPTOP, 19.0, badge_fg)),
+            )
             .child(
                 vstack()
                     .flex_1()
@@ -171,46 +198,52 @@ pub fn host_connection_section(
                     .gap(px(2.0))
                     .child(
                         text(host_name)
-                            .text_size(px(15.0))
-                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .letter_spacing(px(-0.2))
                             .text_color(ThemePalette::TEXT_PRIMARY)
                             .truncate(),
                     )
                     .child(
                         text(transport_detail)
-                            .text_size(px(11.5))
-                            .font_family("Menlo")
+                            .text_size(px(13.0))
                             .text_color(ThemePalette::TEXT_SECONDARY)
                             .truncate(),
                     ),
             )
             .child(
-                text(status_text)
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(status_color),
+                hstack()
+                    .gap(px(6.0))
+                    .child(
+                        view()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded(px(PILL_RADIUS_PT))
+                            .bg(status_color),
+                    )
+                    .child(
+                        text(status_text)
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(status_color),
+                    ),
             ),
     );
 
     if let Some(msg) = status_banner
         && !msg.trim().is_empty()
     {
-        content = content.child(
-            hstack()
-                .w_full()
-                .px(px(16.0))
-                .py(px(10.0))
-                .border_t_1()
-                .border_color(ThemePalette::BORDER_HAIRLINE)
-                .child(
-                    text(msg.to_string())
-                        .text_size(px(12.5))
-                        .text_color(ThemePalette::TEXT_TERTIARY),
-                ),
+        content = content.child(inset_divider()).child(
+            hstack().w_full().px(px(16.0)).py(px(11.0)).child(
+                text(msg.to_string())
+                    .text_size(px(13.0))
+                    .line_height(LineHeight::Multiple(1.35))
+                    .text_color(ThemePalette::TEXT_SECONDARY),
+            ),
         );
     }
 
-    grouped_section("PAIRED MACHINES", content)
+    grouped_section("MACHINE", content)
 }
 
 /// App Version, OTA Update, and Disconnect section inside Settings & Hosts Sheet.
@@ -223,9 +256,9 @@ pub fn host_update_and_disconnect_section(
 ) -> View {
     let ota_cb = Arc::clone(on_action);
     let disconnect_cb = Arc::clone(on_action);
-    let (ota_label, ota_detail, ota_color, ota_action) = match update_status {
+    let (ota_value, ota_detail, ota_color, ota_action) = match update_status {
         UpdateStatus::Available { latest_version, .. } => (
-            format!("Install v{latest_version} (OTA)"),
+            format!("Install v{latest_version}"),
             None,
             ThemePalette::STATUS_LIVE,
             Some(UiAction::InstallUpdate),
@@ -236,20 +269,20 @@ pub fn host_update_and_disconnect_section(
             ThemePalette::TEXT_TERTIARY,
             None,
         ),
-        UpdateStatus::UpToDate { current_version } => (
-            "Check for Updates".to_string(),
-            Some(format!("Up to date (v{current_version})")),
-            ThemePalette::ACCENT_BLUE,
+        UpdateStatus::UpToDate { .. } => (
+            "Up to Date".to_string(),
+            None,
+            ThemePalette::TEXT_SECONDARY,
             Some(UiAction::CheckForUpdate),
         ),
         UpdateStatus::Error(err) => (
-            "Retry Update Check".to_string(),
+            "Retry".to_string(),
             Some(err.clone()),
             ThemePalette::STATUS_AMBER,
             Some(UiAction::CheckForUpdate),
         ),
         UpdateStatus::Idle => (
-            "Check for Updates".to_string(),
+            "Check".to_string(),
             None,
             ThemePalette::ACCENT_BLUE,
             Some(UiAction::CheckForUpdate),
@@ -267,40 +300,40 @@ pub fn host_update_and_disconnect_section(
                 .justify_between()
                 .child(
                     text("Version")
-                        .text_size(px(15.0))
+                        .text_size(px(15.5))
                         .text_color(ThemePalette::TEXT_PRIMARY),
                 )
                 .child(
                     text(installed_ver.to_string())
-                        .text_size(px(13.5))
-                        .font_family("Menlo")
+                        .text_size(px(15.0))
                         .text_color(ThemePalette::TEXT_SECONDARY),
                 ),
         )
+        .child(inset_divider())
         .child(
-            vstack()
+            hstack()
                 .w_full()
-                .border_t_1()
-                .border_color(ThemePalette::BORDER_HAIRLINE)
+                .min_h(px(HIG_MIN_TAP_TARGET_PT))
+                .px(px(16.0))
+                .py(px(12.0))
+                .justify_between()
+                .cursor_pointer()
+                .on_press(move || {
+                    if let Some(act) = &ota_action {
+                        haptic(Haptic::Impact(HapticImpact::Light));
+                        ota_cb(act.clone());
+                    }
+                })
                 .child(
-                    hstack()
-                        .w_full()
-                        .min_h(px(HIG_MIN_TAP_TARGET_PT))
-                        .px(px(16.0))
-                        .py(px(12.0))
-                        .cursor_pointer()
-                        .on_press(move || {
-                            if let Some(act) = &ota_action {
-                                haptic(Haptic::Impact(HapticImpact::Light));
-                                ota_cb(act.clone());
-                            }
-                        })
-                        .child(
-                            text(ota_label)
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ota_color),
-                        ),
+                    text("Software Update")
+                        .text_size(px(15.5))
+                        .text_color(ThemePalette::TEXT_PRIMARY),
+                )
+                .child(
+                    text(ota_value)
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ota_color),
                 ),
         );
 
@@ -316,21 +349,19 @@ pub fn host_update_and_disconnect_section(
 
     let mut stack = vstack()
         .w_full()
-        .gap(px(16.0))
-        .child(grouped_section("APP", app_rows));
+        .gap(px(20.0))
+        .child(grouped_section("ABOUT", app_rows));
 
     if !host_label.is_empty() {
         stack = stack.child(
             hstack()
                 .w_full()
-                .min_h(px(HIG_MIN_TAP_TARGET_PT))
+                .min_h(px(48.0))
                 .px(px(16.0))
                 .py(px(12.0))
                 .justify_center()
-                .bg(ThemePalette::SURFACE_CARD)
-                .border_1()
-                .border_color(ThemePalette::BORDER_HAIRLINE)
-                .rounded(px(CARD_RADIUS_PT))
+                .bg(ThemePalette::SURFACE_GROUPED_CARD)
+                .rounded(px(16.0))
                 .border_curve(BorderCurve::Continuous)
                 .cursor_pointer()
                 .on_press(move || {
@@ -339,8 +370,8 @@ pub fn host_update_and_disconnect_section(
                     on_close();
                 })
                 .child(
-                    text("Disconnect Paired Machine")
-                        .text_size(px(15.0))
+                    text("Disconnect Machine")
+                        .text_size(px(15.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(ThemePalette::STATUS_DANGER),
                 ),
@@ -349,65 +380,62 @@ pub fn host_update_and_disconnect_section(
     stack
 }
 
-/// Native iOS Settings & Hosts Sheet (`Medium`/`Large` detents, grabber) accepting
-/// reactive connection/OTA slots so live status & updates refresh without remounting the pairing input.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "sheet builder accepting reactive connection/OTA slots, pairing token value, insets, and callbacks"
-)]
-pub fn host_settings_sheet_with_slots(
-    connection_slot: impl IntoElement,
-    update_slot: impl IntoElement,
+/// Progressive-disclosure manual pairing token section rendered inside Settings & Hosts Sheet.
+pub fn manual_token_section(
+    expanded: bool,
     token_value: impl IntoReactive<String>,
     read_token: Arc<dyn Fn() -> String + Send + Sync>,
-    insets: SafeAreaInsets,
+    on_toggle_manual: Arc<dyn Fn() + Send + Sync>,
     on_action: &ActionCallback,
-    on_close: Arc<dyn Fn() + Send + Sync>,
-) -> Dialog {
-    let close_cancel = Arc::clone(&on_close);
-    let close_btn = Arc::clone(&on_close);
-
-    let qr_cb = Arc::clone(on_action);
+) -> View {
     let token_change_cb = Arc::clone(on_action);
     let connect_cb = Arc::clone(on_action);
+    let chevron = if expanded {
+        icons::CHEVRON_DOWN
+    } else {
+        icons::CHEVRON_RIGHT
+    };
 
-    let pair_rows = vstack()
+    let mut card = vstack()
         .w_full()
+        .bg(ThemePalette::SURFACE_GROUPED_CARD)
+        .rounded(px(16.0))
+        .border_curve(BorderCurve::Continuous)
+        .overflow_hidden()
         .child(
             hstack()
                 .w_full()
-                .min_h(px(HIG_MIN_TAP_TARGET_PT))
+                .min_h(px(48.0))
                 .px(px(16.0))
                 .py(px(12.0))
-                .gap(px(8.0))
+                .justify_between()
                 .cursor_pointer()
                 .on_press(move || {
-                    haptic(Haptic::Impact(HapticImpact::Light));
-                    qr_cb(UiAction::PairViaQr);
+                    haptic(Haptic::Selection);
+                    on_toggle_manual();
                 })
-                .child(icons::symbol_svg(
-                    icons::QR_CODE,
-                    16.0,
-                    ThemePalette::ACCENT_BLUE,
-                ))
                 .child(
-                    text("Pair New Machine (QR)…")
-                        .text_size(px(15.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ThemePalette::ACCENT_BLUE),
-                ),
-        )
-        .child(
+                    text("Enter Pairing Token Manually")
+                        .text_size(px(15.5))
+                        .text_color(ThemePalette::TEXT_PRIMARY),
+                )
+                .child(icons::symbol_svg(
+                    chevron,
+                    14.0,
+                    ThemePalette::TEXT_TERTIARY,
+                )),
+        );
+
+    if expanded {
+        card = card.child(inset_divider()).child(
             hstack()
                 .w_full()
-                .px(px(12.0))
-                .py(px(10.0))
+                .px(px(14.0))
+                .py(px(12.0))
                 .gap(px(HIG_CONTROL_GAP_PT))
-                .border_t_1()
-                .border_color(ThemePalette::BORDER_HAIRLINE)
                 .child(
                     input()
-                        .placeholder("Paste alan-pair-v1:… token")
+                        .placeholder("alan-pair-v1:…")
                         .value(token_value)
                         .on_change(move |next: &str| {
                             token_change_cb(UiAction::UpdatePairingTokenDraft(next.to_owned()));
@@ -431,17 +459,58 @@ pub fn host_settings_sheet_with_slots(
                     },
                 )),
         );
+    }
+
+    card
+}
+
+/// Native iOS Settings & Hosts Sheet (`Medium`/`Large` detents, grabber) accepting
+/// reactive connection/manual-token/OTA slots so live status & updates refresh cleanly.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "sheet builder accepting reactive connection, manual token, and OTA slots plus insets and callbacks"
+)]
+pub fn host_settings_sheet_with_slots(
+    connection_slot: impl IntoElement,
+    manual_token_slot: impl IntoElement,
+    update_slot: impl IntoElement,
+    insets: SafeAreaInsets,
+    on_action: &ActionCallback,
+    on_close: Arc<dyn Fn() + Send + Sync>,
+) -> Dialog {
+    let close_cancel = Arc::clone(&on_close);
+    let close_btn = Arc::clone(&on_close);
+    let qr_cb = Arc::clone(on_action);
+
+    let scan_qr_cta = pill_button(
+        "Scan QR Code",
+        Some(icons::QR_CODE),
+        ThemePalette::ACTION_PRIMARY,
+        ThemePalette::TEXT_ON_ACCENT,
+        move || {
+            haptic(Haptic::Impact(HapticImpact::Light));
+            qr_cb(UiAction::PairViaQr);
+        },
+    )
+    .w_full()
+    .min_h(px(50.0));
+
+    let pairing_group = vstack()
+        .w_full()
+        .gap(px(10.0))
+        .child(scan_qr_cta)
+        .child(manual_token_slot);
 
     let body = vstack()
         .w_full()
-        .gap(px(18.0))
-        .pt(px(20.0))
-        .pb(px(insets.bottom + 24.0))
+        .gap(px(22.0))
+        .pt(px(22.0))
+        .pb(px(insets.bottom + 28.0))
         .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
         .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT))
         .child(sheet_header("Settings", None, move || close_btn()))
         .child(connection_slot)
-        .child(grouped_section("PAIR NEW MACHINE", pair_rows))
+        .child(pairing_group)
         .child(update_slot);
 
     modal()
@@ -455,7 +524,7 @@ pub fn host_settings_sheet_with_slots(
             vstack()
                 .w_full()
                 .h_full()
-                .bg(ThemePalette::BG_CANVAS)
+                .bg(ThemePalette::BG_GROUPED)
                 .child(scroll().flex_1().w_full().child(body)),
         )
 }
@@ -472,6 +541,14 @@ pub fn host_settings_sheet(
         &state.transport_state,
         state.status_banner.as_deref(),
     );
+    let token_snapshot = state.pairing_token_draft.clone();
+    let manual = manual_token_section(
+        false,
+        state.pairing_token_draft.clone(),
+        Arc::new(move || token_snapshot.clone()),
+        Arc::new(|| {}),
+        on_action,
+    );
     let update = host_update_and_disconnect_section(
         &state.host_label,
         &state.update_status,
@@ -479,16 +556,7 @@ pub fn host_settings_sheet(
         on_action,
         Arc::clone(&on_close),
     );
-    let token_snapshot = state.pairing_token_draft.clone();
-    host_settings_sheet_with_slots(
-        conn,
-        update,
-        state.pairing_token_draft.clone(),
-        Arc::new(move || token_snapshot.clone()),
-        insets,
-        on_action,
-        on_close,
-    )
+    host_settings_sheet_with_slots(conn, manual, update, insets, on_action, on_close)
 }
 
 fn diff_stats_label(diff: &str) -> String {

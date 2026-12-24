@@ -82,6 +82,12 @@ fn all_vector_icons_parse_to_non_empty_canvas_paths() {
         );
         let _canvas = icons::symbol_svg(spec, 18.0, ThemePalette::TEXT_PRIMARY);
     }
+    let wordmark_ops = nsh_core::canvas::parse_svg_path(icons::ALAN_WORDMARK_PATH);
+    assert!(
+        !wordmark_ops.is_empty(),
+        "desktop Alan wordmark SVG path must parse cleanly"
+    );
+    let _wordmark = icons::alan_wordmark(21.0, ThemePalette::TEXT_PRIMARY);
 }
 
 #[test]
@@ -282,7 +288,16 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
         &state.transport_state,
         &state.update_status,
         false,
-        state.status_banner.as_deref(),
+        insets,
+        None,
+        Arc::clone(&noop),
+        Arc::clone(&noop),
+    );
+    let _home_top_unpaired = home_top_chrome(
+        "",
+        &TransportState::Disconnected,
+        &UpdateStatus::Idle,
+        false,
         insets,
         None,
         Arc::clone(&noop),
@@ -328,6 +343,19 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
         Arc::clone(&toggle_group),
         Arc::clone(&open_ws),
         Arc::clone(&noop),
+        Arc::clone(&noop),
+    );
+    let _home_list_filtered = home_list_view(
+        std::slice::from_ref(&ws),
+        std::slice::from_ref(&card),
+        "officelab",
+        true,
+        &empty_collapsed,
+        insets,
+        Arc::clone(&toggle_group),
+        Arc::clone(&open_ws),
+        Arc::clone(&noop),
+        Arc::clone(&noop),
     );
     let _empty_home = home_list_view(
         &[],
@@ -339,13 +367,13 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
         toggle_group,
         open_ws,
         Arc::clone(&noop),
+        Arc::clone(&noop),
     );
 
     // Level 2: Detail top chrome, continuous editorial Tape, and morphing Decision/Reply dock.
     let _detail_top = detail_top_chrome(
         &ws.title,
         "officelab · /agent/200",
-        Some("Biometric confirmation cancelled"),
         insets,
         None,
         Arc::clone(&noop),
@@ -371,6 +399,7 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
     let _decision_dock = workstream_detail_bottom_dock(
         &ws,
         Some(&card),
+        Some("Biometric confirmation cancelled"),
         String::new(),
         String::new(),
         Arc::new(String::new),
@@ -381,6 +410,7 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
     );
     let _reply_dock = workstream_detail_bottom_dock(
         &ws,
+        None,
         None,
         String::new(),
         "Looks good".to_string(),
@@ -494,4 +524,14 @@ async fn ota_update_controller_detects_newer_version_and_opens_itms_services_url
             current_version: "0.2.1".to_string(),
         }
     );
+
+    // Dismissing the QR scanner returns cleanly without setting a stale error banner.
+    let mut qr_ctrl = AlanIosController::new(
+        Arc::new(HostStubPlatform::default()),
+        Arc::new(NoopConnector),
+        "Morris iPhone Air",
+        None,
+    );
+    let after_cancel = qr_ctrl.handle_action(UiAction::PairViaQr).await;
+    assert_eq!(after_cancel.status_banner, None);
 }

@@ -1,7 +1,9 @@
 //! Floating iOS 26 Liquid Glass top chrome for the Two-Layer Apple HIG shell:
 //! - **Level 1 (Home)**: 3 crisp elements in 1 row below top safe area:
-//!   minimal `Alan` monogram · Floating Liquid Glass Host Switcher Pill (`laptop` + live dot + host + `⌄`)
-//!   · Paired Liquid Glass Pill (Filter toggle + Settings gear with amber OTA dot).
+//!   canonical desktop `Alan` wordmark (`Go Medium` vector path) · Floating Liquid Glass
+//!   Host Switcher Pill (`laptop` + live dot + host + `⌄`) · Right Liquid Glass Pill
+//!   (single circular Settings gear when unpaired, or paired `[Filter | Settings]` capsule
+//!   once paired, with amber OTA dot when an update is available).
 //! - **Level 2 (Workstream Detail)**: `< Alan` Liquid Glass back pill · title/subtitle · `···` Actions button.
 
 use std::sync::Arc;
@@ -49,10 +51,11 @@ pub fn detail_top_clearance(insets: SafeAreaInsets) -> f32 {
 }
 
 /// Level 1 Home floating Liquid Glass top bar (3 crisp elements in 1 row below top safe area):
-/// - Left: minimal `Alan` monogram mark.
+/// - Left: canonical desktop `Alan` wordmark (`Go Medium, 22pt, tracking -1.1pt`).
 /// - Center-left: Floating Liquid Glass Host Switcher Pill (`laptop` + live dot + host name + `⌄`).
-/// - Right: Paired Liquid Glass Pill containing Filter (`needs_you_only` toggle) + Settings gear
-///   (with subtle amber dot when an OTA update is available) inside ONE shared glass capsule.
+/// - Right: Circular Settings gear pill when unpaired, or paired `[Filter | Settings]` Liquid Glass
+///   capsule once paired (with solid blue active badge when `needs_you_filter` is on and subtle
+///   amber dot when an OTA update is available).
 #[allow(
     clippy::too_many_arguments,
     reason = "pure top chrome projection taking host/transport/update/filter state, insets, scroll ref, and callbacks"
@@ -62,29 +65,26 @@ pub fn home_top_chrome(
     transport_state: &TransportState,
     update_status: &UpdateStatus,
     needs_you_filter: bool,
-    status_banner: Option<&str>,
     insets: SafeAreaInsets,
     scroll_ref: Option<ElementRef>,
     on_toggle_filter: Arc<dyn Fn() + Send + Sync>,
     on_open_settings: Arc<dyn Fn() + Send + Sync>,
 ) -> View {
     let has_ota_update = matches!(update_status, UpdateStatus::Available { .. });
+    let is_paired = !host_label.is_empty();
     let dot_color = status_dot_color(transport_state);
-    let host_title = if host_label.is_empty() {
-        "Pair Mac".to_string()
-    } else {
+    let host_title = if is_paired {
         host_label.to_string()
+    } else {
+        "Pair Mac".to_string()
     };
     let open_host_sheet = Arc::clone(&on_open_settings);
 
-    // 1. Minimal Alan brand monogram on the left.
-    let brand_mark = hstack().min_h(px(HIG_MIN_TAP_TARGET_PT)).pr(px(2.0)).child(
-        text("Alan")
-            .text_size(px(19.0))
-            .font_weight(FontWeight::BOLD)
-            .letter_spacing(px(-0.6))
-            .text_color(ThemePalette::TEXT_PRIMARY),
-    );
+    // 1. Canonical desktop Alan wordmark (Go Medium, 22pt, tracking -1.1pt) on the left.
+    let brand_mark = hstack()
+        .min_h(px(HIG_MIN_TAP_TARGET_PT))
+        .pr(px(2.0))
+        .child(icons::alan_wordmark(21.0, ThemePalette::TEXT_PRIMARY));
 
     // 2. Center-left Floating Liquid Glass Host Switcher Pill (laptop + dot + host + ⌄).
     let host_pill = hstack()
@@ -128,30 +128,15 @@ pub fn home_top_chrome(
             ThemePalette::TEXT_TERTIARY,
         ));
 
-    // 3. Right Paired Liquid Glass Pill: Filter toggle + Settings gear inside ONE shared capsule.
-    let filter_color = if needs_you_filter {
-        ThemePalette::ACCENT_BLUE
-    } else {
-        ThemePalette::TEXT_PRIMARY
-    };
-    let mut filter_btn = hstack()
-        .w(px(40.0))
-        .h(px(HIG_MIN_TAP_TARGET_PT))
-        .justify_center()
-        .rounded(px(PILL_RADIUS_PT))
-        .cursor_pointer()
-        .on_press(move || {
-            haptic(Haptic::Selection);
-            on_toggle_filter();
-        })
-        .child(icons::symbol_svg(icons::FILTER, 17.0, filter_color));
-    if needs_you_filter {
-        filter_btn = filter_btn.bg(ThemePalette::ACCENT_BLUE_TINT);
-    }
-
+    // 3. Right Liquid Glass control: single circular Settings gear when unpaired, or
+    // paired [Filter | Settings] capsule once paired so Filter always acts on real workstreams.
     let mut gear_btn = hstack()
         .relative()
-        .w(px(40.0))
+        .w(px(if is_paired {
+            40.0
+        } else {
+            HIG_MIN_TAP_TARGET_PT
+        }))
         .h(px(HIG_MIN_TAP_TARGET_PT))
         .justify_center()
         .rounded(px(PILL_RADIUS_PT))
@@ -178,17 +163,56 @@ pub fn home_top_chrome(
         );
     }
 
-    let paired_right_pill = hstack()
-        .min_h(px(HIG_MIN_TAP_TARGET_PT))
-        .px(px(4.0))
-        .gap(px(2.0))
-        .rounded(px(PILL_RADIUS_PT))
-        .border_curve(BorderCurve::Continuous)
-        .bg(ThemePalette::glass_chrome_tint())
-        .backdrop_blur(px(24.0))
-        .glass_effect(GlassEffect::Regular.interactive())
-        .child(filter_btn)
-        .child(gear_btn);
+    let right_pill = if is_paired {
+        let filter_icon_color = if needs_you_filter {
+            ThemePalette::TEXT_ON_ACCENT
+        } else {
+            ThemePalette::TEXT_PRIMARY
+        };
+        let mut filter_badge = hstack()
+            .w(px(34.0))
+            .h(px(34.0))
+            .justify_center()
+            .rounded(px(PILL_RADIUS_PT))
+            .child(icons::symbol_svg(icons::FILTER, 16.0, filter_icon_color));
+        if needs_you_filter {
+            filter_badge = filter_badge.bg(ThemePalette::ACCENT_BLUE);
+        }
+        let filter_btn = hstack()
+            .w(px(40.0))
+            .h(px(HIG_MIN_TAP_TARGET_PT))
+            .justify_center()
+            .rounded(px(PILL_RADIUS_PT))
+            .cursor_pointer()
+            .on_press(move || {
+                haptic(Haptic::Selection);
+                on_toggle_filter();
+            })
+            .child(filter_badge);
+
+        hstack()
+            .min_h(px(HIG_MIN_TAP_TARGET_PT))
+            .px(px(4.0))
+            .gap(px(2.0))
+            .rounded(px(PILL_RADIUS_PT))
+            .border_curve(BorderCurve::Continuous)
+            .bg(ThemePalette::glass_chrome_tint())
+            .backdrop_blur(px(24.0))
+            .glass_effect(GlassEffect::Regular.interactive())
+            .child(filter_btn)
+            .child(gear_btn)
+    } else {
+        hstack()
+            .w(px(HIG_MIN_TAP_TARGET_PT))
+            .h(px(HIG_MIN_TAP_TARGET_PT))
+            .justify_center()
+            .rounded(px(PILL_RADIUS_PT))
+            .border_curve(BorderCurve::Continuous)
+            .bg(ThemePalette::glass_chrome_tint())
+            .backdrop_blur(px(24.0))
+            .glass_effect(GlassEffect::Regular.interactive())
+            .child(gear_btn)
+    };
 
     let left_group = hstack()
         .flex_1()
@@ -204,13 +228,13 @@ pub fn home_top_chrome(
         .gap(px(HIG_CONTROL_GAP_PT))
         .pointer_events(PointerEvents::BoxNone)
         .child(left_group)
-        .child(paired_right_pill);
+        .child(right_pill);
 
     if let Some(scroll_handle) = scroll_ref {
         row = row.scroll_edge_element(Some(scroll_handle), ScrollEdge::Top);
     }
 
-    let mut chrome = vstack()
+    vstack()
         .absolute()
         .top(px(0.0))
         .left(px(0.0))
@@ -218,48 +242,17 @@ pub fn home_top_chrome(
         .pt(px(insets.top + 8.0))
         .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
         .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT))
-        .gap(px(6.0))
         .pointer_events(PointerEvents::BoxNone)
-        .child(row);
-
-    if let Some(banner) = status_banner
-        && !banner.trim().is_empty()
-    {
-        chrome = chrome.child(
-            hstack()
-                .pointer_events(PointerEvents::None)
-                .px(px(12.0))
-                .py(px(5.0))
-                .rounded(px(PILL_RADIUS_PT))
-                .border_curve(BorderCurve::Continuous)
-                .bg(ThemePalette::SURFACE_CARD)
-                .border_1()
-                .border_color(ThemePalette::BORDER_HAIRLINE)
-                .child(
-                    text(banner.to_string())
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ThemePalette::TEXT_SECONDARY)
-                        .number_of_lines(1),
-                ),
-        );
-    }
-
-    chrome
+        .child(row)
 }
 
 /// Level 2 Workstream Detail push navigation bar:
 /// - Left: `< Alan` Liquid Glass back pill.
 /// - Center: Workstream title + mono `host · /agent/<pid>` subtitle.
 /// - Right: `···` circular Liquid Glass button opening the Actions sheet (`Takeover` / `Hand Back`, `Interrupt`).
-#[allow(
-    clippy::too_many_arguments,
-    reason = "pure detail top chrome projection taking title, subtitle, optional banner, insets, scroll ref, and callbacks"
-)]
 pub fn detail_top_chrome(
     title: &str,
     subtitle: &str,
-    status_banner: Option<&str>,
     insets: SafeAreaInsets,
     scroll_ref: Option<ElementRef>,
     on_back: Arc<dyn Fn() + Send + Sync>,
@@ -348,7 +341,7 @@ pub fn detail_top_chrome(
         row = row.scroll_edge_element(Some(scroll_handle), ScrollEdge::Top);
     }
 
-    let mut chrome = vstack()
+    vstack()
         .absolute()
         .top(px(0.0))
         .left(px(0.0))
@@ -356,32 +349,6 @@ pub fn detail_top_chrome(
         .pt(px(insets.top + 8.0))
         .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
         .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT))
-        .gap(px(6.0))
         .pointer_events(PointerEvents::BoxNone)
-        .child(row);
-
-    if let Some(banner) = status_banner
-        && !banner.trim().is_empty()
-    {
-        chrome = chrome.child(
-            hstack()
-                .pointer_events(PointerEvents::None)
-                .px(px(12.0))
-                .py(px(5.0))
-                .rounded(px(PILL_RADIUS_PT))
-                .border_curve(BorderCurve::Continuous)
-                .bg(ThemePalette::SURFACE_CARD)
-                .border_1()
-                .border_color(ThemePalette::BORDER_HAIRLINE)
-                .child(
-                    text(banner.to_string())
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ThemePalette::TEXT_SECONDARY)
-                        .number_of_lines(1),
-                ),
-        );
-    }
-
-    chrome
+        .child(row)
 }

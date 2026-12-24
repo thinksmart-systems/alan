@@ -434,7 +434,7 @@ impl PlatformIos for IosPlatformAdapter {
     }
 
     fn scan_pairing_qr(&self) -> Result<Option<String>> {
-        Ok(None)
+        present_ios_qr_scanner()
     }
 
     fn register_apns_token(&self) -> Result<Option<String>> {
@@ -465,6 +465,61 @@ impl PlatformIos for IosPlatformAdapter {
 
     fn open_url(&self, url: &str) -> Result<()> {
         open_ios_url(url)
+    }
+}
+
+#[cfg(target_os = "ios")]
+unsafe extern "C" {
+    fn alan_ios_present_qr_scanner(
+        ctx: *mut std::ffi::c_void,
+        cb: extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int, *const std::ffi::c_char),
+    );
+}
+
+#[cfg(target_os = "ios")]
+type QrScanOutcome = std::result::Result<Option<String>, String>;
+
+#[cfg(target_os = "ios")]
+extern "C" fn qr_scanner_callback(
+    ctx: *mut std::ffi::c_void,
+    status: std::ffi::c_int,
+    utf8_text: *const std::ffi::c_char,
+) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` was created via `Box::into_raw` in `present_ios_qr_scanner` and the ObjC
+    // scanner guarantees `cb` is invoked at most once.
+    let tx = unsafe { Box::from_raw(ctx.cast::<std::sync::mpsc::SyncSender<QrScanOutcome>>()) };
+    let text = if utf8_text.is_null() {
+        None
+    } else {
+        // SAFETY: ObjC passes a valid NUL-terminated UTF-8 string pointer when non-null.
+        unsafe { std::ffi::CStr::from_ptr(utf8_text) }
+            .to_str()
+            .ok()
+            .map(str::to_owned)
+    };
+    let outcome = match status {
+        1 => Ok(text),
+        2 => Err(text.unwrap_or_else(|| "QR scanner failed".to_string())),
+        _ => Ok(None),
+    };
+    let _ = tx.send(outcome);
+}
+
+#[cfg(target_os = "ios")]
+fn present_ios_qr_scanner() -> Result<Option<String>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<QrScanOutcome>(1);
+    let ctx = Box::into_raw(Box::new(tx)).cast::<std::ffi::c_void>();
+    // SAFETY: `ctx` owns the boxed sender and `qr_scanner_callback` reclaims it exactly once.
+    unsafe {
+        alan_ios_present_qr_scanner(ctx, qr_scanner_callback);
+    }
+    match rx.recv() {
+        Ok(Ok(payload)) => Ok(payload),
+        Ok(Err(message)) => anyhow::bail!("{message}"),
+        Err(_) => Ok(None),
     }
 }
 
