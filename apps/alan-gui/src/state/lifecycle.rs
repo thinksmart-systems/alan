@@ -616,8 +616,8 @@ impl Store {
         } else if let Some(inst) = self.project_boot(dir) {
             self.select_instance(inst.key());
         } else {
-            self.choosing_boot.set(Some(dir.to_owned()));
             self.quick("");
+            self.choosing_boot.set(Some(dir.to_owned()));
         }
     }
 
@@ -829,7 +829,7 @@ impl Store {
     }
 
     pub fn open_mount_picker(&self) {
-        self.palette_open.set(false);
+        self.close_palette();
         self.mount_picker_query.set(String::new());
         self.mount_picker_open.set(true);
         self.refresh_host_grants();

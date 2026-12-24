@@ -656,6 +656,9 @@ impl Store {
     pub(crate) fn quick(&self, query: &str) {
         self.desktop.menu.set(None);
         self.mount_picker_open.set(false);
+        if self.choosing_boot.get_untracked().is_some() {
+            self.choosing_boot.set(None);
+        }
         self.palette_query.set(query.into());
         self.palette_open.set(true);
         self.scan_with_feedback(false);

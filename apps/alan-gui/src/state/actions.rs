@@ -541,7 +541,7 @@ impl Store {
             self.select_yield(attention);
             self.settings_open.set(false);
             self.mount_picker_open.set(false);
-            self.palette_open.set(false);
+            self.close_palette();
             self.open_agent(attention.key.clone(), attention.agent.clone(), false);
         });
     }

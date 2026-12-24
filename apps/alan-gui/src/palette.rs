@@ -29,6 +29,15 @@ fn guarded_control_for_command(command: &Command) -> Option<&'static str> {
 
 /// Registers Command Palette (`PALETTE_OPEN` + revealed `PALETTE_QUERY` combobox).
 pub(crate) fn register_palette_controls(store: Store) {
+    effect(move || {
+        if !store.palette_open.get() && store.choosing_boot.get_untracked().is_some() {
+            crate::state::spawn_detached(async move {
+                if !store.palette_open.try_get().unwrap_or(true) {
+                    let _ = store.choosing_boot.try_set(None);
+                }
+            });
+        }
+    });
     let _ = use_dialog_parts(
         DialogPartsConfig::new(
             ids::PALETTE_OPEN,
