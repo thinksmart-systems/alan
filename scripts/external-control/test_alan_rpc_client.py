@@ -117,6 +117,57 @@ class AlanRpcClientTest(unittest.TestCase):
             settled = client.wait_for_settled()
             self.assertEqual(settled["type"], "agent_settled")
 
+    def test_submit_and_collect_returns_text_tool_calls_and_terminal_event(self) -> None:
+        collect_mock = r"""
+import json, sys
+
+def send(obj):
+    sys.stdout.buffer.write(json.dumps(obj).encode("utf-8") + b"\n")
+    sys.stdout.buffer.flush()
+
+buf = bytearray()
+while chunk := (sys.stdin.buffer.read1(64) if hasattr(sys.stdin.buffer, "read1") else sys.stdin.buffer.read(1)):
+    buf.extend(chunk)
+    while b"\n" in buf:
+        idx = buf.index(b"\n")
+        line = bytes(buf[:idx]).rstrip(b"\r")
+        del buf[: idx + 1]
+        if not line:
+            continue
+        req = json.loads(line.decode("utf-8"))
+        send({"type": "response", "id": req["id"], "command": req["command"], "success": True, "data": {"submission_id": "sub-1"}})
+        if req.get("message") == "need-yield":
+            send({"type": "text_delta", "submission_id": "sub-1", "text": "before yield"})
+            send({"type": "pending_request", "request_id": "req-9", "kind": "confirmation", "prompt": "Proceed?"})
+            continue
+        send({"type": "text_delta", "submission_id": "sub-1", "text": "hello "})
+        send({"type": "text_delta", "submission_id": "sub-1", "delta": "world"})
+        send({"type": "tool_start", "submission_id": "sub-1", "name": "read_file"})
+        send({"type": "tool_end", "submission_id": "sub-1", "name": "read_file"})
+        send({"type": "error", "submission_id": "sub-1", "error_code": "RUNTIME_ERROR", "message": "boom"})
+        send({"type": "turn_finished", "submission_id": "sub-1", "status": "completed"})
+        send({"type": "agent_settled", "quiesced": True, "active_children": 0, "pending_requests": 0})
+"""
+        client = AlanRpcClient(command_override=[sys.executable, "-u", "-c", collect_mock])
+        with client.start():
+            result = client.submit_and_collect("hello", timeout=5.0)
+            self.assertEqual(result["submission_id"], "sub-1")
+            self.assertEqual(result["text"], "hello world")
+            self.assertEqual(result["event"]["type"], "turn_finished")
+            self.assertEqual(result["event"]["status"], "completed")
+            self.assertTrue(result["settled"])
+            self.assertEqual(result["tool_calls"], 1)
+            self.assertEqual(len(result["errors"]), 1)
+            self.assertEqual(result["errors"][0]["message"], "boom")
+
+            yielded = client.submit_and_collect("need-yield", timeout=5.0, stop_on_yield=True)
+            self.assertEqual(yielded["text"], "before yield")
+            self.assertEqual(yielded["event"]["type"], "pending_request")
+            self.assertEqual(yielded["event"]["request_id"], "req-9")
+            self.assertFalse(yielded["settled"])
+            self.assertEqual(yielded["tool_calls"], 0)
+            self.assertEqual(yielded["errors"], [])
+
     def test_attach_arguments_and_clean_eof_close(self) -> None:
         client = AlanRpcClient(alan_bin="echo")
         with unittest.mock.patch("subprocess.Popen") as popen_mock:
@@ -135,16 +186,18 @@ class AlanRpcClientTest(unittest.TestCase):
             self.assertEqual(code, 0)
             proc.stdin.close.assert_called_once()
 
-    def test_start_posture_and_trust_flags(self) -> None:
+    def test_start_posture_trust_and_isolated_flags(self) -> None:
         cases = [
-            ({}, ["echo", "rpc"]),
-            ({"posture": "governed"}, ["echo", "rpc"]),
-            ({"smart": True}, ["echo", "rpc", "--smart"]),
-            ({"posture": "confined-smart"}, ["echo", "rpc", "--smart"]),
-            ({"posture": "confined-smart", "smart": True}, ["echo", "rpc", "--smart"]),
-            ({"trust": True}, ["echo", "rpc", "--trust"]),
-            ({"posture": "confined-trusted"}, ["echo", "rpc", "--trust"]),
-            ({"posture": "confined-trusted", "trust": True}, ["echo", "rpc", "--trust"]),
+            ({}, ["echo", "rpc", "--isolated"]),
+            ({"posture": "governed"}, ["echo", "rpc", "--isolated"]),
+            ({"smart": True}, ["echo", "rpc", "--isolated", "--smart"]),
+            ({"posture": "confined-smart"}, ["echo", "rpc", "--isolated", "--smart"]),
+            ({"posture": "confined-smart", "smart": True}, ["echo", "rpc", "--isolated", "--smart"]),
+            ({"trust": True}, ["echo", "rpc", "--isolated", "--trust"]),
+            ({"posture": "confined-trusted"}, ["echo", "rpc", "--isolated", "--trust"]),
+            ({"posture": "confined-trusted", "trust": True}, ["echo", "rpc", "--isolated", "--trust"]),
+            ({"extra_args": ["--isolated"]}, ["echo", "rpc", "--isolated"]),
+            ({"extra_args": ["--ephemeral"]}, ["echo", "rpc", "--isolated", "--ephemeral"]),
         ]
         for start_kwargs, expected_cmd in cases:
             with self.subTest(start_kwargs=start_kwargs):
@@ -282,6 +335,36 @@ while chunk := (sys.stdin.buffer.read1(64) if hasattr(sys.stdin.buffer, "read1")
             client.submit("stream forever")
             with self.assertRaises(AlanRpcError):
                 client.wait_for_settled(timeout=0.06)
+
+
+    def test_eof_before_response_includes_stderr_tail(self) -> None:
+        crashing_mock = r"""
+import sys
+
+sys.stdin.buffer.readline()
+sys.stderr.buffer.write(b"error: HOST_NOT_RUNNING: no live canonical Alan host\n")
+sys.stderr.buffer.flush()
+sys.exit(1)
+"""
+        client = AlanRpcClient(command_override=[sys.executable, "-u", "-c", crashing_mock])
+        with client.start():
+            with self.assertRaises(AlanRpcError) as ctx:
+                client.request("get_tape", timeout=5.0)
+            message = str(ctx.exception)
+            self.assertIn("EOF before response", message)
+            self.assertIn("HOST_NOT_RUNNING", message)
+
+    def test_eof_before_response_without_stderr_keeps_plain_message(self) -> None:
+        silent_mock = r"""
+import sys
+
+sys.stdin.buffer.readline()
+"""
+        client = AlanRpcClient(command_override=[sys.executable, "-u", "-c", silent_mock])
+        with client.start():
+            with self.assertRaises(AlanRpcError) as ctx:
+                client.request("get_tape", timeout=5.0)
+            self.assertEqual(str(ctx.exception), "EOF before response")
 
 
 if __name__ == "__main__":

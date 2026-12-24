@@ -152,6 +152,23 @@ fn parse(args: &[String]) -> Result<Action> {
     }
 }
 
+/// Enrich a missing-target read failure so callers learn the Agent Process may
+/// have exited instead of retrying an address that no longer exists.
+fn exited_target_hint(target: &str, error: anyhow::Error) -> anyhow::Error {
+    let missing = error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<alan_ap::ErrorCode>(),
+            Some(alan_ap::ErrorCode::NotFound)
+        )
+    });
+    if !missing {
+        return error;
+    }
+    error.context(format!(
+        "Agent Process '{target}' is not visible at /agent/{target}: it may have already exited and been cleaned up (for example a completed one_off child). Check the parent's /agent/root/actions/<action_id>/result or /mnt/work/catalog instead"
+    ))
+}
+
 async fn execute(shell: &Shell, action: Action) -> Result<Value> {
     let target = match &action {
         Action::Status { target }
@@ -172,12 +189,12 @@ async fn execute(shell: &Shell, action: Action) -> Result<Value> {
     let base = format!("/agent/{target}");
     match action {
         Action::Status { target } => {
-            let activity: Value = serde_json::from_slice(
-                &shell
-                    .cat(&format!("{base}/machine/ui/activity"))
-                    .await
-                    .context("read work status")?,
-            )?;
+            let bytes = shell
+                .cat(&format!("{base}/machine/ui/activity"))
+                .await
+                .map_err(|error| exited_target_hint(&target, error.into()))
+                .context("read work status")?;
+            let activity: Value = serde_json::from_slice(&bytes)?;
             Ok(json!({"success":true,"target":target,"activity":activity}))
         }
         Action::Submit { target, text } => {
@@ -202,8 +219,12 @@ async fn execute(shell: &Shell, action: Action) -> Result<Value> {
             )
         }
         Action::Result { target } => {
-            let projection: Value =
-                serde_json::from_slice(&shell.cat(&format!("{base}/machine/work")).await?)?;
+            let bytes = shell
+                .cat(&format!("{base}/machine/work"))
+                .await
+                .map_err(|error| exited_target_hint(&target, error.into()))
+                .context("read work result")?;
+            let projection: Value = serde_json::from_slice(&bytes)?;
             Ok(json!({"success":true,"target":target,"projection":projection}))
         }
         other => {

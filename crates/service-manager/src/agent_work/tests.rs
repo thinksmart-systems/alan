@@ -276,3 +276,21 @@ async fn maximum_question_admits_one_complete_owner_control() {
 }
 
 include!("commit_tests.rs");
+
+#[tokio::test]
+async fn missing_target_agent_reports_exited_process_guidance() {
+    let namespace = Namespace::new();
+    let runner = AgentWorkProcessRunner;
+    for args in [vec!["status", "7"], vec!["result", "7"]] {
+        let outcome = runner.run(invocation(namespace.clone(), &args)).await;
+        assert_eq!(outcome.exit_code, 1);
+        let result: Value = serde_json::from_slice(&outcome.output).unwrap();
+        let error = result["error"].as_str().unwrap();
+        assert!(error.contains("may have already exited"), "{error}");
+        assert!(
+            error.contains("/agent/root/actions/<action_id>/result"),
+            "{error}"
+        );
+        assert!(error.contains("/mnt/work/catalog"), "{error}");
+    }
+}

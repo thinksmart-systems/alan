@@ -74,6 +74,10 @@ class AlanRpcClient:
             resolved_posture = "governed"
 
         args = ["rpc"]
+        # `alan rpc` attaches to the canonical instance by default; `start()` owns an
+        # isolated foreground instance, so opt out unless the caller already did.
+        if not extra_args or "--isolated" not in extra_args:
+            args.append("--isolated")
         if cwd:
             args.extend(["--cwd", cwd])
         for grant in grants or ():
@@ -155,9 +159,20 @@ class AlanRpcClient:
                 self._stream_seq += 1
                 self._event_seqs.append(self._stream_seq)
                 self.events.put({"type": "_eof"})
+            stderr_tail = self._stderr_tail()
+            error = "EOF before response"
+            if stderr_tail:
+                error = f"{error}: {stderr_tail}"
             with self._pending_lock:
                 for q in self._pending.values():
-                    q.put((0, {"type": "response", "success": False, "error": "EOF before response"}))
+                    q.put((0, {"type": "response", "success": False, "error": error}))
+
+    def _stderr_tail(self) -> str:
+        """Return the captured stderr tail, waiting briefly for the drain thread to finish."""
+        reader = self._stderr_reader
+        if reader is not None and reader is not threading.current_thread():
+            reader.join(timeout=0.2)
+        return self.stderr_text().strip()
 
     def _enqueue_event(self, seq: int, msg: dict[str, Any]) -> None:
         with self._state_lock:
@@ -293,6 +308,68 @@ class AlanRpcClient:
                     )
                 if ready:
                     return ev
+
+    def submit_and_collect(
+        self,
+        message: str,
+        *,
+        mode: str = "follow_up",
+        intent: str = "agent",
+        target: str | None = None,
+        response_schema: dict[str, Any] | None = None,
+        reasoning_effort: str | None = None,
+        timeout: float = 120.0,
+        stop_on_yield: bool = False,
+    ) -> dict[str, Any]:
+        """Submit one message and collect its streamed result until settled or yielded.
+
+        Returns a dict with the `submission_id`, the joined `text` deltas, the
+        terminal `event` (the `turn_finished` event, or the yield event when
+        `stop_on_yield` stopped the wait), whether the agent `settled`, the
+        number of `tool_calls` started, and any streamed `errors`.
+        """
+        resp = self.submit(
+            message,
+            mode=mode,
+            intent=intent,
+            target=target,
+            response_schema=response_schema,
+            reasoning_effort=reasoning_effort,
+        )
+        submission_id = (resp.get("data") or {}).get("submission_id")
+        chunks: list[str] = []
+        tool_calls = 0
+        errors: list[dict[str, Any]] = []
+        turn_finished: dict[str, Any] | None = None
+
+        def on_event(ev: dict[str, Any]) -> None:
+            nonlocal tool_calls, turn_finished
+            ev_type = ev.get("type")
+            if ev_type == "text_delta":
+                for key in ("text", "delta", "content"):
+                    value = ev.get(key)
+                    if isinstance(value, str):
+                        chunks.append(value)
+                        break
+            elif ev_type == "tool_start":
+                tool_calls += 1
+            elif ev_type == "turn_finished":
+                turn_finished = ev
+            elif ev_type == "error":
+                errors.append(ev)
+
+        terminal = self.wait_for_settled(
+            timeout=timeout, stop_on_yield=stop_on_yield, on_event=on_event
+        )
+        yielded = terminal.get("type") in ("pending_request", "yield_requested")
+        return {
+            "submission_id": submission_id,
+            "text": "".join(chunks),
+            "event": terminal if yielded or turn_finished is None else turn_finished,
+            "settled": not yielded,
+            "tool_calls": tool_calls,
+            "errors": errors,
+        }
 
     def respond_yield(
         self, request_id: str, response: Any, *, target: str | None = None, timeout: float = 30.0
