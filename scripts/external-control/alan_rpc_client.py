@@ -33,6 +33,8 @@ class AlanRpcClient:
         self._pending: dict[str, queue.Queue[tuple[int, dict[str, Any]]]] = {}
         self._state_lock = threading.Lock()
         self._stream_seq = 0
+        self._last_event_seq = 0
+        self._last_submit_resp_seq = 0
         self._event_seqs: deque[int] = deque()
         self._min_settled_seq = 0
         self._pending_submissions: set[str] = set()
@@ -257,6 +259,7 @@ class AlanRpcClient:
         )
         sub_id = (resp.get("data") or {}).get("submission_id")
         with self._state_lock:
+            self._last_submit_resp_seq = resp_seq
             finished_seq = self._finished_seqs.get(sub_id) if isinstance(sub_id, str) else None
             if finished_seq is not None:
                 self._min_settled_seq = max(self._min_settled_seq, finished_seq)
@@ -284,6 +287,7 @@ class AlanRpcClient:
                 raise AlanRpcError("Timed out waiting for agent_settled") from exc
             with self._state_lock:
                 ev_seq = self._event_seqs.popleft() if self._event_seqs else 0
+                self._last_event_seq = ev_seq
             if ev.get("type") == "_eof":
                 raise AlanRpcError("RPC stream ended before agent_settled")
             if on_event is not None:
@@ -337,24 +341,24 @@ class AlanRpcClient:
             reasoning_effort=reasoning_effort,
         )
         submission_id = (resp.get("data") or {}).get("submission_id")
+        with self._state_lock:
+            submit_seq = self._last_submit_resp_seq
         chunks: list[str] = []
         tool_calls = 0
         errors: list[dict[str, Any]] = []
         turn_finished: dict[str, Any] | None = None
-        in_turn = not isinstance(submission_id, str)
 
         def on_event(ev: dict[str, Any]) -> None:
-            nonlocal tool_calls, turn_finished, in_turn
+            nonlocal tool_calls, turn_finished
+            with self._state_lock:
+                ev_seq = self._last_event_seq
+            if ev_seq <= submit_seq:
+                return
+            if turn_finished is not None:
+                return
             ev_type = ev.get("type")
             ev_sub = ev.get("submission_id")
-            if isinstance(submission_id, str):
-                if isinstance(ev_sub, str):
-                    if ev_sub != submission_id:
-                        return
-                    in_turn = True
-                elif not in_turn:
-                    return
-            if turn_finished is not None:
+            if isinstance(submission_id, str) and isinstance(ev_sub, str) and ev_sub != submission_id:
                 return
             if ev_type == "text_delta":
                 for key in ("chunk", "text", "delta", "content"):
