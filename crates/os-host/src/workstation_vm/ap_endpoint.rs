@@ -45,13 +45,18 @@ const WORKSTATION_PROJECTION_GRANT_ID: &str = "workstation-host-projection";
 ///
 /// Replaces the host-native `BashTool` (both in the Root registry and in its child-Process
 /// factory) so attached Agent turns execute commands inside the running persistent VM while
+/// enforcing the calling Process's live `HostMountService` / `Sandbox` authority (denying any
+/// Process that lacks full mount authority for the volumes exposed inside the shared VM) and
 /// holding a shared `quiesce_gate` read lock that drains cleanly during online snapshots.
 #[derive(Clone)]
 pub(crate) struct WorkstationVmBashTool {
     substrate: Arc<dyn VmSubstrate>,
     handle: VmInstanceHandle,
     quiesce_gate: Arc<RwLock<()>>,
+    personal_host_root: PathBuf,
     projection_mount_point: Option<String>,
+    projection_host_root: Option<PathBuf>,
+    projection_read_denylist: Vec<PathBuf>,
 }
 
 impl WorkstationVmBashTool {
@@ -59,19 +64,117 @@ impl WorkstationVmBashTool {
         substrate: Arc<dyn VmSubstrate>,
         handle: VmInstanceHandle,
         quiesce_gate: Arc<RwLock<()>>,
+        personal_host_root: PathBuf,
         projection_mount_point: Option<String>,
+        projection_host_root: Option<PathBuf>,
+        projection_read_denylist: Vec<PathBuf>,
     ) -> Self {
         Self {
             substrate,
             handle,
             quiesce_gate,
+            personal_host_root,
             projection_mount_point,
+            projection_host_root,
+            projection_read_denylist,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn new_for_test(substrate: Arc<dyn VmSubstrate>, handle: VmInstanceHandle) -> Self {
-        Self::new(substrate, handle, Arc::new(RwLock::new(())), None)
+        Self::new(
+            substrate,
+            handle,
+            Arc::new(RwLock::new(())),
+            PathBuf::from("/personal"),
+            None,
+            None,
+            Vec::new(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_authority_test(
+        substrate: Arc<dyn VmSubstrate>,
+        handle: VmInstanceHandle,
+        personal_host_root: PathBuf,
+        projection_mount_point: Option<String>,
+        projection_host_root: Option<PathBuf>,
+        projection_read_denylist: Vec<PathBuf>,
+    ) -> Self {
+        Self::new(
+            substrate,
+            handle,
+            Arc::new(RwLock::new(())),
+            personal_host_root,
+            projection_mount_point,
+            projection_host_root,
+            projection_read_denylist,
+        )
+    }
+
+    fn authorize_vm_execution(&self, ctx: &ToolContext, guest_cwd: &str) -> Result<()> {
+        let adapter = ctx.execution_adapter().context(
+            "Local VM Workstation bash execution denied: calling Process holds no active mount authority",
+        )?;
+        let sandbox = adapter.sandbox().context(
+            "Local VM Workstation bash execution denied: calling Process has no active sandbox",
+        )?;
+        let spec = sandbox.spec();
+
+        ensure!(
+            spec.writable_roots
+                .iter()
+                .any(|root| self.personal_host_root.starts_with(root)),
+            "Local VM Workstation bash execution denied: Process lacks ReadWrite mount authority for `/mnt/personal`"
+        );
+        ensure!(
+            !spec
+                .read_denylist
+                .iter()
+                .any(|denied| denied.starts_with(&self.personal_host_root)),
+            "Local VM Workstation bash execution denied: Process sandbox restricts paths inside `/mnt/personal` exposed directly by the shared VM"
+        );
+
+        if let Some(proj_root) = &self.projection_host_root {
+            let proj_mount = self
+                .projection_mount_point
+                .as_deref()
+                .unwrap_or("/mnt/workstation");
+            ensure!(
+                spec.readable_roots
+                    .iter()
+                    .any(|root| proj_root.starts_with(root)),
+                "Local VM Workstation bash execution denied: Process lacks read mount authority for `{proj_mount}` mounted inside the shared VM"
+            );
+            ensure!(
+                spec.read_denylist
+                    .iter()
+                    .filter(|denied| denied.starts_with(proj_root))
+                    .all(|denied| {
+                        self.projection_read_denylist
+                            .iter()
+                            .any(|enforced| denied.starts_with(enforced))
+                    }),
+                "Local VM Workstation bash execution denied: Process sandbox restricts paths under `{proj_mount}` not enforced by the VM projection"
+            );
+        }
+
+        let ns_cwd = if guest_cwd == "/personal" {
+            "/mnt/personal".to_string()
+        } else if let Some(rest) = guest_cwd.strip_prefix("/personal/") {
+            format!("/mnt/personal/{rest}")
+        } else {
+            guest_cwd.to_string()
+        };
+        adapter
+            .resolve_path(Path::new("/"), Path::new(&ns_cwd))
+            .with_context(|| {
+                format!(
+                    "Local VM Workstation bash execution denied: target directory `{guest_cwd}` is outside Process mount authority"
+                )
+            })?;
+        Ok(())
     }
 
     pub(crate) fn resolve_guest_cwd(
@@ -245,6 +348,9 @@ impl Tool for WorkstationVmBashTool {
             Ok(cwd) => cwd,
             Err(err) => return Box::pin(async move { Err(err) }),
         };
+        if let Err(err) = self.authorize_vm_execution(ctx, &guest_cwd) {
+            return Box::pin(async move { Err(err) });
+        }
         let timeout_secs = parse_timeout_secs(&args["timeout"]);
         let guest_command = if guest_cwd == "/personal" {
             command
@@ -345,7 +451,12 @@ impl WorkstationApEndpoint {
             substrate,
             vm_handle,
             quiesce_gate.clone(),
+            canonical_personal.clone(),
             host_projection.map(|p| p.mount_point().to_string()),
+            host_projection.map(|p| p.host_root().to_path_buf()),
+            host_projection
+                .map(|p| p.read_denylist().to_vec())
+                .unwrap_or_default(),
         );
 
         let mut config = match boot_config_override {

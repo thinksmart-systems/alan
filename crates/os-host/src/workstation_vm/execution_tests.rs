@@ -683,3 +683,204 @@ fn bash_tool_rejects_unmounted_shared_cwd_instead_of_silently_using_personal() {
         "/personal"
     );
 }
+
+#[tokio::test]
+async fn bash_tool_enforces_process_mount_authority_and_access_modes_before_vm_dispatch() {
+    use alan_agent_engine::tools::{
+        Tool, ToolContext, ToolExecutionAuthority, ToolExecutionBinding,
+    };
+    use alan_hostfs::{HostDirAccess, HostDirFs};
+    use alan_kernel::{LiveNamespace, Namespace, Pid};
+    use alan_service_manager::{HostMountAccess, HostMountService};
+    use serde_json::json;
+    use tokio::sync::RwLock;
+
+    use super::mount_adapter::{WorkstationHostMountExportAdapter, WorkstationMountExport};
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let personal_dir = dir.path().join("personal");
+    let proj_dir = dir.path().join("host-proj");
+    let scratch_dir = dir.path().join("scratch");
+    fs::create_dir_all(&personal_dir).unwrap();
+    fs::create_dir_all(&proj_dir).unwrap();
+    fs::create_dir_all(&scratch_dir).unwrap();
+    fs::create_dir_all(dir.path().join("ws/disk/image")).unwrap();
+    fs::create_dir_all(dir.path().join("ws/disk/data/rootfs")).unwrap();
+    fs::write(dir.path().join("ws/disk/image/private.img"), b"sparse").unwrap();
+    let canonical_personal = dunce::canonicalize(&personal_dir).unwrap();
+    let canonical_proj = dunce::canonicalize(&proj_dir).unwrap();
+
+    let substrate = Arc::new(SimulatedVmSubstrate::new());
+    let spec = VmLaunchSpec {
+        workstation_name: "auth-box".to_string(),
+        workstation_root: dir.path().join("ws"),
+        vm_id: "alan-ws-auth-box".to_string(),
+        runtime_dir: dir.path().join("rt"),
+        disk_image_path: dir.path().join("ws/disk/image/private.img"),
+        personal_dir: canonical_personal.clone(),
+        cache_dir: dir.path().join("ws/disk/data/cache"),
+        browser_profile_dir: dir.path().join("ws/disk/data/browser-profile"),
+        rootfs_dir: dir.path().join("ws/disk/data/rootfs"),
+        projection_ap_socket: None,
+        projection_mount_point: Some("/mnt/workstation".to_string()),
+        cpus: 2,
+        memory_mib: 1024,
+        network_enabled: false,
+    };
+    let handle = substrate.start(&spec).await.unwrap();
+    let tool = WorkstationVmBashTool::new_for_authority_test(
+        substrate.clone(),
+        handle.clone(),
+        canonical_personal.clone(),
+        Some("/mnt/workstation".to_string()),
+        Some(canonical_proj.clone()),
+        Vec::new(),
+    );
+
+    let service = HostMountService::new(Arc::new(WorkstationHostMountExportAdapter));
+    let personal_fs =
+        Arc::new(HostDirFs::new(&canonical_personal, HostDirAccess::ReadWrite).unwrap());
+    let proj_fs = Arc::new(HostDirFs::new(&canonical_proj, HostDirAccess::ReadOnly).unwrap());
+    let quiesce_gate = Arc::new(RwLock::new(()));
+
+    let make_ctx = |pid: Pid| {
+        let binding = service
+            .reconcile(
+                pid.as_u64(),
+                ToolExecutionBinding::awaiting_host_projection(
+                    PathBuf::from("/"),
+                    scratch_dir.clone(),
+                ),
+            )
+            .unwrap();
+        ToolContext::from_binding(binding, Arc::new(alan_agent_engine::Config::default()))
+    };
+
+    // 1. Child with NO delegated Host Mounts (default cwd `/`): MUST fail closed!
+    let unprivileged_child = Pid::new(201);
+    service.register_process(unprivileged_child, LiveNamespace::new(Namespace::new()));
+    let err = tool
+        .execute(
+            json!({ "command": "write pwned.txt nope" }),
+            &make_ctx(unprivileged_child),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("no active mount authority"),
+        "child with zero mounts must be denied, got {err:#}"
+    );
+    assert!(!canonical_personal.join("pwned.txt").exists());
+
+    // 2. Child with ONLY Read-Only `/mnt/personal` delegation: MUST fail closed (never escalate to RW)!
+    let ro_child = Pid::new(202);
+    service.register_process(ro_child, LiveNamespace::new(Namespace::new()));
+    service
+        .grant_direct_with_scopes(
+            ro_child,
+            "child-personal-ro".to_string(),
+            "Personal RO".to_string(),
+            "/mnt/personal".to_string(),
+            HostMountAccess::ReadOnly,
+            Arc::new(WorkstationMountExport::quiescable_personal(
+                personal_fs.clone(),
+                canonical_personal.clone(),
+                quiesce_gate.clone(),
+            )),
+            "root",
+            Vec::new(),
+        )
+        .unwrap();
+    let err = tool
+        .execute(
+            json!({ "command": "write pwned.txt nope" }),
+            &make_ctx(ro_child),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("ReadWrite mount authority"),
+        "read-only /mnt/personal child must be denied RW VM execution, got {err:#}"
+    );
+    assert!(!canonical_personal.join("pwned.txt").exists());
+
+    // 3. Child with ReadWrite `/mnt/personal` ONLY (lacking VM's `/mnt/workstation` projection): MUST fail closed!
+    let partial_child = Pid::new(203);
+    service.register_process(partial_child, LiveNamespace::new(Namespace::new()));
+    service
+        .grant_direct_with_scopes(
+            partial_child,
+            "child-personal-rw".to_string(),
+            "Personal RW".to_string(),
+            "/mnt/personal".to_string(),
+            HostMountAccess::ReadWrite,
+            Arc::new(WorkstationMountExport::quiescable_personal(
+                personal_fs.clone(),
+                canonical_personal.clone(),
+                quiesce_gate.clone(),
+            )),
+            "root",
+            Vec::new(),
+        )
+        .unwrap();
+    let err = tool
+        .execute(
+            json!({ "command": "write pwned.txt nope" }),
+            &make_ctx(partial_child),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("lacks read mount authority for `/mnt/workstation`"),
+        "child missing /mnt/workstation must be denied when VM mounts it, got {err:#}"
+    );
+    assert!(!canonical_personal.join("pwned.txt").exists());
+
+    // 4. Fully authorized Process (RW `/mnt/personal` + RO `/mnt/workstation`): succeeds!
+    service
+        .grant_direct_with_scopes(
+            partial_child,
+            "child-proj-ro".to_string(),
+            "Host Proj RO".to_string(),
+            "/mnt/workstation".to_string(),
+            HostMountAccess::ReadOnly,
+            Arc::new(WorkstationMountExport::host_projection(
+                proj_fs,
+                canonical_proj,
+                Vec::new(),
+            )),
+            "root",
+            Vec::new(),
+        )
+        .unwrap();
+    let ok = tool
+        .execute(
+            json!({ "command": "write authorized.txt allowed" }),
+            &make_ctx(partial_child),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok["success"], json!(true));
+    assert_eq!(
+        fs::read_to_string(canonical_personal.join("authorized.txt")).unwrap(),
+        "allowed"
+    );
+
+    // 5. Revoking `/mnt/personal` immediately revokes VM bash execution on next reconciliation.
+    service.revoke("child-personal-rw", "root").unwrap();
+    let err = tool
+        .execute(
+            json!({ "command": "write after-revoke.txt nope" }),
+            &make_ctx(partial_child),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("ReadWrite mount authority"),
+        "revoked /mnt/personal must deny execution immediately, got {err:#}"
+    );
+    assert!(!canonical_personal.join("after-revoke.txt").exists());
+
+    substrate.stop(&handle).await.unwrap();
+}
