@@ -181,3 +181,135 @@ fn sparse_copy_and_snapshot_rollback_preserve_timestamps_permissions_and_hard_li
     fs::write(&ws_link_b, b"linked-after-rollback").unwrap();
     assert_eq!(fs::read(&ws_link_a).unwrap(), b"linked-after-rollback");
 }
+
+#[tokio::test]
+async fn workstation_mount_adapter_exempts_personal_root_under_system_store_while_denying_siblings()
+{
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use alan_agent_engine::tools::{
+        PROTECTED_SUBPATHS, SandboxSpec, ToolExecutionAuthority, ToolExecutionBinding,
+    };
+    use alan_hostfs::{HostDirAccess, HostDirFs, HostDirPolicy};
+    use alan_kernel::{LiveNamespace, Namespace, Pid};
+    use alan_service_manager::{HostMountAccess, HostMountService};
+    use tokio::sync::RwLock;
+
+    use super::mount_adapter::{WorkstationHostMountExportAdapter, WorkstationMountExport};
+
+    // Simulate canonical macOS/Linux System Store layout under excluded `Library`/`System Store`.
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let fake_home = dunce::canonicalize(dir.path()).unwrap().join("home");
+    let library_dir = fake_home.join("Library");
+    let system_store = library_dir.join("Application Support/Alan/System Store");
+    let personal_dir = system_store.join("workstations/default/disk/data/personal");
+    let sibling_secret = system_store.join("other-store-secret.txt");
+    let keychain_secret = library_dir.join("Keychains/login.keychain");
+    let project_dir = fake_home.join("Developer/demo");
+    fs::create_dir_all(&personal_dir).unwrap();
+    fs::create_dir_all(keychain_secret.parent().unwrap()).unwrap();
+    fs::create_dir_all(&project_dir).unwrap();
+    fs::write(personal_dir.join("notes.md"), "personal-vm-note").unwrap();
+    fs::write(personal_dir.join(".env"), "API_KEY=secret").unwrap();
+    fs::write(&sibling_secret, "sibling-store-data").unwrap();
+    fs::write(&keychain_secret, "keychain-bytes").unwrap();
+    fs::write(project_dir.join("readme.md"), "host-project-doc").unwrap();
+
+    let mut denylist = SandboxSpec::sensitive_read_denylist_for_home(&fake_home);
+    denylist.push(system_store.clone());
+
+    let personal_fs =
+        Arc::new(HostDirFs::new(personal_dir.clone(), HostDirAccess::ReadWrite).unwrap());
+    let proj_policy = HostDirPolicy::for_host_mount(&fake_home, &denylist, PROTECTED_SUBPATHS);
+    let proj_fs = Arc::new(
+        HostDirFs::new(fake_home.clone(), HostDirAccess::ReadOnly)
+            .unwrap()
+            .with_policy(proj_policy),
+    );
+
+    let service = HostMountService::new(Arc::new(WorkstationHostMountExportAdapter));
+    let pid = Pid::new(401);
+    service.register_process(pid, LiveNamespace::new(Namespace::new()));
+    service
+        .grant_direct_with_scopes(
+            pid,
+            "workstation-personal".to_string(),
+            "Workstation Personal".to_string(),
+            "/mnt/personal".to_string(),
+            HostMountAccess::ReadWrite,
+            Arc::new(WorkstationMountExport::quiescable_personal(
+                personal_fs,
+                personal_dir.clone(),
+                Arc::new(RwLock::new(())),
+            )),
+            "workstation-vm",
+            Vec::new(),
+        )
+        .unwrap();
+    service
+        .grant_direct_with_scopes(
+            pid,
+            "workstation-host-projection".to_string(),
+            "Workstation Host Projection".to_string(),
+            "/mnt/workstation".to_string(),
+            HostMountAccess::ReadOnly,
+            Arc::new(WorkstationMountExport::host_projection(
+                proj_fs,
+                fake_home.clone(),
+                denylist,
+            )),
+            "workstation-vm",
+            Vec::new(),
+        )
+        .unwrap();
+
+    let binding = ToolExecutionBinding::awaiting_host_projection(
+        PathBuf::from("/mnt/personal"),
+        dir.path().join("scratch"),
+    );
+    let reconciled = service.reconcile(pid.as_u64(), binding).unwrap();
+    let adapter = reconciled.adapter().expect("adapter installed");
+    let sandbox = adapter.sandbox().unwrap();
+
+    // Native tools (`grep`/`glob`) resolve `/mnt/personal` and read/list it despite `~/Library` + `System Store` denials.
+    let resolved_note = adapter
+        .resolve_path(Path::new("/mnt/personal"), Path::new("notes.md"))
+        .unwrap();
+    assert_eq!(resolved_note, personal_dir.join("notes.md"));
+    assert_eq!(
+        sandbox.read_string(&resolved_note).await.unwrap(),
+        "personal-vm-note"
+    );
+    let entries = sandbox.list_dir(&personal_dir).await.unwrap();
+    assert!(entries.iter().any(|e| e.file_name() == "notes.md"));
+
+    // Layer 2 secrets inside `/mnt/personal` MUST remain redacted for Sandbox::read_string.
+    assert!(
+        sandbox
+            .read_string(&personal_dir.join(".env"))
+            .await
+            .is_err()
+    );
+    // Sibling System Store & ~/Library paths MUST remain denied even though personal_dir is exempted.
+    assert!(sandbox.read_string(&sibling_secret).await.is_err());
+    assert!(sandbox.read_string(&keychain_secret).await.is_err());
+    assert!(sandbox.list_dir(&system_store).await.is_err());
+    // Accessing excluded `Library` via `/mnt/workstation` fails closed at resolve_path too.
+    assert!(
+        adapter
+            .resolve_path(
+                Path::new("/"),
+                Path::new("/mnt/workstation/Library/Keychains/login.keychain")
+            )
+            .is_err()
+    );
+    // Ordinary non-sensitive Host files under `/mnt/workstation` stay readable.
+    assert_eq!(
+        sandbox
+            .read_string(&project_dir.join("readme.md"))
+            .await
+            .unwrap(),
+        "host-project-doc"
+    );
+}

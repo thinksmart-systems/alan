@@ -22,7 +22,9 @@ use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use tokio::sync::RwLock;
 
-use crate::host_mounts::{NativeHostMountExportAdapter, native_export_host_path};
+use crate::host_mounts::{
+    NativeHostMountExportAdapter, native_export_host_path, native_export_is_staged_workspace,
+};
 
 /// Wrapper around a [`FileServer`] for `/mnt/personal` that shares a read lock across active
 /// `aP` operations so online VM snapshots can acquire an exclusive write lock and drain
@@ -230,6 +232,7 @@ impl HostMountExportAdapter for WorkstationHostMountExportAdapter {
         let mut native_projections = Vec::new();
         let mut combined_sandbox_mounts = Vec::new();
         let mut extra_read_denylist = Vec::new();
+        let mut exempt_roots = Vec::new();
 
         for projection in projections {
             if let Some(ws_export) = projection
@@ -252,6 +255,15 @@ impl HostMountExportAdapter for WorkstationHostMountExportAdapter {
                     host_path: ws_export.host_root.clone(),
                     access: reified_access(projection.access),
                 });
+                // Narrowly exempt Alan's managed VM private personal storage root from
+                // ancestor Layer 1 denials (`System Store`, `~/Library`) so native read-only
+                // tools (`grep`/`glob`) can inspect `/mnt/personal` without weakening denials
+                // on the rest of `System Store` or `~/Library`. Never exempt Host projections.
+                if ws_export.quiesce_gate.is_some()
+                    && !exempt_roots.iter().any(|r| r == &ws_export.host_root)
+                {
+                    exempt_roots.push(ws_export.host_root.clone());
+                }
                 for denied in &ws_export.read_denylist {
                     if !extra_read_denylist.iter().any(|e| e == denied) {
                         extra_read_denylist.push(denied.clone());
@@ -265,6 +277,11 @@ impl HostMountExportAdapter for WorkstationHostMountExportAdapter {
                 });
             } else {
                 if let Some(host_path) = native_export_host_path(projection.export().as_ref()) {
+                    if native_export_is_staged_workspace(projection.export().as_ref())
+                        && !exempt_roots.iter().any(|r| r == &host_path)
+                    {
+                        exempt_roots.push(host_path.clone());
+                    }
                     combined_sandbox_mounts.push(SandboxHostMount {
                         namespace_path: projection.namespace_path.clone(),
                         host_path,
@@ -330,7 +347,7 @@ impl HostMountExportAdapter for WorkstationHostMountExportAdapter {
             vm_mounts,
             native_fallback,
             namespace_cwd: normalized_cwd,
-            sandbox: Sandbox::from_spec(combined_spec),
+            sandbox: Sandbox::from_spec(combined_spec).with_staged_workspace_roots(exempt_roots),
         }))
     }
 }
@@ -433,6 +450,18 @@ impl ToolExecutionAdapter for WorkstationToolExecutionAdapter {
             let suffix = normalized
                 .strip_prefix(&mount.namespace_path)
                 .context("workstation mount prefix")?;
+            let rel_segments: Vec<String> = suffix
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect();
+            ensure!(
+                !mount.tree.is_layer1_excluded(&rel_segments),
+                "path `{}` is excluded by Secret Guard policy",
+                normalized.display()
+            );
             return Ok(mount.host_root.join(suffix));
         }
         if let Some(native) = &self.native_fallback {

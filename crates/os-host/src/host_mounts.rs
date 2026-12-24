@@ -33,6 +33,7 @@ use alan_service_manager::{
 };
 use anyhow::{Context, Result};
 use secret_guard::native_export_checked;
+pub(crate) use secret_guard::native_export_is_staged_workspace;
 use shell_sandbox::{longest_host_mount, longest_namespace_mount, normalize_tool_namespace_path};
 
 /// Native Host adapter. This is the only component that turns a raw Host path
