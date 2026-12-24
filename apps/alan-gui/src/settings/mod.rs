@@ -615,8 +615,14 @@ pub fn render_page(store: Store) -> View {
     tactile::reveal(stage, 0.0, 6.0, None, tactile::CARD_MS, false)
 }
 
-fn nav_icon_path(tab: SettingsTab) -> &'static str {
-    match tab {
+fn nav_item(
+    store: Store,
+    tabs: Option<&TabsParts>,
+    key: &'static str,
+    label: &'static str,
+    tab: SettingsTab,
+) -> View {
+    let icon_path = match tab {
         SettingsTab::General => include_str!("../../assets/iconmcp/sliders.path"),
         SettingsTab::Remote => include_str!("../../assets/iconmcp/globe.path"),
         SettingsTab::Routing => include_str!("../../assets/iconmcp/model-cube.path"),
@@ -626,16 +632,7 @@ fn nav_icon_path(tab: SettingsTab) -> &'static str {
         SettingsTab::Skills => include_str!("../../assets/iconmcp/box.path"),
         SettingsTab::Memory => include_str!("../../assets/iconmcp/memory-drawers.path"),
         SettingsTab::Integrations => include_str!("../../assets/iconmcp/app-integration.path"),
-    }
-}
-
-fn nav_item(
-    store: Store,
-    tabs: Option<&TabsParts>,
-    key: &'static str,
-    label: &'static str,
-    tab: SettingsTab,
-) -> View {
+    };
     let item = row()
         .h(px(30.0))
         .px(px(8.0))
@@ -650,7 +647,7 @@ fn nav_item(
             }
         })
         .hover(|s| s.bg(ink::hover()))
-        .child(symbol(nav_icon_path(tab), move || {
+        .child(symbol(icon_path, move || {
             if store.settings_tab.get() == tab {
                 ink::accent()
             } else {
