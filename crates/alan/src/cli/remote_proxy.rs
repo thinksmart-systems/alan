@@ -10,7 +10,6 @@
 
 use std::fs::{File, OpenOptions};
 use std::future::Future;
-use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -26,7 +25,13 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
+
+use super::companion_bridge::{
+    CompanionBridgeSession, CompanionExportTarget, PlatformFactory, default_platform_factory,
+    spawn_stdin_lines, write_bridge_event,
+};
 
 const MAX_PROXY_HANDSHAKE_BYTES: usize = 4 * 1024;
 const PROTOCOL_VERSION: u16 = 4;
@@ -98,13 +103,18 @@ pub(crate) async fn run_proxy(
             }
         };
 
-    let eof_rx = spawn_stdin_eof_signal();
-    serve_remote_proxy(attached, &mut stdout, async move {
-        let _ = eof_rx.await;
-    })
-    .await
+    let cmd_rx = spawn_stdin_lines();
+    serve_remote_proxy_with_commands(attached, &mut stdout, cmd_rx, default_platform_factory())
+        .await
 }
 
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "convenience wrapper retained for tests that drive EOF without companion commands"
+    )
+)]
 pub(crate) async fn serve_remote_proxy<W, E>(
     attached: RemoteAttachedNamespace,
     readiness_out: &mut W,
@@ -112,7 +122,24 @@ pub(crate) async fn serve_remote_proxy<W, E>(
 ) -> Result<()>
 where
     W: AsyncWrite + Unpin,
-    E: Future<Output = ()>,
+    E: Future<Output = ()> + Send + 'static,
+{
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        eof_signal.await;
+        drop(tx);
+    });
+    serve_remote_proxy_with_commands(attached, readiness_out, rx, default_platform_factory()).await
+}
+
+pub(crate) async fn serve_remote_proxy_with_commands<W>(
+    attached: RemoteAttachedNamespace,
+    readiness_out: &mut W,
+    mut cmd_rx: mpsc::UnboundedReceiver<String>,
+    platform_factory: PlatformFactory,
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
 {
     let shell = Shell::new(attached.root.clone());
     let boot_id = String::from_utf8(
@@ -144,9 +171,10 @@ where
     let (runtime_dir, _lock, socket_path, listener) = prepare_proxy_endpoint(&boot_id)?;
     let _cleanup = TempDirCleanup(runtime_dir.clone());
 
+    let peer_id = attached.peer_id.clone();
     let ready = RemoteReadyEvent {
         event_type: "remote_ready",
-        peer_id: attached.peer_id.clone(),
+        peer_id: peer_id.clone(),
         device_label: attached.device_label.clone(),
         lease_id: attached.lease_id.clone(),
         entry_pid: attached.entry_pid,
@@ -173,19 +201,42 @@ where
 
     let mut connections = JoinSet::new();
     let root = attached.root.clone();
+    let attached = Arc::new(attached);
+    let (companion_event_tx, mut companion_event_rx) = mpsc::unbounded_channel();
+    let mut companion = CompanionBridgeSession::with_platform_factory(
+        CompanionExportTarget::Remote {
+            attached: Arc::clone(&attached),
+        },
+        companion_event_tx,
+        platform_factory,
+    );
+    let mut companion_poll = tokio::time::interval(Duration::from_millis(150));
     {
-        tokio::pin!(eof_signal);
-        let remote_closed = attached.closed();
+        let closed_ref = Arc::clone(&attached);
+        let remote_closed = async move { closed_ref.closed().await };
         tokio::pin!(remote_closed);
         loop {
             tokio::select! {
-                _ = &mut eof_signal => break,
                 _ = interrupt.recv() => break,
                 _ = terminate.recv() => break,
                 _ = hangup.recv() => break,
                 reason = &mut remote_closed => {
-                    tracing::info!(peer_id = %attached.peer_id, %reason, "remote Iroh attachment closed");
+                    tracing::info!(peer_id = %peer_id, %reason, "remote Iroh attachment closed");
                     break;
+                }
+                maybe_line = cmd_rx.recv() => {
+                    let Some(line) = maybe_line else {
+                        break;
+                    };
+                    companion.handle_line(&line).await;
+                }
+                Some(event) = companion_event_rx.recv() => {
+                    if write_bridge_event(readiness_out, &event).await.is_err() {
+                        break;
+                    }
+                }
+                _ = companion_poll.tick(), if companion.is_active() => {
+                    companion.poll_active_exit().await;
                 }
                 accepted = listener.accept() => {
                     let (stream, _) = accepted.context("accept local remote-proxy aP client")?;
@@ -205,9 +256,13 @@ where
         }
     }
 
+    companion.shutdown().await;
+    drop(companion);
     connections.abort_all();
     while connections.join_next().await.is_some() {}
-    attached.disconnect().await;
+    if let Some(attached) = Arc::into_inner(attached) {
+        attached.disconnect().await;
+    }
     Ok(())
 }
 
@@ -296,24 +351,6 @@ impl Drop for TempDirCleanup {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
-}
-
-fn spawn_stdin_eof_signal() -> tokio::sync::oneshot::Receiver<()> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 64];
-        let mut stdin = std::io::stdin().lock();
-        loop {
-            match stdin.read(&mut buf) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        }
-        let _ = tx.send(());
-    });
-    rx
 }
 
 fn current_uid() -> u32 {

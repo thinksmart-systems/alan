@@ -139,6 +139,9 @@ pub(crate) fn menu(store: Store, name: &'static str) -> View {
                 s.open_update_popover();
                 s.start_update_check(false);
             }))
+            .child(item("Companion…", String::new(), |s| {
+                s.open_settings_tab(crate::state::SettingsTab::Companion);
+            }))
             .child(item("Settings…", chrome.mod_key(","), |s| {
                 s.open_settings()
             }))
@@ -836,6 +839,7 @@ pub(crate) fn bar(store: Store) -> View {
         .child(agents_monitor_capsule(store))
         .child(selection(store))
         .child(view().flex_1().h_full().window_drag(true))
+        .child(crate::settings::companion::render_top_bar_pill(store))
         .child(update_pill(store))
         .child(
             row()

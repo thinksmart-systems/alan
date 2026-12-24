@@ -396,6 +396,7 @@ impl Store {
             }
             SettingsTab::Memory => self.refresh_memory("all".into(), String::new()),
             SettingsTab::Remote => self.refresh_remote(),
+            SettingsTab::Companion => self.refresh_companion_environment(),
             SettingsTab::General | SettingsTab::Integrations => {}
         }
     }
@@ -690,6 +691,7 @@ impl Store {
                 text,
             } => self.apply_output_chunk(key, &agent, epoch, end_offset, text),
             Update::Lost { key, reason } => {
+                self.on_companion_target_lost(&key);
                 self.remote.update(|r| {
                     r.apply_boot_lost(&key, reason.clone());
                 });

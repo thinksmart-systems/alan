@@ -359,6 +359,7 @@ impl Store {
         self.capture_quit_snapshot();
         self.quitting.set(true);
         self.confirm_quit.set(false);
+        self.shutdown_companion();
         crate::control_ipc::shutdown_control_servers();
         let keys: Vec<Key> = self
             .instances

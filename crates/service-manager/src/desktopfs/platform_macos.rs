@@ -293,12 +293,27 @@ function run(argv) {
 }
 "#;
 
+/// Callback invoked whenever `DesktopFs` updates click-through visible presence overlay state
+/// on macOS (for example, connected to `Alan.app`'s native click-through overlay host).
+pub type OverlaySyncSink =
+    Arc<dyn Fn(&OverlayState) -> Result<(), DesktopBackendError> + Send + Sync>;
+
 /// Isolated macOS desktop platform adapter (Accessibility + `screencapture` + Secure Input).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MacOsDesktopPlatform {
     /// Serializes focus-dependent native Accessibility actions across applications so
     /// concurrent `aP` requests cannot interleave `frontmost = true` and `keystroke`/`click`.
     actuation_gate: Arc<Semaphore>,
+    /// Optional connected click-through presence overlay renderer sink (e.g. `Alan.app` bridge).
+    overlay_sink: Option<OverlaySyncSink>,
+}
+
+impl std::fmt::Debug for MacOsDesktopPlatform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MacOsDesktopPlatform")
+            .field("overlay_connected", &self.overlay_sink.is_some())
+            .finish()
+    }
 }
 
 impl Default for MacOsDesktopPlatform {
@@ -308,10 +323,21 @@ impl Default for MacOsDesktopPlatform {
 }
 
 impl MacOsDesktopPlatform {
-    /// Construct a new [`MacOsDesktopPlatform`].
+    /// Construct a new [`MacOsDesktopPlatform`] with no overlay host attached (fails closed
+    /// on visible overlay activation until a presence overlay host connects).
     pub fn new() -> Self {
         Self {
             actuation_gate: Arc::new(Semaphore::new(1)),
+            overlay_sink: None,
+        }
+    }
+
+    /// Construct a [`MacOsDesktopPlatform`] connected to a live click-through presence overlay
+    /// host sink (such as `Alan.app`'s companion bridge).
+    pub fn with_overlay_sink(sink: OverlaySyncSink) -> Self {
+        Self {
+            actuation_gate: Arc::new(Semaphore::new(1)),
+            overlay_sink: Some(sink),
         }
     }
 
@@ -681,6 +707,9 @@ impl DesktopPlatform for MacOsDesktopPlatform {
     }
 
     async fn sync_overlay(&self, state: &OverlayState) -> Result<(), DesktopBackendError> {
+        if let Some(sink) = &self.overlay_sink {
+            return sink(state);
+        }
         if state.visible {
             return Err(DesktopBackendError::new(
                 ErrorCode::NoAccess,
@@ -820,5 +849,22 @@ mod tests {
             .await
             .expect_err("visible overlay without connected renderer must fail closed");
         assert_eq!(err.code, ErrorCode::NoAccess);
+
+        // Connected overlay host sink receives visible updates and propagates fail-closed errors.
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+        let seen_clone = Arc::clone(&seen);
+        let connected = MacOsDesktopPlatform::with_overlay_sink(Arc::new(move |state| {
+            seen_clone.lock().unwrap().push(state.visible);
+            Ok(())
+        }));
+        connected
+            .sync_overlay(&visible)
+            .await
+            .expect("connected overlay host accepts visible state");
+        connected
+            .sync_overlay(&hidden)
+            .await
+            .expect("connected overlay host accepts hidden state");
+        assert_eq!(*seen.lock().unwrap(), vec![true, false]);
     }
 }

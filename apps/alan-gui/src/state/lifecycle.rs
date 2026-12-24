@@ -391,6 +391,7 @@ impl Store {
 
     /// Detach an external instance, or gracefully checkpoint & stop a managed one.
     pub(crate) fn detach(&self, key: &str) {
+        self.on_companion_target_lost(key);
         self.release_start_prompts(key, None);
         self.send(Intent::Detach(key.to_string()));
         let mounts = self

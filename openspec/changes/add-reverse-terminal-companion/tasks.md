@@ -9,8 +9,8 @@
 - [x] 2.3 Add automated tests covering `nsh-agent/0.3` routing, unallowlisted app rejection, sensitive-app human gating, and Takeover cancellation.
 
 ## 3. Primary-Mac Two-Tier Companion UI & Auto-Revocation (`apps/alan-gui`)
-- [ ] 3.1 Implement Tier 1 (one-click read-only `/mnt/term/selection` + `/mnt/term/screen`) and Tier 2 (per-app allowlist + TCC check for `/mnt/term/ui/<app>`) controls in `Alan.app`.
-- [ ] 3.2 Implement click-through on-screen companion border/cursor overlay and automatic immediate revocation on toggle-off, macOS screen lock/sleep, configurable idle timeout (default 15 minutes), and global Takeover shortcut.
+- [x] 3.1 Implement Tier 1 (one-click read-only `/mnt/term/selection` + `/mnt/term/screen`) and Tier 2 (per-app allowlist + TCC check for `/mnt/term/ui/<app>`) controls in `Alan.app`.
+- [x] 3.2 Implement click-through on-screen companion border/cursor overlay and automatic immediate revocation on toggle-off, macOS screen lock/sleep, configurable idle timeout (default 15 minutes), and global Takeover shortcut.
 - [ ] 3.3 Run live field verification of both (a) MacBook -> remote Mac Mini Workstation over Iroh `aP` and (b) MacBook -> Local VM Workstation (Phase B), validating Tier 1/Tier 2 companion projection, lock/timeout/Takeover revocation, and tainted Yield blocking.
 
 ## 4. Verification, PR Review & Archive Readiness
