@@ -737,7 +737,7 @@ pub fn workstream_detail_bottom_dock(
 
         let quick_answers = card.quick_answers();
         if !quick_answers.is_empty() {
-            let mut actions = hstack().w_full().gap(px(HIG_CONTROL_GAP_PT));
+            let mut actions = hstack().w_full().flex_wrap().gap(px(HIG_CONTROL_GAP_PT));
             for (idx, choice) in quick_answers.into_iter().enumerate() {
                 let cb = Arc::clone(on_action);
                 let agent_path = card.agent_path.clone();

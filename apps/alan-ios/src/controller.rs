@@ -10,10 +10,11 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use alan_agent_protocol::InputMode;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::ap_model::{
-    CaptureTarget, MobileApClient, MobileSnapshot, TapeEntry, YieldCard,
+    CaptureTarget, MobileApClient, MobileSnapshot, TapeEntry, WorkstreamActivity, YieldCard,
     append_output_delta_to_tape,
 };
 use crate::ota_update::{
@@ -524,21 +525,36 @@ impl AlanIosController {
         })
     }
 
-    /// Submit brief Guidance into a live Workstream (`InputMode::Steer` to `io/input`).
+    /// Submit a reply or steering message into a Workstream (`InputMode::Steer` while the
+    /// workstream is actively running, or `InputMode::FollowUp` when idle/paused so a new
+    /// turn starts cleanly after a completed answer).
     pub async fn send_workstream_guidance(
         &mut self,
         agent_path: &str,
         guidance: &str,
     ) -> Result<String> {
+        let is_running = self
+            .snapshot
+            .workstreams
+            .iter()
+            .find(|w| w.agent_path == agent_path)
+            .is_some_and(|w| w.activity == WorkstreamActivity::Running);
+        let mode = if is_running {
+            InputMode::Steer
+        } else {
+            InputMode::FollowUp
+        };
         let client = self.ap_client()?;
-        let sub_id = client.send_guidance(agent_path, guidance).await?;
+        let sub_id = client
+            .send_workstream_input(agent_path, guidance, mode)
+            .await?;
         self.tape_by_agent
             .entry(agent_path.to_string())
             .or_default()
             .push(TapeEntry::User {
                 text: guidance.trim().to_string(),
             });
-        self.last_status = Some(format!("Sent guidance to {agent_path}"));
+        self.last_status = Some(format!("Sent reply to {agent_path}"));
         Ok(sub_id)
     }
 

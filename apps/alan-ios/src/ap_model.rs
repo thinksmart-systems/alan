@@ -487,9 +487,20 @@ impl MobileApClient {
 
     /// Send brief Guidance into a running Workstream via `InputMode::Steer`.
     pub async fn send_guidance(&self, agent_path: &str, guidance: &str) -> Result<String> {
-        let trimmed = guidance.trim();
+        self.send_workstream_input(agent_path, guidance, InputMode::Steer)
+            .await
+    }
+
+    /// Send a user reply or steering message into a Workstream's `io/input` with an explicit [`InputMode`].
+    pub async fn send_workstream_input(
+        &self,
+        agent_path: &str,
+        text: &str,
+        mode: InputMode,
+    ) -> Result<String> {
+        let trimmed = text.trim();
         ensure!(!trimmed.is_empty(), "guidance text cannot be empty");
-        let mut record = UserInputRecord::new(InputIntent::Agent, InputMode::Steer, trimmed);
+        let mut record = UserInputRecord::new(InputIntent::Agent, mode, trimmed);
         record.input_source = Some(InputSource::Desktop);
         let payload = record.encode_payload()?;
         let path = format!("{agent_path}/io/input");

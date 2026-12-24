@@ -476,7 +476,7 @@ async fn workstream_guidance_interrupt_and_takeover_write_owner_contracts() {
     assert_eq!(ws200.title, "Alan iOS M3");
     assert_eq!(ws200.activity, WorkstreamActivity::Running);
 
-    // Brief Guidance -> InputMode::Steer in io/input.
+    // Brief Guidance on running workstream -> InputMode::Steer in io/input.
     let sub_id = ctrl
         .send_workstream_guidance("/agent/200", "Focus on unit tests first")
         .await
@@ -489,6 +489,19 @@ async fn workstream_guidance_interrupt_and_takeover_write_owner_contracts() {
     assert_eq!(decoded.mode, InputMode::Steer);
     assert_eq!(decoded.intent, InputIntent::Agent);
     assert_eq!(decoded.body, "Focus on unit tests first");
+
+    // Reply on idle Personal workstream (/agent/100) -> InputMode::FollowUp in io/input.
+    let followup_id = ctrl
+        .send_workstream_guidance("/agent/100", "Start next task")
+        .await
+        .unwrap();
+    let idle_raw = fixture.shell().cat("/agent/100/io/input").await.unwrap();
+    let idle_decoded = UserInputRecord::decode_payload(&idle_raw)
+        .unwrap()
+        .expect("structured UserInputRecord");
+    assert_eq!(idle_decoded.submission_id, followup_id);
+    assert_eq!(idle_decoded.mode, InputMode::FollowUp);
+    assert_eq!(idle_decoded.body, "Start next task");
 
     // Takeover -> `takeover <rev>` in machine/ctl (matching AgentFS AgentRootView::write).
     ctrl.takeover_workstream("/agent/200").await.unwrap();
