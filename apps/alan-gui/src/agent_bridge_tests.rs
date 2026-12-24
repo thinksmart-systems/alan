@@ -765,12 +765,23 @@ fn palette_query_blocks_guarded_finder_mount_over_agent_ipc() {
             .result
             .unwrap();
             assert_eq!(blocked["ok"], false, "{command}");
-            if matches!(command, "Independent" | "ToggleMountFinder") {
+            if command == "Independent"
+                || (command == "ToggleMountFinder"
+                    && crate::platform_chrome::PlatformChrome::current().supports_namespace_reify)
+            {
                 assert!(
                     blocked["results"][0]["error"]
                         .as_str()
                         .unwrap()
                         .contains("requires"),
+                    "{blocked}"
+                );
+            } else if command == "ToggleMountFinder" {
+                assert!(
+                    blocked["results"][0]["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("unknown command"),
                     "{blocked}"
                 );
             }
