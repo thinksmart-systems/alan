@@ -346,7 +346,7 @@ class AlanRpcClient:
             nonlocal tool_calls, turn_finished
             ev_type = ev.get("type")
             if ev_type == "text_delta":
-                for key in ("text", "delta", "content"):
+                for key in ("chunk", "text", "delta", "content"):
                     value = ev.get(key)
                     if isinstance(value, str):
                         chunks.append(value)
