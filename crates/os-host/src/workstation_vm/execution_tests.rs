@@ -218,7 +218,8 @@ async fn attached_workstation_root_agent_routes_bash_execution_through_vm_backen
         recorded.contains("outside the Local VM Workstation mounts"),
         "expected fail-closed out-of-VM cwd error in tool results: {recorded}"
     );
-    // Verify `WorkstationVmBashTool` preserves `BashTool`'s 600s registry timeout override.
+    // Verify `WorkstationVmBashTool` preserves `BashTool`'s timeout and argument-dependent
+    // capability metadata so `ToolPackageManifest` and runtime policy classify real arguments.
     let vm_tool = WorkstationVmBashTool::new_for_test(
         substrate.clone(),
         VmInstanceHandle {
@@ -228,11 +229,27 @@ async fn attached_workstation_root_agent_routes_bash_execution_through_vm_backen
             detail: "test".to_string(),
         },
     );
-    assert_eq!(
-        vm_tool.timeout_secs(),
-        alan_tools::BashTool::new().timeout_secs()
-    );
+    let native_bash = alan_tools::BashTool::new();
+    assert_eq!(vm_tool.timeout_secs(), native_bash.timeout_secs());
     assert_eq!(vm_tool.timeout_secs(), 600);
+    assert_eq!(
+        vm_tool.capability_is_argument_dependent(),
+        native_bash.capability_is_argument_dependent()
+    );
+    assert!(vm_tool.capability_is_argument_dependent());
+    assert_eq!(
+        vm_tool.presentation_is_read_only(),
+        native_bash.presentation_is_read_only()
+    );
+    assert!(!vm_tool.presentation_is_read_only());
+    assert_eq!(
+        vm_tool.capability(&json!({ "command": "curl https://example.com" })),
+        alan_agent_protocol::ToolCapability::Network
+    );
+    assert_eq!(
+        vm_tool.capability(&json!({ "command": "ls /personal" })),
+        alan_agent_protocol::ToolCapability::Read
+    );
 
     let _ = events.close().await;
     drop(shell);

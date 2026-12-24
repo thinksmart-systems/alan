@@ -300,6 +300,14 @@ impl Tool for WorkstationVmBashTool {
         alan_tools::BashTool::new().capability(args)
     }
 
+    fn capability_is_argument_dependent(&self) -> bool {
+        alan_tools::BashTool::new().capability_is_argument_dependent()
+    }
+
+    fn presentation_is_read_only(&self) -> bool {
+        alan_tools::BashTool::new().presentation_is_read_only()
+    }
+
     fn timeout_secs(&self) -> usize {
         alan_tools::BashTool::new().timeout_secs()
     }
