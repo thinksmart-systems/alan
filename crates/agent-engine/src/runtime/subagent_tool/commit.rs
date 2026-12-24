@@ -343,6 +343,12 @@ pub(super) fn subagent_arguments_json(request: &SubagentSpawnRequest) -> Value {
     if request.read_memory {
         arguments["read_memory"] = json!(true);
     }
+    if !request.evidence_refs.is_empty() {
+        arguments["evidence_refs"] = json!(request.evidence_refs);
+    }
+    if let Some(goal_ref) = request.goal_ref.as_ref() {
+        arguments["goal_ref"] = json!(goal_ref);
+    }
     arguments
 }
 

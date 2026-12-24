@@ -825,6 +825,8 @@ async fn async_workstream_upward_taint_propagates_and_stays_cleared_after_reset(
             write_mode: None,
             long_running: false,
             read_memory: false,
+            evidence_refs: Vec::new(),
+            goal_ref: None,
         },
         persisted_arguments: json!({"role": "browser-researcher"}),
         workstream: None,

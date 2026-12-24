@@ -2,6 +2,9 @@
 
 mod batch;
 mod commit;
+mod evidence_refs;
+#[cfg(test)]
+mod multiagent_contract_tests;
 mod workstream;
 #[cfg(test)]
 mod write_isolation_integration_tests;
@@ -12,8 +15,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use alan_agent_protocol::{
-    Event, SpawnHandle, SpawnHostMount, SpawnLaunchInputs, SpawnMountAccess, SpawnRuntimeOverrides,
-    SpawnSpec, SpawnTarget,
+    Event, SpawnGoalRef, SpawnHandle, SpawnHostMount, SpawnLaunchInputs, SpawnMountAccess,
+    SpawnRuntimeOverrides, SpawnSpec, SpawnTarget,
 };
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -57,6 +60,8 @@ pub(super) const MAX_SUBAGENT_ROLE_CHARS: usize = 120;
 pub(super) const MAX_SUBAGENT_MODEL_CHARS: usize = 120;
 pub(super) const MAX_WORKSTREAM_NAME_CHARS: usize = 128;
 pub(super) const MAX_WORKSTREAM_SCOPE_CHARS: usize = 512;
+pub(super) const MAX_EVIDENCE_REFS: usize = 4;
+pub(super) const MAX_EVIDENCE_REF_CHARS: usize = 256;
 
 /// Spawn closure signature shared between `spawn_subagent`, `invoke_delegated_skill`,
 /// and background workstream execution.
@@ -157,6 +162,8 @@ pub(in crate::runtime) struct SubagentSpawnRequest {
     pub(in crate::runtime) write_mode: Option<WorkstreamWriteMode>,
     pub(in crate::runtime) long_running: bool,
     pub(in crate::runtime) read_memory: bool,
+    pub(in crate::runtime) evidence_refs: Vec<String>,
+    pub(in crate::runtime) goal_ref: Option<SpawnGoalRef>,
 }
 
 impl SubagentSpawnRequest {
@@ -169,7 +176,7 @@ impl SubagentSpawnRequest {
 pub(super) fn spawn_subagent_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: "spawn_subagent".to_string(),
-        description: "Spawn an independent bounded ad-hoc subagent Process with an explicit role, task, optional model, optional read-only posture, and optional equal-or-narrower Host Mounts."
+        description: "Spawn an independent bounded ad-hoc subagent Process. Default to single-agent execution for sequential, tightly coupled edits or debugging; split only for (1) read-only parallel fan-out, (2) disjoint cow_workspace/worktree write slices, (3) a fresh-context read_only verifier checking raw diffs/evidence against an owner goal, or (4) explicit background Workstreams. Prefer passing evidence_refs and goal_ref over rewriting long summaries into task."
             .to_string(),
         parameters: json!({
             "type": "object",
@@ -267,6 +274,23 @@ pub(super) fn spawn_subagent_tool_definition() -> ToolDefinition {
                 "read_memory": {
                     "type": "boolean",
                     "description": "When true, pass a strictly read-only shared project memory descriptor to the child for recall/<query> lookups."
+                },
+                "evidence_refs": {
+                    "type": "array",
+                    "description": "Up to 4 parent-owned child_run_id, action_id, stream_name, or rollout_ref pointers whose retained raw output is projected read-only into the child instead of lossy summaries.",
+                    "maxItems": MAX_EVIDENCE_REFS,
+                    "uniqueItems": true,
+                    "items": {"type": "string", "minLength": 1, "maxLength": MAX_EVIDENCE_REF_CHARS}
+                },
+                "goal_ref": {
+                    "type": "object",
+                    "description": "Optional read-only reference to an owner-authored project goal matching a mounted grant; projects the pinned objective without exposing assertion rules or granting authority.",
+                    "properties": {
+                        "id": {"type": "string", "minLength": 1, "maxLength": 64},
+                        "revision": {"type": "integer", "minimum": 1}
+                    },
+                    "required": ["id", "revision"],
+                    "additionalProperties": false
                 }
             },
             "required": ["role", "task"]
@@ -391,6 +415,8 @@ pub(in crate::runtime) fn parse_subagent_spawn_request(
         None | Some(Value::Null) => false,
         Some(value) => value.as_bool()?,
     };
+    let evidence_refs = parse_evidence_refs(arguments)?;
+    let goal_ref = parse_goal_ref(arguments)?;
     Some(SubagentSpawnRequest {
         role,
         task,
@@ -412,7 +438,58 @@ pub(in crate::runtime) fn parse_subagent_spawn_request(
         write_mode,
         long_running,
         read_memory,
+        evidence_refs,
+        goal_ref,
     })
+}
+
+fn parse_evidence_refs(arguments: &Value) -> Option<Vec<String>> {
+    let Some(value) = arguments.get("evidence_refs") else {
+        return Some(Vec::new());
+    };
+    if value.is_null() {
+        return Some(Vec::new());
+    }
+    let items = value.as_array()?;
+    if items.len() > MAX_EVIDENCE_REFS {
+        return None;
+    }
+    let mut parsed = Vec::with_capacity(items.len());
+    for item in items {
+        let trimmed = item.as_str()?.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().count() > MAX_EVIDENCE_REF_CHARS
+            || trimmed.chars().any(char::is_control)
+            || trimmed.contains("..")
+            || parsed.iter().any(|existing| existing == trimmed)
+        {
+            return None;
+        }
+        parsed.push(trimmed.to_string());
+    }
+    Some(parsed)
+}
+
+fn parse_goal_ref(arguments: &Value) -> Option<Option<SpawnGoalRef>> {
+    let Some(value) = arguments.get("goal_ref") else {
+        return Some(None);
+    };
+    if value.is_null() {
+        return Some(None);
+    }
+    let goal_ref: SpawnGoalRef = serde_json::from_value(value.clone()).ok()?;
+    let trimmed = goal_ref.id.trim();
+    if goal_ref.revision == 0
+        || trimmed.is_empty()
+        || trimmed != goal_ref.id
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return None;
+    }
+    Some(Some(goal_ref))
 }
 
 pub(in crate::runtime) fn resolve_subagent_spawn_spec(
@@ -473,6 +550,8 @@ pub(in crate::runtime) fn resolve_subagent_spawn_spec(
                     .unwrap_or(DEFAULT_DELEGATED_TIMEOUT_SECS),
             ),
             output_dir: None,
+            evidence_refs: request.evidence_refs.clone(),
+            goal_ref: request.goal_ref.clone(),
         },
         handles: if request.read_memory {
             vec![SpawnHandle::ApprovalScope, SpawnHandle::Memory]
@@ -722,6 +801,8 @@ mod tests {
             write_mode: None,
             long_running: false,
             read_memory: false,
+            evidence_refs: Vec::new(),
+            goal_ref: None,
         };
         let err = resolve_subagent_spawn_spec(Path::new("/mnt/project"), &req).unwrap_err();
         assert_eq!(err.error_kind, "read_only_mount_conflict");
@@ -746,6 +827,8 @@ mod tests {
             write_mode: None,
             long_running: false,
             read_memory: false,
+            evidence_refs: Vec::new(),
+            goal_ref: None,
         };
         let spec = resolve_subagent_spawn_spec(Path::new("/mnt/project"), &req).unwrap();
         assert_eq!(spec.launch.cwd.as_deref(), Some(Path::new("/")));

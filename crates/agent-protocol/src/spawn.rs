@@ -140,6 +140,14 @@ pub struct SpawnHostMount {
     pub access: SpawnMountAccess,
 }
 
+/// Read-only reference to an owner-authored project goal pinned to one revision.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnGoalRef {
+    pub id: String,
+    pub revision: u64,
+}
+
 /// Launch inputs supplied for a child runtime.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(deny_unknown_fields)]
@@ -151,6 +159,12 @@ pub struct SpawnLaunchInputs {
     pub timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_dir: Option<PathBuf>,
+    /// Bounded read-only pointers to prior child runs or actions owned by the parent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_refs: Vec<String>,
+    /// Optional read-only owner-authored goal reference (projects objective only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_ref: Option<SpawnGoalRef>,
 }
 
 /// First-version tool profile override for a child launch.
@@ -325,6 +339,31 @@ impl SpawnSpec {
         if self.has_handle(SpawnHandle::Artifacts) || self.launch.output_dir.is_some() {
             return Err(SpawnSpecValidationError::ArtifactRoutingUnsupported);
         }
+        let evidence_refs = &self.launch.evidence_refs;
+        if evidence_refs.len() > 4
+            || evidence_refs.iter().enumerate().any(|(i, reference)| {
+                reference.is_empty()
+                    || reference.trim() != reference
+                    || reference.chars().count() > 256
+                    || reference.chars().any(char::is_control)
+                    || reference.contains("..")
+                    || evidence_refs[..i].contains(reference)
+            })
+        {
+            return Err(SpawnSpecValidationError::InvalidEvidenceRefs);
+        }
+        if let Some(goal_ref) = &self.launch.goal_ref
+            && (goal_ref.revision == 0
+                || goal_ref.id.is_empty()
+                || goal_ref.id.trim() != goal_ref.id
+                || goal_ref.id.len() > 64
+                || !goal_ref
+                    .id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
+        {
+            return Err(SpawnSpecValidationError::InvalidGoalRef);
+        }
         let Some(cwd) = self.launch.cwd.as_deref() else {
             return Ok(());
         };
@@ -395,6 +434,8 @@ pub enum SpawnSpecValidationError {
     InvalidSubagentRole,
     ReadOnlyHostMountConflict,
     InvalidAllowedMounts,
+    InvalidEvidenceRefs,
+    InvalidGoalRef,
     ArtifactRoutingUnsupported,
     CwdNotUtf8,
     CwdNotAbsolute,
@@ -415,6 +456,12 @@ impl std::fmt::Display for SpawnSpecValidationError {
             }
             Self::InvalidAllowedMounts => {
                 "Choose up to 16 distinct optional service mounts without overlapping Host Mounts"
+            }
+            Self::InvalidEvidenceRefs => {
+                "Choose up to 4 distinct, trimmed, non-empty evidence_refs without traversal or control characters"
+            }
+            Self::InvalidGoalRef => {
+                "goal_ref must specify a valid goal id and revision >= 1"
             }
             Self::ArtifactRoutingUnsupported => {
                 "Child Agent Process launches do not support artifact routing yet"
@@ -443,6 +490,8 @@ mod tests {
                 cwd: Some(PathBuf::from("/mnt/source")),
                 timeout_secs: Some(120),
                 output_dir: Some(PathBuf::from("/mnt/source/out")),
+                evidence_refs: Vec::new(),
+                goal_ref: None,
             },
             handles: vec![SpawnHandle::ConversationSnapshot, SpawnHandle::ToolResults],
             host_mounts: vec![SpawnHostMount {

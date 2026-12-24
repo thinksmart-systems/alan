@@ -34,7 +34,9 @@ use super::subagent_tool::{
 use super::transition::{NamespaceAgentFiles, NamespaceProcessFiles};
 use super::write_isolation::{SharedWriteGuard, WorkspaceMergeHandoff};
 
+mod limits;
 mod quiesce;
+pub use limits::WorkstreamConcurrencyLimits;
 use quiesce::graceful_stop_child;
 
 const MAX_RECENT_TERMINAL_WORKSTREAMS: usize = 64;
@@ -231,6 +233,8 @@ struct RegistryState {
     active: HashMap<String, ActiveEntry>,
     recent_terminal: VecDeque<AsyncWorkstreamInfo>,
     tainted_evidence_prefixes: Vec<(String, crate::agent_machine::TaintProvenance)>,
+    concurrency_limits: WorkstreamConcurrencyLimits,
+    rate_limit_backoff: Option<limits::RateLimitBackoffState>,
 }
 
 /// Process-local registry of in-instance asynchronously running child workstreams.

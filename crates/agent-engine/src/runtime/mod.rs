@@ -226,6 +226,8 @@ pub struct RuntimeConfig {
     pub store_bindings: Option<crate::AgentRuntimeStoreBindings>,
     /// Memory Service backing inherited only with an explicit Memory handle.
     pub memory_store_backing: Option<std::path::PathBuf>,
+    /// Owner goal service directory (`System Store/services/goals`) for read-only `goal_ref` projection.
+    pub goals_dir: Option<std::path::PathBuf>,
     /// Whether this runtime is allowed to expose and invoke `spawn_subagent`.
     /// Root Agents enable this when child launch is configured; spawned children disable it.
     pub ad_hoc_subagent_spawn_enabled: bool,
@@ -286,6 +288,7 @@ impl Default for RuntimeConfig {
             durability_required: false,
             store_bindings: None,
             memory_store_backing: None,
+            goals_dir: None,
             ad_hoc_subagent_spawn_enabled: true,
             system_prompt_mode: crate::SystemPromptMode::Append,
             response_schema: None,
@@ -324,6 +327,7 @@ impl From<&crate::config::Config> for RuntimeConfig {
             durability_required: config.durability.required,
             store_bindings: None,
             memory_store_backing: None,
+            goals_dir: None,
             ad_hoc_subagent_spawn_enabled: true,
             system_prompt_mode: crate::SystemPromptMode::Append,
             response_schema: None,

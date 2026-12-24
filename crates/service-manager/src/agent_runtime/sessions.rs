@@ -113,6 +113,9 @@ impl RootAgentTemplate {
             if process.memory_store_backing.is_none() {
                 process.memory_store_backing = self.process.memory_store_backing.clone();
             }
+            if process.goals_dir.is_none() {
+                process.goals_dir = self.process.goals_dir.clone();
+            }
             process.memory_store_bound |= self.process.memory_store_bound;
             process.recovery_rollout_path = None;
             template.process = process;

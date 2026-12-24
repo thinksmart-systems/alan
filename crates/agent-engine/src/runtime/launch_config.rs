@@ -277,6 +277,8 @@ pub struct AgentProcessConfig {
     pub store_bindings: Option<crate::AgentRuntimeStoreBindings>,
     /// Memory Service backing paired with the explicit Memory Store descriptor.
     pub memory_store_backing: Option<PathBuf>,
+    /// Owner goal service directory (`System Store/services/goals`) for read-only `goal_ref` projection.
+    pub goals_dir: Option<PathBuf>,
     /// Optional execution record used to recover Agent Machine state for a new Process.
     pub recovery_rollout_path: Option<PathBuf>,
     /// Explicit invocation-only trust posture (never loaded from configs or rollouts).
@@ -332,6 +334,7 @@ impl Default for AgentProcessConfig {
             memory_store_bound: false,
             store_bindings: None,
             memory_store_backing: None,
+            goals_dir: None,
             recovery_rollout_path: None,
             trust_posture: crate::policy::TrustPosture::Governed,
             system_prompt_mode: crate::SystemPromptMode::Append,
@@ -432,6 +435,7 @@ impl AgentProcessConfig {
         child.trust_posture = crate::policy::TrustPosture::resolve_child(self.trust_posture, None)
             .unwrap_or(crate::policy::TrustPosture::Governed);
         child.project_startup_context = None;
+        child.goals_dir = None;
         child.ephemeral_context = false;
         // Derive inherited taint strictly from the live parent's spawn override, never
         // from this config's startup `initial_context_taint` snapshot (which becomes
@@ -467,6 +471,7 @@ impl AgentProcessConfig {
         let mut runtime_config = agent_config.runtime_config;
         runtime_config.store_bindings = self.store_bindings.clone();
         runtime_config.memory_store_backing = self.memory_store_backing.clone();
+        runtime_config.goals_dir = self.goals_dir.clone();
         runtime_config.trust_posture = self.trust_posture;
         runtime_config.system_prompt_mode = self.system_prompt_mode.clone();
         runtime_config.response_schema = self.response_schema.clone();
