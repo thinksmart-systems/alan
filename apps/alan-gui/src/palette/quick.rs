@@ -59,9 +59,22 @@ pub fn render(store: Store) -> View {
     let results = computed(move || filter(items(store), &store.palette_query.get()));
     let visible = move || results.get();
     let selected_idx = signal(0usize);
+    let last_query = stored(store.palette_query.get_untracked());
     effect(move || {
-        let _ = store.palette_query.get();
-        selected_idx.set(0);
+        let cur = store.palette_query.get();
+        let changed = last_query.with(|prev| {
+            if *prev != cur {
+                *prev = cur;
+                true
+            } else {
+                false
+            }
+        });
+        if changed && selected_idx.get_untracked() != 0 {
+            crate::state::spawn_detached(async move {
+                let _ = selected_idx.try_set(0);
+            });
+        }
     });
     let run_highlighted = move || {
         let list = visible();
@@ -72,8 +85,7 @@ pub fn render(store: Store) -> View {
     };
 
     let close = move || {
-        store.palette_open.set(false);
-        store.palette_query.set(String::new());
+        store.close_palette();
     };
     let esc_btn = if let Some(d) = &dialog {
         d.bind_close(kbd("Esc").cursor_pointer(), "Close Command Palette")
@@ -172,8 +184,9 @@ pub fn render(store: Store) -> View {
                 .px(px(18.))
                 .gap(px(14.))
                 .h(px(53.))
-                .child(glyph(
-                    "M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l6 6",
+                .child(symbol(
+                    include_str!("../../assets/iconmcp/search.path"),
+                    ink::muted,
                 ))
                 .child(view().flex_1().child({
                     let inp = input()

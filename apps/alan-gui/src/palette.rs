@@ -30,10 +30,12 @@ fn guarded_control_for_command(command: &Command) -> Option<&'static str> {
 /// Registers Command Palette (`PALETTE_OPEN` + revealed `PALETTE_QUERY` combobox).
 pub(crate) fn register_palette_controls(store: Store) {
     effect(move || {
-        if store.palette_open.get() {
-            store.scan_with_feedback(false);
-        } else if store.choosing_boot.get_untracked().is_some() {
-            store.choosing_boot.set(None);
+        if !store.palette_open.get() && store.choosing_boot.get_untracked().is_some() {
+            crate::state::spawn_detached(async move {
+                if !store.palette_open.try_get().unwrap_or(true) {
+                    let _ = store.choosing_boot.try_set(None);
+                }
+            });
         }
     });
     let _ = use_dialog_parts(
@@ -43,11 +45,9 @@ pub(crate) fn register_palette_controls(store: Store) {
             store.palette_open,
             move |open| {
                 if open {
-                    store.mount_picker_open.set(false);
-                    store.palette_open.set(true);
+                    store.open_palette();
                 } else {
-                    store.palette_open.set(false);
-                    store.palette_query.set(String::new());
+                    store.close_palette();
                 }
             },
         )
@@ -104,9 +104,10 @@ pub(crate) fn register_palette_controls(store: Store) {
                 })
                 .open_fn(move || untracked(|| store.palette_open.try_get()).unwrap_or(false))
                 .on_open_change(move |open| {
-                    store.palette_open.set(open);
-                    if !open {
-                        store.palette_query.set(String::new());
+                    if open {
+                        store.open_palette();
+                    } else {
+                        store.close_palette();
                     }
                     Ok(())
                 })
@@ -636,8 +637,7 @@ pub(crate) fn run(store: Store, command: &Command) {
         Command::CopyAttach => store.copy_attach(),
         Command::Stop => store.interrupt(),
     }
-    store.palette_open.set(false);
-    store.palette_query.set(String::new());
+    store.close_palette();
 }
 
 pub(crate) fn move_highlight_index(current: usize, len: usize, key: &str) -> Option<usize> {
@@ -663,7 +663,7 @@ fn picker_input(
     query: Signal<String>,
     selected: Signal<usize>,
     count: impl Fn() -> usize + 'static,
-    close: impl Fn() + 'static,
+    _close: impl Fn() + 'static,
 ) -> Input {
     let field = if let Some(cb) = combo {
         field
@@ -678,13 +678,16 @@ fn picker_input(
                 ..Default::default()
             })
             .on_change(move |value: &str| {
+                selected.set(0);
                 let _ = cb.set_query(value);
             })
     } else {
-        field.on_change(move |value: &str| query.set(value.to_string()))
+        field.on_change(move |value: &str| {
+            selected.set(0);
+            query.set(value.to_string());
+        })
     };
     field.on_key_press(move |key: &str| match key {
-        "Escape" => close(),
         "ArrowDown" | "ArrowUp" | "Home" | "End" => {
             if let Some(next) = move_highlight_index(selected.get_untracked(), count(), key) {
                 selected.set(next);
@@ -704,8 +707,8 @@ fn picker_panel() -> View {
     card()
         .w(px(650.))
         .gap(px(0.))
-        .rounded(px(0.))
-        .border_color(ink::accent)
+        .rounded(px(R_MD))
+        .border_color(ink::line_strong)
         .shadow(floating())
 }
 

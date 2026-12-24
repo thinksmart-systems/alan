@@ -355,7 +355,7 @@ fn palette_overlay(store: Store) -> View {
     let backdrop = if let Some(d) = use_part::<DialogParts>(ids::PALETTE_OPEN) {
         d.bind_backdrop(backdrop_view())
     } else {
-        backdrop_view().on_press(move || store.palette_open.set(false))
+        backdrop_view().on_press(move || store.close_palette())
     };
     centered_layer(backdrop, palette::render(store))
 }
