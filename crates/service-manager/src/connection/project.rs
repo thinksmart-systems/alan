@@ -297,6 +297,30 @@ impl ConnectionService {
                 // canonical `accounts/<id>/call/<model>` account that runtime
                 // roles bind onto.
                 project_account(&registry.llmfs, &profile_id, &profile, &settings, client);
+                let roles = self.role_bindings();
+                let role_models: Vec<String> = [
+                    roles.default.as_ref(),
+                    roles.system1.as_ref(),
+                    roles.system2.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                .filter_map(|role| {
+                    let rest = role.target.strip_prefix("accounts/")?;
+                    let (account, encoded) = rest.split_once("/call/")?;
+                    (account == profile_id).then(|| alan_llmfs::decode_model_id(encoded))
+                })
+                .filter(|model| !model.is_empty())
+                .collect();
+                if !role_models.is_empty() {
+                    project_models(
+                        registry,
+                        &hydrated,
+                        &profile_id,
+                        role_models.iter().map(String::as_str),
+                        cached_for_driver.as_ref(),
+                    );
+                }
                 if let Ok(Some(export)) = provider_packages::validate_provider_package_for_profile(
                     packages.as_deref(),
                     &profile,

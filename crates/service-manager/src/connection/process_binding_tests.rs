@@ -802,6 +802,12 @@ async fn root_generation_role_syncs_after_first_login_and_store_clear() {
         root.restore(&selected.identity).await.unwrap().identity,
         selected.identity
     );
+    // Reloading callables must still project the persisted role model even for
+    // providers without background catalog discovery (such as OpenAI Responses).
+    root.service.reload_connections().await.unwrap();
+    let reloaded = root.capture_initial().await.unwrap().unwrap();
+    assert_eq!(reloaded.identity.profile, "openai-main");
+    assert_eq!(reloaded.identity.model, "gpt-5.2");
 
     root.service
         .apply(ConnectionCommand::ReplaceMetadata {
