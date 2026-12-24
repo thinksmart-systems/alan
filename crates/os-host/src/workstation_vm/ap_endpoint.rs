@@ -391,6 +391,7 @@ impl WorkstationApEndpoint {
         };
         config = config
             .with_owner_kind(HostOwnerKind::Headless)
+            .without_workstation_read_root()
             .with_tool_override(vm_bash)
             .with_namespace_mount(
                 "/srv/workstation",

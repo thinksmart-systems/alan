@@ -13,7 +13,9 @@ use serde_json::json;
 use tokio::process::Command;
 
 use super::ap_endpoint::WorkstationVmBashTool;
-use super::substrate_linux::{FramedGuestChannel, LIBKRUN_GUEST_AGENT_LOOP_SH};
+use super::substrate_linux::{
+    FramedGuestChannel, LIBKRUN_GUEST_AGENT_LOOP_SH, write_executable_atomic,
+};
 use super::*;
 use crate::boot::HostBootConfig;
 use crate::cow_workspaces::{CowWorkspaceConfig, CowWorkspaceManager};
@@ -364,23 +366,41 @@ async fn linux_guest_framed_exec_handles_no_trailing_newline_multiline_stderr_ti
 
     // 3. Output literally mimicking a framing header MUST NOT confuse the reader.
     let spoof = channel
-        .exec("test-vm", "printf 'S_SPOOF 0 0 0 0'", None)
+        .exec("test-vm", "printf 'S_SPOOF 0 0 0'", None)
         .await
         .unwrap();
     assert_eq!(spoof.exit_code, 0);
-    assert_eq!(spoof.stdout, "S_SPOOF 0 0 0 0");
+    assert_eq!(spoof.stdout, "S_SPOOF 0 0 0");
     assert_eq!(spoof.stderr, "");
 
-    // 4. Bounded timeout fires inside the guest watchdog, preserving framing on the same session.
+    // 4. Bounded timeout atomically terminates and reaps the ENTIRE guest process group
+    //    (including spawned subshell descendants) so no descendant can mutate persistent state
+    //    after timeout, then cleanly recovers on respawn.
     let timed_err = channel
-        .exec("test-vm", "sleep 30", Some(Duration::from_secs(1)))
+        .exec(
+            "test-vm",
+            "/bin/sh -c 'sleep 2; printf survived > after-timeout'; wait",
+            Some(Duration::from_secs(1)),
+        )
         .await
         .unwrap_err();
     assert!(
         timed_err.to_string().contains("timed out"),
         "expected timeout error, got {timed_err:?}"
     );
-    assert!(!channel.needs_restart());
+    assert!(
+        channel.needs_restart(),
+        "timed-out exec must terminate workload group and schedule clean session respawn"
+    );
+    // Wait past the killed descendant's 2s timer to prove it was genuinely terminated.
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert!(
+        !work_dir.join("after-timeout").exists(),
+        "timed-out command's descendant MUST NOT survive to write files after timeout"
+    );
+
+    let mut channel = FramedGuestChannel::spawn(build_cmd()).await.unwrap();
+    assert_ne!(channel.pid(), initial_pid);
     let after_timeout = channel
         .exec("test-vm", "printf after-timeout", None)
         .await
@@ -388,8 +408,9 @@ async fn linux_guest_framed_exec_handles_no_trailing_newline_multiline_stderr_ti
     assert_eq!(after_timeout.exit_code, 0);
     assert_eq!(after_timeout.stdout, "after-timeout");
 
-    // 5. Abrupt host future cancellation kills the abandoned workload and schedules clean
+    // 5. Abrupt host future cancellation kills the abandoned workload group and schedules clean
     //    session recovery so the next execution NEVER reads stale framing bytes.
+    let mid_pid = channel.pid();
     let cancelled = tokio::time::timeout(
         Duration::from_millis(150),
         channel.exec("test-vm", "sleep 30; printf stale-late-output", None),
@@ -404,7 +425,7 @@ async fn linux_guest_framed_exec_handles_no_trailing_newline_multiline_stderr_ti
     // Recover the channel (same path `LibkrunKvmSubstrate::ensure_healthy_channel` runs).
     channel.kill_and_wait(false).await;
     let mut recovered = FramedGuestChannel::spawn(build_cmd()).await.unwrap();
-    assert_ne!(recovered.pid(), initial_pid);
+    assert_ne!(recovered.pid(), mid_pid);
     let follow = recovered
         .exec("test-vm", "printf recovered-after-cancel", None)
         .await
@@ -414,4 +435,11 @@ async fn linux_guest_framed_exec_handles_no_trailing_newline_multiline_stderr_ti
     assert_eq!(follow.stderr, "");
 
     recovered.kill_and_wait(false).await;
+
+    // 6. Refreshing `0o555` guest helper binaries on reboot/recovery must succeed as an
+    //    unprivileged user (atomic rename replaces read-only target cleanly).
+    let helper = dir.path().join("alan-busybox");
+    write_executable_atomic(&helper, b"v1-binary").unwrap();
+    write_executable_atomic(&helper, b"v2-binary").unwrap();
+    assert_eq!(fs::read(&helper).unwrap(), b"v2-binary");
 }

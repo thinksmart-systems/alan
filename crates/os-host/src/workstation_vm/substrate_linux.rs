@@ -2,7 +2,7 @@
     any(target_os = "linux", test),
     allow(
         unsafe_code,
-        reason = "process-group SIGSTOP/SIGCONT/SIGKILL for crash-consistent online snapshots and cancelled guest workload recovery"
+        reason = "process-group SIGSTOP/SIGCONT/SIGKILL for crash-consistent online snapshots and cancelled/timed-out guest workload termination"
     )
 )]
 //! Linux KVM / `libkrun` persistent Workstation VM substrate and cancel-safe byte-length framed
@@ -15,7 +15,7 @@
 
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 use std::path::Path;
 #[cfg(any(target_os = "linux", test))]
 use std::process::Stdio;
@@ -47,30 +47,59 @@ const MAX_GUEST_EXEC_STREAM_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const GUEST_READY_MARKER: &str = "alan-workstation-ready";
 #[cfg(any(target_os = "linux", test))]
 const GUEST_BOOT_TIMEOUT: Duration = Duration::from_secs(20);
-#[cfg(any(target_os = "linux", test))]
-const GUEST_TIMEOUT_GRACE: Duration = Duration::from_secs(5);
 #[cfg(target_os = "linux")]
 const GUEST_SUSPEND_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Parsed byte-length framed response from the guest agent loop.
+/// Atomically write or refresh a read-only executable file (`mode 0o555`) inside a writable
+/// parent directory by staging a temp sibling and renaming over `dest`.
+///
+/// Using atomic `rename(2)` avoids reopening an existing `0o555` binary for write (which fails
+/// with `EACCES` on unprivileged Linux hosts during reboot, rollback, or cancel recovery).
 #[cfg(any(target_os = "linux", test))]
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct FramedGuestExecResponse {
-    pub output: VmExecOutput,
-    pub timed_out: bool,
+pub(crate) fn write_executable_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let parent = dest
+        .parent()
+        .with_context(|| format!("missing parent directory for {}", dest.display()))?;
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .with_context(|| format!("invalid executable file name {}", dest.display()))?;
+    let staged = parent.join(format!(".{name}.tmp-{}", uuid::Uuid::new_v4().simple()));
+    let write_res = (|| -> Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&staged)
+            .with_context(|| format!("create staged guest helper {}", staged.display()))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o555))?;
+        std::fs::rename(&staged, dest).with_context(|| {
+            format!(
+                "atomically replace guest helper {} with {}",
+                dest.display(),
+                staged.display()
+            )
+        })?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    write_res
 }
 
-/// Encode one guest command onto a single wire line `<sentinel> <timeout_secs> :<escaped>\n`
-/// decoded via POSIX `printf '%b'` inside the guest agent loop.
+/// Encode one guest command onto a single wire line `<sentinel> :<escaped>\n` decoded via
+/// POSIX `printf '%b'` inside the guest agent loop.
 ///
 /// Escapes `\`, `\n`, and `\r` so arbitrary multi-line shell commands, leading/trailing spaces,
 /// quotes, and `%` characters cross the pipe verbatim with zero octal ambiguity.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn encode_guest_exec_wire_line(
-    sentinel: &str,
-    timeout_secs: u64,
-    command: &str,
-) -> Result<String> {
+pub(crate) fn encode_guest_exec_wire_line(sentinel: &str, command: &str) -> Result<String> {
     ensure!(
         !sentinel.is_empty() && !sentinel.contains([' ', '\t', '\n', '\r']),
         "invalid guest exec sentinel"
@@ -79,10 +108,8 @@ pub(crate) fn encode_guest_exec_wire_line(
         !command.contains('\0'),
         "guest exec command must not contain NUL bytes"
     );
-    let mut out = String::with_capacity(sentinel.len() + command.len() + 24);
+    let mut out = String::with_capacity(sentinel.len() + command.len() + 4);
     out.push_str(sentinel);
-    out.push(' ');
-    out.push_str(&timeout_secs.to_string());
     out.push_str(" :");
     for ch in command.chars() {
         match ch {
@@ -96,14 +123,13 @@ pub(crate) fn encode_guest_exec_wire_line(
     Ok(out)
 }
 
-/// Read one byte-length framed response
-/// `<sentinel> <exit_code> <stdout_len> <stderr_len> <timed_out>\n` followed by exact
-/// `stdout_len` + `stderr_len` raw bytes.
+/// Read one byte-length framed response `<sentinel> <exit_code> <stdout_len> <stderr_len>\n`
+/// followed by exact `stdout_len` + `stderr_len` raw bytes.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) async fn read_framed_guest_exec_response<R>(
     reader: &mut R,
     expected_sentinel: &str,
-) -> Result<FramedGuestExecResponse>
+) -> Result<VmExecOutput>
 where
     R: AsyncBufRead + Unpin,
 {
@@ -115,7 +141,7 @@ where
     ensure!(n > 0, "libkrun guest closed stdout unexpectedly");
     let parts: Vec<&str> = header.trim_end_matches(['\r', '\n']).split(' ').collect();
     ensure!(
-        parts.len() == 5 && parts[0] == expected_sentinel,
+        parts.len() == 4 && parts[0] == expected_sentinel,
         "unexpected guest exec framing header: {:?}",
         header.trim_end()
     );
@@ -128,11 +154,6 @@ where
     let err_len = parts[3]
         .parse::<usize>()
         .with_context(|| format!("invalid guest stderr length {:?}", parts[3]))?;
-    let timed_out = match parts[4] {
-        "0" => false,
-        "1" => true,
-        other => bail!("invalid guest timed_out flag {other:?}"),
-    };
     ensure!(
         out_len <= MAX_GUEST_EXEC_STREAM_BYTES && err_len <= MAX_GUEST_EXEC_STREAM_BYTES,
         "guest command output exceeds {MAX_GUEST_EXEC_STREAM_BYTES} byte framing cap (stdout={out_len}, stderr={err_len})"
@@ -149,13 +170,10 @@ where
         .await
         .context("read framed guest stderr bytes")?;
 
-    Ok(FramedGuestExecResponse {
-        output: VmExecOutput {
-            exit_code,
-            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
-        },
-        timed_out,
+    Ok(VmExecOutput {
+        exit_code,
+        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
     })
 }
 
@@ -207,8 +225,8 @@ pub(crate) struct FramedGuestChannel {
 #[cfg(any(target_os = "linux", test))]
 impl FramedGuestChannel {
     pub(crate) async fn spawn(mut cmd: Command) -> Result<Self> {
-        // Isolate the child into its own process group so both `SIGSTOP`/`SIGCONT` snapshots and
-        // `SIGKILL` cancellation recovery atomically affect the entire guest workload tree.
+        // Isolate the child into its own process group so `SIGSTOP`/`SIGCONT` snapshots and
+        // `SIGKILL` timeout/cancellation recovery atomically terminate the entire workload tree.
         cmd.process_group(0)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
@@ -266,8 +284,7 @@ impl FramedGuestChannel {
         timeout: Option<Duration>,
     ) -> Result<VmExecOutput> {
         let sentinel = format!("__ALAN_DONE_{}__", uuid::Uuid::new_v4().simple());
-        let guest_timeout_secs = timeout.map_or(0, |d| d.as_secs().max(1));
-        let wire_line = encode_guest_exec_wire_line(&sentinel, guest_timeout_secs, command)?;
+        let wire_line = encode_guest_exec_wire_line(&sentinel, command)?;
 
         let mut guard = ExecCancelGuard {
             pid: self.pid,
@@ -281,31 +298,27 @@ impl FramedGuestChannel {
             read_framed_guest_exec_response(&mut self.stdout, &sentinel).await
         };
 
-        let response = match timeout {
-            Some(dur) => {
-                let outer = dur.saturating_add(GUEST_TIMEOUT_GRACE);
-                match tokio::time::timeout(outer, exchange).await {
-                    Ok(res) => res?,
-                    Err(_) => {
-                        // Drop `guard` with `completed = false` to SIGKILL the wedged guest and
-                        // trigger a clean respawn on the next invocation.
-                        bail!(
-                            "Local VM Workstation command timed out after {}s in `{vm_id}` (guest session scheduled for recovery)",
-                            dur.as_secs()
-                        );
-                    }
+        let output = match timeout {
+            Some(dur) => match tokio::time::timeout(dur, exchange).await {
+                Ok(res) => res?,
+                Err(_) => {
+                    // Atomically terminate and reap the ENTIRE guest process group (including
+                    // any background descendants or grandchildren) before reporting timeout, and
+                    // schedule a clean respawn on the next invocation.
+                    self.needs_restart.store(true, Ordering::SeqCst);
+                    self.kill_and_wait(false).await;
+                    guard.completed = true;
+                    bail!(
+                        "Local VM Workstation command timed out after {}s in `{vm_id}`",
+                        dur.as_secs()
+                    );
                 }
-            }
+            },
             None => exchange.await?,
         };
 
         guard.completed = true;
-        if response.timed_out {
-            bail!(
-                "Local VM Workstation command timed out after {guest_timeout_secs}s in `{vm_id}`"
-            );
-        }
-        Ok(response.output)
+        Ok(output)
     }
 
     pub(crate) async fn kill_and_wait(&mut self, was_suspended: bool) {
@@ -404,8 +417,6 @@ impl LibkrunKvmSubstrate {
 
     #[cfg(target_os = "linux")]
     fn prepare_persistent_rootfs(rootfs: &Path) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-
         // Idempotently ensure base FHS and Alan mountpoint directories exist inside the
         // persistent `disk/data/rootfs/` tree without ever deleting user-installed files.
         for sub in [
@@ -428,15 +439,14 @@ impl LibkrunKvmSubstrate {
             std::fs::create_dir_all(rootfs.join(sub))?;
         }
         let sbin = rootfs.join("sbin");
-        let busybox = sbin.join("alan-busybox");
-        std::fs::write(&busybox, crate::cow_workspaces::embedded_guest_busybox())?;
-        std::fs::set_permissions(&busybox, std::fs::Permissions::from_mode(0o555))?;
-        let mount_bin = sbin.join("alan-mount");
-        std::fs::write(
-            &mount_bin,
+        write_executable_atomic(
+            &sbin.join("alan-busybox"),
+            crate::cow_workspaces::embedded_guest_busybox(),
+        )?;
+        write_executable_atomic(
+            &sbin.join("alan-mount"),
             crate::cow_workspaces::embedded_guest_mount_helper(),
         )?;
-        std::fs::set_permissions(&mount_bin, std::fs::Permissions::from_mode(0o555))?;
         std::fs::write(sbin.join("alan-boot.sh"), LIBKRUN_GUEST_BOOT_SH)?;
         // `alan-guest-mount` invokes `/bin/sh /start` after mounting Guest FUSE and dropping caps.
         std::fs::write(rootfs.join("start"), LIBKRUN_GUEST_AGENT_LOOP_SH)?;
@@ -486,7 +496,7 @@ impl LibkrunKvmSubstrate {
             session.suspended = false;
             session.channel = Self::spawn_channel(&session.spec)
                 .await
-                .context("recover libkrun persistent VM session after cancelled execution")?;
+                .context("recover libkrun persistent VM session after timeout/cancellation")?;
         }
         Ok(())
     }
@@ -702,59 +712,32 @@ fi
 exec /sbin/alan-mount "$1"
 "#;
 
-/// Cancel-safe, byte-length framed POSIX shell execution loop run inside the Linux KVM guest.
+/// Byte-length framed POSIX shell execution loop run inside the Linux KVM guest.
 ///
 /// Compiled on Linux and in tests so unit tests execute the exact guest script against a real
-/// `/bin/sh` child process on both macOS and Linux CI.
+/// `/bin/sh` child process on both macOS and Linux CI. Timeouts and host cancellations terminate
+/// and reap the isolated guest process group atomically so no descendant can outlive a command.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) const LIBKRUN_GUEST_AGENT_LOOP_SH: &str = r#"cd "${ALAN_GUEST_WORKDIR:-/personal}" || exit 1
 printf 'alan-workstation-ready\n'
 while IFS= read -r line; do
     [ -z "$line" ] && continue
     sentinel="${line%% *}"
-    rest="${line#* }"
-    timeout_secs="${rest%% *}"
-    cmd_enc="${rest#* }"
+    cmd_enc="${line#* }"
     cmd_enc="${cmd_enc#:}"
     tmp_base="${TMPDIR:-/tmp}"
     cmd_file="$tmp_base/alan-cmd-$$"
     out_file="$tmp_base/alan-out-$$"
     err_file="$tmp_base/alan-err-$$"
-    to_file="$tmp_base/alan-to-$$"
-    rm -f "$to_file"
     printf '%b' "$cmd_enc" > "$cmd_file"
     rc=0
-    timed_out=0
-    if [ "$timeout_secs" -gt 0 ] 2>/dev/null; then
-        /bin/sh "$cmd_file" >"$out_file" 2>"$err_file" </dev/null &
-        cmd_pid=$!
-        (
-            sleep "$timeout_secs" &
-            sp=$!
-            trap 'kill -KILL "$sp" 2>/dev/null || true; exit 0' TERM
-            wait "$sp" 2>/dev/null || true
-            : > "$to_file"
-            kill -TERM "$cmd_pid" 2>/dev/null || true
-            sleep 1
-            kill -KILL "$cmd_pid" 2>/dev/null || true
-        ) </dev/null >/dev/null 2>&1 &
-        wd_pid=$!
-        wait "$cmd_pid" || rc=$?
-        kill -TERM "$wd_pid" 2>/dev/null || true
-        wait "$wd_pid" 2>/dev/null || true
-        if [ -f "$to_file" ]; then
-            timed_out=1
-            rc=124
-        fi
-    else
-        /bin/sh "$cmd_file" >"$out_file" 2>"$err_file" </dev/null || rc=$?
-    fi
+    /bin/sh "$cmd_file" >"$out_file" 2>"$err_file" </dev/null || rc=$?
     out_len=$(wc -c < "$out_file" | tr -d ' ')
     err_len=$(wc -c < "$err_file" | tr -d ' ')
-    printf '%s %d %d %d %d\n' "$sentinel" "$rc" "$out_len" "$err_len" "$timed_out"
+    printf '%s %d %d %d\n' "$sentinel" "$rc" "$out_len" "$err_len"
     cat "$out_file"
     cat "$err_file"
-    rm -f "$cmd_file" "$out_file" "$err_file" "$to_file"
+    rm -f "$cmd_file" "$out_file" "$err_file"
 done
 "#;
 
