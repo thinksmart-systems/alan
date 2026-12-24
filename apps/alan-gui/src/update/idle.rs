@@ -1,4 +1,4 @@
-//! Fail-closed global idle detection and Update Strategy modal for `Alan.app`.
+//! Fail-closed global idle detection for `Alan.app` updates.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 use nsh_core::prelude::*;
 
 use super::{IdleUpdateAction, UpdatePolicy, UpdateState};
-use crate::components::*;
 use crate::state::{Instance, Link, SettingsTab, Store};
 
 /// Sustained global idle quiet window required before auto-installing or auto-restarting.
@@ -237,144 +236,6 @@ pub fn format_blocker_summary(blockers: &[String]) -> String {
     }
 }
 
-/// Update strategy modal/sheet shown when clicking the System Bar update pill or
-/// Install while work is active, or when inspecting/cancelling a deferred update.
-pub(crate) fn update_strategy_modal(store: Store) -> View {
-    let sheet = card()
-        .w(px(450.0))
-        .rounded(px(R_MD))
-        .p(px(20.0))
-        .gap(px(14.0))
-        .border_color(ink::line_strong)
-        .shadow(floating())
-        .child(title(move || {
-            store.update.with(|st| {
-                if let Some(ver) = &st.applied_version {
-                    if st.pending_auto_restart {
-                        format!("Restart Alan v{ver} when idle")
-                    } else {
-                        format!("Restart to apply Alan v{ver}?")
-                    }
-                } else if let Some(n) = &st.notice {
-                    if st.is_deferred_update() {
-                        format!("Update Alan v{} when idle", n.latest_version)
-                    } else {
-                        format!("Update Alan to v{}?", n.latest_version)
-                    }
-                } else {
-                    "Software update".into()
-                }
-            })
-        }))
-        .child(body(move || {
-            let blockers = idle_blockers(store);
-            let is_restart = store.update.with(|st| st.applied_version.is_some());
-            let deferred = store.update.with(|st| st.is_deferred_update());
-            let action_word = if is_restart {
-                "restarting"
-            } else {
-                "updating and restarting"
-            };
-            if blockers.is_empty() {
-                if deferred {
-                    format!(
-                        "Alan is globally idle and will begin {action_word} after the quiet window completes."
-                    )
-                } else {
-                    format!("Alan is currently idle and ready for {action_word}.")
-                }
-            } else {
-                let list = blockers
-                    .iter()
-                    .map(|b| format!("• {b}"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                format!(
-                    "Work is currently active:\n{list}\n\nChoosing \"when idle\" waits until all work, requests, drafts, and ephemeral sessions settle for {}s before {action_word}.",
-                    IDLE_DEBOUNCE.as_secs()
-                )
-            }
-        }))
-        .child(divider_h())
-        .child(dynamic(move || {
-            let st = store.update.get();
-            let is_restart = st.applied_version.is_some();
-            let deferred = st.is_deferred_update();
-            let now_label = if is_restart {
-                "Restart now"
-            } else {
-                "Update now"
-            };
-            let idle_label = if is_restart {
-                "Restart when idle"
-            } else {
-                "Update when idle"
-            };
-            if deferred {
-                row()
-                    .gap(px(8.0))
-                    .child(view().flex_1())
-                    .child(button("Later", Tone::Quiet, move || {
-                        store.close_update_modal();
-                    }))
-                    .child(button("Cancel deferred", Tone::Plain, move || {
-                        store.cancel_deferred_update();
-                        store.close_update_modal();
-                    }))
-                    .child(button_sized(
-                        now_label,
-                        Tone::Primary,
-                        BtnSize::Md,
-                        move || {
-                            store.close_update_modal();
-                            if is_restart {
-                                store.restart_after_update();
-                            } else {
-                                store.start_update_apply();
-                            }
-                        },
-                    ))
-            } else {
-                row()
-                    .gap(px(8.0))
-                    .child(view().flex_1())
-                    .child(button("Later", Tone::Quiet, move || {
-                        store.close_update_modal();
-                    }))
-                    .child(button(now_label, Tone::Plain, move || {
-                        store.close_update_modal();
-                        if is_restart {
-                            store.restart_after_update();
-                        } else {
-                            store.start_update_apply();
-                        }
-                    }))
-                    .child(button_sized(
-                        idle_label,
-                        Tone::Primary,
-                        BtnSize::Md,
-                        move || {
-                            store.queue_update_when_idle();
-                            store.close_update_modal();
-                        },
-                    ))
-            }
-        }));
-
-    let backdrop = crate::backdrop_view().on_press(move || store.close_update_modal());
-    crate::centered_layer(
-        backdrop,
-        crate::tactile::reveal(
-            sheet,
-            0.0,
-            -6.0,
-            Some(0.97),
-            crate::tactile::PALETTE_MS,
-            false,
-        ),
-    )
-}
-
 impl Store {
     /// Install the reactive global-idle monitor driving `AutoWhenIdle` and
     /// one-time "Update when idle" requests.
@@ -491,14 +352,6 @@ impl Store {
         self.persist_prefs();
     }
 
-    pub fn open_update_modal(self) {
-        self.update_modal_open.set(true);
-    }
-
-    pub fn close_update_modal(self) {
-        self.update_modal_open.set(false);
-    }
-
     /// Queue a one-time deferred update or restart for when Alan becomes globally idle.
     pub fn queue_update_when_idle(self) {
         self.update.update(UpdateState::queue_deferred_update);
@@ -522,26 +375,6 @@ impl Store {
         self.update.update(UpdateState::cancel_deferred_update);
         self.toast
             .set(Some(("Cancelled deferred update".into(), true)));
-    }
-
-    /// User-initiated Install: runs immediately if globally idle, otherwise opens
-    /// the Update strategy modal so active work is never interrupted silently.
-    pub fn request_update_install(self) {
-        if untracked(|| is_globally_idle(self)) {
-            self.start_update_apply();
-        } else {
-            self.open_update_modal();
-        }
-    }
-
-    /// User-initiated Restart: restarts immediately if globally idle, otherwise
-    /// opens the Update strategy modal.
-    pub fn request_update_restart(self) {
-        if untracked(|| is_globally_idle(self)) {
-            self.restart_after_update();
-        } else {
-            self.open_update_modal();
-        }
     }
 
     /// Reactive status copy for Settings -> General -> Update policy.

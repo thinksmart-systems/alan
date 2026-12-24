@@ -18,7 +18,6 @@ use serde::Deserialize;
 use crate::cli_bridge::run_alan_sync;
 use crate::state::Store;
 
-pub(crate) use idle::update_strategy_modal;
 pub use idle::{IDLE_DEBOUNCE, format_blocker_summary, idle_blockers, is_globally_idle};
 
 pub const ALAN_WEBSITE_URL: &str = "https://alanworks.app";
