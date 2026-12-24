@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 use crate::host_runner::{await_exit, resolve_alan_bin};
 use crate::remote::spawn_stderr_drain;
 
-use super::{CompanionOverlayState, CompanionTier};
+use super::platform::{PresenceOverlayController, SystemRevocationEvent, SystemRevocationGuard};
+use super::{CompanionOverlayState, CompanionTier, CompanionTransport};
 
 const BRIDGE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -353,5 +354,46 @@ impl Drop for LocalCompanionBridge {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+pub(crate) enum CompanionInbound {
+    BridgeEvent {
+        generation: u64,
+        event: CompanionBridgeEvent,
+    },
+    SystemRevocation(SystemRevocationEvent),
+    OverlayWindowChanged(Option<u64>),
+}
+
+pub(super) enum ActiveBridge {
+    Local(LocalCompanionBridge),
+    Remote { boot_id: String },
+}
+
+/// Non-reactive runtime resources owned by `Store` for Companion mode.
+/// Unconditionally cleans up bridges, lock monitors, and native overlays on shutdown/drop.
+#[derive(Default)]
+pub struct CompanionRuntimeHandles {
+    pub(super) active_generation: u64,
+    pub(super) active_bridge: Option<ActiveBridge>,
+    pub(super) pending_transport: Option<CompanionTransport>,
+    pub(super) overlay: PresenceOverlayController,
+    pub(super) lock_guard: Option<SystemRevocationGuard>,
+    pub(super) inbound_tx: Option<tokio::sync::mpsc::UnboundedSender<CompanionInbound>>,
+    pub(super) last_clipboard: Option<String>,
+    pub(super) installed: bool,
+}
+
+impl CompanionRuntimeHandles {
+    pub(super) fn take_local_bridge(&mut self) -> Option<LocalCompanionBridge> {
+        match self.active_bridge.take() {
+            Some(ActiveBridge::Local(bridge)) => Some(bridge),
+            Some(other @ ActiveBridge::Remote { .. }) => {
+                self.active_bridge = Some(other);
+                None
+            }
+            None => None,
+        }
     }
 }

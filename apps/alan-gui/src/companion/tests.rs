@@ -760,7 +760,7 @@ fn changing_idle_timeout_preference_while_active_does_not_desync_active_lease_co
 
 #[test]
 fn stale_remote_revoked_event_with_prior_request_id_does_not_cancel_new_activation() {
-    use super::store::CompanionInbound;
+    use super::bridge::CompanionInbound;
 
     let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
         let store = Store::new();
@@ -833,5 +833,65 @@ fn stale_remote_revoked_event_with_prior_request_id_does_not_cancel_new_activati
             CompanionTier::Tier1ReadOnly
         );
         assert!(!store.companion.with_untracked(|c| c.activating));
+    });
+}
+
+#[test]
+fn tier2_allowlist_edits_during_activation_reconcile_or_revoke_when_empty() {
+    use super::bridge::CompanionInbound;
+    use super::policy::reconcile_allowlist_delta;
+
+    // Pure delta check: unchecked apps are disallowed first; newly added apps are allowed.
+    let (to_disallow, to_allow) = reconcile_allowlist_delta(
+        &["com.apple.TextEdit".into(), "com.apple.Notes".into()],
+        &["com.apple.Notes".into(), "systems.thinksmart.cadio".into()],
+    );
+    assert_eq!(to_disallow, vec!["com.apple.TextEdit".to_string()]);
+    assert_eq!(to_allow, vec!["systems.thinksmart.cadio".to_string()]);
+
+    // If the user unchecks EVERY allowlisted app while Tier 2 activation is in flight,
+    // `CompanionReady` revokes immediately instead of activating Tier 2 with an empty allowlist.
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        install_agent_bridge(store);
+        (view(), store)
+    });
+    harness.with_agent(move |_| {
+        store.companion_runtime.with(|rt| {
+            rt.active_generation = 5;
+            rt.pending_transport = Some(remote_transport());
+        });
+        store.companion.update(|c| {
+            c.tcc = CompanionTccStatus::macos(true, true);
+            c.activating = true;
+            c.tier = CompanionTier::Off;
+            // All apps unchecked while activating.
+            c.apps.clear();
+        });
+        store.handle_companion_inbound(CompanionInbound::BridgeEvent {
+            generation: 5,
+            event: CompanionBridgeEvent::CompanionReady {
+                request_id: Some(5),
+                session_id: "companion-5".into(),
+                tier: "tier2_interactive".into(),
+                transport: "iroh_quic".into(),
+                lease_expires_at: "2026-12-24T08:15:00Z".into(),
+                idle_timeout_secs: 900,
+                allowlisted_apps: vec!["com.apple.TextEdit".into()],
+            },
+        });
+        assert_eq!(
+            store.companion.with_untracked(|c| c.tier),
+            CompanionTier::Off
+        );
+        assert!(!store.companion.with_untracked(|c| c.activating));
+        assert!(
+            store
+                .companion
+                .with_untracked(|c| c.last_revocation.as_ref().is_some_and(|r| {
+                    r.reason == CompanionRevocationReason::ClientToggleOff
+                        && r.detail.as_deref().is_some_and(|d| d.contains("unchecked"))
+                }))
+        );
     });
 }

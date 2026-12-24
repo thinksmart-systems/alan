@@ -24,13 +24,13 @@ use std::path::PathBuf;
 use nsh_ui_sdk::{AgentChoice, AgentItem};
 use serde::{Deserialize, Serialize};
 
+pub use bridge::CompanionRuntimeHandles;
 pub use platform::{OverlayRenderSpec, SystemRevocationEvent, TccPaneKind};
 use policy::is_known_nsh_app;
+pub(crate) use policy::takeover_shortcut_display;
 pub use policy::{
     classify_prohibited_app, format_countdown, format_timeout_preset, valid_companion_app_id,
 };
-pub use store::CompanionRuntimeHandles;
-pub(crate) use store::takeover_shortcut_display;
 
 /// Default human-presence idle timeout (15 minutes, ADR-0073 §3).
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 15 * 60;

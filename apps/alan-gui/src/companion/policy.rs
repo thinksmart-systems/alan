@@ -1,7 +1,45 @@
 //! Pure validation, formatting, and prohibited-surface policy helpers for Primary-Mac
 //! Owner Companion mode (`ADR-0073` §2 & §3).
 
+use nsh_core::desktop::Shortcut;
+use nsh_core::platform::Os;
+
 use crate::platform_chrome::PlatformChrome;
+
+use super::TAKEOVER_SHORTCUT_SPEC;
+
+pub(crate) fn takeover_shortcut_display() -> String {
+    let mac = PlatformChrome::current().macos_shortcuts;
+    let os = if mac { Os::MacOs } else { Os::Linux };
+    Shortcut::parse(TAKEOVER_SHORTCUT_SPEC, mac)
+        .map(|sc| sc.label_for(os))
+        .unwrap_or_else(|_| {
+            if mac {
+                "⌃⌥⇧⎋".to_string()
+            } else {
+                "Ctrl+Alt+Shift+Esc".to_string()
+            }
+        })
+}
+
+/// Compute `(to_disallow, to_allow)` reconciling what the bridge acknowledged in `CompanionReady`
+/// against the user's latest allowlist edits made while Tier 2 activation was in flight.
+pub(super) fn reconcile_allowlist_delta(
+    acknowledged: &[String],
+    desired: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let to_disallow = acknowledged
+        .iter()
+        .filter(|ack| !desired.iter().any(|d| d.eq_ignore_ascii_case(ack)))
+        .cloned()
+        .collect();
+    let to_allow = desired
+        .iter()
+        .filter(|d| !acknowledged.iter().any(|ack| ack.eq_ignore_ascii_case(d)))
+        .cloned()
+        .collect();
+    (to_disallow, to_allow)
+}
 
 pub(super) fn now_unix_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()

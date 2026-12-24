@@ -5,85 +5,30 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use nsh_core::desktop::Shortcut;
 use nsh_core::keymap::{OverFocused, When};
-use nsh_core::platform::Os;
 use nsh_core::prelude::*;
 use tokio::sync::mpsc;
 
-use crate::platform_chrome::PlatformChrome;
 use crate::remote::RemoteAttachPhase;
 use crate::state::{Link, Store, spawn_detached};
 
 use super::bridge::{
-    BridgeSelectionPayload, BridgeTccPayload, CompanionBridgeCommand, CompanionBridgeEvent,
-    LocalCompanionBridge, parse_bridge_tier,
+    ActiveBridge, BridgeSelectionPayload, BridgeTccPayload, CompanionBridgeCommand,
+    CompanionBridgeEvent, CompanionInbound, CompanionRuntimeHandles, LocalCompanionBridge,
+    parse_bridge_tier,
 };
 use super::platform::{
-    PresenceOverlayController, SystemRevocationEvent, SystemRevocationGuard,
     hardware_hid_idle_secs, install_system_revocation_monitor, is_secure_input_active,
     list_running_apps, open_tcc_settings, probe_tcc_status, read_selection_snapshot,
 };
-use super::policy::{current_device_label, now_rfc3339, now_unix_ms};
+use super::policy::{
+    current_device_label, now_rfc3339, now_unix_ms, reconcile_allowlist_delta,
+    takeover_shortcut_display,
+};
 use super::{
     CompanionOverlayState, CompanionRevocationReason, CompanionTier, CompanionTransport,
     TAKEOVER_SHORTCUT_SPEC, TccPaneKind,
 };
-
-pub(crate) enum CompanionInbound {
-    BridgeEvent {
-        generation: u64,
-        event: CompanionBridgeEvent,
-    },
-    SystemRevocation(SystemRevocationEvent),
-    OverlayWindowChanged(Option<u64>),
-}
-
-enum ActiveBridge {
-    Local(LocalCompanionBridge),
-    Remote { boot_id: String },
-}
-
-/// Non-reactive runtime resources owned by `Store` for Companion mode.
-/// Unconditionally cleans up bridges, lock monitors, and native overlays on shutdown/drop.
-#[derive(Default)]
-pub struct CompanionRuntimeHandles {
-    pub(super) active_generation: u64,
-    active_bridge: Option<ActiveBridge>,
-    pub(super) pending_transport: Option<CompanionTransport>,
-    overlay: PresenceOverlayController,
-    lock_guard: Option<SystemRevocationGuard>,
-    inbound_tx: Option<mpsc::UnboundedSender<CompanionInbound>>,
-    last_clipboard: Option<String>,
-    installed: bool,
-}
-
-impl CompanionRuntimeHandles {
-    fn take_local_bridge(&mut self) -> Option<LocalCompanionBridge> {
-        match self.active_bridge.take() {
-            Some(ActiveBridge::Local(bridge)) => Some(bridge),
-            Some(other @ ActiveBridge::Remote { .. }) => {
-                self.active_bridge = Some(other);
-                None
-            }
-            None => None,
-        }
-    }
-}
-
-pub(crate) fn takeover_shortcut_display() -> String {
-    let mac = PlatformChrome::current().macos_shortcuts;
-    let os = if mac { Os::MacOs } else { Os::Linux };
-    Shortcut::parse(TAKEOVER_SHORTCUT_SPEC, mac)
-        .map(|sc| sc.label_for(os))
-        .unwrap_or_else(|_| {
-            if mac {
-                "⌃⌥⇧⎋".to_string()
-            } else {
-                "Ctrl+Alt+Shift+Esc".to_string()
-            }
-        })
-}
 
 impl Store {
     /// Initialize Companion TCC pre-flight, OS lock/sleep observer, global Takeover hotkey,
@@ -421,10 +366,7 @@ impl Store {
                             }
                         });
                     let spawned = blocking(move || -> anyhow::Result<LocalCompanionBridge> {
-                        let bridge =
-                            LocalCompanionBridge::spawn(&runtime_dir, generation, on_event)?;
-                        bridge.send_command(&cmd)?;
-                        Ok(bridge)
+                        LocalCompanionBridge::spawn(&runtime_dir, generation, on_event)
                     })
                     .await;
                     let stale = store.quitting.get_untracked()
@@ -439,6 +381,26 @@ impl Store {
                     }
                     match spawned {
                         Ok(Ok(bridge)) => {
+                            let mut cmd = cmd;
+                            if let CompanionBridgeCommand::CompanionActivate {
+                                ref mut allow_apps,
+                                ..
+                            } = cmd
+                                && tier == CompanionTier::Tier2Interactive
+                            {
+                                let latest =
+                                    store.companion.with_untracked(|c| c.allowlisted_app_ids());
+                                if latest.is_empty() {
+                                    let _ = blocking(move || bridge.shutdown()).await;
+                                    store.fail_activation_and_reset(
+                                        "Tier 2 activation cancelled: all allowlisted apps were unchecked."
+                                            .into(),
+                                    );
+                                    return;
+                                }
+                                *allow_apps = latest;
+                            }
+                            let send_res = bridge.send_command(&cmd);
                             let prev = store.companion_runtime.with(|rt| {
                                 let old = rt.take_local_bridge();
                                 rt.active_bridge = Some(ActiveBridge::Local(bridge));
@@ -446,6 +408,9 @@ impl Store {
                             });
                             if let Some(old) = prev {
                                 let _ = blocking(move || old.shutdown()).await;
+                            }
+                            if let Err(err) = send_res {
+                                store.fail_activation_and_reset(format!("{err:#}"));
                             }
                         }
                         Ok(Err(err)) => {
@@ -610,28 +575,7 @@ impl Store {
             rt.pending_transport = None;
             rt.last_clipboard = None;
             rt.overlay.hide_and_close();
-            match rt.active_bridge.take() {
-                Some(ActiveBridge::Local(bridge)) => {
-                    let _ = bridge.send_command(&CompanionBridgeCommand::CompanionRevoke {
-                        reason: reason_wire.clone(),
-                    });
-                    Some(bridge)
-                }
-                Some(ActiveBridge::Remote { boot_id }) => {
-                    self.remote_proxies.with(|map| {
-                        if let Some(proxy) = map.get_mut(&boot_id) {
-                            let _ = proxy.send_companion_command(
-                                &CompanionBridgeCommand::CompanionRevoke {
-                                    reason: reason_wire.clone(),
-                                },
-                            );
-                            proxy.set_companion_listener(None);
-                        }
-                    });
-                    None
-                }
-                None => None,
-            }
+            self.detach_active_bridge(rt, Some(&reason_wire))
         });
         if let Some(local) = old_local {
             spawn_detached(async move {
@@ -676,18 +620,7 @@ impl Store {
         let stale_local = self.companion_runtime.with(|rt| {
             rt.pending_transport = None;
             rt.overlay.hide_and_close();
-            match rt.active_bridge.take() {
-                Some(ActiveBridge::Local(bridge)) => Some(bridge),
-                Some(ActiveBridge::Remote { boot_id }) => {
-                    self.remote_proxies.with(|map| {
-                        if let Some(proxy) = map.get_mut(&boot_id) {
-                            proxy.set_companion_listener(None);
-                        }
-                    });
-                    None
-                }
-                None => None,
-            }
+            self.detach_active_bridge(rt, None)
         });
         if let Some(local) = stale_local {
             spawn_detached(async move {
@@ -738,28 +671,7 @@ impl Store {
             rt.lock_guard = None;
             rt.overlay.hide_and_close();
             rt.pending_transport = None;
-            match rt.active_bridge.take() {
-                Some(ActiveBridge::Local(bridge)) => {
-                    let _ = bridge.send_command(&CompanionBridgeCommand::CompanionRevoke {
-                        reason: "client_toggle_off".to_string(),
-                    });
-                    Some(bridge)
-                }
-                Some(ActiveBridge::Remote { boot_id }) => {
-                    self.remote_proxies.with(|map| {
-                        if let Some(proxy) = map.get_mut(&boot_id) {
-                            let _ = proxy.send_companion_command(
-                                &CompanionBridgeCommand::CompanionRevoke {
-                                    reason: "client_toggle_off".to_string(),
-                                },
-                            );
-                            proxy.set_companion_listener(None);
-                        }
-                    });
-                    None
-                }
-                None => None,
-            }
+            self.detach_active_bridge(rt, Some("client_toggle_off"))
         });
         if let Some(local) = old_local {
             local.shutdown();
@@ -772,6 +684,39 @@ impl Store {
                     now_rfc3339(),
                 );
             });
+        }
+    }
+
+    fn detach_active_bridge(
+        &self,
+        rt: &mut CompanionRuntimeHandles,
+        revoke_reason: Option<&str>,
+    ) -> Option<LocalCompanionBridge> {
+        match rt.active_bridge.take() {
+            Some(ActiveBridge::Local(bridge)) => {
+                if let Some(reason) = revoke_reason {
+                    let _ = bridge.send_command(&CompanionBridgeCommand::CompanionRevoke {
+                        reason: reason.to_string(),
+                    });
+                }
+                Some(bridge)
+            }
+            Some(ActiveBridge::Remote { boot_id }) => {
+                self.remote_proxies.with(|map| {
+                    if let Some(proxy) = map.get_mut(&boot_id) {
+                        if let Some(reason) = revoke_reason {
+                            let _ = proxy.send_companion_command(
+                                &CompanionBridgeCommand::CompanionRevoke {
+                                    reason: reason.to_string(),
+                                },
+                            );
+                        }
+                        proxy.set_companion_listener(None);
+                    }
+                });
+                None
+            }
+            None => None,
         }
     }
 
@@ -864,6 +809,7 @@ impl Store {
                         tier,
                         lease_expires_at,
                         idle_timeout_secs,
+                        allowlisted_apps,
                         ..
                     } => {
                         let parsed_tier = parse_bridge_tier(&tier);
@@ -878,6 +824,35 @@ impl Store {
                             );
                             return;
                         };
+                        // Reconcile any Tier 2 allowlist edits the user made while activation was
+                        // in flight before reporting the session active: disallow unchecked apps
+                        // first (fail-closed), allow newly checked apps, or revoke if empty.
+                        if parsed_tier == CompanionTier::Tier2Interactive {
+                            let desired =
+                                self.companion.with_untracked(|c| c.allowlisted_app_ids());
+                            if desired.is_empty() {
+                                self.revoke_companion(
+                                    CompanionRevocationReason::ClientToggleOff,
+                                    Some(
+                                        "all Tier 2 apps were unchecked during activation"
+                                            .to_string(),
+                                    ),
+                                );
+                                return;
+                            }
+                            let (to_disallow, to_allow) =
+                                reconcile_allowlist_delta(&allowlisted_apps, &desired);
+                            for app_id in to_disallow {
+                                self.send_active_companion_command(
+                                    &CompanionBridgeCommand::CompanionDisallowApp { app_id },
+                                );
+                            }
+                            for app_id in to_allow {
+                                self.send_active_companion_command(
+                                    &CompanionBridgeCommand::CompanionAllowApp { app_id },
+                                );
+                            }
+                        }
                         let secure_input = is_secure_input_active();
                         let now_ms = now_unix_ms();
                         let transport_label = transport.kind_label();
