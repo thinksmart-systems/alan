@@ -61,19 +61,23 @@ exec tar "$@"
 
 /// Shared POSIX shell helper defining `restore_rootfs <overlay_dir> <target_root>`.
 ///
-/// Extracts `<overlay_dir>/rootfs-overlay.tar` into `<target_root>` using default GNU/BSD tar
-/// extraction (`tar --numeric-owner -xpf`, which preserves existing non-empty directories while
-/// unlinking and recreating existing regular files onto fresh inodes without in-place `O_TRUNC` /
-/// `ETXTBSY`), then prunes any base-image file/symlink/empty-directory absent from the archive
-/// manifest in bottom-up order while protecting all runtime and separately managed mounts via
-/// `find -xdev ... -prune`.
+/// Reconciles `<target_root>` against the archived manifest BEFORE extracting:
+/// - Prunes unarchived base-image files, symlinks, and empty directories bottom-up so deletions
+///   are never resurrected.
+/// - Reconciles conflicting path types before extraction (removing a populated base directory
+///   when the archive replaces it with a symlink or regular file, and unlinking a base symlink or
+///   regular file when the archive replaces it with a directory) while preserving all runtime
+///   virtual filesystems, `/etc/{resolv.conf,hosts,hostname,mtab}`, `/opt/alan`, and separately
+///   managed Alan/projection mounts via `find -xdev ... -prune`.
+/// - Extracts `<overlay_dir>/rootfs-overlay.tar` via default tar extraction (`tar --numeric-owner
+///   -xpf`), which preserves matching directories and replaces existing regular files onto fresh
+///   inodes via unlink + `O_CREAT|O_EXCL` without in-place `O_TRUNC` / `ETXTBSY`.
 pub(crate) const APPLE_RESTORE_ROOTFS_FN_SH: &str = r#"restore_rootfs() {
     overlay_dir="$1"
     target_root="$2"
     archive="$overlay_dir/rootfs-overlay.tar"
     [ -f "$overlay_dir/.restore-pending" ] || return 0
     [ -f "$archive" ] || return 0
-    tar --numeric-owner -xpf "$archive" -C "$target_root"
     (
         cd "$target_root"
         tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/alan-rootfs-restore.XXXXXX")
@@ -88,18 +92,49 @@ pub(crate) const APPLE_RESTORE_ROOTFS_FN_SH: &str = r#"restore_rootfs() {
                -o -path ./etc/resolv.conf -o -path ./etc/hosts -o -path ./etc/hostname \
                -o -path ./etc/mtab \) -prune \
             -o -print > "$tmp_dir/current"
-        awk 'NR==FNR { p=$0; sub(/\/+$/, "", p); if (p == "") p="."; ok[p]=1; next }
-             { p=$0; sub(/\/+$/, "", p); if (p == "") p="."; if (!(p in ok) && p != ".") del[++n]=p }
-             END { for (i=n; i>=1; i--) print del[i] }' \
-            "$tmp_dir/manifest" "$tmp_dir/current" > "$tmp_dir/prune"
-        while IFS= read -r p; do
-            if [ -L "$p" ] || [ ! -d "$p" ]; then
-                rm -f -- "$p"
-            else
-                rmdir -- "$p" 2>/dev/null || true
-            fi
-        done < "$tmp_dir/prune"
+        awk 'NR==FNR {
+                raw=$0; is_dir=(raw ~ /\/$/)
+                p=raw; sub(/\/+$/, "", p); if (p == "") p="."
+                if (p != "." && p !~ /^\.\//) p="./" p
+                ok[p]=1; if (is_dir || p == ".") dir_ok[p]=1
+                a=p
+                while (sub(/\/[^\/]+$/, "", a) && a != "") { ok[a]=1; dir_ok[a]=1 }
+                next
+            }
+            {
+                p=$0; sub(/\/+$/, "", p); if (p == "") p="."
+                if (p == ".") next
+                if (!(p in ok)) { act[++n]="A " p }
+                else if (p in dir_ok) { act[++n]="D " p }
+                else { act[++n]="N " p }
+            }
+            END { for (i=n; i>=1; i--) print act[i] }' \
+            "$tmp_dir/manifest" "$tmp_dir/current" > "$tmp_dir/actions"
+        while IFS= read -r line; do
+            kind="${line%% *}"
+            p="${line#* }"
+            case "$kind" in
+                A)
+                    if [ -L "$p" ] || [ ! -d "$p" ]; then
+                        rm -f -- "$p"
+                    else
+                        rmdir -- "$p" 2>/dev/null || true
+                    fi
+                    ;;
+                D)
+                    if [ -L "$p" ] || [ ! -d "$p" ]; then
+                        rm -f -- "$p"
+                    fi
+                    ;;
+                N)
+                    if [ ! -L "$p" ] && [ -d "$p" ]; then
+                        rmdir -- "$p"
+                    fi
+                    ;;
+            esac
+        done < "$tmp_dir/actions"
     )
+    tar --numeric-owner -xpf "$archive" -C "$target_root"
     sync
 }
 "#;

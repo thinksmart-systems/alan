@@ -329,14 +329,21 @@ async fn apple_controlled_init_restores_overlay_before_dropping_caps_and_fails_c
     fs::create_dir_all(&mock_bin).unwrap();
 
     // Populate BOTH source rootfs (snapshot state where `/usr/bin/removed-base-bin` and
-    // `/etc/obsolete.d/old.conf` were deleted) AND destination rootfs (simulating a populated
-    // base OCI container containing those deleted base files, an older `/usr/bin/tool` inode,
-    // AND runtime/separately managed mounts like `/etc/resolv.conf` and `/personal/keep.txt`
-    // that MUST survive restoration untouched).
-    for sub in ["etc", "usr/bin", "usr/lib", "var/lib/dpkg"] {
+    // `/etc/obsolete.d/old.conf` were deleted, base directory `/opt/vendor` was replaced by a
+    // symlink `-> /personal/vendor`, and base symlink `/opt/legacy` was replaced by a directory)
+    // AND destination rootfs (simulating a populated base OCI container with conflicting path
+    // types, an older `/usr/bin/tool` inode, and excluded runtime/managed mounts).
+    for sub in ["etc", "opt", "usr/bin", "usr/lib", "var/lib/dpkg"] {
         fs::create_dir_all(src_root.join(sub)).unwrap();
         fs::create_dir_all(dst_root.join(sub)).unwrap();
     }
+    fs::create_dir_all(src_root.join("opt/legacy")).unwrap();
+    fs::write(src_root.join("opt/legacy/new-file"), "real-dir\n").unwrap();
+    std::os::unix::fs::symlink("/personal/vendor", src_root.join("opt/vendor")).unwrap();
+
+    fs::create_dir_all(dst_root.join("opt/vendor/sub")).unwrap();
+    fs::write(dst_root.join("opt/vendor/sub/old-file"), "base-dir\n").unwrap();
+    std::os::unix::fs::symlink("/nonexistent-legacy", dst_root.join("opt/legacy")).unwrap();
     fs::create_dir_all(dst_root.join("etc/obsolete.d")).unwrap();
     fs::create_dir_all(dst_root.join("personal")).unwrap();
     fs::create_dir_all(dst_root.join("var/lib/alan-rootfs")).unwrap();
@@ -464,6 +471,16 @@ exec '{setpriv}' --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-ne
     assert!(
         !dst_root.join("etc/obsolete.d").exists(),
         "deleted base-image directory hierarchy must be pruned cleanly"
+    );
+    assert_eq!(
+        fs::read_link(dst_root.join("opt/vendor")).unwrap(),
+        std::path::PathBuf::from("/personal/vendor"),
+        "nonempty base-image directory replaced by symlink must reconcile cleanly"
+    );
+    assert_eq!(
+        fs::read_to_string(dst_root.join("opt/legacy/new-file")).unwrap(),
+        "real-dir\n",
+        "base-image symlink replaced by directory must reconcile cleanly"
     );
     assert_eq!(
         fs::read_to_string(dst_root.join("etc/resolv.conf")).unwrap(),
