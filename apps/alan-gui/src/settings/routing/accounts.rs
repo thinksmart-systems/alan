@@ -54,7 +54,21 @@ pub(super) fn render(store: Store) -> View {
                     used.push(format!("Pool · {}", p["id"].as_str().unwrap_or_default()))
                 }
             }
-            let choices = account_models(&r, a, &catalogs.get());
+            let mut live_catalogs = catalogs.get();
+            if let Some(focused_profiles) = store.with_focused(|i| {
+                i.snap
+                    .model_catalog
+                    .as_ref()
+                    .map(|c| c.profiles.clone())
+                    .unwrap_or_default()
+            }) {
+                for p in focused_profiles {
+                    if !live_catalogs.iter().any(|c| c.profile == p.profile) {
+                        live_catalogs.push(p);
+                    }
+                }
+            }
+            let choices = account_models(&r, a, &live_catalogs);
             let summary = if a["provider"] == "typesafe" {
                 "System 1 only"
             } else {
@@ -72,7 +86,7 @@ pub(super) fn render(store: Store) -> View {
                 )
                 .child(small(id.clone()))
                 .child(hairline().mt(px(12.)));
-            let live = matches!(a["provider"].as_str(), Some("chatgpt" | "openrouter"));
+            let live = a["provider"].as_str() != Some("typesafe");
             let mut head = row().child(group_label("Models")).child(view().flex_1());
             if live && a["credential"] != "unset" {
                 let key = id.clone();
