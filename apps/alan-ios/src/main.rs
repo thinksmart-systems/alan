@@ -17,6 +17,7 @@ fn main() -> std::process::ExitCode {
     use nsh_platform_macos as platform;
 
     init_tracing();
+    alan_ios::ota_update::ensure_crypto_provider();
     let background = nsh_ui_sdk::is_background_launch_requested(Some("ALAN_IOS_BACKGROUND"));
     tracing::info!(
         app_id = alan_ios::APP_ID,
@@ -43,6 +44,7 @@ fn main() -> std::process::ExitCode {
     use nsh_platform_ios as platform;
 
     init_tracing();
+    alan_ios::ota_update::ensure_crypto_provider();
     tracing::info!(app_id = alan_ios::APP_ID, "launching alan-ios on iOS UIKit");
     platform::run_app(
         platform::AppSource::Rust(
@@ -55,6 +57,7 @@ fn main() -> std::process::ExitCode {
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 fn main() -> std::process::ExitCode {
     init_tracing();
+    alan_ios::ota_update::ensure_crypto_provider();
     tracing::info!(app_id = alan_ios::APP_ID, "alan-ios runtime initialized");
     std::process::ExitCode::SUCCESS
 }

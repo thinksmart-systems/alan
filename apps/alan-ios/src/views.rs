@@ -1,15 +1,14 @@
-//! Thin `nsh` (`nsh-core`) iOS 26 Liquid Glass HITE view layer for `apps/alan-ios`.
+//! Thin `nsh` (`nsh-core`) Two-Layer Apple HIG × Authentic Alan Liquid Glass views.
 //!
-//! Design architecture:
-//! - Adaptive System Light + Dark semantic tokens ([`crate::theme::ThemePalette`]).
-//! - Liquid Glass (`GlassEffect::Regular` / `.interactive()`) strictly on floating
-//!   navigation/control chrome (top pills, native iOS 26 `UITabBar`, floating Capture
-//!   composer capsule) — never glass-on-glass.
-//! - Content surfaces stay crisp and elevated with concentric corners (`r = 20pt` cards,
-//!   `14pt` padding, `r = 10pt` inner chips, `999pt` capsule pills, `BorderCurve::Continuous`).
-//! - Progressive disclosure via native iOS detent sheets ([`crate::sheets`]).
+//! Architecture:
+//! - **Level 1 (Home)**: ONE unified Apple Inset Grouped List (`Needs You` → `Active` → `Quiet`)
+//!   + ONE floating Liquid Glass Quick Dispatch capsule (`Ask Alan…` + mic + Klein Blue send).
+//! - **Level 2 (Workstream Detail)**: ONE pure continuous editorial Tape (right-aligned soft well
+//!   user bubbles, single collapsible quiet mono tool-steps line, crisp assistant prose directly
+//!   on the Paper/Slate canvas) + ONE in-place morphing Liquid Glass bottom dock (Decision Dock
+//!   when a blocking Yield is pending, or Reply Composer Capsule when clear).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use nsh_core::element::input;
@@ -17,20 +16,20 @@ use nsh_core::prelude::*;
 use nsh_core::{GlassEffect, LineHeight};
 
 use crate::ap_model::{
-    CaptureTarget, MobileSnapshot, WorkstreamActivity, WorkstreamSummary, YieldCard,
+    MobileSnapshot, TapeEntry, WorkstreamActivity, WorkstreamSummary, YieldCard,
 };
 pub use crate::chrome::{
-    content_top_clearance, fallback_tab_bar, floating_top_chrome, index_to_tab,
-    native_tab_bar_items, status_dot_color, tab_to_index,
+    content_top_clearance, detail_top_chrome, detail_top_clearance, home_top_chrome,
+    status_dot_color,
 };
-use crate::controller::{MobileTab, UiAction};
+use crate::controller::{MobileRoute, UiAction};
 use crate::ota_update::UpdateStatus;
 use crate::remote_client::TransportState;
-use crate::sheets::{capitalize_label, workstream_badge_style};
+use crate::sheets::capitalize_label;
 pub use crate::theme::{
-    CARD_PADDING_PT, CARD_RADIUS_PT, FLOATING_TAB_CLEARANCE_PT, HIG_CONTROL_GAP_PT,
+    CARD_PADDING_PT, CARD_RADIUS_PT, DETAIL_BOTTOM_CLEARANCE_PT, HIG_CONTROL_GAP_PT,
     HIG_HORIZONTAL_MARGIN_PT, HIG_IOS_FALLBACK_BOTTOM_INSET_PT, HIG_IOS_FALLBACK_TOP_INSET_PT,
-    HIG_MIN_TAP_TARGET_PT, HIG_TAB_BAR_HEIGHT_PT, INNER_PREVIEW_RADIUS_PT, PILL_RADIUS_PT,
+    HIG_MIN_TAP_TARGET_PT, HOME_BOTTOM_CLEARANCE_PT, INNER_PREVIEW_RADIUS_PT, PILL_RADIUS_PT,
     TOP_CHROME_HEIGHT_PT, ThemePalette, icons,
 };
 
@@ -85,11 +84,12 @@ pub type ActionCallback = Arc<dyn Fn(UiAction) + Send + Sync>;
 /// Pure view model passed into the thin NSH root component.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MobileUiState {
-    pub active_tab: MobileTab,
+    pub route: MobileRoute,
     pub host_label: String,
     pub transport_state: TransportState,
     pub focused_yield_id: Option<String>,
     pub snapshot: MobileSnapshot,
+    pub tape_by_agent: BTreeMap<String, Vec<TapeEntry>>,
     pub pairing_token_draft: String,
     pub yield_drafts: BTreeMap<(String, String), String>,
     pub guidance_drafts: BTreeMap<String, String>,
@@ -146,337 +146,7 @@ pub fn prioritized_yields(yields: &[YieldCard]) -> Vec<&YieldCard> {
     ordered
 }
 
-/// Screen 1: Inbox / Yields triage stream with prioritized cards, concentric corners,
-/// collapsible Diff/Evidence chip opening the native Diff Sheet, and calm empty state.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "pure view projection taking snapshot slices, layout insets, and sheet/action callbacks"
-)]
-pub fn yields_view(
-    yields: &[YieldCard],
-    running_workstream_count: usize,
-    host_label: &str,
-    focused_yield_id: Option<&str>,
-    yield_drafts: &BTreeMap<(String, String), String>,
-    insets: SafeAreaInsets,
-    on_open_diff: Arc<dyn Fn(String, String) + Send + Sync>,
-    on_open_host_sheet: Arc<dyn Fn() + Send + Sync>,
-    on_action: &ActionCallback,
-) -> View {
-    let mut list = vstack()
-        .w_full()
-        .gap(px(14.0))
-        .pt(px(content_top_clearance(insets)))
-        .pb(px(insets.bottom + FLOATING_TAB_CLEARANCE_PT))
-        .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
-        .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT));
-
-    if yields.is_empty() {
-        let running_count = running_workstream_count;
-        let subtitle = if host_label.is_empty() {
-            "Pair your Mac to triage approvals and questions here.".to_string()
-        } else {
-            let noun = if running_count == 1 {
-                "workstream"
-            } else {
-                "workstreams"
-            };
-            format!("All clear · {running_count} {noun} running on {host_label}")
-        };
-
-        let cta = if host_label.is_empty() {
-            pill_button(
-                "Pair Mac",
-                Some(icons::QR_CODE),
-                ThemePalette::ACCENT_BLUE,
-                ThemePalette::TEXT_ON_ACCENT,
-                move || {
-                    haptic(Haptic::Selection);
-                    on_open_host_sheet();
-                },
-            )
-        } else {
-            let jump_cb = Arc::clone(on_action);
-            pill_button(
-                "View Workstreams",
-                None,
-                ThemePalette::ACCENT_BLUE_TINT,
-                ThemePalette::ACCENT_BLUE,
-                move || {
-                    haptic(Haptic::Selection);
-                    jump_cb(UiAction::SelectTab(MobileTab::Workstreams));
-                },
-            )
-        };
-
-        return list.child(
-            vstack()
-                .w_full()
-                .items_center()
-                .gap(px(12.0))
-                .py(px(48.0))
-                .px(px(20.0))
-                .bg(ThemePalette::SURFACE_CARD)
-                .border_1()
-                .border_color(ThemePalette::BORDER_HAIRLINE)
-                .rounded(px(CARD_RADIUS_PT))
-                .border_curve(BorderCurve::Continuous)
-                .child(icons::symbol_svg(
-                    icons::CHECK_CIRCLE,
-                    36.0,
-                    ThemePalette::STATUS_LIVE,
-                ))
-                .child(
-                    text("Inbox Clear")
-                        .text_size(px(19.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .letter_spacing(px(-0.3))
-                        .text_color(ThemePalette::TEXT_PRIMARY),
-                )
-                .child(
-                    text(subtitle)
-                        .text_size(px(15.0))
-                        .text_color(ThemePalette::TEXT_SECONDARY),
-                )
-                .child(cta),
-        );
-    }
-
-    for card in prioritized_yields(yields) {
-        let is_focused = focused_yield_id
-            .is_some_and(|target| crate::controller::yield_matches_focus(card, target));
-        let border_color = if is_focused {
-            ThemePalette::ACCENT_BLUE
-        } else {
-            ThemePalette::BORDER_HAIRLINE
-        };
-        let (kind_label, kind_bg, kind_fg) = if card.requires_biometric {
-            (
-                "Approval · FaceID",
-                ThemePalette::STATUS_AMBER_TINT,
-                ThemePalette::STATUS_AMBER,
-            )
-        } else {
-            (
-                "Question",
-                ThemePalette::ACCENT_BLUE_TINT,
-                ThemePalette::ACCENT_BLUE,
-            )
-        };
-
-        let overline = hstack()
-            .w_full()
-            .justify_between()
-            .gap(px(HIG_CONTROL_GAP_PT))
-            .child(
-                text(card.agent_path.clone())
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(ThemePalette::TEXT_TERTIARY)
-                    .truncate(),
-            )
-            .child(
-                hstack()
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded(px(PILL_RADIUS_PT))
-                    .border_curve(BorderCurve::Continuous)
-                    .bg(kind_bg)
-                    .child(
-                        text(kind_label)
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(kind_fg),
-                    ),
-            );
-
-        let mut container = vstack()
-            .w_full()
-            .gap(px(10.0))
-            .p(px(CARD_PADDING_PT))
-            .bg(ThemePalette::SURFACE_CARD)
-            .border_1()
-            .border_color(border_color)
-            .rounded(px(CARD_RADIUS_PT))
-            .border_curve(BorderCurve::Continuous)
-            .child(overline)
-            .child(
-                text(card.title.clone())
-                    .text_size(px(17.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .letter_spacing(px(-0.3))
-                    .text_color(ThemePalette::TEXT_PRIMARY),
-            );
-
-        if let Some(detail) = &card.detail {
-            container = container.child(
-                text(detail.clone())
-                    .text_size(px(15.0))
-                    .line_height(LineHeight::Multiple(1.35))
-                    .number_of_lines(2)
-                    .text_color(ThemePalette::TEXT_SECONDARY),
-            );
-        }
-
-        if let Some(diff) = &card.diff_preview {
-            let preview_line = diff
-                .lines()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("Inspect diff & evidence")
-                .trim()
-                .to_string();
-            let open_diff = Arc::clone(&on_open_diff);
-            let diff_agent = card.agent_path.clone();
-            let diff_id = card.id.clone();
-            container = container.child(
-                hstack()
-                    .w_full()
-                    .min_h(px(HIG_MIN_TAP_TARGET_PT))
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .gap(px(8.0))
-                    .bg(ThemePalette::SURFACE_CODE)
-                    .border_1()
-                    .border_color(ThemePalette::BORDER_HAIRLINE)
-                    .rounded(px(INNER_PREVIEW_RADIUS_PT))
-                    .border_curve(BorderCurve::Continuous)
-                    .cursor_pointer()
-                    .on_press(move || {
-                        haptic(Haptic::Impact(HapticImpact::Light));
-                        open_diff(diff_agent.clone(), diff_id.clone());
-                    })
-                    .child(icons::symbol_svg(
-                        icons::DIFF,
-                        16.0,
-                        ThemePalette::ACCENT_BLUE,
-                    ))
-                    .child(
-                        text(preview_line)
-                            .flex_1()
-                            .text_size(px(13.0))
-                            .font_family("Menlo")
-                            .number_of_lines(1)
-                            .text_color(ThemePalette::CODE_INK),
-                    )
-                    .child(
-                        text("View Diff")
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(ThemePalette::ACCENT_BLUE),
-                    )
-                    .child(icons::symbol_svg(
-                        icons::CHEVRON_RIGHT,
-                        13.0,
-                        ThemePalette::ACCENT_BLUE,
-                    )),
-            );
-        }
-
-        let quick_answers = card.quick_answers();
-        if !quick_answers.is_empty() {
-            let mut actions = hstack().w_full().flex_wrap().gap(px(HIG_CONTROL_GAP_PT));
-            for choice in quick_answers {
-                let cb = Arc::clone(on_action);
-                let agent_path = card.agent_path.clone();
-                let request_id = card.id.clone();
-                let answer = choice.clone();
-                let is_reject = YieldCard::is_reject_choice(&choice);
-                let (bg, fg, icon_svg) = if is_reject {
-                    (
-                        ThemePalette::STATUS_DANGER_TINT,
-                        ThemePalette::STATUS_DANGER,
-                        None,
-                    )
-                } else {
-                    (
-                        ThemePalette::ACCENT_BLUE,
-                        ThemePalette::TEXT_ON_ACCENT,
-                        card.requires_biometric.then_some(icons::FACE_ID),
-                    )
-                };
-                actions = actions.child(
-                    pill_button(capitalize_label(&choice), icon_svg, bg, fg, move || {
-                        haptic(Haptic::Notification(if is_reject {
-                            HapticNotification::Warning
-                        } else {
-                            HapticNotification::Success
-                        }));
-                        cb(UiAction::ResolveYield {
-                            agent_path: agent_path.clone(),
-                            request_id: request_id.clone(),
-                            answer: answer.clone(),
-                        });
-                    })
-                    .flex_1(),
-                );
-            }
-            container = container.child(actions);
-        }
-
-        if !card.answerable_here() {
-            container = container.child(
-                text("Multi-field structured form — answer on your paired Mac.")
-                    .text_size(px(13.0))
-                    .text_color(ThemePalette::TEXT_TERTIARY),
-            );
-        } else if card.accepts_free_text() {
-            let draft_key = (card.agent_path.clone(), card.id.clone());
-            let initial_draft = yield_drafts.get(&draft_key).cloned().unwrap_or_default();
-            let draft_cb = Arc::clone(on_action);
-            let draft_agent = card.agent_path.clone();
-            let draft_req_id = card.id.clone();
-            let submit_cb = Arc::clone(on_action);
-            let submit_agent = card.agent_path.clone();
-            let submit_req_id = card.id.clone();
-            container = container.child(
-                hstack()
-                    .w_full()
-                    .gap(px(HIG_CONTROL_GAP_PT))
-                    .child(
-                        input()
-                            .placeholder("Reply…")
-                            .value(initial_draft)
-                            .on_change(move |next: &str| {
-                                draft_cb(UiAction::UpdateYieldDraft {
-                                    agent_path: draft_agent.clone(),
-                                    request_id: draft_req_id.clone(),
-                                    draft: next.to_owned(),
-                                });
-                            })
-                            .flex_1()
-                            .min_h(px(HIG_MIN_TAP_TARGET_PT))
-                            .px(px(14.0))
-                            .bg(ThemePalette::SURFACE_ELEVATED)
-                            .text_color(ThemePalette::TEXT_PRIMARY)
-                            .border_1()
-                            .border_color(ThemePalette::BORDER_HAIRLINE)
-                            .rounded(px(PILL_RADIUS_PT))
-                            .border_curve(BorderCurve::Continuous),
-                    )
-                    .child(pill_button(
-                        "Send",
-                        None,
-                        ThemePalette::ACCENT_BLUE,
-                        ThemePalette::TEXT_ON_ACCENT,
-                        move || {
-                            haptic(Haptic::Notification(HapticNotification::Success));
-                            submit_cb(UiAction::ResolveYield {
-                                agent_path: submit_agent.clone(),
-                                request_id: submit_req_id.clone(),
-                                answer: String::new(),
-                            });
-                        },
-                    )),
-            );
-        }
-
-        list = list.child(container);
-    }
-
-    list
-}
-
-/// Group workstreams strictly into `(Needs You, Working, Idle)` for scannable triage.
+/// Group workstreams strictly into `(Needs You, Active, Quiet)` for the Home Inset Grouped List.
 pub fn group_workstreams(
     workstreams: &[WorkstreamSummary],
 ) -> (
@@ -485,228 +155,261 @@ pub fn group_workstreams(
     Vec<&WorkstreamSummary>,
 ) {
     let mut needs_you = Vec::new();
-    let mut working = Vec::new();
-    let mut idle = Vec::new();
+    let mut active = Vec::new();
+    let mut quiet = Vec::new();
     for ws in workstreams {
         if ws.pending_yield_count > 0 || ws.activity == WorkstreamActivity::Paused {
             needs_you.push(ws);
         } else if ws.activity == WorkstreamActivity::Running {
-            working.push(ws);
+            active.push(ws);
         } else {
-            idle.push(ws);
+            quiet.push(ws);
         }
     }
-    (needs_you, working, idle)
+    (needs_you, active, quiet)
 }
 
-/// Screen 2: Workstreams grouped `Needs You` → `Working` → `Idle` with compact scannable rows.
-/// Tapping any row opens the native Workstream Detail Sheet (no inline textboxes cluttering the list).
-pub fn workstreams_view(
+fn workstream_row_summary(
+    ws: &WorkstreamSummary,
+    yields: &[YieldCard],
+    host_label: &str,
+) -> String {
+    if let Some(card) = yields.iter().find(|y| y.agent_path == ws.agent_path) {
+        let prefix = if card.requires_biometric {
+            "Approval needed"
+        } else {
+            "Question"
+        };
+        return format!("{prefix}: {}", card.title);
+    }
+    if let Some(last_line) = ws
+        .new_output_delta
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+    {
+        return last_line.to_string();
+    }
+    if ws.is_personal && !host_label.is_empty() {
+        return format!("Connected to {host_label} · ready");
+    }
+    ws.agent_path.clone()
+}
+
+fn workstream_row_cue(ws: &WorkstreamSummary) -> &'static str {
+    if ws.pending_yield_count > 0 || ws.activity == WorkstreamActivity::Paused {
+        "action"
+    } else if ws.activity == WorkstreamActivity::Running {
+        "now"
+    } else {
+        "ready"
+    }
+}
+
+/// Level 1 Home content: ONE unified Apple Inset Grouped List (`Needs You` → `Active` → `Quiet`).
+pub fn home_list_view(
     workstreams: &[WorkstreamSummary],
+    yields: &[YieldCard],
+    host_label: &str,
     insets: SafeAreaInsets,
     on_open_workstream: Arc<dyn Fn(String) + Send + Sync>,
+    on_open_settings: Arc<dyn Fn() + Send + Sync>,
 ) -> View {
     let mut list = vstack()
         .w_full()
-        .gap(px(16.0))
+        .gap(px(22.0))
         .pt(px(content_top_clearance(insets)))
-        .pb(px(insets.bottom + FLOATING_TAB_CLEARANCE_PT))
+        .pb(px(insets.bottom + HOME_BOTTOM_CLEARANCE_PT))
         .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
         .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT));
 
     if workstreams.is_empty() {
-        return list.child(
-            vstack()
-                .w_full()
-                .items_center()
-                .gap(px(8.0))
-                .py(px(44.0))
-                .px(px(20.0))
-                .bg(ThemePalette::SURFACE_CARD)
-                .border_1()
-                .border_color(ThemePalette::BORDER_HAIRLINE)
-                .rounded(px(CARD_RADIUS_PT))
-                .border_curve(BorderCurve::Continuous)
-                .child(
-                    text("No Active Workstreams")
-                        .text_size(px(17.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ThemePalette::TEXT_PRIMARY),
-                )
-                .child(
-                    text("Start a task from Capture or on your paired Mac.")
-                        .text_size(px(14.0))
-                        .text_color(ThemePalette::TEXT_SECONDARY),
-                ),
-        );
+        let (headline, subtitle) = if host_label.is_empty() {
+            (
+                "Pair Your Machine",
+                "Connect a paired Mac or Linux host over Iroh to triage workstreams and approvals.",
+            )
+        } else {
+            (
+                "All Quiet",
+                "Ask Alan below to dispatch a task or check your host connection in Settings.",
+            )
+        };
+        let mut card = vstack()
+            .w_full()
+            .items_center()
+            .gap(px(10.0))
+            .py(px(40.0))
+            .px(px(20.0))
+            .bg(ThemePalette::SURFACE_CARD)
+            .border_1()
+            .border_color(ThemePalette::BORDER_HAIRLINE)
+            .rounded(px(CARD_RADIUS_PT))
+            .border_curve(BorderCurve::Continuous)
+            .child(
+                text(headline)
+                    .text_size(px(18.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .letter_spacing(px(-0.3))
+                    .text_color(ThemePalette::TEXT_PRIMARY),
+            )
+            .child(
+                text(subtitle)
+                    .text_size(px(14.0))
+                    .line_height(LineHeight::Multiple(1.4))
+                    .text_color(ThemePalette::TEXT_SECONDARY),
+            );
+        if host_label.is_empty() {
+            card = card.child(pill_button(
+                "Pair Machine",
+                Some(icons::QR_CODE),
+                ThemePalette::ACTION_PRIMARY,
+                ThemePalette::TEXT_ON_ACCENT,
+                move || {
+                    haptic(Haptic::Selection);
+                    on_open_settings();
+                },
+            ));
+        }
+        return list.child(card);
     }
 
-    let (needs_you, working, idle) = group_workstreams(workstreams);
+    let (needs_you, active, quiet) = group_workstreams(workstreams);
     let sections = [
-        ("NEEDS YOU", needs_you),
-        ("WORKING", working),
-        ("IDLE", idle),
+        ("NEEDS YOU", needs_you, ThemePalette::STATUS_AMBER),
+        ("ACTIVE", active, ThemePalette::STATUS_LIVE),
+        ("QUIET", quiet, ThemePalette::TEXT_TERTIARY),
     ];
 
-    for (heading, items) in sections {
+    for (heading, items, dot_color) in sections {
         if items.is_empty() {
             continue;
         }
-        let mut section = vstack().w_full().gap(px(10.0)).child(
-            text(heading)
-                .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .letter_spacing(px(0.5))
-                .text_color(ThemePalette::TEXT_TERTIARY),
-        );
-        for ws in items {
-            let (badge_label, badge_bg, badge_fg) = workstream_badge_style(ws);
-            let snippet = if !ws.new_output_delta.trim().is_empty() {
-                ws.new_output_delta.trim().to_string()
-            } else if ws.pending_yield_count > 0 {
-                format!(
-                    "{} pending decision(s) waiting for you",
-                    ws.pending_yield_count
-                )
-            } else {
-                ws.agent_path.clone()
-            };
+        let mut group_card = vstack()
+            .w_full()
+            .bg(ThemePalette::SURFACE_CARD)
+            .border_1()
+            .border_color(ThemePalette::BORDER_HAIRLINE)
+            .rounded(px(CARD_RADIUS_PT))
+            .border_curve(BorderCurve::Continuous)
+            .overflow_hidden();
+
+        for (idx, ws) in items.iter().enumerate() {
+            let summary = workstream_row_summary(ws, yields, host_label);
+            let cue = workstream_row_cue(ws);
             let open_cb = Arc::clone(&on_open_workstream);
             let agent_path = ws.agent_path.clone();
 
-            let row = vstack()
+            let mut row = hstack()
                 .w_full()
                 .min_h(px(HIG_MIN_TAP_TARGET_PT))
-                .gap(px(6.0))
-                .p(px(CARD_PADDING_PT))
-                .bg(ThemePalette::SURFACE_CARD)
-                .border_1()
-                .border_color(ThemePalette::BORDER_HAIRLINE)
-                .rounded(px(CARD_RADIUS_PT))
-                .border_curve(BorderCurve::Continuous)
+                .px(px(16.0))
+                .py(px(14.0))
+                .gap(px(12.0))
                 .cursor_pointer()
                 .on_press(move || {
                     haptic(Haptic::Selection);
                     open_cb(agent_path.clone());
                 })
                 .child(
-                    hstack()
-                        .w_full()
-                        .justify_between()
-                        .gap(px(HIG_CONTROL_GAP_PT))
+                    view()
+                        .w(px(8.0))
+                        .h(px(8.0))
+                        .rounded(px(PILL_RADIUS_PT))
+                        .bg(dot_color),
+                )
+                .child(
+                    vstack()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
                         .child(
                             hstack()
-                                .flex_1()
+                                .w_full()
+                                .justify_between()
                                 .gap(px(8.0))
                                 .child(
-                                    view()
-                                        .w(px(8.0))
-                                        .h(px(8.0))
-                                        .rounded(px(PILL_RADIUS_PT))
-                                        .bg(badge_fg),
-                                )
-                                .child(
                                     text(ws.title.clone())
-                                        .text_size(px(17.0))
+                                        .flex_1()
+                                        .text_size(px(15.5))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .letter_spacing(px(-0.25))
+                                        .letter_spacing(px(-0.2))
                                         .text_color(ThemePalette::TEXT_PRIMARY)
                                         .truncate(),
+                                )
+                                .child(
+                                    text(cue)
+                                        .text_size(px(12.0))
+                                        .text_color(ThemePalette::TEXT_TERTIARY),
                                 ),
                         )
                         .child(
-                            hstack()
-                                .gap(px(6.0))
-                                .child(
-                                    hstack()
-                                        .px(px(10.0))
-                                        .py(px(4.0))
-                                        .rounded(px(PILL_RADIUS_PT))
-                                        .border_curve(BorderCurve::Continuous)
-                                        .bg(badge_bg)
-                                        .child(
-                                            text(badge_label)
-                                                .text_size(px(12.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(badge_fg),
-                                        ),
-                                )
-                                .child(icons::symbol_svg(
-                                    icons::CHEVRON_RIGHT,
-                                    14.0,
-                                    ThemePalette::TEXT_TERTIARY,
-                                )),
+                            text(summary)
+                                .text_size(px(13.5))
+                                .number_of_lines(1)
+                                .text_color(ThemePalette::TEXT_SECONDARY)
+                                .truncate(),
                         ),
                 )
-                .child(
-                    text(snippet)
-                        .text_size(px(14.0))
-                        .line_height(LineHeight::Multiple(1.35))
-                        .number_of_lines(2)
-                        .text_color(ThemePalette::TEXT_SECONDARY),
-                );
-            section = section.child(row);
+                .child(icons::symbol_svg(
+                    icons::CHEVRON_RIGHT,
+                    13.0,
+                    ThemePalette::BORDER_STRONG,
+                ));
+
+            if idx > 0 {
+                row = row.border_t_1().border_color(ThemePalette::BORDER_HAIRLINE);
+            }
+            group_card = group_card.child(row);
         }
-        list = list.child(section);
+
+        list = list.child(
+            vstack()
+                .w_full()
+                .gap(px(6.0))
+                .child(
+                    text(heading)
+                        .px(px(12.0))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .letter_spacing(px(0.45))
+                        .text_color(ThemePalette::TEXT_TERTIARY),
+                )
+                .child(group_card),
+        );
     }
 
     list
 }
 
-/// Screen 3: Quick Capture with horizontal scrolling target chips and a ChatGPT-inspired
-/// floating Liquid Glass bottom composer capsule (multiline input + Voice Orb + Send button).
-pub fn capture_view(
-    targets: &[CaptureTarget],
-    selected_agent: Option<&str>,
+/// Level 1 Home single bottom element: floating Liquid Glass Quick Dispatch capsule
+/// (`Ask Alan…` + Voice mic button + International Klein Blue circular Send button).
+pub fn home_quick_dispatch_dock(
     draft_value: impl IntoReactive<String>,
     insets: SafeAreaInsets,
     scroll_ref: Option<ElementRef>,
     on_action: &ActionCallback,
 ) -> View {
-    let mut chip_row = hstack().gap(px(HIG_CONTROL_GAP_PT)).py(px(2.0));
-    for target in targets {
-        let selected = selected_agent == Some(target.agent_path.as_str());
-        let cb = Arc::clone(on_action);
-        let agent_path = target.agent_path.clone();
-        let (bg, fg) = if selected {
-            (ThemePalette::ACCENT_BLUE, ThemePalette::TEXT_ON_ACCENT)
-        } else {
-            (ThemePalette::SURFACE_CARD, ThemePalette::TEXT_PRIMARY)
-        };
-        chip_row = chip_row.child(
-            pill_button(target.label.clone(), None, bg, fg, move || {
-                haptic(Haptic::Selection);
-                cb(UiAction::SelectCaptureTarget(agent_path.clone()));
-            })
-            .border_1()
-            .border_color(if selected {
-                ThemePalette::ACCENT_BLUE
-            } else {
-                ThemePalette::BORDER_HAIRLINE
-            }),
-        );
-    }
-
     let draft_cb = Arc::clone(on_action);
     let voice_cb = Arc::clone(on_action);
     let submit_cb = Arc::clone(on_action);
 
-    let mut composer_capsule = hstack()
+    let mut capsule = hstack()
         .w_full()
-        .gap(px(HIG_CONTROL_GAP_PT))
-        .p(px(8.0))
+        .gap(px(6.0))
+        .p(px(6.0))
         .pl(px(16.0))
         .rounded(px(28.0))
         .border_curve(BorderCurve::Continuous)
         .bg(ThemePalette::glass_chrome_tint())
-        .backdrop_blur(px(24.0))
-        .glass_effect(GlassEffect::Regular)
+        .backdrop_blur(px(26.0))
+        .glass_effect(GlassEffect::Regular.interactive())
         .border_1()
         .border_color(ThemePalette::BORDER_HAIRLINE)
         .child(
             input()
-                .multiline(true)
-                .placeholder("Capture a task or dictate…")
+                .placeholder("Ask Alan…")
                 .value(draft_value)
                 .on_change(move |next: &str| {
                     draft_cb(UiAction::UpdateCaptureDraft(next.to_owned()));
@@ -722,18 +425,15 @@ pub fn capture_view(
                 .justify_center()
                 .rounded(px(PILL_RADIUS_PT))
                 .border_curve(BorderCurve::Continuous)
-                .bg(ThemePalette::glass_accent_tint())
-                .glass_effect(GlassEffect::Regular.interactive())
-                .glass_tint_color(Some(ThemePalette::glass_accent_tint()))
                 .cursor_pointer()
                 .on_press(move || {
-                    haptic(Haptic::Impact(HapticImpact::Medium));
+                    haptic(Haptic::Impact(HapticImpact::Light));
                     voice_cb(UiAction::CaptureVoice);
                 })
                 .child(icons::symbol_svg(
                     icons::MIC,
-                    19.0,
-                    ThemePalette::ACCENT_BLUE,
+                    18.0,
+                    ThemePalette::TEXT_SECONDARY,
                 )),
         )
         .child(
@@ -743,7 +443,7 @@ pub fn capture_view(
                 .justify_center()
                 .rounded(px(PILL_RADIUS_PT))
                 .border_curve(BorderCurve::Continuous)
-                .bg(ThemePalette::ACCENT_BLUE)
+                .bg(ThemePalette::ACTION_PRIMARY)
                 .cursor_pointer()
                 .on_press(move || {
                     haptic(Haptic::Notification(HapticNotification::Success));
@@ -751,40 +451,411 @@ pub fn capture_view(
                 })
                 .child(icons::symbol_svg(
                     icons::ARROW_UP,
-                    19.0,
+                    16.0,
                     ThemePalette::TEXT_ON_ACCENT,
                 )),
         );
 
     if let Some(scroll_handle) = scroll_ref {
-        composer_capsule =
-            composer_capsule.scroll_edge_element(Some(scroll_handle), ScrollEdge::Bottom);
+        capsule = capsule.scroll_edge_element(Some(scroll_handle), ScrollEdge::Bottom);
     }
 
     vstack()
-        .w_full()
-        .gap(px(16.0))
-        .pt(px(content_top_clearance(insets)))
-        .pb(px(insets.bottom + FLOATING_TAB_CLEARANCE_PT))
+        .absolute()
+        .bottom(px(0.0))
+        .left(px(0.0))
+        .right(px(0.0))
+        .pb(px(insets.bottom + 14.0))
         .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
         .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT))
-        .child(
-            vstack()
-                .w_full()
-                .gap(px(4.0))
-                .child(
-                    text("Quick Capture")
-                        .text_size(px(22.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .letter_spacing(px(-0.4))
+        .pointer_events(PointerEvents::BoxNone)
+        .child(capsule)
+}
+
+/// Level 2 Workstream Detail pure continuous editorial Tape:
+/// - User messages: right-aligned soft well bubble (`SURFACE_ELEVATED`).
+/// - Tool steps: single collapsible quiet mono line (`N steps ▾`, tap to expand/collapse).
+/// - Assistant prose: crisp editorial text directly on the Paper/Slate canvas (NO box).
+pub fn workstream_detail_tape_view(
+    ws: &WorkstreamSummary,
+    blocking_yield: Option<&YieldCard>,
+    tape: &[TapeEntry],
+    expanded_steps: &BTreeSet<String>,
+    insets: SafeAreaInsets,
+    on_toggle_steps: Arc<dyn Fn(String) + Send + Sync>,
+) -> View {
+    let mut stream = vstack()
+        .w_full()
+        .gap(px(18.0))
+        .pt(px(detail_top_clearance(insets)))
+        .pb(px(insets.bottom + DETAIL_BOTTOM_CLEARANCE_PT))
+        .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT + 4.0))
+        .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT + 4.0));
+
+    if tape.is_empty() {
+        let placeholder = if let Some(card) = blocking_yield {
+            card.detail.clone().unwrap_or_else(|| card.title.clone())
+        } else if !ws.new_output_delta.trim().is_empty() {
+            ws.new_output_delta.trim().to_string()
+        } else if ws.is_personal {
+            "Connected over Iroh. Speak or type below whenever you want to start a task."
+                .to_string()
+        } else {
+            "Listening for live updates from this workstream…".to_string()
+        };
+        return stream.child(
+            text(placeholder)
+                .text_size(px(15.5))
+                .line_height(LineHeight::Multiple(1.55))
+                .text_color(ThemePalette::TEXT_PRIMARY),
+        );
+    }
+
+    for entry in tape {
+        match entry {
+            TapeEntry::User { text: body } => {
+                stream = stream.child(
+                    hstack().w_full().justify_end().child(
+                        view()
+                            .max_w(relative(0.84))
+                            .px(px(14.0))
+                            .py(px(10.0))
+                            .rounded(px(18.0))
+                            .border_curve(BorderCurve::Continuous)
+                            .bg(ThemePalette::SURFACE_ELEVATED)
+                            .child(
+                                text(body.clone())
+                                    .text_size(px(15.0))
+                                    .line_height(LineHeight::Multiple(1.38))
+                                    .text_color(ThemePalette::TEXT_PRIMARY),
+                            ),
+                    ),
+                );
+            }
+            TapeEntry::Steps { id, label, items } => {
+                let is_open = expanded_steps.contains(id);
+                let chevron = if is_open { "▴" } else { "▾" };
+                let toggle_cb = Arc::clone(&on_toggle_steps);
+                let step_id = id.clone();
+
+                let mut block = vstack().w_full().gap(px(6.0)).child(
+                    hstack()
+                        .min_h(px(32.0))
+                        .gap(px(6.0))
+                        .cursor_pointer()
+                        .on_press(move || {
+                            haptic(Haptic::Selection);
+                            toggle_cb(step_id.clone());
+                        })
+                        .child(
+                            text(format!("{label} {chevron}"))
+                                .text_size(px(12.0))
+                                .font_family("Menlo")
+                                .text_color(ThemePalette::TEXT_SECONDARY),
+                        ),
+                );
+
+                if is_open {
+                    let mut trace = vstack()
+                        .w_full()
+                        .pl(px(12.0))
+                        .gap(px(4.0))
+                        .border_l_1()
+                        .border_color(ThemePalette::BORDER_HAIRLINE);
+                    for item in items {
+                        trace = trace.child(
+                            text(item.clone())
+                                .text_size(px(11.5))
+                                .font_family("Menlo")
+                                .line_height(LineHeight::Multiple(1.45))
+                                .text_color(ThemePalette::TEXT_TERTIARY),
+                        );
+                    }
+                    block = block.child(trace);
+                }
+                stream = stream.child(block);
+            }
+            TapeEntry::Assistant { text: body } => {
+                stream = stream.child(
+                    text(body.clone())
+                        .text_size(px(15.5))
+                        .line_height(LineHeight::Multiple(1.58))
+                        .letter_spacing(px(-0.15))
                         .text_color(ThemePalette::TEXT_PRIMARY),
+                );
+            }
+        }
+    }
+
+    stream
+}
+
+/// Level 2 Workstream Detail single bottom element: **In-place Morphing Liquid Glass Dock**.
+///
+/// - When `blocking_yield` is `Some(card)`: morphs into the Liquid Glass **Decision Dock**
+///   (`Approval Required` / `Decision`, title, optional `Diff →` pill opening the Diff Sheet,
+///   Klein Blue `Approve · Face ID` + `Decline`, or structured option pills).
+/// - When `blocking_yield` is `None`: morphs cleanly back into the Liquid Glass
+///   **Reply Composer Capsule** (`Reply to <name>…` + Klein Blue Send button).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "single morphing bottom dock accepting workstream, optional blocking yield, drafts, insets, scroll ref, and callbacks"
+)]
+pub fn workstream_detail_bottom_dock(
+    ws: &WorkstreamSummary,
+    blocking_yield: Option<&YieldCard>,
+    yield_draft: String,
+    guidance_value: impl IntoReactive<String>,
+    read_guidance: Arc<dyn Fn() -> String + Send + Sync>,
+    insets: SafeAreaInsets,
+    scroll_ref: Option<ElementRef>,
+    on_open_diff: Arc<dyn Fn(String, String) + Send + Sync>,
+    on_action: &ActionCallback,
+) -> View {
+    let mut dock = if let Some(card) = blocking_yield {
+        let (overline, overline_color) = if card.requires_biometric {
+            ("APPROVAL REQUIRED", ThemePalette::STATUS_AMBER)
+        } else {
+            ("DECISION", ThemePalette::ACCENT_BLUE)
+        };
+
+        let mut header_row = hstack().w_full().justify_between().gap(px(8.0)).child(
+            vstack()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(2.0))
+                .child(
+                    text(overline)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .letter_spacing(px(0.5))
+                        .text_color(overline_color),
                 )
                 .child(
-                    text("Route a thought or voice note straight to Personal or an active Workstream.")
-                        .text_size(px(14.0))
-                        .text_color(ThemePalette::TEXT_SECONDARY),
+                    text(card.title.clone())
+                        .text_size(px(14.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .letter_spacing(px(-0.2))
+                        .text_color(ThemePalette::TEXT_PRIMARY)
+                        .truncate(),
                 ),
-        )
-        .child(scroll().horizontal().w_full().child(chip_row))
-        .child(composer_capsule)
+        );
+
+        if card.diff_preview.is_some() {
+            let open_diff = Arc::clone(&on_open_diff);
+            let diff_agent = card.agent_path.clone();
+            let diff_id = card.id.clone();
+            header_row = header_row.child(
+                hstack()
+                    .min_h(px(36.0))
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(PILL_RADIUS_PT))
+                    .border_curve(BorderCurve::Continuous)
+                    .bg(ThemePalette::SURFACE_ELEVATED)
+                    .cursor_pointer()
+                    .on_press(move || {
+                        haptic(Haptic::Impact(HapticImpact::Light));
+                        open_diff(diff_agent.clone(), diff_id.clone());
+                    })
+                    .child(
+                        text("Diff →")
+                            .text_size(px(12.0))
+                            .font_family("Menlo")
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ThemePalette::ACCENT_BLUE),
+                    ),
+            );
+        }
+
+        let mut card_box = vstack()
+            .w_full()
+            .gap(px(10.0))
+            .p(px(14.0))
+            .rounded(px(26.0))
+            .border_curve(BorderCurve::Continuous)
+            .bg(ThemePalette::glass_chrome_tint())
+            .backdrop_blur(px(26.0))
+            .glass_effect(GlassEffect::Regular.interactive())
+            .border_1()
+            .border_color(ThemePalette::BORDER_HAIRLINE)
+            .child(header_row);
+
+        let quick_answers = card.quick_answers();
+        if !quick_answers.is_empty() {
+            let mut actions = hstack().w_full().gap(px(HIG_CONTROL_GAP_PT));
+            for (idx, choice) in quick_answers.into_iter().enumerate() {
+                let cb = Arc::clone(on_action);
+                let agent_path = card.agent_path.clone();
+                let request_id = card.id.clone();
+                let answer = choice.clone();
+                let is_reject = YieldCard::is_reject_choice(&choice);
+                let label = if is_reject {
+                    "Decline".to_string()
+                } else if card.requires_biometric && choice.eq_ignore_ascii_case("approve") {
+                    "Approve · Face ID".to_string()
+                } else {
+                    capitalize_label(&choice)
+                };
+                let (bg, fg, icon_svg) = if is_reject {
+                    (
+                        ThemePalette::SURFACE_ELEVATED,
+                        ThemePalette::TEXT_SECONDARY,
+                        None,
+                    )
+                } else if idx == 0 {
+                    (
+                        ThemePalette::ACTION_PRIMARY,
+                        ThemePalette::TEXT_ON_ACCENT,
+                        card.requires_biometric.then_some(icons::FACE_ID),
+                    )
+                } else {
+                    (
+                        ThemePalette::SURFACE_ELEVATED,
+                        ThemePalette::TEXT_PRIMARY,
+                        None,
+                    )
+                };
+                let btn = pill_button(label, icon_svg, bg, fg, move || {
+                    haptic(Haptic::Notification(if is_reject {
+                        HapticNotification::Warning
+                    } else {
+                        HapticNotification::Success
+                    }));
+                    cb(UiAction::ResolveYield {
+                        agent_path: agent_path.clone(),
+                        request_id: request_id.clone(),
+                        answer: answer.clone(),
+                    });
+                });
+                actions = actions.child(if is_reject { btn } else { btn.flex_1() });
+            }
+            card_box = card_box.child(actions);
+        } else if !card.answerable_here() {
+            card_box = card_box.child(
+                text("Multi-field structured form — answer on your paired Mac.")
+                    .text_size(px(13.0))
+                    .text_color(ThemePalette::TEXT_TERTIARY),
+            );
+        } else if card.accepts_free_text() {
+            let draft_cb = Arc::clone(on_action);
+            let draft_agent = card.agent_path.clone();
+            let draft_req_id = card.id.clone();
+            let submit_cb = Arc::clone(on_action);
+            let submit_agent = card.agent_path.clone();
+            let submit_req_id = card.id.clone();
+            card_box = card_box.child(
+                hstack()
+                    .w_full()
+                    .gap(px(HIG_CONTROL_GAP_PT))
+                    .child(
+                        input()
+                            .placeholder("Reply…")
+                            .value(yield_draft)
+                            .on_change(move |next: &str| {
+                                draft_cb(UiAction::UpdateYieldDraft {
+                                    agent_path: draft_agent.clone(),
+                                    request_id: draft_req_id.clone(),
+                                    draft: next.to_owned(),
+                                });
+                            })
+                            .flex_1()
+                            .min_h(px(HIG_MIN_TAP_TARGET_PT))
+                            .px(px(14.0))
+                            .bg(ThemePalette::SURFACE_ELEVATED)
+                            .text_color(ThemePalette::TEXT_PRIMARY)
+                            .rounded(px(PILL_RADIUS_PT))
+                            .border_curve(BorderCurve::Continuous),
+                    )
+                    .child(pill_button(
+                        "Send",
+                        None,
+                        ThemePalette::ACTION_PRIMARY,
+                        ThemePalette::TEXT_ON_ACCENT,
+                        move || {
+                            haptic(Haptic::Notification(HapticNotification::Success));
+                            submit_cb(UiAction::ResolveYield {
+                                agent_path: submit_agent.clone(),
+                                request_id: submit_req_id.clone(),
+                                answer: String::new(),
+                            });
+                        },
+                    )),
+            );
+        }
+        card_box
+    } else {
+        let draft_cb = Arc::clone(on_action);
+        let draft_path = ws.agent_path.clone();
+        let send_cb = Arc::clone(on_action);
+        let send_path = ws.agent_path.clone();
+        let placeholder = format!("Reply to {}…", ws.title);
+
+        hstack()
+            .w_full()
+            .gap(px(6.0))
+            .p(px(6.0))
+            .pl(px(16.0))
+            .rounded(px(28.0))
+            .border_curve(BorderCurve::Continuous)
+            .bg(ThemePalette::glass_chrome_tint())
+            .backdrop_blur(px(26.0))
+            .glass_effect(GlassEffect::Regular.interactive())
+            .border_1()
+            .border_color(ThemePalette::BORDER_HAIRLINE)
+            .child(
+                input()
+                    .placeholder(placeholder)
+                    .value(guidance_value)
+                    .on_change(move |next: &str| {
+                        draft_cb(UiAction::UpdateGuidanceDraft {
+                            agent_path: draft_path.clone(),
+                            draft: next.to_owned(),
+                        });
+                    })
+                    .flex_1()
+                    .min_h(px(HIG_MIN_TAP_TARGET_PT))
+                    .text_color(ThemePalette::TEXT_PRIMARY),
+            )
+            .child(
+                hstack()
+                    .w(px(HIG_MIN_TAP_TARGET_PT))
+                    .h(px(HIG_MIN_TAP_TARGET_PT))
+                    .justify_center()
+                    .rounded(px(PILL_RADIUS_PT))
+                    .border_curve(BorderCurve::Continuous)
+                    .bg(ThemePalette::ACTION_PRIMARY)
+                    .cursor_pointer()
+                    .on_press(move || {
+                        let guidance = read_guidance();
+                        if !guidance.trim().is_empty() {
+                            haptic(Haptic::Impact(HapticImpact::Medium));
+                            send_cb(UiAction::SteerWorkstream {
+                                agent_path: send_path.clone(),
+                                guidance,
+                            });
+                        }
+                    })
+                    .child(icons::symbol_svg(
+                        icons::ARROW_UP,
+                        16.0,
+                        ThemePalette::TEXT_ON_ACCENT,
+                    )),
+            )
+    };
+
+    if let Some(scroll_handle) = scroll_ref {
+        dock = dock.scroll_edge_element(Some(scroll_handle), ScrollEdge::Bottom);
+    }
+
+    vstack()
+        .absolute()
+        .bottom(px(0.0))
+        .left(px(0.0))
+        .right(px(0.0))
+        .pb(px(insets.bottom + 14.0))
+        .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
+        .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT))
+        .pointer_events(PointerEvents::BoxNone)
+        .child(dock)
 }

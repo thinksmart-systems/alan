@@ -1,42 +1,42 @@
 //! Native iOS detent sheets (`UISheetPresentationController` via `nsh_core::element::modal`)
 //! for progressive disclosure in `apps/alan-ios`:
-//! 1. **Host & Settings Sheet** (`Medium`/`Large`): QR pairing, paste `alan-pair-v1:...` token,
-//!    transport path details, OTA `Check Update` / `Install vX.Y.Z`, and Disconnect.
-//! 2. **Diff / Evidence Sheet** (`Large`): full-height monospace diff/evidence viewer with
-//!    horizontal scroll and thumb-zone Approve / Reject controls.
-//! 3. **Workstream Detail Sheet** (`Medium`/`Large`): live output stream, Interrupt / Takeover
-//!    controls, and a floating Liquid Glass steering capsule.
+//! 1. **Settings & Hosts Sheet** (`Medium`/`Large`): Paired Machines, QR pairing,
+//!    paste `alan-pair-v1:...` token, `Version 0.2.1`, and OTA `Check for Updates` / `Install`.
+//! 2. **Diff Sheet** (`Large`): full-height unified diff viewer with green/red lines
+//!    and `Approve with Face ID`.
+//! 3. **Workstream Actions Sheet** (`Medium`): `Takeover` / `Hand Back` (ADR-0071) and
+//!    `Interrupt Run` invoked from the Detail top-right `···` Liquid Glass button.
 
 use std::sync::Arc;
 
+use nsh_core::LineHeight;
 use nsh_core::element::{input, modal};
 use nsh_core::prelude::*;
-use nsh_core::{GlassEffect, LineHeight};
 
-use crate::ap_model::{WorkstreamActivity, WorkstreamSummary, YieldCard};
+use crate::ap_model::{WorkstreamSummary, YieldCard};
 use crate::controller::UiAction;
 use crate::ota_update::UpdateStatus;
 use crate::remote_client::TransportState;
 use crate::theme::{
-    CARD_PADDING_PT, CARD_RADIUS_PT, HIG_CONTROL_GAP_PT, HIG_HORIZONTAL_MARGIN_PT,
-    HIG_MIN_TAP_TARGET_PT, INNER_PREVIEW_RADIUS_PT, PILL_RADIUS_PT, ThemePalette, icons,
+    CARD_RADIUS_PT, HIG_CONTROL_GAP_PT, HIG_HORIZONTAL_MARGIN_PT, HIG_MIN_TAP_TARGET_PT,
+    INNER_PREVIEW_RADIUS_PT, PILL_RADIUS_PT, ThemePalette, icons,
 };
-use crate::views::{ActionCallback, MobileUiState, SafeAreaInsets, pill_button, status_dot_color};
+use crate::views::{ActionCallback, MobileUiState, SafeAreaInsets, pill_button};
 
 /// Which native iOS sheet (if any) is currently presented.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ActiveSheet {
     #[default]
     None,
-    /// Host connection, QR/token pairing, transport details, and OTA updates.
+    /// Paired machines, QR/token pairing, version, and OTA updates.
     HostSettings,
-    /// Full-height diff/evidence sheet for a specific Yield card (`(agent_path, request_id)`).
+    /// Full-height unified diff viewer for a pending Yield card (`(agent_path, request_id)`).
     DiffEvidence {
         agent_path: String,
         request_id: String,
     },
-    /// Workstream detail, live output, Interrupt/Takeover, and steering capsule.
-    WorkstreamDetail { agent_path: String },
+    /// Secondary Workstream actions (`Takeover` / `Hand Back`, `Interrupt Run`).
+    WorkstreamActions { agent_path: String },
 }
 
 fn hstack() -> View {
@@ -52,20 +52,23 @@ fn sheet_header(
     subtitle: Option<String>,
     on_close: impl Fn() + 'static,
 ) -> View {
-    let mut left = vstack().flex_1().gap(px(2.0)).child(
-        text(title.into())
-            .text_size(px(20.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .letter_spacing(px(-0.3))
-            .text_color(ThemePalette::TEXT_PRIMARY),
-    );
+    let mut left = vstack().flex_1().min_w(px(0.0)).gap(px(2.0));
     if let Some(sub) = subtitle {
         left = left.child(
             text(sub)
-                .text_size(px(13.0))
-                .text_color(ThemePalette::TEXT_SECONDARY),
+                .text_size(px(11.5))
+                .font_family("Menlo")
+                .text_color(ThemePalette::TEXT_SECONDARY)
+                .truncate(),
         );
     }
+    left = left.child(
+        text(title.into())
+            .text_size(px(20.0))
+            .font_weight(FontWeight::BOLD)
+            .letter_spacing(px(-0.4))
+            .text_color(ThemePalette::TEXT_PRIMARY),
+    );
     hstack()
         .w_full()
         .justify_between()
@@ -73,9 +76,8 @@ fn sheet_header(
         .child(left)
         .child(
             hstack()
-                .min_w(px(HIG_MIN_TAP_TARGET_PT))
-                .min_h(px(HIG_MIN_TAP_TARGET_PT))
-                .px(px(14.0))
+                .w(px(36.0))
+                .h(px(36.0))
                 .justify_center()
                 .rounded(px(PILL_RADIUS_PT))
                 .border_curve(BorderCurve::Continuous)
@@ -85,98 +87,133 @@ fn sheet_header(
                     haptic(Haptic::Selection);
                     on_close();
                 })
-                .child(
-                    text("Done")
-                        .text_size(px(15.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ThemePalette::ACCENT_BLUE),
-                ),
+                .child(icons::symbol_svg(
+                    icons::CLOSE,
+                    15.0,
+                    ThemePalette::TEXT_SECONDARY,
+                )),
         )
 }
 
-fn section_card(title: &'static str, body: View) -> View {
+fn grouped_section(title: &'static str, card_content: View) -> View {
     vstack()
         .w_full()
-        .gap(px(8.0))
+        .gap(px(6.0))
         .child(
             text(title)
-                .text_size(px(12.0))
+                .px(px(8.0))
+                .text_size(px(11.5))
                 .font_weight(FontWeight::SEMIBOLD)
-                .letter_spacing(px(0.4))
+                .letter_spacing(px(0.45))
                 .text_color(ThemePalette::TEXT_TERTIARY),
         )
         .child(
             vstack()
                 .w_full()
-                .gap(px(12.0))
-                .p(px(CARD_PADDING_PT))
                 .bg(ThemePalette::SURFACE_CARD)
                 .border_1()
                 .border_color(ThemePalette::BORDER_HAIRLINE)
                 .rounded(px(CARD_RADIUS_PT))
                 .border_curve(BorderCurve::Continuous)
-                .child(body),
+                .overflow_hidden()
+                .child(card_content),
         )
 }
 
-/// Connection status card inside Host & Settings Sheet.
+/// Paired machine status row inside Settings & Hosts Sheet.
 pub fn host_connection_section(
     host_label: &str,
     transport_state: &TransportState,
     status_banner: Option<&str>,
 ) -> View {
-    let dot = status_dot_color(transport_state);
     let host_name = if host_label.is_empty() {
-        "No Mac Paired".to_string()
+        "No Machine Paired".to_string()
     } else {
         host_label.to_string()
     };
-    let transport_detail = match transport_state {
-        TransportState::Connected { transport_path } => format!("Live · {transport_path}"),
-        TransportState::Connecting => "Connecting over Iroh…".to_string(),
-        TransportState::Suspended { lease_id } => format!("Suspended · lease {lease_id}"),
-        TransportState::Offline { reason } => format!("Offline · {reason}"),
-        TransportState::Disconnected => "Scan a QR code or paste a pairing token below".to_string(),
+    let (transport_detail, status_text, status_color) = match transport_state {
+        TransportState::Connected { transport_path } => (
+            format!("Iroh QUIC · {transport_path}"),
+            "Connected",
+            ThemePalette::STATUS_LIVE,
+        ),
+        TransportState::Connecting => (
+            "Connecting over Iroh…".to_string(),
+            "Connecting",
+            ThemePalette::STATUS_AMBER,
+        ),
+        TransportState::Suspended { lease_id } => (
+            format!("Lease {lease_id}"),
+            "Standby",
+            ThemePalette::TEXT_TERTIARY,
+        ),
+        TransportState::Offline { reason } => {
+            (reason.clone(), "Offline", ThemePalette::STATUS_DANGER)
+        }
+        TransportState::Disconnected => (
+            "Scan QR or paste pairing token below".to_string(),
+            "Unpaired",
+            ThemePalette::TEXT_TERTIARY,
+        ),
     };
-    let mut conn_body = vstack().w_full().gap(px(8.0)).child(
+
+    let mut content = vstack().w_full().child(
         hstack()
             .w_full()
+            .px(px(16.0))
+            .py(px(13.0))
+            .justify_between()
             .gap(px(10.0))
-            .child(
-                view()
-                    .w(px(10.0))
-                    .h(px(10.0))
-                    .rounded(px(PILL_RADIUS_PT))
-                    .bg(dot),
-            )
             .child(
                 vstack()
                     .flex_1()
+                    .min_w(px(0.0))
                     .gap(px(2.0))
                     .child(
                         text(host_name)
-                            .text_size(px(16.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(ThemePalette::TEXT_PRIMARY),
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ThemePalette::TEXT_PRIMARY)
+                            .truncate(),
                     )
                     .child(
                         text(transport_detail)
-                            .text_size(px(13.0))
-                            .text_color(ThemePalette::TEXT_SECONDARY),
+                            .text_size(px(11.5))
+                            .font_family("Menlo")
+                            .text_color(ThemePalette::TEXT_SECONDARY)
+                            .truncate(),
                     ),
+            )
+            .child(
+                text(status_text)
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(status_color),
             ),
     );
-    if let Some(msg) = status_banner {
-        conn_body = conn_body.child(
-            text(msg.to_string())
-                .text_size(px(13.0))
-                .text_color(ThemePalette::TEXT_TERTIARY),
+
+    if let Some(msg) = status_banner
+        && !msg.trim().is_empty()
+    {
+        content = content.child(
+            hstack()
+                .w_full()
+                .px(px(16.0))
+                .py(px(10.0))
+                .border_t_1()
+                .border_color(ThemePalette::BORDER_HAIRLINE)
+                .child(
+                    text(msg.to_string())
+                        .text_size(px(12.5))
+                        .text_color(ThemePalette::TEXT_TERTIARY),
+                ),
         );
     }
-    section_card("CONNECTION", conn_body)
+
+    grouped_section("PAIRED MACHINES", content)
 }
 
-/// Software update & Disconnect section inside Host & Settings Sheet.
+/// App Version, OTA Update, and Disconnect section inside Settings & Hosts Sheet.
 pub fn host_update_and_disconnect_section(
     host_label: &str,
     update_status: &UpdateStatus,
@@ -186,79 +223,133 @@ pub fn host_update_and_disconnect_section(
 ) -> View {
     let ota_cb = Arc::clone(on_action);
     let disconnect_cb = Arc::clone(on_action);
-    let (ota_label, ota_subtitle, ota_bg, ota_fg, ota_action) = match update_status {
+    let (ota_label, ota_detail, ota_color, ota_action) = match update_status {
         UpdateStatus::Available { latest_version, .. } => (
-            format!("Install v{latest_version}"),
-            format!("New build v{latest_version} ready (current v{installed_ver})"),
+            format!("Install v{latest_version} (OTA)"),
+            None,
             ThemePalette::STATUS_LIVE,
-            ThemePalette::TEXT_ON_ACCENT,
             Some(UiAction::InstallUpdate),
         ),
         UpdateStatus::Checking => (
             "Checking…".to_string(),
-            format!("Checking Tailscale OTA for v{installed_ver}…"),
-            ThemePalette::SURFACE_ELEVATED,
+            None,
             ThemePalette::TEXT_TERTIARY,
             None,
         ),
         UpdateStatus::UpToDate { current_version } => (
-            "Check Update".to_string(),
-            format!("Up to date · Alan iOS v{current_version}"),
-            ThemePalette::SURFACE_ELEVATED,
-            ThemePalette::TEXT_PRIMARY,
+            "Check for Updates".to_string(),
+            Some(format!("Up to date (v{current_version})")),
+            ThemePalette::ACCENT_BLUE,
             Some(UiAction::CheckForUpdate),
         ),
         UpdateStatus::Error(err) => (
             "Retry Update Check".to_string(),
-            format!("v{installed_ver} · {err}"),
-            ThemePalette::STATUS_AMBER_TINT,
+            Some(err.clone()),
             ThemePalette::STATUS_AMBER,
             Some(UiAction::CheckForUpdate),
         ),
         UpdateStatus::Idle => (
-            "Check Update".to_string(),
-            format!("Installed · Alan iOS v{installed_ver}"),
-            ThemePalette::SURFACE_ELEVATED,
-            ThemePalette::TEXT_PRIMARY,
+            "Check for Updates".to_string(),
+            None,
+            ThemePalette::ACCENT_BLUE,
             Some(UiAction::CheckForUpdate),
         ),
     };
 
-    let mut stack = vstack().w_full().gap(px(16.0)).child(section_card(
-        "SOFTWARE UPDATE",
-        vstack()
-            .w_full()
-            .gap(px(10.0))
-            .child(
-                text(ota_subtitle)
-                    .text_size(px(14.0))
-                    .text_color(ThemePalette::TEXT_SECONDARY),
-            )
-            .child(pill_button(ota_label, None, ota_bg, ota_fg, move || {
-                if let Some(act) = &ota_action {
-                    haptic(Haptic::Impact(HapticImpact::Light));
-                    ota_cb(act.clone());
-                }
-            })),
-    ));
+    let mut app_rows = vstack()
+        .w_full()
+        .child(
+            hstack()
+                .w_full()
+                .min_h(px(HIG_MIN_TAP_TARGET_PT))
+                .px(px(16.0))
+                .py(px(12.0))
+                .justify_between()
+                .child(
+                    text("Version")
+                        .text_size(px(15.0))
+                        .text_color(ThemePalette::TEXT_PRIMARY),
+                )
+                .child(
+                    text(installed_ver.to_string())
+                        .text_size(px(13.5))
+                        .font_family("Menlo")
+                        .text_color(ThemePalette::TEXT_SECONDARY),
+                ),
+        )
+        .child(
+            vstack()
+                .w_full()
+                .border_t_1()
+                .border_color(ThemePalette::BORDER_HAIRLINE)
+                .child(
+                    hstack()
+                        .w_full()
+                        .min_h(px(HIG_MIN_TAP_TARGET_PT))
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .cursor_pointer()
+                        .on_press(move || {
+                            if let Some(act) = &ota_action {
+                                haptic(Haptic::Impact(HapticImpact::Light));
+                                ota_cb(act.clone());
+                            }
+                        })
+                        .child(
+                            text(ota_label)
+                                .text_size(px(15.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ota_color),
+                        ),
+                ),
+        );
+
+    if let Some(detail) = ota_detail {
+        app_rows = app_rows.child(
+            hstack().w_full().px(px(16.0)).pb(px(12.0)).child(
+                text(detail)
+                    .text_size(px(12.5))
+                    .text_color(ThemePalette::TEXT_TERTIARY),
+            ),
+        );
+    }
+
+    let mut stack = vstack()
+        .w_full()
+        .gap(px(16.0))
+        .child(grouped_section("APP", app_rows));
 
     if !host_label.is_empty() {
-        stack = stack.child(pill_button(
-            "Disconnect Paired Mac",
-            None,
-            ThemePalette::STATUS_DANGER_TINT,
-            ThemePalette::STATUS_DANGER,
-            move || {
-                haptic(Haptic::Notification(HapticNotification::Warning));
-                disconnect_cb(UiAction::DisconnectHost);
-                on_close();
-            },
-        ));
+        stack = stack.child(
+            hstack()
+                .w_full()
+                .min_h(px(HIG_MIN_TAP_TARGET_PT))
+                .px(px(16.0))
+                .py(px(12.0))
+                .justify_center()
+                .bg(ThemePalette::SURFACE_CARD)
+                .border_1()
+                .border_color(ThemePalette::BORDER_HAIRLINE)
+                .rounded(px(CARD_RADIUS_PT))
+                .border_curve(BorderCurve::Continuous)
+                .cursor_pointer()
+                .on_press(move || {
+                    haptic(Haptic::Notification(HapticNotification::Warning));
+                    disconnect_cb(UiAction::DisconnectHost);
+                    on_close();
+                })
+                .child(
+                    text("Disconnect Paired Machine")
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemePalette::STATUS_DANGER),
+                ),
+        );
     }
     stack
 }
 
-/// Native iOS Host & Settings Sheet (`Medium`/`Large` detents, grabber) accepting
+/// Native iOS Settings & Hosts Sheet (`Medium`/`Large` detents, grabber) accepting
 /// reactive connection/OTA slots so live status & updates refresh without remounting the pairing input.
 #[allow(
     clippy::too_many_arguments,
@@ -280,93 +371,78 @@ pub fn host_settings_sheet_with_slots(
     let token_change_cb = Arc::clone(on_action);
     let connect_cb = Arc::clone(on_action);
 
+    let pair_rows = vstack()
+        .w_full()
+        .child(
+            hstack()
+                .w_full()
+                .min_h(px(HIG_MIN_TAP_TARGET_PT))
+                .px(px(16.0))
+                .py(px(12.0))
+                .gap(px(8.0))
+                .cursor_pointer()
+                .on_press(move || {
+                    haptic(Haptic::Impact(HapticImpact::Light));
+                    qr_cb(UiAction::PairViaQr);
+                })
+                .child(icons::symbol_svg(
+                    icons::QR_CODE,
+                    16.0,
+                    ThemePalette::ACCENT_BLUE,
+                ))
+                .child(
+                    text("Pair New Machine (QR)…")
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemePalette::ACCENT_BLUE),
+                ),
+        )
+        .child(
+            hstack()
+                .w_full()
+                .px(px(12.0))
+                .py(px(10.0))
+                .gap(px(HIG_CONTROL_GAP_PT))
+                .border_t_1()
+                .border_color(ThemePalette::BORDER_HAIRLINE)
+                .child(
+                    input()
+                        .placeholder("Paste alan-pair-v1:… token")
+                        .value(token_value)
+                        .on_change(move |next: &str| {
+                            token_change_cb(UiAction::UpdatePairingTokenDraft(next.to_owned()));
+                        })
+                        .flex_1()
+                        .min_h(px(HIG_MIN_TAP_TARGET_PT))
+                        .px(px(12.0))
+                        .bg(ThemePalette::SURFACE_ELEVATED)
+                        .text_color(ThemePalette::TEXT_PRIMARY)
+                        .rounded(px(INNER_PREVIEW_RADIUS_PT))
+                        .border_curve(BorderCurve::Continuous),
+                )
+                .child(pill_button(
+                    "Connect",
+                    None,
+                    ThemePalette::ACTION_PRIMARY,
+                    ThemePalette::TEXT_ON_ACCENT,
+                    move || {
+                        haptic(Haptic::Impact(HapticImpact::Medium));
+                        connect_cb(UiAction::PairWithToken(read_token()));
+                    },
+                )),
+        );
+
     let body = vstack()
         .w_full()
-        .gap(px(16.0))
+        .gap(px(18.0))
         .pt(px(20.0))
         .pb(px(insets.bottom + 24.0))
         .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
         .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT))
-        .child(sheet_header(
-            "Host & Settings",
-            Some("Alan Anywhere over Iroh QUIC".to_string()),
-            move || close_btn(),
-        ))
+        .child(sheet_header("Settings", None, move || close_btn()))
         .child(connection_slot)
-        .child(section_card(
-            "PAIRING",
-            vstack()
-                .w_full()
-                .gap(px(10.0))
-                .child(
-                    hstack()
-                        .w_full()
-                        .min_h(px(HIG_MIN_TAP_TARGET_PT))
-                        .px(px(16.0))
-                        .gap(px(8.0))
-                        .justify_center()
-                        .rounded(px(PILL_RADIUS_PT))
-                        .border_curve(BorderCurve::Continuous)
-                        .bg(ThemePalette::ACCENT_BLUE_TINT)
-                        .cursor_pointer()
-                        .on_press(move || {
-                            haptic(Haptic::Impact(HapticImpact::Light));
-                            qr_cb(UiAction::PairViaQr);
-                        })
-                        .child(icons::symbol_svg(
-                            icons::QR_CODE,
-                            17.0,
-                            ThemePalette::ACCENT_BLUE,
-                        ))
-                        .child(
-                            text("Scan Pairing QR Code")
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ThemePalette::ACCENT_BLUE),
-                        ),
-                )
-                .child(
-                    hstack()
-                        .w_full()
-                        .gap(px(HIG_CONTROL_GAP_PT))
-                        .child(
-                            input()
-                                .placeholder("Paste alan-pair-v1:… token")
-                                .value(token_value)
-                                .on_change(move |next: &str| {
-                                    token_change_cb(UiAction::UpdatePairingTokenDraft(
-                                        next.to_owned(),
-                                    ));
-                                })
-                                .flex_1()
-                                .min_h(px(HIG_MIN_TAP_TARGET_PT))
-                                .px(px(14.0))
-                                .bg(ThemePalette::SURFACE_ELEVATED)
-                                .text_color(ThemePalette::TEXT_PRIMARY)
-                                .border_1()
-                                .border_color(ThemePalette::BORDER_HAIRLINE)
-                                .rounded(px(INNER_PREVIEW_RADIUS_PT))
-                                .border_curve(BorderCurve::Continuous),
-                        )
-                        .child(pill_button(
-                            "Connect",
-                            None,
-                            ThemePalette::ACCENT_BLUE,
-                            ThemePalette::TEXT_ON_ACCENT,
-                            move || {
-                                haptic(Haptic::Impact(HapticImpact::Medium));
-                                connect_cb(UiAction::PairWithToken(read_token()));
-                            },
-                        )),
-                ),
-        ))
+        .child(grouped_section("PAIR NEW MACHINE", pair_rows))
         .child(update_slot);
-
-    let content = vstack()
-        .w_full()
-        .h_full()
-        .bg(ThemePalette::BG_CANVAS)
-        .child(scroll().flex_1().w_full().child(body));
 
     modal()
         .presentation(ModalPresentation::PageSheet)
@@ -375,10 +451,16 @@ pub fn host_settings_sheet_with_slots(
         .close_on_swipe(true)
         .close_on_backdrop_press(true)
         .on_cancel(move || close_cancel())
-        .child(content)
+        .child(
+            vstack()
+                .w_full()
+                .h_full()
+                .bg(ThemePalette::BG_CANVAS)
+                .child(scroll().flex_1().w_full().child(body)),
+        )
 }
 
-/// Pure snapshot-based constructor for Host & Settings Sheet (used in headless tests).
+/// Pure snapshot-based constructor for Settings & Hosts Sheet (used in headless tests).
 pub fn host_settings_sheet(
     state: &MobileUiState,
     insets: SafeAreaInsets,
@@ -409,7 +491,21 @@ pub fn host_settings_sheet(
     )
 }
 
-/// Full-height native iOS Diff / Evidence Sheet (`Large` detent, grabber).
+fn diff_stats_label(diff: &str) -> String {
+    let mut adds = 0usize;
+    let mut dels = 0usize;
+    for line in diff.lines() {
+        if line.starts_with('+') && !line.starts_with("+++") {
+            adds += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            dels += 1;
+        }
+    }
+    format!("+{adds} −{dels}")
+}
+
+/// Full-height native iOS Diff Sheet (`Large` detent, grabber) with unified green/red lines
+/// and full-width International Klein Blue `Approve with Face ID`.
 pub fn diff_evidence_sheet(
     card: &YieldCard,
     insets: SafeAreaInsets,
@@ -418,6 +514,12 @@ pub fn diff_evidence_sheet(
 ) -> Dialog {
     let close_cancel = Arc::clone(&on_close);
     let close_btn = Arc::clone(&on_close);
+
+    let subtitle = card
+        .diff_preview
+        .as_deref()
+        .map(|d| format!("{} · {}", diff_stats_label(d), card.agent_path))
+        .unwrap_or_else(|| card.agent_path.clone());
 
     let mut body = vstack()
         .w_full()
@@ -428,18 +530,9 @@ pub fn diff_evidence_sheet(
         .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT))
         .child(sheet_header(
             card.title.clone(),
-            Some(card.agent_path.clone()),
+            Some(subtitle),
             move || close_btn(),
         ));
-
-    if let Some(detail) = &card.detail {
-        body = body.child(
-            text(detail.clone())
-                .text_size(px(15.0))
-                .line_height(LineHeight::Multiple(1.4))
-                .text_color(ThemePalette::TEXT_SECONDARY),
-        );
-    }
 
     if let Some(reason) = &card.reason {
         body = body.child(
@@ -459,29 +552,49 @@ pub fn diff_evidence_sheet(
     }
 
     if let Some(diff) = &card.diff_preview {
+        let mut diff_lines = vstack().w_full().py(px(6.0));
+        for line in diff.lines() {
+            let (bg, fg) = if line.starts_with('+') && !line.starts_with("+++") {
+                (Some(ThemePalette::diff_add_bg()), ThemePalette::STATUS_LIVE)
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                (
+                    Some(ThemePalette::diff_del_bg()),
+                    ThemePalette::STATUS_DANGER,
+                )
+            } else if line.starts_with("@@") {
+                (None, ThemePalette::TEXT_TERTIARY)
+            } else {
+                (None, ThemePalette::TEXT_SECONDARY)
+            };
+            let mut row = hstack().w_full().px(px(12.0)).py(px(2.0)).child(
+                text(line.to_string())
+                    .text_size(px(12.0))
+                    .font_family("Menlo")
+                    .line_height(LineHeight::Multiple(1.5))
+                    .text_color(fg),
+            );
+            if let Some(bg_color) = bg {
+                row = row.bg(bg_color);
+            }
+            diff_lines = diff_lines.child(row);
+        }
+
         body = body.child(
             scroll()
                 .horizontal()
                 .w_full()
-                .p(px(14.0))
                 .bg(ThemePalette::SURFACE_CODE)
                 .border_1()
                 .border_color(ThemePalette::BORDER_HAIRLINE)
                 .rounded(px(INNER_PREVIEW_RADIUS_PT))
                 .border_curve(BorderCurve::Continuous)
-                .child(
-                    text(diff.clone())
-                        .text_size(px(13.0))
-                        .font_family("Menlo")
-                        .line_height(LineHeight::Multiple(1.45))
-                        .text_color(ThemePalette::CODE_INK),
-                ),
+                .child(diff_lines),
         );
     }
 
     let quick_answers = card.quick_answers();
     if !quick_answers.is_empty() {
-        let mut actions = hstack().w_full().flex_wrap().gap(px(HIG_CONTROL_GAP_PT));
+        let mut actions = vstack().w_full().gap(px(HIG_CONTROL_GAP_PT));
         for choice in quick_answers {
             let cb = Arc::clone(on_action);
             let close_after = Arc::clone(&on_close);
@@ -489,21 +602,28 @@ pub fn diff_evidence_sheet(
             let request_id = card.id.clone();
             let answer = choice.clone();
             let is_reject = YieldCard::is_reject_choice(&choice);
+            let label = if is_reject {
+                "Decline".to_string()
+            } else if card.requires_biometric && choice.eq_ignore_ascii_case("approve") {
+                "Approve with Face ID".to_string()
+            } else {
+                capitalize_label(&choice)
+            };
             let (bg, fg, icon_svg) = if is_reject {
                 (
-                    ThemePalette::STATUS_DANGER_TINT,
-                    ThemePalette::STATUS_DANGER,
+                    ThemePalette::SURFACE_ELEVATED,
+                    ThemePalette::TEXT_SECONDARY,
                     None,
                 )
             } else {
                 (
-                    ThemePalette::ACCENT_BLUE,
+                    ThemePalette::ACTION_PRIMARY,
                     ThemePalette::TEXT_ON_ACCENT,
                     card.requires_biometric.then_some(icons::FACE_ID),
                 )
             };
             actions = actions.child(
-                pill_button(capitalize_label(&choice), icon_svg, bg, fg, move || {
+                pill_button(label, icon_svg, bg, fg, move || {
                     haptic(Haptic::Notification(if is_reject {
                         HapticNotification::Warning
                     } else {
@@ -516,7 +636,7 @@ pub fn diff_evidence_sheet(
                     });
                     close_after();
                 })
-                .flex_1(),
+                .w_full(),
             );
         }
         body = body.child(actions);
@@ -538,71 +658,100 @@ pub fn diff_evidence_sheet(
         )
 }
 
-/// Live-updating body of the Workstream Detail Sheet (header, activity badge,
-/// Interrupt/Takeover controls, and LIVE OUTPUT card).
-pub fn workstream_detail_body(
+/// Compact native iOS Workstream Actions sheet invoked by the Detail top-right `···` button.
+/// Houses secondary controls (`Takeover` / `Hand Back`, `Interrupt Run`) so the Tape canvas
+/// remains completely uncluttered.
+pub fn workstream_actions_sheet(
     ws: &WorkstreamSummary,
     insets: SafeAreaInsets,
     on_action: &ActionCallback,
     on_close: Arc<dyn Fn() + Send + Sync>,
-) -> View {
+) -> Dialog {
+    let close_cancel = Arc::clone(&on_close);
     let close_btn = Arc::clone(&on_close);
-    let agent_path = ws.agent_path.clone();
-    let interrupt_cb = Arc::clone(on_action);
-    let interrupt_path = agent_path.clone();
-    let (badge_label, badge_bg, badge_fg) = workstream_badge_style(ws);
 
-    let output_text = if ws.new_output_delta.trim().is_empty() {
-        "Listening for live output from this workstream…".to_string()
-    } else {
-        ws.new_output_delta.clone()
-    };
+    let mut action_rows = vstack().w_full();
+    let mut has_delegation_row = false;
 
-    let mut controls = hstack()
-        .w_full()
-        .flex_wrap()
-        .gap(px(HIG_CONTROL_GAP_PT))
-        .child(
-            pill_button(
-                "Interrupt",
-                None,
-                ThemePalette::STATUS_DANGER_TINT,
-                ThemePalette::STATUS_DANGER,
-                move || {
-                    haptic(Haptic::Notification(HapticNotification::Warning));
-                    interrupt_cb(UiAction::InterruptWorkstream {
-                        agent_path: interrupt_path.clone(),
-                    });
-                },
-            )
-            .flex_1(),
-        );
-
-    if ws.delegation.is_some_and(|d| d.action == "takeover") {
-        let takeover_cb = Arc::clone(on_action);
-        let takeover_path = agent_path;
-        controls = controls.child(
-            pill_button(
-                "Takeover",
-                None,
-                ThemePalette::ACCENT_BLUE_TINT,
-                ThemePalette::ACCENT_BLUE,
-                move || {
+    if let Some(delegation) = ws.delegation
+        && matches!(delegation.action, "takeover" | "handback")
+    {
+        has_delegation_row = true;
+        let is_handback = delegation.action == "handback";
+        let label = if is_handback { "Hand Back" } else { "Takeover" };
+        let cb = Arc::clone(on_action);
+        let close_after = Arc::clone(&on_close);
+        let agent_path = ws.agent_path.clone();
+        action_rows = action_rows.child(
+            hstack()
+                .w_full()
+                .min_h(px(HIG_MIN_TAP_TARGET_PT))
+                .px(px(16.0))
+                .py(px(14.0))
+                .justify_between()
+                .cursor_pointer()
+                .on_press(move || {
                     haptic(Haptic::Impact(HapticImpact::Medium));
-                    takeover_cb(UiAction::TakeoverWorkstream {
-                        agent_path: takeover_path.clone(),
-                    });
-                },
-            )
-            .flex_1(),
+                    if is_handback {
+                        cb(UiAction::HandbackWorkstream {
+                            agent_path: agent_path.clone(),
+                        });
+                    } else {
+                        cb(UiAction::TakeoverWorkstream {
+                            agent_path: agent_path.clone(),
+                        });
+                    }
+                    close_after();
+                })
+                .child(
+                    text(label)
+                        .text_size(px(15.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemePalette::TEXT_PRIMARY),
+                )
+                .child(
+                    text("ADR-0071")
+                        .text_size(px(12.0))
+                        .font_family("Menlo")
+                        .text_color(ThemePalette::TEXT_TERTIARY),
+                ),
         );
     }
 
-    vstack()
+    let interrupt_cb = Arc::clone(on_action);
+    let close_after_interrupt = Arc::clone(&on_close);
+    let interrupt_path = ws.agent_path.clone();
+    let mut interrupt_row = hstack()
         .w_full()
-        .gap(px(14.0))
+        .min_h(px(HIG_MIN_TAP_TARGET_PT))
+        .px(px(16.0))
+        .py(px(14.0))
+        .cursor_pointer()
+        .on_press(move || {
+            haptic(Haptic::Notification(HapticNotification::Warning));
+            interrupt_cb(UiAction::InterruptWorkstream {
+                agent_path: interrupt_path.clone(),
+            });
+            close_after_interrupt();
+        })
+        .child(
+            text("Interrupt Run")
+                .text_size(px(15.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ThemePalette::STATUS_DANGER),
+        );
+    if has_delegation_row {
+        interrupt_row = interrupt_row
+            .border_t_1()
+            .border_color(ThemePalette::BORDER_HAIRLINE);
+    }
+    action_rows = action_rows.child(interrupt_row);
+
+    let body = vstack()
+        .w_full()
+        .gap(px(16.0))
         .pt(px(20.0))
-        .pb(px(16.0))
+        .pb(px(insets.bottom + 24.0))
         .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
         .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT))
         .child(sheet_header(
@@ -610,127 +759,11 @@ pub fn workstream_detail_body(
             Some(ws.agent_path.clone()),
             move || close_btn(),
         ))
-        .child(
-            hstack().child(
-                hstack()
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(PILL_RADIUS_PT))
-                    .border_curve(BorderCurve::Continuous)
-                    .bg(badge_bg)
-                    .child(
-                        text(badge_label)
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(badge_fg),
-                    ),
-            ),
-        )
-        .child(controls)
-        .child(section_card(
-            "LIVE OUTPUT",
-            vstack()
-                .w_full()
-                .p(px(12.0))
-                .bg(ThemePalette::SURFACE_CODE)
-                .rounded(px(INNER_PREVIEW_RADIUS_PT))
-                .border_curve(BorderCurve::Continuous)
-                .child(
-                    text(output_text)
-                        .text_size(px(13.0))
-                        .font_family("Menlo")
-                        .line_height(LineHeight::Multiple(1.45))
-                        .text_color(ThemePalette::TEXT_SECONDARY),
-                ),
-        ))
-}
-
-/// Native iOS Workstream Detail Sheet (`Medium`/`Large` detents, grabber) accepting a
-/// reactive body slot so live output, badge, and Takeover refresh while keeping the
-/// floating Liquid Glass steering capsule mounted and focused.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "sheet builder accepting reactive body slot, agent path, reactive guidance value, insets, and callbacks"
-)]
-pub fn workstream_detail_sheet_with_body(
-    body_slot: impl IntoElement,
-    agent_path: String,
-    guidance_value: impl IntoReactive<String>,
-    read_guidance: Arc<dyn Fn() -> String + Send + Sync>,
-    insets: SafeAreaInsets,
-    on_action: &ActionCallback,
-    on_close: Arc<dyn Fn() + Send + Sync>,
-) -> Dialog {
-    let close_cancel = Arc::clone(&on_close);
-
-    let draft_cb = Arc::clone(on_action);
-    let draft_path = agent_path.clone();
-    let send_cb = Arc::clone(on_action);
-    let send_path = agent_path;
-
-    let steering_capsule = hstack()
-        .w_full()
-        .gap(px(HIG_CONTROL_GAP_PT))
-        .p(px(6.0))
-        .pl(px(14.0))
-        .rounded(px(PILL_RADIUS_PT))
-        .border_curve(BorderCurve::Continuous)
-        .bg(ThemePalette::glass_chrome_tint())
-        .backdrop_blur(px(22.0))
-        .glass_effect(GlassEffect::Regular)
-        .border_1()
-        .border_color(ThemePalette::BORDER_HAIRLINE)
-        .child(
-            input()
-                .placeholder("Steer this workstream…")
-                .value(guidance_value)
-                .on_change(move |next: &str| {
-                    draft_cb(UiAction::UpdateGuidanceDraft {
-                        agent_path: draft_path.clone(),
-                        draft: next.to_owned(),
-                    });
-                })
-                .flex_1()
-                .min_h(px(HIG_MIN_TAP_TARGET_PT))
-                .text_color(ThemePalette::TEXT_PRIMARY),
-        )
-        .child(
-            hstack()
-                .w(px(HIG_MIN_TAP_TARGET_PT))
-                .h(px(HIG_MIN_TAP_TARGET_PT))
-                .justify_center()
-                .rounded(px(PILL_RADIUS_PT))
-                .border_curve(BorderCurve::Continuous)
-                .bg(ThemePalette::ACCENT_BLUE)
-                .cursor_pointer()
-                .on_press(move || {
-                    let guidance = read_guidance();
-                    if !guidance.trim().is_empty() {
-                        haptic(Haptic::Impact(HapticImpact::Medium));
-                        send_cb(UiAction::SteerWorkstream {
-                            agent_path: send_path.clone(),
-                            guidance,
-                        });
-                    }
-                })
-                .child(icons::symbol_svg(
-                    icons::ARROW_UP,
-                    18.0,
-                    ThemePalette::TEXT_ON_ACCENT,
-                )),
-        );
-
-    let bottom_bar = vstack()
-        .w_full()
-        .pt(px(8.0))
-        .pb(px(insets.bottom + 12.0))
-        .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
-        .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT))
-        .child(steering_capsule);
+        .child(grouped_section("ACTIONS", action_rows));
 
     modal()
         .presentation(ModalPresentation::PageSheet)
-        .detents(vec![SheetDetent::Medium, SheetDetent::Large])
+        .detents(vec![SheetDetent::Medium])
         .grabber(true)
         .close_on_swipe(true)
         .close_on_backdrop_press(true)
@@ -740,54 +773,8 @@ pub fn workstream_detail_sheet_with_body(
                 .w_full()
                 .h_full()
                 .bg(ThemePalette::BG_CANVAS)
-                .child(scroll().flex_1().w_full().child(body_slot))
-                .child(bottom_bar),
+                .child(body),
         )
-}
-
-/// Pure snapshot-based constructor for Workstream Detail Sheet (used in headless tests).
-pub fn workstream_detail_sheet(
-    ws: &WorkstreamSummary,
-    initial_guidance: String,
-    insets: SafeAreaInsets,
-    on_action: &ActionCallback,
-    on_close: Arc<dyn Fn() + Send + Sync>,
-) -> Dialog {
-    let body = workstream_detail_body(ws, insets, on_action, Arc::clone(&on_close));
-    let guidance_snapshot = initial_guidance.clone();
-    workstream_detail_sheet_with_body(
-        body,
-        ws.agent_path.clone(),
-        initial_guidance,
-        Arc::new(move || guidance_snapshot.clone()),
-        insets,
-        on_action,
-        on_close,
-    )
-}
-
-pub(crate) fn workstream_badge_style(
-    ws: &WorkstreamSummary,
-) -> (&'static str, AdaptiveColor, AdaptiveColor) {
-    if ws.pending_yield_count > 0 || ws.activity == WorkstreamActivity::Paused {
-        (
-            "Needs You",
-            ThemePalette::STATUS_AMBER_TINT,
-            ThemePalette::STATUS_AMBER,
-        )
-    } else if ws.activity == WorkstreamActivity::Running {
-        (
-            "Working",
-            ThemePalette::STATUS_LIVE_TINT,
-            ThemePalette::STATUS_LIVE,
-        )
-    } else {
-        (
-            "Idle",
-            ThemePalette::SURFACE_ELEVATED,
-            ThemePalette::TEXT_TERTIARY,
-        )
-    }
 }
 
 pub(crate) fn capitalize_label(raw: &str) -> String {

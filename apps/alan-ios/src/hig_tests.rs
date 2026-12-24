@@ -1,5 +1,5 @@
-//! Headless Apple HIG layout, adaptive Light/Dark theme, native TabBar/Sheet,
-//! and in-app OTA update tests for `apps/alan-ios`.
+//! Headless Apple HIG layout, authentic Alan Paper/Slate adaptive theme,
+//! Two-Layer navigation, morphing bottom dock, and OTA update tests for `apps/alan-ios`.
 
 #![allow(
     clippy::unwrap_used,
@@ -7,15 +7,18 @@
     reason = "test assertions and fixture setup"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
 use nsh_core::prelude::{EdgeInsets, Points};
 
-use crate::ap_model::{CaptureTarget, WorkstreamActivity, WorkstreamSummary, YieldCard};
-use crate::controller::{AlanIosController, MobileTab, UiAction};
+use crate::ap_model::{
+    DelegationControl, TapeEntry, WorkstreamActivity, WorkstreamSummary, YieldCard,
+    append_output_delta_to_tape,
+};
+use crate::controller::{AlanIosController, MobileRoute, UiAction};
 use crate::ota_update::{
     CURRENT_APP_VERSION, DEFAULT_OTA_MANIFEST_URL, OtaManifest, UpdateStatus,
     build_itms_services_url,
@@ -26,18 +29,19 @@ use crate::remote_client::{
     TransportState,
 };
 use crate::sheets::{
-    ActiveSheet, diff_evidence_sheet, host_settings_sheet, workstream_detail_sheet,
+    ActiveSheet, diff_evidence_sheet, host_settings_sheet, workstream_actions_sheet,
 };
 use crate::theme::{
-    CARD_PADDING_PT, CARD_RADIUS_PT, INNER_PREVIEW_RADIUS_PT, PILL_RADIUS_PT, TOP_CHROME_HEIGHT_PT,
-    ThemePalette, core_adaptive_tokens,
+    CARD_PADDING_PT, CARD_RADIUS_PT, DETAIL_BOTTOM_CLEARANCE_PT, HOME_BOTTOM_CLEARANCE_PT,
+    INNER_PREVIEW_RADIUS_PT, PILL_RADIUS_PT, TOP_CHROME_HEIGHT_PT, ThemePalette,
+    core_adaptive_tokens,
 };
 use crate::views::{
     ActionCallback, HIG_CONTROL_GAP_PT, HIG_HORIZONTAL_MARGIN_PT, HIG_IOS_FALLBACK_BOTTOM_INSET_PT,
-    HIG_IOS_FALLBACK_TOP_INSET_PT, HIG_MIN_TAP_TARGET_PT, HIG_TAB_BAR_HEIGHT_PT, MobileUiState,
-    SafeAreaInsets, capture_view, content_top_clearance, effective_safe_area_insets,
-    fallback_tab_bar, floating_top_chrome, group_workstreams, index_to_tab, native_tab_bar_items,
-    prioritized_yields, tab_to_index, workstreams_view, yields_view,
+    HIG_IOS_FALLBACK_TOP_INSET_PT, HIG_MIN_TAP_TARGET_PT, MobileUiState, SafeAreaInsets,
+    content_top_clearance, detail_top_chrome, detail_top_clearance, effective_safe_area_insets,
+    group_workstreams, home_list_view, home_quick_dispatch_dock, home_top_chrome,
+    prioritized_yields, workstream_detail_bottom_dock, workstream_detail_tape_view,
 };
 
 struct NoopConnector;
@@ -68,76 +72,55 @@ impl RemoteNamespaceConnector for NoopConnector {
 }
 
 #[test]
-fn hig_constants_and_concentric_radii_satisfy_apple_ios_guidelines() {
+fn hig_constants_and_radii_satisfy_apple_ios_guidelines() {
     const {
         assert!(HIG_MIN_TAP_TARGET_PT >= 44.0);
         assert!(HIG_CONTROL_GAP_PT >= 8.0);
         assert!(HIG_HORIZONTAL_MARGIN_PT >= 16.0);
-        assert!(HIG_TAB_BAR_HEIGHT_PT >= 49.0);
         assert!(HIG_IOS_FALLBACK_TOP_INSET_PT >= 59.0);
         assert!(HIG_IOS_FALLBACK_BOTTOM_INSET_PT >= 34.0);
         assert!(TOP_CHROME_HEIGHT_PT >= 44.0);
-        assert!(CARD_RADIUS_PT == 20.0);
+        assert!(CARD_RADIUS_PT == 18.0);
         assert!(CARD_PADDING_PT == 14.0);
-        assert!(INNER_PREVIEW_RADIUS_PT == 10.0);
+        assert!(INNER_PREVIEW_RADIUS_PT == 12.0);
         assert!(PILL_RADIUS_PT >= 999.0);
+        assert!(HOME_BOTTOM_CLEARANCE_PT >= 96.0);
+        assert!(DETAIL_BOTTOM_CLEARANCE_PT >= 140.0);
     }
 }
 
 #[test]
-fn adaptive_theme_tokens_are_distinct_between_light_and_dark_modes() {
+fn authentic_alan_paper_and_slate_palette_adapts_cleanly() {
     for (name, token) in core_adaptive_tokens() {
         assert_ne!(
             token.light, token.dark,
-            "adaptive token `{name}` must adapt between Light and Dark appearance"
+            "adaptive token `{name}` must adapt between Paper (Light) and Slate (Dark)"
         );
     }
-    // Primary ink must be much darker than canvas in Light mode and much lighter in Dark mode.
     const {
+        // Paper Light: dark ink (#172038) on warm paper (#FBFAF4); card (#FFFEF9) lifts above canvas.
         assert!(
-            ThemePalette::TEXT_PRIMARY.light.l < 0.25 && ThemePalette::BG_CANVAS.light.l > 0.90,
-            "light mode primary text/canvas contrast invariant"
-        );
-        assert!(
-            ThemePalette::TEXT_PRIMARY.dark.l > 0.90 && ThemePalette::BG_CANVAS.dark.l < 0.10,
-            "dark mode primary text/canvas contrast invariant"
+            ThemePalette::TEXT_PRIMARY.light.l < 0.25 && ThemePalette::BG_CANVAS.light.l > 0.94,
+            "Paper light mode text/canvas contrast invariant"
         );
         assert!(
             ThemePalette::SURFACE_CARD.light.l > ThemePalette::BG_CANVAS.light.l,
-            "light mode cards should lift above grouped canvas"
+            "Paper light mode cards lift above canvas"
+        );
+        // Slate Dark: warm off-white ink (#EDECE2) on slate (#191F2A); card (#1F2634) lifts above canvas.
+        assert!(
+            ThemePalette::TEXT_PRIMARY.dark.l > 0.85 && ThemePalette::BG_CANVAS.dark.l < 0.20,
+            "Slate dark mode text/canvas contrast invariant"
         );
         assert!(
             ThemePalette::SURFACE_CARD.dark.l > ThemePalette::BG_CANVAS.dark.l,
-            "dark mode cards should lift above OLED canvas"
+            "Slate dark mode cards lift above slate canvas"
         );
     }
 }
 
 #[test]
-fn native_tab_bar_items_reflect_three_tabs_and_live_pending_yield_badge() {
-    let empty_items = native_tab_bar_items(0);
-    assert_eq!(empty_items.len(), 3);
-    assert_eq!(empty_items[0].title.as_ref(), "Inbox");
-    assert_eq!(empty_items[0].badge, None);
-    assert_eq!(empty_items[1].title.as_ref(), "Workstreams");
-    assert_eq!(empty_items[2].title.as_ref(), "Capture");
-
-    let pending_items = native_tab_bar_items(4);
-    assert_eq!(pending_items[0].badge.as_deref(), Some("4"));
-    assert_eq!(pending_items[1].badge, None);
-    assert_eq!(pending_items[2].badge, None);
-
-    for tab in [
-        MobileTab::Yields,
-        MobileTab::Workstreams,
-        MobileTab::Capture,
-    ] {
-        assert_eq!(index_to_tab(tab_to_index(tab)), tab);
-    }
-}
-
-#[test]
-fn yields_prioritize_biometric_approvals_and_workstreams_group_needs_you_first() {
+fn yields_prioritize_biometric_approvals_and_home_groups_needs_you_active_quiet() {
     let question = YieldCard::from_files(
         "/agent/201",
         "q1",
@@ -161,32 +144,32 @@ fn yields_prioritize_biometric_approvals_and_workstreams_group_needs_you_first()
     assert_eq!(ordered[0].id, "a1");
     assert_eq!(ordered[1].id, "q1");
 
-    let ws_idle = WorkstreamSummary {
+    let ws_quiet = WorkstreamSummary {
         pid: 1,
         agent_path: "/agent/1".to_string(),
-        title: "Idle WS".to_string(),
-        is_personal: false,
+        title: "Personal".to_string(),
+        is_personal: true,
         activity: WorkstreamActivity::Idle,
         delegation: None,
         pending_yield_count: 0,
         stream_offset: 0,
         new_output_delta: String::new(),
     };
-    let ws_running = WorkstreamSummary {
+    let ws_active = WorkstreamSummary {
         pid: 2,
         agent_path: "/agent/2".to_string(),
-        title: "Working WS".to_string(),
+        title: "cadio · fillet-g1".to_string(),
         is_personal: false,
         activity: WorkstreamActivity::Running,
         delegation: None,
         pending_yield_count: 0,
         stream_offset: 0,
-        new_output_delta: "Compiling...".to_string(),
+        new_output_delta: "Running proptest...".to_string(),
     };
     let ws_needs = WorkstreamSummary {
         pid: 3,
         agent_path: "/agent/3".to_string(),
-        title: "Needs You WS".to_string(),
+        title: "alan · fix/ios-ota".to_string(),
         is_personal: false,
         activity: WorkstreamActivity::Paused,
         delegation: None,
@@ -194,14 +177,38 @@ fn yields_prioritize_biometric_approvals_and_workstreams_group_needs_you_first()
         stream_offset: 0,
         new_output_delta: String::new(),
     };
-    let items = [ws_idle, ws_running, ws_needs];
-    let (needs_you, working, idle) = group_workstreams(&items);
+    let items = [ws_quiet, ws_active, ws_needs];
+    let (needs_you, active, quiet) = group_workstreams(&items);
     assert_eq!(needs_you.len(), 1);
-    assert_eq!(needs_you[0].title, "Needs You WS");
-    assert_eq!(working.len(), 1);
-    assert_eq!(working[0].title, "Working WS");
-    assert_eq!(idle.len(), 1);
-    assert_eq!(idle[0].title, "Idle WS");
+    assert_eq!(needs_you[0].title, "alan · fix/ios-ota");
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].title, "cadio · fillet-g1");
+    assert_eq!(quiet.len(), 1);
+    assert_eq!(quiet[0].title, "Personal");
+}
+
+#[test]
+fn output_delta_groups_tool_steps_separately_from_assistant_prose() {
+    let mut tape = Vec::new();
+    append_output_delta_to_tape(
+        &mut tape,
+        "read apps/alan-ios/Cargo.lock\ncargo test --offline --locked\nFound the root cause and fixed rustls.",
+        1,
+    );
+    assert_eq!(tape.len(), 2);
+    match &tape[0] {
+        TapeEntry::Steps { label, items, .. } => {
+            assert_eq!(label, "2 steps");
+            assert_eq!(items.len(), 2);
+        }
+        other => panic!("expected TapeEntry::Steps, got {other:?}"),
+    }
+    match &tape[1] {
+        TapeEntry::Assistant { text } => {
+            assert_eq!(text, "Found the root cause and fixed rustls.");
+        }
+        other => panic!("expected TapeEntry::Assistant, got {other:?}"),
+    }
 }
 
 #[test]
@@ -213,6 +220,7 @@ fn safe_area_insets_apply_ios_fallbacks_when_zero_and_preserve_real_insets() {
     assert_eq!(ios_fallback.left, 0.0);
     assert_eq!(ios_fallback.right, 0.0);
     assert!(content_top_clearance(ios_fallback) > ios_fallback.top + TOP_CHROME_HEIGHT_PT);
+    assert!(detail_top_clearance(ios_fallback) > ios_fallback.top + TOP_CHROME_HEIGHT_PT);
 
     let desktop = effective_safe_area_insets(zero, false);
     assert_eq!(desktop, SafeAreaInsets::default());
@@ -236,11 +244,12 @@ fn safe_area_insets_apply_ios_fallbacks_when_zero_and_preserve_real_insets() {
 }
 
 #[test]
-fn views_and_sheets_construct_cleanly_with_hig_insets_and_update_states() {
+fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
     let cb: ActionCallback = Arc::new(|_| {});
     let noop: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
     let open_diff: Arc<dyn Fn(String, String) + Send + Sync> = Arc::new(|_, _| {});
     let open_ws: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|_| {});
+    let toggle_steps: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|_| {});
     let insets = SafeAreaInsets {
         top: 62.0,
         right: 0.0,
@@ -248,8 +257,8 @@ fn views_and_sheets_construct_cleanly_with_hig_insets_and_update_states() {
         left: 0.0,
     };
     let state = MobileUiState {
-        active_tab: MobileTab::Yields,
-        host_label: "Morris's Mac".to_string(),
+        route: MobileRoute::Home,
+        host_label: "officelab".to_string(),
         transport_state: TransportState::Connected {
             transport_path: "direct-quic".to_string(),
         },
@@ -261,83 +270,109 @@ fn views_and_sheets_construct_cleanly_with_hig_insets_and_update_states() {
         ..MobileUiState::default()
     };
 
-    let _chrome = floating_top_chrome(
-        &state.host_label,
-        &state.transport_state,
+    // Level 1: Home top chrome, unified grouped list, and single Quick Dispatch capsule.
+    let _home_top = home_top_chrome(
         &state.update_status,
         state.status_banner.as_deref(),
         insets,
         None,
         Arc::clone(&noop),
-        &cb,
     );
-    let _tab = fallback_tab_bar(MobileTab::Capture, 2, insets, &cb);
+    let _home_dock = home_quick_dispatch_dock("Ask Alan".to_string(), insets, None, &cb);
 
     let card = YieldCard::from_files(
         "/agent/200",
         "r1",
         "confirmation",
-        "Approve?",
-        r#"{"title":"Approve","options":["approve","reject"]}"#,
-        Some("+fn liquid_glass() {}".to_string()),
+        "Push 2 commits?",
+        r#"{"title":"Push 2 commits to origin/fix/ios-ota","options":["approve","reject"]}"#,
+        Some(
+            "@@ apps/alan-ios/src/ota_update.rs @@\n+ensure_crypto_provider();\n-old();"
+                .to_string(),
+        ),
     );
     let ws = WorkstreamSummary {
         pid: 200,
         agent_path: "/agent/200".to_string(),
-        title: "HIG Fix".to_string(),
+        title: "alan · fix/ios-ota".to_string(),
         is_personal: false,
-        activity: WorkstreamActivity::Running,
-        delegation: None,
-        pending_yield_count: 0,
+        activity: WorkstreamActivity::Paused,
+        delegation: Some(DelegationControl {
+            action: "takeover",
+            revision: 3,
+        }),
+        pending_yield_count: 1,
         stream_offset: 0,
         new_output_delta: "cargo test passed".to_string(),
     };
-    let _yields = yields_view(
+    let _home_list = home_list_view(
+        std::slice::from_ref(&ws),
         std::slice::from_ref(&card),
-        1,
-        "Morris's Mac",
-        Some("r1"),
-        &BTreeMap::new(),
+        "officelab",
         insets,
+        Arc::clone(&open_ws),
+        Arc::clone(&noop),
+    );
+    let _empty_home = home_list_view(&[], &[], "", insets, open_ws, Arc::clone(&noop));
+
+    // Level 2: Detail top chrome, continuous editorial Tape, and morphing Decision/Reply dock.
+    let _detail_top = detail_top_chrome(
+        &ws.title,
+        "officelab · /agent/200",
+        insets,
+        None,
+        Arc::clone(&noop),
+        Arc::clone(&noop),
+    );
+    let tape = vec![
+        TapeEntry::User {
+            text: "Fix Check Update panic".to_string(),
+        },
+        TapeEntry::Steps {
+            id: "s1".to_string(),
+            label: "2 steps".to_string(),
+            items: vec!["edit ota_update.rs".to_string(), "cargo test".to_string()],
+        },
+        TapeEntry::Assistant {
+            text: "Installed ring CryptoProvider at startup.".to_string(),
+        },
+    ];
+    let mut expanded = BTreeSet::new();
+    expanded.insert("s1".to_string());
+    let _tape_view =
+        workstream_detail_tape_view(&ws, Some(&card), &tape, &expanded, insets, toggle_steps);
+    let _decision_dock = workstream_detail_bottom_dock(
+        &ws,
+        Some(&card),
+        String::new(),
+        String::new(),
+        Arc::new(String::new),
+        insets,
+        None,
         Arc::clone(&open_diff),
-        Arc::clone(&noop),
         &cb,
     );
-    let _empty_yields = yields_view(
-        &[],
-        1,
-        "Morris's Mac",
+    let _reply_dock = workstream_detail_bottom_dock(
+        &ws,
         None,
-        &BTreeMap::new(),
+        String::new(),
+        "Looks good".to_string(),
+        Arc::new(|| "Looks good".to_string()),
         insets,
+        None,
         open_diff,
-        Arc::clone(&noop),
-        &cb,
-    );
-    let _workstreams = workstreams_view(std::slice::from_ref(&ws), insets, open_ws);
-    let target = CaptureTarget {
-        agent_path: "/agent/100".to_string(),
-        label: "Personal".to_string(),
-        is_personal: true,
-    };
-    let _capture = capture_view(
-        &[target],
-        Some("/agent/100"),
-        "Ship HIG".to_string(),
-        insets,
-        None,
         &cb,
     );
 
-    // Native iOS detent sheets construct cleanly and ActiveSheet state transitions are well-typed.
+    // Sheets: Settings & Hosts, Diff Evidence, and Workstream Actions.
     let _host_sheet = host_settings_sheet(&state, insets, &cb, Arc::clone(&noop));
     let _diff_sheet = diff_evidence_sheet(&card, insets, &cb, Arc::clone(&noop));
-    let _ws_sheet = workstream_detail_sheet(&ws, "Focus on tests".to_string(), insets, &cb, noop);
+    let _actions_sheet = workstream_actions_sheet(&ws, insets, &cb, noop);
 
     assert_eq!(ActiveSheet::default(), ActiveSheet::None);
     assert_ne!(
         ActiveSheet::HostSettings,
-        ActiveSheet::WorkstreamDetail {
+        ActiveSheet::WorkstreamActions {
             agent_path: "/agent/200".to_string(),
         }
     );
@@ -399,10 +434,11 @@ async fn ota_update_controller_detects_newer_version_and_opens_itms_services_url
             .contains("9.9.9")
     );
 
-    // DisconnectHost clears paired state cleanly.
+    // DisconnectHost clears paired state cleanly and returns to Home.
     let disconnected = controller.handle_action(UiAction::DisconnectHost).await;
     assert!(disconnected.host_label.is_empty());
     assert_eq!(disconnected.transport_state, TransportState::Disconnected);
+    assert_eq!(disconnected.route, MobileRoute::Home);
 
     // begin_update_check publishes Checking immediately and deduplicates repeated taps.
     let first_url = controller.begin_update_check();
@@ -418,17 +454,17 @@ async fn ota_update_controller_detects_newer_version_and_opens_itms_services_url
         None,
     )
     .with_ota_manifest_url(DEFAULT_OTA_MANIFEST_URL)
-    .with_installed_version("0.2.0");
-    let manifest_020 = OtaManifest {
+    .with_installed_version("0.2.1");
+    let manifest_021 = OtaManifest {
         bundle_identifier: crate::APP_ID.to_string(),
-        bundle_version: "0.2.0".to_string(),
+        bundle_version: "0.2.1".to_string(),
         title: "Alan".to_string(),
         ipa_url: "https://officelab.stonecat-goldeye.ts.net/alan-ios/alan-ios.ipa".to_string(),
     };
     assert_eq!(
-        packaged.apply_ota_manifest(&manifest_020).unwrap(),
+        packaged.apply_ota_manifest(&manifest_021).unwrap(),
         UpdateStatus::UpToDate {
-            current_version: "0.2.0".to_string(),
+            current_version: "0.2.1".to_string(),
         }
     );
 }

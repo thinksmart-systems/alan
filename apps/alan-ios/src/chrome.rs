@@ -1,19 +1,19 @@
-//! Floating Liquid Glass top chrome and native iOS 26 `TabBar` helpers for `apps/alan-ios`.
+//! Floating iOS 26 Liquid Glass top chrome for the Two-Layer Apple HIG shell
+//! (`Home` Large Title + circular Settings button, and `Workstream Detail` Back pill +
+//! title/subtitle + `···` Actions button).
 
 use std::sync::Arc;
 
 use nsh_core::GlassEffect;
-use nsh_core::mobile::{TabBarItem, TabIcon};
 use nsh_core::prelude::*;
 
-use crate::controller::{MobileTab, UiAction};
 use crate::ota_update::UpdateStatus;
 use crate::remote_client::TransportState;
 use crate::theme::{
-    HIG_CONTROL_GAP_PT, HIG_HORIZONTAL_MARGIN_PT, HIG_MIN_TAP_TARGET_PT, HIG_TAB_BAR_HEIGHT_PT,
-    PILL_RADIUS_PT, TOP_CHROME_HEIGHT_PT, ThemePalette, icons,
+    HIG_CONTROL_GAP_PT, HIG_HORIZONTAL_MARGIN_PT, HIG_MIN_TAP_TARGET_PT, PILL_RADIUS_PT,
+    TOP_CHROME_HEIGHT_PT, ThemePalette, icons,
 };
-use crate::views::{ActionCallback, SafeAreaInsets};
+use crate::views::SafeAreaInsets;
 
 fn hstack() -> View {
     view().flex().flex_row().items_center()
@@ -34,113 +34,32 @@ pub fn status_dot_color(state: &TransportState) -> AdaptiveColor {
     }
 }
 
-/// Build the 3 native iOS 26 Liquid Glass `TabBar` items with SF Symbols and live Yield badge.
-pub fn native_tab_bar_items(pending_yield_count: usize) -> Vec<TabBarItem> {
-    let mut inbox = TabBarItem::new("Inbox")
-        .icon(TabIcon::symbol("tray.and.arrow.down"))
-        .selected_icon(TabIcon::symbol("tray.and.arrow.down.fill"));
-    if pending_yield_count > 0 {
-        inbox = inbox.badge(pending_yield_count.to_string());
-    }
-    let workstreams = TabBarItem::new("Workstreams")
-        .icon(TabIcon::symbol("cpu"))
-        .selected_icon(TabIcon::symbol("cpu.fill"));
-    let capture = TabBarItem::new("Capture")
-        .icon(TabIcon::symbol("mic.circle"))
-        .selected_icon(TabIcon::symbol("mic.circle.fill"));
-    vec![inbox, workstreams, capture]
-}
-
-/// Map a [`MobileTab`] to its 0-based `UITabBar` index.
-pub fn tab_to_index(tab: MobileTab) -> u32 {
-    match tab {
-        MobileTab::Yields => 0,
-        MobileTab::Workstreams => 1,
-        MobileTab::Capture => 2,
-    }
-}
-
-/// Map a 0-based `UITabBar` index back to [`MobileTab`].
-pub fn index_to_tab(index: u32) -> MobileTab {
-    match index {
-        1 => MobileTab::Workstreams,
-        2 => MobileTab::Capture,
-        _ => MobileTab::Yields,
-    }
-}
-
-/// Top padding inside scrollable screens so content begins cleanly below the floating chrome
-/// while scrolling edge-to-edge behind it.
+/// Top padding inside the Home scrollable list so content begins cleanly below
+/// the Large Title header while scrolling edge-to-edge behind it.
 pub fn content_top_clearance(insets: SafeAreaInsets) -> f32 {
     insets.top + TOP_CHROME_HEIGHT_PT + 20.0
 }
 
-/// Compact floating ~44pt Liquid Glass top chrome replacing the 3-row debug header.
-///
-/// - Left interactive glass pill: status dot + host name -> opens **Host & Settings Sheet**.
-/// - Right 44×44pt circular interactive glass button: Refresh icon + amber badge dot when OTA available.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "pure chrome projection taking host/transport/update slices, insets, scroll ref, and callbacks"
-)]
-pub fn floating_top_chrome(
-    host_label: &str,
-    transport_state: &TransportState,
+/// Top padding inside the Workstream Detail Tape so content begins cleanly below
+/// the floating `< Alan · Title · ···` navigation bar.
+pub fn detail_top_clearance(insets: SafeAreaInsets) -> f32 {
+    insets.top + TOP_CHROME_HEIGHT_PT + 16.0
+}
+
+/// Level 1 Home top navigation bar:
+/// - Left: Large Title `Alan` (32pt Bold).
+/// - Right: ONE circular Liquid Glass Settings button (`gearshape`, with subtle amber dot
+///   when an OTA update is available) opening the Settings & Hosts Sheet.
+pub fn home_top_chrome(
     update_status: &UpdateStatus,
     status_banner: Option<&str>,
     insets: SafeAreaInsets,
     scroll_ref: Option<ElementRef>,
-    on_open_host_sheet: Arc<dyn Fn() + Send + Sync>,
-    on_action: &ActionCallback,
+    on_open_settings: Arc<dyn Fn() + Send + Sync>,
 ) -> View {
-    let dot_color = status_dot_color(transport_state);
-    let host_title = if host_label.is_empty() {
-        "Pair Mac".to_string()
-    } else {
-        host_label.to_string()
-    };
     let has_ota_update = matches!(update_status, UpdateStatus::Available { .. });
-    let refresh_cb = Arc::clone(on_action);
 
-    let host_pill = hstack()
-        .min_w(px(HIG_MIN_TAP_TARGET_PT))
-        .min_h(px(TOP_CHROME_HEIGHT_PT))
-        .px(px(14.0))
-        .gap(px(8.0))
-        .rounded(px(PILL_RADIUS_PT))
-        .border_curve(BorderCurve::Continuous)
-        .bg(ThemePalette::glass_chrome_tint())
-        .backdrop_blur(px(20.0))
-        .glass_effect(GlassEffect::Regular.interactive())
-        .border_1()
-        .border_color(ThemePalette::BORDER_HAIRLINE)
-        .cursor_pointer()
-        .on_press(move || {
-            haptic(Haptic::Selection);
-            on_open_host_sheet();
-        })
-        .child(
-            view()
-                .w(px(8.0))
-                .h(px(8.0))
-                .rounded(px(PILL_RADIUS_PT))
-                .bg(dot_color),
-        )
-        .child(
-            text(host_title)
-                .text_size(px(15.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .letter_spacing(px(-0.2))
-                .text_color(ThemePalette::TEXT_PRIMARY)
-                .truncate(),
-        )
-        .child(icons::symbol_svg(
-            icons::CHEVRON_RIGHT,
-            13.0,
-            ThemePalette::TEXT_TERTIARY,
-        ));
-
-    let mut refresh_btn = hstack()
+    let mut settings_btn = hstack()
         .relative()
         .w(px(HIG_MIN_TAP_TARGET_PT))
         .h(px(HIG_MIN_TAP_TARGET_PT))
@@ -148,29 +67,29 @@ pub fn floating_top_chrome(
         .rounded(px(PILL_RADIUS_PT))
         .border_curve(BorderCurve::Continuous)
         .bg(ThemePalette::glass_chrome_tint())
-        .backdrop_blur(px(20.0))
+        .backdrop_blur(px(24.0))
         .glass_effect(GlassEffect::Regular.interactive())
         .border_1()
         .border_color(ThemePalette::BORDER_HAIRLINE)
         .cursor_pointer()
         .on_press(move || {
-            haptic(Haptic::Impact(HapticImpact::Light));
-            refresh_cb(UiAction::Refresh);
+            haptic(Haptic::Selection);
+            on_open_settings();
         })
         .child(icons::symbol_svg(
-            icons::REFRESH,
-            18.0,
+            icons::GEAR,
+            19.0,
             ThemePalette::TEXT_PRIMARY,
         ));
 
     if has_ota_update {
-        refresh_btn = refresh_btn.child(
+        settings_btn = settings_btn.child(
             view()
                 .absolute()
-                .top(px(6.0))
-                .right(px(6.0))
-                .w(px(8.0))
-                .h(px(8.0))
+                .top(px(8.0))
+                .right(px(8.0))
+                .w(px(7.0))
+                .h(px(7.0))
                 .rounded(px(PILL_RADIUS_PT))
                 .bg(ThemePalette::STATUS_AMBER),
         );
@@ -181,8 +100,14 @@ pub fn floating_top_chrome(
         .justify_between()
         .gap(px(HIG_CONTROL_GAP_PT))
         .pointer_events(PointerEvents::BoxNone)
-        .child(host_pill)
-        .child(refresh_btn);
+        .child(
+            text("Alan")
+                .text_size(px(32.0))
+                .font_weight(FontWeight::BOLD)
+                .letter_spacing(px(-0.9))
+                .text_color(ThemePalette::TEXT_PRIMARY),
+        )
+        .child(settings_btn);
 
     if let Some(scroll_handle) = scroll_ref {
         row = row.scroll_edge_element(Some(scroll_handle), ScrollEdge::Top);
@@ -194,7 +119,7 @@ pub fn floating_top_chrome(
         .left(px(0.0))
         .right(px(0.0))
         .pt(px(insets.top + 8.0))
-        .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
+        .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT + 4.0))
         .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT))
         .gap(px(6.0))
         .pointer_events(PointerEvents::BoxNone)
@@ -207,7 +132,7 @@ pub fn floating_top_chrome(
             hstack()
                 .pointer_events(PointerEvents::None)
                 .px(px(12.0))
-                .py(px(6.0))
+                .py(px(5.0))
                 .rounded(px(PILL_RADIUS_PT))
                 .border_curve(BorderCurve::Continuous)
                 .bg(ThemePalette::SURFACE_CARD)
@@ -226,76 +151,113 @@ pub fn floating_top_chrome(
     chrome
 }
 
-/// Fallback floating Liquid Glass tab bar rendered on non-iOS hosts (macOS preview / headless tests)
-/// where native `UITabBar` is unavailable.
-pub fn fallback_tab_bar(
-    active: MobileTab,
-    pending_yield_count: usize,
+/// Level 2 Workstream Detail push navigation bar:
+/// - Left: `< Alan` Liquid Glass back pill.
+/// - Center: Workstream title + mono `host · /agent/<pid>` subtitle.
+/// - Right: `···` circular Liquid Glass button opening the Actions sheet (`Takeover` / `Hand Back`, `Interrupt`).
+pub fn detail_top_chrome(
+    title: &str,
+    subtitle: &str,
     insets: SafeAreaInsets,
-    on_action: &ActionCallback,
+    scroll_ref: Option<ElementRef>,
+    on_back: Arc<dyn Fn() + Send + Sync>,
+    on_open_actions: Arc<dyn Fn() + Send + Sync>,
 ) -> View {
-    let inbox_label = if pending_yield_count > 0 {
-        format!("Inbox ({pending_yield_count})")
-    } else {
-        "Inbox".to_string()
-    };
-    let tabs = [
-        (MobileTab::Yields, inbox_label),
-        (MobileTab::Workstreams, "Workstreams".to_string()),
-        (MobileTab::Capture, "Capture".to_string()),
-    ];
-    let mut pill = hstack()
-        .w_full()
-        .gap(px(HIG_CONTROL_GAP_PT))
-        .p(px(6.0))
+    let back_pill = hstack()
+        .min_w(px(HIG_MIN_TAP_TARGET_PT))
+        .min_h(px(HIG_MIN_TAP_TARGET_PT))
+        .pl(px(10.0))
+        .pr(px(14.0))
+        .gap(px(4.0))
         .rounded(px(PILL_RADIUS_PT))
         .border_curve(BorderCurve::Continuous)
         .bg(ThemePalette::glass_chrome_tint())
         .backdrop_blur(px(24.0))
-        .glass_effect(GlassEffect::Regular)
+        .glass_effect(GlassEffect::Regular.interactive())
         .border_1()
-        .border_color(ThemePalette::BORDER_HAIRLINE);
+        .border_color(ThemePalette::BORDER_HAIRLINE)
+        .cursor_pointer()
+        .on_press(move || {
+            haptic(Haptic::Selection);
+            on_back();
+        })
+        .child(icons::symbol_svg(
+            icons::CHEVRON_LEFT,
+            17.0,
+            ThemePalette::TEXT_PRIMARY,
+        ))
+        .child(
+            text("Alan")
+                .text_size(px(15.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ThemePalette::TEXT_PRIMARY),
+        );
 
-    for (tab, label) in tabs {
-        let is_active = tab == active;
-        let cb = Arc::clone(on_action);
-        let mut item = hstack()
-            .flex_1()
-            .min_w(px(HIG_MIN_TAP_TARGET_PT))
-            .min_h(px(HIG_TAB_BAR_HEIGHT_PT))
-            .justify_center()
-            .rounded(px(PILL_RADIUS_PT))
-            .border_curve(BorderCurve::Continuous)
-            .cursor_pointer()
-            .on_press(move || {
-                haptic(Haptic::Selection);
-                cb(UiAction::SelectTab(tab));
-            })
-            .child(
-                text(label)
-                    .text_size(px(14.0))
-                    .font_weight(if is_active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(if is_active {
-                        ThemePalette::ACCENT_BLUE
-                    } else {
-                        ThemePalette::TEXT_SECONDARY
-                    }),
-            );
-        if is_active {
-            item = item.bg(ThemePalette::ACCENT_BLUE_TINT);
-        }
-        pill = pill.child(item);
+    let center_title = vstack()
+        .flex_1()
+        .min_w(px(0.0))
+        .items_center()
+        .gap(px(1.0))
+        .px(px(6.0))
+        .child(
+            text(title.to_string())
+                .text_size(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .letter_spacing(px(-0.25))
+                .text_color(ThemePalette::TEXT_PRIMARY)
+                .truncate(),
+        )
+        .child(
+            text(subtitle.to_string())
+                .text_size(px(11.0))
+                .font_family("Menlo")
+                .text_color(ThemePalette::TEXT_SECONDARY)
+                .truncate(),
+        );
+
+    let actions_btn = hstack()
+        .w(px(HIG_MIN_TAP_TARGET_PT))
+        .h(px(HIG_MIN_TAP_TARGET_PT))
+        .justify_center()
+        .rounded(px(PILL_RADIUS_PT))
+        .border_curve(BorderCurve::Continuous)
+        .bg(ThemePalette::glass_chrome_tint())
+        .backdrop_blur(px(24.0))
+        .glass_effect(GlassEffect::Regular.interactive())
+        .border_1()
+        .border_color(ThemePalette::BORDER_HAIRLINE)
+        .cursor_pointer()
+        .on_press(move || {
+            haptic(Haptic::Selection);
+            on_open_actions();
+        })
+        .child(icons::symbol_svg(
+            icons::ELLIPSIS,
+            18.0,
+            ThemePalette::TEXT_PRIMARY,
+        ));
+
+    let mut row = hstack()
+        .w_full()
+        .justify_between()
+        .gap(px(HIG_CONTROL_GAP_PT))
+        .pointer_events(PointerEvents::BoxNone)
+        .child(back_pill)
+        .child(center_title)
+        .child(actions_btn);
+
+    if let Some(scroll_handle) = scroll_ref {
+        row = row.scroll_edge_element(Some(scroll_handle), ScrollEdge::Top);
     }
 
     vstack()
-        .w_full()
-        .pt(px(6.0))
-        .pb(px(insets.bottom + 8.0))
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .right(px(0.0))
+        .pt(px(insets.top + 8.0))
         .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
         .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT))
-        .child(pill)
+        .pointer_events(PointerEvents::BoxNone)
+        .child(row)
 }

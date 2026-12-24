@@ -12,7 +12,10 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
-use crate::ap_model::{CaptureTarget, MobileApClient, MobileSnapshot, YieldCard};
+use crate::ap_model::{
+    CaptureTarget, MobileApClient, MobileSnapshot, TapeEntry, YieldCard,
+    append_output_delta_to_tape,
+};
 use crate::ota_update::{
     OtaManifest, UpdateStatus, build_itms_services_url, configured_manifest_url, fetch_manifest,
     installed_app_version, is_newer_version,
@@ -29,7 +32,8 @@ use crate::remote_client::{
 /// Interactive action emitted by the thin NSH view layer or native iOS callbacks and executed by [`AlanIosController`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiAction {
-    SelectTab(MobileTab),
+    NavigateHome,
+    OpenWorkstream(String),
     UpdatePairingTokenDraft(String),
     PairWithToken(String),
     PairViaQr,
@@ -59,6 +63,9 @@ pub enum UiAction {
     TakeoverWorkstream {
         agent_path: String,
     },
+    HandbackWorkstream {
+        agent_path: String,
+    },
     SelectCaptureTarget(String),
     UpdateCaptureDraft(String),
     CaptureVoice,
@@ -70,13 +77,14 @@ pub enum UiAction {
     InstallUpdate,
 }
 
-/// Active top-level mobile HITE tab.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum MobileTab {
+/// Two-layer Apple HIG navigation route: Master Home list -> Workstream Detail push.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MobileRoute {
     #[default]
-    Yields,
-    Workstreams,
-    Capture,
+    Home,
+    WorkstreamDetail {
+        agent_path: String,
+    },
 }
 
 /// Outcome of attempting to resolve a pending Yield card.
@@ -99,8 +107,10 @@ pub struct AlanIosController {
     attachment: Option<RemoteAttachment>,
     session: LeaseSessionState,
     snapshot: MobileSnapshot,
-    active_tab: MobileTab,
+    route: MobileRoute,
     focused_yield_id: Option<String>,
+    tape_by_agent: BTreeMap<String, Vec<TapeEntry>>,
+    tape_seq: usize,
     pairing_token_draft: String,
     yield_drafts: BTreeMap<(String, String), String>,
     guidance_drafts: BTreeMap<String, String>,
@@ -130,8 +140,10 @@ impl AlanIosController {
             attachment: None,
             session: LeaseSessionState::default(),
             snapshot: MobileSnapshot::default(),
-            active_tab: MobileTab::Yields,
+            route: MobileRoute::Home,
             focused_yield_id: None,
+            tape_by_agent: BTreeMap::new(),
+            tape_seq: 0,
             pairing_token_draft: String::new(),
             yield_drafts: BTreeMap::new(),
             guidance_drafts: BTreeMap::new(),
@@ -190,12 +202,12 @@ impl AlanIosController {
         &self.snapshot
     }
 
-    pub fn active_tab(&self) -> MobileTab {
-        self.active_tab
+    pub fn route(&self) -> &MobileRoute {
+        &self.route
     }
 
-    pub fn set_active_tab(&mut self, tab: MobileTab) {
-        self.active_tab = tab;
+    pub fn set_route(&mut self, route: MobileRoute) {
+        self.route = route;
     }
 
     pub fn focused_yield_id(&self) -> Option<&str> {
@@ -356,8 +368,17 @@ impl AlanIosController {
         if self.selected_capture_agent.is_none() {
             self.selected_capture_agent = snap
                 .capture_targets
-                .first()
+                .iter()
+                .find(|target| target.is_personal)
+                .or_else(|| snap.capture_targets.first())
                 .map(|target| target.agent_path.clone());
+        }
+        for ws in &snap.workstreams {
+            if !ws.new_output_delta.trim().is_empty() {
+                self.tape_seq += 1;
+                let entry = self.tape_by_agent.entry(ws.agent_path.clone()).or_default();
+                append_output_delta_to_tape(entry, &ws.new_output_delta, self.tape_seq);
+            }
         }
         self.snapshot = snap;
         Ok(())
@@ -412,8 +433,14 @@ impl AlanIosController {
         } else {
             self.refresh().await?;
         }
-        self.active_tab = MobileTab::Yields;
         self.focused_yield_id = Some(link.request_id.clone());
+        if let Some(card) = self.focused_yield() {
+            self.route = MobileRoute::WorkstreamDetail {
+                agent_path: card.agent_path.clone(),
+            };
+        } else {
+            self.route = MobileRoute::Home;
+        }
         self.last_status = Some(format!("Opened Yield {}", link.request_id));
         Ok(link)
     }
@@ -482,6 +509,15 @@ impl AlanIosController {
         client
             .respond_yield(&card.agent_path, &card.id, &payload)
             .await?;
+        self.tape_seq += 1;
+        self.tape_by_agent
+            .entry(card.agent_path.clone())
+            .or_default()
+            .push(TapeEntry::Steps {
+                id: format!("yield-{}-{}", self.tape_seq, card.id),
+                label: format!("Decision committed · {answer}"),
+                items: vec![format!("requests/{}/response -> {answer}", card.id)],
+            });
         self.last_status = Some(format!("Submitted '{}' for {}", answer, card.id));
         Ok(YieldCommitOutcome::Committed {
             request_id: card.id,
@@ -497,6 +533,12 @@ impl AlanIosController {
     ) -> Result<String> {
         let client = self.ap_client()?;
         let sub_id = client.send_guidance(agent_path, guidance).await?;
+        self.tape_by_agent
+            .entry(agent_path.to_string())
+            .or_default()
+            .push(TapeEntry::User {
+                text: guidance.trim().to_string(),
+            });
         self.last_status = Some(format!("Sent guidance to {agent_path}"));
         Ok(sub_id)
     }
@@ -505,6 +547,15 @@ impl AlanIosController {
     pub async fn interrupt_workstream(&mut self, agent_path: &str) -> Result<()> {
         let client = self.ap_client()?;
         client.interrupt_workstream(agent_path).await?;
+        self.tape_seq += 1;
+        self.tape_by_agent
+            .entry(agent_path.to_string())
+            .or_default()
+            .push(TapeEntry::Steps {
+                id: format!("interrupt-{}", self.tape_seq),
+                label: "Run interrupted".to_string(),
+                items: vec![format!("{agent_path}/machine/ctl -> interrupt")],
+            });
         self.last_status = Some(format!("Interrupted {agent_path}"));
         Ok(())
     }
@@ -528,11 +579,58 @@ impl AlanIosController {
         client
             .takeover_workstream(agent_path, delegation.revision)
             .await?;
+        self.tape_seq += 1;
+        self.tape_by_agent
+            .entry(agent_path.to_string())
+            .or_default()
+            .push(TapeEntry::Steps {
+                id: format!("takeover-{}", self.tape_seq),
+                label: "Human takeover active".to_string(),
+                items: vec![format!(
+                    "{agent_path}/machine/ctl -> takeover {}",
+                    delegation.revision
+                )],
+            });
         self.last_status = Some(format!("Took over {agent_path}"));
         Ok(())
     }
 
-    /// Capture voice dictation via `platform_ios` into the Quick Capture composer draft.
+    /// Hand back a human-held Workstream under ADR-0071 using its current revision.
+    pub async fn handback_workstream(&mut self, agent_path: &str) -> Result<()> {
+        let ws = self
+            .snapshot
+            .workstreams
+            .iter()
+            .find(|w| w.agent_path == agent_path)
+            .ok_or_else(|| anyhow!("Workstream `{agent_path}` not found"))?;
+        let delegation = ws
+            .delegation
+            .ok_or_else(|| anyhow!("Workstream `{agent_path}` has no active delegation"))?;
+        ensure!(
+            delegation.action == "handback",
+            "Workstream `{agent_path}` is not currently held for handback"
+        );
+        let client = self.ap_client()?;
+        client
+            .handback_workstream(agent_path, delegation.revision)
+            .await?;
+        self.tape_seq += 1;
+        self.tape_by_agent
+            .entry(agent_path.to_string())
+            .or_default()
+            .push(TapeEntry::Steps {
+                id: format!("handback-{}", self.tape_seq),
+                label: "Handed back to delegate".to_string(),
+                items: vec![format!(
+                    "{agent_path}/machine/ctl -> handback {}",
+                    delegation.revision
+                )],
+            });
+        self.last_status = Some(format!("Handed back {agent_path}"));
+        Ok(())
+    }
+
+    /// Capture voice dictation via `platform_ios` into the Quick Dispatch composer draft.
     pub fn dictate_quick_capture(&mut self) -> Result<Option<String>> {
         let transcript = self.platform.capture_voice_transcript()?;
         if let Some(ref text) = transcript {
@@ -542,7 +640,6 @@ impl AlanIosController {
                 self.capture_draft.push(' ');
                 self.capture_draft.push_str(text);
             }
-            self.active_tab = MobileTab::Capture;
         }
         Ok(transcript)
     }
@@ -567,7 +664,16 @@ impl AlanIosController {
         };
         let client = self.ap_client()?;
         let sub_id = client.dispatch_quick_capture(&target, text).await?;
+        self.tape_by_agent
+            .entry(target.agent_path.clone())
+            .or_default()
+            .push(TapeEntry::User {
+                text: text.trim().to_string(),
+            });
         self.capture_draft.clear();
+        self.route = MobileRoute::WorkstreamDetail {
+            agent_path: target.agent_path.clone(),
+        };
         self.last_status = Some(format!("Dispatched to {}", target.label));
         Ok(sub_id)
     }
@@ -648,7 +754,7 @@ impl AlanIosController {
     /// rendered by the thin NSH root component.
     pub fn ui_state(&self) -> crate::views::MobileUiState {
         crate::views::MobileUiState {
-            active_tab: self.active_tab,
+            route: self.route.clone(),
             host_label: self
                 .paired_host
                 .as_ref()
@@ -657,6 +763,7 @@ impl AlanIosController {
             transport_state: self.session.transport_state.clone(),
             focused_yield_id: self.focused_yield_id.clone(),
             snapshot: self.snapshot.clone(),
+            tape_by_agent: self.tape_by_agent.clone(),
             pairing_token_draft: self.pairing_token_draft.clone(),
             yield_drafts: self.yield_drafts.clone(),
             guidance_drafts: self.guidance_drafts.clone(),
@@ -664,7 +771,9 @@ impl AlanIosController {
             selected_capture_agent: self.selected_capture_agent.clone().or_else(|| {
                 self.snapshot
                     .capture_targets
-                    .first()
+                    .iter()
+                    .find(|t| t.is_personal)
+                    .or_else(|| self.snapshot.capture_targets.first())
                     .map(|t| t.agent_path.clone())
             }),
             status_banner: self.last_status.clone(),
@@ -676,8 +785,12 @@ impl AlanIosController {
     /// Execute one UI action from the NSH view layer or native iOS callback and return the updated [`crate::views::MobileUiState`].
     pub async fn handle_action(&mut self, action: UiAction) -> crate::views::MobileUiState {
         let result: Result<()> = match action {
-            UiAction::SelectTab(tab) => {
-                self.set_active_tab(tab);
+            UiAction::NavigateHome => {
+                self.route = MobileRoute::Home;
+                Ok(())
+            }
+            UiAction::OpenWorkstream(agent_path) => {
+                self.route = MobileRoute::WorkstreamDetail { agent_path };
                 Ok(())
             }
             UiAction::UpdatePairingTokenDraft(draft) => {
@@ -697,7 +810,9 @@ impl AlanIosController {
                 self.paired_host = None;
                 self.session = LeaseSessionState::default();
                 self.snapshot = MobileSnapshot::default();
+                self.route = MobileRoute::Home;
                 self.focused_yield_id = None;
+                self.tape_by_agent.clear();
                 self.pairing_token_draft.clear();
                 if let Some(path) = &self.paired_host_path {
                     let _ = std::fs::remove_file(path);
@@ -779,6 +894,13 @@ impl AlanIosController {
                 }
                 res
             }
+            UiAction::HandbackWorkstream { agent_path } => {
+                let res = self.handback_workstream(&agent_path).await;
+                if res.is_ok() {
+                    let _ = self.refresh().await;
+                }
+                res
+            }
             UiAction::SelectCaptureTarget(agent_path) => {
                 self.set_selected_capture_agent(Some(agent_path));
                 Ok(())
@@ -795,7 +917,9 @@ impl AlanIosController {
                     .or_else(|| {
                         self.snapshot
                             .capture_targets
-                            .first()
+                            .iter()
+                            .find(|t| t.is_personal)
+                            .or_else(|| self.snapshot.capture_targets.first())
                             .map(|t| t.agent_path.clone())
                     })
                     .unwrap_or_else(|| "/agent/root".to_string());

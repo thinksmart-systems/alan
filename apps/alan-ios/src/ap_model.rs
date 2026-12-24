@@ -338,6 +338,80 @@ pub struct CaptureTarget {
     pub is_personal: bool,
 }
 
+/// One editorial Tape entry rendered on a Workstream's Detail view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TapeEntry {
+    /// Right-aligned user bubble (Quick Dispatch or Detail reply).
+    User { text: String },
+    /// Single collapsible quiet mono tool/command step summary line.
+    Steps {
+        id: String,
+        label: String,
+        items: Vec<String>,
+    },
+    /// Crisp editorial assistant prose directly on the canvas (no box).
+    Assistant { text: String },
+}
+
+/// Parse an incremental `io/output` text chunk into editorial [`TapeEntry`] items,
+/// grouping tool/command trace lines into a single collapsible [`TapeEntry::Steps`]
+/// and keeping natural-language prose as [`TapeEntry::Assistant`].
+pub fn append_output_delta_to_tape(tape: &mut Vec<TapeEntry>, delta: &str, seq_hint: usize) {
+    let mut step_lines: Vec<String> = Vec::new();
+    let mut prose_lines: Vec<String> = Vec::new();
+
+    for raw_line in delta.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_tool_trace_line(trimmed) {
+            step_lines.push(trimmed.to_string());
+        } else {
+            prose_lines.push(trimmed.to_string());
+        }
+    }
+
+    if !step_lines.is_empty() {
+        let count = step_lines.len();
+        let noun = if count == 1 { "step" } else { "steps" };
+        let label = format!("{count} {noun}");
+        match tape.last_mut() {
+            Some(TapeEntry::Steps {
+                label: existing_label,
+                items,
+                ..
+            }) => {
+                items.extend(step_lines);
+                let total = items.len();
+                let total_noun = if total == 1 { "step" } else { "steps" };
+                *existing_label = format!("{total} {total_noun}");
+            }
+            _ => {
+                tape.push(TapeEntry::Steps {
+                    id: format!("steps-{seq_hint}-{}", tape.len()),
+                    label,
+                    items: step_lines,
+                });
+            }
+        }
+    }
+
+    if !prose_lines.is_empty() {
+        let joined = prose_lines.join("\n");
+        tape.push(TapeEntry::Assistant { text: joined });
+    }
+}
+
+fn is_tool_trace_line(line: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "$ ", "> ", "[tool]", "tool:", "read ", "edit ", "write ", "cargo ", "git ", "rg ",
+        "running ", "• ",
+    ];
+    let lower = line.to_ascii_lowercase();
+    PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
+}
+
 /// Complete disposable read-only snapshot projected from the remote `aP` namespace.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MobileSnapshot {
@@ -483,6 +557,16 @@ impl MobileApClient {
     pub async fn takeover_workstream(&self, agent_path: &str, revision: u64) -> Result<()> {
         let path = format!("{agent_path}/machine/ctl");
         let cmd = format!("takeover {revision}");
+        self.shell
+            .write(&path, cmd.as_bytes())
+            .await
+            .map_err(|code| anyhow!("write {path}: {code:?}"))
+    }
+
+    /// Exercise ADR-0071 Hand Back on a held Workstream.
+    pub async fn handback_workstream(&self, agent_path: &str, revision: u64) -> Result<()> {
+        let path = format!("{agent_path}/machine/ctl");
+        let cmd = format!("handback {revision}");
         self.shell
             .write(&path, cmd.as_bytes())
             .await
