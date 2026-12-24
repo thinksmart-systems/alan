@@ -52,6 +52,7 @@ const RESERVED_MOUNT_NAMESPACE_ROOTS: &[&str] = &[
     "package",
     "route",
     "service-manager",
+    "term",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

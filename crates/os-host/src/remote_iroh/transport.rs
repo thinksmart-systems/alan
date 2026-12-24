@@ -280,6 +280,11 @@ impl IrohRemoteServer {
             task.abort();
             let _ = task.await;
         }
+        self.service
+            .revoke_remote_companions(
+                alan_service_manager::CompanionRevocationReason::TransportDisconnected,
+            )
+            .await;
         self.active.close_all(b"remote reachability disabled");
         self.endpoint.close().await;
         let accept_task = {
@@ -565,6 +570,18 @@ async fn handle_ap_stream(
         )
         .await;
     }
+    if let Some(args) = header.strip_prefix("companion ") {
+        return super::companion_term::handle_companion_term_stream(
+            service, provenance, args, reader, send,
+        )
+        .await;
+    }
+    if let Some(args) = header.strip_prefix("companion-refresh ") {
+        return super::companion_term::handle_companion_refresh_stream(
+            service, provenance, args, send,
+        )
+        .await;
+    }
     let _ = send.write_all(b"err invalid_header\n").await;
     let _ = send.finish();
     Ok(())
@@ -692,7 +709,7 @@ impl IrohRemoteClient {
         clippy::too_many_arguments,
         reason = "internal pairing helper shared by standard and mobile flows"
     )]
-    async fn pair_with_role_and_mobile(
+    pub(super) async fn pair_with_role_and_mobile(
         store: &RemoteHostStore,
         token: &PairingToken,
         device_label: &str,

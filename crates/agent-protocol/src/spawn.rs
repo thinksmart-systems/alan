@@ -419,6 +419,7 @@ fn optional_service_path(path: &str) -> bool {
                 | "package"
                 | "route"
                 | "service-manager"
+                | "term"
                 | "work"
         ) {
             return false;
@@ -676,6 +677,8 @@ mod tests {
             "/mnt/",
             "/mnt/mcp",
             "/mnt/llm",
+            "/mnt/term",
+            "/mnt/term/ui",
             "/mnt/work",
             "/mnt/connections",
             "/mnt/project",

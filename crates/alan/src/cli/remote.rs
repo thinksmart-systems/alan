@@ -257,10 +257,7 @@ pub(crate) async fn run_with_store(store: &RemoteHostStore, args: RemoteArgs) ->
                 } else {
                     for peer in &peers {
                         let relay = peer.relay_url.as_deref().unwrap_or("default");
-                        let role = match peer.role {
-                            alan_os_host::remote_iroh::PeerRole::Standard => "standard",
-                            alan_os_host::remote_iroh::PeerRole::OwnerMobile => "owner_mobile",
-                        };
+                        let role = peer.role.as_str();
                         println!(
                             "  {}  {}  (role={}, relay={}, paired={})",
                             peer.device_label, peer.peer_id, role, relay, peer.paired_at

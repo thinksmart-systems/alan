@@ -1,7 +1,7 @@
 ## 1. Reverse Terminal `aP` Channel & Lifecycle (`crates/ap` & `crates/os-host`)
-- [ ] 1.1 Add opt-in reverse `aP` export channel support for attached clients (over both local Unix sockets and ADR-0072 Iroh QUIC connections) mounting client-exported trees exclusively at `/mnt/term` inside `Personal` Root's namespace.
-- [ ] 1.2 Enforce non-inheritance of `/mnt/term` into Sandboxed Workstreams by default, prohibition of raw primary-Mac shell/credential export, and immediate server-side unmount + fid invalidation on disconnect or revocation.
-- [ ] 1.3 Wire Phase A `context_tainted` egress gating so any tainted `Personal` Root mutation on `/mnt/term/ui/<app>` requires single-action human Yield confirmation.
+- [x] 1.1 Add opt-in reverse `aP` export channel support for attached clients (over both local Unix sockets and ADR-0072 Iroh QUIC connections) mounting client-exported trees exclusively at `/mnt/term` inside `Personal` Root's namespace.
+- [x] 1.2 Enforce non-inheritance of `/mnt/term` into Sandboxed Workstreams by default, prohibition of raw primary-Mac shell/credential export, and immediate server-side unmount + fid invalidation on disconnect or revocation.
+- [x] 1.3 Wire Phase A `context_tainted` egress gating so any tainted `Personal` Root mutation on `/mnt/term/ui/<app>` requires single-action human Yield confirmation.
 
 ## 2. `/mnt/desktop` FileServer (`desktop-fileserver`)
 - [x] 2.1 Implement `/srv/desktop` -> `/mnt/desktop` (`status`, `ctl`, `windows/`, `screen`, `apps/<id>/{meta.json,snapshot,act,ctl}`) with `nsh-agent/0.3` semantic bridge preference and isolated macOS Accessibility / ScreenCaptureKit platform adapter.

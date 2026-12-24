@@ -789,3 +789,114 @@ async fn overlapping_reattach_keeps_lease_active_when_older_stream_closes() {
     drop(client2);
     let _ = task2.await;
 }
+
+#[tokio::test]
+async fn bind_companion_lease_requires_active_lease_and_owner_companion_role() {
+    let (_procfs, _, service, _) = setup_fixture(RemoteAccessConfig::default()).await;
+
+    let std_peer = peer("node-std", "FriendMac", "iroh-direct");
+    let companion_peer = RemotePeerProvenance {
+        peer_id: "node-owner-mac".to_string(),
+        device_label: "OwnerMac".to_string(),
+        transport_path: "iroh-direct".to_string(),
+        role: super::PeerRole::OwnerCompanion,
+    };
+
+    // Bootstrap leases for both peers.
+    let std_transport =
+        InProcessTransport::new(service.bootstrap_server_for_peer(std_peer.clone()));
+    let std_shell = Shell::new(std_transport.clone());
+    let std_boot = clone_bootstrap(&std_transport).await;
+    std_shell
+        .write(&format!("/new/{std_boot}/request"), b"{}")
+        .await
+        .expect("std request");
+    let std_receipt: RemoteHandoffReceipt = serde_json::from_slice(
+        &std_shell
+            .cat(&format!("/new/{std_boot}/handoff"))
+            .await
+            .expect("std handoff"),
+    )
+    .expect("std receipt");
+
+    let comp_transport =
+        InProcessTransport::new(service.bootstrap_server_for_peer(companion_peer.clone()));
+    let comp_shell = Shell::new(comp_transport.clone());
+    let comp_boot = clone_bootstrap(&comp_transport).await;
+    comp_shell
+        .write(&format!("/new/{comp_boot}/request"), b"{}")
+        .await
+        .expect("comp request");
+    let comp_receipt: RemoteHandoffReceipt = serde_json::from_slice(
+        &comp_shell
+            .cat(&format!("/new/{comp_boot}/handoff"))
+            .await
+            .expect("comp handoff"),
+    )
+    .expect("comp receipt");
+
+    // Standard peer is always rejected even with an Active lease.
+    let _std_att = service
+        .attach_lease(&std_peer, &std_receipt.lease_id)
+        .await
+        .expect("attach std");
+    assert_eq!(
+        service
+            .bind_companion_lease(&std_peer, &std_receipt.lease_id)
+            .await
+            .unwrap_err(),
+        ErrorCode::NoAccess
+    );
+
+    // OwnerCompanion succeeds ONLY while lease is Active.
+    let comp_att = service
+        .attach_lease(&companion_peer, &comp_receipt.lease_id)
+        .await
+        .expect("attach companion");
+    let (client_stream, server_stream) = duplex(16 * 1024);
+    let (r, w) = tokio::io::split(server_stream);
+    let svc_bg = Arc::clone(&service);
+    let serve_task = tokio::spawn(async move {
+        svc_bg
+            .serve_attached_namespace(comp_att, BufReader::new(r), w)
+            .await
+    });
+
+    let (bind_id, _signal) = service
+        .bind_companion_lease(&companion_peer, &comp_receipt.lease_id)
+        .await
+        .expect("active OwnerCompanion lease binds cleanly");
+    service
+        .verify_active_companion_lease(&companion_peer, &comp_receipt.lease_id)
+        .await
+        .expect("active OwnerCompanion lease verifies cleanly");
+    service
+        .unbind_companion_lease(&comp_receipt.lease_id, bind_id)
+        .await;
+
+    // Detach the primary attachment stream -> lease transitions Active -> Detached.
+    drop(client_stream);
+    let _ = serve_task.await;
+    let leases = service.list_leases().await;
+    let comp_lease = leases
+        .iter()
+        .find(|lease| lease.lease_id == comp_receipt.lease_id)
+        .expect("companion lease tracked");
+    assert_eq!(comp_lease.status, RemoteLeaseStatus::Detached);
+
+    // Binding or refreshing a companion stream on a Detached lease MUST fail closed with NoAccess.
+    assert_eq!(
+        service
+            .bind_companion_lease(&companion_peer, &comp_receipt.lease_id)
+            .await
+            .unwrap_err(),
+        ErrorCode::NoAccess
+    );
+    assert_eq!(
+        service
+            .verify_active_companion_lease(&companion_peer, &comp_receipt.lease_id)
+            .await
+            .unwrap_err(),
+        ErrorCode::NoAccess
+    );
+}

@@ -23,6 +23,7 @@ pub use types::{
 };
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -94,6 +95,7 @@ pub(crate) struct LeaseEntry {
     pub(crate) attachment_gen: u64,
     pub(crate) revoked_tx: watch::Sender<bool>,
     pub(crate) reverse_exports: BTreeMap<String, reverse_export::ActiveReverseExport>,
+    pub(crate) companion_cancels: BTreeMap<u64, watch::Sender<bool>>,
 }
 
 impl LeaseEntry {
@@ -133,6 +135,8 @@ pub struct RemoteAccessService {
     command_runner: Arc<dyn ProcessRunner>,
     config: RemoteAccessConfig,
     peer_revocation_gen: StdMutex<BTreeMap<String, u64>>,
+    pub(crate) owner_companion:
+        StdMutex<Option<(Arc<AtomicU64>, Arc<crate::OwnerCompanionManager>)>>,
     pub(crate) state: Mutex<RemoteAccessState>,
     local_view: Mutex<Option<Arc<RemoteBootstrapFileServer>>>,
 }
@@ -185,6 +189,7 @@ impl RemoteAccessService {
             command_runner,
             config,
             peer_revocation_gen: StdMutex::new(BTreeMap::new()),
+            owner_companion: StdMutex::new(None),
             state: Mutex::new(RemoteAccessState {
                 service_pid: None,
                 next_bootstrap_id: 1,
@@ -811,6 +816,7 @@ impl RemoteAccessService {
                             attachment_gen: 0,
                             revoked_tx,
                             reverse_exports: BTreeMap::new(),
+                            companion_cancels: BTreeMap::new(),
                         },
                     );
                     false

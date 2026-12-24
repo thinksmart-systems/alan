@@ -4,6 +4,7 @@
 //! This module implements ADR-0028 D11 and ADR-0072 M2 while keeping
 //! `alan-kernel` and `alan-ap` completely free of `iroh` dependencies.
 
+pub mod companion_term;
 pub(crate) mod dial;
 pub mod pairing;
 pub mod reverse_export;
@@ -295,10 +296,14 @@ fn platform_fallback_device_label() -> &'static str {
 pub use dial::DEFAULT_REMOTE_CONNECT_TIMEOUT;
 
 pub use alan_service_manager::{
-    REVERSE_EXPORT_MOUNT_PREFIX, RemoteAccessService, RemoteBootstrapRequest, RemoteHandoffReceipt,
-    RemoteLeaseMetadata, RemoteLeaseStatus, RemoteNamespaceAttachment, RemotePeerProvenance,
-    RemoteRevocationSignal, RemoteTransportRevocationHook, ReverseExportAccess, ReverseExportMount,
-    RevocationReport, validate_export_name,
+    COMPANION_TERM_MOUNT_PATH, CompanionExportHandle, CompanionMountRequest, CompanionMountStatus,
+    CompanionRevocationReason, CompanionSelectionSnapshot, CompanionTccPermissions,
+    CompanionTermConfig, CompanionTermFs, CompanionTermStatus, CompanionTier,
+    CompanionTransportKind, DEFAULT_COMPANION_IDLE_TIMEOUT, REVERSE_EXPORT_MOUNT_PREFIX,
+    RemoteAccessService, RemoteBootstrapRequest, RemoteHandoffReceipt, RemoteLeaseMetadata,
+    RemoteLeaseStatus, RemoteNamespaceAttachment, RemotePeerProvenance, RemoteRevocationSignal,
+    RemoteTransportRevocationHook, ReverseExportAccess, ReverseExportMount, RevocationReport,
+    validate_export_name,
 };
 pub use pairing::{
     MobilePairingCredentials, PairRequest, PairResponse, PairingToken, PendingPairingRegistry,

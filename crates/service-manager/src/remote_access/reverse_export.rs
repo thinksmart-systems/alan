@@ -1,12 +1,18 @@
 //! Lease-scoped, revocable reverse export (`/mnt/term/<name>`) for
 //! [`super::RemoteAccessService`] (ADR-0028 D12 & ADR-0072 M4).
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use alan_ap::{ErrorCode, InProcessTransport};
-use alan_kernel::Access;
+use alan_kernel::{Access, LiveNamespace, Pid};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use super::{LeaseEntry, RemoteAccessService, RemotePeerProvenance, RemoteRevocationSignal};
+use super::{
+    LeaseEntry, RemoteAccessService, RemoteLeaseStatus, RemotePeerProvenance,
+    RemoteRevocationSignal,
+};
 
 /// Mount root prefix for explicit reverse-exported client trees inside a remote lease.
 pub const REVERSE_EXPORT_MOUNT_PREFIX: &str = "/mnt/term";
@@ -93,6 +99,10 @@ pub(crate) fn clear_lease_reverse_exports(lease: &mut LeaseEntry) {
     for (_, entry) in exports {
         let _ = entry.cancel_tx.send_replace(true);
         lease.namespace.unmount(&entry.mount_path);
+    }
+    let companions = std::mem::take(&mut lease.companion_cancels);
+    for (_, cancel_tx) in companions {
+        let _ = cancel_tx.send_replace(true);
     }
 }
 
@@ -184,6 +194,105 @@ impl RemoteAccessService {
                 let _ = entry.cancel_tx.send_replace(true);
                 lease.namespace.unmount(&entry.mount_path);
             }
+        }
+    }
+
+    /// Bind an Owner Companion `/mnt/term` stream to an active remote attachment lease.
+    ///
+    /// Strictly requires `peer.is_owner_companion()` (`PeerRole::OwnerCompanion`) so ordinary
+    /// `Standard` peers and `OwnerMobile` peers can never project into `Personal` Root.
+    /// Returns a cancellation signal fired immediately on lease detach, expiry, revocation,
+    /// or peer revocation.
+    pub async fn bind_companion_lease(
+        &self,
+        peer: &RemotePeerProvenance,
+        lease_id: &str,
+    ) -> Result<(u64, RemoteRevocationSignal), ErrorCode> {
+        if !peer.is_owner_companion() {
+            return Err(ErrorCode::NoAccess);
+        }
+        self.expire_due_leases().await;
+        let mut state = self.state.lock().await;
+        state.next_reverse_export_gen = state.next_reverse_export_gen.saturating_add(1);
+        let bind_id = state.next_reverse_export_gen;
+        let lease = state.leases.get_mut(lease_id).ok_or(ErrorCode::NotFound)?;
+        if lease.peer_id != peer.peer_id || lease.status != RemoteLeaseStatus::Active {
+            return Err(ErrorCode::NoAccess);
+        }
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        lease.companion_cancels.insert(bind_id, cancel_tx);
+        Ok((bind_id, RemoteRevocationSignal::new(cancel_rx)))
+    }
+
+    /// Verify that `peer` holds `PeerRole::OwnerCompanion` and owns an actively attached
+    /// (`RemoteLeaseStatus::Active`) lease for `lease_id`.
+    pub async fn verify_active_companion_lease(
+        &self,
+        peer: &RemotePeerProvenance,
+        lease_id: &str,
+    ) -> Result<(), ErrorCode> {
+        if !peer.is_owner_companion() {
+            return Err(ErrorCode::NoAccess);
+        }
+        self.expire_due_leases().await;
+        let state = self.state.lock().await;
+        let lease = state.leases.get(lease_id).ok_or(ErrorCode::NotFound)?;
+        if lease.peer_id != peer.peer_id || lease.status != RemoteLeaseStatus::Active {
+            return Err(ErrorCode::NoAccess);
+        }
+        Ok(())
+    }
+
+    /// Release a previously bound companion lease cancellation slot.
+    pub async fn unbind_companion_lease(&self, lease_id: &str, bind_id: u64) {
+        let mut state = self.state.lock().await;
+        if let Some(lease) = state.leases.get_mut(lease_id) {
+            lease.companion_cancels.remove(&bind_id);
+        }
+    }
+
+    /// Bind `Personal` Root's PID atomic and [`crate::OwnerCompanionManager`] for authorized
+    /// `PeerRole::OwnerCompanion` `/mnt/term` projections over ADR-0072 Iroh QUIC.
+    pub fn bind_owner_companion(
+        &self,
+        root_pid: Arc<AtomicU64>,
+        manager: Arc<crate::OwnerCompanionManager>,
+    ) {
+        *self
+            .owner_companion
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some((root_pid, manager));
+    }
+
+    /// Resolve the live `Personal` Root PID, its [`LiveNamespace`], and [`crate::OwnerCompanionManager`].
+    pub async fn owner_companion_target(
+        &self,
+    ) -> Result<(Pid, LiveNamespace, Arc<crate::OwnerCompanionManager>), ErrorCode> {
+        let (root_pid_atomic, manager) = self
+            .owner_companion
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .ok_or(ErrorCode::Unsupported)?;
+        let raw_pid = root_pid_atomic.load(Ordering::Acquire);
+        if raw_pid == 0 {
+            return Err(ErrorCode::Io);
+        }
+        let pid = Pid::new(raw_pid);
+        let ns = self.procfs.live_namespace(pid).await.ok_or(ErrorCode::Io)?;
+        Ok((pid, ns, manager))
+    }
+
+    /// Immediately revoke any remote Iroh Owner Companion `/mnt/term` projection.
+    pub async fn revoke_remote_companions(&self, reason: crate::CompanionRevocationReason) {
+        let manager = self
+            .owner_companion
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|(_, manager)| Arc::clone(manager));
+        if let Some(manager) = manager {
+            manager.revoke_remote_companions(reason).await;
         }
     }
 }

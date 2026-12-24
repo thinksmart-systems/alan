@@ -542,6 +542,10 @@ fn build_child_namespace_plan(
     // child Process starts, keeping parent and sibling `/agent` trees read-only.
     retain_exact_mount_read_only(parent_mounts, &mut selected, "/agent")?;
     if let Some(target_path) = target_path {
+        ensure!(
+            !is_reverse_terminal_path(target_path),
+            "Child Agent Process definition cannot resolve inside reverse terminal `/mnt/term`"
+        );
         retain_resolving_mount(parent_mounts, &mut selected, target_path)?;
     }
     for mount in parent_mounts
@@ -570,7 +574,12 @@ fn build_child_namespace_plan(
     // Select exact service roots only. A broad parent, an overmount, or an
     // ordered union must never silently change which service is passed.
     // The launcher also verifies the backing before admitting the child.
+    // Reverse terminal `/mnt/term` is never inherited into Sandboxed Workstreams.
     for path in &spec.runtime_overrides.allowed_mounts {
+        ensure!(
+            !is_reverse_terminal_path(path),
+            "reverse terminal `{path}` cannot be inherited by Sandboxed Workstreams"
+        );
         let mut subtree = parent_mounts
             .iter()
             .filter(|mount| Path::new(&mount.path).starts_with(path));
@@ -593,6 +602,10 @@ fn build_child_namespace_plan(
             .target
             .to_str()
             .context("Host Mount target is not utf8")?;
+        ensure!(
+            !is_reverse_terminal_path(target),
+            "Subagent host_mount `{target}` cannot target reverse terminal `/mnt/term`"
+        );
         if spec.runtime_overrides.read_only && host_mount.access == SpawnMountAccess::ReadWrite {
             bail!(
                 "Read-only subagent cannot mount '{}' read_write",
@@ -629,6 +642,12 @@ fn build_child_namespace_plan(
     ensure!(
         cwd.is_absolute(),
         "Child Agent Process cwd must be absolute"
+    );
+
+    debug_assert!(
+        !selected.keys().any(|path| is_reverse_terminal_path(path))
+            && !effective.keys().any(|path| is_reverse_terminal_path(path)),
+        "Child Agent Process namespace must never inherit /mnt/term"
     );
 
     Ok(ChildNamespacePlan {
@@ -710,6 +729,11 @@ fn retain_resolving_mount_read_only(
         })?;
     selected.insert(mount.path.clone(), ProcessNamespaceAccess::ReadOnly);
     Ok(())
+}
+
+fn is_reverse_terminal_path(path: &str) -> bool {
+    let trimmed = path.trim_end_matches('/');
+    trimmed == "/mnt/term" || trimmed.starts_with("/mnt/term/")
 }
 
 fn validate_child_launch_contract(spec: &SpawnSpec) -> Result<()> {

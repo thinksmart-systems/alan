@@ -323,6 +323,10 @@ impl AgentRuntimeService {
         let mut remaining: std::collections::BTreeSet<&str> =
             policy.allowed_mounts.iter().map(String::as_str).collect();
         for (path, access) in invocation.namespace.describe() {
+            ensure!(
+                path != crate::REVERSE_EXPORT_MOUNT_PREFIX && !path.starts_with("/mnt/term/"),
+                "reverse terminal mount `{path}` cannot be inherited by child Agent Process"
+            );
             let ro = access == Access::ReadOnly;
             let mem = path == "/mnt/mem" && request.spawn.has_handle(SpawnHandle::Memory);
             let catalog_ro = ro

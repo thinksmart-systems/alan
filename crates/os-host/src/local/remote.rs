@@ -275,6 +275,8 @@ async fn start_remote_server(
     server.add_revocation_listener(
         Arc::clone(peer_mounts) as Arc<dyn alan_service_manager::RemoteTransportRevocationHook>
     );
+    server.add_revocation_listener(service_manager.companion_term()
+        as Arc<dyn alan_service_manager::RemoteTransportRevocationHook>);
     Ok(Arc::new(server))
 }
 
