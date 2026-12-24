@@ -8,8 +8,8 @@ use std::time::Duration;
 use super::substrate::VmLaunchSpec;
 use super::substrate_apple::{
     APPLE_CAPTURE_OVERLAY_SH, APPLE_CONTROLLED_INIT_NO_PROJ_SH, APPLE_CONTROLLED_INIT_WITH_PROJ_SH,
-    AppleContainerFingerprint, AppleInstanceMeta, AppleStartPlan, apple_container_start_plan,
-    build_apple_capability_free_loop_script, build_apple_create_args,
+    AppleContainerFingerprint, AppleContainerSubstrate, AppleInstanceMeta, AppleStartPlan,
+    apple_container_start_plan, build_apple_capability_free_loop_script, build_apple_create_args,
     invalidate_apple_container_generation,
 };
 use super::substrate_linux::FramedGuestChannel;
@@ -150,7 +150,9 @@ fn apple_container_create_args_enforce_controlled_init_and_capability_drop() {
         .expect("controlled init script");
     let inner_loop = &no_proj_args[init_idx + 2];
     let restore_pos = APPLE_CONTROLLED_INIT_NO_PROJ_SH
-        .find("tar --numeric-owner -xpf /var/lib/alan-rootfs/rootfs-overlay.tar -C /")
+        .find(
+            "tar --numeric-owner --unlink-first -xpf /var/lib/alan-rootfs/rootfs-overlay.tar -C /",
+        )
         .expect("tar restore");
     let drop_pos = APPLE_CONTROLLED_INIT_NO_PROJ_SH
         .find("exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs")
@@ -174,27 +176,129 @@ fn apple_container_create_args_enforce_controlled_init_and_capability_drop() {
     );
     assert!(proj_args.contains(&APPLE_CONTROLLED_INIT_WITH_PROJ_SH.to_string()));
     let proj_restore_pos = APPLE_CONTROLLED_INIT_WITH_PROJ_SH
-        .find("tar --numeric-owner -xpf /var/lib/alan-rootfs/rootfs-overlay.tar -C /")
+        .find(
+            "tar --numeric-owner --unlink-first -xpf /var/lib/alan-rootfs/rootfs-overlay.tar -C /",
+        )
         .expect("tar restore");
     let proj_mount_pos = APPLE_CONTROLLED_INIT_WITH_PROJ_SH
         .find("exec /opt/alan/mount \"$1\"")
         .expect("alan-guest-mount exec");
     assert!(proj_restore_pos < proj_mount_pos);
 
-    // Capture script excludes container runtime bind mounts and `/opt/alan` and preserves numeric IDs.
-    for excluded in [
-        "--exclude=etc/resolv.conf",
-        "--exclude=etc/hosts",
-        "--exclude=etc/hostname",
-        "--exclude=etc/mtab",
-        "--exclude=opt/alan",
+    // Capture script archives the complete persistent rootfs (`--one-file-system`, `-cpf - .`)
+    // so `/usr/bin`, `/usr/lib`, `/bin`, and `/var/lib/dpkg` stay consistent, while excluding
+    // virtual filesystems, runtime `/etc` bind mounts, `/opt/alan`, and separately managed mounts.
+    for required in [
+        "--one-file-system",
         "--numeric-owner",
+        "-cpf - .",
+        "--exclude=./proc",
+        "--exclude=./sys",
+        "--exclude=./dev",
+        "--exclude=./run",
+        "--exclude=./tmp",
+        "--exclude=./mnt",
+        "--exclude=./agent",
+        "--exclude=./personal",
+        "--exclude=./opt/alan",
+        "--exclude=./var/lib/alan-cache",
+        "--exclude=./var/lib/alan-browser-profile",
+        "--exclude=./var/lib/alan-rootfs",
+        "--exclude=./var/lib/alan-disk",
+        "--exclude=./etc/resolv.conf",
+        "--exclude=./etc/hosts",
+        "--exclude=./etc/hostname",
+        "--exclude=./etc/mtab",
     ] {
         assert!(
-            APPLE_CAPTURE_OVERLAY_SH.contains(excluded),
-            "capture script missing `{excluded}`"
+            APPLE_CAPTURE_OVERLAY_SH.contains(required),
+            "capture script missing `{required}`"
         );
     }
+}
+
+#[tokio::test]
+async fn apple_capture_before_delete_aborts_on_failure_and_commits_atomically_on_success() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let rootfs = dir.path().join("rootfs");
+    fs::create_dir_all(&rootfs).unwrap();
+    let existing_archive = rootfs.join("rootfs-overlay.tar");
+    fs::write(&existing_archive, b"previous-good-archive").unwrap();
+
+    // Fake `container` CLI that fails rootfs capture (e.g. ENOSPC / non-zero tar exit).
+    let fail_cli = dir.path().join("fake-container-fail");
+    fs::write(
+        &fail_cli,
+        r#"#!/bin/sh
+case "$1" in
+  stop|kill) exit 0 ;;
+  start) sleep 30; exit 0 ;;
+  exec)
+    if [ "$5" = "true" ]; then exit 0; fi
+    echo "tar: write error: No space left on device" >&2
+    exit 28
+    ;;
+esac
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fail_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let err = AppleContainerSubstrate::capture_existing_container_before_delete(
+        &fail_cli,
+        "alan-ws-test",
+        &rootfs,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("aborting replacement"),
+        "expected replacement-abort error, got {err:#}"
+    );
+    // Previous committed archive must remain intact and zero staged temp files left behind.
+    assert_eq!(
+        fs::read(&existing_archive).unwrap(),
+        b"previous-good-archive"
+    );
+    let leftovers: Vec<_> = fs::read_dir(&rootfs)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(leftovers, vec!["rootfs-overlay.tar"]);
+
+    // Fake `container` CLI that succeeds and streams a new rootfs archive.
+    let ok_cli = dir.path().join("fake-container-ok");
+    fs::write(
+        &ok_cli,
+        r#"#!/bin/sh
+case "$1" in
+  stop|kill) exit 0 ;;
+  start) sleep 30; exit 0 ;;
+  exec)
+    if [ "$5" = "true" ]; then exit 0; fi
+    printf 'fresh-complete-rootfs-archive'
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&ok_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+    AppleContainerSubstrate::capture_existing_container_before_delete(
+        &ok_cli,
+        "alan-ws-test",
+        &rootfs,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read(&existing_archive).unwrap(),
+        b"fresh-complete-rootfs-archive"
+    );
 }
 
 #[tokio::test]

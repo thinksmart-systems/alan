@@ -51,51 +51,57 @@ const APPLE_CONTROLLED_INIT_CAPS: &[&str] = &[
     "CAP_SETPCAP",
 ];
 
-/// Host-controlled rootfs overlay capture script streamed to Host stdout into a staged archive.
+/// Host-controlled complete persistent rootfs capture script streamed to Host stdout into a
+/// staged archive.
 ///
-/// Excludes container runtime bind-mounts (`/etc/resolv.conf`, `/etc/hosts`, `/etc/hostname`,
-/// `/etc/mtab`) and the read-only `/opt/alan` helper mount so restoration onto a fresh replacement
-/// container never collides with read-only or busy mountpoints. Uses `--numeric-owner` and drops
-/// down to `CAP_DAC_READ_SEARCH` + `NoNewPrivs` via `setpriv` when available.
+/// Captures the entire root filesystem (`--one-file-system -cpf - .`) so installed packages keep
+/// both their `/var/lib/dpkg` metadata AND their `/usr/bin`, `/usr/lib`, `/bin`, `/etc`, `/opt`,
+/// and `/usr/local` payloads across snapshot rollback and container reconfiguration, while
+/// excluding runtime virtual filesystems (`/proc`, `/sys`, `/dev`, `/run`, `/tmp`), runtime
+/// `/etc` bind-mounts, `/opt/alan`, and separately managed Alan/projection mounts. Uses
+/// `--numeric-owner` and narrows to `CAP_DAC_READ_SEARCH` + `NoNewPrivs` via `setpriv` when
+/// available.
 pub(crate) const APPLE_CAPTURE_OVERLAY_SH: &str = r#"set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 sync
-paths=""
-for p in etc opt root usr/local var/lib/dpkg var/lib/apt var/cache/apt; do
-    [ -e "/$p" ] && paths="$paths $p"
-done
-[ -n "$paths" ] || exit 0
+set -- -C / --one-file-system --numeric-owner \
+    --exclude=./proc \
+    --exclude=./sys \
+    --exclude=./dev \
+    --exclude=./run \
+    --exclude=./tmp \
+    --exclude=./mnt \
+    --exclude=./agent \
+    --exclude=./personal \
+    --exclude=./opt/alan \
+    --exclude=./var/lib/alan-cache \
+    --exclude=./var/lib/alan-browser-profile \
+    --exclude=./var/lib/alan-rootfs \
+    --exclude=./var/lib/alan-disk \
+    --exclude=./etc/resolv.conf \
+    --exclude=./etc/hosts \
+    --exclude=./etc/hostname \
+    --exclude=./etc/mtab \
+    -cpf - .
 if command -v setpriv >/dev/null 2>&1; then
-    exec setpriv --bounding-set=-all,+dac_read_search --inh-caps=-all --ambient-caps=-all --no-new-privs -- \
-        tar -C / --numeric-owner \
-        --exclude=etc/resolv.conf \
-        --exclude=etc/hosts \
-        --exclude=etc/hostname \
-        --exclude=etc/mtab \
-        --exclude=opt/alan \
-        -cpf - $paths
+    exec setpriv --bounding-set=-all,+dac_read_search --inh-caps=-all --ambient-caps=-all --no-new-privs -- tar "$@"
 fi
-exec tar -C / --numeric-owner \
-    --exclude=etc/resolv.conf \
-    --exclude=etc/hosts \
-    --exclude=etc/hostname \
-    --exclude=etc/mtab \
-    --exclude=opt/alan \
-    -cpf - $paths
+exec tar "$@"
 "#;
 
 /// Controlled PID 1 initialization phase run before dropping capabilities (without Host projection).
 ///
-/// Restores `/var/lib/alan-rootfs/rootfs-overlay.tar` while holding init capabilities when Host
-/// staged `.restore-pending` in the read-only `/var/lib/alan-rootfs` mount, then permanently drops
-/// all capabilities via `setpriv --bounding-set -all ... --no-new-privs` before executing `$1`.
+/// Restores `/var/lib/alan-rootfs/rootfs-overlay.tar` with `--numeric-owner --unlink-first`
+/// (avoiding `ETXTBSY` / shared-library overwrite faults when updating binaries/libraries in
+/// place) while holding init capabilities when Host staged `.restore-pending`, then permanently
+/// drops all capabilities via `setpriv --bounding-set=-all ... --no-new-privs` before executing `$1`.
 pub(crate) const APPLE_CONTROLLED_INIT_NO_PROJ_SH: &str = r#"set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 if [ -f /var/lib/alan-rootfs/.restore-pending ]; then
     if [ -f /var/lib/alan-rootfs/rootfs-overlay.tar ]; then
-        tar --numeric-owner -xpf /var/lib/alan-rootfs/rootfs-overlay.tar -C /
+        tar --numeric-owner --unlink-first -xpf /var/lib/alan-rootfs/rootfs-overlay.tar -C /
         sync
     fi
 fi
@@ -104,15 +110,16 @@ exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-pr
 
 /// Controlled PID 1 initialization phase run before dropping capabilities (with Host projection).
 ///
-/// Restores `/var/lib/alan-rootfs/rootfs-overlay.tar` when Host staged `.restore-pending`, then
-/// execs `/opt/alan/mount "$1"` (`alan-guest-mount`), which mounts Guest FUSE `/mnt` + `/agent/self`
-/// and immediately drops all capabilities + sets `NoNewPrivs=1` before running `$1`.
+/// Restores `/var/lib/alan-rootfs/rootfs-overlay.tar` with `--numeric-owner --unlink-first` when
+/// Host staged `.restore-pending`, then execs `/opt/alan/mount "$1"` (`alan-guest-mount`), which
+/// mounts Guest FUSE `/mnt` + `/agent/self` and immediately drops all capabilities + sets
+/// `NoNewPrivs=1` before running `$1`.
 pub(crate) const APPLE_CONTROLLED_INIT_WITH_PROJ_SH: &str = r#"set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 if [ -f /var/lib/alan-rootfs/.restore-pending ]; then
     if [ -f /var/lib/alan-rootfs/rootfs-overlay.tar ]; then
-        tar --numeric-owner -xpf /var/lib/alan-rootfs/rootfs-overlay.tar -C /
+        tar --numeric-owner --unlink-first -xpf /var/lib/alan-rootfs/rootfs-overlay.tar -C /
         sync
     fi
 fi
@@ -528,7 +535,7 @@ impl AppleContainerSubstrate {
             .create_new(true)
             .open(&staged)
             .with_context(|| format!("create staged Apple rootfs overlay {}", staged.display()))?;
-        let output = Command::new(cli)
+        let child = Command::new(cli)
             .env_clear()
             .current_dir("/")
             .kill_on_drop(true)
@@ -536,13 +543,16 @@ impl AppleContainerSubstrate {
             .stdout(Stdio::from(staged_file))
             .stderr(Stdio::piped())
             .args(["exec", vm_id, "/bin/sh", "-c", APPLE_CAPTURE_OVERLAY_SH])
-            .output()
-            .await;
+            .spawn();
+        let output = match child {
+            Ok(child) => child.wait_with_output().await,
+            Err(err) => Err(err),
+        };
         match output {
             Ok(out) if out.status.success() => {
                 if std::fs::metadata(&staged)?.len() == 0 {
                     let _ = std::fs::remove_file(&staged);
-                    return Ok(());
+                    bail!("Apple container guest rootfs snapshot archive produced empty output");
                 }
                 let final_path = rootfs_dir.join(APPLE_ROOTFS_OVERLAY_ARCHIVE);
                 std::fs::File::open(&staged)?.sync_all()?;
@@ -589,24 +599,29 @@ impl AppleContainerSubstrate {
         }
     }
 
-    async fn capture_existing_container_before_delete(cli: &Path, vm_id: &str, rootfs_dir: &Path) {
+    pub(crate) async fn capture_existing_container_before_delete(
+        cli: &Path,
+        vm_id: &str,
+        rootfs_dir: &Path,
+    ) -> Result<()> {
         let _ = Self::stop_container_only(cli, vm_id).await;
         // Start attached with piped stdin kept open so PID 1 stays alive during capture even
         // when the old container uses the framed stdin loop or waits on an old projection socket.
-        let mut child = match Command::new(cli)
+        let mut child = Command::new(cli)
             .env_clear()
             .current_dir("/")
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .args(["start", "--attach", "--interactive", vm_id])
             .spawn()
-        {
-            Ok(child) => child,
-            Err(_) => return,
-        };
-        let _keep_stdin_open = child.stdin.take();
+            .with_context(|| {
+                format!(
+                    "start existing Apple container `{vm_id}` to capture rootfs before replacement"
+                )
+            })?;
+        let keep_stdin_open = child.stdin.take();
         let mut running = false;
         for _ in 0..20 {
             if Self::apple_cmd(cli)
@@ -618,15 +633,27 @@ impl AppleContainerSubstrate {
                 running = true;
                 break;
             }
+            if child.try_wait().ok().flatten().is_some() {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        if running {
-            let _ = Self::capture_rootfs_overlay_to(cli, vm_id, rootfs_dir).await;
-        }
+        let capture_res = if running {
+            Self::capture_rootfs_overlay_to(cli, vm_id, rootfs_dir).await
+        } else {
+            Err(anyhow::anyhow!(
+                "existing Apple container `{vm_id}` failed to become reachable for rootfs capture before replacement; retaining original container"
+            ))
+        };
         Self::force_stop_container(cli, vm_id).await;
-        drop(_keep_stdin_open);
+        drop(keep_stdin_open);
         let _ = child.kill().await;
         let _ = child.wait().await;
+        capture_res.with_context(|| {
+            format!(
+                "capture existing Apple container `{vm_id}` rootfs before replacement; aborting replacement to prevent rootfs data loss"
+            )
+        })
     }
 
     async fn ensure_healthy_channel(session: &mut LiveAppleSession, vm_id: &str) -> Result<()> {
@@ -743,8 +770,10 @@ impl VmSubstrate for AppleContainerSubstrate {
             capture_existing_before_delete: true,
         } = plan
         {
+            // Fail closed BEFORE deleting the original container if rootfs capture fails
+            // (e.g. Host ENOSPC or unreachable container) so live guest packages are never lost.
             Self::capture_existing_container_before_delete(&cli, &spec.vm_id, &spec.rootfs_dir)
-                .await;
+                .await?;
         }
 
         if container_exists {
