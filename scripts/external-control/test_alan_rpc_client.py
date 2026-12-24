@@ -207,6 +207,39 @@ while chunk := (sys.stdin.buffer.read1(64) if hasattr(sys.stdin.buffer, "read1")
             self.assertEqual(result["errors"], [])
             self.assertTrue(result["settled"])
 
+    def test_submit_and_collect_preserves_events_emitted_before_submit_ack(self) -> None:
+        pre_ack_mock = r"""
+import json, sys
+
+def send(obj):
+    sys.stdout.buffer.write(json.dumps(obj).encode("utf-8") + b"\n")
+    sys.stdout.buffer.flush()
+
+buf = bytearray()
+while chunk := (sys.stdin.buffer.read1(64) if hasattr(sys.stdin.buffer, "read1") else sys.stdin.buffer.read(1)):
+    buf.extend(chunk)
+    while b"\n" in buf:
+        idx = buf.index(b"\n")
+        line = bytes(buf[:idx]).rstrip(b"\r")
+        del buf[: idx + 1]
+        if not line:
+            continue
+        req = json.loads(line.decode("utf-8"))
+        # Emit tool_start, text_delta, and turn_finished BEFORE the submit response ack.
+        send({"type": "tool_start", "name": "read_file"})
+        send({"type": "text_delta", "submission_id": "sub-early", "chunk": "early answer", "is_final": True})
+        send({"type": "turn_finished", "submission_id": "sub-early", "status": "completed"})
+        send({"type": "response", "id": req["id"], "command": req["command"], "success": True, "data": {"submission_id": "sub-early"}})
+        send({"type": "agent_settled", "quiesced": True, "active_children": 0, "pending_requests": 0})
+"""
+        client = AlanRpcClient(command_override=[sys.executable, "-u", "-c", pre_ack_mock])
+        with client.start():
+            result = client.submit_and_collect("fast task", timeout=5.0)
+            self.assertEqual(result["submission_id"], "sub-early")
+            self.assertEqual(result["text"], "early answer")
+            self.assertEqual(result["tool_calls"], 1)
+            self.assertTrue(result["settled"])
+
     def test_attach_arguments_and_clean_eof_close(self) -> None:
         client = AlanRpcClient(alan_bin="echo")
         with unittest.mock.patch("subprocess.Popen") as popen_mock:
