@@ -11,523 +11,35 @@
 //! Because this uses [`AlanOsHost`] directly, `LocalAttachment`, `alan attach --workstation`,
 //! `alan ns`, `alan host mount promote`, and `Alan.app` share the exact same `aP` contract.
 
-use std::any::Any;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use alan_agent_engine::tools::{
-    Sandbox, SandboxSpec, Tool, ToolContext, ToolExecutionAdapter, ToolResult,
-};
+use alan_agent_engine::tools::{Tool, ToolContext, ToolResult};
 use alan_agent_protocol::{ExecutionIsolation, ToolCapability};
 use alan_ap::reference::MemFs;
-use alan_ap::{
-    ErrorCode, Fid, FileKind, FileServer, InProcessTransport, Offset, OpenMode, Qid, Stat,
-};
 use alan_hostfs::{HostDirAccess, HostDirFs};
 use alan_kernel::Access;
-use alan_service_manager::{
-    HostMountAccess, HostMountExport, HostMountExportAdapter, HostMountToolProjection,
-    PackageScriptProjection,
-};
+use alan_service_manager::HostMountAccess;
 use anyhow::{Context, Result, bail, ensure};
-use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::sync::{RwLock, RwLockWriteGuard, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::boot::HostBootConfig;
-use crate::host_mounts::NativeHostMountExportAdapter;
 use crate::local::{AlanOsHost, HostEndpointPaths, HostOwnerKind, HostStatus};
 use crate::paths::SystemStorePaths;
 
 use super::host_projection::GuardedHostProjection;
+use super::mount_adapter::{
+    QuiescablePersonalFs, WorkstationHostMountExportAdapter, WorkstationMountExport,
+};
 use super::substrate::{VmInstanceHandle, VmSubstrate};
 
 const VM_BASH_DEFAULT_TIMEOUT_SECS: u64 = 180;
 const VM_BASH_MAX_TIMEOUT_SECS: u64 = 600;
 const WORKSTATION_PERSONAL_GRANT_ID: &str = "workstation-personal";
 const WORKSTATION_PROJECTION_GRANT_ID: &str = "workstation-host-projection";
-
-/// Wrapper around a [`FileServer`] for `/mnt/personal` that shares a read lock across active
-/// `aP` operations so online VM snapshots can acquire an exclusive write lock and drain
-/// in-flight `/mnt/personal` mutations before cloning `disk/`.
-struct QuiescablePersonalFs {
-    inner: Arc<dyn FileServer>,
-    quiesce_gate: Arc<RwLock<()>>,
-}
-
-impl QuiescablePersonalFs {
-    fn new(inner: Arc<dyn FileServer>, quiesce_gate: Arc<RwLock<()>>) -> Self {
-        Self {
-            inner,
-            quiesce_gate,
-        }
-    }
-}
-
-#[async_trait]
-impl FileServer for QuiescablePersonalFs {
-    async fn walk(&self, fid: Fid, newfid: Fid, names: &[String]) -> Result<Qid, ErrorCode> {
-        let _guard = self.quiesce_gate.read().await;
-        self.inner.walk(fid, newfid, names).await
-    }
-
-    async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
-        let _guard = self.quiesce_gate.read().await;
-        self.inner.open(fid, mode).await
-    }
-
-    async fn create(
-        &self,
-        fid: Fid,
-        newfid: Fid,
-        name: &str,
-        kind: FileKind,
-    ) -> Result<Qid, ErrorCode> {
-        let _guard = self.quiesce_gate.read().await;
-        self.inner.create(fid, newfid, name, kind).await
-    }
-
-    async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
-        let _guard = self.quiesce_gate.read().await;
-        self.inner.read(fid, offset, count).await
-    }
-
-    async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
-        let _guard = self.quiesce_gate.read().await;
-        self.inner.write(fid, offset, data).await
-    }
-
-    async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
-        let _guard = self.quiesce_gate.read().await;
-        self.inner.stat(fid).await
-    }
-
-    async fn remove(&self, fid: Fid) -> Result<(), ErrorCode> {
-        let _guard = self.quiesce_gate.read().await;
-        self.inner.remove(fid).await
-    }
-
-    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
-        let _guard = self.quiesce_gate.read().await;
-        self.inner.clunk(fid).await
-    }
-}
-
-/// Host Mount export backing a Local VM Workstation's `/mnt/personal` (quiescable RW) or
-/// optional Secret-Guard `/mnt/workstation` (RO) mount so `HostMountService::reconcile` and
-/// standalone `! cd` resolve directories cleanly without separate Host Mount grants.
-struct WorkstationMountExport {
-    tree: Arc<HostDirFs>,
-    host_root: PathBuf,
-    quiesce_gate: Option<Arc<RwLock<()>>>,
-}
-
-impl std::fmt::Debug for WorkstationMountExport {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WorkstationMountExport")
-            .field("quiescable", &self.quiesce_gate.is_some())
-            .finish()
-    }
-}
-
-impl WorkstationMountExport {
-    fn quiescable_personal(
-        tree: Arc<HostDirFs>,
-        host_root: PathBuf,
-        quiesce_gate: Arc<RwLock<()>>,
-    ) -> Self {
-        Self {
-            tree,
-            host_root,
-            quiesce_gate: Some(quiesce_gate),
-        }
-    }
-
-    fn host_projection(tree: Arc<HostDirFs>, host_root: PathBuf) -> Self {
-        Self {
-            tree,
-            host_root,
-            quiesce_gate: None,
-        }
-    }
-}
-
-impl HostMountExport for WorkstationMountExport {
-    fn file_tree(&self) -> InProcessTransport {
-        match &self.quiesce_gate {
-            Some(gate) => InProcessTransport::new(Arc::new(QuiescablePersonalFs::new(
-                self.tree.clone(),
-                gate.clone(),
-            ))),
-            None => InProcessTransport::new(self.tree.clone()),
-        }
-    }
-
-    fn file_tree_for_process(&self, pid: u64) -> InProcessTransport {
-        let scoped = self.tree.scoped_for_caller(pid);
-        match &self.quiesce_gate {
-            Some(gate) => {
-                InProcessTransport::new(Arc::new(QuiescablePersonalFs::new(scoped, gate.clone())))
-            }
-            None => InProcessTransport::new(scoped),
-        }
-    }
-
-    fn revoke(&self) {
-        self.tree.revoke();
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn is_layer1_excluded(&self, relative_path: &[String]) -> bool {
-        self.tree.is_layer1_excluded(relative_path)
-    }
-
-    fn is_layer2_redacted(&self, relative_path: &[String]) -> bool {
-        self.tree.is_layer2_redacted(relative_path)
-    }
-
-    fn grant_single_use_secret_read(
-        &self,
-        pid: u64,
-        relative_path: &[String],
-    ) -> Result<(), ErrorCode> {
-        self.tree
-            .grant_single_use_secret_read_for_caller(pid, relative_path)
-    }
-}
-
-#[derive(Clone)]
-struct ResolvedWorkstationMount {
-    namespace_path: PathBuf,
-    host_root: PathBuf,
-    tree: Arc<HostDirFs>,
-}
-
-impl std::fmt::Debug for ResolvedWorkstationMount {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ResolvedWorkstationMount")
-            .field("namespace_path", &self.namespace_path)
-            .finish()
-    }
-}
-
-/// Host Mount export adapter combining Workstation VM mounts (`/mnt/personal`, optional
-/// `/mnt/workstation`) with [`NativeHostMountExportAdapter`] for any delegated Host projects.
-#[derive(Debug, Default)]
-struct WorkstationHostMountExportAdapter;
-
-impl HostMountExportAdapter for WorkstationHostMountExportAdapter {
-    fn tool_execution_adapter(
-        &self,
-        projections: &[HostMountToolProjection],
-        requested_namespace_cwd: &Path,
-    ) -> Result<Arc<dyn ToolExecutionAdapter>> {
-        self.tool_execution_adapter_with_package_scripts(projections, &[], requested_namespace_cwd)
-    }
-
-    fn tool_execution_adapter_with_package_scripts(
-        &self,
-        projections: &[HostMountToolProjection],
-        package_scripts: &[PackageScriptProjection],
-        requested_namespace_cwd: &Path,
-    ) -> Result<Arc<dyn ToolExecutionAdapter>> {
-        let mut vm_mounts = Vec::new();
-        let mut native_projections = Vec::new();
-        for projection in projections {
-            if let Some(ws_export) = projection
-                .export()
-                .as_any()
-                .downcast_ref::<WorkstationMountExport>()
-            {
-                ensure!(
-                    ws_export.tree.backing_root_is_current(),
-                    "workstation mount backing unavailable at {}",
-                    projection.namespace_path.display()
-                );
-                vm_mounts.push(ResolvedWorkstationMount {
-                    namespace_path: projection.namespace_path.clone(),
-                    host_root: ws_export.host_root.clone(),
-                    tree: ws_export.tree.clone(),
-                });
-            } else {
-                native_projections.push(projection.clone());
-            }
-        }
-
-        if vm_mounts.is_empty() {
-            return NativeHostMountExportAdapter.tool_execution_adapter_with_package_scripts(
-                &native_projections,
-                package_scripts,
-                requested_namespace_cwd,
-            );
-        }
-
-        let mapped_cwd = rewrite_guest_personal_prefix(requested_namespace_cwd);
-        let normalized_cwd = normalize_lexical_abs(&mapped_cwd)?;
-        let matches_vm_mount = longest_vm_mount(&vm_mounts, &normalized_cwd).is_some();
-
-        let native_fallback = if native_projections.is_empty() {
-            None
-        } else {
-            let native_cwd = if matches_vm_mount {
-                Path::new("/")
-            } else {
-                normalized_cwd.as_path()
-            };
-            Some(
-                NativeHostMountExportAdapter.tool_execution_adapter_with_package_scripts(
-                    &native_projections,
-                    package_scripts,
-                    native_cwd,
-                )?,
-            )
-        };
-
-        ensure!(
-            normalized_cwd == Path::new("/") || matches_vm_mount || native_fallback.is_some(),
-            "Tool cwd `{}` is outside live Local VM Workstation mounts",
-            requested_namespace_cwd.display()
-        );
-
-        Ok(Arc::new(WorkstationToolExecutionAdapter {
-            vm_mounts,
-            native_fallback,
-            namespace_cwd: normalized_cwd,
-        }))
-    }
-}
-
-#[derive(Debug)]
-struct WorkstationToolExecutionAdapter {
-    vm_mounts: Vec<ResolvedWorkstationMount>,
-    native_fallback: Option<Arc<dyn ToolExecutionAdapter>>,
-    namespace_cwd: PathBuf,
-}
-
-impl WorkstationToolExecutionAdapter {
-    fn resolve_vm_directory(
-        &self,
-        mount: &ResolvedWorkstationMount,
-        namespace_path: &Path,
-    ) -> Result<PathBuf> {
-        let suffix = namespace_path
-            .strip_prefix(&mount.namespace_path)
-            .context("selected workstation mount is a namespace prefix")?;
-        let rel_segments: Vec<String> = suffix
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
-                _ => None,
-            })
-            .collect();
-        ensure!(
-            !mount.tree.is_layer1_excluded(&rel_segments),
-            "directory `{}` is excluded by Secret Guard policy",
-            namespace_path.display()
-        );
-        let host_path = dunce::canonicalize(mount.host_root.join(suffix))
-            .with_context(|| format!("cannot resolve directory {}", namespace_path.display()))?;
-        ensure!(
-            host_path.is_dir(),
-            "{} is not a directory",
-            namespace_path.display()
-        );
-        ensure!(
-            host_path.starts_with(&mount.host_root),
-            "directory resolves outside workstation mount {}",
-            mount.namespace_path.display()
-        );
-        let canonical_suffix = host_path
-            .strip_prefix(&mount.host_root)
-            .context("checked workstation mount containment")?;
-        Ok(mount.namespace_path.join(canonical_suffix))
-    }
-}
-
-impl ToolExecutionAdapter for WorkstationToolExecutionAdapter {
-    fn namespace_cwd(&self) -> PathBuf {
-        self.namespace_cwd.clone()
-    }
-
-    fn cwd(&self) -> Result<PathBuf> {
-        if let Some(mount) = longest_vm_mount(&self.vm_mounts, &self.namespace_cwd) {
-            let suffix = self
-                .namespace_cwd
-                .strip_prefix(&mount.namespace_path)
-                .context("workstation mount prefix")?;
-            return Ok(mount.host_root.join(suffix));
-        }
-        if self.namespace_cwd == Path::new("/")
-            && let Some(primary) = self.vm_mounts.first()
-        {
-            return Ok(primary.host_root.clone());
-        }
-        if let Some(native) = &self.native_fallback {
-            return native.cwd();
-        }
-        bail!(
-            "Process cwd `{}` is outside Local VM Workstation mounts",
-            self.namespace_cwd.display()
-        )
-    }
-
-    fn resolve_path(&self, namespace_cwd: &Path, path: &Path) -> Result<PathBuf> {
-        let rewritten = rewrite_guest_personal_prefix(path);
-        let combined = if rewritten.is_absolute() {
-            rewritten
-        } else {
-            rewrite_guest_personal_prefix(namespace_cwd).join(rewritten)
-        };
-        let normalized = normalize_lexical_abs(&combined)?;
-        if let Some(mount) = longest_vm_mount(&self.vm_mounts, &normalized) {
-            let suffix = normalized
-                .strip_prefix(&mount.namespace_path)
-                .context("workstation mount prefix")?;
-            return Ok(mount.host_root.join(suffix));
-        }
-        if let Some(native) = &self.native_fallback {
-            return native.resolve_path(namespace_cwd, path);
-        }
-        bail!(
-            "path {} is outside Local VM Workstation mounts",
-            normalized.display()
-        )
-    }
-
-    fn resolve_directory(&self, namespace_cwd: &Path, path: &Path) -> Result<PathBuf> {
-        let rewritten = rewrite_guest_personal_prefix(path);
-        if rewritten.is_absolute() && normalize_lexical_abs(&rewritten)? == Path::new("/") {
-            return Ok(PathBuf::from("/"));
-        }
-        if !rewritten.is_absolute() {
-            let current = normalize_lexical_abs(&rewrite_guest_personal_prefix(namespace_cwd))?;
-            if let Some(current_mount) = longest_vm_mount(&self.vm_mounts, &current) {
-                let target = normalize_lexical_abs(&current.join(&rewritten))?;
-                let target_mount = longest_vm_mount(&self.vm_mounts, &target)
-                    .context("directory escapes Local VM Workstation mount")?;
-                ensure!(
-                    target_mount.namespace_path == current_mount.namespace_path,
-                    "relative cd cannot switch workstation mounts; use an explicit /mnt/... path"
-                );
-                return self.resolve_vm_directory(target_mount, &target);
-            }
-            if let Some(native) = &self.native_fallback {
-                return native.resolve_directory(namespace_cwd, path);
-            }
-            bail!("current directory is outside Local VM Workstation mounts");
-        }
-
-        let normalized = normalize_lexical_abs(&rewritten)?;
-        if let Some(mount) = longest_vm_mount(&self.vm_mounts, &normalized) {
-            return self.resolve_vm_directory(mount, &normalized);
-        }
-        if let Some(native) = &self.native_fallback {
-            return native.resolve_directory(namespace_cwd, path);
-        }
-        bail!(
-            "directory `{}` is outside Local VM Workstation mounts",
-            path.display()
-        )
-    }
-
-    fn visible_path(&self, host_path: &Path) -> PathBuf {
-        let canon = dunce::canonicalize(host_path)
-            .unwrap_or_else(|_| dunce::simplified(host_path).to_path_buf());
-        if let Some(found) = self
-            .vm_mounts
-            .iter()
-            .filter_map(|m| {
-                canon.strip_prefix(&m.host_root).ok().map(|suffix| {
-                    (
-                        m.host_root.components().count(),
-                        m.namespace_path.join(suffix),
-                    )
-                })
-            })
-            .max_by_key(|(len, _)| *len)
-        {
-            return found.1;
-        }
-        if let Some(native) = &self.native_fallback {
-            return native.visible_path(host_path);
-        }
-        PathBuf::from("<unmapped-host-path>")
-    }
-
-    fn project_text(&self, text: &str) -> String {
-        let mut projected = text.to_string();
-        for mount in &self.vm_mounts {
-            projected = projected.replace(
-                mount.host_root.to_string_lossy().as_ref(),
-                mount.namespace_path.to_string_lossy().as_ref(),
-            );
-        }
-        if let Some(native) = &self.native_fallback {
-            projected = native.project_text(&projected);
-        }
-        projected
-    }
-
-    fn sandbox(&self) -> Result<Sandbox> {
-        if let Some(primary) = self.vm_mounts.first() {
-            return Ok(Sandbox::from_spec(SandboxSpec::seed(
-                primary.host_root.clone(),
-            )));
-        }
-        if let Some(native) = &self.native_fallback {
-            return native.sandbox();
-        }
-        bail!("no Local VM Workstation mount available for sandbox")
-    }
-}
-
-fn rewrite_guest_personal_prefix(path: &Path) -> PathBuf {
-    if let Ok(rest) = path.strip_prefix("/personal") {
-        if rest.as_os_str().is_empty() {
-            return PathBuf::from("/mnt/personal");
-        }
-        return Path::new("/mnt/personal").join(rest);
-    }
-    path.to_path_buf()
-}
-
-fn normalize_lexical_abs(path: &Path) -> Result<PathBuf> {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::RootDir => out.push("/"),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if out != Path::new("/") {
-                    out.pop();
-                }
-            }
-            Component::Normal(part) => out.push(part),
-            Component::Prefix(_) => bail!("unsupported path prefix in `{}`", path.display()),
-        }
-    }
-    ensure!(
-        out.is_absolute(),
-        "path `{}` must resolve to an absolute namespace path",
-        path.display()
-    );
-    Ok(out)
-}
-
-fn longest_vm_mount<'a>(
-    mounts: &'a [ResolvedWorkstationMount],
-    namespace_path: &Path,
-) -> Option<&'a ResolvedWorkstationMount> {
-    mounts
-        .iter()
-        .filter(|m| namespace_path.starts_with(&m.namespace_path))
-        .max_by_key(|m| m.namespace_path.components().count())
-}
 
 /// VM-backed `bash` Tool installed on a Local Persistent VM Workstation's [`AlanOsHost`].
 ///
@@ -562,30 +74,49 @@ impl WorkstationVmBashTool {
         Self::new(substrate, handle, Arc::new(RwLock::new(())), None)
     }
 
-    fn resolve_guest_cwd(&self, ctx_cwd: &Path, explicit_cwd: Option<&str>) -> Result<String> {
-        let default_base = self
-            .map_namespace_dir_to_guest(ctx_cwd)
-            .unwrap_or_else(|| "/personal".to_string());
-        let Some(raw) = explicit_cwd.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(default_base);
-        };
-        let candidate = Path::new(raw);
-        let combined = if candidate.is_absolute() {
-            candidate.to_path_buf()
-        } else {
-            Path::new(&default_base).join(candidate)
-        };
-        let normalized = normalize_no_escape(&combined)?;
-        self.map_namespace_dir_to_guest(&normalized)
-            .with_context(|| {
+    pub(crate) fn resolve_guest_cwd(
+        &self,
+        ctx_cwd: &Path,
+        explicit_cwd: Option<&str>,
+    ) -> Result<String> {
+        let proj_hint = self
+            .projection_mount_point
+            .as_deref()
+            .map(|m| format!(", `{m}`"))
+            .unwrap_or_default();
+
+        if let Some(raw) = explicit_cwd.map(str::trim).filter(|s| !s.is_empty()) {
+            let candidate = Path::new(raw);
+            let combined = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                let base = self.resolve_shared_cwd_base(ctx_cwd, &proj_hint)?;
+                Path::new(&base).join(candidate)
+            };
+            let normalized = normalize_no_escape(&combined)?;
+            return self.map_namespace_dir_to_guest(&normalized).with_context(|| {
                 format!(
-                    "bash `cwd` `{raw}` is outside the Local VM Workstation mounts (`/personal`, `/mnt/personal`{})",
-                    self.projection_mount_point
-                        .as_deref()
-                        .map(|m| format!(", `{m}`"))
-                        .unwrap_or_default()
+                    "bash `cwd` `{raw}` is outside the Local VM Workstation mounts (`/personal`, `/mnt/personal`{proj_hint})"
                 )
-            })
+            });
+        }
+
+        self.resolve_shared_cwd_base(ctx_cwd, &proj_hint)
+    }
+
+    fn resolve_shared_cwd_base(&self, ctx_cwd: &Path, proj_hint: &str) -> Result<String> {
+        // Reserve the default `/personal` fallback strictly for the initial namespace root (`/`).
+        // Any other selected shared cwd (such as a Host-only delegated project mount) must fail
+        // closed rather than silently executing commands against unrelated `/personal` files.
+        if ctx_cwd.as_os_str().is_empty() || ctx_cwd == Path::new("/") {
+            return Ok("/personal".to_string());
+        }
+        self.map_namespace_dir_to_guest(ctx_cwd).with_context(|| {
+            format!(
+                "shared process cwd `{}` is not mounted inside the Local VM Workstation; run `! cd /mnt/personal` or pass an explicit `cwd` under `/mnt/personal`{proj_hint}",
+                ctx_cwd.display()
+            )
+        })
     }
 
     fn map_namespace_dir_to_guest(&self, path: &Path) -> Option<String> {
@@ -881,6 +412,7 @@ impl WorkstationApEndpoint {
                     Arc::new(WorkstationMountExport::host_projection(
                         projection.host_dir_fs(),
                         projection.host_root().to_path_buf(),
+                        projection.read_denylist().to_vec(),
                     )),
                     "workstation-vm",
                     Vec::new(),

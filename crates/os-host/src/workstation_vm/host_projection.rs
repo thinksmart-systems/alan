@@ -85,6 +85,7 @@ pub struct GuardedHostProjection {
     mount_point: String,
     mode: ProjectionBridgeMode,
     tree: Arc<HostDirFs>,
+    read_denylist: Vec<PathBuf>,
     namespace: LiveNamespace,
     socket_path: PathBuf,
     shutdown_tx: watch::Sender<bool>,
@@ -176,6 +177,7 @@ impl GuardedHostProjection {
             mount_point: config.mount_point.clone(),
             mode,
             tree,
+            read_denylist: denylist,
             namespace,
             socket_path,
             shutdown_tx,
@@ -211,6 +213,11 @@ impl GuardedHostProjection {
     /// Underlying Secret-Guard-enforced `HostDirFs` for per-process Host Mount projection.
     pub(crate) fn host_dir_fs(&self) -> Arc<HostDirFs> {
         self.tree.clone()
+    }
+
+    /// Layer 1 / extra read denylist paths enforced for this Host projection.
+    pub(crate) fn read_denylist(&self) -> &[PathBuf] {
+        &self.read_denylist
     }
 
     /// Immediately revoke the underlying `HostDirFs` and shut down the VM projection bridge.

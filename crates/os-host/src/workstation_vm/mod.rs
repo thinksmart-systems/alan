@@ -17,6 +17,7 @@
 mod ap_endpoint;
 pub mod disk;
 pub mod host_projection;
+mod mount_adapter;
 #[cfg(any(test, feature = "test-utils"))]
 mod simulated_substrate;
 pub mod substrate;
@@ -456,6 +457,7 @@ impl WorkstationVmManager {
         let vm_id = default_vm_id(&config.name);
         let launch_spec = VmLaunchSpec {
             workstation_name: config.name.clone(),
+            workstation_root: layout.root.clone(),
             vm_id: vm_id.clone(),
             runtime_dir: endpoint_dir.clone(),
             disk_image_path: layout.image_path.clone(),
@@ -598,6 +600,7 @@ impl WorkstationVmManager {
             "stop the running workstation (`alan workstation stop`) before rolling back",
         )?;
         layout.rollback_to_snapshot(snapshot_id)?;
+        substrate::invalidate_apple_container_generation(&layout.root);
         update_last_snapshot(&layout.root, Some(snapshot_id.to_string()))?;
         self.status(name)
     }
@@ -774,9 +777,15 @@ impl RunningWorkstationVm {
     /// the VM + unified `AlanOsHost` `aP` surface onto the restored snapshot state.
     pub async fn rollback(&mut self, snapshot_id: &str) -> Result<WorkstationStatus> {
         validate_store_segment("snapshot id", snapshot_id)?;
+        let vm_id = self
+            .handle
+            .as_ref()
+            .map_or_else(|| default_vm_id(&self.config.name), |h| h.vm_id.clone());
         self.teardown_live_layers().await?;
+        let _ = self.manager.substrate.delete(&vm_id).await;
         clear_live_state(&self.layout.root)?;
         self.layout.rollback_to_snapshot(snapshot_id)?;
+        substrate::invalidate_apple_container_generation(&self.layout.root);
         update_last_snapshot(&self.layout.root, Some(snapshot_id.to_string()))?;
 
         let (handle, projection, ap_endpoint) = self

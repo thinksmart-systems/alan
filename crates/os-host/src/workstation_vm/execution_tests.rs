@@ -531,3 +531,230 @@ async fn linux_guest_framed_exec_handles_no_trailing_newline_multiline_stderr_ti
     write_executable_atomic(&helper, b"v2-binary").unwrap();
     assert_eq!(fs::read(&helper).unwrap(), b"v2-binary");
 }
+
+#[test]
+fn workstation_mount_adapter_combines_all_mounts_preserving_ro_rw_and_denylist() {
+    use alan_agent_engine::tools::{ToolExecutionAuthority, ToolExecutionBinding};
+    use alan_hostfs::{HostDirAccess, HostDirFs};
+    use alan_kernel::{LiveNamespace, Namespace, Pid};
+    use alan_service_manager::{HostMountAccess, HostMountService};
+
+    use super::mount_adapter::{WorkstationHostMountExportAdapter, WorkstationMountExport};
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let proj_root = dunce::canonicalize(dir.path()).unwrap().join("host-proj");
+    let personal_root = dunce::canonicalize(dir.path()).unwrap().join("personal");
+    let native_root = dunce::canonicalize(dir.path()).unwrap().join("native-repo");
+    fs::create_dir_all(proj_root.join(".ssh")).unwrap();
+    fs::create_dir_all(&personal_root).unwrap();
+    fs::create_dir_all(&native_root).unwrap();
+
+    let proj_tree = Arc::new(HostDirFs::new(&proj_root, HostDirAccess::ReadOnly).unwrap());
+    let personal_tree = Arc::new(HostDirFs::new(&personal_root, HostDirAccess::ReadWrite).unwrap());
+    let gate = Arc::new(tokio::sync::RwLock::new(()));
+    let denied_ssh = proj_root.join(".ssh");
+
+    let service = HostMountService::new(Arc::new(WorkstationHostMountExportAdapter));
+    let pid = Pid::new(42);
+    service.register_process(pid, LiveNamespace::new(Namespace::new()));
+
+    // Register with the exact production grant IDs where `workstation-host-projection` sorts
+    // BEFORE `workstation-personal` in `HostMountService`'s `BTreeMap`.
+    service
+        .grant_direct_with_scopes(
+            pid,
+            "workstation-personal".to_string(),
+            "Workstation Personal".to_string(),
+            "/mnt/personal".to_string(),
+            HostMountAccess::ReadWrite,
+            Arc::new(WorkstationMountExport::quiescable_personal(
+                personal_tree,
+                personal_root.clone(),
+                gate,
+            )),
+            "workstation-vm",
+            Vec::new(),
+        )
+        .unwrap();
+    service
+        .grant_direct_with_scopes(
+            pid,
+            "workstation-host-projection".to_string(),
+            "Workstation Host Projection".to_string(),
+            "/mnt/workstation".to_string(),
+            HostMountAccess::ReadOnly,
+            Arc::new(WorkstationMountExport::host_projection(
+                proj_tree,
+                proj_root.clone(),
+                vec![denied_ssh.clone()],
+            )),
+            "workstation-vm",
+            Vec::new(),
+        )
+        .unwrap();
+    let native_export = crate::host_mounts::native_export(
+        "/mnt/project-1",
+        &native_root,
+        HostMountAccess::ReadWrite,
+    )
+    .unwrap();
+    service
+        .grant_direct_with_scopes(
+            pid,
+            "project-1".to_string(),
+            "Project 1".to_string(),
+            "/mnt/project-1".to_string(),
+            HostMountAccess::ReadWrite,
+            native_export,
+            "local-user",
+            Vec::new(),
+        )
+        .unwrap();
+
+    let binding = ToolExecutionBinding::awaiting_host_projection(
+        PathBuf::from("/"),
+        dir.path().join("scratch"),
+    );
+    let reconciled = service.reconcile(pid.as_u64(), binding).unwrap();
+    let adapter = reconciled.adapter().expect("adapter installed");
+    let sandbox = adapter.sandbox().unwrap();
+    let spec = sandbox.spec();
+
+    // Read-only host projection MUST NEVER be marked writable.
+    assert!(
+        !spec.writable_roots.contains(&proj_root),
+        "RO host projection must stay read-only in sandbox: {:?}",
+        spec.writable_roots
+    );
+    // Personal storage AND native RW grant MUST both be writable and readable.
+    assert!(spec.writable_roots.contains(&personal_root));
+    assert!(spec.writable_roots.contains(&native_root));
+    assert!(spec.readable_roots.contains(&proj_root));
+    assert!(spec.readable_roots.contains(&personal_root));
+    assert!(spec.readable_roots.contains(&native_root));
+    // Layer 1 read denylist from the host projection MUST be preserved in the combined sandbox.
+    assert!(spec.read_denylist.contains(&denied_ssh));
+    // Default cwd from `/` must prefer RW `/mnt/personal`, NOT RO `/mnt/workstation`.
+    assert_eq!(adapter.cwd().unwrap(), personal_root);
+}
+
+#[test]
+fn bash_tool_rejects_unmounted_shared_cwd_instead_of_silently_using_personal() {
+    let substrate = Arc::new(SimulatedVmSubstrate::new());
+    let tool = WorkstationVmBashTool::new_for_test(
+        substrate,
+        VmInstanceHandle {
+            backend: VmBackendKind::Simulated,
+            vm_id: "alan-ws-cwd-check".to_string(),
+            pid: None,
+            detail: "test".to_string(),
+        },
+    );
+
+    // Initial namespace root `/` defaults cleanly to `/personal`.
+    assert_eq!(
+        tool.resolve_guest_cwd(Path::new("/"), None).unwrap(),
+        "/personal"
+    );
+    // Shared cwd inside `/mnt/personal/repo` maps directly to `/personal/repo`.
+    assert_eq!(
+        tool.resolve_guest_cwd(Path::new("/mnt/personal/repo"), None)
+            .unwrap(),
+        "/personal/repo"
+    );
+    // Delegated Host-only project mount NOT mounted in the VM MUST fail closed (never silently `/personal`).
+    let err = tool
+        .resolve_guest_cwd(Path::new("/mnt/project-request-1"), None)
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("not mounted inside the Local VM Workstation"),
+        "expected fail-closed error for unmounted shared cwd, got {err:?}"
+    );
+    // Relative explicit `cwd` under an unmounted shared cwd MUST also fail closed.
+    assert!(
+        tool.resolve_guest_cwd(Path::new("/mnt/project-request-1"), Some("src"))
+            .is_err()
+    );
+    // Explicit absolute `cwd` targeting `/mnt/personal` still works explicitly.
+    assert_eq!(
+        tool.resolve_guest_cwd(Path::new("/mnt/project-request-1"), Some("/mnt/personal"))
+            .unwrap(),
+        "/personal"
+    );
+}
+
+#[test]
+fn apple_container_start_plan_preserves_existing_container_and_restores_overlay_after_rollback() {
+    use super::substrate::{
+        AppleContainerFingerprint, AppleInstanceMeta, AppleStartPlan, apple_container_start_plan,
+        invalidate_apple_container_generation,
+    };
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let ws_root = dir.path().join("ws");
+    let rootfs = ws_root.join("disk/data/rootfs");
+    fs::create_dir_all(&rootfs).unwrap();
+
+    let spec = VmLaunchSpec {
+        workstation_name: "box".to_string(),
+        workstation_root: ws_root.clone(),
+        vm_id: "alan-ws-box".to_string(),
+        runtime_dir: dir.path().join("rt"),
+        disk_image_path: ws_root.join("disk/image/private.img"),
+        personal_dir: ws_root.join("disk/data/personal"),
+        cache_dir: ws_root.join("disk/data/cache"),
+        browser_profile_dir: ws_root.join("disk/data/browser-profile"),
+        rootfs_dir: rootfs.clone(),
+        projection_ap_socket: None,
+        projection_mount_point: None,
+        cpus: 2,
+        memory_mib: 2048,
+        network_enabled: false,
+    };
+    let fp = AppleContainerFingerprint::from_spec(&spec, "img@sha256:aaa");
+
+    // 1. Fresh workstation with no container and no overlay -> RecreateFresh.
+    assert_eq!(
+        apple_container_start_plan(&ws_root, &rootfs, &fp, false),
+        AppleStartPlan::RecreateFresh
+    );
+
+    // 2. Existing container with matching generation + fingerprint -> ReuseExisting (never deletes!).
+    let gen_id = uuid::Uuid::new_v4();
+    fs::write(
+        rootfs.join(".alan-apple-instance.json"),
+        serde_json::to_vec(&AppleInstanceMeta {
+            generation: gen_id,
+            fingerprint: fp.clone(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(ws_root.join(".alan-apple-gen"), format!("{gen_id}\n")).unwrap();
+    fs::write(rootfs.join("rootfs-overlay.tar"), b"tar-bytes").unwrap();
+    assert_eq!(
+        apple_container_start_plan(&ws_root, &rootfs, &fp, true),
+        AppleStartPlan::ReuseExisting
+    );
+
+    // 3. Config change (e.g. CPUs 2 -> 4) -> capture existing overlay before recreating.
+    let mut resized_spec = spec;
+    resized_spec.cpus = 4;
+    let resized_fp = AppleContainerFingerprint::from_spec(&resized_spec, "img@sha256:aaa");
+    assert_eq!(
+        apple_container_start_plan(&ws_root, &rootfs, &resized_fp, true),
+        AppleStartPlan::RecreateAndRestoreOverlay {
+            capture_existing_before_delete: true
+        }
+    );
+
+    // 4. Rollback invalidates `.alan-apple-gen` -> recreate container & restore snapshotted overlay.
+    invalidate_apple_container_generation(&ws_root);
+    assert_eq!(
+        apple_container_start_plan(&ws_root, &rootfs, &fp, true),
+        AppleStartPlan::RecreateAndRestoreOverlay {
+            capture_existing_before_delete: false
+        }
+    );
+}
