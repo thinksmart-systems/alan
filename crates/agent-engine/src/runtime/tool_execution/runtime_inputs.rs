@@ -1,7 +1,8 @@
 use crate::{
     agent_machine::AgentMachine,
-    runtime::transition::{
-        NamespaceAgentFiles, NamespaceHostMountRequests, NamespaceToolExecution,
+    runtime::{
+        async_workstreams::AsyncWorkstreamRegistry,
+        transition::{NamespaceAgentFiles, NamespaceHostMountRequests, NamespaceToolExecution},
     },
 };
 
@@ -12,6 +13,7 @@ pub(crate) struct ToolExecutionRuntime<'a> {
     pub(super) host_mount_requests: NamespaceHostMountRequests,
     pub(super) tool_execution: NamespaceToolExecution,
     pub(super) process_path: String,
+    pub(super) async_workstreams: Option<AsyncWorkstreamRegistry>,
 }
 
 impl<'a> ToolExecutionRuntime<'a> {
@@ -28,6 +30,15 @@ impl<'a> ToolExecutionRuntime<'a> {
             host_mount_requests,
             tool_execution,
             process_path,
+            async_workstreams: None,
         }
+    }
+
+    pub(crate) fn with_async_workstreams(
+        mut self,
+        async_workstreams: AsyncWorkstreamRegistry,
+    ) -> Self {
+        self.async_workstreams = Some(async_workstreams);
+        self
     }
 }

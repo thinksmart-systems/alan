@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::AgentMachine;
 use super::session_allowlist::SessionToolAllowlist;
@@ -125,6 +125,8 @@ pub(super) struct MachineTransitionState {
     session_tool_allowlist: SessionToolAllowlist,
     /// Process-local System 1 observability counters and calibration provenance.
     system1_stats: alan_agent_protocol::UiSystem1Snapshot,
+    /// Terminal tainted async child runs already observed/acknowledged in this context.
+    observed_tainted_async_runs: HashSet<String>,
 }
 
 /// Guardian rejection circuit-breaker thresholds (Codex parity).
@@ -330,6 +332,7 @@ impl AgentMachine {
         self.transition_state.deferred_runtime_actions.clear();
         self.transition_state.session_tool_allowlist = SessionToolAllowlist::default();
         self.transition_state.system1_stats = alan_agent_protocol::UiSystem1Snapshot::empty();
+        self.transition_state.observed_tainted_async_runs.clear();
     }
 
     pub(crate) fn system1_snapshot(&self) -> alan_agent_protocol::UiSystem1Snapshot {
@@ -940,6 +943,14 @@ impl AgentMachine {
         self.transition_state
             .session_tool_allowlist
             .allow(tool_name, capability, arguments);
+    }
+
+    /// Record one terminal tainted async child run as observed in this context.
+    /// Returns `true` if it has not been observed or acknowledged yet.
+    pub(crate) fn mark_tainted_async_run_observed(&mut self, child_run_id: &str) -> bool {
+        self.transition_state
+            .observed_tainted_async_runs
+            .insert(child_run_id.to_string())
     }
 }
 

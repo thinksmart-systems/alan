@@ -145,6 +145,17 @@ async fn machine_ctl_records_become_control_submissions_in_order() {
         .expect("reset-session should produce a submission");
     assert!(matches!(reset.op, Op::ResetSession));
 
+    shell
+        .write("/agent/1/machine/ctl", b"reset-taint")
+        .await
+        .unwrap();
+    let reset_taint = agent_files
+        .read_next_runtime_submission()
+        .await
+        .unwrap()
+        .expect("reset-taint should produce a submission");
+    assert!(matches!(reset_taint.op, Op::ResetContextTaint));
+
     for (verb, expected) in [
         (
             "trust-posture governed",

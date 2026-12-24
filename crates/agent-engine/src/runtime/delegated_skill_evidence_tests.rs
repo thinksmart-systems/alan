@@ -43,9 +43,10 @@ async fn redaction_expansion_preserves_delegated_output_reference_and_child_path
     let id = start().await;
     let status = format!("/agent/1/actions/{id}/status");
     assert_eq!(read_shell_utf8(&shell, &status).await, "running");
-    let output_ref = persist_delegated_child_evidence(&agent_files, &request, &result, Some(&id))
-        .await
-        .expect("redaction-expanded child output should retain a reference");
+    let output_ref =
+        persist_delegated_child_evidence(&agent_files, &request, &result, Some(&id), None)
+            .await
+            .expect("redaction-expanded child output should retain a reference");
     assert_eq!(read_shell_utf8(&shell, &status).await, "completed");
     assert_eq!(output_ref.path, format!("/agent/1/actions/{id}/output"));
     let delegated = result.delegated_result(Some(output_ref.clone()));
@@ -77,7 +78,7 @@ async fn redaction_expansion_preserves_delegated_output_reference_and_child_path
     };
     let id = start().await;
     assert!(
-        persist_delegated_child_evidence(&agent_files, &request, &short, Some(&id))
+        persist_delegated_child_evidence(&agent_files, &request, &short, Some(&id), None)
             .await
             .is_none()
     );
@@ -188,9 +189,10 @@ async fn failed_delegated_evidence_uses_namespace_refs_with_debug_rollout_paths(
         };
 
         let agent_files = state.agent_files();
-        let output_ref = persist_delegated_child_evidence(&agent_files, &request, &result, None)
-            .await
-            .expect("failed child output reference");
+        let output_ref =
+            persist_delegated_child_evidence(&agent_files, &request, &result, None, None)
+                .await
+                .expect("failed child output reference");
         assert!(output_ref.path.starts_with("/agent/1/actions/"));
         assert_eq!(
             output_ref

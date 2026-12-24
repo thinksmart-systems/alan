@@ -416,6 +416,7 @@ impl AgentMachine {
         machine.latest_memory_flush_attempt = recovered_latest_memory_flush_attempt;
         machine.recover_input_queue(&event_records)?;
         machine.evaluation_observation = super::evaluation::recover(&event_records)?;
+        machine.context_taint = super::context_taint::recover(&event_records)?;
         machine.owner_work = super::owner_work::recover(&event_records)?;
         let recovered_budget = super::task_budget::recover(&event_records)?;
         machine.inherited_budget_wait = super::task_budget::waiting::recover_inherited(

@@ -360,14 +360,58 @@ where
             };
             match child_result {
                 Ok(mut child_result) => {
+                    let mount_targets: Vec<String> = request
+                        .host_mounts
+                        .iter()
+                        .map(|mount| mount.target.to_string_lossy().into_owned())
+                        .collect();
+                    let child_taint = super::delegated_child_run::resolve_child_context_taint(
+                        runtime.rollouts_dir(),
+                        &child_result,
+                        &mount_targets,
+                    )
+                    .await;
+                    let propagated_taint = child_taint.is_tainted().then(|| {
+                        crate::agent_machine::TaintProvenance::tainted_subagent(
+                            &request.skill_id,
+                            child_taint.provenance(),
+                        )
+                    });
                     // Settle before returning a budget pause or cancellation.
                     let output_reference = persist_delegated_child_evidence(
                         &runtime.agent_files,
                         &request,
                         &child_result,
                         action_id.as_deref(),
+                        propagated_taint.as_ref(),
                     )
                     .await;
+                    let effective_action_id = action_id.as_deref().or_else(|| {
+                        output_reference
+                            .as_ref()
+                            .and_then(|reference| reference.path.strip_suffix("/output"))
+                            .and_then(|dir| dir.rsplit_once("/actions/"))
+                            .map(|(_, id)| id)
+                            .filter(|id| !id.is_empty() && !id.contains('/'))
+                    });
+                    if let Some(propagated) = propagated_taint.as_ref() {
+                        let derived_child_agent = child_result
+                            .process_path
+                            .strip_prefix("/proc/")
+                            .filter(|pid| !pid.is_empty())
+                            .map(|pid| format!("/agent/{pid}"));
+                        let child_agent_path = child_result
+                            .child_run
+                            .as_ref()
+                            .and_then(|record| record.agent_path.as_deref())
+                            .or(derived_child_agent.as_deref());
+                        runtime.async_workstreams().record_tainted_child_evidence(
+                            runtime.agent_files.agent_path(),
+                            effective_action_id,
+                            child_agent_path,
+                            propagated.clone(),
+                        );
+                    }
                     // Remember which child request to reconnect once its
                     // ancestor extends; the child cannot observe that itself.
                     if let Some(pause) = child_result.pause.as_ref()
@@ -458,6 +502,12 @@ where
                             .child_run_registry()
                             .set_state_ref(child_run_id, reference.clone());
                         child_result.child_run = runtime.child_run_registry().get(child_run_id);
+                    }
+                    if let Some(propagated) = propagated_taint {
+                        runtime
+                            .machine
+                            .mark_context_tainted_durable(propagated)
+                            .await;
                     }
                     (
                         persisted_request,
@@ -708,7 +758,13 @@ fn build_delegated_spawn_spec(
         },
         handles: vec![SpawnHandle::ApprovalScope],
         host_mounts: request.host_mounts.clone(),
-        runtime_overrides: SpawnRuntimeOverrides::default(),
+        runtime_overrides: SpawnRuntimeOverrides {
+            inherited_taint_provenance: runtime
+                .machine
+                .is_context_tainted()
+                .then(|| runtime.machine.context_taint().provenance_summary()),
+            ..SpawnRuntimeOverrides::default()
+        },
         delegated: Some(DelegatedSpawnContext { requirements }),
     })
 }

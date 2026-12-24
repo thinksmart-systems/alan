@@ -112,6 +112,8 @@ pub(crate) struct NamespaceToolActionEvidence<'a> {
     pub(crate) approval: &'a str,
     pub(crate) arguments: &'a serde_json::Value,
     pub(crate) submission_id: Option<&'a str>,
+    pub(crate) capability: alan_agent_protocol::ToolCapability,
+    pub(crate) current_cwd: Option<&'a std::path::Path>,
 }
 
 /// A yield/request record written by the engine under `requests/<id>/`.
@@ -262,10 +264,11 @@ pub(crate) struct NamespaceAgentFiles {
     submission_controls: Arc<std::sync::Mutex<std::collections::HashMap<String, InputControls>>>,
     metrics: Option<crate::runtime::metrics::Sink>,
     action_recorder: Option<crate::rollout::RolloutRecorder>,
+    async_workstreams: super::super::async_workstreams::AsyncWorkstreamRegistry,
 }
 
 impl NamespaceAgentFiles {
-    pub(super) fn agent_path(&self) -> &str {
+    pub(crate) fn agent_path(&self) -> &str {
         &self.agent_path
     }
 
@@ -277,6 +280,25 @@ impl NamespaceAgentFiles {
 
     pub(in crate::runtime) fn root_transport(&self) -> &InProcessTransport {
         &self.root
+    }
+
+    pub(in crate::runtime) fn async_workstreams(
+        &self,
+    ) -> &super::super::async_workstreams::AsyncWorkstreamRegistry {
+        &self.async_workstreams
+    }
+
+    pub(in crate::runtime) fn record_tainted_action_evidence(
+        &self,
+        action_id: &str,
+        provenance: crate::agent_machine::TaintProvenance,
+    ) {
+        self.async_workstreams.record_tainted_child_evidence(
+            &self.agent_path,
+            Some(action_id),
+            None,
+            provenance,
+        );
     }
 }
 
@@ -598,6 +620,7 @@ impl NamespaceRuntimeEnvironment {
             submission_controls: Arc::clone(&self.submission_controls),
             metrics: self.metrics.clone(),
             action_recorder: self.action_recorder.clone(),
+            async_workstreams: self.async_workstreams.clone(),
         }
     }
 

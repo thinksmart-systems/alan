@@ -12,6 +12,7 @@ use crate::rollout::{EffectRecord, RolloutRecorder, build_durable_tool_payload};
 use crate::tape::{ContextItem, ContextItemsDelta, Tape};
 
 mod context_observation;
+pub(crate) mod context_taint;
 pub(crate) mod evaluation;
 pub(crate) mod input_queue;
 pub(crate) mod owner_work;
@@ -31,6 +32,7 @@ pub(crate) use transition_state::{
     TurnActivityState, is_auto_mid_turn_compaction_emergency,
 };
 
+pub use context_taint::{ContextTaintState, TaintProvenance, TaintSourceKind};
 pub use recovery::{
     latest_compaction_attempt_from_rollout_items, latest_memory_flush_attempt_from_rollout_items,
 };
@@ -79,6 +81,8 @@ pub(crate) struct AgentMachine {
     active_turn_response_schema: Option<serde_json::Value>,
     /// Latest provider-reported prompt token anchor for incremental budget calibration.
     prompt_budget_anchor: Option<context_observation::PromptBudgetAnchor>,
+    /// Persisted coarse-grained taint state for untrusted external content ingestion.
+    pub(crate) context_taint: ContextTaintState,
 }
 
 pub use crate::tape::{Message, MessageRole};
@@ -108,6 +112,7 @@ impl AgentMachine {
             responses_continuation: None,
             active_turn_response_schema: None,
             prompt_budget_anchor: None,
+            context_taint: ContextTaintState::default(),
         }
     }
 
@@ -230,30 +235,10 @@ impl AgentMachine {
         )
         .await?;
         let memory_record_id = recorder.rollout_id().to_string();
-
-        Ok(Self {
-            tape: Tape::new(),
-            recorder: Some(recorder),
-            memory_record_id,
-            has_active_task: false,
-            transition_state: MachineTransitionState::default(),
-            effect_index: HashMap::new(),
-            last_turn_context_snapshot_fingerprint: None,
-            user_turn_ordinal: 0,
-            compaction_failure_streak: 0,
-            latest_compaction_attempt: None,
-            latest_memory_flush_attempt: None,
-            evaluation_observation: None,
-            owner_work: None,
-            task_budget: None,
-            task_budget_wait: None,
-            inherited_budget_wait: None,
-            pending_delegated_resumes: Vec::new(),
-            auto_memory_flush_attempted_in_cycle: false,
-            responses_continuation: None,
-            active_turn_response_schema: None,
-            prompt_budget_anchor: None,
-        })
+        let mut machine = Self::new();
+        machine.recorder = Some(recorder);
+        machine.memory_record_id = memory_record_id;
+        Ok(machine)
     }
 
     /// Create a new machine with recorder under a specific rollouts directory.
@@ -579,6 +564,7 @@ impl AgentMachine {
         self.has_active_task = false;
         self.last_turn_context_snapshot_fingerprint = None;
         self.prompt_budget_anchor = None;
+        self.context_taint = ContextTaintState::default();
         self.clear_responses_continuation("machine_cleared");
     }
 
@@ -615,6 +601,7 @@ impl AgentMachine {
         self.pending_delegated_resumes.clear();
         self.auto_memory_flush_attempted_in_cycle = false;
         self.active_turn_response_schema = None;
+        self.context_taint = ContextTaintState::default();
         self.memory_record_id = uuid::Uuid::new_v4().to_string();
 
         if let Some(old_recorder) = self.recorder.take() {

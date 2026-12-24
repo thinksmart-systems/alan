@@ -292,6 +292,9 @@ pub struct AgentProcessConfig {
     pub project_startup_context: Option<super::ProjectStartupContext>,
     /// When true, bypass Project Ledger prompt injection and workstream ledger persistence.
     pub ephemeral_context: bool,
+    /// Optional inherited context-taint state applied durably when launching a child Process
+    /// spawned by an already-tainted parent (prevents external egress laundering).
+    pub initial_context_taint: Option<crate::agent_machine::ContextTaintState>,
 }
 
 impl std::fmt::Debug for AgentProcessConfig {
@@ -308,6 +311,13 @@ impl std::fmt::Debug for AgentProcessConfig {
                 &self.project_startup_context.is_some(),
             )
             .field("ephemeral_context", &self.ephemeral_context)
+            .field(
+                "has_initial_context_taint",
+                &self
+                    .initial_context_taint
+                    .as_ref()
+                    .is_some_and(crate::agent_machine::ContextTaintState::is_tainted),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -329,6 +339,7 @@ impl Default for AgentProcessConfig {
             tool_policy_hook: None,
             project_startup_context: None,
             ephemeral_context: false,
+            initial_context_taint: None,
         }
     }
 }
@@ -337,19 +348,7 @@ impl From<crate::config::Config> for AgentProcessConfig {
     fn from(config: crate::config::Config) -> Self {
         Self {
             agent_config: AgentConfig::from(config),
-            core_config_source: crate::ConfigSourceKind::Default,
-            agent_definition: crate::ResolvedAgentDefinition::default(),
-            namespace_cwd: PathBuf::from("/"),
-            memory_store_bound: false,
-            store_bindings: None,
-            memory_store_backing: None,
-            recovery_rollout_path: None,
-            trust_posture: crate::policy::TrustPosture::Governed,
-            system_prompt_mode: crate::SystemPromptMode::Append,
-            response_schema: None,
-            tool_policy_hook: None,
-            project_startup_context: None,
-            ephemeral_context: false,
+            ..Self::default()
         }
     }
 }
@@ -359,18 +358,7 @@ impl From<crate::LoadedConfig> for AgentProcessConfig {
         Self {
             agent_config: AgentConfig::from(loaded.config),
             core_config_source: loaded.source,
-            agent_definition: crate::ResolvedAgentDefinition::default(),
-            namespace_cwd: PathBuf::from("/"),
-            memory_store_bound: false,
-            store_bindings: None,
-            memory_store_backing: None,
-            recovery_rollout_path: None,
-            trust_posture: crate::policy::TrustPosture::Governed,
-            system_prompt_mode: crate::SystemPromptMode::Append,
-            response_schema: None,
-            tool_policy_hook: None,
-            project_startup_context: None,
-            ephemeral_context: false,
+            ..Self::default()
         }
     }
 }
@@ -445,6 +433,20 @@ impl AgentProcessConfig {
             .unwrap_or(crate::policy::TrustPosture::Governed);
         child.project_startup_context = None;
         child.ephemeral_context = false;
+        // Derive inherited taint strictly from the live parent's spawn override, never
+        // from this config's startup `initial_context_taint` snapshot (which becomes
+        // stale once the parent clears taint via `/new` or `ResetContextTaint`).
+        child.initial_context_taint = spec
+            .runtime_overrides
+            .inherited_taint_provenance
+            .as_deref()
+            .map(|summary| {
+                let mut inherited_taint = crate::agent_machine::ContextTaintState::default();
+                inherited_taint.record_provenance(
+                    crate::agent_machine::TaintProvenance::inherited_from_parent(summary),
+                );
+                inherited_taint
+            });
         child
     }
 

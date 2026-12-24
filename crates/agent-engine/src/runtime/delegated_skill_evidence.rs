@@ -84,6 +84,7 @@ pub(super) async fn persist_delegated_child_evidence(
     request: &DelegatedSkillInvocationRequest,
     result: &ChildRuntimeResult,
     running: Option<&str>,
+    taint_provenance: Option<&crate::agent_machine::TaintProvenance>,
 ) -> Option<DelegatedSkillOutputRef> {
     let redacted = redact_durable_evidence_text(&result.output_text);
     let has_output = !result.output_text.trim().is_empty();
@@ -104,6 +105,9 @@ pub(super) async fn persist_delegated_child_evidence(
         .and_then(|record| record.agent_path.as_deref())
     {
         result_doc["child_agent_path"] = json!(agent_path);
+    }
+    if let Some(provenance) = taint_provenance {
+        result_doc["taint_provenance"] = json!(provenance);
     }
     let mut record = NamespaceActionRecord::new(
         format!("delegate:{}", request.skill_id),

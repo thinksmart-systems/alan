@@ -58,6 +58,7 @@ async fn run_blocked_effect(
                 tool_arguments: &call.arguments,
                 tool_timeout_secs: 1,
                 tool_capability: ToolCapability::Write,
+                current_tool_cwd: None,
                 tool_audit: None,
                 approval: "not_required",
                 allow_approved_unknown_effect_execution: false,

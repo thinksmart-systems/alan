@@ -21,6 +21,7 @@ struct PreparedToolAction {
     output: String,
     exit_code: i32,
     action_record: NamespaceActionRecord,
+    taint_provenance: Option<crate::agent_machine::TaintProvenance>,
 }
 
 impl NamespaceToolExecution {
@@ -231,6 +232,10 @@ impl NamespaceToolExecution {
                 let mut pending =
                     PendingActionPublication::with_retained_id(prepared.action_record, action_id);
                 let action_id = self.agent_files.publish_action(&mut pending).await?;
+                if let Some(provenance) = prepared.taint_provenance {
+                    self.agent_files
+                        .record_tainted_action_evidence(&action_id, provenance);
+                }
                 Ok(NamespaceToolActionOutput {
                     action_id,
                     pid: prepared.pid,
@@ -451,6 +456,7 @@ impl NamespaceToolExecution {
         let mut result_doc = serde_json::json!({
             "exit_code": action_exit_code,
         });
+        let mut taint_provenance = None;
         if let Some(evidence) = evidence {
             result_doc["call_id"] = serde_json::json!(evidence.call_id);
             result_doc["submission_id"] = serde_json::json!(evidence.submission_id);
@@ -468,6 +474,21 @@ impl NamespaceToolExecution {
                 evidence.arguments,
                 &payload,
             )?;
+            let payload_success =
+                payload.get("success").and_then(serde_json::Value::as_bool) != Some(false);
+            let ingested = crate::runtime::tool_execution::collect_ingested_taint_provenances(
+                tool_name,
+                evidence.arguments,
+                evidence.capability,
+                evidence.current_cwd,
+                payload_success,
+                Some(&payload),
+                Some(self.agent_files.async_workstreams()),
+            );
+            if let Some(provenance) = ingested.into_iter().next() {
+                result_doc["taint_provenance"] = serde_json::json!(&provenance);
+                taint_provenance = Some(provenance);
+            }
             if action_exit_code == 0
                 && executable == format!("/bin/{tool_name}")
                 && let Some(context) = read_only_before
@@ -496,6 +517,7 @@ impl NamespaceToolExecution {
             output: result.output,
             exit_code: action_exit_code,
             action_record,
+            taint_provenance,
         })
     }
 
@@ -508,6 +530,10 @@ impl NamespaceToolExecution {
             .agent_files
             .write_action(prepared.action_record)
             .await?;
+        if let Some(provenance) = prepared.taint_provenance {
+            self.agent_files
+                .record_tainted_action_evidence(&action_id, provenance);
+        }
         Ok(NamespaceToolActionOutput {
             action_id,
             pid: prepared.pid,
@@ -613,6 +639,22 @@ impl StreamingBashAction {
             evidence.map_or(&serde_json::Value::Null, |ev| ev.arguments),
             &outcome,
         );
+        let aborted_taint = evidence.and_then(|ev| {
+            crate::runtime::tool_execution::collect_ingested_taint_provenances(
+                "bash",
+                ev.arguments,
+                ev.capability,
+                ev.current_cwd,
+                false,
+                Some(&outcome),
+                Some(agent_files.async_workstreams()),
+            )
+            .into_iter()
+            .next()
+        });
+        if let Some(provenance) = aborted_taint.as_ref() {
+            envelope["taint_provenance"] = serde_json::json!(provenance);
+        }
         let output = redact_durable_evidence_text(
             &serde_json::json!({"stdout": "", "stderr": err.to_string()}).to_string(),
         )
@@ -629,6 +671,9 @@ impl StreamingBashAction {
             PendingActionPublication::with_retained_id(record, self.action_id.clone());
         if let Err(publish_err) = agent_files.publish_action(&mut pending).await {
             tracing::debug!(error = %publish_err, "failed to publish aborted streaming bash action");
+        }
+        if let Some(provenance) = aborted_taint {
+            agent_files.record_tainted_action_evidence(&self.action_id, provenance);
         }
     }
 }

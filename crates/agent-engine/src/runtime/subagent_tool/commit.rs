@@ -50,6 +50,7 @@ pub(in crate::runtime) async fn finalize_action_record(
     kind: &PreparedSubagent,
     label: &str,
     result: &ChildRuntimeResult,
+    taint_provenance: Option<&crate::agent_machine::TaintProvenance>,
 ) -> Option<crate::skills::DelegatedSkillOutputRef> {
     let action_id = action_id?;
     let redacted = redact_durable_evidence_text(&result.output_text);
@@ -89,6 +90,9 @@ pub(in crate::runtime) async fn finalize_action_record(
     if let Some(error) = result.error_message.as_deref() {
         doc["error"] = json!(error);
     }
+    if let Some(provenance) = taint_provenance {
+        doc["taint_provenance"] = json!(provenance);
+    }
     let tool_name = format!("subagent:{}", kind.request.role);
     let mut record = NamespaceActionRecord::new(tool_name, state_label)
         .with_result(doc.to_string())
@@ -121,6 +125,7 @@ pub(super) async fn record_slot_completion<E, F>(
     child_run_ref: Option<DelegatedChildRunReference>,
     workstream_record: Option<&WorkstreamRecord>,
     merge_handoff: Option<&WorkspaceMergeHandoff>,
+    child_context_taint: Option<&crate::agent_machine::ContextTaintState>,
     prelaunch_rejected: bool,
     status_override: Option<&str>,
     emit: &mut E,
@@ -229,6 +234,22 @@ where
                 tracing::warn!(%err, "Failed to commit child memory_proposals to /mnt/mem");
             }
         }
+    }
+    if let Some(child_taint) = child_context_taint.filter(|state| state.is_tainted()) {
+        let subagent_label = request
+            .stream_name
+            .as_deref()
+            .unwrap_or(request.role.as_str());
+        let propagated = crate::agent_machine::TaintProvenance::tainted_subagent(
+            subagent_label,
+            child_taint.provenance(),
+        );
+        runtime
+            .machine
+            .mark_context_tainted_durable(propagated)
+            .await;
+        tape_payload["context_tainted"] = json!(true);
+        tape_payload["taint_provenance"] = json!(child_taint.provenance());
     }
     let rollout_payload = if let Some(child_run_ref) = child_run_ref {
         let mut payload = tape_payload.clone();

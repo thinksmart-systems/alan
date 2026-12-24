@@ -35,6 +35,7 @@ pub(super) struct ToolExecutionRequest<'a> {
     pub(super) tool_arguments: &'a Value,
     pub(super) tool_timeout_secs: usize,
     pub(super) tool_capability: ToolCapability,
+    pub(super) current_tool_cwd: Option<&'a std::path::Path>,
     pub(super) tool_audit: Option<ToolDecisionAudit>,
     pub(super) approval: &'static str,
     pub(super) allow_approved_unknown_effect_execution: bool,
@@ -63,6 +64,7 @@ where
         tool_arguments,
         tool_timeout_secs,
         tool_capability,
+        current_tool_cwd,
         tool_audit,
         approval,
         allow_approved_unknown_effect_execution,
@@ -173,6 +175,18 @@ where
         runtime
             .machine
             .add_tool_message(&tool_call.id, &tool_call.name, replay_payload.clone());
+        record_taint_if_ingested(
+            runtime.machine,
+            &runtime.agent_files,
+            &tool_call.name,
+            tool_arguments,
+            tool_capability,
+            current_tool_cwd,
+            success,
+            Some(&replay_payload),
+            runtime.async_workstreams.as_ref(),
+        )
+        .await;
         if let Some(effect) = effect_lifecycle.as_ref() {
             effect.commit_replay(runtime.machine, dedupe_reason);
         }
@@ -224,6 +238,8 @@ where
             approval,
             arguments: tool_arguments,
             submission_id: runtime.machine.current_submission_id(),
+            capability: tool_capability,
+            current_cwd: current_tool_cwd,
         },
         tool_arguments.clone(),
         cancel,
@@ -259,17 +275,36 @@ where
     }
     // Preserve the spawned Process before cancellation resets transition state.
     if task_cancel.is_cancelled() {
-        let payload = match &tool_result {
-            Ok(value) => Some(tool_payload_for_tape(&runtime.agent_files, value).await),
+        let (payload, payload_success) = match &tool_result {
+            Ok(value) => (
+                Some(tool_payload_for_tape(&runtime.agent_files, value).await),
+                value.get("success").and_then(Value::as_bool) != Some(false),
+            ),
             Err(error) if error.downcast_ref::<NamespaceToolProcessError>().is_some() => {
-                Some(tool_error_payload(error))
+                (Some(tool_error_payload(error)), false)
             }
-            Err(_) => None,
+            Err(_) => (None, false),
         };
         if let Some(payload) = payload {
+            let taint_payload = match &tool_result {
+                Ok(value) => value,
+                Err(_) => &payload,
+            };
             runtime
                 .machine
-                .add_tool_message(&tool_call.id, &tool_call.name, payload);
+                .add_tool_message(&tool_call.id, &tool_call.name, payload.clone());
+            record_taint_if_ingested(
+                runtime.machine,
+                &runtime.agent_files,
+                &tool_call.name,
+                tool_arguments,
+                tool_capability,
+                current_tool_cwd,
+                payload_success,
+                Some(taint_payload),
+                runtime.async_workstreams.as_ref(),
+            )
+            .await;
         }
     }
     if task_cancel.is_cancelled()
@@ -314,6 +349,18 @@ where
             runtime
                 .machine
                 .add_tool_message(&tool_call.id, &tool_call.name, tape_value);
+            record_taint_if_ingested(
+                runtime.machine,
+                &runtime.agent_files,
+                &tool_call.name,
+                tool_arguments,
+                tool_capability,
+                current_tool_cwd,
+                payload_success,
+                Some(&value),
+                runtime.async_workstreams.as_ref(),
+            )
+            .await;
             info!(
                 tool_name = %tool_call.name,
                 elapsed_ms = tool_start.elapsed().as_millis(),
@@ -354,7 +401,19 @@ where
             );
             runtime
                 .machine
-                .add_tool_message(&tool_call.id, &tool_call.name, error_payload);
+                .add_tool_message(&tool_call.id, &tool_call.name, error_payload.clone());
+            record_taint_if_ingested(
+                runtime.machine,
+                &runtime.agent_files,
+                &tool_call.name,
+                tool_arguments,
+                tool_capability,
+                current_tool_cwd,
+                false,
+                Some(&error_payload),
+                runtime.async_workstreams.as_ref(),
+            )
+            .await;
             info!(
                 tool_name = %tool_call.name,
                 elapsed_ms = tool_start.elapsed().as_millis(),
@@ -364,6 +423,108 @@ where
             );
             Ok(ToolExecutionOutcome::Completed)
         }
+    }
+}
+
+pub(super) fn collect_ingested_taint_provenances(
+    tool_name: &str,
+    tool_arguments: &Value,
+    tool_capability: ToolCapability,
+    current_tool_cwd: Option<&std::path::Path>,
+    payload_success: bool,
+    tool_payload: Option<&Value>,
+    async_workstreams: Option<&super::async_workstreams::AsyncWorkstreamRegistry>,
+) -> Vec<crate::agent_machine::TaintProvenance> {
+    // Avoid false taint when a local read tool fails (e.g. ENOENT on an unmounted path),
+    // while failing closed whenever external content was read or a remote/MCP/web tool executed.
+    if !payload_success && matches!(tool_name, "read_file" | "list_dir" | "glob" | "grep") {
+        return Vec::new();
+    }
+    let mut provenances = Vec::new();
+    let mut push = |provenance: crate::agent_machine::TaintProvenance| {
+        if !provenances.contains(&provenance) {
+            provenances.push(provenance);
+        }
+    };
+    if let Some(provenance) = crate::policy::classify_taint_ingestion(
+        tool_name,
+        tool_arguments,
+        tool_capability,
+        current_tool_cwd,
+    ) {
+        push(provenance);
+    }
+    if let Some(payload) = tool_payload {
+        for provenance in
+            crate::policy::classify_taint_in_tool_payload(tool_name, payload, current_tool_cwd)
+        {
+            push(provenance);
+        }
+    }
+    if let Some(registry) = async_workstreams
+        && !tool_name.trim().eq_ignore_ascii_case("write_file")
+    {
+        for path in
+            crate::policy::collect_call_absolute_paths(tool_name, tool_arguments, current_tool_cwd)
+        {
+            if let Some(provenance) = registry.tainted_provenance_for_path(&path) {
+                push(provenance);
+            }
+        }
+        if let Some(payload) = tool_payload {
+            for path in
+                crate::policy::collect_tool_payload_paths(tool_name, payload, current_tool_cwd)
+            {
+                if let Some(provenance) = registry.tainted_provenance_for_path(&path) {
+                    push(provenance);
+                }
+            }
+        }
+    }
+    provenances
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Taint ingestion inspection passes machine, tool call inputs, output payload, and async registry directly"
+)]
+async fn record_taint_if_ingested(
+    machine: &mut crate::agent_machine::AgentMachine,
+    agent_files: &NamespaceAgentFiles,
+    tool_name: &str,
+    tool_arguments: &Value,
+    tool_capability: ToolCapability,
+    current_tool_cwd: Option<&std::path::Path>,
+    payload_success: bool,
+    tool_payload: Option<&Value>,
+    async_workstreams: Option<&super::async_workstreams::AsyncWorkstreamRegistry>,
+) {
+    let provenances = collect_ingested_taint_provenances(
+        tool_name,
+        tool_arguments,
+        tool_capability,
+        current_tool_cwd,
+        payload_success,
+        tool_payload,
+        async_workstreams,
+    );
+    if let (Some(first), Some(action_id), Some(registry)) = (
+        provenances.first(),
+        tool_payload
+            .and_then(|payload| payload.get("action_id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty() && !id.contains('/')),
+        async_workstreams,
+    ) {
+        registry.record_tainted_child_evidence(
+            agent_files.agent_path(),
+            Some(action_id),
+            None,
+            first.clone(),
+        );
+    }
+    for provenance in provenances {
+        machine.mark_context_tainted_durable(provenance).await;
     }
 }
 

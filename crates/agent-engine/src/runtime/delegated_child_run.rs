@@ -386,6 +386,62 @@ fn truncate_text_with_suffix(text: &str, max_chars: usize, suffix: &str) -> Stri
     truncated
 }
 
+/// Resolve whether a completed delegated child became tainted during execution.
+///
+/// Inspects the child's verified durable rollout when available (including the checkpoint
+/// rollout recorded on an inherited task-budget pause). If durable rollout evidence is
+/// unavailable for a child that executed or produced output (e.g., best-effort in-memory
+/// durability or an unreadable rollout), fails closed rather than inferring cleanliness from
+/// mount names alone.
+pub(in crate::runtime) async fn resolve_child_context_taint(
+    rollouts_dir: Option<&std::path::Path>,
+    result: &ChildRuntimeResult,
+    allowed_mounts: &[String],
+) -> crate::agent_machine::ContextTaintState {
+    let direct_rollout = result.rollout_path.clone().or_else(|| {
+        result
+            .pause
+            .as_ref()
+            .and_then(|pause| pause.inherited.as_ref())
+            .map(|inherited| inherited.rollout_path.trim())
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+    });
+    let rollout_path = match direct_rollout {
+        Some(path) => Some(path),
+        None => super::subagent_tool::resolve_child_rollout(rollouts_dir, result).await,
+    };
+    if let Some(path) = rollout_path
+        && let Some(recovered) =
+            crate::agent_machine::context_taint::read_from_rollout_path(&path).await
+    {
+        return recovered;
+    }
+
+    if result.process_path.is_empty()
+        && result.child_run_id.is_none()
+        && result.output_text.trim().is_empty()
+        && result.structured_output.is_none()
+    {
+        return crate::agent_machine::ContextTaintState::default();
+    }
+
+    let mut fallback = crate::agent_machine::ContextTaintState::default();
+    for mount in allowed_mounts {
+        if let Some((kind, normalized)) = crate::policy::classify_untrusted_mount_path(mount) {
+            fallback
+                .record_provenance(crate::agent_machine::TaintProvenance::new(kind, normalized));
+        }
+    }
+    if !fallback.is_tainted() {
+        fallback.record_provenance(crate::agent_machine::TaintProvenance::new(
+            crate::agent_machine::TaintSourceKind::TaintedSubagent,
+            "unverified_child_evidence:rollout_unavailable",
+        ));
+    }
+    fallback
+}
+
 #[cfg(test)]
 #[path = "delegated_child_run_tests.rs"]
 mod tests;

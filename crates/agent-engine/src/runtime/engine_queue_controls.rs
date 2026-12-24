@@ -92,6 +92,7 @@ impl RuntimeSubmissionQueues {
             incoming.op,
             Op::SelectProjectDirectory { .. }
                 | Op::ResetSession
+                | Op::ResetContextTaint
                 | Op::SetTrustPosture { .. }
                 | Op::ContinueQueue
                 | Op::DiscardQueue
@@ -271,6 +272,7 @@ impl RuntimeSubmissionQueues {
                     | Op::SelectModel { .. }
                     | Op::SelectProjectDirectory { .. }
                     | Op::ResetSession
+                    | Op::ResetContextTaint
                     | Op::SetTrustPosture { .. }
             ) {
                 return Some(input);
@@ -326,7 +328,10 @@ impl RuntimeSubmissionQueues {
         if cancel.is_some()
             && matches!(
                 submission.op,
-                Op::SelectProjectDirectory { .. } | Op::ResetSession | Op::SetTrustPosture { .. }
+                Op::SelectProjectDirectory { .. }
+                    | Op::ResetSession
+                    | Op::ResetContextTaint
+                    | Op::SetTrustPosture { .. }
             )
         {
             match &submission.op {
@@ -342,6 +347,12 @@ impl RuntimeSubmissionQueues {
                 }
                 Op::ResetSession => {
                     let msg = "Session reset requires settled work; interrupt first.";
+                    let _ = crate::runtime::ui_surfaces::warning(files, msg).await;
+                    self.emit_ctl_result(files, &submission.id, false, Some(msg.to_owned()))
+                        .await;
+                }
+                Op::ResetContextTaint => {
+                    let msg = "Context taint reset requires settled work; wait for completion or interrupt.";
                     let _ = crate::runtime::ui_surfaces::warning(files, msg).await;
                     self.emit_ctl_result(files, &submission.id, false, Some(msg.to_owned()))
                         .await;

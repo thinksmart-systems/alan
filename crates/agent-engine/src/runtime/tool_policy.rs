@@ -1,5 +1,9 @@
 use serde_json::json;
 
+/// Policy audit source tag used when the V0 `context_tainted` egress gate forces
+/// explicit single-action human confirmation.
+pub(super) const CONTEXT_TAINT_GATE_POLICY_SOURCE: &str = "context_taint_gate";
+
 #[derive(Debug, Clone)]
 pub(super) enum ToolPolicyDecision {
     Allow {
@@ -237,12 +241,13 @@ pub(super) fn evaluate_tool_policy(
         capability,
         current_cwd,
         confinement,
+        None,
     )
 }
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "Explicit posture-aware policy evaluation separates posture, delegation, cwd, and confinement inputs"
+    reason = "Explicit posture-aware policy evaluation separates posture, delegation, cwd, confinement, and context-taint inputs"
 )]
 pub(super) fn evaluate_tool_policy_with_posture(
     policy_engine: &crate::policy::PolicyEngine,
@@ -254,6 +259,7 @@ pub(super) fn evaluate_tool_policy_with_posture(
     capability: alan_agent_protocol::ToolCapability,
     current_cwd: Option<&std::path::Path>,
     confinement: SandboxConfinement,
+    context_taint: Option<&crate::agent_machine::ContextTaintState>,
 ) -> ToolPolicyDecision {
     let raw_sandbox_backend = crate::tools::active_backend_name();
     let sandbox_backend = if trust_posture.is_unsandboxed_host_account() {
@@ -266,8 +272,30 @@ pub(super) fn evaluate_tool_policy_with_posture(
     } else {
         crate::tools::active_backend_path_mode().to_string()
     };
+    let taint_gate = match context_taint.filter(|state| state.is_tainted()) {
+        Some(state) => crate::policy::classify_taint_gated_action(
+            tool_name,
+            arguments,
+            capability,
+            current_cwd,
+        )
+        .map(|gated| (state, gated)),
+        None => None,
+    };
 
     if trust_posture.bypasses_action_approvals() {
+        if let Some((taint_state, gated)) = taint_gate {
+            return build_taint_gated_escalation(
+                taint_state,
+                &gated,
+                governance,
+                tool_name,
+                arguments,
+                capability,
+                sandbox_backend,
+                &path_mode,
+            );
+        }
         return ToolPolicyDecision::Allow {
             audit: alan_agent_protocol::ToolDecisionAudit {
                 policy_source: "trust_posture".to_string(),
@@ -439,6 +467,21 @@ pub(super) fn evaluate_tool_policy_with_posture(
         policy_source = "safe_degradation".to_string();
     }
 
+    if action != crate::policy::PolicyAction::Deny
+        && let Some((taint_state, gated)) = taint_gate
+    {
+        return build_taint_gated_escalation(
+            taint_state,
+            &gated,
+            governance,
+            tool_name,
+            arguments,
+            capability,
+            sandbox_backend,
+            &path_mode,
+        );
+    }
+
     match action {
         crate::policy::PolicyAction::Allow => ToolPolicyDecision::Allow {
             audit: alan_agent_protocol::ToolDecisionAudit {
@@ -501,6 +544,70 @@ pub(super) fn evaluate_tool_policy_with_posture(
                 sandbox_backend: sandbox_backend.to_string(),
                 path_mode: Some(path_mode),
             },
+        },
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Taint-gated escalation builder preserves full tool_escalation audit and confirmation fields"
+)]
+fn build_taint_gated_escalation(
+    taint_state: &crate::agent_machine::ContextTaintState,
+    gated: &crate::policy::TaintGatedAction,
+    governance: &alan_agent_protocol::GovernanceConfig,
+    tool_name: &str,
+    arguments: &serde_json::Value,
+    capability: alan_agent_protocol::ToolCapability,
+    sandbox_backend: &str,
+    path_mode: &str,
+) -> ToolPolicyDecision {
+    let provenance_summary = taint_state.provenance_summary();
+    let full_reason = format!("{} (taint provenance: {provenance_summary})", gated.reason);
+    let summary = format!(
+        "Confirm tainted {} for '{}'? (tainted by: {provenance_summary})",
+        gated.category.label(),
+        tool_name
+    );
+    let capability_kind = capability_label(capability).to_string();
+    ToolPolicyDecision::Escalate {
+        route: EscalationRoute::AlwaysHuman,
+        summary,
+        details: json!({
+            "kind": "tool_escalation",
+            "tool_name": tool_name,
+            "arguments": arguments,
+            "capability": capability_label(capability),
+            "reason": full_reason,
+            "context_taint": {
+                "context_tainted": true,
+                "category": gated.category.as_str(),
+                "provenance": taint_state.provenance(),
+                "provenance_summary": provenance_summary,
+            },
+            "presentation": super::tool_presentation::pre_execution_tool_presentation(
+                tool_name,
+                arguments,
+            )
+            .and_then(|p| serde_json::to_value(p).ok()),
+            "governance": governance,
+            "policy": {
+                "source": CONTEXT_TAINT_GATE_POLICY_SOURCE,
+                "rule_id": gated.rule_id,
+                "reason": full_reason,
+                "action": "escalate"
+            },
+            "sandbox_backend": sandbox_backend,
+            "path_mode": path_mode
+        }),
+        audit: alan_agent_protocol::ToolDecisionAudit {
+            policy_source: CONTEXT_TAINT_GATE_POLICY_SOURCE.to_string(),
+            rule_id: Some(gated.rule_id.to_string()),
+            action: "escalate".to_string(),
+            reason: Some(full_reason),
+            capability: capability_kind,
+            sandbox_backend: sandbox_backend.to_string(),
+            path_mode: Some(path_mode.to_string()),
         },
     }
 }

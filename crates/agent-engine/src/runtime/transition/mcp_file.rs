@@ -167,6 +167,7 @@ where
         audit: audit.clone(),
     })
     .await;
+    let capability = p.effect.capability();
     let result = tokio::select! {
         biased;
         _ = cancel.cancelled()=>None,
@@ -185,6 +186,12 @@ where
     state
         .machine
         .add_tool_message(&call.id, &call.name, payload.clone());
+    if result.is_some()
+        && let Some(provenance) =
+            crate::policy::classify_taint_ingestion(&call.name, &call.arguments, capability, None)
+    {
+        state.machine.mark_context_tainted_durable(provenance).await;
+    }
     emit(Event::ToolCallCompleted {
         presentation: None,
         id: call.id.clone(),

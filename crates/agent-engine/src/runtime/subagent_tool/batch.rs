@@ -77,7 +77,7 @@ pub(in crate::runtime) enum ExecutedSlotOutcome {
         result: Box<ChildRuntimeResult>,
         merge_handoff: Option<WorkspaceMergeHandoff>,
     },
-    BackgroundDispatched(AsyncWorkstreamInfo),
+    BackgroundDispatched(Box<AsyncWorkstreamInfo>),
 }
 
 /// Result of executing one prepared slot in `JoinSet` (pure data, no `&mut AgentMachine`).
@@ -244,6 +244,10 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
                         {
                             apply_isolated_workspace_to_spawn_spec(&mut spec, isolated);
                         }
+                        if runtime.machine.is_context_tainted() {
+                            spec.runtime_overrides.inherited_taint_provenance =
+                                Some(runtime.machine.context_taint().provenance_summary());
+                        }
                         let lease = if request.background {
                             match runtime.authorize_async_workstream().await {
                                 Ok(lease) => Ok(lease),
@@ -338,7 +342,7 @@ pub(in crate::runtime) async fn execute_prepared_slot_with_async(
                 async_launch_fn,
             )
             .await
-            .map(ExecutedSlotOutcome::BackgroundDispatched)
+            .map(|info| ExecutedSlotOutcome::BackgroundDispatched(Box::new(info)))
         }
         Ok((child_runtime, spec, resume)) => {
             if cancel.is_cancelled() {
@@ -423,7 +427,7 @@ where
 {
     match slot.outcome {
         Ok(ExecutedSlotOutcome::BackgroundDispatched(info)) => {
-            commit_background_dispatched_slot(runtime, &slot.tool_call, &slot.kind, info, emit)
+            commit_background_dispatched_slot(runtime, &slot.tool_call, &slot.kind, *info, emit)
                 .await
         }
         Ok(ExecutedSlotOutcome::Completed {
@@ -432,6 +436,49 @@ where
         }) => {
             let mut child_result = *boxed_result;
             let tracked = slot.kind.workstream.as_ref();
+            let mut child_mount_targets = slot.kind.request.allowed_mounts.clone();
+            child_mount_targets.extend(
+                slot.kind
+                    .request
+                    .host_mounts
+                    .iter()
+                    .map(|mount| mount.target.to_string_lossy().into_owned()),
+            );
+            let child_taint = super::super::delegated_child_run::resolve_child_context_taint(
+                runtime.rollouts_dir(),
+                &child_result,
+                &child_mount_targets,
+            )
+            .await;
+            let propagated_taint = child_taint.is_tainted().then(|| {
+                let subagent_label = slot
+                    .kind
+                    .request
+                    .stream_name
+                    .as_deref()
+                    .unwrap_or(slot.kind.request.role.as_str());
+                let propagated = crate::agent_machine::TaintProvenance::tainted_subagent(
+                    subagent_label,
+                    child_taint.provenance(),
+                );
+                let derived_child_agent = child_result
+                    .process_path
+                    .strip_prefix("/proc/")
+                    .filter(|pid| !pid.is_empty())
+                    .map(|pid| format!("/agent/{pid}"));
+                let child_agent_path = child_result
+                    .child_run
+                    .as_ref()
+                    .and_then(|record| record.agent_path.as_deref())
+                    .or(derived_child_agent.as_deref());
+                runtime.async_workstreams().record_tainted_child_evidence(
+                    runtime.agent_files.agent_path(),
+                    slot.action_id.as_deref(),
+                    child_agent_path,
+                    propagated.clone(),
+                );
+                propagated
+            });
             if let Some(pause) = child_result.pause.as_ref()
                 && let Some(inherited) = pause.inherited.clone()
             {
@@ -506,6 +553,7 @@ where
                     &slot.kind,
                     &slot.label,
                     &child_result,
+                    propagated_taint.as_ref(),
                 )
                 .await;
                 return Ok(VirtualToolOutcome::EndTurn);
@@ -517,6 +565,7 @@ where
                 &slot.kind,
                 &slot.label,
                 &child_result,
+                propagated_taint.as_ref(),
             )
             .await;
             let updated_workstream = finalize_tracked_workstream(
@@ -546,6 +595,7 @@ where
                 child_run_ref,
                 updated_workstream.as_ref(),
                 merge_handoff.as_ref(),
+                child_taint.is_tainted().then_some(&child_taint),
                 false,
                 None,
                 emit,
@@ -595,6 +645,7 @@ where
                 &slot.kind,
                 &slot.label,
                 &failed_child,
+                None,
             )
             .await;
             let updated_workstream = finalize_tracked_workstream(
@@ -617,6 +668,7 @@ where
                 None,
                 updated_workstream.as_ref(),
                 None,
+                None,
                 true,
                 Some(error_kind),
                 emit,
@@ -637,6 +689,7 @@ where
                     &slot.kind,
                     &slot.label,
                     &failed,
+                    None,
                 )
                 .await;
             }
@@ -646,6 +699,7 @@ where
                     &slot.tool_call,
                     &slot.kind,
                     delegated_result,
+                    None,
                     None,
                     None,
                     None,

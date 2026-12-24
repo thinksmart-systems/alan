@@ -233,6 +233,7 @@ where
         .then(|| state.machine.active_skills().to_vec())
         .filter(|active_skills| !active_skills.is_empty());
     let live_async_workstreams = state.environment.async_workstreams().list();
+    super::propagate_unobserved_async_child_taint(state).await;
     let live_project_context = (!state.runtime_config.ephemeral_context)
         .then_some(state.runtime_config.project_startup_context.as_ref())
         .flatten();

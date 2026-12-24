@@ -259,3 +259,63 @@ fn test_child_for_spawn_never_inherits_project_startup_context() {
     parent.set_project_startup_context(Some(ctx));
     assert!(parent.project_startup_context.is_none());
 }
+
+#[test]
+fn test_child_for_spawn_derives_taint_from_live_override_not_stale_startup_snapshot() {
+    let mut parent = AgentProcessConfig::default();
+    let mut stale_startup_taint = crate::agent_machine::ContextTaintState::default();
+    stale_startup_taint.record_provenance(crate::agent_machine::TaintProvenance::new(
+        crate::agent_machine::TaintSourceKind::GithubMount,
+        "/mnt/github/org/repo/issues/stale-cleared.md",
+    ));
+    parent.initial_context_taint = Some(stale_startup_taint);
+
+    let make_request =
+        |inherited_taint_provenance: Option<String>| alan_agent_protocol::AgentExecutableRequest {
+            spawn: alan_agent_protocol::SpawnSpec {
+                target: alan_agent_protocol::SpawnTarget::AdHocSubagent {
+                    role: "worker".to_string(),
+                },
+                launch: alan_agent_protocol::SpawnLaunchInputs {
+                    task: "work".to_string(),
+                    ..Default::default()
+                },
+                handles: Vec::new(),
+                host_mounts: Vec::new(),
+                runtime_overrides: alan_agent_protocol::SpawnRuntimeOverrides {
+                    inherited_taint_provenance,
+                    ..Default::default()
+                },
+                delegated: None,
+            },
+            initial_task: "work".to_string(),
+            resume: None,
+            recovery_rollout: None,
+            inherited_resume: false,
+            async_workstream_lease: None,
+            workstream_name: None,
+        };
+
+    // 1. Live parent cleared taint (`/new` or `ResetContextTaint`), so spawn omits the override:
+    //    child MUST start clean rather than resurrecting the parent's startup snapshot.
+    let clean_child = parent.child_for_spawn(&make_request(None));
+    assert!(
+        clean_child.initial_context_taint.is_none(),
+        "child_for_spawn must not resurrect stale parent initial_context_taint when live override is None"
+    );
+
+    // 2. Live parent is tainted with fresh provenance: child inherits ONLY the live override.
+    let tainted_child = parent.child_for_spawn(&make_request(Some(
+        "web_fetch:https://example.test/live".to_string(),
+    )));
+    let summary = tainted_child
+        .initial_context_taint
+        .as_ref()
+        .expect("live inherited_taint_provenance must taint child")
+        .provenance_summary();
+    assert!(summary.contains("https://example.test/live"));
+    assert!(
+        !summary.contains("stale-cleared.md"),
+        "stale startup taint must not leak alongside fresh live override: {summary}"
+    );
+}

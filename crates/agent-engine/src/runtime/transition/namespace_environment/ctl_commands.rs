@@ -195,6 +195,7 @@ pub(super) fn machine_control_submission(command: &str) -> Option<Submission> {
         "queue-v1 discard" => Some(Submission::new(Op::DiscardQueue)),
         "compact" => Some(Submission::new(Op::CompactWithOptions { focus: None })),
         "reset-session" => Some(Submission::new(Op::ResetSession)),
+        "reset-taint" => Some(Submission::new(Op::ResetContextTaint)),
         "trust-posture governed" => Some(Submission::new(Op::set_trust_posture(
             ConfinedTrustPosture::Governed,
         ))),

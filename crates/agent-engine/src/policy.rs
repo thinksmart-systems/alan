@@ -8,9 +8,15 @@ use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
 pub mod delegation;
+pub mod taint;
 pub mod trust;
 
 pub use delegation::{GitPushDelegationScope, is_destructive_push_flag, match_git_push_delegation};
+pub use taint::{
+    TaintEgressCategory, TaintGatedAction, classify_taint_gated_action,
+    classify_taint_in_tool_payload, classify_taint_ingestion, classify_untrusted_mount_path,
+    collect_call_absolute_paths, collect_tool_payload_paths,
+};
 pub use trust::{TrustPosture, TrustPostureError};
 
 /// Policy decision action.
@@ -514,13 +520,21 @@ fn collect_path_candidates(
     current_cwd: Option<&Path>,
 ) -> Vec<NormalizedPathMatchValue> {
     const PATH_KEYS: &[&str] = &["path", "paths", "directory", "cwd", "namespace_path"];
+    collect_path_candidates_for_keys(arguments, current_cwd, PATH_KEYS)
+}
+
+pub(super) fn collect_path_candidates_for_keys(
+    arguments: &serde_json::Value,
+    current_cwd: Option<&Path>,
+    path_keys: &[&str],
+) -> Vec<NormalizedPathMatchValue> {
     const BASE_PATH_KEYS: &[&str] = &["directory", "cwd"];
 
     let Some(object) = arguments.as_object() else {
         return Vec::new();
     };
 
-    let raw_candidates = collect_path_values(object, PATH_KEYS);
+    let raw_candidates = collect_path_values(object, path_keys);
     let mut candidates: Vec<_> = raw_candidates
         .iter()
         .copied()
@@ -580,14 +594,14 @@ fn collect_base_path_candidates(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct NormalizedPathMatchValue {
-    is_absolute: bool,
-    has_trailing_separator: bool,
-    segments: Vec<String>,
+pub(super) struct NormalizedPathMatchValue {
+    pub(super) is_absolute: bool,
+    pub(super) has_trailing_separator: bool,
+    pub(super) segments: Vec<String>,
 }
 
 impl NormalizedPathMatchValue {
-    fn matches_prefix(&self, prefix: &Self) -> bool {
+    pub(super) fn matches_prefix(&self, prefix: &Self) -> bool {
         let normalized_prefix = prefix.render_relative();
         if normalized_prefix.is_empty() {
             return false;
@@ -619,7 +633,7 @@ impl NormalizedPathMatchValue {
         )
     }
 
-    fn render_absolute(&self) -> String {
+    pub(super) fn render_absolute(&self) -> String {
         if self.segments.is_empty() {
             "/".to_string()
         } else {
@@ -637,7 +651,7 @@ impl NormalizedPathMatchValue {
             .collect()
     }
 
-    fn resolved_against(&self, base: &Self) -> Self {
+    pub(super) fn resolved_against(&self, base: &Self) -> Self {
         if self.is_absolute {
             return self.clone();
         }
@@ -652,7 +666,7 @@ impl NormalizedPathMatchValue {
     }
 }
 
-fn normalize_path_match_value(value: &str) -> NormalizedPathMatchValue {
+pub(super) fn normalize_path_match_value(value: &str) -> NormalizedPathMatchValue {
     let normalized_separators = value.trim().replace('\\', "/");
     let has_trailing_separator = normalized_separators.ends_with('/');
     let path = Path::new(normalized_separators.as_str());

@@ -67,6 +67,7 @@ where
         Op::SelectModel { .. }
         | Op::SelectProjectDirectory { .. }
         | Op::ResetSession
+        | Op::ResetContextTaint
         | Op::SetTrustPosture { .. } => {
             anyhow::bail!("session control must enter through the settled control boundary")
         }
@@ -320,6 +321,14 @@ where
                             "an MCP file operation needs an exact one-time decision"
                         );
                     }
+                    if pending.checkpoint_type == crate::approval::TOOL_ESCALATION_CHECKPOINT_TYPE
+                        && is_taint_gated_confirmation(&pending.details)
+                    {
+                        anyhow::ensure!(
+                            matches!(choice_str, "approve" | "reject") && modifications.is_none(),
+                            "a taint-gated action requires an exact single-action approve or reject decision"
+                        );
+                    }
 
                     let rejects_explicit_command = !is_approved_confirmation_choice(choice_str)
                         && replays_tool_calls(&pending.checkpoint_type)
@@ -483,6 +492,15 @@ where
     Ok(RuntimeOpAction::NoTurn)
 }
 
+/// Whether a confirmation checkpoint was triggered by the `context_tainted` egress gate.
+fn is_taint_gated_confirmation(details: &serde_json::Value) -> bool {
+    details
+        .get("context_taint")
+        .and_then(|value| value.get("context_tainted"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
 /// Whether a resume id was issued for an inherited budget stop.
 fn inherited_resume_kind(request_id: &str) -> bool {
     request_id
@@ -630,7 +648,7 @@ async fn handle_confirmation_resolution(
             .add_tool_message(&pending.checkpoint_id, "request_confirmation", payload);
     }
 
-    if choice_str == "allow_session" {
+    if choice_str == "allow_session" && !is_taint_gated_confirmation(&pending.details) {
         if let Some(tool_call) = parse_replay_tool_call_from_confirmation_details(&pending.details)
         {
             let capability = pending
