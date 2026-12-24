@@ -697,6 +697,7 @@ pub fn workstream_detail_tape_view(
 pub fn workstream_detail_bottom_dock(
     ws: &WorkstreamSummary,
     blocking_yield: Option<&YieldCard>,
+    status_feedback: Option<&str>,
     yield_draft: String,
     guidance_value: impl IntoReactive<String>,
     read_guidance: Arc<dyn Fn() -> String + Send + Sync>,
@@ -952,7 +953,7 @@ pub fn workstream_detail_bottom_dock(
         dock = dock.scroll_edge_element(Some(scroll_handle), ScrollEdge::Bottom);
     }
 
-    vstack()
+    let mut container = vstack()
         .absolute()
         .bottom(px(0.0))
         .left(px(0.0))
@@ -960,6 +961,34 @@ pub fn workstream_detail_bottom_dock(
         .pb(px(insets.bottom + 14.0))
         .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
         .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT))
-        .pointer_events(PointerEvents::BoxNone)
-        .child(dock)
+        .gap(px(8.0))
+        .pointer_events(PointerEvents::BoxNone);
+
+    if let Some(msg) = status_feedback.map(str::trim).filter(|m| !m.is_empty()) {
+        container = container.child(
+            hstack()
+                .w_full()
+                .justify_center()
+                .pointer_events(PointerEvents::None)
+                .child(
+                    hstack()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(PILL_RADIUS_PT))
+                        .border_curve(BorderCurve::Continuous)
+                        .bg(ThemePalette::SURFACE_GROUPED_CARD)
+                        .border_1()
+                        .border_color(ThemePalette::BORDER_HAIRLINE)
+                        .child(
+                            text(msg.to_string())
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemePalette::TEXT_SECONDARY)
+                                .number_of_lines(2),
+                        ),
+                ),
+        );
+    }
+
+    container.child(dock)
 }

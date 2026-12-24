@@ -12,6 +12,7 @@ static const int ALAN_QR_STATUS_ERROR = 2;
 @property(nonatomic, assign) void *callbackCtx;
 @property(nonatomic, assign) AlanQrScanCallback callback;
 @property(nonatomic, assign) BOOL completed;
+@property(nonatomic, assign) BOOL dismissingWithOutcome;
 @property(nonatomic, strong) AVCaptureSession *captureSession;
 @property(nonatomic, strong) AVCaptureVideoPreviewLayer *previewLayer;
 @property(nonatomic, strong) dispatch_queue_t sessionQueue;
@@ -25,6 +26,7 @@ static const int ALAN_QR_STATUS_ERROR = 2;
         _callbackCtx = ctx;
         _callback = cb;
         _completed = NO;
+        _dismissingWithOutcome = NO;
         _sessionQueue = dispatch_queue_create("systems.thinksmart.alan.ios.qr", DISPATCH_QUEUE_SERIAL);
         self.modalPresentationStyle = UIModalPresentationFullScreen;
     }
@@ -179,7 +181,7 @@ static const int ALAN_QR_STATUS_ERROR = 2;
 
 - (void)viewDidDisappear:(BOOL)animated {
     [super viewDidDisappear:animated];
-    if (self.isBeingDismissed || self.presentingViewController == nil) {
+    if (!self.dismissingWithOutcome && (self.isBeingDismissed || self.presentingViewController == nil)) {
         [self finishWithStatus:ALAN_QR_STATUS_CANCELLED text:nil];
     }
 }
@@ -189,6 +191,10 @@ static const int ALAN_QR_STATUS_ERROR = 2;
 }
 
 - (void)dismissWithStatus:(int)status text:(NSString *_Nullable)text {
+    if (self.dismissingWithOutcome || self.completed) {
+        return;
+    }
+    self.dismissingWithOutcome = YES;
     if (self.presentingViewController != nil) {
         [self dismissViewControllerAnimated:YES
                                  completion:^{

@@ -591,8 +591,15 @@ pub fn AlanIosApp() -> impl IntoElement {
                     let dock_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
                     let bottom_dock = each(
                         move || {
-                            let (workstreams, yields, _, _, yield_drafts, focused_yield_id, _) =
-                                detail_memo.get();
+                            let (
+                                workstreams,
+                                yields,
+                                _,
+                                _,
+                                yield_drafts,
+                                focused_yield_id,
+                                status_banner,
+                            ) = detail_memo.get();
                             let ws = workstreams
                                 .into_iter()
                                 .find(|w| w.agent_path == dock_agent)
@@ -616,13 +623,15 @@ pub fn AlanIosApp() -> impl IntoElement {
                             let key = (
                                 ws.agent_path.clone(),
                                 blocking.as_ref().map(|c| c.id.clone()),
+                                status_banner.clone(),
                             );
                             let r = dock_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            vec![(key, r, ws, blocking, yield_draft, reported)]
+                            vec![(key, r, ws, blocking, status_banner, yield_draft, reported)]
                         },
-                        |(key, _, _, _, _, _)| key.clone(),
+                        |(key, _, _, _, _, _, _)| key.clone(),
                         move |entry, _| {
-                            let (_, _, ws, blocking, yield_draft, reported) = entry.get();
+                            let (_, _, ws, blocking, status_banner, yield_draft, reported) =
+                                entry.get();
                             let insets =
                                 effective_safe_area_insets(reported, cfg!(target_os = "ios"));
                             let guidance_agent = ws.agent_path.clone();
@@ -630,6 +639,7 @@ pub fn AlanIosApp() -> impl IntoElement {
                             workstream_detail_bottom_dock(
                                 &ws,
                                 blocking.as_ref(),
+                                status_banner.as_deref(),
                                 yield_draft,
                                 move || {
                                     ui_state.with(|s| {

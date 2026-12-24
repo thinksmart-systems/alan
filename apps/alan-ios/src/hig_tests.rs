@@ -399,6 +399,7 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
     let _decision_dock = workstream_detail_bottom_dock(
         &ws,
         Some(&card),
+        Some("Biometric confirmation cancelled"),
         String::new(),
         String::new(),
         Arc::new(String::new),
@@ -409,6 +410,7 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
     );
     let _reply_dock = workstream_detail_bottom_dock(
         &ws,
+        None,
         None,
         String::new(),
         "Looks good".to_string(),
