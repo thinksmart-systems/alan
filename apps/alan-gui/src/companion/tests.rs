@@ -939,19 +939,11 @@ fn companion_overlay_fails_closed_before_ready_and_acks_after_tier2_ready() {
         };
 
         // 1. Overlay event before CompanionReady MUST reply `displayed: false` fail-closed.
+        let has_ack = |cmds: &[CompanionBridgeCommand], generation: u64, displayed: bool| {
+            cmds.iter().any(|c| matches!(c, CompanionBridgeCommand::CompanionOverlayAck { request_id: Some(7), generation: g, displayed: d, .. } if *g == generation && *d == displayed))
+        };
         store.handle_companion_inbound(mk_overlay(1));
-        let sent_before = store
-            .companion_runtime
-            .with(|rt| std::mem::take(&mut rt.test_sent_commands));
-        assert!(sent_before.iter().any(|cmd| matches!(
-            cmd,
-            CompanionBridgeCommand::CompanionOverlayAck {
-                request_id: Some(7),
-                generation: 1,
-                displayed: false,
-                ..
-            }
-        )));
+        assert!(has_ack(&store.companion_runtime.with(|rt| std::mem::take(&mut rt.test_sent_commands)), 1, false));
 
         // 2. Once Tier 2 is ready, visible overlay sync confirms `displayed: true`.
         store.handle_companion_inbound(CompanionInbound::BridgeEvent {
@@ -967,19 +959,12 @@ fn companion_overlay_fails_closed_before_ready_and_acks_after_tier2_ready() {
             },
         });
         store.handle_companion_inbound(mk_overlay(2));
-        let ack_msg = rx.try_recv().expect("OverlayAckReady queued");
-        store.handle_companion_inbound(ack_msg);
-        let sent_after = store
-            .companion_runtime
-            .with(|rt| std::mem::take(&mut rt.test_sent_commands));
-        assert!(sent_after.iter().any(|cmd| matches!(
-            cmd,
-            CompanionBridgeCommand::CompanionOverlayAck {
-                request_id: Some(7),
-                generation: 2,
-                displayed: true,
-                ..
-            }
-        )));
+        store.handle_companion_inbound(rx.try_recv().expect("OverlayAckReady queued"));
+        assert!(has_ack(&store.companion_runtime.with(|rt| std::mem::take(&mut rt.test_sent_commands)), 2, true));
+
+        // 3. Clearing clipboard after activation seeded `last_clipboard` clears `/mnt/term/selection`.
+        store.companion_runtime.with(|rt| rt.last_clipboard = Some("secret-before-clear".into()));
+        store.sync_companion_selection(super::platform::SelectionPayload::default());
+        assert!(store.companion_runtime.with(|rt| rt.test_sent_commands.iter().any(|c| matches!(c, CompanionBridgeCommand::CompanionSetSelection { clipboard_text: None, .. }))));
     });
 }

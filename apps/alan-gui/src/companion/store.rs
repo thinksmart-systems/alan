@@ -231,7 +231,9 @@ impl Store {
         let (generation, inbound_tx) = self.companion_runtime.with(|rt| {
             rt.active_generation = rt.active_generation.saturating_add(1);
             rt.pending_transport = Some(target.clone());
-            rt.last_clipboard = None;
+            rt.last_clipboard = initial_selection
+                .as_ref()
+                .and_then(|sel| sel.clipboard_text.clone());
             (rt.active_generation, rt.inbound_tx.clone())
         });
 
@@ -963,24 +965,25 @@ impl Store {
 
         // Keep Tier 1 `/mnt/term/selection` synced when clipboard changes and secure input is off.
         if !secure_input && let Some(sel) = read_selection_snapshot(false) {
-            let changed = self.companion_runtime.with(|rt| {
-                if rt.last_clipboard != sel.clipboard_text {
-                    rt.last_clipboard = sel.clipboard_text.clone();
-                    true
-                } else {
-                    false
-                }
-            });
+            self.sync_companion_selection(sel);
+        }
+    }
+
+    pub(super) fn sync_companion_selection(&self, sel: super::platform::SelectionPayload) {
+        let changed = self.companion_runtime.with(|rt| {
+            let changed = rt.last_clipboard != sel.clipboard_text;
             if changed {
-                self.send_active_companion_command(
-                    &CompanionBridgeCommand::CompanionSetSelection {
-                        clipboard_text: sel.clipboard_text,
-                        active_selection: sel.active_selection,
-                        source_app: sel.source_app,
-                        source_window_title: sel.source_window_title,
-                    },
-                );
+                rt.last_clipboard = sel.clipboard_text.clone();
             }
+            changed
+        });
+        if changed {
+            self.send_active_companion_command(&CompanionBridgeCommand::CompanionSetSelection {
+                clipboard_text: sel.clipboard_text,
+                active_selection: sel.active_selection,
+                source_app: sel.source_app,
+                source_window_title: sel.source_window_title,
+            });
         }
     }
 }
