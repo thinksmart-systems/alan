@@ -405,10 +405,13 @@ impl CompanionBridgeSession {
         };
 
         // Tear down any previous export cleanly before installing the replacement.
-        if let Some(prev) = self.active.take() {
+        let had_previous = if let Some(prev) = self.active.take() {
             prev.abort_aux_tasks();
             prev.handle.toggle_off().await;
-        }
+            true
+        } else {
+            false
+        };
 
         let handle = match self.target.export(Arc::clone(&term_fs), device_label).await {
             Ok(handle) => handle,
@@ -416,6 +419,11 @@ impl CompanionBridgeSession {
                 let _ = self.event_tx.send(CompanionBridgeEvent::CompanionError {
                     reason: format!("{err:#}"),
                 });
+                if had_previous {
+                    let _ = self.event_tx.send(CompanionBridgeEvent::CompanionRevoked {
+                        reason: "transport_disconnected".to_string(),
+                    });
+                }
                 return;
             }
         };
@@ -535,8 +543,10 @@ fn parse_revocation_reason(raw: Option<&str>) -> CompanionRevocationReason {
     }
 }
 
-pub(crate) fn default_platform_factory() -> PlatformFactory {
-    Arc::new(|overlay_connected, event_tx| {
+pub(crate) fn platform_factory_with_discovery_dirs(
+    explicit_discovery_dirs: Vec<PathBuf>,
+) -> PlatformFactory {
+    Arc::new(move |overlay_connected, event_tx| {
         #[cfg(target_os = "macos")]
         let platform: Arc<dyn DesktopPlatform> = if overlay_connected {
             let sink: alan_service_manager::desktopfs::platform_macos::OverlaySyncSink =
@@ -565,9 +575,19 @@ pub(crate) fn default_platform_factory() -> PlatformFactory {
             let _ = (overlay_connected, event_tx);
             default_platform()
         };
-        let nsh_bridge: Arc<dyn NshAgentBridge> = Arc::new(UnixNshAgentBridge::new(Vec::new()));
+        let env_dirs =
+            std::env::var_os(super::fileserver_desktop::ENV_DESKTOPFS_NSH_DISCOVERY_DIRS);
+        let discovery_dirs = super::fileserver_desktop::parse_discovery_dirs(
+            &explicit_discovery_dirs,
+            env_dirs.as_deref(),
+        );
+        let nsh_bridge: Arc<dyn NshAgentBridge> = Arc::new(UnixNshAgentBridge::new(discovery_dirs));
         (platform, nsh_bridge)
     })
+}
+
+pub(crate) fn default_platform_factory() -> PlatformFactory {
+    platform_factory_with_discovery_dirs(Vec::new())
 }
 
 /// Write one serialized [`CompanionBridgeEvent`] JSON line to `out` and flush.

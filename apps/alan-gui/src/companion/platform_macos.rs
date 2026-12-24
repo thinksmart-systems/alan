@@ -33,7 +33,8 @@ use nsh_platform_macos::objc2_foundation::{
 
 use super::super::CompanionTccStatus;
 use super::{
-    OverlayRenderSpec, PlatformAppSummary, SelectionPayload, SystemRevocationEvent, TccPaneKind,
+    OverlayRenderSpec, PlatformAppSummary, ScreenFrame, SelectionPayload, SystemRevocationEvent,
+    TccPaneKind, cg_point_to_overlay_view_point, select_overlay_screen_index,
 };
 
 /// `kCGEventSourceStateHIDSystemState`: counts ONLY authentic hardware HID keyboard/mouse events,
@@ -336,8 +337,14 @@ impl Drop for MacOsLockMonitor {
 // Click-Through Translucent Presence Overlay Window (ignoresMouseEvents = true)
 // ---------------------------------------------------------------------------
 
+struct OverlayViewState {
+    spec: OverlayRenderSpec,
+    primary_screen_height: f64,
+    target_screen: ScreenFrame,
+}
+
 struct OverlayViewIvars {
-    spec: RefCell<OverlayRenderSpec>,
+    state: RefCell<OverlayViewState>,
 }
 
 define_class!(
@@ -350,7 +357,10 @@ define_class!(
     impl AlanCompanionOverlayView {
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
-            let spec = self.ivars().spec.borrow().clone();
+            let (spec, primary_screen_height, target_screen) = {
+                let st = self.ivars().state.borrow();
+                (st.spec.clone(), st.primary_screen_height, st.target_screen)
+            };
             if !spec.visible || spec.suspended_for_secure_input {
                 return;
             }
@@ -419,10 +429,10 @@ define_class!(
                 let _: () = msg_send![&*label, drawInRect: text_rect, withAttributes: &*attrs];
             }
 
-            // 3. Optional live cursor/action target ring (CG top-left -> AppKit bottom-left).
-            if let Some((cx, cy)) = spec.cursor_target {
-                let appkit_x = f64::from(cx);
-                let appkit_y = bounds.size.height - f64::from(cy);
+            // 3. Optional live cursor/action target ring (CG global top-left -> target screen view).
+            if let Some(cg_pt) = spec.cursor_target {
+                let (appkit_x, appkit_y) =
+                    cg_point_to_overlay_view_point(cg_pt, primary_screen_height, target_screen);
                 let radius = 16.0;
                 let ring_rect = NSRect::new(
                     NSPoint::new(appkit_x - radius, appkit_y - radius),
@@ -442,18 +452,65 @@ define_class!(
 );
 
 impl AlanCompanionOverlayView {
-    fn new(frame: NSRect, spec: OverlayRenderSpec, mtm: MainThreadMarker) -> Retained<Self> {
+    fn new(
+        frame: NSRect,
+        spec: OverlayRenderSpec,
+        primary_screen_height: f64,
+        target_screen: ScreenFrame,
+        mtm: MainThreadMarker,
+    ) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(OverlayViewIvars {
-            spec: RefCell::new(spec),
+            state: RefCell::new(OverlayViewState {
+                spec,
+                primary_screen_height,
+                target_screen,
+            }),
         });
         // SAFETY: `initWithFrame:` initializes the `NSView` subclass on the main thread.
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 
-    fn update_spec(&self, spec: OverlayRenderSpec) {
-        *self.ivars().spec.borrow_mut() = spec;
+    fn update_state(
+        &self,
+        spec: OverlayRenderSpec,
+        primary_screen_height: f64,
+        target_screen: ScreenFrame,
+    ) {
+        *self.ivars().state.borrow_mut() = OverlayViewState {
+            spec,
+            primary_screen_height,
+            target_screen,
+        };
         self.setNeedsDisplay(true);
     }
+}
+
+fn ns_rect_to_screen_frame(rect: NSRect) -> ScreenFrame {
+    ScreenFrame {
+        origin_x: rect.origin.x,
+        origin_y: rect.origin.y,
+        width: rect.size.width,
+        height: rect.size.height,
+    }
+}
+
+fn resolve_target_screen(
+    mtm: MainThreadMarker,
+    cursor_target: Option<(i32, i32)>,
+) -> Option<(NSRect, f64, ScreenFrame)> {
+    let screens = NSScreen::screens(mtm);
+    let mut rects = Vec::with_capacity(screens.len());
+    let mut frames = Vec::with_capacity(screens.len());
+    for screen in screens.iter() {
+        let r = screen.frame();
+        rects.push(r);
+        frames.push(ns_rect_to_screen_frame(r));
+    }
+    let main_frame = NSScreen::mainScreen(mtm).map(|s| ns_rect_to_screen_frame(s.frame()));
+    let main_idx = main_frame.and_then(|mf| frames.iter().position(|f| *f == mf));
+    let idx = select_overlay_screen_index(&frames, cursor_target, main_idx)?;
+    let primary_height = frames.first()?.height;
+    Some((rects[idx], primary_height, frames[idx]))
 }
 
 struct MainThreadOverlaySlot {
@@ -492,10 +549,11 @@ impl MacOsPresenceOverlay {
                 }
                 return;
             }
-            let Some(screen) = NSScreen::mainScreen(mtm) else {
+            let Some((frame, primary_screen_height, target_screen)) =
+                resolve_target_screen(mtm, spec.cursor_target)
+            else {
                 return;
             };
-            let frame = screen.frame();
             if guard.window.is_none() {
                 // SAFETY: Creating a borderless, non-activating, click-through `NSWindow`
                 // on the main thread with `setReleasedWhenClosed(false)` so `Retained` owns it.
@@ -525,7 +583,13 @@ impl MacOsPresenceOverlay {
                 unsafe { window.setReleasedWhenClosed(false) };
 
                 let view_frame = NSRect::new(NSPoint::new(0.0, 0.0), frame.size);
-                let overlay_view = AlanCompanionOverlayView::new(view_frame, spec.clone(), mtm);
+                let overlay_view = AlanCompanionOverlayView::new(
+                    view_frame,
+                    spec.clone(),
+                    primary_screen_height,
+                    target_screen,
+                    mtm,
+                );
                 window.setContentView(Some(&overlay_view));
                 guard.window = Some(window);
                 guard.view = Some(overlay_view);
@@ -535,7 +599,7 @@ impl MacOsPresenceOverlay {
                 window.setIgnoresMouseEvents(true);
                 if let Some(view) = guard.view.as_ref() {
                     view.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), frame.size));
-                    view.update_spec(spec);
+                    view.update_state(spec, primary_screen_height, target_screen);
                 }
                 window.orderFrontRegardless();
             }

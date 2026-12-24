@@ -87,6 +87,72 @@ impl Default for OverlayRenderSpec {
     }
 }
 
+/// Display geometry in AppKit global screen coordinates (`origin = (x, y)` bottom-left, `size = (w, h)`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScreenFrame {
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl ScreenFrame {
+    pub fn contains_appkit_point(self, x: f64, y: f64) -> bool {
+        x >= self.origin_x
+            && x < self.origin_x + self.width
+            && y >= self.origin_y
+            && y < self.origin_y + self.height
+    }
+}
+
+/// Convert a global CoreGraphics top-left display point `(cx, cy)` into AppKit global
+/// bottom-left screen coordinates using `primary_screen_height` (`screens[0].frame.size.height`).
+pub fn cg_point_to_appkit_screen(cg_point: (i32, i32), primary_screen_height: f64) -> (f64, f64) {
+    (
+        f64::from(cg_point.0),
+        primary_screen_height - f64::from(cg_point.1),
+    )
+}
+
+/// Convert a global CoreGraphics top-left point `(cx, cy)` into local view coordinates inside
+/// a full-screen overlay window positioned at `target_screen` (`window.frame == target_screen`).
+pub fn cg_point_to_overlay_view_point(
+    cg_point: (i32, i32),
+    primary_screen_height: f64,
+    target_screen: ScreenFrame,
+) -> (f64, f64) {
+    let (screen_x, screen_y) = cg_point_to_appkit_screen(cg_point, primary_screen_height);
+    (
+        screen_x - target_screen.origin_x,
+        screen_y - target_screen.origin_y,
+    )
+}
+
+/// Choose the target overlay screen index across single- and multi-monitor macOS layouts:
+/// 1. The screen containing `cursor_target` (when active actuation reports a CG target point),
+/// 2. `main_screen_idx` (when `Alan.app` holds the key window),
+/// 3. `0` (primary display `NSScreen::screens()[0]`) so the overlay still renders while
+///    `Alan.app` is unfocused / backgrounded during Tier 2 actuation.
+pub fn select_overlay_screen_index(
+    screens: &[ScreenFrame],
+    cursor_target: Option<(i32, i32)>,
+    main_screen_idx: Option<usize>,
+) -> Option<usize> {
+    let primary = screens.first()?;
+    if let Some(cg_pt) = cursor_target {
+        let (ax, ay) = cg_point_to_appkit_screen(cg_pt, primary.height);
+        if let Some(idx) = screens.iter().position(|s| s.contains_appkit_point(ax, ay)) {
+            return Some(idx);
+        }
+    }
+    if let Some(idx) = main_screen_idx
+        && idx < screens.len()
+    {
+        return Some(idx);
+    }
+    Some(0)
+}
+
 /// Read-only pre-flight probe of macOS Screen Recording & Accessibility TCC permissions.
 /// Gracefully reports `Unavailable` on Linux/Wayland.
 pub fn probe_tcc_status() -> CompanionTccStatus {

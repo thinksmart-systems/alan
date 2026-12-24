@@ -14,6 +14,7 @@
 
 pub mod bridge;
 pub mod platform;
+mod policy;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -24,6 +25,10 @@ use nsh_ui_sdk::{AgentChoice, AgentItem};
 use serde::{Deserialize, Serialize};
 
 pub use platform::{OverlayRenderSpec, SystemRevocationEvent, TccPaneKind};
+use policy::is_known_nsh_app;
+pub use policy::{
+    classify_prohibited_app, format_countdown, format_timeout_preset, valid_companion_app_id,
+};
 pub use store::CompanionRuntimeHandles;
 pub(crate) use store::takeover_shortcut_display;
 
@@ -367,6 +372,10 @@ pub struct CompanionState {
     pub session_id: Option<String>,
     pub active_transport: Option<CompanionTransport>,
     pub idle_timeout_secs: u64,
+    /// Mount-time idle timeout enforced by the Workstation Host for the active session.
+    /// Locked to `CompanionReady.idle_timeout_secs` so changing the saved preference while
+    /// active never desynchronizes the UI countdown from the Host's hard lease deadline.
+    pub active_idle_timeout_secs: Option<u64>,
     pub lease_expires_at_rfc3339: Option<String>,
     pub lease_expires_at_unix_ms: Option<i64>,
     pub remaining_idle_secs: u64,
@@ -391,6 +400,7 @@ impl Default for CompanionState {
             session_id: None,
             active_transport: None,
             idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
+            active_idle_timeout_secs: None,
             lease_expires_at_rfc3339: None,
             lease_expires_at_unix_ms: None,
             remaining_idle_secs: 0,
@@ -678,6 +688,12 @@ impl CompanionState {
         Ok(Vec::new())
     }
 
+    /// Effective idle timeout enforced by the currently active Workstation Host lease.
+    pub fn effective_active_idle_timeout_secs(&self) -> u64 {
+        self.active_idle_timeout_secs
+            .unwrap_or(self.idle_timeout_secs)
+    }
+
     /// Transition state when the bridge confirms `/mnt/term` is mounted on the Workstation Host.
     #[allow(
         clippy::too_many_arguments,
@@ -693,17 +709,18 @@ impl CompanionState {
         now_ms: i64,
         secure_input_active: bool,
     ) {
+        let active_timeout = idle_timeout_secs.max(1);
         self.activating = false;
         self.tier = tier;
         self.session_id = Some(session_id);
         self.active_transport = Some(transport);
-        self.idle_timeout_secs = idle_timeout_secs.max(1);
+        self.active_idle_timeout_secs = Some(active_timeout);
         self.lease_expires_at_rfc3339 = Some(lease_expires_at_rfc3339);
-        let timeout_ms = i64::try_from(self.idle_timeout_secs)
+        let timeout_ms = i64::try_from(active_timeout)
             .unwrap_or(i64::MAX / 1000)
             .saturating_mul(1000);
         self.lease_expires_at_unix_ms = Some(now_ms.saturating_add(timeout_ms));
-        self.remaining_idle_secs = self.idle_timeout_secs;
+        self.remaining_idle_secs = active_timeout;
         self.last_human_activity_unix_ms = Some(now_ms);
         self.last_host_refresh_unix_ms = Some(now_ms);
         self.last_observed_hid_idle_secs = None;
@@ -731,12 +748,13 @@ impl CompanionState {
         {
             return false;
         }
-        let timeout_ms = i64::try_from(self.idle_timeout_secs)
+        let active_timeout = self.effective_active_idle_timeout_secs();
+        let timeout_ms = i64::try_from(active_timeout)
             .unwrap_or(i64::MAX / 1000)
             .saturating_mul(1000);
         self.last_human_activity_unix_ms = Some(now_ms);
         self.lease_expires_at_unix_ms = Some(now_ms.saturating_add(timeout_ms));
-        self.remaining_idle_secs = self.idle_timeout_secs;
+        self.remaining_idle_secs = active_timeout;
         true
     }
 
@@ -848,6 +866,7 @@ impl CompanionState {
         self.tier = CompanionTier::Off;
         self.session_id = None;
         self.active_transport = None;
+        self.active_idle_timeout_secs = None;
         self.lease_expires_at_rfc3339 = None;
         self.lease_expires_at_unix_ms = None;
         self.remaining_idle_secs = 0;
@@ -859,126 +878,4 @@ impl CompanionState {
             at_rfc3339,
         });
     }
-}
-
-/// Format remaining idle lease seconds as compact tabular countdown (`MM:SS` or `HH:MM:SS`).
-pub fn format_countdown(secs: u64) -> String {
-    let hours = secs / 3600;
-    let mins = (secs % 3600) / 60;
-    let rem = secs % 60;
-    if hours > 0 {
-        format!("{hours:02}:{mins:02}:{rem:02}")
-    } else {
-        format!("{mins:02}:{rem:02}")
-    }
-}
-
-/// Format an idle timeout preset duration (`5 min`, `15 min`, `30 min`, `60 min`).
-pub fn format_timeout_preset(secs: u64) -> String {
-    if secs >= 3600 && secs.is_multiple_of(3600) {
-        format!("{} hr", secs / 3600)
-    } else {
-        format!("{} min", secs.div_ceil(60))
-    }
-}
-
-/// Validate a companion app/bundle identifier (mirrors `desktopfs::valid_app_id`).
-pub fn valid_companion_app_id(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    !trimmed.is_empty()
-        && trimmed.len() <= 128
-        && trimmed != "."
-        && trimmed != ".."
-        && !trimmed.contains("..")
-        && trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-}
-
-fn is_known_nsh_app(app_id: &str, bundle_id: Option<&str>) -> bool {
-    let checks = [Some(app_id), bundle_id];
-    checks.into_iter().flatten().any(|raw| {
-        let lower = raw.trim().to_ascii_lowercase();
-        lower.starts_with("systems.thinksmart.")
-            || matches!(lower.as_str(), "cadio" | "m3" | "slowpage" | "alan-gui")
-    })
-}
-
-/// Structurally prohibit raw primary-Mac shells, terminals, Keychain Access, password managers,
-/// macOS System Settings, and security dialogs from Tier 2 `/mnt/term/ui/<app>` (ADR-0073 §2 & §3).
-pub fn classify_prohibited_app(
-    app_id: &str,
-    bundle_id: Option<&str>,
-    display_name: &str,
-) -> Option<&'static str> {
-    let id_lower = app_id.trim().to_ascii_lowercase();
-    let bundle_lower = bundle_id.unwrap_or("").trim().to_ascii_lowercase();
-    let name_lower = display_name.trim().to_ascii_lowercase();
-
-    if matches!(
-        id_lower.as_str(),
-        "sh" | "bash" | "zsh" | "fish" | "shell" | "login" | "ssh" | "sudo" | "su"
-    ) {
-        return Some("Blocked: raw primary-Mac shell is never exported over /mnt/term");
-    }
-
-    let haystack = [
-        id_lower.as_str(),
-        bundle_lower.as_str(),
-        name_lower.as_str(),
-    ];
-    for s in haystack {
-        if s.is_empty() {
-            continue;
-        }
-        if matches!(
-            s,
-            "com.apple.terminal"
-                | "com.googlecode.iterm2"
-                | "com.mitchellh.ghostty"
-                | "net.kovidgoyal.kitty"
-                | "com.github.wez.wezterm"
-                | "org.alacritty"
-                | "dev.warp.warp-stable"
-                | "co.zeit.hyper"
-                | "terminal"
-                | "iterm"
-                | "iterm2"
-                | "ghostty"
-                | "kitty"
-                | "wezterm"
-                | "alacritty"
-                | "warp"
-        ) || s.contains("terminal")
-        {
-            return Some("Blocked: terminal & shell apps are never exported over /mnt/term");
-        }
-        if s.contains("keychain")
-            || s == "com.apple.keychainaccess"
-            || s == "com.apple.securityagent"
-            || s == "com.apple.localauthenticationuiagent"
-            || s.contains("securityagent")
-        {
-            return Some("Blocked: Keychain & OS security dialogs are never exported");
-        }
-        if s.contains("1password")
-            || s.contains("bitwarden")
-            || s.contains("keepass")
-            || s.contains("dashlane")
-            || s.contains("lastpass")
-            || s.contains("enpass")
-            || s == "com.apple.passwords"
-            || s == "passwords"
-        {
-            return Some("Blocked: password managers & credentials are never exported");
-        }
-        if s == "com.apple.systempreferences"
-            || s == "com.apple.preferences"
-            || s == "system settings"
-            || s == "system preferences"
-        {
-            return Some("Blocked: macOS System Settings is never exported over /mnt/term");
-        }
-    }
-    None
 }

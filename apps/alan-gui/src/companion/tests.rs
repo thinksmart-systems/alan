@@ -570,5 +570,177 @@ fn headless_settings_companion_ui_controls_screen_lock_takeover_and_detach_revoc
                 .get("last_revocation_reason"),
             Some(&json!("target_detached"))
         );
+
+        // Regression: failed re-activation while active resets tier to Off, hides overlay,
+        // and surfaces error instead of leaving stale active UI / stuck overlay.
+        store.companion.update(|c| {
+            c.tcc = CompanionTccStatus::macos(true, true);
+            c.toggle_app("com.apple.TextEdit", true).unwrap();
+            c.apply_activated(
+                "companion-12".into(),
+                CompanionTier::Tier2Interactive,
+                CompanionTransport::IrohQuic {
+                    boot_id: "remote-boot-macmini".into(),
+                    peer_id: "peer-macmini".into(),
+                    device_label: "Mac Mini".into(),
+                    transport_path: "direct".into(),
+                },
+                "2026-12-24T08:15:00Z".into(),
+                900,
+                1_700_000_000_000,
+                false,
+            );
+        });
+        // Re-link remote instance & attachment cleanly, but with no live entry in
+        // `store.remote_proxies` so switching to Tier 1 fails on send.
+        store.instances.update(|list| {
+            list[0].link = Link::Live;
+        });
+        store.remote.update(|r| {
+            r.apply_attach_ready(
+                "peer-macmini",
+                "Mac Mini",
+                "remote-boot-macmini".into(),
+                "lease-43".into(),
+                10,
+                "direct".into(),
+            );
+        });
+        store.activate_companion(CompanionTier::Tier1ReadOnly);
+        assert_eq!(
+            store.companion.with_untracked(|c| c.tier),
+            CompanionTier::Off
+        );
+        assert!(
+            store
+                .companion
+                .with_untracked(|c| !c.overlay.effective_visible(c.tier))
+        );
+        assert!(store.companion.with_untracked(|c| {
+            c.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("not connected"))
+        }));
     });
+}
+
+#[test]
+fn overlay_screen_selection_falls_back_when_unfocused_and_maps_multimonitor_cg_points() {
+    use super::platform::{
+        ScreenFrame, cg_point_to_overlay_view_point, select_overlay_screen_index,
+    };
+
+    // Primary 1440x900 at (0, 0); secondary 1920x1080 to the right (top-aligned: origin y = -180);
+    // tertiary 1920x1080 to the left (bottom-aligned: origin x = -1920, y = 0).
+    let primary = ScreenFrame {
+        origin_x: 0.0,
+        origin_y: 0.0,
+        width: 1440.0,
+        height: 900.0,
+    };
+    let right = ScreenFrame {
+        origin_x: 1440.0,
+        origin_y: -180.0,
+        width: 1920.0,
+        height: 1080.0,
+    };
+    let left = ScreenFrame {
+        origin_x: -1920.0,
+        origin_y: 0.0,
+        width: 1920.0,
+        height: 1080.0,
+    };
+    let screens = [primary, right, left];
+
+    // When Alan.app is backgrounded (`main_screen_idx == None`) and no cursor target is present,
+    // overlay still falls back to primary screen 0 instead of failing to render.
+    assert_eq!(select_overlay_screen_index(&screens, None, None), Some(0));
+    assert_eq!(
+        select_overlay_screen_index(&screens, None, Some(1)),
+        Some(1)
+    );
+
+    // Primary screen CG (400, 300) -> AppKit view (400, 600).
+    assert_eq!(
+        select_overlay_screen_index(&screens, Some((400, 300)), None),
+        Some(0)
+    );
+    assert_eq!(
+        cg_point_to_overlay_view_point((400, 300), primary.height, primary),
+        (400.0, 600.0)
+    );
+
+    // Right secondary screen: CG (1540, 100) is 100px from left edge and 100px below top edge.
+    assert_eq!(
+        select_overlay_screen_index(&screens, Some((1540, 100)), None),
+        Some(1)
+    );
+    assert_eq!(
+        cg_point_to_overlay_view_point((1540, 100), primary.height, right),
+        (100.0, 980.0)
+    );
+
+    // Left secondary screen (taller than primary, bottom-aligned): CG (-1820, -80) is 100px
+    // from left edge and 100px below top edge (AppKit global y = 900 - (-80) = 980).
+    assert_eq!(
+        select_overlay_screen_index(&screens, Some((-1820, -80)), None),
+        Some(2)
+    );
+    assert_eq!(
+        cg_point_to_overlay_view_point((-1820, -80), primary.height, left),
+        (100.0, 980.0)
+    );
+}
+
+#[test]
+fn changing_idle_timeout_preference_while_active_does_not_desync_active_lease_countdown() {
+    let mut state = CompanionState::default();
+    state.set_idle_timeout_secs(300).unwrap();
+    let t0 = 1_700_000_000_000i64;
+    state.apply_activated(
+        "companion-timeout-lock".into(),
+        CompanionTier::Tier1ReadOnly,
+        local_transport(),
+        "2026-12-24T08:05:00Z".into(),
+        300,
+        t0,
+        false,
+    );
+    assert_eq!(state.active_idle_timeout_secs, Some(300));
+    assert_eq!(state.remaining_idle_secs, 300);
+
+    // User raises saved preference from 5 min -> 30 min while active.
+    state.set_idle_timeout_secs(1800).unwrap();
+    assert_eq!(state.idle_timeout_secs, 1800);
+    assert_eq!(state.active_idle_timeout_secs, Some(300));
+
+    // Human presence activity refreshes the lease by the HOST-enforced active timeout (300s),
+    // never inflating the UI countdown to 1800s while the Host still expires at 300s.
+    let tick_move = state.tick(t0 + 60_000, Some(0.1), false);
+    assert!(tick_move.should_refresh_host);
+    assert_eq!(state.remaining_idle_secs, 300);
+
+    // 300s after that human activity with no further input -> expires at exact Host deadline!
+    let tick_expire = state.tick(t0 + 360_000, Some(300.1), false);
+    assert!(tick_expire.expired);
+    assert_eq!(state.remaining_idle_secs, 0);
+
+    // After revocation and next activation, the saved 1800s preference takes effect.
+    state.apply_revoked(
+        CompanionRevocationReason::IdleTimeout,
+        None,
+        "2026-12-24T08:06:00Z".into(),
+    );
+    assert_eq!(state.active_idle_timeout_secs, None);
+    state.apply_activated(
+        "companion-timeout-next".into(),
+        CompanionTier::Tier1ReadOnly,
+        local_transport(),
+        "2026-12-24T08:36:00Z".into(),
+        state.idle_timeout_secs,
+        t0 + 400_000,
+        false,
+    );
+    assert_eq!(state.active_idle_timeout_secs, Some(1800));
+    assert_eq!(state.remaining_idle_secs, 1800);
 }

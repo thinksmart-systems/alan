@@ -341,9 +341,21 @@ impl Store {
             } => {
                 // Close any prior local bridge before switching to remote Iroh transport.
                 if let Some(old_local) = self.companion_runtime.with(|rt| rt.take_local_bridge()) {
+                    self.clear_live_state_for_transport_switch();
                     spawn_detached(async move {
                         let _ = blocking(move || old_local.shutdown()).await;
                     });
+                }
+                // Switching to a different remote peer also stops any prior remote stream first.
+                let switching_remote_peer = self.companion_runtime.with(|rt| {
+                    matches!(
+                        &rt.active_bridge,
+                        Some(ActiveBridge::Remote { boot_id: prev }) if prev != &boot_id
+                    )
+                });
+                if switching_remote_peer {
+                    self.stop_active_remote_companion_stream("client_toggle_off");
+                    self.clear_live_state_for_transport_switch();
                 }
                 let listener: Option<Arc<dyn Fn(CompanionBridgeEvent) + Send + Sync>> = inbound_tx
                     .map(|tx| {
@@ -373,17 +385,15 @@ impl Store {
                     }
                     Err(err) => {
                         let msg = format!("{err:#}");
-                        self.companion.update(|c| {
-                            c.activating = false;
-                            c.last_error = Some(msg.clone());
-                        });
-                        self.toast.set(Some((msg, false)));
+                        self.fail_activation_and_reset(msg);
                     }
                 }
             }
             CompanionTransport::LocalUnix { runtime_dir, .. } => {
                 // Stop any prior remote companion stream if switching from remote -> local.
-                self.stop_active_remote_companion_stream("client_toggle_off");
+                if self.stop_active_remote_companion_stream("client_toggle_off") {
+                    self.clear_live_state_for_transport_switch();
+                }
                 let (existing_local_reused, displaced_local) = self.companion_runtime.with(|rt| {
                     let same_target = matches!(
                         rt.active_bridge.as_ref(),
@@ -401,6 +411,7 @@ impl Store {
                     (false, rt.take_local_bridge())
                 });
                 if let Some(old_local) = displaced_local {
+                    self.clear_live_state_for_transport_switch();
                     spawn_detached(async move {
                         let _ = blocking(move || old_local.shutdown()).await;
                     });
@@ -449,20 +460,10 @@ impl Store {
                             }
                         }
                         Ok(Err(err)) => {
-                            let msg = format!("{err:#}");
-                            store.companion.update(|c| {
-                                c.activating = false;
-                                c.last_error = Some(msg.clone());
-                            });
-                            store.toast.set(Some((msg, false)));
+                            store.fail_activation_and_reset(format!("{err:#}"));
                         }
                         Err(err) => {
-                            let msg = format!("{err}");
-                            store.companion.update(|c| {
-                                c.activating = false;
-                                c.last_error = Some(msg.clone());
-                            });
-                            store.toast.set(Some((msg, false)));
+                            store.fail_activation_and_reset(format!("{err}"));
                         }
                     }
                 });
@@ -537,14 +538,32 @@ impl Store {
     }
 
     /// Update the configurable idle timeout preference (in seconds).
+    /// When Companion is already active, the active Workstation Host lease keeps its mount-time
+    /// timeout (`active_idle_timeout_secs`) and the saved preference applies on the next activation.
     pub fn set_companion_idle_timeout(&self, secs: u64) -> Result<(), String> {
         let mut result = Ok(());
+        let mut active_timeout = None;
         self.companion.update(|c| {
             result = c.set_idle_timeout_secs(secs);
+            if result.is_ok() && c.tier.is_active() {
+                active_timeout = Some(c.effective_active_idle_timeout_secs());
+            }
         });
         match result {
             Ok(()) => {
                 self.persist_prefs();
+                if let Some(current_active) = active_timeout
+                    && current_active != secs
+                {
+                    self.toast.set(Some((
+                        format!(
+                            "Idle timeout saved ({}) · applies on next activation (current lease stays {})",
+                            super::format_timeout_preset(secs),
+                            super::format_timeout_preset(current_active),
+                        ),
+                        true,
+                    )));
+                }
                 Ok(())
             }
             Err(err) => {
@@ -637,9 +656,68 @@ impl Store {
         });
 
         if was_active {
-            self.toast
-                .set(Some((format!("Companion stopped · {summary}"), true)));
+            let has_error = self.companion.with_untracked(|c| c.last_error.is_some());
+            if !has_error {
+                self.toast
+                    .set(Some((format!("Companion stopped · {summary}"), true)));
+            }
         }
+    }
+
+    fn clear_live_state_for_transport_switch(&self) {
+        self.companion_runtime.with(|rt| {
+            rt.overlay.hide_and_close();
+        });
+        self.companion.update(|c| {
+            if c.tier.is_active() {
+                c.apply_revoked(
+                    CompanionRevocationReason::ClientToggleOff,
+                    Some("switching Companion transport".to_string()),
+                    now_rfc3339(),
+                );
+                c.activating = true;
+            }
+        });
+    }
+
+    fn fail_activation_and_reset(&self, msg: String) {
+        let had_active_or_overlay = self
+            .companion
+            .with_untracked(|c| c.tier.is_active() || c.overlay.visible || c.overlay.enabled);
+        let stale_local = self.companion_runtime.with(|rt| {
+            rt.pending_transport = None;
+            rt.overlay.hide_and_close();
+            match rt.active_bridge.take() {
+                Some(ActiveBridge::Local(bridge)) => Some(bridge),
+                Some(ActiveBridge::Remote { boot_id }) => {
+                    self.remote_proxies.with(|map| {
+                        if let Some(proxy) = map.get_mut(&boot_id) {
+                            proxy.set_companion_listener(None);
+                        }
+                    });
+                    None
+                }
+                None => None,
+            }
+        });
+        if let Some(local) = stale_local {
+            spawn_detached(async move {
+                let _ = blocking(move || local.shutdown()).await;
+            });
+        }
+        self.companion.update(|c| {
+            if had_active_or_overlay {
+                c.apply_revoked(
+                    CompanionRevocationReason::TransportDisconnected,
+                    Some(msg.clone()),
+                    now_rfc3339(),
+                );
+            } else {
+                c.activating = false;
+            }
+            c.last_error = Some(msg.clone());
+        });
+        self.toast.set(Some((msg, false)));
     }
 
     /// Revoke companion immediately if the Workstation Host attachment carrying `/mnt/term`
@@ -708,7 +786,7 @@ impl Store {
         }
     }
 
-    fn stop_active_remote_companion_stream(&self, reason: &str) {
+    fn stop_active_remote_companion_stream(&self, reason: &str) -> bool {
         let remote_boot = self
             .companion_runtime
             .with(|rt| match rt.active_bridge.take() {
@@ -728,7 +806,9 @@ impl Store {
                     proxy.set_companion_listener(None);
                 }
             });
+            return true;
         }
+        false
     }
 
     fn send_active_companion_command(&self, cmd: &CompanionBridgeCommand) {

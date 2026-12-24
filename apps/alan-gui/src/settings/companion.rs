@@ -78,6 +78,11 @@ pub(super) fn register_controls(store: Store) {
                                 .map_or(Value::Null, |t| json!(t.kind_wire())),
                         );
                         map.insert("idle_timeout_secs".into(), json!(c.idle_timeout_secs));
+                        map.insert(
+                            "active_idle_timeout_secs".into(),
+                            c.active_idle_timeout_secs
+                                .map_or(Value::Null, |secs| json!(secs)),
+                        );
                         map.insert("remaining_idle_secs".into(), json!(c.remaining_idle_secs));
                         map.insert(
                             "tcc_screen_recording".into(),
@@ -616,7 +621,22 @@ pub fn render(store: Store) -> View {
         ))
         .child(setting_row(
             "Idle timeout",
-            "Automatically unmounts /mnt/term after inactivity. Extended only by authentic human presence (hardware HID or direct Alan UI input), never by agent traffic.",
+            move || {
+                store.companion.with(|c| {
+                    if let Some(active_secs) = c.active_idle_timeout_secs
+                        && c.tier.is_active()
+                        && active_secs != c.idle_timeout_secs
+                    {
+                        format!(
+                            "Active lease stays {} until re-activated; saved preference ({}) applies on next activation. Extended only by authentic human presence.",
+                            format_timeout_preset(active_secs),
+                            format_timeout_preset(c.idle_timeout_secs),
+                        )
+                    } else {
+                        "Automatically unmounts /mnt/term after inactivity. Extended only by authentic human presence (hardware HID or direct Alan UI input), never by agent traffic.".to_string()
+                    }
+                })
+            },
             timeout_selector,
         ))
         .child(hairline())
@@ -724,7 +744,7 @@ pub(crate) fn render_top_bar_pill(store: Store) -> View {
                     row()
                         .gap(px(5.))
                         .cursor_pointer()
-                        .tooltip(tooltip_card("Open Primary-Mac Companion settings"))
+                        .tooltip(crate::desktop::hint("Open Primary-Mac Companion settings"))
                         .on_press(move || {
                             store.open_settings_tab(crate::state::SettingsTab::Companion);
                         })
@@ -772,7 +792,7 @@ pub(crate) fn render_top_bar_pill(store: Store) -> View {
                         .accessible(true)
                         .role(AccessibilityRole::Button)
                         .label("Takeover halt Companion")
-                        .tooltip(tooltip_card(format!(
+                        .tooltip(crate::desktop::hint(format!(
                             "Takeover — halt /mnt/term ({takeover_hint})"
                         )))
                         .on_press(move || {

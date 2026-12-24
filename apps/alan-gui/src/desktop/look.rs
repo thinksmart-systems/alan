@@ -23,14 +23,14 @@ impl Desktop {
             hex(0xf4f5f8)
         }
     }
-    pub(super) fn on_frame(self) -> Hsla {
+    pub(crate) fn on_frame(self) -> Hsla {
         if self.look().klein {
             hex(0xffffff)
         } else {
             ink::text()
         }
     }
-    pub(super) fn frame_hover(self) -> Hsla {
+    pub(crate) fn frame_hover(self) -> Hsla {
         if self.look().klein {
             hexa(0xffffff24)
         } else {

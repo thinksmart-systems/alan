@@ -477,3 +477,266 @@ fn companion_cli_flags_parse_and_companion_bridge_stays_hidden() {
         })) if lbl == "MacBook Pro"
     ));
 }
+
+#[tokio::test]
+async fn companion_bridge_discovers_nsh_agent_manifest_and_routes_mnt_term_ui_snapshot() {
+    use alan_service_manager::desktopfs::{NshAppDiscoveryManifest, UnixNshAgentBridge};
+    use std::os::unix::fs::MetadataExt;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::UnixListener;
+
+    let runtime = tempfile::tempdir_in("/tmp").expect("runtime tempdir");
+    let nsh_dir = tempfile::tempdir_in("/tmp").expect("nsh discovery tempdir");
+    let sock_path = nsh_dir.path().join("cadio.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind mock nsh-agent socket");
+
+    let nsh_server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept nsh-agent client");
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.expect("read nsh request");
+        let req: serde_json::Value = serde_json::from_str(line.trim()).expect("parse nsh request");
+        assert_eq!(req["method"], "snapshot");
+        let resp = json!({
+            "id": req["id"],
+            "ok": true,
+            "result": {
+                "protocol": "nsh-agent/0.3",
+                "components": [
+                    { "ref": "c1", "type": "button", "label": "Extrude" }
+                ]
+            }
+        });
+        let mut wire = serde_json::to_vec(&resp).expect("serialize nsh response");
+        wire.push(b'\n');
+        write_half
+            .write_all(&wire)
+            .await
+            .expect("write nsh response");
+        write_half.flush().await.expect("flush nsh response");
+    });
+
+    let uid = std::fs::metadata(nsh_dir.path()).expect("dir meta").uid();
+    let manifest = NshAppDiscoveryManifest {
+        app_id: "systems.thinksmart.cadio".to_string(),
+        protocol: "nsh-agent/0.3".to_string(),
+        pid: std::process::id(),
+        uid,
+        boot_id: Some("cadio-boot-1".to_string()),
+        socket: sock_path,
+        viewport_socket: None,
+        started_at: Some(1_700_000_000),
+    };
+    std::fs::write(
+        nsh_dir.path().join("app.json"),
+        serde_json::to_vec_pretty(&manifest).expect("encode manifest"),
+    )
+    .expect("write app.json");
+
+    // Verify `platform_factory_with_discovery_dirs` wires `UnixNshAgentBridge` with discovery dirs.
+    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+    let factory_default = super::platform_factory_with_discovery_dirs(vec![nsh_dir.path().into()]);
+    let (_default_platform, default_bridge) = factory_default(false, ev_tx);
+    let discovered = default_bridge.discover_all().await;
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].app_id, "systems.thinksmart.cadio");
+
+    // Mount `/mnt/term` over a real AlanOsHost using the real `UnixNshAgentBridge` discovery dir.
+    let paths = HostEndpointPaths::from_runtime_dir(runtime.path()).expect("paths");
+    let config = HostBootConfig::ephemeral(
+        AgentProcessConfig::default(),
+        LlmClient::new(MockLlmProvider::new()),
+        ToolRegistry::new(),
+    );
+    let host = AlanOsHost::boot(config, paths.clone())
+        .await
+        .expect("boot host");
+    let root_ns = host
+        .live_namespace_for_pid(host.root_pid())
+        .await
+        .expect("personal root namespace");
+    let root_shell = Shell::new(alan_ap::InProcessTransport::new(Arc::new(
+        alan_kernel::MountFs::from_live_namespace(root_ns),
+    )));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        host.serve_until(async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    let platform = Arc::new(MemoryDesktopPlatform::new());
+    platform.seed_app(DesktopAppRecord {
+        id: "systems.thinksmart.cadio".to_string(),
+        bundle_id: Some("systems.thinksmart.cadio".to_string()),
+        display_name: "Cadio".to_string(),
+        pid: Some(std::process::id()),
+        driver: DesktopAppDriver::NshAgent,
+        nsh_protocol: Some("nsh-agent/0.3".to_string()),
+        allowlisted: false,
+        sensitive_surface: None,
+        active_window_count: 1,
+    });
+    let discovery_dirs =
+        crate::cli::fileserver_desktop::parse_discovery_dirs(&[nsh_dir.path().to_path_buf()], None);
+    let p_clone = Arc::clone(&platform);
+    let bridge_factory: PlatformFactory = Arc::new(move |_overlay, _tx| {
+        (
+            p_clone.clone(),
+            Arc::new(UnixNshAgentBridge::new(discovery_dirs.clone())),
+        )
+    });
+
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (mut writer, reader) = tokio::io::duplex(16 * 1024);
+    let bridge_paths = paths.clone();
+    let bridge_task = tokio::spawn(async move {
+        run_local_bridge_loop(
+            bridge_paths,
+            "primary-macbook".to_string(),
+            cmd_rx,
+            &mut writer,
+            bridge_factory,
+        )
+        .await
+    });
+    let mut reader = BufReader::new(reader);
+
+    cmd_tx
+        .send(
+            json!({
+                "op": "companion_activate",
+                "tier": "tier2",
+                "idle_timeout_secs": 900,
+                "allow_apps": ["systems.thinksmart.cadio"],
+                "tcc": { "screen_recording": true, "accessibility": true },
+                "overlay_connected": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert!(matches!(
+        next_event(&mut reader).await,
+        CompanionBridgeEvent::CompanionReady {
+            tier: CompanionTier::Tier2Interactive,
+            ..
+        }
+    ));
+
+    let snap_bytes = root_shell
+        .cat("/mnt/term/ui/systems.thinksmart.cadio/snapshot")
+        .await
+        .expect("read nsh-agent/0.3 semantic snapshot over /mnt/term/ui/<app>");
+    let snap_text = String::from_utf8(snap_bytes).expect("utf8 snapshot");
+    assert!(
+        snap_text.contains("nsh-agent/0.3") && snap_text.contains("Extrude"),
+        "expected live nsh-agent/0.3 semantic snapshot, got: {snap_text}"
+    );
+
+    nsh_server.await.expect("join mock nsh-agent server");
+    drop(cmd_tx);
+    bridge_task.await.unwrap().unwrap();
+    let _ = shutdown_tx.send(());
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn failed_replacement_activation_emits_error_and_revoked_after_tearing_down_previous() {
+    let runtime = tempfile::tempdir_in("/tmp").expect("runtime tempdir");
+    let paths = HostEndpointPaths::from_runtime_dir(runtime.path()).expect("paths");
+    let config = HostBootConfig::ephemeral(
+        AgentProcessConfig::default(),
+        LlmClient::new(MockLlmProvider::new()),
+        ToolRegistry::new(),
+    );
+    let host = AlanOsHost::boot(config, paths.clone())
+        .await
+        .expect("boot host");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        host.serve_until(async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    let (_platform, factory) = seeded_platform_factory();
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (mut writer, reader) = tokio::io::duplex(16 * 1024);
+    let bridge_paths = paths.clone();
+    let bridge_task = tokio::spawn(async move {
+        run_local_bridge_loop(
+            bridge_paths,
+            "primary-macbook".to_string(),
+            cmd_rx,
+            &mut writer,
+            factory,
+        )
+        .await
+    });
+    let mut reader = BufReader::new(reader);
+
+    // 1. Activate Tier 1 cleanly.
+    cmd_tx
+        .send(
+            json!({
+                "op": "companion_activate",
+                "tier": "tier1",
+                "idle_timeout_secs": 900,
+                "tcc": { "screen_recording": true, "accessibility": false }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert!(matches!(
+        next_event(&mut reader).await,
+        CompanionBridgeEvent::CompanionReady {
+            tier: CompanionTier::Tier1ReadOnly,
+            ..
+        }
+    ));
+
+    // 2. Shut down the Workstation Host, then attempt a replacement Tier 2 activation.
+    //    Because `activate()` tears down the previous export before dialing the replacement,
+    //    failing the replacement export must emit both `CompanionError` and `CompanionRevoked`
+    //    so Alan.app never leaves the previous tier/overlay stuck active.
+    let _ = shutdown_tx.send(());
+    server.await.unwrap().unwrap();
+    // Ensure the socket path is gone so re-dial fails immediately.
+    let _ = std::fs::remove_file(&paths.socket);
+
+    cmd_tx
+        .send(
+            json!({
+                "op": "companion_activate",
+                "tier": "tier2",
+                "idle_timeout_secs": 900,
+                "allow_apps": ["com.apple.TextEdit"],
+                "tcc": { "screen_recording": true, "accessibility": true },
+                "overlay_connected": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+    let mut saw_error = false;
+    let mut saw_revoked = false;
+    while !(saw_error && saw_revoked) {
+        match next_event(&mut reader).await {
+            CompanionBridgeEvent::CompanionError { .. } => saw_error = true,
+            CompanionBridgeEvent::CompanionRevoked { reason } => {
+                assert_eq!(reason, "transport_disconnected");
+                saw_revoked = true;
+            }
+            CompanionBridgeEvent::CompanionOverlay { overlay } => {
+                assert!(!overlay.visible);
+            }
+            other => panic!("unexpected event after failed replacement export: {other:?}"),
+        }
+    }
+
+    drop(cmd_tx);
+    bridge_task.await.unwrap().unwrap();
+}
