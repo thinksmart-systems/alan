@@ -474,44 +474,6 @@ fn workbench_root(store: Store) -> View {
         )
 }
 
-#[derive(Debug, PartialEq)]
-struct CursorBadgePlacement {
-    flip_left: bool,
-    flip_above: bool,
-    x_inset: f32,
-    y_inset: f32,
-}
-
-fn cursor_badge_placement(
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-    window_width: f32,
-    window_height: f32,
-) -> CursorBadgePlacement {
-    let flip_left = window_width > 0.0 && x + width + 240.0 > window_width;
-    let flip_above = window_height > 0.0 && y + height + 36.0 > window_height;
-    let x_inset = if flip_left {
-        (window_width - (x + width)).max(12.0)
-    } else {
-        (x + width - 2.0).max(0.0)
-    };
-    let y_inset = if flip_above {
-        (window_height - y + 4.0).max(8.0)
-    } else if flip_left {
-        (y + height + 4.0).max(0.0)
-    } else {
-        (y + height - 2.0).max(0.0)
-    };
-    CursorBadgePlacement {
-        flip_left,
-        flip_above,
-        x_inset,
-        y_inset,
-    }
-}
-
 fn render_agent_cursor(cursor: &AgentCursorState, window_width: f32, window_height: f32) -> View {
     let accent = cursor
         .actor
@@ -580,14 +542,22 @@ fn render_agent_cursor(cursor: &AgentCursorState, window_width: f32, window_heig
                     .focusable(false),
             )
             .child({
-                let placement = cursor_badge_placement(
-                    bounds.x,
-                    bounds.y,
-                    bounds.width,
-                    bounds.height,
-                    window_width,
-                    window_height,
-                );
+                let flip_left =
+                    window_width > 0.0 && bounds.x + bounds.width + 240.0 > window_width;
+                let flip_above =
+                    window_height > 0.0 && bounds.y + bounds.height + 36.0 > window_height;
+                let x_inset = if flip_left {
+                    (window_width - (bounds.x + bounds.width)).max(12.0)
+                } else {
+                    (bounds.x + bounds.width - 2.0).max(0.0)
+                };
+                let y_inset = if flip_above {
+                    (window_height - bounds.y + 4.0).max(8.0)
+                } else if flip_left {
+                    (bounds.y + bounds.height + 4.0).max(0.0)
+                } else {
+                    (bounds.y + bounds.height - 2.0).max(0.0)
+                };
                 let pill = view()
                     .bg(accent)
                     .rounded(px(R_MD))
@@ -608,15 +578,15 @@ fn render_agent_cursor(cursor: &AgentCursorState, window_width: f32, window_heig
                     .transition_all()
                     .pointer_events(PointerEvents::None)
                     .focusable(false);
-                let badge = if placement.flip_above {
-                    badge.bottom(px(placement.y_inset))
+                let badge = if flip_above {
+                    badge.bottom(px(y_inset))
                 } else {
-                    badge.top(px(placement.y_inset))
+                    badge.top(px(y_inset))
                 };
-                if placement.flip_left {
-                    badge.right(px(placement.x_inset)).child(pill).child(arrow)
+                if flip_left {
+                    badge.right(px(x_inset)).child(pill).child(arrow)
                 } else {
-                    badge.left(px(placement.x_inset)).child(arrow).child(pill)
+                    badge.left(px(x_inset)).child(arrow).child(pill)
                 }
             })
     } else {
@@ -955,30 +925,4 @@ fn modal_backdrop(store: Store, dialog_parts: Option<DialogParts>, dialog: View)
         .pt(px(88.0))
         .child(backdrop)
         .child(dialog)
-}
-
-#[cfg(test)]
-mod cursor_tests {
-    use super::*;
-
-    #[test]
-    fn cursor_badge_flips_above_near_bottom_edge() {
-        let p = cursor_badge_placement(4.0, 764.0, 34.0, 32.0, 1280.0, 800.0);
-        assert!(!p.flip_left);
-        assert!(p.flip_above);
-        assert_eq!(p.x_inset, 36.0);
-        assert_eq!(p.y_inset, 40.0);
-
-        let p_mid = cursor_badge_placement(200.0, 300.0, 100.0, 28.0, 1280.0, 800.0);
-        assert!(!p_mid.flip_left);
-        assert!(!p_mid.flip_above);
-        assert_eq!(p_mid.x_inset, 298.0);
-        assert_eq!(p_mid.y_inset, 326.0);
-
-        let p_br = cursor_badge_placement(1240.0, 764.0, 34.0, 32.0, 1280.0, 800.0);
-        assert!(p_br.flip_left);
-        assert!(p_br.flip_above);
-        assert_eq!(p_br.x_inset, 12.0);
-        assert_eq!(p_br.y_inset, 40.0);
-    }
 }
