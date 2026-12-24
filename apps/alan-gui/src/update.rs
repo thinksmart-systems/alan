@@ -167,6 +167,10 @@ pub struct UpdateState {
     pub pending_channel: Option<ReleaseChannel>,
     pub checking: bool,
     pub applying: bool,
+    /// Optional determinate progress percentage (`0..=100`) while `applying` is true.
+    pub progress_percent: Option<u8>,
+    /// Human-readable phase label while `applying` is true.
+    pub progress_stage: Option<String>,
     pub notice: Option<UpdateNotice>,
     pub applied_version: Option<String>,
     pub applied_app_path: Option<PathBuf>,
@@ -196,6 +200,8 @@ impl Default for UpdateState {
             pending_channel: None,
             checking: false,
             applying: false,
+            progress_percent: None,
+            progress_stage: None,
             notice: None,
             applied_version: None,
             applied_app_path: None,
@@ -422,18 +428,12 @@ impl UpdateState {
                         self.auto_paused_version = None;
                     }
                     self.notice = Some(UpdateNotice {
-                        latest_version: report.target_version.clone(),
+                        latest_version: report.target_version,
                         channel: ch,
-                        release_url: report.release_url.clone(),
+                        release_url: report.release_url,
                     });
-                    Some((
-                        format!(
-                            "Update available: v{} ({}) — install from Settings",
-                            report.target_version,
-                            ch.as_str()
-                        ),
-                        true,
-                    ))
+                    // The top-right Update pill surfaces availability calmly without toast spam.
+                    None
                 } else {
                     self.notice = None;
                     self.deferred_when_idle = false;
@@ -463,6 +463,8 @@ impl UpdateState {
         outcome: Result<UpdateReport, String>,
     ) -> (String, bool) {
         self.applying = false;
+        self.progress_percent = None;
+        self.progress_stage = None;
         let was_auto = self.auto_apply_in_flight;
         self.auto_apply_in_flight = false;
         match outcome {
@@ -523,6 +525,38 @@ impl UpdateState {
                 self.last_error = Some(err.clone());
                 (format!("Update install failed: {err}"), false)
             }
+        }
+    }
+
+    /// True when the top-right System Bar Update pill should be shown.
+    pub fn has_pill(&self) -> bool {
+        self.applied_version.is_some()
+            || self.applying
+            || self.notice.is_some()
+            || self.last_error.is_some()
+    }
+
+    /// Concise single-line status for `Settings -> General -> Current version`.
+    pub fn compact_version_status(&self) -> String {
+        if let Some(ver) = &self.applied_version {
+            format!("v{} · v{ver} ready to restart", self.current_version)
+        } else if self.applying {
+            if let Some(pct) = self.progress_percent {
+                format!("v{} · Updating ({pct}%)", self.current_version)
+            } else {
+                format!("v{} · Updating…", self.current_version)
+            }
+        } else if self.checking {
+            format!("v{} · Checking…", self.current_version)
+        } else if let Some(n) = &self.notice {
+            format!(
+                "v{} · v{} available",
+                self.current_version, n.latest_version
+            )
+        } else if self.last_error.is_some() {
+            format!("v{} · Check failed", self.current_version)
+        } else {
+            format!("v{} · Up to date", self.current_version)
         }
     }
 
@@ -657,6 +691,22 @@ fn relaunch_app_bundle(bundle: &Path) -> Result<()> {
 }
 
 impl Store {
+    pub fn open_update_popover(self) {
+        self.desktop.menu.set(Some("Update"));
+    }
+
+    pub fn close_update_popover(self) {
+        if self.desktop.menu.get_untracked() == Some("Update") {
+            self.desktop.menu.set(None);
+        }
+    }
+
+    pub fn toggle_update_popover(self) {
+        self.desktop
+            .menu
+            .update(|m| *m = (*m != Some("Update")).then_some("Update"));
+    }
+
     /// Load persisted release channel + version on startup, and run a passive
     /// network check unless disabled by `ALAN_NO_UPDATE_CHECK`.
     pub fn start_update_bootstrap(self) {
@@ -799,6 +849,11 @@ impl Store {
         self.update.update(|st| {
             st.check_seq = st.check_seq.wrapping_add(1);
             st.applying = true;
+            st.progress_percent = None;
+            st.progress_stage = Some(format!(
+                "Downloading & verifying {} update…",
+                channel.as_str()
+            ));
             st.auto_apply_in_flight = auto;
             if !auto {
                 st.deferred_when_idle = false;
@@ -807,13 +862,6 @@ impl Store {
             }
             st.last_error = None;
         });
-        self.toast.set(Some((
-            format!(
-                "Downloading and verifying Alan {} update…",
-                channel.as_str()
-            ),
-            true,
-        )));
         Owner::detached().run(move || {
             drop(spawn(async move {
                 let res = blocking(move || apply_update_sync(channel)).await;
