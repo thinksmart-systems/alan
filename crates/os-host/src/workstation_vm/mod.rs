@@ -586,6 +586,7 @@ impl WorkstationVmManager {
         let _lock = layout.try_acquire_lock().context(
             "stop the running workstation (`alan workstation stop`) before taking an offline snapshot",
         )?;
+        substrate::ensure_offline_snapshot_rootfs_fresh(&layout.root, &layout.rootfs_dir)?;
         let record = layout.create_snapshot(snapshot_id, note)?;
         update_last_snapshot(&layout.root, Some(record.id.clone()))?;
         Ok(record)
@@ -630,6 +631,7 @@ impl WorkstationVmManager {
 
         let _ = self.substrate.delete(&vm_id).await;
         layout.reset_disk(disk_size, purge_snapshots)?;
+        substrate::invalidate_apple_container_generation(&layout.root);
 
         let updated = PersistedWorkstationState {
             name: name.to_string(),
@@ -784,7 +786,9 @@ impl RunningWorkstationVm {
             .handle
             .as_ref()
             .map_or_else(|| default_vm_id(&self.config.name), |h| h.vm_id.clone());
-        self.teardown_live_layers().await?;
+        // Online rollback is about to discard the live container and restore `snapshot_id`,
+        // so tolerate a failed capture of the about-to-be-discarded live container.
+        let _ = self.teardown_live_layers().await;
         let _ = self.manager.substrate.delete(&vm_id).await;
         clear_live_state(&self.layout.root)?;
         self.layout.rollback_to_snapshot(snapshot_id)?;

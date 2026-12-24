@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 
 use super::host_projection::ProjectionBridgeMode;
 pub use super::substrate_apple::AppleContainerSubstrate;
-pub(crate) use super::substrate_apple::invalidate_apple_container_generation;
+pub(crate) use super::substrate_apple::{
+    ensure_offline_snapshot_rootfs_fresh, invalidate_apple_container_generation,
+};
 pub use super::substrate_linux::LibkrunKvmSubstrate;
 
 /// Virtualization backend kind driving a Local Persistent VM Workstation.

@@ -2,15 +2,20 @@
 //! controlled-init overlay restoration, and fail-closed capability dropping.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::sync::Arc;
 use std::time::Duration;
 
+use crate::paths::SystemStorePaths;
+
+use super::WorkstationVmManager;
+use super::simulated_substrate::SimulatedVmSubstrate;
 use super::substrate::VmLaunchSpec;
 use super::substrate_apple::{
     APPLE_CAPTURE_OVERLAY_SH, APPLE_CONTROLLED_INIT_NO_PROJ_SH, APPLE_CONTROLLED_INIT_WITH_PROJ_SH,
     AppleContainerFingerprint, AppleContainerSubstrate, AppleInstanceMeta, AppleStartPlan,
     apple_container_start_plan, build_apple_capability_free_loop_script, build_apple_create_args,
-    invalidate_apple_container_generation,
+    invalidate_apple_container_generation, invalidate_apple_rootfs_capture_freshness,
 };
 use super::substrate_linux::FramedGuestChannel;
 
@@ -150,10 +155,12 @@ fn apple_container_create_args_enforce_controlled_init_and_capability_drop() {
         .expect("controlled init script");
     let inner_loop = &no_proj_args[init_idx + 2];
     let restore_pos = APPLE_CONTROLLED_INIT_NO_PROJ_SH
-        .find(
-            "tar --numeric-owner --unlink-first -xpf /var/lib/alan-rootfs/rootfs-overlay.tar -C /",
-        )
+        .find("tar --numeric-owner -xpf /var/lib/alan-rootfs/rootfs-overlay.tar -C /")
         .expect("tar restore");
+    assert!(
+        !APPLE_CONTROLLED_INIT_NO_PROJ_SH.contains("--unlink-first"),
+        "must not pass --unlink-first over populated rootfs directories"
+    );
     let drop_pos = APPLE_CONTROLLED_INIT_NO_PROJ_SH
         .find("exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs")
         .expect("setpriv cap drop");
@@ -176,10 +183,12 @@ fn apple_container_create_args_enforce_controlled_init_and_capability_drop() {
     );
     assert!(proj_args.contains(&APPLE_CONTROLLED_INIT_WITH_PROJ_SH.to_string()));
     let proj_restore_pos = APPLE_CONTROLLED_INIT_WITH_PROJ_SH
-        .find(
-            "tar --numeric-owner --unlink-first -xpf /var/lib/alan-rootfs/rootfs-overlay.tar -C /",
-        )
+        .find("tar --numeric-owner -xpf /var/lib/alan-rootfs/rootfs-overlay.tar -C /")
         .expect("tar restore");
+    assert!(
+        !APPLE_CONTROLLED_INIT_WITH_PROJ_SH.contains("--unlink-first"),
+        "must not pass --unlink-first over populated rootfs directories"
+    );
     let proj_mount_pos = APPLE_CONTROLLED_INIT_WITH_PROJ_SH
         .find("exec /opt/alan/mount \"$1\"")
         .expect("alan-guest-mount exec");
@@ -316,18 +325,35 @@ async fn apple_controlled_init_restores_overlay_before_dropping_caps_and_fails_c
     fs::create_dir_all(&overlay_dir).unwrap();
     fs::create_dir_all(&mock_bin).unwrap();
 
-    // Build a real rootfs overlay tar archive containing `/etc/shadow-fixture`.
+    // Populate BOTH source rootfs (with installed package payload + metadata) AND destination
+    // rootfs (simulating a populated base OCI container with existing non-empty `/usr/bin`,
+    // `/usr/lib`, `/etc`, and an older binary inode at `/usr/bin/tool` that must be replaced
+    // cleanly without failing `Directory not empty` or overwriting the live inode in place).
+    for sub in ["etc", "usr/bin", "usr/lib", "var/lib/dpkg"] {
+        fs::create_dir_all(src_root.join(sub)).unwrap();
+        fs::create_dir_all(dst_root.join(sub)).unwrap();
+    }
     fs::write(src_root.join("etc/shadow-fixture"), "root:preserved\n").unwrap();
+    fs::write(src_root.join("usr/bin/tool"), "#!/bin/sh\necho v2\n").unwrap();
+    fs::write(src_root.join("usr/lib/libtool.so"), "v2-lib\n").unwrap();
+    fs::write(src_root.join("var/lib/dpkg/status"), "Package: tool\n").unwrap();
+
+    fs::write(dst_root.join("etc/shadow-fixture"), "root:base\n").unwrap();
+    fs::write(dst_root.join("usr/bin/base-only"), "keep-base-dir\n").unwrap();
+    let dst_tool = dst_root.join("usr/bin/tool");
+    fs::write(&dst_tool, "#!/bin/sh\necho v1\n").unwrap();
+    let old_tool_inode = fs::metadata(&dst_tool).unwrap().ino();
+
     let archive_path = overlay_dir.join("rootfs-overlay.tar");
     let tar_status = std::process::Command::new("tar")
         .args(["-C"])
         .arg(&src_root)
-        .args(["-cpf"])
+        .args(["--one-file-system", "--numeric-owner", "-cpf"])
         .arg(&archive_path)
-        .arg("etc")
+        .arg(".")
         .status()
         .unwrap();
-    assert!(tar_status.success(), "create test overlay tar");
+    assert!(tar_status.success(), "create full test rootfs tar");
     fs::write(overlay_dir.join(".restore-pending"), b"restore\n").unwrap();
 
     // Simulate the controlled-init -> cap-drop transition: initially `CapEff` is non-zero
@@ -363,7 +389,7 @@ exec "$@"
 if [ -f '{overlay}/.restore-pending' ]; then
     grep -q '^CapEff:[[:space:]]*000000000000010f$' "$ALAN_PROC_STATUS_FILE"
     printf 'tar-restore-with-init-caps\n' >> "$INIT_LOG"
-    tar -xpf '{overlay}/rootfs-overlay.tar' -C '{dst}'
+    tar --numeric-owner -xpf '{overlay}/rootfs-overlay.tar' -C '{dst}'
 fi
 exec '{setpriv}' --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs -- /bin/sh -c "$1"
 "#,
@@ -380,8 +406,9 @@ exec '{setpriv}' --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-ne
         .args(["-c", &test_init, "alan-init", &inner_loop]);
     let mut channel = FramedGuestChannel::spawn(cmd).await.unwrap();
 
-    // Verify restore ran BEFORE capability drop, restored the archived file, and workloads execute
-    // cleanly through the capability-free framed channel.
+    // Verify restore ran BEFORE capability drop onto the populated destination tree, replaced
+    // `/usr/bin/tool` on a fresh inode, restored `/usr/lib/libtool.so` + `/var/lib/dpkg/status`,
+    // preserved pre-existing `/usr/bin/base-only`, and runs workloads capability-free.
     assert_eq!(
         fs::read_to_string(&init_log).unwrap(),
         "tar-restore-with-init-caps\nsetpriv-drop\n"
@@ -389,6 +416,27 @@ exec '{setpriv}' --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-ne
     assert_eq!(
         fs::read_to_string(dst_root.join("etc/shadow-fixture")).unwrap(),
         "root:preserved\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&dst_tool).unwrap(),
+        "#!/bin/sh\necho v2\n"
+    );
+    assert_ne!(
+        fs::metadata(&dst_tool).unwrap().ino(),
+        old_tool_inode,
+        "default tar extraction must unlink-and-recreate existing files onto a fresh inode"
+    );
+    assert_eq!(
+        fs::read_to_string(dst_root.join("usr/lib/libtool.so")).unwrap(),
+        "v2-lib\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dst_root.join("var/lib/dpkg/status")).unwrap(),
+        "Package: tool\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dst_root.join("usr/bin/base-only")).unwrap(),
+        "keep-base-dir\n"
     );
     let out = channel
         .exec(
@@ -423,5 +471,104 @@ exec '{setpriv}' --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-ne
         err.to_string()
             .contains("workstation capability drop failed"),
         "expected fail-closed capability drop error, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn apple_failed_shutdown_capture_propagates_error_and_blocks_offline_snapshot() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let system_store = SystemStorePaths::from_root(&dir.path().join("system-store")).unwrap();
+    let manager =
+        WorkstationVmManager::with_substrate(system_store, Arc::new(SimulatedVmSubstrate::new()));
+    let layout = manager.disk_layout("apple-box").unwrap();
+    layout
+        .ensure_provisioned(super::disk::MIN_DISK_SIZE_BYTES)
+        .unwrap();
+
+    // Simulate an active Apple container generation with an older archive from a prior run.
+    let gen_id = uuid::Uuid::new_v4();
+    fs::write(layout.root.join(".alan-apple-gen"), format!("{gen_id}\n")).unwrap();
+    fs::write(
+        layout.rootfs_dir.join("rootfs-overlay.tar"),
+        b"stale-older-archive",
+    )
+    .unwrap();
+
+    // 1. Shutdown capture fails (e.g. Host ENOSPC) -> `stop_session_with_cli` MUST stop the
+    //    container AND propagate the capture error, AND offline `snapshot` MUST fail closed.
+    let fail_cli = dir.path().join("fake-stop-fail");
+    let stop_log = dir.path().join("stop-called");
+    fs::write(
+        &fail_cli,
+        format!(
+            r#"#!/bin/sh
+case "$1" in
+  stop) printf 'stopped\n' > '{}'; exit 0 ;;
+  exec) echo "tar: No space left on device" >&2; exit 28 ;;
+esac
+exit 1
+"#,
+            stop_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fail_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let stop_err = AppleContainerSubstrate::stop_session_with_cli(
+        &fail_cli,
+        "alan-ws-apple-box",
+        &layout.root,
+        &layout.rootfs_dir,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        stop_err.to_string().contains("capture Apple container"),
+        "shutdown must propagate capture failure, got {stop_err:#}"
+    );
+    assert!(stop_log.is_file(), "container stop must still execute");
+
+    let snap_err = manager
+        .snapshot("apple-box", "stale-snap", None)
+        .unwrap_err();
+    assert!(
+        snap_err
+            .to_string()
+            .contains("Apple container rootfs archive is missing or stale"),
+        "offline snapshot must fail closed after failed shutdown capture, got {snap_err:#}"
+    );
+
+    // 2. Clean shutdown capture succeeds -> marks generation captured and offline snapshot passes.
+    let ok_cli = dir.path().join("fake-stop-ok");
+    fs::write(
+        &ok_cli,
+        r#"#!/bin/sh
+case "$1" in
+  stop) exit 0 ;;
+  exec) printf 'fresh-shutdown-rootfs-archive'; exit 0 ;;
+esac
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&ok_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+    AppleContainerSubstrate::stop_session_with_cli(
+        &ok_cli,
+        "alan-ws-apple-box",
+        &layout.root,
+        &layout.rootfs_dir,
+    )
+    .await
+    .unwrap();
+    let rec = manager.snapshot("apple-box", "clean-snap", None).unwrap();
+    assert_eq!(rec.id, "clean-snap");
+
+    // 3. Re-booting / crashing without a clean capture clears freshness and blocks offline snapshot.
+    invalidate_apple_rootfs_capture_freshness(&layout.root);
+    assert!(
+        manager
+            .snapshot("apple-box", "post-crash-snap", None)
+            .is_err()
     );
 }

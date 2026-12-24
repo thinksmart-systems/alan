@@ -33,6 +33,7 @@ const DEFAULT_WORKSTATION_IMAGE: &str = "docker.io/library/rust@sha256:3c38f3f82
 
 const APPLE_INSTANCE_META_FILE: &str = ".alan-apple-instance.json";
 const APPLE_ACTIVE_GEN_FILE: &str = ".alan-apple-gen";
+const APPLE_CAPTURE_FRESH_FILE: &str = ".alan-apple-rootfs-captured";
 pub(crate) const APPLE_ROOTFS_OVERLAY_ARCHIVE: &str = "rootfs-overlay.tar";
 pub(crate) const APPLE_RESTORE_PENDING_FILE: &str = ".restore-pending";
 /// Bump whenever container entrypoint or init-phase protocol changes so existing containers
@@ -92,16 +93,17 @@ exec tar "$@"
 
 /// Controlled PID 1 initialization phase run before dropping capabilities (without Host projection).
 ///
-/// Restores `/var/lib/alan-rootfs/rootfs-overlay.tar` with `--numeric-owner --unlink-first`
-/// (avoiding `ETXTBSY` / shared-library overwrite faults when updating binaries/libraries in
-/// place) while holding init capabilities when Host staged `.restore-pending`, then permanently
-/// drops all capabilities via `setpriv --bounding-set=-all ... --no-new-privs` before executing `$1`.
+/// Restores `/var/lib/alan-rootfs/rootfs-overlay.tar` via default extraction (`tar --numeric-owner
+/// -xpf`, which preserves existing non-empty directories while unlinking and recreating existing
+/// regular files on `EEXIST` without in-place `O_TRUNC` / `ETXTBSY`) while holding init
+/// capabilities when Host staged `.restore-pending`, then permanently drops all capabilities via
+/// `setpriv --bounding-set=-all ... --no-new-privs` before executing `$1`.
 pub(crate) const APPLE_CONTROLLED_INIT_NO_PROJ_SH: &str = r#"set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 if [ -f /var/lib/alan-rootfs/.restore-pending ]; then
     if [ -f /var/lib/alan-rootfs/rootfs-overlay.tar ]; then
-        tar --numeric-owner --unlink-first -xpf /var/lib/alan-rootfs/rootfs-overlay.tar -C /
+        tar --numeric-owner -xpf /var/lib/alan-rootfs/rootfs-overlay.tar -C /
         sync
     fi
 fi
@@ -110,8 +112,8 @@ exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-pr
 
 /// Controlled PID 1 initialization phase run before dropping capabilities (with Host projection).
 ///
-/// Restores `/var/lib/alan-rootfs/rootfs-overlay.tar` with `--numeric-owner --unlink-first` when
-/// Host staged `.restore-pending`, then execs `/opt/alan/mount "$1"` (`alan-guest-mount`), which
+/// Restores `/var/lib/alan-rootfs/rootfs-overlay.tar` via `tar --numeric-owner -xpf` when Host
+/// staged `.restore-pending`, then execs `/opt/alan/mount "$1"` (`alan-guest-mount`), which
 /// mounts Guest FUSE `/mnt` + `/agent/self` and immediately drops all capabilities + sets
 /// `NoNewPrivs=1` before running `$1`.
 pub(crate) const APPLE_CONTROLLED_INIT_WITH_PROJ_SH: &str = r#"set -eu
@@ -119,18 +121,57 @@ PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 if [ -f /var/lib/alan-rootfs/.restore-pending ]; then
     if [ -f /var/lib/alan-rootfs/rootfs-overlay.tar ]; then
-        tar --numeric-owner --unlink-first -xpf /var/lib/alan-rootfs/rootfs-overlay.tar -C /
+        tar --numeric-owner -xpf /var/lib/alan-rootfs/rootfs-overlay.tar -C /
         sync
     fi
 fi
 exec /opt/alan/mount "$1"
 "#;
 
-/// Invalidate the recorded active Apple container generation outside `disk/` so the next boot
-/// after an offline or online rollback recreates the container and restores the snapshotted
-/// `disk/data/rootfs/rootfs-overlay.tar` cleanly during controlled initialization.
+fn read_uuid_file(path: &Path) -> Option<Uuid> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| Uuid::parse_str(raw.trim()).ok())
+}
+
+/// Invalidate the recorded active Apple container generation and capture-freshness marker outside
+/// `disk/` so the next boot after rollback/reset recreates the container cleanly.
 pub(crate) fn invalidate_apple_container_generation(workstation_root: &Path) {
     let _ = std::fs::remove_file(workstation_root.join(APPLE_ACTIVE_GEN_FILE));
+    let _ = std::fs::remove_file(workstation_root.join(APPLE_CAPTURE_FRESH_FILE));
+}
+
+pub(crate) fn invalidate_apple_rootfs_capture_freshness(workstation_root: &Path) {
+    let _ = std::fs::remove_file(workstation_root.join(APPLE_CAPTURE_FRESH_FILE));
+}
+
+fn mark_apple_rootfs_captured(workstation_root: &Path) -> Result<()> {
+    if let Some(gen_id) = read_uuid_file(&workstation_root.join(APPLE_ACTIVE_GEN_FILE)) {
+        std::fs::write(
+            workstation_root.join(APPLE_CAPTURE_FRESH_FILE),
+            format!("{gen_id}\n"),
+        )?;
+    }
+    Ok(())
+}
+
+/// Fail closed before taking an offline snapshot if an active Apple container generation exists
+/// whose rootfs was not cleanly captured on shutdown (e.g., failed shutdown capture or crash).
+pub(crate) fn ensure_offline_snapshot_rootfs_fresh(
+    workstation_root: &Path,
+    rootfs_dir: &Path,
+) -> Result<()> {
+    let Some(live_gen) = read_uuid_file(&workstation_root.join(APPLE_ACTIVE_GEN_FILE)) else {
+        return Ok(());
+    };
+    let captured_gen = read_uuid_file(&workstation_root.join(APPLE_CAPTURE_FRESH_FILE));
+    let archive_non_empty = std::fs::metadata(rootfs_dir.join(APPLE_ROOTFS_OVERLAY_ARCHIVE))
+        .is_ok_and(|m| m.is_file() && m.len() > 0);
+    ensure!(
+        captured_gen == Some(live_gen) && archive_non_empty,
+        "cannot take offline snapshot: Apple container rootfs archive is missing or stale (last shutdown did not complete a clean rootfs capture; boot and cleanly stop the workstation or take an online snapshot first)"
+    );
+    Ok(())
 }
 
 /// Fingerprint of container creation parameters that require recreating an Apple container.
@@ -201,10 +242,7 @@ pub(crate) fn apple_container_start_plan(
         std::fs::read_to_string(rootfs_dir.join(APPLE_INSTANCE_META_FILE))
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok());
-    let active_gen: Option<Uuid> =
-        std::fs::read_to_string(workstation_root.join(APPLE_ACTIVE_GEN_FILE))
-            .ok()
-            .and_then(|raw| Uuid::parse_str(raw.trim()).ok());
+    let active_gen = read_uuid_file(&workstation_root.join(APPLE_ACTIVE_GEN_FILE));
     let has_overlay = rootfs_dir.join(APPLE_ROOTFS_OVERLAY_ARCHIVE).is_file();
 
     if let (Some(meta), Some(live_gen)) = (&instance_meta, active_gen)
@@ -289,70 +327,60 @@ pub(crate) fn build_apple_create_args(
     image: &str,
     helper_dir: Option<&Path>,
 ) -> Result<Vec<String>> {
-    let personal_dir = spec
-        .personal_dir
-        .to_str()
-        .context("invalid workstation personal directory path")?;
-    let cache_dir = spec
-        .cache_dir
-        .to_str()
-        .context("invalid workstation cache directory path")?;
-    let browser_dir = spec
-        .browser_profile_dir
-        .to_str()
-        .context("invalid workstation browser profile directory path")?;
-    let rootfs_dir = spec
-        .rootfs_dir
-        .to_str()
-        .context("invalid workstation rootfs directory path")?;
-    let image_dir = spec
+    fn path_str<'a>(p: &'a Path, label: &str) -> Result<&'a str> {
+        let s = p
+            .to_str()
+            .with_context(|| format!("invalid workstation {label} path"))?;
+        ensure!(
+            !s.contains([':', ',']),
+            "unsupported colon or comma in workstation {label} path"
+        );
+        Ok(s)
+    }
+    let personal_dir = path_str(&spec.personal_dir, "personal directory")?;
+    let cache_dir = path_str(&spec.cache_dir, "cache directory")?;
+    let browser_dir = path_str(&spec.browser_profile_dir, "browser profile directory")?;
+    let rootfs_dir = path_str(&spec.rootfs_dir, "rootfs directory")?;
+    let image_parent = spec
         .disk_image_path
         .parent()
-        .and_then(Path::to_str)
         .context("invalid workstation disk image directory")?;
-    ensure!(
-        [personal_dir, cache_dir, browser_dir, rootfs_dir, image_dir]
-            .iter()
-            .all(|p| !p.contains([':', ','])),
-        "unsupported colon or comma in workstation volume path"
-    );
+    let image_dir = path_str(image_parent, "disk image directory")?;
 
-    let mut args = vec![
-        "create".to_string(),
-        "--name".to_string(),
-        spec.vm_id.clone(),
-        "--interactive".to_string(),
-        "--cpus".to_string(),
-        spec.cpus.to_string(),
-        "--memory".to_string(),
-        format!("{}M", spec.memory_mib),
-        "--cap-drop".to_string(),
-        "ALL".to_string(),
-    ];
+    let mut args: Vec<String> = [
+        "create",
+        "--name",
+        spec.vm_id.as_str(),
+        "--interactive",
+        "--cpus",
+        &spec.cpus.to_string(),
+        "--memory",
+        &format!("{}M", spec.memory_mib),
+        "--cap-drop",
+        "ALL",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
     for cap in APPLE_CONTROLLED_INIT_CAPS {
-        args.push("--cap-add".to_string());
-        args.push((*cap).to_string());
+        args.extend(["--cap-add".into(), (*cap).into()]);
     }
     args.extend([
-        "--volume".to_string(),
+        "--volume".into(),
         format!("{personal_dir}:/personal"),
-        "--volume".to_string(),
+        "--volume".into(),
         format!("{cache_dir}:/var/lib/alan-cache"),
-        "--volume".to_string(),
+        "--volume".into(),
         format!("{browser_dir}:/var/lib/alan-browser-profile"),
-        "--mount".to_string(),
+        "--mount".into(),
         format!("type=bind,source={rootfs_dir},target=/var/lib/alan-rootfs,readonly"),
-        "--volume".to_string(),
+        "--volume".into(),
         format!("{image_dir}:/var/lib/alan-disk"),
-        "--workdir".to_string(),
-        "/personal".to_string(),
+        "--workdir".into(),
+        "/personal".into(),
     ]);
     if !spec.network_enabled {
-        args.extend([
-            "--network".to_string(),
-            "none".to_string(),
-            "--no-dns".to_string(),
-        ]);
+        args.extend(["--network".into(), "none".into(), "--no-dns".into()]);
     }
 
     let proj_mount = spec
@@ -361,7 +389,7 @@ pub(crate) fn build_apple_create_args(
         .and(spec.projection_mount_point.as_deref());
     let inner_loop = build_apple_capability_free_loop_script(proj_mount)?;
 
-    if let Some(ap_sock) = &spec.projection_ap_socket {
+    let init_script = if let Some(ap_sock) = &spec.projection_ap_socket {
         let dir = helper_dir
             .and_then(Path::to_str)
             .context("invalid Apple guest helper directory path")?;
@@ -373,31 +401,26 @@ pub(crate) fn build_apple_create_args(
             "unsupported colon or comma in workstation projection path"
         );
         args.extend([
-            "--cap-add".to_string(),
-            "CAP_SYS_ADMIN".to_string(),
-            "--mount".to_string(),
+            "--cap-add".into(),
+            "CAP_SYS_ADMIN".into(),
+            "--mount".into(),
             format!("type=bind,source={dir},target=/opt/alan,readonly"),
-            "--publish-socket".to_string(),
+            "--publish-socket".into(),
             format!("{sock_str}:/run/alan/ap.sock"),
-            "--entrypoint".to_string(),
-            "/bin/sh".to_string(),
-            image.to_string(),
-            "-c".to_string(),
-            APPLE_CONTROLLED_INIT_WITH_PROJ_SH.to_string(),
-            "alan-init".to_string(),
-            inner_loop,
         ]);
+        APPLE_CONTROLLED_INIT_WITH_PROJ_SH
     } else {
-        args.extend([
-            "--entrypoint".to_string(),
-            "/bin/sh".to_string(),
-            image.to_string(),
-            "-c".to_string(),
-            APPLE_CONTROLLED_INIT_NO_PROJ_SH.to_string(),
-            "alan-init".to_string(),
-            inner_loop,
-        ]);
-    }
+        APPLE_CONTROLLED_INIT_NO_PROJ_SH
+    };
+    args.extend([
+        "--entrypoint".into(),
+        "/bin/sh".into(),
+        image.into(),
+        "-c".into(),
+        init_script.into(),
+        "alan-init".into(),
+        inner_loop,
+    ]);
 
     Ok(args)
 }
@@ -656,6 +679,26 @@ impl AppleContainerSubstrate {
         })
     }
 
+    pub(crate) async fn stop_session_with_cli(
+        cli: &Path,
+        vm_id: &str,
+        workstation_root: &Path,
+        rootfs_dir: &Path,
+    ) -> Result<()> {
+        invalidate_apple_rootfs_capture_freshness(workstation_root);
+        let capture_res = Self::capture_rootfs_overlay_to(cli, vm_id, rootfs_dir).await;
+        if capture_res.is_ok() {
+            let _ = mark_apple_rootfs_captured(workstation_root);
+        }
+        let stop_res = Self::stop_container_only(cli, vm_id).await;
+        stop_res?;
+        capture_res.with_context(|| {
+            format!(
+                "capture Apple container `{vm_id}` rootfs during shutdown; offline snapshots will fail closed until a clean capture succeeds"
+            )
+        })
+    }
+
     async fn ensure_healthy_channel(session: &mut LiveAppleSession, vm_id: &str) -> Result<()> {
         let needs_restart = match &session.channel {
             Some(ch) => ch.needs_restart(),
@@ -755,6 +798,7 @@ impl VmSubstrate for AppleContainerSubstrate {
         if plan == AppleStartPlan::ReuseExisting {
             let _ = Self::stop_container_only(&cli, &spec.vm_id).await;
             let channel = Self::spawn_attached_channel(&cli, &spec.vm_id).await?;
+            invalidate_apple_rootfs_capture_freshness(&spec.workstation_root);
             self.sessions.lock().await.insert(
                 spec.vm_id.clone(),
                 LiveAppleSession {
@@ -825,6 +869,7 @@ impl VmSubstrate for AppleContainerSubstrate {
             Uuid::new_v4(),
             &fingerprint,
         )?;
+        invalidate_apple_rootfs_capture_freshness(&spec.workstation_root);
         self.sessions.lock().await.insert(
             spec.vm_id.clone(),
             LiveAppleSession {
@@ -893,6 +938,7 @@ impl VmSubstrate for AppleContainerSubstrate {
             .with_context(|| format!("Apple container VM `{}` is not running", handle.vm_id))?;
         let _ = std::fs::remove_file(session.spec.rootfs_dir.join(APPLE_RESTORE_PENDING_FILE));
         let channel = Self::spawn_attached_channel(&session.cli, &handle.vm_id).await?;
+        invalidate_apple_rootfs_capture_freshness(&session.spec.workstation_root);
         session.channel = Some(channel);
         Ok(())
     }
@@ -901,20 +947,17 @@ impl VmSubstrate for AppleContainerSubstrate {
         let session = self.sessions.lock().await.remove(&handle.vm_id);
         match session {
             Some(mut session) => {
-                // Best-effort capture of writable guest rootfs into `disk/data/rootfs/rootfs-overlay.tar`
-                // before stopping so offline snapshots/rollbacks and spec changes retain guest packages,
-                // while keeping the container itself intact for fast reuse on the next ordinary boot.
-                let _ = Self::capture_rootfs_overlay_to(
+                let res = Self::stop_session_with_cli(
                     &session.cli,
                     &handle.vm_id,
+                    &session.spec.workstation_root,
                     &session.spec.rootfs_dir,
                 )
                 .await;
-                let stop_res = Self::stop_container_only(&session.cli, &handle.vm_id).await;
                 if let Some(mut ch) = session.channel.take() {
                     ch.kill_and_wait(false).await;
                 }
-                stop_res
+                res
             }
             None => {
                 let cli = Self::resolve_verified_cli()?;
