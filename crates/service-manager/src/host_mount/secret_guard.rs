@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     HostMountAccess, HostMountGrantRecord, HostMountRequest, HostMountService, HostMountStatus,
-    RESERVED_MOUNT_NAMESPACE_ROOTS, State, audit,
+    RESERVED_MOUNT_NAMESPACE_ROOTS, State, WORKSTATION_GRANT_ID, WORKSTATION_MOUNT_PATH, audit,
 };
 
 /// Logical metadata for a pending single-use Layer 2 secret read confirmation.
@@ -65,6 +65,30 @@ pub(super) fn classify_request_secret_guard(
         })?;
     let components: Vec<&str> = suffix.split('/').collect();
 
+    let narrowed_workstation_export = (components.first() == Some(&"workstation"))
+        .then(|| {
+            state
+                .grants
+                .get(WORKSTATION_GRANT_ID)
+                .filter(|grant| {
+                    grant.public.active
+                        && grant.public.namespace_path == WORKSTATION_MOUNT_PATH
+                        && !grant.export.is_default_home_workstation_root()
+                })
+                .map(|grant| &grant.export)
+        })
+        .flatten();
+    let is_layer1_for_request = |comps: &[&str]| -> bool {
+        if let Some(ws_export) = narrowed_workstation_export {
+            let rel_refs = &comps[1..];
+            let rel_owned: Vec<String> = rel_refs.iter().map(|s| (*s).to_string()).collect();
+            ws_export.is_layer1_excluded(&rel_owned)
+                || is_unambiguous_layer1_relative_components(rel_refs)
+        } else {
+            is_structural_layer1_namespace_components(comps)
+        }
+    };
+
     if let Some((grant_id, export, rel)) = find_enclosing_projection(
         state,
         Pid::new(request.requesting_pid),
@@ -79,7 +103,7 @@ pub(super) fn classify_request_secret_guard(
                 ),
             ));
         }
-        if is_structural_layer1_namespace_components(&components) {
+        if is_layer1_for_request(&components) {
             return Err((
                 ErrorCode::NoAccess,
                 anyhow!(
@@ -110,7 +134,7 @@ pub(super) fn classify_request_secret_guard(
         return Ok(None);
     }
 
-    if is_structural_layer1_namespace_components(&components) {
+    if is_layer1_for_request(&components) {
         return Err((
             ErrorCode::NoAccess,
             anyhow!(

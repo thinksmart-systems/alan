@@ -22,6 +22,9 @@ enum Node {
     Clone,
     Request(String),
     Field(String, &'static str),
+    Grants,
+    Grant(String),
+    GrantRecord(String),
 }
 
 struct FidState {
@@ -48,6 +51,8 @@ impl FidState {
 struct State {
     next_id: u64,
     requests: BTreeMap<String, RequestRecord>,
+    grants: BTreeMap<String, serde_json::Value>,
+    jit_ro_lease_target: Option<(String, String)>,
     fids: HashMap<Fid, FidState>,
 }
 
@@ -60,6 +65,18 @@ impl TestHostMountFs {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State::default()),
+        })
+    }
+
+    pub(crate) fn with_jit_ro_lease(catalog_target: &str, resolved_workstation: &str) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(State {
+                jit_ro_lease_target: Some((
+                    catalog_target.to_string(),
+                    resolved_workstation.to_string(),
+                )),
+                ..State::default()
+            }),
         })
     }
 
@@ -112,6 +129,9 @@ impl TestHostMountFs {
             Node::Clone => (FileKind::Clone, "requests/clone".to_string()),
             Node::Request(id) => (FileKind::Dir, format!("requests/{id}")),
             Node::Field(id, field) => (FileKind::File, format!("requests/{id}/{field}")),
+            Node::Grants => (FileKind::Dir, "grants".to_string()),
+            Node::Grant(id) => (FileKind::Dir, format!("grants/{id}")),
+            Node::GrantRecord(id) => (FileKind::File, format!("grants/{id}/record")),
         };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         key.hash(&mut hasher);
@@ -124,7 +144,7 @@ impl TestHostMountFs {
 
     fn bytes(state: &State, node: &Node) -> Result<Vec<u8>, ErrorCode> {
         match node {
-            Node::Root => Ok(b"requests".to_vec()),
+            Node::Root => Ok(b"requests\ngrants".to_vec()),
             Node::Requests => {
                 let mut names = vec!["clone".to_string()];
                 names.extend(state.requests.keys().cloned());
@@ -141,6 +161,18 @@ impl TestHostMountFs {
                     _ => return Err(ErrorCode::NotFound),
                 };
                 Ok(bytes)
+            }
+            Node::Grants => Ok(state
+                .grants
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into_bytes()),
+            Node::Grant(_) => Ok(b"record".to_vec()),
+            Node::GrantRecord(id) => {
+                let grant = state.grants.get(id).ok_or(ErrorCode::NotFound)?;
+                Ok(serde_json::to_vec(grant).unwrap())
             }
             Node::Clone => Ok(Vec::new()),
         }
@@ -169,6 +201,9 @@ impl FileServer for TestHostMountFs {
         for name in names {
             node = match (&node, name.as_str()) {
                 (Node::Root, "requests") => Node::Requests,
+                (Node::Root, "grants") => Node::Grants,
+                (Node::Grants, id) if state.grants.contains_key(id) => Node::Grant(id.to_string()),
+                (Node::Grant(id), "record") => Node::GrantRecord(id.clone()),
                 (Node::Requests, "clone") => Node::Clone,
                 (Node::Requests, id) if state.requests.contains_key(id) => {
                     Node::Request(id.to_string())
@@ -186,7 +221,10 @@ impl FileServer for TestHostMountFs {
                         },
                     )
                 }
-                (Node::Root | Node::Requests | Node::Request(_), _) => {
+                (
+                    Node::Root | Node::Requests | Node::Request(_) | Node::Grants | Node::Grant(_),
+                    _,
+                ) => {
                     return Err(ErrorCode::NotFound);
                 }
                 _ => return Err(ErrorCode::NotDirectory),
@@ -315,18 +353,53 @@ impl FileServer for TestHostMountFs {
         if fid.wrote {
             match fid.node {
                 Node::Clone => {
-                    let document = serde_json::from_slice(&fid.write_buf)
+                    let document: serde_json::Value = serde_json::from_slice(&fid.write_buf)
                         .map_err(|_| ErrorCode::BadRequest)?;
-                    state.requests.insert(
-                        fid.clone_id.ok_or(ErrorCode::BadRequest)?,
-                        RequestRecord {
-                            document,
-                            status: "pending".to_string(),
-                            grant: String::new(),
-                            error: String::new(),
-                            decision_in_progress: false,
+                    let request_id = fid.clone_id.ok_or(ErrorCode::BadRequest)?;
+                    let jit_match = state.jit_ro_lease_target.as_ref().and_then(
+                        |(expected_target, resolved_ws)| {
+                            (document.get("namespace_path").and_then(|v| v.as_str())
+                                == Some(expected_target.as_str())
+                                && document.get("access").and_then(|v| v.as_str())
+                                    == Some("read_only"))
+                            .then(|| resolved_ws.clone())
                         },
                     );
+                    if let Some(resolved_ws) = jit_match {
+                        state.grants.insert(
+                            request_id.clone(),
+                            serde_json::json!({
+                                "id": request_id,
+                                "label": document.get("label").and_then(|v| v.as_str()).unwrap_or("lease"),
+                                "namespace_path": resolved_ws,
+                                "access": "read_only",
+                                "provenance": "jit-ro-lease",
+                                "active": true,
+                                "owner_pid": 1,
+                            }),
+                        );
+                        state.requests.insert(
+                            request_id.clone(),
+                            RequestRecord {
+                                document,
+                                status: "approved".to_string(),
+                                grant: request_id,
+                                error: String::new(),
+                                decision_in_progress: false,
+                            },
+                        );
+                    } else {
+                        state.requests.insert(
+                            request_id,
+                            RequestRecord {
+                                document,
+                                status: "pending".to_string(),
+                                grant: String::new(),
+                                error: String::new(),
+                                decision_in_progress: false,
+                            },
+                        );
+                    }
                 }
                 Node::Field(request_id, "status") => {
                     let command = std::str::from_utf8(&fid.write_buf)

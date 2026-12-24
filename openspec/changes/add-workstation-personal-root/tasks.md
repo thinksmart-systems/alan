@@ -10,9 +10,9 @@
 - [x] 2.3 Verify `Personal` Root writes stay bounded to Personal Memory and scratch while `/mnt/workstation` rejects mutations fail-closed.
 
 ## 3. Zero-Prompt JIT Read-Only Leases (`crates/service-manager` & `crates/os-host`)
-- [ ] 3.1 Extend `request_mount` and `HostMountService` to recognize logical `/mnt/catalog` and `/mnt/workstation` targets and immediately project lifecycle-bound read-only leases (including Guest FUSE read-only projection for Tier A MicroVM) for user-initiated Workstreams without emitting a human Yield.
-- [ ] 3.2 Enforce fail-closed human Yield requirements for externally/event-triggered automated workers, all `read_write` requests, out-of-domain paths, and Layer 2 overrides.
-- [ ] 3.3 Surface active JIT Read-Only Leases and one-click revocation in `crates/tui` and `apps/alan-gui`, with integration tests verifying immediate post-revocation failure.
+- [x] 3.1 Extend `request_mount` and `HostMountService` to recognize logical `/mnt/catalog` and `/mnt/workstation` targets and immediately project lifecycle-bound read-only leases (including Guest FUSE read-only projection for Tier A MicroVM) for user-initiated Workstreams without emitting a human Yield.
+- [x] 3.2 Enforce fail-closed human Yield requirements for externally/event-triggered automated workers, all `read_write` requests, out-of-domain paths, and Layer 2 overrides.
+- [x] 3.3 Surface active JIT Read-Only Leases and one-click revocation in `crates/tui` and `apps/alan-gui`, with integration tests verifying immediate post-revocation failure.
 
 ## 4. V0 `context_tainted` Egress Gate (`crates/agent-engine`)
 - [ ] 4.1 Add persisted `context_tainted` state and taint provenance metadata to Agent Machine and propagate taint from untrusted external inputs (web, `/mnt/github`, `/mnt/gdrive`, third-party MCP, and tainted Subagent outputs).

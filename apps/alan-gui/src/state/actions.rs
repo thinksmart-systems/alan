@@ -203,6 +203,23 @@ impl Store {
         self.focused_control(|_| Control::Interrupt);
     }
 
+    pub fn revoke_host_grant(&self, grant_id: String) {
+        let Some(instance) = self.focused() else {
+            return;
+        };
+        if instance.link != Link::Live {
+            self.toast.set(Some((
+                "Cannot revoke lease while disconnected".into(),
+                false,
+            )));
+            return;
+        }
+        self.send(Intent::RevokeHostGrant {
+            key: instance.key().to_owned(),
+            grant_id,
+        });
+    }
+
     pub fn continue_queue(&self) {
         self.focused_control(|_| Control::ContinueQueue);
     }

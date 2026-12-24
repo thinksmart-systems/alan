@@ -390,6 +390,7 @@ fn ctrl_t_and_ctrl_o_s_open_status_panel_with_sandbox_diagnostics() {
         )),
         mnt_entries: vec!["branch".into(), "github".into(), "project".into()],
         host_grants: vec!["/mnt/project (read_write, active)".into()],
+        jit_leases: Vec::new(),
         fileserver_packages: vec!["github-fileserver -> /mnt/github (active)".into()],
         cow_branches: vec!["b1 (active)".into()],
         summary_line: Some("rev 4 · generated · recall on".into()),

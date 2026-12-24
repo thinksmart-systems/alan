@@ -33,6 +33,15 @@ pub(crate) struct HostMountTerminalResult {
     pub(crate) error: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct HostMountGrantSummary {
+    pub(crate) id: String,
+    pub(crate) namespace_path: String,
+    pub(crate) access: String,
+    pub(crate) provenance: String,
+    pub(crate) active: bool,
+}
+
 impl NamespaceHostMountRequests {
     pub(crate) async fn create(&self, document: &[u8]) -> Result<String> {
         let request_id = NamespaceClient::new(self.root.clone())
@@ -137,6 +146,21 @@ impl NamespaceHostMountRequests {
         self.terminal_result(request_id)
             .await?
             .context("cancelled Host Mount Service request did not reach terminal status")
+    }
+
+    pub(crate) async fn grant_summary(
+        &self,
+        grant_id: &str,
+    ) -> Result<Option<HostMountGrantSummary>> {
+        validate_request_id(grant_id)?;
+        let client = NamespaceClient::new(self.root.clone());
+        let record_path = format!("/mnt/host-mount/grants/{grant_id}/record");
+        let Some(bytes) = client.try_read_file(&record_path).await? else {
+            return Ok(None);
+        };
+        let summary: HostMountGrantSummary = serde_json::from_slice(&bytes)
+            .with_context(|| format!("parse Host Mount grant record {record_path}"))?;
+        Ok(Some(summary))
     }
 
     /// Revalidate requested child Host Mount grants against `/mnt/host-mount/grants` when present.

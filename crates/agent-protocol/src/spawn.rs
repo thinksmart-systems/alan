@@ -245,6 +245,11 @@ pub struct SpawnRuntimeOverrides {
     /// Inherited context-taint provenance summary when spawned by a tainted parent Process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherited_taint_provenance: Option<String>,
+    /// Mark this child Process as externally or event-triggered (for example a `githubfs`
+    /// webhook/label worker or untrusted scheduled run). Narrowing-only: disables zero-prompt
+    /// JIT Read-Only Leases for this Process and all descendants.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external_trigger: bool,
 }
 
 impl SpawnRuntimeOverrides {
@@ -260,6 +265,7 @@ impl SpawnRuntimeOverrides {
             && self.allowed_mounts.is_empty()
             && !self.read_only
             && self.inherited_taint_provenance.is_none()
+            && !self.external_trigger
     }
 }
 
@@ -461,6 +467,7 @@ mod tests {
                 }),
                 read_only: false,
                 inherited_taint_provenance: None,
+                external_trigger: false,
             },
             delegated: Some(DelegatedSpawnContext {
                 requirements: vec![

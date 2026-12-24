@@ -3,6 +3,8 @@
 //! Runtime grant authority and live namespace projection belong to Host Mount
 //! Service. This adapter alone retains native backing paths.
 
+#[path = "host_mounts/jit_lease.rs"]
+mod jit_lease;
 #[path = "host_mounts/saved_grants.rs"]
 pub mod saved_grants;
 #[path = "host_mounts/secret_guard.rs"]
@@ -105,6 +107,18 @@ impl HostMountExport for NativeHostMountExport {
             self.workstation_is_default_home,
             |rel| self.tree.is_layer1_excluded(rel),
         )
+    }
+
+    fn is_default_home_workstation_root(&self) -> bool {
+        self.workstation_read_root && self.workstation_is_default_home
+    }
+
+    fn derive_workstation_read_only_subtree(
+        &self,
+        namespace_path: &str,
+        relative_path: &[String],
+    ) -> std::result::Result<Arc<dyn HostMountExport>, ErrorCode> {
+        jit_lease::derive_workstation_read_only_subtree(self, namespace_path, relative_path)
     }
 }
 
@@ -365,6 +379,14 @@ impl HostMountExportAdapter for NativeHostMountExportAdapter {
                 .with_staged_workspace_roots(staged_workspace_roots),
             shell_sandbox,
         }))
+    }
+
+    fn validate_additional_projection(
+        &self,
+        existing: &[HostMountToolProjection],
+        candidate: &HostMountToolProjection,
+    ) -> Result<()> {
+        jit_lease::validate_additional_projection(existing, candidate)
     }
 }
 

@@ -70,7 +70,7 @@ impl FileBackedApp {
                     } else {
                         KeyCode::Right
                     };
-                    self.modal_key(KeyEvent::new(key, KeyModifiers::NONE), false);
+                    let _ = self.modal_key(KeyEvent::new(key, KeyModifiers::NONE), false);
                 }
             }
             _ => {}

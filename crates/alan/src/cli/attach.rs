@@ -366,10 +366,92 @@ pub async fn run(args: AttachArgs) -> Result<()> {
         }
         let paths = resolve_runtime_paths(args.runtime_dir.as_deref())?;
         let (attached, normalized_agent) =
-            connect_for_attach(paths, &agent_path, args.boot_id).await?;
-        let config = alan_tui::FileBackedRunConfig::new(attached.root, normalized_agent);
+            connect_for_attach(paths.clone(), &agent_path, args.boot_id).await?;
+        let mut config = alan_tui::FileBackedRunConfig::new(attached.root, normalized_agent);
+        config.project_control = Some(build_local_project_control_handler(paths, attached.boot_id));
         alan_tui::run_file_backed(config).await
     }
+}
+
+/// Build the local Host project/grant control handler shared by bare `alan` and local `alan attach`.
+pub fn build_local_project_control_handler(
+    paths: HostEndpointPaths,
+    project_boot: uuid::Uuid,
+) -> alan_tui::ProjectControlHandler {
+    std::sync::Arc::new(move |command| {
+        let paths = paths.clone();
+        Box::pin(async move {
+            let host = alan_os_host::HostCommandPlane::new(paths);
+            match command {
+                alan_tui::ProjectControl::Mount {
+                    operation_id,
+                    host_path,
+                    access,
+                } => {
+                    let access = match access {
+                        alan_tui::ProjectAccess::ReadOnly => {
+                            alan_service_manager::HostMountAccess::ReadOnly
+                        }
+                        alan_tui::ProjectAccess::ReadWrite => {
+                            alan_service_manager::HostMountAccess::ReadWrite
+                        }
+                    };
+                    let mounted = match host
+                        .mount_project(
+                            uuid::Uuid::parse_str(&operation_id)?,
+                            project_boot,
+                            host_path,
+                            access,
+                        )
+                        .await
+                    {
+                        Ok(mounted) => mounted,
+                        Err(error) => {
+                            return Ok(
+                                if let Some(rejected) =
+                                    error.downcast_ref::<alan_os_host::ProjectMountRejected>()
+                                {
+                                    alan_tui::ProjectControlResult::MountRejected {
+                                        message: rejected.to_string(),
+                                    }
+                                } else {
+                                    alan_tui::ProjectControlResult::MountUncertain {
+                                        message: error.to_string(),
+                                    }
+                                },
+                            );
+                        }
+                    };
+                    let label = mounted
+                        .host_path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("project")
+                        .to_string();
+                    Ok(alan_tui::ProjectControlResult::Mounted {
+                        receipt: alan_tui::ProjectMountReceipt {
+                            grant_id: mounted.grant.id,
+                            namespace_path: mounted.grant.namespace_path,
+                            label,
+                            access: match access {
+                                alan_service_manager::HostMountAccess::ReadOnly => {
+                                    alan_tui::ProjectAccess::ReadOnly
+                                }
+                                alan_service_manager::HostMountAccess::ReadWrite => {
+                                    alan_tui::ProjectAccess::ReadWrite
+                                }
+                            },
+                        },
+                        completion_root: mounted.host_path,
+                    })
+                }
+                alan_tui::ProjectControl::Revoke { grant_id } => {
+                    host.revoke_host_mount(grant_id).await?;
+                    Ok(alan_tui::ProjectControlResult::Revoked)
+                }
+            }
+        })
+    })
 }
 
 #[cfg(test)]
@@ -744,5 +826,57 @@ mod tests {
         assert_eq!(snap_env.elements[0].ref_id, "btn-extrude");
 
         bridge_task.abort();
+    }
+
+    #[tokio::test]
+    async fn local_attach_project_control_revokes_host_mount_grant() {
+        let runtime = tempfile::tempdir_in("/tmp").unwrap();
+        let paths = HostEndpointPaths::from_runtime_dir(runtime.path()).unwrap();
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::create_dir_all(home.path().join("Developer/alpha")).unwrap();
+        let boot = HostBootConfig::ephemeral(
+            AgentProcessConfig::default(),
+            LlmClient::new(MockLlmProvider::new()),
+            ToolRegistry::new(),
+        )
+        .with_owner_kind(alan_os_host::HostOwnerKind::Cli)
+        .with_workstation_config_for_home(
+            alan_os_host::WorkstationConfig::default(),
+            home.path().to_path_buf(),
+        );
+        let host = AlanOsHost::boot(boot, paths.clone()).await.unwrap();
+        let host_mount = host.host_mount_service();
+        let boot_id = host.status().boot_id;
+        assert!(
+            host_mount
+                .grant_record(alan_os_host::WORKSTATION_GRANT_ID)
+                .unwrap()
+                .active
+        );
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            host.serve_until(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+        });
+
+        let handler = build_local_project_control_handler(paths, boot_id);
+        let result = handler(alan_tui::ProjectControl::Revoke {
+            grant_id: alan_os_host::WORKSTATION_GRANT_ID.to_string(),
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, alan_tui::ProjectControlResult::Revoked));
+        assert!(
+            !host_mount
+                .grant_record(alan_os_host::WORKSTATION_GRANT_ID)
+                .unwrap()
+                .active
+        );
+
+        let _ = shutdown_tx.send(());
+        server.await.unwrap().unwrap();
     }
 }

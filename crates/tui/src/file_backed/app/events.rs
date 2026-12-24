@@ -20,6 +20,9 @@ pub(in crate::file_backed) enum FileBackedAction {
     },
     Project(ProjectControl),
     RevokeCurrentProject,
+    RevokeHostGrant {
+        grant_id: String,
+    },
     OpenExternalEditor,
     ReadTape,
     ReadMan {

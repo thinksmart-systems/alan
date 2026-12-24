@@ -197,7 +197,14 @@ pub(super) fn start(
         app.input_intent = alan_agent_protocol::InputIntent::Agent;
         app.refresh_completion();
     }
-    app.notice = Some("project operation pending; /help or /quit remain available".into());
+    let non_project_revoke = matches!(&command, ProjectControl::Revoke { grant_id }
+        if app.retained_project_grant().as_deref() != Some(grant_id.as_str())
+            && app.project_cleanup.as_deref() != Some(grant_id.as_str()));
+    app.notice = Some(if non_project_revoke {
+        "revoking host mount lease; /help or /quit remain available".into()
+    } else {
+        "project operation pending; /help or /quit remain available".into()
+    });
     let handler = handler.clone();
     let tx = tx.clone();
     jobs.spawn(async move {
@@ -278,14 +285,31 @@ pub(super) fn finish(
             None
         }
         (ProjectControl::Revoke { grant_id }, Ok(ProjectControlResult::Revoked)) => {
+            let mut revoked_project = false;
             if app.project_cleanup.as_deref() == Some(&grant_id) {
                 app.finish_project_cleanup(&grant_id, true);
+                revoked_project = true;
             } else if app.retained_project_grant().as_deref() == Some(&grant_id) {
                 app.project_revoked();
+                revoked_project = true;
             }
-            app.notice = Some(
-                "project grant revoked; use /project before /continue for project work".into(),
-            );
+            app.status_diagnostics
+                .jit_leases
+                .retain(|lease| lease.id != grant_id);
+            if app.modal.active && app.modal.mode == app::action_modal::ModalMode::Status {
+                let lease_count = app.status_diagnostics.jit_leases.len();
+                if lease_count == 0 {
+                    app.modal.selected = 0;
+                } else {
+                    app.modal.selected = app.modal.selected.min(lease_count - 1);
+                }
+                app.modal.rows = status_panel::build_rows(app);
+            }
+            app.notice = Some(if revoked_project {
+                "project grant revoked; use /project before /continue for project work".into()
+            } else {
+                format!("revoked read-only lease {grant_id}").into()
+            });
             None
         }
         (_, Err(error)) => {

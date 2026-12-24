@@ -189,6 +189,36 @@ fn project_mounts_section(store: Store) -> View {
     let command = move || current().and_then(|i| i.snap.command);
     let is_managed = move || store.focused().is_some_and(|i| i.managed);
     let grants = move || store.focused().map(|i| i.snap.grants).unwrap_or_default();
+    let grant_items = move || {
+        store
+            .focused()
+            .map(|i| i.snap.grant_items)
+            .unwrap_or_default()
+    };
+    let jit_leases = move || {
+        grant_items()
+            .into_iter()
+            .filter(|g| g.is_jit_ro_lease())
+            .collect::<Vec<_>>()
+    };
+    let static_grants = move || {
+        let items = grant_items();
+        if !items.is_empty() {
+            items
+                .into_iter()
+                .filter(|g| !g.is_jit_ro_lease())
+                .map(|g| {
+                    let mode = g.mode_badge().to_string();
+                    (g.namespace_path, mode)
+                })
+                .collect::<Vec<_>>()
+        } else {
+            grants()
+                .into_iter()
+                .map(|raw| parse_grant_row(&raw))
+                .collect::<Vec<_>>()
+        }
+    };
 
     view()
         .flex()
@@ -326,17 +356,61 @@ fn project_mounts_section(store: Store) -> View {
                     .flex_col()
                     .gap(px(6.0))
                     .child(when(
-                        move || grants().is_empty(),
+                        move || !jit_leases().is_empty(),
+                        move || {
+                            view()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(caption("JIT Read-Only Leases (Workstream-scoped)"))
+                                .child(each(
+                                    jit_leases,
+                                    |g| g.id.clone(),
+                                    move |entry, _| {
+                                        let lease = entry.get();
+                                        let revoke_id = lease.id.clone();
+                                        let badge = lease.mode_badge();
+                                        let owner = lease
+                                            .owner_agent_path()
+                                            .unwrap_or_else(|| "workstream".to_string());
+                                        card()
+                                            .px(px(8.0))
+                                            .py(px(6.0))
+                                            .gap(px(3.0))
+                                            .child(
+                                                row()
+                                                    .gap(px(6.0))
+                                                    .child(path(lease.namespace_path))
+                                                    .child(view().flex_1())
+                                                    .child(policy_pill(badge))
+                                                    .child(button_sized(
+                                                        "Revoke",
+                                                        Tone::Danger,
+                                                        BtnSize::Xs,
+                                                        move || {
+                                                            store.revoke_host_grant(
+                                                                revoke_id.clone(),
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(caption(format!("{owner} · {}", lease.id)))
+                                    },
+                                ))
+                        },
+                    ))
+                    .child(when(
+                        move || static_grants().is_empty() && jit_leases().is_empty(),
                         || caption("No extra host folders mounted."),
                     ))
                     .child(when(
-                        move || !grants().is_empty(),
+                        move || !static_grants().is_empty(),
                         move || {
                             view().flex().flex_col().gap(px(3.0)).child(each(
-                                grants,
+                                static_grants,
                                 Clone::clone,
                                 move |entry, _| {
-                                    let (ns, mode) = parse_grant_row(&entry.get());
+                                    let (ns, mode) = entry.get();
                                     row()
                                         .px(px(8.0))
                                         .py(px(4.0))

@@ -119,6 +119,7 @@ impl FileBackedApp {
                 self.notice = Some("usage: /project or /project revoke".into());
                 None
             }
+            "leases" => self.leases_command(command.strip_prefix("leases").unwrap_or("")),
             "quit" => {
                 self.should_quit = true;
                 Some(FileBackedAction::Quit)
@@ -157,6 +158,46 @@ impl FileBackedApp {
             }
             _ => {
                 self.notice = Some(Notice::warning(format!("unknown command: /{name}")));
+                None
+            }
+        }
+    }
+
+    pub(in crate::file_backed) fn leases_command(
+        &mut self,
+        argument: &str,
+    ) -> Option<FileBackedAction> {
+        let mut parts = argument.split_whitespace();
+        match parts.next() {
+            None | Some("list") => {
+                self.modal.active = true;
+                self.switch_modal_mode(action_modal::ModalMode::Status);
+                None
+            }
+            Some("revoke") => {
+                if let Some(grant_id) = parts.next() {
+                    if parts.next().is_some() {
+                        self.notice = Some(Notice::warning("usage: /leases [revoke <grant_id>]"));
+                        return None;
+                    }
+                    return Some(FileBackedAction::RevokeHostGrant {
+                        grant_id: grant_id.to_string(),
+                    });
+                }
+                if self.status_diagnostics.jit_leases.len() == 1 {
+                    let grant_id = self.status_diagnostics.jit_leases[0].id.clone();
+                    return Some(FileBackedAction::RevokeHostGrant { grant_id });
+                }
+                self.modal.active = true;
+                self.switch_modal_mode(action_modal::ModalMode::Status);
+                self.notice = Some(
+                    "select a JIT lease with ←/→ and press x to revoke, or run /leases revoke <id>"
+                        .into(),
+                );
+                None
+            }
+            Some(_) => {
+                self.notice = Some(Notice::warning("usage: /leases [revoke <grant_id>]"));
                 None
             }
         }

@@ -352,6 +352,7 @@ pub async fn execute_workflow_run_cancellable(
     let mut command = tokio::process::Command::new(alan_bin);
     command
         .args(&args)
+        .env("ALAN_EXTERNAL_TRIGGER", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
