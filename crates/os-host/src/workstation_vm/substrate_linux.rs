@@ -414,6 +414,8 @@ impl LibkrunKvmSubstrate {
             "var",
             "opt",
             "root",
+            "mnt",
+            "mnt/personal",
             "personal",
             "var/lib/alan-cache",
             "var/lib/alan-browser-profile",
@@ -683,14 +685,34 @@ impl VmSubstrate for LibkrunKvmSubstrate {
     }
 }
 
-#[cfg(target_os = "linux")]
-const LIBKRUN_GUEST_BOOT_SH: &str = r#"set -e
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const LIBKRUN_GUEST_BOOT_SH: &str = r#"set -e
 if [ ! -e /bin/sh ]; then
     /sbin/alan-busybox --install -s /bin
 fi
 /sbin/alan-busybox mount -t virtiofs personal /personal
 /sbin/alan-busybox mount -t virtiofs alan_cache /var/lib/alan-cache
 /sbin/alan-busybox mount -t virtiofs alan_browser /var/lib/alan-browser-profile
+if [ "$1" = "--offline" ]; then
+    /sbin/alan-busybox mkdir -p /mnt/personal
+    /sbin/alan-busybox mount -t virtiofs personal /mnt/personal
+else
+    (
+        i=0
+        while [ "$i" -lt 200 ]; do
+            if [ -d /mnt/personal ] && [ ! /mnt/personal -ef /personal ]; then
+                if /sbin/alan-busybox mount --bind /personal /mnt/personal 2>/dev/null; then
+                    exit 0
+                fi
+            fi
+            /sbin/alan-busybox sleep 0.1
+            i=$((i + 1))
+        done
+        exit 1
+    ) &
+    ALAN_MOUNT_HELPER_PID=$!
+    export ALAN_MOUNT_HELPER_PID
+fi
 exec /sbin/alan-mount "$1"
 "#;
 
@@ -700,7 +722,19 @@ exec /sbin/alan-mount "$1"
 /// controlled initialization phase drops all Linux capabilities and sets `NoNewPrivs=1`.
 /// Timeouts and host cancellations terminate and reap the isolated guest process group atomically
 /// so no descendant can outlive a command.
-pub(crate) const LIBKRUN_GUEST_AGENT_LOOP_SH: &str = r#"cd "${ALAN_GUEST_WORKDIR:-/personal}" || exit 1
+pub(crate) const LIBKRUN_GUEST_AGENT_LOOP_SH: &str = r#"if [ -n "${ALAN_MOUNT_HELPER_PID:-}" ]; then
+    i=0
+    while [ "$i" -lt 200 ]; do
+        if [ "${ALAN_GUEST_MNT_PERSONAL:-/mnt/personal}" -ef "${ALAN_GUEST_WORKDIR:-/personal}" ] && { [ ! -e "/proc/$ALAN_MOUNT_HELPER_PID/stat" ] || grep -q ') Z ' "/proc/$ALAN_MOUNT_HELPER_PID/stat" 2>/dev/null; }; then
+            break
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    [ "${ALAN_GUEST_MNT_PERSONAL:-/mnt/personal}" -ef "${ALAN_GUEST_WORKDIR:-/personal}" ] || exit 114
+    [ ! -e "/proc/$ALAN_MOUNT_HELPER_PID/stat" ] || grep -q ') Z ' "/proc/$ALAN_MOUNT_HELPER_PID/stat" 2>/dev/null || exit 115
+fi
+cd "${ALAN_GUEST_WORKDIR:-/personal}" || exit 1
 printf 'alan-workstation-ready\n'
 while IFS= read -r line; do
     [ -z "$line" ] && continue

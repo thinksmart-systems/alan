@@ -94,7 +94,8 @@ pub struct GuardedHostProjection {
 
 impl GuardedHostProjection {
     /// Validate `config` against Layer 1 structural exclusions, construct the strictly read-only
-    /// `HostDirFs` + `HostDirPolicy`, and start the `aP` bridge in `mode` at `socket_path`.
+    /// `HostDirFs` + `HostDirPolicy`, expose an empty `/mnt/personal` directory mountpoint inside
+    /// `/mnt` for the guest's VirtioFS bind-mount, and start the `aP` bridge in `mode` at `socket_path`.
     pub fn start(
         config: &HostProjectionConfig,
         socket_path: PathBuf,
@@ -138,6 +139,14 @@ impl GuardedHostProjection {
         namespace.mount(
             &config.mount_point,
             InProcessTransport::new(tree.clone()),
+            Access::ReadOnly,
+        );
+        // Reserve an empty `/mnt/personal` directory mountpoint inside the Guest FUSE `/mnt`
+        // tree so controlled guest init can bind-mount full-POSIX VirtioFS `/personal` onto
+        // `/mnt/personal` right after `alan-guest-mount` mounts `/mnt`.
+        namespace.mount(
+            "/mnt/personal",
+            InProcessTransport::new(Arc::new(MemFs::with_read_only_files([]))),
             Access::ReadOnly,
         );
         // `alan-guest-mount` walks and stats both `/mnt` and `/agent/self` on startup before
@@ -225,6 +234,7 @@ impl GuardedHostProjection {
     /// Any open fids or retained connections immediately fail closed with `ErrorCode::NoAccess`.
     pub async fn revoke_and_stop(mut self) {
         self.tree.revoke();
+        self.namespace.unmount("/mnt/personal");
         self.namespace.unmount(&self.mount_point);
         let _ = self.shutdown_tx.send(true);
         if let Some(task) = self.server_task.take() {
@@ -239,6 +249,7 @@ impl GuardedHostProjection {
 impl Drop for GuardedHostProjection {
     fn drop(&mut self) {
         self.tree.revoke();
+        self.namespace.unmount("/mnt/personal");
         self.namespace.unmount(&self.mount_point);
         let _ = self.shutdown_tx.send(true);
         if let Some(task) = self.server_task.take() {
@@ -344,6 +355,10 @@ fn validate_mount_point(mount_point: &str) -> Result<()> {
     ensure!(
         mount_point.starts_with("/mnt/") && mount_point.len() > "/mnt/".len(),
         "workstation host projection mount point must be under `/mnt/` (got `{mount_point}`)"
+    );
+    ensure!(
+        mount_point != "/mnt/personal" && !mount_point.starts_with("/mnt/personal/"),
+        "workstation host projection mount point `{mount_point}` is reserved for VM personal storage"
     );
     for segment in mount_point.trim_start_matches('/').split('/') {
         ensure!(

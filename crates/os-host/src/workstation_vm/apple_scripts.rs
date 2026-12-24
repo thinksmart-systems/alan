@@ -152,6 +152,11 @@ pub(crate) fn apple_controlled_init_no_proj_sh() -> String {
 }
 
 /// Controlled PID 1 initialization phase run before dropping capabilities (with Host projection).
+///
+/// Spawns a bounded one-shot mount helper (still holding `CAP_SYS_ADMIN` during controlled init)
+/// that bind-mounts full-POSIX VirtioFS `/personal` onto the `/mnt/personal` mountpoint exposed
+/// inside Guest FUSE `/mnt` as soon as `alan-guest-mount` mounts `/mnt`, and immediately exits
+/// before the capability-free workload shell emits `alan-workstation-ready`.
 pub(crate) fn apple_controlled_init_with_proj_sh() -> String {
     format!(
         "set -eu\n\
@@ -159,6 +164,21 @@ pub(crate) fn apple_controlled_init_with_proj_sh() -> String {
          export PATH\n\
          {APPLE_RESTORE_ROOTFS_FN_SH}\
          restore_rootfs /var/lib/alan-rootfs /\n\
+         (\n\
+             i=0\n\
+             while [ \"$i\" -lt 200 ]; do\n\
+                 if [ -d /mnt/personal ] && [ ! /mnt/personal -ef /personal ]; then\n\
+                     if mount --bind /personal /mnt/personal 2>/dev/null; then\n\
+                         exit 0\n\
+                     fi\n\
+                 fi\n\
+                 sleep 0.1\n\
+                 i=$((i + 1))\n\
+             done\n\
+             exit 1\n\
+         ) &\n\
+         ALAN_MOUNT_HELPER_PID=$!\n\
+         export ALAN_MOUNT_HELPER_PID\n\
          exec /opt/alan/mount \"$1\"\n"
     )
 }
@@ -177,7 +197,8 @@ pub(crate) fn build_apple_capability_free_loop_script(
          grep -q '^CapPrm:[[:space:]]*0*$' \"$status_file\" || { echo 'workstation capability drop failed: CapPrm non-zero' >&2; exit 111; }\n\
          grep -q '^CapBnd:[[:space:]]*0*$' \"$status_file\" || { echo 'workstation capability drop failed: CapBnd non-zero' >&2; exit 111; }\n\
          grep -q '^NoNewPrivs:[[:space:]]*1$' \"$status_file\" || { echo 'workstation capability drop failed: NoNewPrivs unset' >&2; exit 111; }\n\
-         test -d \"${ALAN_GUEST_WORKDIR:-/personal}\" || { echo 'missing /personal volume' >&2; exit 112; }\n",
+         test -d \"${ALAN_GUEST_WORKDIR:-/personal}\" || { echo 'missing /personal volume' >&2; exit 112; }\n\
+         test -d \"${ALAN_GUEST_MNT_PERSONAL:-/mnt/personal}\" || { echo 'missing /mnt/personal volume' >&2; exit 112; }\n",
     );
     if let Some(mount_point) = projection_mount_point {
         ensure!(
@@ -275,6 +296,8 @@ pub(crate) fn build_apple_create_args(
             !dir.contains([':', ',']) && !sock_str.contains([':', ',']),
             "unsupported colon or comma in workstation projection path"
         );
+        // When Host projection is active, `alan-guest-mount` mounts Guest FUSE over `/mnt`
+        // exposing both `/mnt/personal` (RW) and the guarded Host projection (RO).
         args.extend([
             "--cap-add".into(),
             "CAP_SYS_ADMIN".into(),
@@ -285,6 +308,9 @@ pub(crate) fn build_apple_create_args(
         ]);
         apple_controlled_init_with_proj_sh()
     } else {
+        // Without Guest FUSE over `/mnt`, bind `personal_dir` directly at `/mnt/personal` too
+        // so absolute namespace paths (`/mnt/personal/...`) resolve inside shell commands.
+        args.extend(["--volume".into(), format!("{personal_dir}:/mnt/personal")]);
         apple_controlled_init_no_proj_sh()
     };
     args.extend([

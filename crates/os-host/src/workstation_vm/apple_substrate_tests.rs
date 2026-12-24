@@ -21,7 +21,7 @@ use super::substrate_apple::{
     apple_container_start_plan, invalidate_apple_container_generation,
     invalidate_apple_rootfs_capture_freshness,
 };
-use super::substrate_linux::FramedGuestChannel;
+use super::substrate_linux::{FramedGuestChannel, LIBKRUN_GUEST_BOOT_SH};
 
 #[test]
 fn apple_container_start_plan_preserves_existing_container_and_restores_overlay_after_rollback() {
@@ -174,15 +174,34 @@ fn apple_container_create_args_enforce_controlled_init_and_capability_drop() {
         restore_pos < drop_pos,
         "rootfs metadata restore must execute before dropping capabilities"
     );
+    assert!(
+        no_proj_args.contains(&format!("{}:/mnt/personal", spec.personal_dir.display())),
+        "non-projection Apple VM must mount personal storage at /mnt/personal as well as /personal"
+    );
     assert!(inner_loop.contains("^CapEff:[[:space:]]*0*$"));
     assert!(inner_loop.contains("^CapBnd:[[:space:]]*0*$"));
     assert!(inner_loop.contains("^NoNewPrivs:[[:space:]]*1$"));
+    assert!(inner_loop.contains("/mnt/personal"));
 
-    // With Host projection: adds `CAP_SYS_ADMIN` and delegates capability drop to `/opt/alan/mount`.
+    // Linux KVM boot script exposes `/mnt/personal` in both offline and projected (`--vsock`) modes.
+    assert!(
+        LIBKRUN_GUEST_BOOT_SH.contains("mount -t virtiofs personal /mnt/personal")
+            && LIBKRUN_GUEST_BOOT_SH.contains("mount --bind /personal /mnt/personal"),
+        "Linux KVM boot script must expose /mnt/personal in offline and projected modes"
+    );
+
+    // With Host projection: adds `CAP_SYS_ADMIN`, spawns bounded init bind-mount helper for
+    // `/mnt/personal` over Guest FUSE `/mnt`, and delegates capability drop to `/opt/alan/mount`.
     spec.projection_ap_socket = Some(ap_sock);
     spec.projection_mount_point = Some("/mnt/workstation".to_string());
     let proj_args = build_apple_create_args(&spec, "img@sha256:aaa", Some(&helper_dir)).unwrap();
+    assert!(
+        !proj_args.contains(&format!("{}:/mnt/personal", spec.personal_dir.display())),
+        "projected Apple VM bind-mounts /mnt/personal onto Guest FUSE /mnt rather than a shadowed VirtioFS bind"
+    );
     let with_proj_init = apple_controlled_init_with_proj_sh();
+    assert!(with_proj_init.contains("mount --bind /personal /mnt/personal"));
+    assert!(with_proj_init.contains("ALAN_MOUNT_HELPER_PID"));
     assert!(
         proj_args
             .windows(2)
@@ -429,6 +448,7 @@ exec '{setpriv}' --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-ne
 
     let mut cmd = tokio::process::Command::new("/bin/sh");
     cmd.env("ALAN_GUEST_WORKDIR", &personal)
+        .env("ALAN_GUEST_MNT_PERSONAL", &personal)
         .env("ALAN_PROC_STATUS_FILE", &status_file)
         .env("INIT_LOG", &init_log)
         .env("MOCK_DROP_CAPS", "1")
@@ -515,6 +535,7 @@ exec '{setpriv}' --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-ne
     let mut fail_cmd = tokio::process::Command::new("/bin/sh");
     fail_cmd
         .env("ALAN_GUEST_WORKDIR", &personal)
+        .env("ALAN_GUEST_MNT_PERSONAL", &personal)
         .env("ALAN_PROC_STATUS_FILE", &status_file)
         .env("INIT_LOG", &init_log)
         .env("MOCK_DROP_CAPS", "0")
@@ -630,4 +651,71 @@ exit 1
             .snapshot("apple-box", "post-crash-snap", None)
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn guarded_host_projection_reserves_mnt_personal_mountpoint_alongside_ro_workstation() {
+    use alan_ap::{FileKind, ImportedFileServer, InProcessTransport};
+    use alan_shell::Shell;
+    use tokio::io::BufReader;
+    use tokio::net::UnixStream;
+
+    use super::host_projection::{
+        GuardedHostProjection, HostProjectionConfig, ProjectionBridgeMode,
+    };
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let host_home = dir.path().join("host-home");
+    fs::create_dir_all(host_home.join("repo")).unwrap();
+    fs::write(host_home.join("repo/README.md"), "# Host\n").unwrap();
+    fs::write(host_home.join("repo/.env"), "API_KEY=secret\n").unwrap();
+
+    // Mounting a Host projection onto reserved `/mnt/personal` must fail closed.
+    let bad_sock = dir.path().join("bad.sock");
+    assert!(
+        GuardedHostProjection::start(
+            &HostProjectionConfig::read_only(&host_home)
+                .with_mount_point("/mnt/personal")
+                .with_denylist(Vec::new()),
+            bad_sock,
+            ProjectionBridgeMode::HostListen,
+        )
+        .is_err()
+    );
+
+    let sock = dir.path().join("proj.sock");
+    let proj = GuardedHostProjection::start(
+        &HostProjectionConfig::read_only(&host_home).with_denylist(Vec::new()),
+        sock.clone(),
+        ProjectionBridgeMode::HostListen,
+    )
+    .unwrap();
+
+    let stream = UnixStream::connect(&sock).await.unwrap();
+    let (r, w) = stream.into_split();
+    let guest_ap = InProcessTransport::new(Arc::new(ImportedFileServer::new(BufReader::new(r), w)));
+    let shell = Shell::new(guest_ap);
+
+    // `/mnt/personal` is exported as a directory mountpoint under `/mnt` so guest init can
+    // bind-mount full-POSIX VirtioFS `/personal` onto `/mnt/personal` after Guest FUSE mounts.
+    let mnt_entries = shell.ls("/mnt").await.unwrap();
+    assert!(mnt_entries.iter().any(|e| e == "personal"));
+    assert!(mnt_entries.iter().any(|e| e == "workstation"));
+    let personal_stat = shell.stat("/mnt/personal").await.unwrap();
+    assert_eq!(personal_stat.qid.kind, FileKind::Dir);
+
+    // `/mnt/workstation` remains strictly read-only and Secret-Guard-filtered.
+    assert_eq!(
+        shell.cat("/mnt/workstation/repo/README.md").await.unwrap(),
+        b"# Host\n"
+    );
+    assert!(shell.cat("/mnt/workstation/repo/.env").await.is_err());
+    assert!(
+        shell
+            .write("/mnt/workstation/repo/README.md", b"tamper")
+            .await
+            .is_err()
+    );
+
+    proj.revoke_and_stop().await;
 }
