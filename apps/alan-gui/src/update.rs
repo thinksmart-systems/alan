@@ -627,7 +627,11 @@ pub fn open_external_url(url: &str) {
     {
         let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = url;
     }
