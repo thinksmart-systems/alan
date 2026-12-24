@@ -135,16 +135,18 @@ pub(crate) fn rate_limit_backoff(error: &anyhow::Error) -> Option<(Duration, Str
         }
     }
 
-    let lowered = error.to_string().to_ascii_lowercase();
-    if lowered.contains("429")
-        || lowered.contains("too many requests")
-        || lowered.contains("rate limit")
-        || lowered.contains("rate_limit")
-    {
-        let secs = extract_retry_after_secs(&lowered)
-            .unwrap_or(MAX_BACKOFF_SECS)
-            .max(1);
-        return Some((Duration::from_secs(secs), "http_429_rate_limit".to_string()));
+    for source in error.chain() {
+        let lowered = source.to_string().to_ascii_lowercase();
+        if lowered.contains("429")
+            || lowered.contains("too many requests")
+            || lowered.contains("rate limit")
+            || lowered.contains("rate_limit")
+        {
+            let secs = extract_retry_after_secs(&lowered)
+                .unwrap_or(MAX_BACKOFF_SECS)
+                .max(1);
+            return Some((Duration::from_secs(secs), "http_429_rate_limit".to_string()));
+        }
     }
     None
 }

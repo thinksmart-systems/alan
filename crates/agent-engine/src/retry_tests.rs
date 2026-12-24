@@ -207,8 +207,9 @@ fn rate_limit_backoff_classifies_429_and_arms_workstream_registry() {
     assert_eq!(reason, "llm_rate_limit");
 
     let mcp_err =
-        anyhow::anyhow!("MCP tool call failed: HTTP 429 Too Many Requests (Retry-After: 18)");
-    let (dur, reason) = super::rate_limit_backoff(&mcp_err).expect("mcp 429");
+        anyhow::anyhow!("MCP HTTP server returned status 429 Too Many Requests (Retry-After: 18)")
+            .context("MCP tools/call 'search' failed for server 'github'");
+    let (dur, reason) = super::rate_limit_backoff(&mcp_err).expect("wrapped mcp 429");
     assert_eq!(dur, Duration::from_secs(18));
     assert_eq!(reason, "http_429_rate_limit");
 
