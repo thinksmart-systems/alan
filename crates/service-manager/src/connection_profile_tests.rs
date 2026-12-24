@@ -35,12 +35,12 @@ fn first_party_provider_catalog_exposes_only_official_providers() {
     // Anthropic remains resolvable in the protocol catalog for existing profiles / q packages.
     let anthropic = ConnectionsFile::profile_descriptor(LlmProvider::AnthropicMessages);
     assert!(!anthropic.first_party);
+    assert!(!anthropic.required_settings.contains(&"model"));
+    assert!(anthropic.optional_settings.contains(&"model"));
     let anthropic_defaults =
         normalize_profile_settings(LlmProvider::AnthropicMessages, &BTreeMap::new());
-    assert_eq!(
-        anthropic_defaults.get("model").map(String::as_str),
-        Some(alan_llm::anthropic_messages::DEFAULT_ANTHROPIC_MESSAGES_MODEL)
-    );
+    assert_eq!(anthropic_defaults.get("model"), None);
+    validate_profile_settings(LlmProvider::AnthropicMessages, &anthropic_defaults).unwrap();
 }
 
 #[test]
@@ -141,7 +141,8 @@ fn openrouter_descriptor_exposes_default_model_and_metadata_settings() {
     assert_eq!(descriptor.credential_kind, CredentialKind::SecretString);
     assert!(descriptor.first_party);
     assert!(descriptor.supports_secret_entry);
-    assert!(descriptor.required_settings.contains(&"model"));
+    assert!(!descriptor.required_settings.contains(&"model"));
+    assert!(descriptor.optional_settings.contains(&"model"));
     assert!(descriptor.optional_settings.contains(&"base_url"));
     assert!(descriptor.optional_settings.contains(&"http_referer"));
     assert!(descriptor.optional_settings.contains(&"x_title"));
@@ -152,10 +153,7 @@ fn openrouter_descriptor_exposes_default_model_and_metadata_settings() {
         normalized.get("base_url").map(String::as_str),
         Some("https://openrouter.ai/api/v1")
     );
-    assert_eq!(
-        normalized.get("model").map(String::as_str),
-        Some("moonshotai/kimi-k2.6")
-    );
+    assert_eq!(normalized.get("model"), None);
     validate_profile_settings(LlmProvider::OpenRouter, &normalized).unwrap();
 }
 
@@ -277,14 +275,14 @@ fn resolve_profile_uses_default_profile() {
 
     let resolved = file.resolve_profile(None).unwrap();
     assert_eq!(resolved.profile_id, "chatgpt-main");
-    assert_eq!(
-        resolved.settings.get("model").map(String::as_str),
-        Some("gpt-5.4")
-    );
+    assert_eq!(resolved.settings.get("model"), None);
     assert_eq!(
         resolved.settings.get("base_url").map(String::as_str),
         Some("https://api.openai.com/v1")
     );
+    let mut cfg = Config::default();
+    apply_resolved_profile_metadata_to_config(&resolved, &mut cfg);
+    assert_eq!(cfg.effective_model(), "gpt-5.4");
 }
 
 #[test]

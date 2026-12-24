@@ -538,51 +538,38 @@ pub fn first_party_provider_catalog() -> &'static [ProviderDescriptor] {
         .as_slice()
 }
 
-const CHATGPT_REQUIRED: &[&str] = &["base_url", "model"];
-const CHATGPT_OPTIONAL: &[&str] = &["account_id"];
+const CHATGPT_REQUIRED: &[&str] = &["base_url"];
+const CHATGPT_OPTIONAL: &[&str] = &["account_id", "model"];
 const CHATGPT_DEFAULTS: &[(&str, &str)] = &[
     ("base_url", "https://api.openai.com/v1"),
-    ("model", "gpt-5.4"),
     ("account_id", ""),
 ];
 
-const OPENAI_REQUIRED: &[&str] = &["base_url", "model"];
-const OPENAI_DEFAULTS: &[(&str, &str)] = &[
-    ("base_url", "https://api.openai.com/v1"),
-    ("model", "gpt-5.4"),
-];
+const OPENAI_REQUIRED: &[&str] = &["base_url"];
+const OPENAI_OPTIONAL: &[&str] = &["model"];
+const OPENAI_DEFAULTS: &[(&str, &str)] = &[("base_url", "https://api.openai.com/v1")];
 
-const OPENAI_COMPAT_DEFAULTS: &[(&str, &str)] = &[
-    ("base_url", "https://api.openai.com/v1"),
-    ("model", "qwen3.5-plus"),
+const OPENROUTER_REQUIRED: &[&str] = &[];
+const OPENROUTER_OPTIONAL: &[&str] = &[
+    "base_url",
+    "http_referer",
+    "x_title",
+    "app_categories",
+    "model",
 ];
+const OPENROUTER_DEFAULTS: &[(&str, &str)] = &[("base_url", "https://openrouter.ai/api/v1")];
 
-const OPENROUTER_REQUIRED: &[&str] = &["model"];
-const OPENROUTER_OPTIONAL: &[&str] = &["base_url", "http_referer", "x_title", "app_categories"];
-const OPENROUTER_DEFAULTS: &[(&str, &str)] = &[
-    ("base_url", "https://openrouter.ai/api/v1"),
-    ("model", "moonshotai/kimi-k2.6"),
-];
-
-const ANTHROPIC_REQUIRED: &[&str] = &["base_url", "model"];
-const ANTHROPIC_OPTIONAL: &[&str] = &["client_name", "user_agent"];
+const ANTHROPIC_REQUIRED: &[&str] = &["base_url"];
+const ANTHROPIC_OPTIONAL: &[&str] = &["model", "client_name", "user_agent"];
 const ANTHROPIC_DEFAULTS: &[(&str, &str)] = &[
     ("base_url", "https://api.anthropic.com/v1"),
-    (
-        "model",
-        alan_llm::anthropic_messages::DEFAULT_ANTHROPIC_MESSAGES_MODEL,
-    ),
     ("client_name", ""),
     ("user_agent", ""),
 ];
 
-const GEMINI_REQUIRED: &[&str] = &["location", "model"];
-const GEMINI_OPTIONAL: &[&str] = &["project_id", "base_url"];
-const GEMINI_DEFAULTS: &[(&str, &str)] = &[
-    ("project_id", ""),
-    ("location", "global"),
-    ("model", alan_llm::gemini_catalog::GEMINI_DEFAULT_MODEL),
-];
+const GEMINI_REQUIRED: &[&str] = &["location"];
+const GEMINI_OPTIONAL: &[&str] = &["project_id", "base_url", "model"];
+const GEMINI_DEFAULTS: &[(&str, &str)] = &[("project_id", ""), ("location", "global")];
 
 const PROVIDER_CATALOG: [ProviderDescriptor; 8] = [
     ProviderDescriptor {
@@ -597,7 +584,7 @@ const PROVIDER_CATALOG: [ProviderDescriptor; 8] = [
         supports_logout: false,
         supports_test: true,
         required_settings: OPENAI_REQUIRED,
-        optional_settings: &[],
+        optional_settings: OPENAI_OPTIONAL,
         default_settings: OPENAI_DEFAULTS,
     },
     ProviderDescriptor {
@@ -672,7 +659,7 @@ const PROVIDER_CATALOG: [ProviderDescriptor; 8] = [
         supports_logout: false,
         supports_test: true,
         required_settings: OPENAI_REQUIRED,
-        optional_settings: &[],
+        optional_settings: OPENAI_OPTIONAL,
         default_settings: OPENAI_DEFAULTS,
     },
     ProviderDescriptor {
@@ -687,8 +674,8 @@ const PROVIDER_CATALOG: [ProviderDescriptor; 8] = [
         supports_logout: false,
         supports_test: true,
         required_settings: OPENAI_REQUIRED,
-        optional_settings: &[],
-        default_settings: OPENAI_COMPAT_DEFAULTS,
+        optional_settings: OPENAI_OPTIONAL,
+        default_settings: OPENAI_DEFAULTS,
     },
     ProviderDescriptor {
         provider_id: LlmProvider::AnthropicMessages,
@@ -896,32 +883,38 @@ fn apply_resolved_profile_metadata_to_config(
         .get("custom_headers")
         .and_then(|raw| crate::connection::provider_packages::parse_custom_headers(raw).ok())
         .unwrap_or_default();
+    let explicit_model = resolved
+        .settings
+        .get("model")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let set_model = |slot: &mut String| {
+        if let Some(model) = explicit_model {
+            *slot = model.to_string();
+        }
+    };
     match resolved.provider {
         LlmProvider::TypesafeEvaluation => {
             config.llm_provider = LlmProvider::TypesafeEvaluation;
-            config.typesafe_model = resolved.settings.get("model").cloned().unwrap_or_default();
+            config.typesafe_model = explicit_model.unwrap_or_default().to_string();
         }
-
         LlmProvider::Chatgpt => {
             config.llm_provider = LlmProvider::Chatgpt;
             config.chatgpt_base_url = resolved.settings["base_url"].clone();
-            config.chatgpt_model = resolved.settings["model"].clone();
+            set_model(&mut config.chatgpt_model);
             let account_id = resolved.settings["account_id"].trim().to_string();
-            config.chatgpt_account_id = if account_id.is_empty() {
-                None
-            } else {
-                Some(account_id)
-            };
+            config.chatgpt_account_id = (!account_id.is_empty()).then_some(account_id);
         }
         LlmProvider::OpenAiResponses => {
             config.llm_provider = LlmProvider::OpenAiResponses;
             config.openai_responses_base_url = resolved.settings["base_url"].clone();
-            config.openai_responses_model = resolved.settings["model"].clone();
+            set_model(&mut config.openai_responses_model);
         }
         LlmProvider::OpenAiChatCompletions => {
             config.llm_provider = LlmProvider::OpenAiChatCompletions;
             config.openai_chat_completions_base_url = resolved.settings["base_url"].clone();
-            config.openai_chat_completions_model = resolved.settings["model"].clone();
+            set_model(&mut config.openai_chat_completions_model);
         }
         LlmProvider::OpenAiChatCompletionsCompatible => {
             config.llm_provider = LlmProvider::OpenAiChatCompletionsCompatible;
@@ -929,7 +922,7 @@ fn apply_resolved_profile_metadata_to_config(
                 resolved.credential_kind == CredentialKind::ManagedOauth;
             config.openai_chat_completions_compatible_base_url =
                 resolved.settings["base_url"].clone();
-            config.openai_chat_completions_compatible_model = resolved.settings["model"].clone();
+            set_model(&mut config.openai_chat_completions_compatible_model);
         }
         LlmProvider::OpenRouter => {
             config.llm_provider = LlmProvider::OpenRouter;
@@ -938,7 +931,7 @@ fn apply_resolved_profile_metadata_to_config(
                 .get("base_url")
                 .cloned()
                 .unwrap_or_else(|| "https://openrouter.ai/api/v1".to_string());
-            config.openrouter_model = resolved.settings["model"].clone();
+            set_model(&mut config.openrouter_model);
             config.openrouter_http_referer = resolved
                 .settings
                 .get("http_referer")
@@ -965,7 +958,7 @@ fn apply_resolved_profile_metadata_to_config(
         LlmProvider::AnthropicMessages => {
             config.llm_provider = LlmProvider::AnthropicMessages;
             config.anthropic_messages_base_url = resolved.settings["base_url"].clone();
-            config.anthropic_messages_model = resolved.settings["model"].clone();
+            set_model(&mut config.anthropic_messages_model);
             config.anthropic_messages_client_name = resolved
                 .settings
                 .get("client_name")
@@ -990,7 +983,7 @@ fn apply_resolved_profile_metadata_to_config(
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty());
             config.google_gemini_generate_content_location = resolved.settings["location"].clone();
-            config.google_gemini_generate_content_model = resolved.settings["model"].clone();
+            set_model(&mut config.google_gemini_generate_content_model);
         }
     }
 }

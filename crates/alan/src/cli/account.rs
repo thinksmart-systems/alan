@@ -64,11 +64,16 @@ pub async fn run_account_list(json: bool) -> Result<()> {
     for (id, profile) in &connections.profiles {
         let model = profile.settings.get("model").cloned().unwrap_or_default();
         let snapshot = quotas.get(id);
+        let model_part = if model.is_empty() {
+            String::new()
+        } else {
+            format!(" | model={model}")
+        };
         println!(
-            "{} | provider={} | model={} | credential={} | {}{}",
+            "{} | provider={}{} | credential={} | {}{}",
             display_identifier(id),
             profile.provider.as_str(),
-            model,
+            model_part,
             credential_state(profile),
             quota_list_fields(snapshot),
             if connections.default_profile.as_deref() == Some(id) {

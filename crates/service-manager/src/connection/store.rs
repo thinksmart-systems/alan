@@ -789,8 +789,11 @@ pub(crate) fn default_roles(connections: &ConnectionsFile) -> RolesFile {
         let model = settings
             .get("model")
             .map(String::as_str)
-            .unwrap_or_default();
-        roles.default = Some(RoleTarget::account_call(profile_id, model));
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| super::project::fallback_model_for_provider(profile.provider));
+        roles.default = Some(RoleTarget::account_call(profile_id, &model));
     }
     roles
 }

@@ -142,11 +142,13 @@ pub(super) fn render(store: Store) -> View {
             for a in &r.accounts {
                 let Some(id) = a["id"].as_str() else { continue };
                 let title = account_name(id);
-                let mut desc = if a["credential"] == "unset" {
-                    "Sign-in needed".into()
+                let mut desc = String::from(if a["credential"] == "unset" {
+                    "Sign-in needed"
+                } else if a["provider"] == "typesafe" {
+                    "System 1 only"
                 } else {
-                    model_name(a["model"].as_str().unwrap_or_default())
-                };
+                    "Connected"
+                });
                 if let Some(quota) = crate::model::format_quota_brief(&a["quota"]) {
                     desc.push_str(" · ");
                     desc.push_str(&quota);
