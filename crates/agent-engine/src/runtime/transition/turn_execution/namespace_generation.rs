@@ -16,6 +16,7 @@ use crate::runtime::transition::NamespaceGeneration;
 pub(super) struct NamespaceTurnGeneration {
     provider: String,
     capabilities: crate::llm::ProviderCapabilities,
+    supported_reasoning_efforts: Option<Vec<alan_agent_protocol::ReasoningEffort>>,
 }
 
 impl NamespaceTurnGeneration {
@@ -24,6 +25,7 @@ impl NamespaceTurnGeneration {
             Ok(info) => Self {
                 provider: info.provider,
                 capabilities: neutralize_namespace_capabilities(info.capabilities),
+                supported_reasoning_efforts: None,
             },
             Err(error) => {
                 warn!(
@@ -33,9 +35,18 @@ impl NamespaceTurnGeneration {
                 Self {
                     provider: "namespace".to_string(),
                     capabilities: neutral_namespace_generation_capabilities(),
+                    supported_reasoning_efforts: None,
                 }
             }
         }
+    }
+
+    pub(super) fn with_supported_reasoning_efforts(
+        mut self,
+        supported: Option<Vec<alan_agent_protocol::ReasoningEffort>>,
+    ) -> Self {
+        self.supported_reasoning_efforts = supported;
+        self
     }
 
     pub(super) fn provider(&self) -> &str {
@@ -147,8 +158,11 @@ impl NamespaceTurnGeneration {
             }
             last_error = Some(error);
             if reasoning_exhausted {
-                attempt_request.reasoning.effort =
-                    step_down_reasoning_effort(attempt_request.reasoning.effort);
+                attempt_request.reasoning.effort = step_down_reasoning_effort(
+                    attempt_request.reasoning.effort,
+                    self.supported_reasoning_efforts.as_deref(),
+                    self.capabilities.supports_reasoning_effort_control,
+                );
             }
             live.apply(live.plan_retry()).await;
             generation.wait_before_retry(attempt + 1, cancel).await?;
@@ -176,11 +190,48 @@ fn is_reasoning_exhausted(response: &crate::llm::GenerationResponse) -> bool {
         .is_some_and(|thinking| !thinking.trim().is_empty())
 }
 
-/// Step reasoning effort down one tier for the next attempt.
+/// Step reasoning effort down one tier for the next attempt, honoring the model's declared
+/// supported efforts when available.
 fn step_down_reasoning_effort(
     effort: Option<alan_agent_protocol::ReasoningEffort>,
+    supported: Option<&[alan_agent_protocol::ReasoningEffort]>,
+    supports_effort_control: bool,
 ) -> Option<alan_agent_protocol::ReasoningEffort> {
     use alan_agent_protocol::ReasoningEffort;
+    if !supports_effort_control {
+        return effort;
+    }
+    if let Some(supported) = supported {
+        if supported.is_empty() {
+            return effort;
+        }
+        return match effort {
+            Some(current) => {
+                let current_rank = reasoning_effort_rank(current);
+                supported
+                    .iter()
+                    .copied()
+                    .filter(|candidate| {
+                        let rank = reasoning_effort_rank(*candidate);
+                        rank < current_rank && rank > 0
+                    })
+                    .max_by_key(|candidate| reasoning_effort_rank(*candidate))
+                    .or(Some(current))
+            }
+            None => {
+                if supported.contains(&ReasoningEffort::Low) {
+                    Some(ReasoningEffort::Low)
+                } else {
+                    supported
+                        .iter()
+                        .copied()
+                        .filter(|candidate| reasoning_effort_rank(*candidate) > 0)
+                        .min_by_key(|candidate| reasoning_effort_rank(*candidate))
+                        .or_else(|| supported.first().copied())
+                }
+            }
+        };
+    }
     Some(match effort {
         None => ReasoningEffort::Low,
         Some(ReasoningEffort::None) => ReasoningEffort::None,
@@ -192,6 +243,20 @@ fn step_down_reasoning_effort(
             ReasoningEffort::High
         }
     })
+}
+
+fn reasoning_effort_rank(effort: alan_agent_protocol::ReasoningEffort) -> u8 {
+    use alan_agent_protocol::ReasoningEffort;
+    match effort {
+        ReasoningEffort::None => 0,
+        ReasoningEffort::Minimal => 1,
+        ReasoningEffort::Low => 2,
+        ReasoningEffort::Medium => 3,
+        ReasoningEffort::High => 4,
+        ReasoningEffort::XHigh => 5,
+        ReasoningEffort::Max => 6,
+        ReasoningEffort::Ultra => 7,
+    }
 }
 
 fn neutralize_namespace_capabilities(
@@ -268,6 +333,7 @@ mod tests {
         let generation = NamespaceTurnGeneration {
             provider: "unconfigured".to_string(),
             capabilities: neutral_namespace_generation_capabilities(),
+            supported_reasoning_efforts: None,
         };
 
         let error = generation.ensure_callable().unwrap_err();
@@ -275,6 +341,32 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "No callable Connection is available. Configure and select a Connection profile before submitting tasks."
+        );
+    }
+
+    #[test]
+    fn step_down_reasoning_effort_respects_supported_model_efforts() {
+        use alan_agent_protocol::ReasoningEffort;
+        let gemini_3_pro = [ReasoningEffort::Low, ReasoningEffort::High];
+        assert_eq!(
+            step_down_reasoning_effort(Some(ReasoningEffort::High), Some(&gemini_3_pro), true),
+            Some(ReasoningEffort::Low)
+        );
+        assert_eq!(
+            step_down_reasoning_effort(Some(ReasoningEffort::Low), Some(&gemini_3_pro), true),
+            Some(ReasoningEffort::Low)
+        );
+        assert_eq!(
+            step_down_reasoning_effort(None, Some(&gemini_3_pro), true),
+            Some(ReasoningEffort::Low)
+        );
+        assert_eq!(
+            step_down_reasoning_effort(Some(ReasoningEffort::High), Some(&[]), true),
+            Some(ReasoningEffort::High)
+        );
+        assert_eq!(
+            step_down_reasoning_effort(None, Some(&gemini_3_pro), false),
+            None
         );
     }
 }
