@@ -288,8 +288,15 @@ impl Store {
 
 // The website plate is white ink on black. Its luminance is the coverage
 // of the same engraving on the desktop's light and dark paper.
+fn rabbit_ink() -> Hsla {
+    if is_dark() {
+        hex(0xc8daff)
+    } else {
+        ink::accent()
+    }
+}
 pub(super) fn rabbit() -> View {
-    engraving(ink::accent)
+    engraving(rabbit_ink)
 }
 pub(super) fn engraving(tint: fn() -> Hsla) -> View {
     use nsh_core::element::ImageSrc;
@@ -308,7 +315,13 @@ pub(super) fn engraving(tint: fn() -> Hsla) -> View {
         Some(ImageSrc::rgba(w, h, rgba))
     });
     match PLATE.as_ref() {
-        Some(src) => view().child(image(src.clone()).w_full().h_full().tint_color(tint)),
+        Some(src) => {
+            let src = src.clone();
+            view().child(dynamic(move || {
+                let color = tint();
+                image(src.clone()).w_full().h_full().tint_color(color)
+            }))
+        }
         None => view(),
     }
 }
@@ -424,7 +437,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
             .cursor_pointer()
             .gap(px(12.))
             .hover(|s| s.bg(ink::select()))
-            .child(accent_glyph(icon))
+            .child(symbol(icon, ink::accent))
             .child(
                 body(name)
                     .text_size(px(14.))
@@ -436,27 +449,57 @@ pub(super) fn render(store: Store, id: Id) -> View {
                 move || width() >= 432.,
                 move || small(detail).text_size(px(12.)).truncate(),
             ))
-            .child(accent_glyph("M5 19L19 5M5 5h14v14"))
+            .child(symbol(
+                include_str!("../../assets/iconmcp/arrow-up-right.path"),
+                ink::accent,
+            ))
     };
-    let actions = column().w_full().max_w(move ||px((width()-55.).min(452.))).gap(px(0.))
-        .child(when(move || history_boot().is_none(), move || {
-            starter("M2 19V5h7l2 2h11v12z", "Choose a project", "Work in a local folder")
+    let actions = column()
+        .w_full()
+        .max_w(move || px((width() - 55.).min(452.)))
+        .gap(px(0.))
+        .child(when(
+            move || history_boot().is_none(),
+            move || {
+                starter(
+                    include_str!("../../assets/iconmcp/folder.path"),
+                    "Choose a project",
+                    "Work in a local folder",
+                )
                 .on_press(move || store.pick_project_for(ProjectAction::Draft(id)))
-        }))
-        .child(when(move || history_boot().is_some(), move || {
-            starter("M4 11a8 8 0 1 1 2 7M4 5v6h6M12 7v5l3 2", "Session history", "Continue saved work")
+            },
+        ))
+        .child(when(
+            move || history_boot().is_some(),
+            move || {
+                starter(
+                    include_str!("../../assets/iconmcp/history.path"),
+                    "Session history",
+                    "Continue saved work",
+                )
                 .on_press(move || {
                     if let Some(key) = history_boot() {
                         store.browse(key, super::HISTORY.into());
                     }
                 })
-        }))
+            },
+        ))
         .child(divider_h())
-        .child(starter("M4 5l7 7-7 7m9-1h7", "Run a command", "No model needed")
-            .on_press(command))
+        .child(
+            starter(
+                include_str!("../../assets/iconmcp/terminal.path"),
+                "Run a command",
+                "No model needed",
+            )
+            .on_press(command),
+        )
         .child(divider_h())
-        .child(starter("M9 14l6-6M10 6l2-2a5 5 0 0 1 7 7l-3 3M14 18l-2 2a5 5 0 1 1-7-7l3-3",
-            "Connect an agent", "Codex or Antigravity")
+        .child(
+            starter(
+                include_str!("../../assets/iconmcp/link.path"),
+                "Connect an agent",
+                "Codex or Antigravity",
+            )
             .tooltip(super::hint("Use Alan from Codex or Antigravity.\nClick to review the MCP setup command."))
             .on_press(move || {
                 store.request_confirm(
@@ -495,20 +538,28 @@ pub(super) fn render(store: Store, id: Id) -> View {
         } else {
             column()
                 .flex_1()
+                .min_h(px(0.))
+                .overflow_hidden()
                 .gap(px(0.))
-                .child(view().flex_1())
+                .child(view().flex_1().min_h(px(8.)))
                 .child(
                     column()
                         .items_center()
+                        .flex_shrink_0()
                         .gap(px(0.))
                         .child(when(
-                            move || height.get() > 430.,
+                            move || height.get() > 480.,
                             move || rabbit().w(px(84.)).h(px(105.)),
+                        ))
+                        .child(when(
+                            move || height.get() > 400. && height.get() <= 480.,
+                            move || rabbit().w(px(64.)).h(px(80.)),
                         ))
                         .child(
                             view()
                                 .mt(px(12.))
-                                .mb(move || px((height.get() * 0.028).min(24.)))
+                                .mb(move || px((height.get() * 0.024).min(22.)))
+                                .px(px(14.))
                                 .child(
                                     text("What are we working on?")
                                         .font_weight(FontWeight(590))
@@ -520,138 +571,146 @@ pub(super) fn render(store: Store, id: Id) -> View {
                         )
                         .child(actions),
                 )
-                .child(view().flex_1().min_h(px(20.)))
+                .child(view().flex_1().min_h(px(12.)))
         })
-        .child(crate::canvas::reading(
-            crate::settings::memory::morning_brief_card(store, brief_domain),
-        ))
-        .child(crate::canvas::reading(
-            composer_frame()
-                .child(
-                    when(active, move || {
-                        on_key_with(
-                            "mod+enter",
-                            KeyOptions {
-                                when: When::Always,
-                                over_focused: OverFocused::Always,
-                                ..Default::default()
-                            },
-                            move |_| submit(),
-                        );
-                        composer_text().child(
-                            input()
-                                .multiline(true)
-                                .placeholder(PROMPT)
-                                .h(move || d.composer_height(&draft()))
-                                .font_family(move || draft_font(&draft()))
-                                .text_size(px(ts::READING))
-                                .text_color(ink::text)
-                                .value(draft)
-                                .auto_focus(true)
-                                .element_ref(&editor)
-                                .submit_behavior(SubmitBehavior::Submit)
-                                .on_change(move |s: &str| {
-                                    d.blank_text.update(|m| {
-                                        m.insert(id, s.to_owned());
-                                    })
-                                })
-                                .on_submit(move |_: &str| submit()),
-                        )
-                    })
-                    .otherwise(move || {
-                        if starting {
-                            view().h(px(62.)).p(px(14.)).child(small("Starting Alan…"))
-                        } else {
-                            composer_text().child(
-                                view()
-                                    .h(move || d.composer_height(&draft()))
-                                    .overflow_hidden()
-                                    .on_press(move || store.activate(id))
-                                    .child(
-                                        text(move || {
-                                            let value = draft();
-                                            if value.is_empty() {
-                                                PROMPT.to_string()
-                                            } else {
-                                                value
-                                            }
-                                        })
+        .child(
+            column()
+                .flex_shrink_0()
+                .gap(px(0.))
+                .child(crate::canvas::reading(
+                    crate::settings::memory::morning_brief_card(store, brief_domain),
+                ))
+                .child(crate::canvas::reading(
+                    composer_frame()
+                        .child(
+                            when(active, move || {
+                                on_key_with(
+                                    "mod+enter",
+                                    KeyOptions {
+                                        when: When::Always,
+                                        over_focused: OverFocused::Always,
+                                        ..Default::default()
+                                    },
+                                    move |_| submit(),
+                                );
+                                composer_text().child(
+                                    input()
+                                        .multiline(true)
+                                        .placeholder(PROMPT)
+                                        .h(move || d.composer_height(&draft()))
                                         .font_family(move || draft_font(&draft()))
                                         .text_size(px(ts::READING))
-                                        .text_color(
-                                            move || {
-                                                if draft().is_empty() {
-                                                    ink::muted()
-                                                } else {
-                                                    ink::text()
-                                                }
-                                            },
-                                        ),
-                                    ),
-                            )
-                        }
-                    }),
-                )
-                .child(
-                    composer_tools()
-                        .child(project_tool(
-                            move || match env() {
-                                Environment::Home => "Temporary".into(),
-                                e => label(store, &e),
-                            },
-                            "Choose a project",
-                            move || {
-                                if !starting {
-                                    store.pick_project_for(ProjectAction::Draft(id))
-                                }
-                            },
-                        ))
-                        .child(when(
-                            move || env() != Environment::Home,
-                            || {
-                                view()
-                                    .flex_shrink_0()
-                                    .tooltip(super::hint("Project access · read and write"))
-                                    .child(small("RW").text_color(ink::wait))
-                            },
-                        ))
-                        .child(view().flex_1())
-                        .child(model_tool(
-                            store,
-                            move || draft().trim_start().starts_with('!'),
-                            Some(id),
-                        ))
-                        .child(
-                            crate::canvas::send_control(
-                                move || starting || draft().trim().is_empty(),
-                                move || {
-                                    let chrome = crate::platform_chrome::PlatformChrome::current();
-                                    if starting {
-                                        "Starting Alan…"
-                                    } else if connect() {
-                                        "Connect a model"
-                                    } else if draft().trim_start().starts_with('!') {
-                                        chrome.run_command_label()
-                                    } else {
-                                        chrome.send_label()
-                                    }
-                                },
-                            )
-                            .on_press(move || {
-                                if !active() {
-                                    store.activate(id)
-                                } else if !draft().trim().is_empty() {
-                                    submit()
+                                        .text_color(ink::text)
+                                        .value(draft)
+                                        .auto_focus(true)
+                                        .element_ref(&editor)
+                                        .submit_behavior(SubmitBehavior::Submit)
+                                        .on_change(move |s: &str| {
+                                            d.blank_text.update(|m| {
+                                                m.insert(id, s.to_owned());
+                                            })
+                                        })
+                                        .on_submit(move |_: &str| submit()),
+                                )
+                            })
+                            .otherwise(move || {
+                                if starting {
+                                    view().h(px(62.)).p(px(14.)).child(small("Starting Alan…"))
+                                } else {
+                                    composer_text().child(
+                                        view()
+                                            .h(move || d.composer_height(&draft()))
+                                            .overflow_hidden()
+                                            .on_press(move || store.activate(id))
+                                            .child(
+                                                text(move || {
+                                                    let value = draft();
+                                                    if value.is_empty() {
+                                                        PROMPT.to_string()
+                                                    } else {
+                                                        value
+                                                    }
+                                                })
+                                                .font_family(move || draft_font(&draft()))
+                                                .text_size(px(ts::READING))
+                                                .text_color(move || {
+                                                    if draft().is_empty() {
+                                                        ink::muted()
+                                                    } else {
+                                                        ink::text()
+                                                    }
+                                                }),
+                                            ),
+                                    )
                                 }
                             }),
+                        )
+                        .child(
+                            composer_tools()
+                                .child(project_tool(
+                                    move || match env() {
+                                        Environment::Home => "Temporary".into(),
+                                        e => label(store, &e),
+                                    },
+                                    "Choose a project",
+                                    move || {
+                                        if !starting {
+                                            store.pick_project_for(ProjectAction::Draft(id))
+                                        }
+                                    },
+                                ))
+                                .child(when(
+                                    move || env() != Environment::Home,
+                                    || {
+                                        view()
+                                            .flex_shrink_0()
+                                            .tooltip(super::hint("Project access · read and write"))
+                                            .child(small("RW").text_color(ink::wait))
+                                    },
+                                ))
+                                .child(view().flex_1())
+                                .child(model_tool(
+                                    store,
+                                    move || draft().trim_start().starts_with('!'),
+                                    Some(id),
+                                ))
+                                .child(
+                                    crate::canvas::send_control(
+                                        move || starting || draft().trim().is_empty(),
+                                        move || {
+                                            let chrome =
+                                                crate::platform_chrome::PlatformChrome::current();
+                                            if starting {
+                                                "Starting Alan…"
+                                            } else if connect() {
+                                                "Connect a model"
+                                            } else if draft().trim_start().starts_with('!') {
+                                                chrome.run_command_label()
+                                            } else {
+                                                chrome.send_label()
+                                            }
+                                        },
+                                    )
+                                    .on_press(move || {
+                                        if !active() {
+                                            store.activate(id)
+                                        } else if !draft().trim().is_empty() {
+                                            submit()
+                                        }
+                                    }),
+                                ),
                         ),
-                ),
-        ))
-        .child(crate::canvas::reading(
-            row().h(px(32.)).child(when(active, move || {
-                crate::canvas::approval_control(store, false)
-            })),
-        ))
+                ))
+                .child(crate::canvas::reading(
+                    row()
+                        .h(px(34.))
+                        .pb(px(6.))
+                        .items_center()
+                        .child(when(active, move || {
+                            crate::canvas::approval_control(store, false)
+                        })),
+                )),
+        )
 }
 
 #[cfg(test)]

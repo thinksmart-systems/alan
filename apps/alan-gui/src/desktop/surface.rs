@@ -26,9 +26,45 @@ fn desk() -> Hsla {
 pub(crate) fn hint(label: impl IntoReactive<SharedString>) -> View {
     view()
         .bg(ink::text)
+        .rounded(px(R_SM))
         .px(px(10.))
         .py(px(6.))
+        .shadow(floating())
         .child(styled(label, ts::SMALL, 17., ink::card))
+}
+fn inset_shadow(x: f32, y: f32, blur: f32, spread: f32, color: u32) -> BoxShadow {
+    let mut s = layer(x, y, blur, spread, color);
+    s.inset = true;
+    s
+}
+fn surface_inset_layer(shadows: impl Fn() -> Vec<BoxShadow> + 'static) -> View {
+    view()
+        .absolute()
+        .inset_0()
+        .pointer_events(PointerEvents::None)
+        .child(dynamic(move || {
+            view()
+                .w_full()
+                .h_full()
+                .rounded(px(14.))
+                .shadow(shadows())
+                .pointer_events(PointerEvents::None)
+        }))
+}
+fn scroll_edge_overlay(active: Memo<bool>, d: super::Desktop, offset_x: f32) -> impl IntoElement {
+    when(
+        move || active.get(),
+        move || {
+            surface_inset_layer(move || {
+                let c = match (d.look().klein, is_dark()) {
+                    (true, _) => 0x00134a38,
+                    (false, true) => 0x00000088,
+                    (false, false) => 0x0b162133,
+                };
+                vec![inset_shadow(offset_x, 0., 12., -10., c)]
+            })
+        },
+    )
 }
 fn action(label: impl IntoReactive<SharedString>, f: impl Fn() + 'static) -> View {
     view()
@@ -594,14 +630,16 @@ pub(crate) fn render(store: Store) -> View {
                 .collect::<Vec<_>>()
         })
     };
+    let scrolled_left = computed(move || available() && x.get() > 1.0);
+    let scrolled_right = computed(move || {
+        available()
+            && d.board
+                .with(|b| (b.extent() - b.viewport).max(0.0) - x.get() > 1.0)
+    });
     let workspace = column()
+        .relative()
         .mx(px(6.))
         .rounded(px(14.))
-        .shadow({
-            let mut inset = layer(0., 1., 2., 0., 0x0b162124);
-            inset.inset = true;
-            vec![inset]
-        })
         .flex_1()
         .min_h(px(0.))
         .bg(desk)
@@ -656,7 +694,22 @@ pub(crate) fn render(store: Store) -> View {
                             ),
                     )
             },
-        ));
+        ))
+        .child(scroll_edge_overlay(scrolled_left, d, 12.))
+        .child(scroll_edge_overlay(scrolled_right, d, -12.))
+        .child(surface_inset_layer(move || {
+            let (top_c, ring_c) = if d.look().klein {
+                (0x00134a30, 0x00134a1a)
+            } else if is_dark() {
+                (0x00000066, 0x00000044)
+            } else {
+                (0x0b162124, 0x0b162114)
+            };
+            vec![
+                inset_shadow(0., 1., 3., 0., top_c),
+                inset_shadow(0., 0., 0., 1., ring_c),
+            ]
+        }));
     let drag = signal(None::<(f32, f32)>);
     let viewport = computed(move || d.board.with(|b| b.dock_viewport(x.get(), map.get())));
     let axis = row()

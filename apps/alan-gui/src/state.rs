@@ -330,6 +330,8 @@ pub struct Store {
     pub theme: Signal<ThemeMode>,
     /// Live root window width in points.
     pub window_width: Signal<f32>,
+    /// Live root window height in points.
+    pub window_height: Signal<f32>,
     /// Launch options sheet for a picked folder: (dir, mode, posture).
     pub open_prompt: Signal<Option<(PathBuf, LaunchMode, Posture)>>,
     /// Quit confirmation modal when managed projects are actively running.
@@ -445,6 +447,7 @@ impl Store {
             details_open: signal(None),
             theme: signal(ThemeMode::System),
             window_width: signal(1280.0),
+            window_height: signal(800.0),
             open_prompt: signal(None),
             confirm_quit: signal(false),
             confirm_action: signal(None),

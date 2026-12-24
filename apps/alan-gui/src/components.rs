@@ -228,10 +228,6 @@ pub fn dropdown_chevron(compact: bool) -> View {
     )
 }
 
-pub fn accent_glyph(path: &'static str) -> impl IntoElement {
-    line_glyph(path, ink::accent, false)
-}
-
 pub(crate) fn line_glyph(
     path: &'static str,
     color: fn() -> Hsla,
