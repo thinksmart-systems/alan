@@ -540,6 +540,7 @@ fn yield_confirm_token_rejects_stale_or_missing_request_identity() {
             default_option: Some("approve".into()),
             has_questions: false,
             question: None,
+            browser: None,
         };
         let mut snap = crate::client::Snapshot {
             agent: "/agent/root".to_string(),

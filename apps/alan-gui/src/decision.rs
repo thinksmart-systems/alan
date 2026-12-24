@@ -231,6 +231,19 @@ pub(crate) fn answers(store: Store, attention: &Attention) -> View {
             ));
     } else if request.kind == RequestKind::Confirmation {
         choices = choices.justify_end().flex_wrap().gap(px(6.));
+        if let Some(meta) = &request.browser {
+            let key = attention.key.clone();
+            let tab = meta.tab_id.clone();
+            let att_id = attention.identity();
+            let label = if meta.is_takeover {
+                "Open Browser Takeover"
+            } else {
+                "Inspect Browser Viewport"
+            };
+            choices = choices.child(button_sized(label, Tone::Plain, BtnSize::Xs, move || {
+                store.open_browser_viewport(Some(key.clone()), tab.clone(), Some(att_id.clone()));
+            }));
+        }
         for option in request.choices() {
             let tone = if is_reject(&option) {
                 Tone::Danger

@@ -11,6 +11,7 @@
 mod activity;
 pub mod agent_bridge;
 mod avatar;
+pub mod browser;
 mod canvas;
 mod changes_view;
 pub mod cli_bridge;
@@ -42,6 +43,7 @@ mod tape_view;
 pub mod update;
 pub mod work;
 pub mod worker;
+pub mod workstation;
 mod workstream_form;
 #[cfg(test)]
 pub(crate) use shell_controls::handle_escape;
@@ -184,6 +186,12 @@ pub fn App() -> impl IntoElement {
             &saved_prefs.companion_allowlisted_apps,
         );
     });
+    store.workstation.update(|w| {
+        w.apply_saved_prefs(
+            saved_prefs.workstation_placement.as_deref(),
+            saved_prefs.workstation_name.as_deref(),
+        );
+    });
     let initial_dark = initial_theme.resolve(dark());
     components::bind_dark_signal(signal(initial_dark));
     components::set_dark(initial_dark);
@@ -202,6 +210,7 @@ pub fn App() -> impl IntoElement {
     store.start_update_bootstrap();
     store.install_idle_update_monitor();
     store.install_companion_runtime();
+    store.install_browser_viewport_poller();
     if let Some(dir) = LAUNCH_ATTACH.get() {
         match discovery::inspect_live(dir) {
             Ok(candidate) => store.attach(candidate),
@@ -446,6 +455,11 @@ fn workbench_root(store: Store) -> View {
             store,
             move || store.confirm_quit.get(),
             session_restore::confirm_quit_modal,
+        ))
+        .child(overlay(
+            store,
+            move || store.browser.with(|b| b.open),
+            browser::viewport::render_overlay,
         ))
         .child(overlay(
             store,

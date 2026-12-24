@@ -105,6 +105,7 @@ pub enum Intent {
         key: Key,
         grant_id: String,
     },
+    Browser(crate::browser::BrowserIntent),
 }
 
 #[derive(Debug)]
@@ -174,6 +175,7 @@ pub enum Update {
         mounts: Vec<MountChip>,
         message: String,
     },
+    Browser(crate::browser::BrowserUpdate),
 }
 
 pub struct Bridge {
@@ -247,6 +249,7 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
                     | Intent::RevokeHostGrant { key, .. }
                     | Intent::FocusAgent { key, .. }
                     | Intent::Control { key, .. } => key.clone(),
+                    Intent::Browser(cmd) => cmd.key.clone(),
                     _ => continue,
                 };
                 let rejected = match sessions.get(&key) {
@@ -585,6 +588,9 @@ async fn refresh_loop(
                     Intent::Namespace{path,seq,..}=>{
                         let page=crate::desktop::read_page(session,&path).await;
                         let _=updates.send(Update::Namespace{key:key.into(),seq,page});
+                    }
+                    Intent::Browser(cmd) => {
+                        crate::browser::ap_client::handle_intent(session, cmd, dirty, updates).await;
                     }
                     Intent::RevokeHostGrant { key: req_key, grant_id } => {
                         let res = if req_key == session.boot_id { session.revoke_host_mount(&grant_id).await } else { Err(anyhow::anyhow!("Host changed before revocation")) };

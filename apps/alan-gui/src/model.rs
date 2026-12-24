@@ -232,6 +232,8 @@ pub struct PendingRequest {
     pub has_questions: bool,
     /// The one question of a single-field form this GUI can answer.
     pub question: Option<Question>,
+    /// Optional `/mnt/browser` takeover or high-impact metadata.
+    pub browser: Option<crate::browser::BrowserYieldMeta>,
 }
 
 /// A single structured question (`text`, `single_select` or `boolean`).
@@ -292,7 +294,9 @@ impl PendingRequest {
         let payload = serde_json::from_str::<Value>(options).unwrap_or(Value::Null);
         let raw_kind = kind.trim().to_string();
         let request_kind = match raw_kind.as_str() {
-            "confirmation" | "task_budget_extension" => RequestKind::Confirmation,
+            "confirmation" | "task_budget_extension" | "browser_takeover" => {
+                RequestKind::Confirmation
+            }
             other if other.ends_with("_confirmation") => RequestKind::Confirmation,
             _ => RequestKind::Input,
         };
@@ -327,6 +331,7 @@ impl PendingRequest {
                 .and_then(Value::as_array)
                 .is_some_and(|q| !q.is_empty()),
             question: single_question(&payload),
+            browser: crate::browser::parse_browser_yield_metadata(&raw_kind, prompt, &payload),
             raw_kind,
         }
     }

@@ -52,6 +52,7 @@ impl_agent_choice!(TapeFilter {
 pub enum SettingsTab {
     #[default]
     General,
+    Workstation,
     Remote,
     Companion,
     Routing,
@@ -64,6 +65,7 @@ pub enum SettingsTab {
 }
 impl_agent_choice!(SettingsTab {
     General => "general", "General";
+    Workstation => "workstation", "Workstation" | "vm";
     Remote => "remote", "Remote";
     Companion => "companion", "Companion";
     Routing => "routing", "Models";

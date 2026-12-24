@@ -11,6 +11,7 @@ pub(crate) mod memory;
 mod remote;
 pub(crate) mod routing;
 mod skills;
+pub(crate) mod workstation;
 
 use nsh_core::prelude::*;
 use nsh_ui_sdk::nsh_ui_agent::{ActionOutcome, AgentItem, ComponentDescriptor, OffPageDescriptor};
@@ -109,6 +110,7 @@ pub(crate) fn register_settings_controls(store: Store) {
             .actions(["refresh", "attach", "disconnect", "revoke"]),
     ];
     off_page.extend(companion::off_page_descriptors());
+    off_page.extend(workstation::off_page_descriptors());
 
     let _ = use_dialog_parts(
         DialogPartsConfig::new(
@@ -462,6 +464,7 @@ pub(crate) fn register_settings_controls(store: Store) {
                 },
             );
             companion::register_controls(store);
+            workstation::register_controls(store);
         },
     );
 }
@@ -486,6 +489,13 @@ pub fn render_rail(store: Store) -> View {
             "general",
             "General",
             SettingsTab::General,
+        ))
+        .child(nav_item(
+            store,
+            tab_parts.as_ref(),
+            "workstation",
+            "Workstation",
+            SettingsTab::Workstation,
         ))
         .child(nav_item(
             store,
@@ -624,6 +634,10 @@ pub fn render_page(store: Store) -> View {
         .child(when(
             move || store.settings_tab.get() == SettingsTab::Companion,
             move || companion::render(store),
+        ))
+        .child(when(
+            move || store.settings_tab.get() == SettingsTab::Workstation,
+            move || workstation::render(store),
         ));
     if let Some(d) = &dialog {
         (stage, _) = d.bind_content(stage);
@@ -640,6 +654,7 @@ fn nav_item(
 ) -> View {
     let icon_path = match tab {
         SettingsTab::General => include_str!("../../assets/iconmcp/sliders.path"),
+        SettingsTab::Workstation => include_str!("../../assets/iconmcp/terminal.path"),
         SettingsTab::Remote => include_str!("../../assets/iconmcp/globe.path"),
         SettingsTab::Companion => include_str!("../../assets/iconmcp/monitor.path"),
         SettingsTab::Routing => include_str!("../../assets/iconmcp/model-cube.path"),
