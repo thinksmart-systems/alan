@@ -62,8 +62,8 @@ impl NamespaceTurnGeneration {
     /// An upstream success that carries neither body text nor tool calls is not a completion
     /// either. Normal stops are retried under the same attempt budget and backoff, and reported once that
     /// budget is exhausted. A completion that stopped at the token limit while still reasoning is
-    /// retried with a lower reasoning effort and a larger output budget, and reported truthfully
-    /// once that budget is exhausted.
+    /// retried with a lower reasoning effort within the existing bounded output budget, and reported
+    /// truthfully once that budget is exhausted.
     pub(super) async fn generate<E, F>(
         &self,
         generation: &NamespaceGeneration,
@@ -149,7 +149,6 @@ impl NamespaceTurnGeneration {
             if reasoning_exhausted {
                 attempt_request.reasoning.effort =
                     step_down_reasoning_effort(attempt_request.reasoning.effort);
-                attempt_request.max_tokens = double_max_tokens(attempt_request.max_tokens);
             }
             live.apply(live.plan_retry()).await;
             generation.wait_before_retry(attempt + 1, cancel).await?;
@@ -193,11 +192,6 @@ fn step_down_reasoning_effort(
             ReasoningEffort::High
         }
     })
-}
-
-/// Double the output token budget for the next attempt, clamped to the modern reasoning ceiling.
-fn double_max_tokens(max_tokens: Option<i32>) -> Option<i32> {
-    max_tokens.map(|tokens| tokens.saturating_mul(2).min(131_072))
 }
 
 fn neutralize_namespace_capabilities(

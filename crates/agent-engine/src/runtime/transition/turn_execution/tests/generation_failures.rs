@@ -648,7 +648,7 @@ fn reasoning_exhausted_state(
 }
 
 #[tokio::test]
-async fn reasoning_exhausted_empty_completion_retries_with_lower_effort_and_larger_budget() {
+async fn reasoning_exhausted_empty_completion_retries_with_lower_effort_within_bounded_budget() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let mut state = reasoning_exhausted_state(
         vec![
@@ -682,7 +682,7 @@ async fn reasoning_exhausted_empty_completion_retries_with_lower_effort_and_larg
         requests[1].reasoning.effort,
         Some(alan_agent_protocol::ReasoningEffort::Medium)
     );
-    assert_eq!(requests[1].max_tokens, Some(8192));
+    assert_eq!(requests[1].max_tokens, Some(4096));
 }
 
 #[tokio::test]

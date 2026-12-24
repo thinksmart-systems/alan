@@ -405,31 +405,7 @@ fn convert_tools_for_anthropic_messages(
 const THINKING_OUTPUT_HEADROOM_TOKENS: i32 = 4096;
 
 pub(crate) fn anthropic_model_max_output_tokens(model: &str) -> Option<i32> {
-    let lower = model.trim().to_ascii_lowercase();
-    let slug = lower.strip_prefix("anthropic/").unwrap_or(&lower);
-    if slug.is_empty() {
-        return None;
-    }
-    let normalized = slug.replace('.', "-");
-    if normalized.contains("claude-opus-4-6") {
-        Some(128_000)
-    } else if normalized.contains("claude-sonnet-4-6")
-        || normalized.contains("claude-opus-4-5")
-        || normalized.contains("claude-sonnet-4-5")
-        || normalized.contains("claude-haiku-4-5")
-        || normalized.contains("claude-sonnet-4")
-        || normalized.contains("claude-3-7-sonnet")
-    {
-        Some(64_000)
-    } else if normalized.contains("claude-opus-4") {
-        Some(32_000)
-    } else if normalized.contains("claude-3-5-") {
-        Some(8_192)
-    } else if normalized.contains("claude-3-") {
-        Some(4_096)
-    } else {
-        None
-    }
+    crate::provider_meta::known_model_max_output_tokens(model)
 }
 
 /// Build thinking-related parameters for Anthropic API.
