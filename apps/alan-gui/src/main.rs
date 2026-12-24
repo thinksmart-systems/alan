@@ -1,4 +1,5 @@
-//! Direct macOS launcher; the NSH runner uses the same registered `App`.
+//! Direct desktop launcher (macOS and Linux/Wayland); the NSH runner uses
+//! the same registered `App`.
 //!
 //! `alan-gui --probe [runtime-dir]` prints one read-only projection without a
 //! window, for verifying the aP path against a live terminal instance.
@@ -93,14 +94,12 @@ fn probe(dir: Option<String>) -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 const APP_BACKGROUND_ENV: &str = "ALAN_GUI_BACKGROUND";
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(clippy::print_stderr, reason = "CLI usage error output")]
 fn main() -> std::process::ExitCode {
-    use nsh_platform_macos as platform;
-
     init_tracing();
 
     let mut args = std::env::args().skip(1);
@@ -146,20 +145,43 @@ fn main() -> std::process::ExitCode {
     }
     let background = nsh_ui_sdk::is_background_launch_requested(Some(APP_BACKGROUND_ENV));
     tracing::info!(app_id = alan_gui::APP_ID, background, "launching alan-gui");
-    platform::run_app(
-        platform::AppSource::Rust(platform::Root::of::<alan_gui::App>().app_id(alan_gui::APP_ID)),
-        platform::AppOptions {
-            title: "Alan".to_owned(),
-            app_id: alan_gui::APP_ID.to_owned(),
-            size: (1280, 820),
-            keep_alive_on_close: true,
-            background,
-            ..Default::default()
-        },
-    )
+    #[cfg(target_os = "macos")]
+    {
+        use nsh_platform_macos as platform;
+        platform::run_app(
+            platform::AppSource::Rust(
+                platform::Root::of::<alan_gui::App>().app_id(alan_gui::APP_ID),
+            ),
+            platform::AppOptions {
+                title: "Alan".to_owned(),
+                app_id: alan_gui::APP_ID.to_owned(),
+                size: (1280, 820),
+                keep_alive_on_close: true,
+                background,
+                ..Default::default()
+            },
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use nsh_platform_linux as platform;
+        let code = platform::run_app(
+            platform::AppSource::Rust(
+                platform::Root::of::<alan_gui::App>().app_id(alan_gui::APP_ID),
+            ),
+            platform::AppOptions {
+                title: "Alan".to_owned(),
+                app_id: alan_gui::APP_ID.to_owned(),
+                size: (1280, 820),
+                background,
+                ..Default::default()
+            },
+        );
+        std::process::ExitCode::from(code.get())
+    }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[allow(clippy::print_stderr, reason = "CLI platform error output")]
 fn main() -> std::process::ExitCode {
     init_tracing();
@@ -167,7 +189,7 @@ fn main() -> std::process::ExitCode {
     if args.next().as_deref() == Some("--probe") {
         return probe(args.next());
     }
-    eprintln!("Alan.app targets macOS; use --probe for a headless projection.");
+    eprintln!("alan-gui targets macOS and Linux; use --probe for a headless projection.");
     std::process::ExitCode::FAILURE
 }
 
