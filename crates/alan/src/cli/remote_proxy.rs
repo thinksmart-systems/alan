@@ -235,6 +235,7 @@ where
                         break;
                     }
                 }
+                _ = companion.poll_pending_activation(), if companion.has_pending_activation() => {}
                 _ = companion_poll.tick(), if companion.is_active() => {
                     companion.poll_active_exit().await;
                 }

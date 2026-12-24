@@ -820,3 +820,76 @@ async fn stalled_host_refresh_does_not_block_immediate_takeover_revocation() {
         other => panic!("expected CompanionRevoked(takeover), got: {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn stalled_activation_does_not_block_loop_or_immediate_takeover_revoke() {
+    use tokio::net::UnixListener;
+
+    let runtime = tempfile::tempdir_in("/tmp").expect("runtime tempdir");
+    let paths = HostEndpointPaths::from_runtime_dir(runtime.path()).expect("paths");
+    if let Some(parent) = paths.socket.parent() {
+        std::fs::create_dir_all(parent).expect("create socket parent dir");
+    }
+    // Bind a stalled Unix listener that accepts connections and never replies, simulating a
+    // slow/unresponsive Workstation Host during `export_companion_term`.
+    let stalled_listener = UnixListener::bind(&paths.socket).expect("bind stalled host socket");
+    let stalled_server = tokio::spawn(async move {
+        if let Ok((_stream, _)) = stalled_listener.accept().await {
+            std::future::pending::<()>().await;
+        }
+    });
+
+    let (_platform, factory) = seeded_platform_factory();
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (mut writer, reader) = tokio::io::duplex(16 * 1024);
+    let bridge_task = tokio::spawn(async move {
+        run_local_bridge_loop(
+            paths,
+            "primary-macbook".to_string(),
+            cmd_rx,
+            &mut writer,
+            factory,
+        )
+        .await
+    });
+    let mut reader = BufReader::new(reader);
+
+    // 1. Send CompanionActivate while host is stalled; command loop MUST NOT block.
+    cmd_tx
+        .send(
+            json!({
+                "op": "companion_activate",
+                "request_id": 77,
+                "tier": "tier1",
+                "idle_timeout_secs": 900,
+                "tcc": { "screen_recording": true, "accessibility": false }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+    // 2. Immediately send Takeover revoke while activation is stalled -> MUST cancel activation
+    //    promptly and emit `CompanionRevoked` with correlated `request_id = 77`.
+    cmd_tx
+        .send(json!({ "op": "companion_revoke", "reason": "takeover" }).to_string())
+        .unwrap();
+
+    let ev = tokio::time::timeout(Duration::from_millis(500), next_event(&mut reader))
+        .await
+        .expect("revoke must complete promptly while activation is stalled");
+    match ev {
+        CompanionBridgeEvent::CompanionRevoked { request_id, reason } => {
+            assert_eq!(request_id, Some(77));
+            assert_eq!(reason, "takeover");
+        }
+        other => panic!("expected CompanionRevoked(takeover, 77), got: {other:?}"),
+    }
+
+    drop(cmd_tx);
+    tokio::time::timeout(Duration::from_secs(2), bridge_task)
+        .await
+        .expect("bridge loop must shut down promptly")
+        .unwrap()
+        .unwrap();
+    stalled_server.abort();
+}

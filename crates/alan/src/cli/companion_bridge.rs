@@ -29,6 +29,7 @@ use tokio::task::JoinHandle;
 
 const STREAM_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const HOST_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
+const ACTIVATION_EXPORT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Shared mutex holding the active trusted Companion overlay window identity for hit-test exclusion.
 pub(crate) type SharedTrustedOverlay = Arc<std::sync::Mutex<Option<TrustedOverlayWindow>>>;
@@ -149,6 +150,7 @@ pub(crate) enum CompanionBridgeEvent {
 }
 
 /// Transport target behind a [`CompanionBridgeSession`].
+#[derive(Clone)]
 pub(crate) enum CompanionExportTarget {
     Local {
         paths: HostEndpointPaths,
@@ -210,12 +212,31 @@ impl ActiveExport {
     }
 }
 
+struct CompletedActivation {
+    request_id: Option<u64>,
+    handle: CompanionExportHandle,
+    allowlisted_apps: Vec<String>,
+    trusted_overlay: SharedTrustedOverlay,
+    idle_timeout: Duration,
+}
+
+struct PendingActivation {
+    seq: u64,
+    request_id: Option<u64>,
+    had_previous: bool,
+    task: JoinHandle<()>,
+}
+
 /// Live state machine managing at most one active `/mnt/term` export per bridge process.
 pub(crate) struct CompanionBridgeSession {
     target: CompanionExportTarget,
     platform_factory: PlatformFactory,
     event_tx: mpsc::UnboundedSender<CompanionBridgeEvent>,
     active: Option<ActiveExport>,
+    pending_activation: Option<PendingActivation>,
+    next_activation_seq: u64,
+    activation_tx: mpsc::UnboundedSender<(u64, Result<CompletedActivation, String>)>,
+    activation_rx: mpsc::UnboundedReceiver<(u64, Result<CompletedActivation, String>)>,
 }
 
 impl CompanionBridgeSession {
@@ -224,16 +245,25 @@ impl CompanionBridgeSession {
         event_tx: mpsc::UnboundedSender<CompanionBridgeEvent>,
         platform_factory: PlatformFactory,
     ) -> Self {
+        let (activation_tx, activation_rx) = mpsc::unbounded_channel();
         Self {
             target,
             platform_factory,
             event_tx,
             active: None,
+            pending_activation: None,
+            next_activation_seq: 0,
+            activation_tx,
+            activation_rx,
         }
     }
 
     pub(crate) fn is_active(&self) -> bool {
         self.active.is_some()
+    }
+
+    pub(crate) fn has_pending_activation(&self) -> bool {
+        self.pending_activation.is_some()
     }
 
     #[cfg(test)]
@@ -540,81 +570,150 @@ impl CompanionBridgeSession {
                 .await;
         }
 
-        // Tear down any previous export cleanly before installing the replacement.
-        let prev_request_id = if let Some(prev) = self.active.take() {
+        // Cancel any in-flight activation and tear down any previous export cleanly before
+        // starting the replacement export asynchronously so `listener.accept()`, revocation,
+        // and shutdown remain responsive while awaiting host acknowledgement.
+        if let Some(prev_pending) = self.pending_activation.take() {
+            prev_pending.task.abort();
+        }
+        let had_previous = if let Some(prev) = self.active.take() {
             prev.abort_aux_tasks();
+            *prev
+                .trusted_overlay
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            prev.handle
+                .term_fs()
+                .desktop()
+                .set_trusted_overlay_window(None)
+                .await;
             prev.handle.toggle_off().await;
-            Some(prev.request_id)
+            true
         } else {
-            None
+            false
         };
-
-        let handle = match self.target.export(Arc::clone(&term_fs), device_label).await {
-            Ok(handle) => handle,
-            Err(err) => {
-                let _ = self.event_tx.send(CompanionBridgeEvent::CompanionError {
-                    request_id,
-                    reason: format!("{err:#}"),
-                });
-                if prev_request_id.is_some() {
-                    let _ = self.event_tx.send(CompanionBridgeEvent::CompanionRevoked {
-                        request_id,
-                        reason: "transport_disconnected".to_string(),
-                    });
-                }
-                return;
-            }
-        };
-
-        let mut overlay_rx = handle.term_fs().desktop().subscribe_overlay();
-        let overlay_tx = self.event_tx.clone();
-        let overlay_task = tokio::spawn(async move {
-            while overlay_rx.changed().await.is_ok() {
-                let overlay = overlay_rx.borrow().clone();
-                if overlay_tx
-                    .send(CompanionBridgeEvent::CompanionOverlay {
-                        request_id,
-                        overlay,
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-
-        let (revoked_tx, revoked_rx) = oneshot::channel();
-        let watch_fs = Arc::clone(handle.term_fs());
-        let revoked_task = tokio::spawn(async move {
-            let reason = watch_fs.wait_until_revoked_or_idle_expired().await;
-            let _ = revoked_tx.send(reason);
-        });
 
         let effective_apps = if tier == CompanionTier::Tier2Interactive {
             allow_apps
         } else {
             Vec::new()
         };
-        let _ = self.event_tx.send(CompanionBridgeEvent::CompanionReady {
-            request_id,
-            session_id: handle.session_id.clone(),
-            tier: handle.tier,
-            transport: self.target.transport_kind(),
-            lease_expires_at: handle.lease_expires_at.clone(),
-            idle_timeout_secs: idle_timeout.as_secs(),
-            allowlisted_apps: effective_apps.clone(),
+        self.next_activation_seq = self.next_activation_seq.saturating_add(1);
+        let seq = self.next_activation_seq;
+        let target = self.target.clone();
+        let activation_tx = self.activation_tx.clone();
+        let task = tokio::spawn(async move {
+            let exported = tokio::time::timeout(
+                ACTIVATION_EXPORT_TIMEOUT,
+                target.export(Arc::clone(&term_fs), device_label),
+            )
+            .await;
+            let outcome = match exported {
+                Ok(Ok(handle)) => Ok(CompletedActivation {
+                    request_id,
+                    handle,
+                    allowlisted_apps: effective_apps,
+                    trusted_overlay,
+                    idle_timeout,
+                }),
+                Ok(Err(err)) => Err(format!("{err:#}")),
+                Err(_) => Err(format!(
+                    "companion activation timed out after {}s waiting for Workstation Host",
+                    ACTIVATION_EXPORT_TIMEOUT.as_secs()
+                )),
+            };
+            let _ = activation_tx.send((seq, outcome));
         });
+        self.pending_activation = Some(PendingActivation {
+            seq,
+            request_id,
+            had_previous,
+            task,
+        });
+    }
 
-        self.active = Some(ActiveExport {
-            request_id,
-            handle,
-            allowlisted_apps: effective_apps,
-            trusted_overlay,
-            overlay_task,
-            revoked_task,
-            refresh_task: None,
-            revoked_rx,
-        });
+    /// Cancel-safe poll for an in-flight asynchronous Companion activation.
+    pub(crate) async fn poll_pending_activation(&mut self) {
+        let Some((seq, outcome)) = self.activation_rx.recv().await else {
+            return;
+        };
+        let is_current = self
+            .pending_activation
+            .as_ref()
+            .is_some_and(|pending| pending.seq == seq);
+        if !is_current {
+            if let Ok(completed) = outcome {
+                completed.handle.toggle_off().await;
+            }
+            return;
+        }
+        let Some(pending) = self.pending_activation.take() else {
+            if let Ok(completed) = outcome {
+                completed.handle.toggle_off().await;
+            }
+            return;
+        };
+        match outcome {
+            Ok(completed) => {
+                let request_id = completed.request_id;
+                let mut overlay_rx = completed.handle.term_fs().desktop().subscribe_overlay();
+                let overlay_tx = self.event_tx.clone();
+                let overlay_task = tokio::spawn(async move {
+                    while overlay_rx.changed().await.is_ok() {
+                        let overlay = overlay_rx.borrow().clone();
+                        if overlay_tx
+                            .send(CompanionBridgeEvent::CompanionOverlay {
+                                request_id,
+                                overlay,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+
+                let (revoked_tx, revoked_rx) = oneshot::channel();
+                let watch_fs = Arc::clone(completed.handle.term_fs());
+                let revoked_task = tokio::spawn(async move {
+                    let reason = watch_fs.wait_until_revoked_or_idle_expired().await;
+                    let _ = revoked_tx.send(reason);
+                });
+
+                let _ = self.event_tx.send(CompanionBridgeEvent::CompanionReady {
+                    request_id,
+                    session_id: completed.handle.session_id.clone(),
+                    tier: completed.handle.tier,
+                    transport: self.target.transport_kind(),
+                    lease_expires_at: completed.handle.lease_expires_at.clone(),
+                    idle_timeout_secs: completed.idle_timeout.as_secs(),
+                    allowlisted_apps: completed.allowlisted_apps.clone(),
+                });
+
+                self.active = Some(ActiveExport {
+                    request_id,
+                    handle: completed.handle,
+                    allowlisted_apps: completed.allowlisted_apps,
+                    trusted_overlay: completed.trusted_overlay,
+                    overlay_task,
+                    revoked_task,
+                    refresh_task: None,
+                    revoked_rx,
+                });
+            }
+            Err(reason) => {
+                let _ = self.event_tx.send(CompanionBridgeEvent::CompanionError {
+                    request_id: pending.request_id,
+                    reason,
+                });
+                if pending.had_previous {
+                    let _ = self.event_tx.send(CompanionBridgeEvent::CompanionRevoked {
+                        request_id: pending.request_id,
+                        reason: "transport_disconnected".to_string(),
+                    });
+                }
+            }
+        }
     }
 
     /// Detect when the active export expired locally, was revoked, or its reverse stream closed.
@@ -643,7 +742,17 @@ impl CompanionBridgeSession {
     }
 
     pub(crate) async fn revoke_current(&mut self, reason: CompanionRevocationReason) {
+        let cancelled_pending = self.pending_activation.take().map(|pending| {
+            pending.task.abort();
+            pending.request_id
+        });
         let Some(active) = self.active.take() else {
+            if let Some(request_id) = cancelled_pending {
+                let _ = self.event_tx.send(CompanionBridgeEvent::CompanionRevoked {
+                    request_id,
+                    reason: reason.to_string(),
+                });
+            }
             return;
         };
         active.abort_aux_tasks();
@@ -673,8 +782,17 @@ impl CompanionBridgeSession {
         });
     }
 
-    /// Unconditionally revoke and tear down any active export during process exit.
+    /// Unconditionally revoke and tear down any pending or active export during process exit.
     pub(crate) async fn shutdown(&mut self) {
+        if let Some(pending) = self.pending_activation.take() {
+            pending.task.abort();
+            let _ = pending.task.await;
+        }
+        while let Ok((_seq, outcome)) = self.activation_rx.try_recv() {
+            if let Ok(completed) = outcome {
+                completed.handle.toggle_off().await;
+            }
+        }
         if let Some(active) = self.active.take() {
             active.abort_aux_tasks();
             *active
@@ -859,6 +977,7 @@ pub(crate) async fn run_local_bridge_loop<W: AsyncWrite + Unpin>(
                 };
                 session.handle_line(&line).await;
             }
+            _ = session.poll_pending_activation(), if session.has_pending_activation() => {}
             _ = poll_interval.tick(), if session.is_active() => {
                 session.poll_active_exit().await;
             }
