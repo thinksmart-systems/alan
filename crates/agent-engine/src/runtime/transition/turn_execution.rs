@@ -612,8 +612,30 @@ where
             active_response_schema.is_none(),
             u64::from(context_window_tokens),
         );
+        let active_config = captured
+            .as_ref()
+            .map(|(_, callable)| &callable.config)
+            .unwrap_or(&state.core_config);
+        let supported_reasoning_efforts: Option<Vec<alan_agent_protocol::ReasoningEffort>> =
+            if let Some(info) = active_config.effective_model_info() {
+                Some(info.supported_reasoning_efforts.clone())
+            } else if active_config.llm_provider
+                == crate::config::LlmProvider::GoogleGeminiGenerateContent
+            {
+                Some(
+                    alan_llm::gemini_catalog::infer_gemini_provider_model(
+                        &active_config.google_gemini_generate_content_model,
+                    )
+                    .supported_reasoning_efforts,
+                )
+            } else {
+                None
+            };
+        let turn_generation = generation
+            .clone()
+            .with_supported_reasoning_efforts(supported_reasoning_efforts);
         let request_start = Instant::now();
-        let response = match Box::pin(generation.generate(
+        let response = match Box::pin(turn_generation.generate(
             &llm_generation,
             request,
             llm_request_timeout_secs,

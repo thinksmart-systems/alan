@@ -264,7 +264,7 @@ impl Default for RuntimeConfig {
             tool_repeat_limit: 0,
             llm_request_timeout_secs: crate::config::DEFAULT_LLM_REQUEST_TIMEOUT_SECS as u64,
             temperature: 0.3,
-            max_tokens: 16_384,
+            max_tokens: 65_536,
             prompt_snapshot_enabled: false,
             prompt_snapshot_max_chars: 8000,
             compaction_trigger_messages: 60,
@@ -306,7 +306,7 @@ impl From<&crate::config::Config> for RuntimeConfig {
             tool_repeat_limit: config.tool_repeat_limit,
             llm_request_timeout_secs: config.llm_request_timeout_secs as u64,
             temperature: 0.3,
-            max_tokens: 16_384,
+            max_tokens: 65_536,
             prompt_snapshot_enabled: config.prompt_snapshot_enabled,
             prompt_snapshot_max_chars: config.prompt_snapshot_max_chars,
             compaction_trigger_messages: 60,
@@ -352,7 +352,7 @@ mod tests {
             crate::config::DEFAULT_LLM_REQUEST_TIMEOUT_SECS as u64
         );
         assert_eq!(config.temperature, 0.3);
-        assert_eq!(config.max_tokens, 16_384);
+        assert_eq!(config.max_tokens, 65_536);
         assert!(!config.prompt_snapshot_enabled);
         assert_eq!(config.prompt_snapshot_max_chars, 8000);
         assert_eq!(config.compaction_trigger_messages, 60);

@@ -285,7 +285,9 @@ impl GoogleGeminiGenerateContentClient {
             tool_config,
             generation_config: Some(GenerationConfig {
                 temperature: request.temperature,
-                max_output_tokens: request.max_tokens,
+                max_output_tokens: request.max_tokens.map(|tokens| {
+                    crate::provider_meta::clamp_model_max_output_tokens(&self.model, tokens)
+                }),
                 top_p: None,
                 top_k: None,
                 thinking_config,

@@ -134,6 +134,9 @@ pub(crate) fn build_responses_request_for_model(
     let (response_tools, tool_choice) = convert_tools_for_openai_responses(tools);
     let input = convert_messages_for_openai_responses(messages)?;
 
+    let max_output_tokens = build_max_completion_tokens(max_tokens, &mut extra_params)
+        .map(|tokens| crate::provider_meta::clamp_model_max_output_tokens(&model, tokens));
+
     Ok(OpenAiResponsesRequest {
         model,
         instructions: normalize_responses_instructions(system_prompt),
@@ -145,7 +148,7 @@ pub(crate) fn build_responses_request_for_model(
         tools: response_tools,
         tool_choice,
         temperature,
-        max_output_tokens: build_max_completion_tokens(max_tokens, &mut extra_params),
+        max_output_tokens,
         reasoning,
         stream: Some(stream),
         text: response_schema.map(|schema| {
@@ -314,7 +317,8 @@ pub(super) fn build_chat_completions_request_for_model(
     } else {
         temperature
     };
-    let max_completion_tokens = build_max_completion_tokens(max_tokens, &mut extra_params);
+    let max_completion_tokens = build_max_completion_tokens(max_tokens, &mut extra_params)
+        .map(|tokens| crate::provider_meta::clamp_model_max_output_tokens(&model, tokens));
 
     Ok(OpenAiChatCompletionsRequest {
         model,
@@ -548,5 +552,47 @@ mod tests {
                 .stream_options
                 .is_some_and(|options| options.include_usage)
         );
+    }
+
+    #[test]
+    fn openai_adapters_clamp_output_tokens_to_known_model_ceilings() {
+        let req = GenerationRequest::new()
+            .with_user_message("hello")
+            .with_max_tokens(65_536);
+
+        let chat_4o = build_chat_completions_request_for_model(
+            "gpt-4o".to_string(),
+            "system",
+            req.clone(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(chat_4o.max_completion_tokens, Some(16_384));
+
+        let resp_4o =
+            build_responses_request_for_model("gpt-4o-mini".to_string(), req.clone(), false)
+                .unwrap();
+        assert_eq!(resp_4o.max_output_tokens, Some(16_384));
+
+        let chat_41 = build_chat_completions_request_for_model(
+            "gpt-4.1".to_string(),
+            "system",
+            req.clone(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(chat_41.max_completion_tokens, Some(32_768));
+
+        let chat_gpt4 = build_chat_completions_request_for_model(
+            "gpt-4".to_string(),
+            "system",
+            req.clone(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(chat_gpt4.max_completion_tokens, Some(4_096));
+
+        let resp_gpt5 = build_responses_request_for_model("gpt-5".to_string(), req, false).unwrap();
+        assert_eq!(resp_gpt5.max_output_tokens, Some(65_536));
     }
 }

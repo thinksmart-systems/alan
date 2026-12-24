@@ -16,6 +16,68 @@ pub(crate) fn is_deepseek_v41_flash(model: &str) -> bool {
     )
 }
 
+/// Known maximum output tokens for models whose ceiling is below modern defaults.
+///
+/// Returns `None` for unknown or high-ceiling models so adapters forward caller budgets unchanged.
+pub(crate) fn known_model_max_output_tokens(model: &str) -> Option<i32> {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let slug = lower.rsplit('/').next().unwrap_or(&lower);
+    let normalized = slug.replace('.', "-");
+    if normalized.contains("claude-opus-4-6") {
+        Some(128_000)
+    } else if normalized.contains("claude-sonnet-4-6")
+        || normalized.contains("claude-opus-4-5")
+        || normalized.contains("claude-sonnet-4-5")
+        || normalized.contains("claude-haiku-4-5")
+        || normalized.contains("claude-sonnet-4")
+        || normalized.contains("claude-3-7-sonnet")
+    {
+        Some(64_000)
+    } else if normalized.contains("claude-opus-4") {
+        Some(32_000)
+    } else if normalized.contains("claude-3-5-") {
+        Some(8_192)
+    } else if normalized.contains("claude-3-") {
+        Some(4_096)
+    } else if slug.starts_with("gpt-4o") {
+        Some(16_384)
+    } else if slug == "gpt-4.1" || slug.starts_with("gpt-4.1-") {
+        Some(32_768)
+    } else if slug == "gpt-4" || slug.starts_with("gpt-4-") || slug.starts_with("gpt-3.5") {
+        Some(4_096)
+    } else if slug == "deepseek-chat" {
+        Some(8_192)
+    } else if let Some(version) = crate::gemini_catalog::parse_gemini_version(slug) {
+        if version.major < 2 || (version.major == 2 && version.minor == 0) {
+            Some(8_192)
+        } else if version.major == 2 || version.major == 3 {
+            Some(65_536)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Clamp `max_tokens` to the known output ceiling for `model`, when one is defined.
+#[cfg_attr(
+    not(any(
+        feature = "provider-openai",
+        feature = "provider-openrouter",
+        feature = "provider-vertex",
+        feature = "provider-anthropic-adapter",
+        test
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn clamp_model_max_output_tokens(model: &str, max_tokens: i32) -> i32 {
+    known_model_max_output_tokens(model).map_or(max_tokens, |limit| max_tokens.min(limit))
+}
+
 /// Whether the selected binding can request a checkpoint without thinking tokens.
 pub fn supports_non_reasoning_checkpoint(provider: &str, model: &str) -> bool {
     provider == "openai_chat_completions_compatible" && is_deepseek_v41_flash(model)
