@@ -491,6 +491,7 @@ pub fn render(store: Store) -> View {
         .child(hairline())
         .child(
             column()
+                .pt(px(2.0))
                 .gap(px(8.0))
                 .child(body("Pair with another device").font_weight(FontWeight::MEDIUM))
                 .child(small(
@@ -498,14 +499,18 @@ pub fn render(store: Store) -> View {
                 ))
                 .child(
                     row()
+                        .items_center()
                         .gap(px(8.0))
                         .child(
                             view()
-                                .flex_1()
-                                .h(px(30.0))
-                                .px(px(10.0))
+                                .flex()
+                                .flex_col()
                                 .justify_center()
-                                .rounded(px(R_MD))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .h(px(32.0))
+                                .px(px(10.0))
+                                .rounded(px(R_SM))
                                 .border_1()
                                 .border_color(ink::line_strong)
                                 .bg(ink::well)
@@ -525,7 +530,7 @@ pub fn render(store: Store) -> View {
                                     }
                                 }),
                         )
-                        .child(button_sized("Pair Device", Tone::Primary, BtnSize::Sm, move || {
+                        .child(button_sized("Pair Device", Tone::Primary, BtnSize::Md, move || {
                             let token = store
                                 .remote
                                 .with_untracked(|r| r.join_token_draft.clone());
@@ -559,7 +564,25 @@ pub fn render(store: Store) -> View {
             .p(px(12.0))
             .border_color(ink::danger)
             .bg(ink::danger_wash)
-            .child(small(err).text_color(ink::danger)),
+            .child(
+                row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(small(err).text_color(ink::danger)),
+                    )
+                    .child(button_sized(
+                        "Dismiss",
+                        Tone::Quiet,
+                        BtnSize::Xs,
+                        move || {
+                            store.remote.update(|r| r.last_error = None);
+                        },
+                    )),
+            ),
         None => view(),
     });
 
