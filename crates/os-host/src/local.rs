@@ -26,7 +26,7 @@ use crate::HostBootConfig;
 mod automation;
 mod companion_term;
 mod connections;
-mod endpoint;
+pub(crate) mod endpoint;
 mod peer_mounts;
 mod project_mount;
 mod remote;
@@ -833,7 +833,7 @@ impl AttachedNamespace {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-fn peer_uid(stream: &UnixStream) -> Result<u32> {
+pub(crate) fn peer_uid(stream: &UnixStream) -> Result<u32> {
     let mut uid = 0;
     let mut gid = 0;
     // SAFETY: descriptor and both output pointers are valid.
@@ -846,7 +846,7 @@ fn peer_uid(stream: &UnixStream) -> Result<u32> {
 }
 
 #[cfg(target_os = "linux")]
-fn peer_uid(stream: &UnixStream) -> Result<u32> {
+pub(crate) fn peer_uid(stream: &UnixStream) -> Result<u32> {
     let mut credentials = libc::ucred {
         pid: 0,
         uid: 0,

@@ -23,6 +23,7 @@ provider-vertex = ["alan-llm/provider-vertex"]
 provider-openrouter = ["alan-llm/provider-openrouter"]
 provider-anthropic-adapter = ["alan-llm/provider-anthropic-adapter"]
 tree-sitter-sandbox = ["alan-agent-engine/tree-sitter-sandbox"]
+test-utils = []
 
 [dependencies]
 alan-ap = { path = "../ap" }

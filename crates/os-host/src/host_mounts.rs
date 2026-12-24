@@ -17,7 +17,9 @@ mod text_projection;
 pub mod workstation;
 
 pub use secret_guard::approve_secret_read_override;
-pub(crate) use secret_guard::{native_export, native_export_workspace};
+pub(crate) use secret_guard::{
+    ensure_host_path_not_layer1_excluded, native_export, native_export_workspace,
+};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -31,6 +33,7 @@ use alan_service_manager::{
 };
 use anyhow::{Context, Result};
 use secret_guard::native_export_checked;
+pub(crate) use secret_guard::native_export_is_staged_workspace;
 use shell_sandbox::{longest_host_mount, longest_namespace_mount, normalize_tool_namespace_path};
 
 /// Native Host adapter. This is the only component that turns a raw Host path

@@ -74,6 +74,22 @@ pub use types::{
     SyncBackReport, SyncConflict, WorkspaceBacking, WorkspaceRef,
 };
 
+pub(crate) fn embedded_guest_mount_helper() -> &'static [u8] {
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        guest::HELPER
+    }
+    #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
+    {
+        &[]
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn embedded_guest_busybox() -> &'static [u8] {
+    linux_guest::BUSYBOX
+}
+
 const BASE_BLOBS_FILE: &str = "base.blobs";
 const BASE_MANIFEST_FILE: &str = "base_manifest.json";
 
@@ -232,6 +248,16 @@ impl CowWorkspaceManager {
             .workspaces
             .get(workspace_ref)
             .map(WorkspaceRecord::summary)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn workspace_tree_path(&self, workspace_ref: &WorkspaceRef) -> Option<PathBuf> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .workspaces
+            .get(workspace_ref)
+            .map(|record| record.tree_path.clone())
     }
 
     pub(crate) fn existing_flushed_patch_name(&self, workspace_ref: &str) -> Option<String> {
@@ -545,7 +571,7 @@ impl CowWorkspaceManager {
         self.sync_authorized(id, provenance, expected, || Ok(()))
     }
 
-    fn sync_authorized(
+    pub(crate) fn sync_authorized(
         &self,
         id: &WorkspaceRef,
         provenance: &IntentProvenance,

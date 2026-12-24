@@ -404,6 +404,25 @@ impl HostBootConfig {
         self
     }
 
+    /// Install a Local VM Workstation's Tool override (root + factory) and Host Mount adapter.
+    pub(crate) fn with_workstation_vm_overrides<T>(
+        mut self,
+        tool: T,
+        host_mount_adapter: Arc<dyn alan_service_manager::HostMountExportAdapter>,
+    ) -> Self
+    where
+        T: alan_agent_engine::tools::Tool + Clone + 'static,
+    {
+        let name = tool.name().to_string();
+        let factory_tool = tool.clone();
+        self.service_manager.tools.register(tool);
+        self.service_manager
+            .tools
+            .register_tool_factory(&name, move || Box::new(factory_tool.clone()));
+        self.service_manager.host_mount_adapter = host_mount_adapter;
+        self
+    }
+
     /// Explicit test-only inputs. Product callers never select this implicitly.
     pub fn ephemeral(
         process: AgentProcessConfig,

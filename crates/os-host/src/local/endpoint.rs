@@ -122,7 +122,7 @@ impl HostEndpointPaths {
         Ok(paths)
     }
 
-    pub(super) fn prepare_private_root(&self) -> Result<()> {
+    pub(crate) fn prepare_private_root(&self) -> Result<()> {
         if let Some(parent) = self.root.parent() {
             if !parent.exists() {
                 std::fs::create_dir_all(parent)
@@ -379,7 +379,7 @@ pub(super) fn write_status(path: &Path, status: &HostStatus) -> Result<()> {
     verify_owned_private_file(path, false)
 }
 
-pub(super) fn remove_stale_owned_file(path: &Path) -> Result<()> {
+pub(crate) fn remove_stale_owned_file(path: &Path) -> Result<()> {
     let Some(metadata) = std::fs::symlink_metadata(path).ok() else {
         return Ok(());
     };
@@ -419,7 +419,7 @@ fn ensure_private_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn remove_owned_file(path: &Path) {
+pub(crate) fn remove_owned_file(path: &Path) {
     if let Ok(metadata) = std::fs::symlink_metadata(path)
         && !metadata.file_type().is_symlink()
         && metadata.uid() == current_uid()
@@ -477,7 +477,7 @@ fn validate_absolute_path(label: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn current_uid() -> u32 {
+pub(crate) fn current_uid() -> u32 {
     // SAFETY: geteuid has no preconditions.
     unsafe { libc::geteuid() }
 }
