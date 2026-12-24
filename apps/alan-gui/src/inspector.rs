@@ -709,44 +709,6 @@ fn ratio(used: u64, limit: u64) -> Option<f32> {
     (limit > 0).then(|| used as f32 / limit as f32)
 }
 
-fn budget_limit_lines(b: &crate::model::Budget) -> Vec<UsageLine> {
-    vec![
-        UsageLine {
-            label: "Run time",
-            value: if b.max_secs > 0 {
-                format!(
-                    "{} / {}",
-                    compact_secs(b.elapsed_secs),
-                    compact_secs(b.max_secs)
-                )
-            } else {
-                format!("{} / unlimited", compact_secs(b.elapsed_secs))
-            },
-            ratio: (b.max_secs > 0)
-                .then(|| ratio(b.elapsed_secs, b.max_secs))
-                .flatten(),
-        },
-        UsageLine {
-            label: "Tool calls",
-            value: if b.max_tool_calls > 0 {
-                format!("{} / {}", b.tool_calls, b.max_tool_calls)
-            } else {
-                format!("{} / unlimited", b.tool_calls)
-            },
-            ratio: ratio(b.tool_calls, b.max_tool_calls),
-        },
-        UsageLine {
-            label: "Model calls",
-            value: if b.max_model_calls > 0 {
-                format!("{} / {}", b.model_calls, b.max_model_calls)
-            } else {
-                format!("{} / unlimited", b.model_calls)
-            },
-            ratio: ratio(b.model_calls, b.max_model_calls),
-        },
-    ]
-}
-
 fn usage_lines(i: &crate::state::Instance) -> (Vec<UsageLine>, Vec<UsageLine>) {
     let mut tokens = Vec::new();
     if let Some(u) = &i.snap.usage {
@@ -802,7 +764,43 @@ fn usage_lines(i: &crate::state::Instance) -> (Vec<UsageLine>, Vec<UsageLine>) {
         .snap
         .budget
         .as_ref()
-        .map(budget_limit_lines)
+        .map(|b| {
+            vec![
+                UsageLine {
+                    label: "Run time",
+                    value: if b.max_secs > 0 {
+                        format!(
+                            "{} / {}",
+                            compact_secs(b.elapsed_secs),
+                            compact_secs(b.max_secs)
+                        )
+                    } else {
+                        format!("{} / unlimited", compact_secs(b.elapsed_secs))
+                    },
+                    ratio: (b.max_secs > 0)
+                        .then(|| ratio(b.elapsed_secs, b.max_secs))
+                        .flatten(),
+                },
+                UsageLine {
+                    label: "Tool calls",
+                    value: if b.max_tool_calls > 0 {
+                        format!("{} / {}", b.tool_calls, b.max_tool_calls)
+                    } else {
+                        format!("{} / unlimited", b.tool_calls)
+                    },
+                    ratio: ratio(b.tool_calls, b.max_tool_calls),
+                },
+                UsageLine {
+                    label: "Model calls",
+                    value: if b.max_model_calls > 0 {
+                        format!("{} / {}", b.model_calls, b.max_model_calls)
+                    } else {
+                        format!("{} / unlimited", b.model_calls)
+                    },
+                    ratio: ratio(b.model_calls, b.max_model_calls),
+                },
+            ]
+        })
         .unwrap_or_default();
     (tokens, limits)
 }
@@ -956,15 +954,16 @@ mod tests {
 
     #[test]
     fn budget_limits_format_unlimited_execution_seconds_cleanly() {
-        let budget = crate::model::Budget {
+        let mut inst = crate::agent_bridge::tests::mock_live_instance("b", "/agent/1", "/agent/1");
+        inst.snap.budget = Some(crate::model::Budget {
             elapsed_secs: 42,
             max_secs: 0,
             tool_calls: 3,
             max_tool_calls: 50,
             model_calls: 2,
             max_model_calls: 0,
-        };
-        let limits = budget_limit_lines(&budget);
+        });
+        let (_, limits) = usage_lines(&inst);
         assert_eq!(limits.len(), 3);
         assert_eq!(limits[0].label, "Run time");
         assert_eq!(limits[0].value, "42s / unlimited");
