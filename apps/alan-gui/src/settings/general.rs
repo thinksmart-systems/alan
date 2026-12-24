@@ -250,40 +250,42 @@ pub fn render(store: Store) -> View {
             },
         ));
 
-        let action_control = dynamic(move || {
-            let st = store.update.get();
-            if let Some(ver) = st.applied_version {
-                button(
-                    format!("Restart to Apply v{ver}"),
-                    Tone::Primary,
-                    move || {
-                        store.request_update_restart();
-                    },
-                )
-            } else if st.applying {
-                button("Installing…", Tone::Plain, || {})
-            } else if st.checking {
-                button("Checking…", Tone::Plain, || {})
-            } else if let Some(notice) = st.notice {
-                button(
-                    format!("Install v{}", notice.latest_version),
-                    Tone::Primary,
-                    move || store.request_update_install(),
-                )
-            } else {
-                button("Check for Updates", Tone::Plain, move || {
-                    store.start_update_check(true);
-                })
-            }
-        });
+        let check_controls = row()
+            .gap(px(8.0))
+            .child(when(
+                move || store.update.with(crate::update::UpdateState::has_pill),
+                move || {
+                    button_sized("View update", Tone::Quiet, BtnSize::Sm, move || {
+                        store.open_update_popover();
+                    })
+                },
+            ))
+            .child(button_sized(
+                move || {
+                    if store.update.with(|st| st.checking) {
+                        "Checking…"
+                    } else {
+                        "Check for updates"
+                    }
+                },
+                Tone::Plain,
+                BtnSize::Sm,
+                move || store.start_update_check(true),
+            ));
 
         column()
             .gap(px(0.0))
             .child(section_head("Updates & Release Channel", None))
             .child(setting_row(
-                "Installed version",
-                move || store.update.with(|st| st.subtitle()),
-                row().gap(px(8.0)).child(channel_bar).child(action_control),
+                "Current version",
+                move || store.update.with(|st| st.compact_version_status()),
+                check_controls,
+            ))
+            .child(hairline())
+            .child(setting_row(
+                "Release channel",
+                "Stable receives vetted releases; Beta receives early previews.",
+                channel_bar,
             ))
             .child(hairline())
             .child(setting_row(

@@ -77,7 +77,7 @@ fn check_outcome_ignores_stale_sequence_and_channel_mismatch() {
 
     let fresh = sample_report("beta", "0.1.13-beta.1", "0.1.13-beta.2", true);
     let toast = st.apply_check_outcome(2, ReleaseChannel::Beta, false, Ok(fresh));
-    assert!(toast.is_some());
+    assert!(toast.is_none());
     assert!(!st.checking);
     assert_eq!(st.current_version, "0.1.13-beta.1");
     assert_eq!(

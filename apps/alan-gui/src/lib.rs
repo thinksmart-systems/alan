@@ -436,11 +436,6 @@ fn workbench_root(store: Store) -> View {
         ))
         .child(overlay(
             store,
-            move || store.update_modal_open.get(),
-            update::update_strategy_modal,
-        ))
-        .child(overlay(
-            store,
             move || store.confirm_quit.get(),
             session_restore::confirm_quit_modal,
         ))
