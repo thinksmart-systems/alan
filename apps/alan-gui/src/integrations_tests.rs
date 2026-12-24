@@ -634,3 +634,23 @@ fn relink_cli_replaces_unowned_standalone_copy_atomically() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn resolve_bundled_app_cli_ignores_standalone_fallbacks() {
+    let default_bundle = Path::new("/Applications/Alan.app/Contents/Resources/bin/alan");
+    let running_bundle = PathBuf::from("/Custom/Alan.app/Contents/Resources/bin/alan");
+    let standalone_cli = PathBuf::from("/Users/test/.local/bin/alan");
+
+    assert_eq!(
+        resolve_bundled_app_cli_with(default_bundle, Some(running_bundle.clone())),
+        running_bundle
+    );
+    assert_eq!(
+        resolve_bundled_app_cli_with(default_bundle, Some(standalone_cli)),
+        default_bundle
+    );
+    assert_eq!(
+        resolve_bundled_app_cli_with(default_bundle, None),
+        default_bundle
+    );
+}

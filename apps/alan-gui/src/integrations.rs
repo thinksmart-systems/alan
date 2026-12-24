@@ -80,7 +80,6 @@ pub(crate) enum AntigravityMcpStatus {
 /// `Alan.app/Contents/Resources/bin/alan`. Anything else is drift that
 /// [`relink_cli_to_bundle_at`] repairs atomically.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code, reason = "wired to the Settings UI in a follow-up change")]
 pub(crate) enum CliLinkStatus {
     /// `link_path` is a symlink resolving to the bundled CLI (`target_path`).
     Linked {
@@ -373,18 +372,33 @@ pub(crate) fn default_cli_link_path() -> Option<PathBuf> {
     home_dir().map(|h| h.join(CLI_LINK_REL_PATH))
 }
 
-/// Inspects the user-local `alan` CLI link against the resolved bundled CLI.
+/// Resolves only a bundled `Alan.app/Contents/Resources/bin/alan` path,
+/// never falling back to standalone `~/.local/bin/alan` or `PATH` binaries.
+pub(crate) fn resolve_bundled_app_cli() -> PathBuf {
+    resolve_bundled_app_cli_with(
+        Path::new(BUNDLED_APP_ALAN_BIN),
+        crate::host_runner::resolve_alan_bin(),
+    )
+}
+
+pub(crate) fn resolve_bundled_app_cli_with(
+    default_bundled_bin: &Path,
+    running_candidate: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(bin) = running_candidate
+        && bin.ends_with("Contents/Resources/bin/alan")
+    {
+        return bin;
+    }
+    default_bundled_bin.to_path_buf()
+}
+
+/// Inspects the user-local `alan` CLI link against the bundled `Alan.app` CLI.
 ///
 /// Returns `None` when `HOME` is unset.
-#[allow(dead_code, reason = "wired to the Settings UI in a follow-up change")]
 pub(crate) fn inspect_cli_link() -> Option<CliLinkStatus> {
     let link_path = default_cli_link_path()?;
-    let (resolved, found) = resolve_mcp_alan_bin();
-    let expected = if found {
-        resolved
-    } else {
-        PathBuf::from(BUNDLED_APP_ALAN_BIN)
-    };
+    let expected = resolve_bundled_app_cli();
     Some(inspect_cli_link_at(&link_path, &expected))
 }
 
@@ -460,7 +474,6 @@ pub(crate) fn inspect_cli_link_at(link_path: &Path, expected_bundle_cli: &Path) 
 /// `link_path` is a directory. Any existing entry at `link_path` — an unowned
 /// standalone copy, a stale symlink, or a broken symlink — is replaced by a
 /// single `rename(2)`, so readers never observe a missing `alan`.
-#[allow(dead_code, reason = "wired to the Settings UI in a follow-up change")]
 pub(crate) fn relink_cli_to_bundle_at(link_path: &Path, expected_bundle_cli: &Path) -> Result<()> {
     if !fs::metadata(expected_bundle_cli).is_ok_and(|m| m.is_file()) {
         return Err(anyhow!(
