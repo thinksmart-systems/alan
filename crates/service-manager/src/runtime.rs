@@ -37,9 +37,9 @@ pub(crate) use packages::{namespace_with_package_references, validate_package_re
 use packages::{overlaps_package_namespace, project_package_reference};
 
 use boot_setup::{
-    SystemServiceHandles, mount_boot_units, mount_service_handles, mount_standard_namespace_roots,
-    mount_system_executables, mount_tool_packages, publish_unit_handles, verify_readiness,
-    wait_unit_ready,
+    SystemServiceHandles, init_and_mount_catalog, mount_boot_units, mount_service_handles,
+    mount_standard_namespace_roots, mount_system_executables, mount_tool_packages,
+    publish_unit_handles, verify_readiness, wait_unit_ready,
 };
 use supervisor::{
     ActiveUnit, SERVICE_MANAGER_SRV_HANDLE, SupervisorEnvironment, SupervisorRuntime,
@@ -81,6 +81,7 @@ pub struct ServiceManager {
     package: Arc<PackageService>,
     supervised_handles: BTreeMap<String, Arc<SupervisedHandle>>,
     fileserver_manager: Arc<crate::FileserverManager>,
+    catalog: Arc<crate::CatalogService>,
     tool_secret_resolver: Option<Arc<dyn alan_agent_engine::tools::ToolSecretResolver>>,
     #[cfg(test)]
     root_namespace: InProcessTransport,
@@ -252,6 +253,7 @@ impl ServiceManager {
             host_capabilities,
             generation_capabilities,
             workspace_isolation_port: config.workspace_isolation_port,
+            workstation_read_root: config.workstation_read_root,
         })
         .await?;
         let root_pid = Arc::new(AtomicU64::new(assembled.root.pid().as_u64()));
@@ -267,6 +269,7 @@ impl ServiceManager {
         let package = assembled.package.clone();
         let supervised_handles = assembled.supervised_handles.clone();
         let fileserver_manager = assembled.fileserver_manager.clone();
+        let catalog = assembled.catalog.clone();
         let root = assembled.root.namespace();
         let mut runtime = SupervisorRuntime::from_assembled(assembled, root_pid.clone());
         if let Err(error) = runtime.settle_initial_root().await {
@@ -301,6 +304,7 @@ impl ServiceManager {
             package,
             supervised_handles,
             fileserver_manager,
+            catalog,
             tool_secret_resolver,
             #[cfg(test)]
             root_namespace: root,
@@ -448,6 +452,11 @@ impl ServiceManager {
         self.fileserver_manager.clone()
     }
 
+    /// Read-only Workstation discovery catalog (`/mnt/catalog`) and logical target resolver.
+    pub fn catalog(&self) -> Arc<crate::CatalogService> {
+        self.catalog.clone()
+    }
+
     pub fn manager_pid(&self) -> Pid {
         self.manager_pid
     }
@@ -546,6 +555,7 @@ struct AssembleInputs {
     host_capabilities: alan_agent_engine::skills::SkillHostCapabilities,
     generation_capabilities: alan_llm::ProviderCapabilities,
     workspace_isolation_port: Option<Arc<dyn alan_agent_engine::WorkspaceIsolationPort>>,
+    workstation_read_root: Option<Arc<dyn crate::HostMountExport>>,
 }
 
 async fn assemble_environment(inputs: AssembleInputs) -> Result<SupervisorEnvironment> {
@@ -574,6 +584,7 @@ async fn assemble_environment(inputs: AssembleInputs) -> Result<SupervisorEnviro
         host_capabilities,
         generation_capabilities,
         workspace_isolation_port,
+        workstation_read_root,
     } = inputs;
     let llmfs = Arc::new(alan_llmfs::LlmFs::new());
     connection_service.attach_package_service(package_service.clone());
@@ -617,6 +628,9 @@ async fn assemble_environment(inputs: AssembleInputs) -> Result<SupervisorEnviro
     );
     if let Some(port) = workspace_isolation_port {
         let _ = agent_runtime.workspace_isolation_port.set(port);
+    }
+    if let Some(export) = workstation_read_root {
+        let _ = agent_runtime.workstation_read_root.set(export);
     }
 
     let caller_mnt_mounts = embed_mounts::caller_mnt_mounts(&launch_context.namespace)?;
@@ -868,6 +882,15 @@ async fn assemble_environment(inputs: AssembleInputs) -> Result<SupervisorEnviro
         package_service.clone(),
         srvfs.clone(),
     ));
+    let catalog = init_and_mount_catalog(
+        &host_mount_service,
+        &fileserver_manager,
+        &package_service,
+        &state,
+        &system_namespace,
+        &local_entry,
+        &agent_runtime,
+    );
     let _ = agent_runtime
         .service_activation
         .set(service_activation::ServiceActivationDeps {
@@ -949,6 +972,7 @@ async fn assemble_environment(inputs: AssembleInputs) -> Result<SupervisorEnviro
             manager_pid,
             local_entry,
             fileserver_manager: fileserver_manager.clone(),
+            catalog,
         })
     }
     .await;

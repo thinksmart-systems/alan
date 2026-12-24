@@ -12,6 +12,7 @@ use tokio::net::UnixStream;
 
 const RESERVED_MNT_NAMES: &[&str] = &[
     "branch",
+    "catalog",
     "connections",
     "host-mount",
     "llm",

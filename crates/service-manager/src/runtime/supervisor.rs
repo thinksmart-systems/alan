@@ -87,6 +87,7 @@ pub(super) struct SupervisorEnvironment {
     pub(super) manager_pid: Pid,
     pub(super) local_entry: Arc<LocalEntryService>,
     pub(super) fileserver_manager: Arc<crate::FileserverManager>,
+    pub(super) catalog: Arc<crate::CatalogService>,
 }
 
 pub(super) struct SupervisorRuntime {

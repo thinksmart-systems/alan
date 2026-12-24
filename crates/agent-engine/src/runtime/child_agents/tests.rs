@@ -145,6 +145,7 @@ fn child_service_selection_uses_exact_parent_mounts_and_child_policy() {
     use ProcessNamespaceAccess::{ReadOnly, ReadWrite};
     let mut parent = parent_mounts();
     parent.extend([
+        mount("/mnt/catalog", ReadWrite),
         mount("/mnt/github", ReadWrite),
         mount("/mnt/gdrive", ReadOnly),
         mount("/mnt/mcp/payments", ReadWrite),
@@ -158,6 +159,11 @@ fn child_service_selection_uses_exact_parent_mounts_and_child_policy() {
         empty
             .process_mounts
             .contains(&mount("/mnt/route", ReadOnly))
+    );
+    assert!(
+        empty
+            .process_mounts
+            .contains(&mount("/mnt/catalog", ReadOnly))
     );
     for path in ["/mnt/github", "/mnt/gdrive", "/mnt/mcp/payments"] {
         assert!(!empty.process_mounts.iter().any(|m| m.path == path));

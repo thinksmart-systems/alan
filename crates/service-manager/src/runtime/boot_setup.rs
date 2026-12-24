@@ -295,6 +295,38 @@ pub(super) fn mount_tool_packages(namespace: &mut Namespace, tools: &ToolRegistr
     Ok(())
 }
 
+pub(super) fn init_and_mount_catalog(
+    host_mount: &Arc<HostMountService>,
+    fileserver_manager: &Arc<crate::FileserverManager>,
+    package: &Arc<PackageService>,
+    state: &Arc<tokio::sync::Mutex<ManagerState>>,
+    system_namespace: &LiveNamespace,
+    local_entry: &Arc<LocalEntryService>,
+    agent_runtime: &Arc<crate::agent_runtime::AgentRuntimeService>,
+) -> Arc<crate::CatalogService> {
+    let catalog = crate::CatalogService::new(
+        host_mount.clone(),
+        fileserver_manager.clone(),
+        package.clone(),
+        state.clone(),
+        system_namespace.clone(),
+        Arc::downgrade(local_entry),
+        Arc::downgrade(agent_runtime),
+    );
+    let _ = agent_runtime.catalog.set(catalog.clone());
+    system_namespace.replace_mount(
+        crate::catalog::MOUNT_PATH,
+        catalog.mount_transport(),
+        Access::ReadOnly,
+    );
+    local_entry.mount_service(
+        crate::catalog::MOUNT_PATH,
+        catalog.mount_transport(),
+        Access::ReadOnly,
+    );
+    catalog
+}
+
 pub(super) async fn verify_readiness(
     root: &InProcessTransport,
     boot_id: uuid::Uuid,

@@ -40,6 +40,53 @@ pub(super) fn sandbox_host_mounts(mounts: &[NativeToolMount]) -> Vec<SandboxHost
         .collect()
 }
 
+pub(super) fn sandbox_spec_for_mounts(mounts: &[NativeToolMount]) -> SandboxSpec {
+    let mut spec = SandboxSpec::from_host_mounts(&sandbox_host_mounts(mounts));
+    append_extra_read_denylist(&mut spec, mounts);
+    spec
+}
+
+pub(super) fn validate_native_tool_mounts(mounts: &[NativeToolMount]) -> Result<()> {
+    for (index, left) in mounts.iter().enumerate() {
+        for right in mounts.iter().skip(index + 1) {
+            anyhow::ensure!(
+                !(left.namespace_path.starts_with(&right.namespace_path)
+                    || right.namespace_path.starts_with(&left.namespace_path)),
+                "overlapping Host Mount projections are not supported: {} and {}",
+                left.namespace_path.display(),
+                right.namespace_path.display()
+            );
+            if left.access != right.access {
+                let (ro, rw) = if left.access == HostMountAccess::ReadOnly {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                let allowed_nested_under_workstation = ro.workstation_read_root
+                    && rw.host_path != ro.host_path
+                    && rw.host_path.starts_with(&ro.host_path);
+                anyhow::ensure!(
+                    allowed_nested_under_workstation
+                        || !(left.host_path.starts_with(&right.host_path)
+                            || right.host_path.starts_with(&left.host_path)),
+                    "read-only and read-write Host Mount projections overlap native backing"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn append_extra_read_denylist(spec: &mut SandboxSpec, mounts: &[NativeToolMount]) {
+    for mount in mounts {
+        for entry in &mount.extra_read_denylist {
+            if !spec.read_denylist.iter().any(|existing| existing == entry) {
+                spec.read_denylist.push(entry.clone());
+            }
+        }
+    }
+}
+
 /// Validate and convert active package `scripts/` projections into strictly read-only
 /// `NativeToolMount` entries. Rejects path traversal, non-`/lib/pkg/.../scripts` targets,
 /// retargeted backing directories, and symlink escapes outside each `scripts/` root.
@@ -86,6 +133,8 @@ pub(super) fn validate_package_script_projections(
                 host_path: canonical,
                 access: HostMountAccess::ReadOnly,
                 staged_workspace: false,
+                workstation_read_root: false,
+                extra_read_denylist: Vec::new(),
             });
         }
     }
@@ -207,7 +256,9 @@ pub(super) fn build_shell_sandbox_for_mount(
         })
         .map(|mount| mount.host_path.clone())
         .collect();
-    Sandbox::from_spec(SandboxSpec::from_host_mounts(&shell_mounts))
+    let mut spec = SandboxSpec::from_host_mounts(&shell_mounts);
+    append_extra_read_denylist(&mut spec, mounts);
+    Sandbox::from_spec(spec)
         .with_excluded_host_roots(excluded_roots)
         .with_package_script_roots(package_script_roots)
         .with_staged_workspace_roots(staged_workspace_roots)

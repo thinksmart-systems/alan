@@ -100,6 +100,8 @@ mod tests {
             namespace_path: namespace.into(),
             access: HostMountAccess::ReadWrite,
             staged_workspace: false,
+            workstation_read_root: false,
+            extra_read_denylist: Vec::new(),
         }
     }
 

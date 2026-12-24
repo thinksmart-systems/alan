@@ -8,6 +8,7 @@
 mod agent_runtime;
 mod agent_work;
 mod boot_unit;
+pub mod catalog;
 mod connection;
 mod connection_profile;
 mod control_fs;
@@ -37,6 +38,12 @@ pub use boot_unit::{
     BootDescriptor, BootManifest, BootMount, BootUnit, MountAccess, RestartPolicy,
     SupervisionStrategy,
 };
+pub use catalog::{
+    CatalogBootUnitEntry, CatalogFileserverEntry, CatalogFileserversDocument,
+    CatalogInstalledPackageEntry, CatalogReposDocument, CatalogRepositoryEntry, CatalogService,
+    CatalogServicesDocument, CatalogSummary, CatalogWorkstationStatus, CatalogWorkstreamEntry,
+    CatalogWorkstreamsDocument, MOUNT_PATH as CATALOG_MOUNT_PATH, ResolvedWorkstationTarget,
+};
 pub use connection::quota::{
     probe_and_persist_account_quotas, probe_and_persist_account_quotas_with_managed_auth,
 };
@@ -59,9 +66,11 @@ pub use control_fs::{
 };
 pub use fileserver_service::{FileserverLaunchGrant, FileserverManager, FileserverStatus};
 pub use host_mount::{
-    HostMountAccess, HostMountExport, HostMountExportAdapter, HostMountGrantRecord,
-    HostMountRequest, HostMountService, HostMountStatus, HostMountToolProjection,
-    PackageScriptProjection, SecretReadOverrideRequest, UnavailableHostMountExportAdapter,
+    CatalogWorkstationRepoHint, HostMountAccess, HostMountExport, HostMountExportAdapter,
+    HostMountGrantRecord, HostMountRequest, HostMountService, HostMountStatus,
+    HostMountToolProjection, PackageScriptProjection, SecretReadOverrideRequest,
+    UnavailableHostMountExportAdapter, WORKSTATION_GRANT_ID, WORKSTATION_GRANT_LABEL,
+    WORKSTATION_GRANT_PROVENANCE, WORKSTATION_MOUNT_PATH,
 };
 pub use local_entry::LocalEntryService;
 pub use package::{

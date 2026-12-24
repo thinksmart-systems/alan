@@ -53,6 +53,9 @@ pub struct ServiceManagerConfig {
     pub boot_manifest: Option<BootManifest>,
     /// Start the Service-Manager-owned Remote Access Service (`/srv/remote-access`) during boot.
     pub remote_access_enabled: bool,
+    /// Optional opaque read-only Workstation Read Root export projected exclusively onto
+    /// `Personal` Root (`/mnt/workstation`) on canonical Workstation Host boots.
+    pub workstation_read_root: Option<Arc<dyn crate::HostMountExport>>,
 }
 
 pub trait LlmClientFactory: std::fmt::Debug + Send + Sync {
@@ -139,6 +142,7 @@ impl ServiceManagerConfig {
             workspace_isolation_port: None,
             boot_manifest: None,
             remote_access_enabled: false,
+            workstation_read_root: None,
         }
     }
 
@@ -208,6 +212,12 @@ impl ServiceManagerConfig {
     /// Enable or disable the Remote Access Service (`/srv/remote-access`) during boot.
     pub fn with_remote_access(mut self, enabled: bool) -> Self {
         self.remote_access_enabled = enabled;
+        self
+    }
+
+    /// Supply an opaque read-only Workstation Read Root export to project onto `Personal` Root.
+    pub fn with_workstation_read_root(mut self, export: Arc<dyn crate::HostMountExport>) -> Self {
+        self.workstation_read_root = Some(export);
         self
     }
 }

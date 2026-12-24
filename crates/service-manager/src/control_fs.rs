@@ -324,6 +324,14 @@ impl ManagerState {
     fn unit_names(&self) -> Vec<String> {
         self.units.keys().cloned().collect()
     }
+
+    /// Return ordered status snapshots for all configured Boot Units.
+    pub fn unit_snapshots(&self) -> Vec<UnitSnapshot> {
+        self.units
+            .keys()
+            .filter_map(|name| self.unit(name))
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

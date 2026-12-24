@@ -180,6 +180,14 @@ impl HostStorePaths {
             .unwrap_or(&self.credentials)
             .join("remote")
     }
+
+    /// Host-owned Workstation Read Root configuration file (`Host Store/workstation.toml`).
+    pub fn workstation_config(&self) -> PathBuf {
+        self.credentials
+            .parent()
+            .unwrap_or(&self.credentials)
+            .join("workstation.toml")
+    }
 }
 
 fn validate_absolute_path(label: &str, path: &Path) -> Result<()> {
@@ -222,6 +230,10 @@ mod tests {
         assert_eq!(system.root, data.join("Alan/System Store"));
         assert_eq!(host.credentials, data.join("Alan/Host Store/credentials"));
         assert_eq!(host.managed_auth, data.join("Alan/Host Store/auth.json"));
+        assert_eq!(
+            host.workstation_config(),
+            data.join("Alan/Host Store/workstation.toml")
+        );
     }
 
     #[test]

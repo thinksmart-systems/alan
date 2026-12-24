@@ -16,6 +16,7 @@ use crate::agent_machine::NormalizedToolCall;
 pub(crate) use runtime_inputs::MountRequestRuntime;
 
 const RESERVED_MOUNT_NAMESPACE_ROOTS: &[&str] = &[
+    "catalog",
     "connections",
     "host-mount",
     "llm",

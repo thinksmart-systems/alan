@@ -73,6 +73,8 @@ pub(crate) struct AgentRuntimeService {
     pub(crate) service_activation: std::sync::OnceLock<ServiceActivationDeps>,
     pub(crate) workspace_isolation_port:
         std::sync::OnceLock<Arc<dyn alan_agent_engine::WorkspaceIsolationPort>>,
+    pub(crate) workstation_read_root: std::sync::OnceLock<Arc<dyn crate::HostMountExport>>,
+    pub(crate) catalog: std::sync::OnceLock<Arc<crate::CatalogService>>,
 }
 
 struct PendingRootLaunch {
@@ -122,6 +124,8 @@ impl AgentRuntimeService {
             history_bound: tokio::sync::OnceCell::new(),
             service_activation: std::sync::OnceLock::new(),
             workspace_isolation_port: std::sync::OnceLock::new(),
+            workstation_read_root: std::sync::OnceLock::new(),
+            catalog: std::sync::OnceLock::new(),
         })
     }
 
@@ -130,6 +134,13 @@ impl AgentRuntimeService {
         pid: Pid,
     ) -> Option<alan_agent_engine::TrustPosture> {
         self.tool_runner.process_trust_posture(pid.as_u64())
+    }
+
+    pub(crate) fn active_root_pid(&self) -> Option<u64> {
+        *self
+            .active_root_pid
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     pub(crate) fn process_runner(self: &Arc<Self>) -> Arc<SystemProcessRunner> {
@@ -310,6 +321,14 @@ impl AgentRuntimeService {
         for (path, access) in invocation.namespace.describe() {
             let ro = access == Access::ReadOnly;
             let mem = path == "/mnt/mem" && request.spawn.has_handle(SpawnHandle::Memory);
+            let catalog_ro = ro
+                && path == crate::catalog::MOUNT_PATH
+                && self.catalog.get().is_some_and(|catalog| {
+                    matches!(
+                        invocation.namespace.union_at(&path).as_slice(),
+                        [one] if catalog.owns_mount(one)
+                    )
+                });
             if (path != "/mnt" && !path.starts_with("/mnt/"))
                 || matches!(
                     path.as_str(),
@@ -320,6 +339,7 @@ impl AgentRuntimeService {
                         | "/mnt/llm/system2"
                 )
                 || (ro && (path == "/mnt/route" || mem))
+                || catalog_ro
             {
                 continue;
             }
@@ -369,6 +389,7 @@ impl AgentRuntimeService {
             .request
             .as_ref()
             .and(invocation.parent)
+            .or(launch.parent_for_host_mounts)
             .map(|p| p.as_u64());
         let metrics = self.metrics.start(
             pid.as_u64(),
@@ -435,6 +456,21 @@ impl AgentRuntimeService {
         } else {
             self.host_mount
                 .register_process(pid, launch.namespace.clone());
+            if launch.is_primary_root
+                && let Some(export) = self.workstation_read_root.get()
+            {
+                self.host_mount
+                    .project_workstation_read_root(pid, Arc::clone(export))?;
+            }
+        }
+        if launch.request.is_none()
+            && let Some(catalog) = self.catalog.get()
+        {
+            launch.namespace.replace_mount(
+                crate::catalog::MOUNT_PATH,
+                catalog.mount_transport(),
+                Access::ReadOnly,
+            );
         }
         self.host_mount.set_process_package_scripts(
             pid,

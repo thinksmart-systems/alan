@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone)]
 pub(super) struct Row {
     pub pid: u64,
+    pub parent_pid: Option<u64>,
     pub name: Option<String>,
     pub active: bool,
     pub state: UiActivityState,
@@ -21,9 +22,10 @@ pub(super) struct Row {
 }
 
 impl Row {
-    pub fn new(pid: u64, name: Option<String>) -> Self {
+    pub fn new(pid: u64, parent_pid: Option<u64>, name: Option<String>) -> Self {
         Self {
             pid,
+            parent_pid,
             name,
             active: true,
             state: UiActivityState::Idle,

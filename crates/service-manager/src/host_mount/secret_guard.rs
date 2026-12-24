@@ -200,6 +200,19 @@ pub(super) fn is_structural_layer1_namespace_components(components: &[&str]) -> 
         return true;
     }
 
+    is_unambiguous_layer1_lower_refs(&lower_refs)
+}
+
+/// Match unambiguous Layer 1 credential directories/files and Alan stores anywhere in a relative
+/// path (safe on both default `$HOME` and narrowed Workstation Read Roots without falsely
+/// rejecting a legitimate `~/Developer/library` repository).
+pub(crate) fn is_unambiguous_layer1_relative_components(components: &[&str]) -> bool {
+    let lowered: Vec<String> = components.iter().map(|c| c.to_ascii_lowercase()).collect();
+    let lower_refs: Vec<&str> = lowered.iter().map(String::as_str).collect();
+    is_unambiguous_layer1_lower_refs(&lower_refs)
+}
+
+fn is_unambiguous_layer1_lower_refs(lower_refs: &[&str]) -> bool {
     // Unambiguous credential directories/files and Alan stores anywhere in the
     // requested path (do not reject project-local `.docker` directories under a
     // repository mount; home-root `~/.docker` is blocked above and by Host export).

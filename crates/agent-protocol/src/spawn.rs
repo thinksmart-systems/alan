@@ -361,7 +361,8 @@ fn optional_service_path(path: &str) -> bool {
     } else {
         if matches!(
             name,
-            "connections"
+            "catalog"
+                | "connections"
                 | "host-mount"
                 | "llm"
                 | "mem"

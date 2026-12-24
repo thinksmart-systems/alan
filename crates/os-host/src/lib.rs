@@ -18,6 +18,7 @@ pub mod remote_iroh;
 pub mod reset;
 mod secret_store;
 
+pub use alan_service_manager::{CATALOG_MOUNT_PATH, WORKSTATION_GRANT_ID, WORKSTATION_MOUNT_PATH};
 pub use boot::HostBootConfig;
 pub use cow_workspaces::{
     CloneFallbackPolicy, ConflictReason, CowArenaWorkspaceAdapter, CowBranchWorkspaceAdapter,
@@ -36,6 +37,7 @@ pub use embed::{
 pub use host_mounts::saved_grants::{
     SavedGitPushRule, SavedProjectGrantRecord, SavedProjectGrantStore,
 };
+pub use host_mounts::workstation::{WorkstationConfig, WorkstationReadRootConfig};
 pub use legacy_connections::{
     ConnectionMigrationReport, LegacyConnectionPaths, migrate_legacy_connections,
 };

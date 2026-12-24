@@ -66,6 +66,13 @@ pub(crate) fn native_export(
     native_export_checked(namespace_path, host_path, access, None)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExportRole {
+    Standard,
+    StagedWorkspace,
+    WorkstationReadRoot { is_default_home: bool },
+}
+
 pub(super) fn native_export_checked(
     namespace_path: &str,
     host_path: &Path,
@@ -78,7 +85,7 @@ pub(super) fn native_export_checked(
         access,
         validated,
         &SandboxSpec::default_sensitive_read_denylist(),
-        false,
+        ExportRole::Standard,
     )
 }
 
@@ -105,7 +112,34 @@ pub(crate) fn native_export_workspace(
             !path_matches_layer1_deny_entry(&canonical, &deny_canon, wildcard)
         })
         .collect();
-    native_export_with_denylist(namespace_path, host_path, access, None, &denylist, true)
+    native_export_with_denylist(
+        namespace_path,
+        host_path,
+        access,
+        None,
+        &denylist,
+        ExportRole::StagedWorkspace,
+    )
+}
+
+/// Export the read-only Workstation Read Root (`/mnt/workstation`) under the full Two-Layer
+/// Secret Guard plus any configured extra Layer 1 denylist entries.
+pub(super) fn native_export_workstation(
+    namespace_path: &str,
+    host_path: &Path,
+    denylist: &[PathBuf],
+    is_default_home_root: bool,
+) -> Result<Arc<dyn HostMountExport>> {
+    native_export_with_denylist(
+        namespace_path,
+        host_path,
+        HostMountAccess::ReadOnly,
+        None,
+        denylist,
+        ExportRole::WorkstationReadRoot {
+            is_default_home: is_default_home_root,
+        },
+    )
 }
 
 pub(super) fn native_export_with_denylist(
@@ -114,8 +148,13 @@ pub(super) fn native_export_with_denylist(
     access: HostMountAccess,
     validated: Option<&std::fs::File>,
     denylist: &[PathBuf],
-    staged_workspace: bool,
+    role: ExportRole,
 ) -> Result<Arc<dyn HostMountExport>> {
+    let staged_workspace = matches!(role, ExportRole::StagedWorkspace);
+    let (workstation_read_root, workstation_is_default_home) = match role {
+        ExportRole::WorkstationReadRoot { is_default_home } => (true, is_default_home),
+        ExportRole::Standard | ExportRole::StagedWorkspace => (false, false),
+    };
     if !staged_workspace {
         ensure_host_path_not_layer1_excluded(host_path, denylist)?;
     }
@@ -141,11 +180,19 @@ pub(super) fn native_export_with_denylist(
             "saved grant directory changed before activation"
         );
     }
+    let extra_read_denylist = if workstation_read_root {
+        denylist.to_vec()
+    } else {
+        Vec::new()
+    };
     Ok(Arc::new(NativeHostMountExport {
         tree,
         host_path,
         maximum_access: access,
         staged_workspace,
+        workstation_read_root,
+        workstation_is_default_home,
+        extra_read_denylist,
     }))
 }
 
@@ -339,7 +386,7 @@ mod tests {
                         HostMountAccess::ReadOnly,
                         None,
                         &denylist,
-                        false,
+                        ExportRole::Standard,
                     )
                     .is_err(),
                     "{} export must be rejected fail-closed as Layer 1 even under /mnt/library",
@@ -356,7 +403,9 @@ mod tests {
                 HostMountAccess::ReadOnly,
                 None,
                 &denylist,
-                false,
+                ExportRole::WorkstationReadRoot {
+                    is_default_home: true,
+                },
             )
             .is_ok()
         );
@@ -367,7 +416,7 @@ mod tests {
                 HostMountAccess::ReadWrite,
                 None,
                 &denylist,
-                false,
+                ExportRole::Standard,
             )
             .is_ok()
         );
@@ -396,7 +445,9 @@ mod tests {
             HostMountAccess::ReadOnly,
             None,
             &denylist,
-            false,
+            ExportRole::WorkstationReadRoot {
+                is_default_home: true,
+            },
         )
         .unwrap();
         let direct_tree = workstation_export.file_tree();

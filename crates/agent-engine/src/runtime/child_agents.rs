@@ -506,6 +506,14 @@ fn build_child_namespace_plan(
     // The parent's route control plane is not delegated by a service
     // request. Keep the child view read-only regardless of projection order.
     retain_exact_mount_read_only(parent_mounts, &mut selected, "/mnt/route")?;
+    // Preserve `/mnt/catalog` read-only when present on the parent so Sandboxed
+    // Workstreams can discover logical Workstation targets without raw Host paths.
+    if parent_mounts
+        .iter()
+        .any(|mount| mount.path == "/mnt/catalog")
+    {
+        retain_exact_mount_read_only(parent_mounts, &mut selected, "/mnt/catalog")?;
+    }
     // Preserve bound runtime role mounts (`/mnt/llm/{default,system1,system2}`)
     // from the parent namespace so `/proc/clone` does not omit non-restrictive
     // descendants under `/mnt/llm` and `RoleMounts::narrow` retains them.

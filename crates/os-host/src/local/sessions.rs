@@ -272,3 +272,10 @@ pub(super) async fn handle_close_session(
 ) -> Result<()> {
     service_manager.close_session(Pid::new(pid)).await
 }
+
+impl super::AlanOsHost {
+    /// Return the read-only `/mnt/catalog` discovery service owned by this Host instance.
+    pub fn catalog_service(&self) -> Arc<alan_service_manager::CatalogService> {
+        self.service_manager.catalog()
+    }
+}
