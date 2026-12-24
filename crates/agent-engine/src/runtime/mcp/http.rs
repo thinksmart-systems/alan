@@ -204,6 +204,22 @@ impl McpTransport for StreamableHttpMcpTransport {
             })?;
         let status = response.status();
         if !status.is_success() {
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                let retry_after_secs = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(alan_llm::parse_retry_after_secs);
+                return Err(anyhow::Error::new(alan_llm::ProviderFailure {
+                    kind: alan_llm::ProviderFailureKind::RateLimited,
+                    http_status: Some(status.as_u16()),
+                    retry_after_secs,
+                    context_length_exceeded: false,
+                })
+                .context(format!(
+                    "MCP HTTP server returned status {status} on `{method}`"
+                )));
+            }
             bail!("MCP HTTP server returned status {status} on `{method}`");
         }
         self.check_session(response.headers(), method == "initialize")
@@ -277,5 +293,37 @@ mod tests {
         assert_eq!(transport.session_id.lock().await.as_deref(), Some("a"));
         config.headers.insert("Mcp-Session-Id".into(), "a".into());
         assert!(StreamableHttpMcpTransport::new("fixture", config).is_err());
+    }
+
+    #[tokio::test]
+    async fn http_429_preserves_retry_after_header_for_rate_limit_backoff() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let reply = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        });
+
+        let config = McpHttpTransportConfig {
+            url: format!("http://{addr}/mcp"),
+            headers: Default::default(),
+        };
+        let transport = StreamableHttpMcpTransport::new("fixture", config).unwrap();
+        let err = transport
+            .request("tools/call", None, Duration::from_secs(5))
+            .await
+            .expect_err("429 should fail");
+        server.await.unwrap();
+
+        let (dur, reason) =
+            crate::retry::rate_limit_backoff(&err).expect("429 must classify as rate limit");
+        assert_eq!(dur, Duration::from_secs(120));
+        assert_eq!(reason, "provider_rate_limit");
     }
 }
