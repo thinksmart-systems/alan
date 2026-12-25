@@ -91,7 +91,7 @@ module taint_and_takeover {
     takeoverReleasesTotal' = takeoverReleasesTotal,
     hostSignedReleasesTotal' = hostSignedReleasesTotal,
     agentReadDuringTakeover' =
-      agentReadDuringTakeover or (source == "BrowserRead" and takeoverActive),
+      (agentReadDuringTakeover or (source == "BrowserRead" and takeoverActive)),
     pendingApprovalKind' = pendingApprovalKind,
     hostSignedConfirm' = hostSignedConfirm,
     approvedActionKind' = approvedActionKind,
@@ -114,7 +114,7 @@ module taint_and_takeover {
     hostSignedRelease' = hostSignedRelease,
     takeoverReleasesTotal' = takeoverReleasesTotal,
     hostSignedReleasesTotal' = hostSignedReleasesTotal,
-    agentReadDuringTakeover' = agentReadDuringTakeover or takeoverActive,
+    agentReadDuringTakeover' = (agentReadDuringTakeover or takeoverActive),
     pendingApprovalKind' = pendingApprovalKind,
     hostSignedConfirm' = hostSignedConfirm,
     approvedActionKind' = approvedActionKind,
@@ -354,8 +354,8 @@ module taint_and_takeover {
       }
     },
     unapprovedTaintedAction' =
-      unapprovedTaintedAction
-        or (contextTainted and not(hostSignedConfirm and approvedActionKind == kind)),
+      (unapprovedTaintedAction
+        or (contextTainted and not(hostSignedConfirm and approvedActionKind == kind))),
     termMounted' = termMounted,
     termHandles' = termHandles,
     termRevokedReason' = termRevokedReason,
