@@ -88,6 +88,8 @@ enum LocalRequest {
     IssueRemotePairToken {
         ttl_secs: u64,
         host_label: Option<String>,
+        #[serde(default)]
+        role: crate::remote_iroh::PeerRole,
     },
     RevokeRemotePeer {
         selector: String,
@@ -490,6 +492,7 @@ impl AlanOsHost {
                             LocalRequest::IssueRemotePairToken {
                                 ttl_secs,
                                 host_label,
+                                role,
                             } => {
                                 let current = remote_server.lock().await.clone();
                                 let response = remote::handle_issue_pair_token(
@@ -497,6 +500,7 @@ impl AlanOsHost {
                                     boot_id,
                                     ttl_secs,
                                     host_label,
+                                    role,
                                 );
                                 write_local_response(&mut write, response).await
                             }

@@ -8,6 +8,8 @@
   //   - APNS_TEAM_ID
   //   - APNS_KEY_ID
   //   - APNS_PRIVATE_KEY_P8
+  //   - WAKE_BRIDGE_HMAC_SECRET
+  //   - WAKE_BRIDGE_REGISTER_SECRET
   "observability": {
     "enabled": false
   },

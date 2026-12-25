@@ -13,10 +13,23 @@ export interface RateLimitResult {
   retryAfterSecs: number;
 }
 
-const MAX_TRACKED_BUCKETS = 4096;
+export const MAX_TRACKED_BUCKETS = 4096;
 
 export class EphemeralRateLimiter {
   private readonly buckets = new Map<string, Bucket>();
+  private readonly maxTrackedBuckets: number;
+  private nextPruneAtMs = Number.POSITIVE_INFINITY;
+
+  constructor(maxTrackedBuckets: number = MAX_TRACKED_BUCKETS) {
+    if (!Number.isInteger(maxTrackedBuckets) || maxTrackedBuckets < 1) {
+      throw new Error("maxTrackedBuckets must be a positive integer");
+    }
+    this.maxTrackedBuckets = maxTrackedBuckets;
+  }
+
+  get size(): number {
+    return this.buckets.size;
+  }
 
   async check(
     wakeSecret: string,
@@ -26,13 +39,28 @@ export class EphemeralRateLimiter {
   ): Promise<RateLimitResult> {
     const key = await sha256Hex(wakeSecret);
 
-    if (this.buckets.size >= MAX_TRACKED_BUCKETS) {
-      this.pruneExpired(nowMs);
-    }
-
     const existing = this.buckets.get(key);
     if (!existing || nowMs >= existing.resetAtMs) {
-      this.buckets.set(key, { count: 1, resetAtMs: nowMs + windowMs });
+      if (existing) {
+        this.buckets.delete(key);
+      }
+      if (this.buckets.size >= this.maxTrackedBuckets) {
+        if (nowMs >= this.nextPruneAtMs) {
+          this.pruneExpired(nowMs);
+        }
+        while (this.buckets.size >= this.maxTrackedBuckets) {
+          const oldestKey = this.buckets.keys().next().value;
+          if (oldestKey === undefined) {
+            break;
+          }
+          this.buckets.delete(oldestKey);
+        }
+      }
+      const resetAtMs = nowMs + windowMs;
+      if (resetAtMs < this.nextPruneAtMs) {
+        this.nextPruneAtMs = resetAtMs;
+      }
+      this.buckets.set(key, { count: 1, resetAtMs });
       return { allowed: true, retryAfterSecs: 0 };
     }
 
@@ -49,11 +77,15 @@ export class EphemeralRateLimiter {
   }
 
   private pruneExpired(nowMs: number): void {
+    let earliest = Number.POSITIVE_INFINITY;
     for (const [key, bucket] of this.buckets.entries()) {
       if (nowMs >= bucket.resetAtMs) {
         this.buckets.delete(key);
+      } else if (bucket.resetAtMs < earliest) {
+        earliest = bucket.resetAtMs;
       }
     }
+    this.nextPruneAtMs = earliest;
   }
 }
 

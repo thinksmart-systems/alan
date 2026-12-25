@@ -527,76 +527,96 @@ fn present_ios_qr_scanner() -> Result<Option<String>> {
 fn open_ios_url(url: &str) -> Result<()> {
     use block2::RcBlock;
     use objc2::msg_send;
+    use objc2::rc::autoreleasepool;
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2_foundation::NSString;
 
     let trimmed = url.trim();
     ensure!(!trimmed.is_empty(), "cannot open empty URL");
 
-    let ns_url_cls = AnyClass::get(c"NSURL").context("NSURL class unavailable")?;
-    let initial_str = NSString::from_str(trimmed);
-    // SAFETY: `NSURL URLWithString:` is a standard Foundation class method returning nil for invalid URLs.
-    let validated: *mut AnyObject = unsafe { msg_send![ns_url_cls, URLWithString: &*initial_str] };
-    ensure!(!validated.is_null(), "invalid URL `{trimmed}`");
+    autoreleasepool(|_| {
+        let ns_url_cls = AnyClass::get(c"NSURL").context("NSURL class unavailable")?;
+        let initial_str = NSString::from_str(trimmed);
+        // SAFETY: `NSURL URLWithString:` is a standard Foundation class method returning nil for invalid URLs.
+        let validated: *mut AnyObject =
+            unsafe { msg_send![ns_url_cls, URLWithString: &*initial_str] };
+        ensure!(!validated.is_null(), "invalid URL `{trimmed}`");
 
-    let op_queue_cls =
-        AnyClass::get(c"NSOperationQueue").context("NSOperationQueue class unavailable")?;
-    let owned_url = trimmed.to_string();
-    let block = RcBlock::new(move || {
-        let Some(url_cls) = AnyClass::get(c"NSURL") else {
-            return;
-        };
-        let Some(dict_cls) = AnyClass::get(c"NSDictionary") else {
-            return;
-        };
-        let Some(app_cls) = AnyClass::get(c"UIApplication") else {
-            return;
-        };
-        let ns_str = NSString::from_str(&owned_url);
-        // SAFETY: Runs on NSOperationQueue.mainQueue; UIApplication.sharedApplication
-        // openURL:options:completionHandler: accepts a valid NSURL, empty NSDictionary,
-        // and nullable completion handler pointer.
+        let op_queue_cls =
+            AnyClass::get(c"NSOperationQueue").context("NSOperationQueue class unavailable")?;
+        let owned_url = trimmed.to_string();
+        let block = RcBlock::new(move || {
+            let Some(url_cls) = AnyClass::get(c"NSURL") else {
+                return;
+            };
+            let Some(dict_cls) = AnyClass::get(c"NSDictionary") else {
+                return;
+            };
+            let Some(app_cls) = AnyClass::get(c"UIApplication") else {
+                return;
+            };
+            let ns_str = NSString::from_str(&owned_url);
+            // SAFETY: Runs on NSOperationQueue.mainQueue; UIApplication.sharedApplication
+            // openURL:options:completionHandler: accepts a valid NSURL, empty NSDictionary,
+            // and nullable completion handler pointer.
+            unsafe {
+                let ns_url: *mut AnyObject = msg_send![url_cls, URLWithString: &*ns_str];
+                let options: *mut AnyObject = msg_send![dict_cls, dictionary];
+                let shared: *mut AnyObject = msg_send![app_cls, sharedApplication];
+                if !ns_url.is_null() && !options.is_null() && !shared.is_null() {
+                    let null_handler: *const AnyObject = std::ptr::null();
+                    let _: () = msg_send![
+                        shared,
+                        openURL: ns_url,
+                        options: options,
+                        completionHandler: null_handler
+                    ];
+                }
+            }
+        });
+        // SAFETY: `NSOperationQueue.mainQueue` and `addOperationWithBlock:` are thread-safe Foundation APIs.
         unsafe {
-            let ns_url: *mut AnyObject = msg_send![url_cls, URLWithString: &*ns_str];
-            let options: *mut AnyObject = msg_send![dict_cls, dictionary];
-            let shared: *mut AnyObject = msg_send![app_cls, sharedApplication];
-            if !ns_url.is_null() && !options.is_null() && !shared.is_null() {
-                let null_handler: *const AnyObject = std::ptr::null();
-                let _: () = msg_send![
-                    shared,
-                    openURL: ns_url,
-                    options: options,
-                    completionHandler: null_handler
-                ];
+            let main_queue: *mut AnyObject = msg_send![op_queue_cls, mainQueue];
+            if !main_queue.is_null() {
+                let _: () = msg_send![main_queue, addOperationWithBlock: &*block];
             }
         }
-    });
-    // SAFETY: `NSOperationQueue.mainQueue` and `addOperationWithBlock:` are thread-safe Foundation APIs.
-    unsafe {
-        let main_queue: *mut AnyObject = msg_send![op_queue_cls, mainQueue];
-        if !main_queue.is_null() {
-            let _: () = msg_send![main_queue, addOperationWithBlock: &*block];
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(target_os = "ios")]
 fn request_ios_remote_notification_registration() {
+    use block2::RcBlock;
     use objc2::msg_send;
+    use objc2::rc::autoreleasepool;
     use objc2::runtime::{AnyClass, AnyObject};
 
-    let Some(app_cls) = AnyClass::get(c"UIApplication") else {
-        return;
-    };
-    // SAFETY: `UIApplication.sharedApplication` and `registerForRemoteNotifications`
-    // are standard UIKit APIs on iOS; null checks guard against early launch states.
-    unsafe {
-        let shared: *mut AnyObject = msg_send![app_cls, sharedApplication];
-        if !shared.is_null() {
-            let _: () = msg_send![shared, registerForRemoteNotifications];
+    autoreleasepool(|_| {
+        let Some(op_queue_cls) = AnyClass::get(c"NSOperationQueue") else {
+            return;
+        };
+        let block = RcBlock::new(|| {
+            let Some(app_cls) = AnyClass::get(c"UIApplication") else {
+                return;
+            };
+            // SAFETY: Dispatched onto NSOperationQueue.mainQueue; `UIApplication.sharedApplication`
+            // and `registerForRemoteNotifications` are UIKit main-thread APIs.
+            unsafe {
+                let shared: *mut AnyObject = msg_send![app_cls, sharedApplication];
+                if !shared.is_null() {
+                    let _: () = msg_send![shared, registerForRemoteNotifications];
+                }
+            }
+        });
+        // SAFETY: `NSOperationQueue.mainQueue` and `addOperationWithBlock:` are thread-safe Foundation APIs.
+        unsafe {
+            let main_queue: *mut AnyObject = msg_send![op_queue_cls, mainQueue];
+            if !main_queue.is_null() {
+                let _: () = msg_send![main_queue, addOperationWithBlock: &*block];
+            }
         }
-    }
+    });
 }
 
 #[cfg(target_os = "ios")]
@@ -607,6 +627,7 @@ unsafe extern "C" {}
 fn evaluate_ios_local_authentication(reason: &str, request_id: &str) -> Result<BiometricDecision> {
     use block2::RcBlock;
     use objc2::msg_send;
+    use objc2::rc::autoreleasepool;
     use objc2::runtime::{AnyClass, AnyObject, Bool};
     use objc2_foundation::{NSError, NSString};
 
@@ -616,91 +637,97 @@ fn evaluate_ios_local_authentication(reason: &str, request_id: &str) -> Result<B
     const LA_ERROR_SYSTEM_CANCEL: isize = -4;
     const LA_ERROR_APP_CANCEL: isize = -9;
 
-    let Some(cls) = AnyClass::get(c"LAContext") else {
-        return Ok(BiometricDecision::Unavailable(
-            "LocalAuthentication LAContext class unavailable".to_string(),
-        ));
-    };
-
-    // SAFETY: `LAContext` is a standard Apple LocalAuthentication Objective-C class
-    // supporting `new`, `canEvaluatePolicy:error:`, and `evaluatePolicy:localizedReason:reply:`.
-    let context: *mut AnyObject = unsafe { msg_send![cls, new] };
-    if context.is_null() {
-        return Ok(BiometricDecision::Unavailable(
-            "failed to allocate LAContext".to_string(),
-        ));
-    }
-
-    let mut error_ptr: *mut NSError = std::ptr::null_mut();
-    // SAFETY: `context` is a valid non-null `LAContext` instance; `error_ptr` is a valid out-pointer.
-    let can_biometrics: Bool = unsafe {
-        msg_send![context, canEvaluatePolicy: LA_POLICY_BIOMETRICS, error: &mut error_ptr]
-    };
-    let policy = if can_biometrics.as_bool() {
-        LA_POLICY_BIOMETRICS
-    } else {
-        error_ptr = std::ptr::null_mut();
-        // SAFETY: `context` is a valid non-null `LAContext` instance; `error_ptr` is a valid out-pointer.
-        let can_owner: Bool = unsafe {
-            msg_send![context, canEvaluatePolicy: LA_POLICY_DEVICE_OWNER, error: &mut error_ptr]
-        };
-        if !can_owner.as_bool() {
-            // SAFETY: `context` was allocated with `new` and must be released before returning.
-            unsafe {
-                let _: () = msg_send![context, release];
-            }
+    autoreleasepool(|_| {
+        let Some(cls) = AnyClass::get(c"LAContext") else {
             return Ok(BiometricDecision::Unavailable(
-                "biometrics and device passcode authentication are unavailable".to_string(),
+                "LocalAuthentication LAContext class unavailable".to_string(),
+            ));
+        };
+
+        // SAFETY: `LAContext` is a standard Apple LocalAuthentication Objective-C class
+        // supporting `new`, `canEvaluatePolicy:error:`, and `evaluatePolicy:localizedReason:reply:`.
+        let context: *mut AnyObject = unsafe { msg_send![cls, new] };
+        if context.is_null() {
+            return Ok(BiometricDecision::Unavailable(
+                "failed to allocate LAContext".to_string(),
             ));
         }
-        LA_POLICY_DEVICE_OWNER
-    };
 
-    let (tx, rx) = std::sync::mpsc::sync_channel::<BiometricDecision>(1);
-    let req_id = request_id.to_string();
-    let reply_block = RcBlock::new(move |success: Bool, err: *mut NSError| {
-        let decision = if success.as_bool() {
-            BiometricDecision::Confirmed {
-                attestation_id: format!("la-confirmed-{req_id}"),
-            }
-        } else if !err.is_null() {
-            // SAFETY: `err` is a valid non-null `NSError` pointer passed by LocalAuthentication.
-            let code: isize = unsafe { msg_send![err, code] };
-            if matches!(
-                code,
-                LA_ERROR_USER_CANCEL | LA_ERROR_SYSTEM_CANCEL | LA_ERROR_APP_CANCEL
-            ) {
-                BiometricDecision::Cancelled
-            } else {
-                BiometricDecision::Unavailable(format!("LocalAuthentication failed (code {code})"))
-            }
-        } else {
-            BiometricDecision::Cancelled
+        let mut error_ptr: *mut NSError = std::ptr::null_mut();
+        // SAFETY: `context` is a valid non-null `LAContext` instance; `error_ptr` is a valid out-pointer.
+        let can_biometrics: Bool = unsafe {
+            msg_send![context, canEvaluatePolicy: LA_POLICY_BIOMETRICS, error: &mut error_ptr]
         };
-        let _ = tx.send(decision);
-    });
+        let policy = if can_biometrics.as_bool() {
+            LA_POLICY_BIOMETRICS
+        } else {
+            error_ptr = std::ptr::null_mut();
+            // SAFETY: `context` is a valid non-null `LAContext` instance; `error_ptr` is a valid out-pointer.
+            let can_owner: Bool = unsafe {
+                msg_send![context, canEvaluatePolicy: LA_POLICY_DEVICE_OWNER, error: &mut error_ptr]
+            };
+            if !can_owner.as_bool() {
+                // SAFETY: `context` was allocated with `new` and must be released before returning.
+                unsafe {
+                    let _: () = msg_send![context, release];
+                }
+                return Ok(BiometricDecision::Unavailable(
+                    "biometrics and device passcode authentication are unavailable".to_string(),
+                ));
+            }
+            LA_POLICY_DEVICE_OWNER
+        };
 
-    let ns_reason = NSString::from_str(reason);
-    // SAFETY: `context`, `ns_reason`, and `reply_block` are valid Objective-C objects/blocks
-    // for the duration of `evaluatePolicy:localizedReason:reply:`.
-    unsafe {
-        let _: () = msg_send![
-            context,
-            evaluatePolicy: policy,
-            localizedReason: &*ns_reason,
-            reply: &*reply_block
-        ];
-    }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<BiometricDecision>(1);
+        let req_id = request_id.to_string();
+        let reply_block = RcBlock::new(move |success: Bool, err: *mut NSError| {
+            autoreleasepool(|_| {
+                let decision = if success.as_bool() {
+                    BiometricDecision::Confirmed {
+                        attestation_id: format!("la-confirmed-{req_id}"),
+                    }
+                } else if !err.is_null() {
+                    // SAFETY: `err` is a valid non-null `NSError` pointer passed by LocalAuthentication.
+                    let code: isize = unsafe { msg_send![err, code] };
+                    if matches!(
+                        code,
+                        LA_ERROR_USER_CANCEL | LA_ERROR_SYSTEM_CANCEL | LA_ERROR_APP_CANCEL
+                    ) {
+                        BiometricDecision::Cancelled
+                    } else {
+                        BiometricDecision::Unavailable(format!(
+                            "LocalAuthentication failed (code {code})"
+                        ))
+                    }
+                } else {
+                    BiometricDecision::Cancelled
+                };
+                let _ = tx.send(decision);
+            });
+        });
 
-    let decision = rx
-        .recv_timeout(std::time::Duration::from_secs(60))
-        .unwrap_or(BiometricDecision::Cancelled);
+        let ns_reason = NSString::from_str(reason);
+        // SAFETY: `context`, `ns_reason`, and `reply_block` are valid Objective-C objects/blocks
+        // for the duration of `evaluatePolicy:localizedReason:reply:`.
+        unsafe {
+            let _: () = msg_send![
+                context,
+                evaluatePolicy: policy,
+                localizedReason: &*ns_reason,
+                reply: &*reply_block
+            ];
+        }
 
-    // SAFETY: `context` was allocated with `new` and is released after evaluation completes.
-    unsafe {
-        let _: () = msg_send![context, release];
-    }
-    Ok(decision)
+        let decision = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap_or(BiometricDecision::Cancelled);
+
+        // SAFETY: `context` was allocated with `new` and is released after evaluation completes.
+        unsafe {
+            let _: () = msg_send![context, release];
+        }
+        Ok(decision)
+    })
 }
 
 /// Host/headless platform implementation used for macOS preview runs and automated tests.

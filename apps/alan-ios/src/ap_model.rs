@@ -21,6 +21,9 @@ const MAX_DIFF_PREVIEW_BYTES: usize = 8 * 1024;
 const MAX_STREAM_CHUNK_BYTES: u64 = 32 * 1024;
 const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Per-agent memory cap (256 KiB) for retained editorial tape entries.
+pub const MAX_TAPE_BYTES_PER_AGENT: usize = 256 * 1024;
+
 /// High-level execution activity parsed from `{agent}/machine/status`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum WorkstreamActivity {
@@ -354,8 +357,8 @@ pub enum TapeEntry {
 }
 
 /// Append an incremental `io/output` text chunk to the Workstream's editorial [`TapeEntry`]
-/// stream, coalescing contiguous chunks into the trailing [`TapeEntry::Assistant`] entry so
-/// partial lines, indentation, and ordering are preserved across transport read boundaries.
+/// stream, coalescing contiguous chunks into the trailing [`TapeEntry::Assistant`] entry and
+/// enforcing [`MAX_TAPE_BYTES_PER_AGENT`] so long-running sessions stay bounded in memory.
 pub fn append_output_delta_to_tape(tape: &mut Vec<TapeEntry>, delta: &str) {
     if delta.is_empty() {
         return;
@@ -366,6 +369,109 @@ pub fn append_output_delta_to_tape(tape: &mut Vec<TapeEntry>, delta: &str) {
             text: delta.to_string(),
         }),
     }
+    enforce_tape_memory_cap(tape, MAX_TAPE_BYTES_PER_AGENT);
+}
+
+/// Compute the retained UTF-8 byte footprint of a single [`TapeEntry`].
+pub fn tape_entry_bytes(entry: &TapeEntry) -> usize {
+    match entry {
+        TapeEntry::User { text } | TapeEntry::Assistant { text } => text.len(),
+        TapeEntry::Steps { id, label, items } => {
+            id.len() + label.len() + items.iter().map(String::len).sum::<usize>()
+        }
+    }
+}
+
+/// Enforce a byte ceiling on a single agent's [`TapeEntry`] history by evicting
+/// oldest entries first and trimming a single oversized entry from the front on a
+/// valid UTF-8 character boundary.
+pub fn enforce_tape_memory_cap(tape: &mut Vec<TapeEntry>, max_bytes: usize) {
+    let mut total: usize = tape.iter().map(tape_entry_bytes).sum();
+    if total <= max_bytes {
+        return;
+    }
+    let mut drop_count = 0usize;
+    while total > max_bytes && drop_count + 1 < tape.len() {
+        total = total.saturating_sub(tape_entry_bytes(&tape[drop_count]));
+        drop_count += 1;
+    }
+    if drop_count > 0 {
+        tape.drain(..drop_count);
+    }
+    if total > max_bytes
+        && let Some(only) = tape.first_mut()
+    {
+        match only {
+            TapeEntry::Assistant { text } | TapeEntry::User { text } => {
+                trim_front_to_max_bytes(text, max_bytes);
+            }
+            TapeEntry::Steps { id, label, items } => {
+                let overhead = id.len() + label.len();
+                let mut items_bytes: usize = items.iter().map(String::len).sum();
+                let mut drop_items = 0usize;
+                while overhead + items_bytes > max_bytes && drop_items < items.len() {
+                    items_bytes = items_bytes.saturating_sub(items[drop_items].len());
+                    drop_items += 1;
+                }
+                if drop_items > 0 {
+                    items.drain(..drop_items);
+                }
+                if overhead + items_bytes > max_bytes
+                    && let Some(last) = items.last_mut()
+                {
+                    trim_front_to_max_bytes(last, max_bytes.saturating_sub(overhead));
+                }
+            }
+        }
+    }
+}
+
+fn trim_front_to_max_bytes(text: &mut String, max_bytes: usize) {
+    if text.len() <= max_bytes {
+        return;
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text.drain(..start);
+}
+
+/// Decode a chunk from `io/output` while leaving any trailing incomplete multi-byte
+/// UTF-8 sequence unconsumed so callers advance `offset` strictly past complete characters.
+pub(crate) fn decode_utf8_stream_chunk(bytes: &[u8]) -> (String, usize) {
+    let mut out = String::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        match std::str::from_utf8(&bytes[pos..]) {
+            Ok(valid) => {
+                out.push_str(valid);
+                pos = bytes.len();
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    if let Ok(prefix) = std::str::from_utf8(&bytes[pos..pos + valid_len]) {
+                        out.push_str(prefix);
+                    }
+                    pos += valid_len;
+                }
+                match err.error_len() {
+                    Some(invalid_len) => {
+                        out.push('\u{FFFD}');
+                        pos += invalid_len;
+                    }
+                    None => {
+                        // Incomplete multi-byte UTF-8 sequence at end of chunk:
+                        // keep unconsumed so the next read fetches the continuation bytes.
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    (out, pos)
 }
 
 /// Complete disposable read-only snapshot projected from the remote `aP` namespace.
@@ -716,8 +822,9 @@ impl MobileApClient {
             .await
         {
             Ok(bytes) => {
-                let next = offset.saturating_add(bytes.len() as u64);
-                (String::from_utf8_lossy(&bytes).into_owned(), next)
+                let (text, consumed) = decode_utf8_stream_chunk(&bytes);
+                let next = offset.saturating_add(consumed as u64);
+                (text, next)
             }
             Err(_) => (String::new(), offset),
         }

@@ -4,6 +4,7 @@
 //! This module implements ADR-0028 D11 and ADR-0072 M2 while keeping
 //! `alan-kernel` and `alan-ap` completely free of `iroh` dependencies.
 
+pub(crate) mod client;
 pub mod companion_term;
 pub(crate) mod dial;
 pub mod pairing;

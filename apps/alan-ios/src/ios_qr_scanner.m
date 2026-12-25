@@ -14,23 +14,52 @@ static const int ALAN_QR_STATUS_ERROR = 2;
 @property(nonatomic, assign) BOOL completed;
 @property(nonatomic, assign) BOOL dismissingWithOutcome;
 @property(nonatomic, strong) AVCaptureSession *captureSession;
+@property(nonatomic, strong) AVCaptureMetadataOutput *metadataOutput;
 @property(nonatomic, strong) AVCaptureVideoPreviewLayer *previewLayer;
 @property(nonatomic, strong) dispatch_queue_t sessionQueue;
 @end
 
 @implementation AlanQrScannerViewController
 
-- (instancetype)initWithContext:(void *)ctx callback:(AlanQrScanCallback)cb {
+- (instancetype)initWithContext:(void *)ctx
+                       callback:(AlanQrScanCallback)cb
+                 captureSession:(AVCaptureSession *)session
+                 metadataOutput:(AVCaptureMetadataOutput *)output {
     self = [super initWithNibName:nil bundle:nil];
     if (self) {
         _callbackCtx = ctx;
         _callback = cb;
         _completed = NO;
         _dismissingWithOutcome = NO;
+        _captureSession = session;
+        _metadataOutput = output;
         _sessionQueue = dispatch_queue_create("systems.thinksmart.alan.ios.qr", DISPATCH_QUEUE_SERIAL);
         self.modalPresentationStyle = UIModalPresentationFullScreen;
     }
     return self;
+}
+
+- (void)dealloc {
+    // Guarantee Rust's boxed oneshot/sync_channel sender is always reclaimed even if UIKit
+    // tears down or skips presentation of this view controller without viewDidDisappear:.
+    if (!_completed && _callback != NULL) {
+        _completed = YES;
+        AlanQrScanCallback cb = _callback;
+        void *ctx = _callbackCtx;
+        _callback = NULL;
+        _callbackCtx = NULL;
+        cb(ctx, ALAN_QR_STATUS_CANCELLED, NULL);
+    }
+    AVCaptureSession *session = _captureSession;
+    _captureSession = nil;
+    if (session != nil && session.isRunning) {
+        dispatch_queue_t q = _sessionQueue;
+        if (q != nil) {
+            dispatch_async(q, ^{
+                [session stopRunning];
+            });
+        }
+    }
 }
 
 - (void)finishWithStatus:(int)status text:(NSString *_Nullable)text {
@@ -41,6 +70,7 @@ static const int ALAN_QR_STATUS_ERROR = 2;
         self.completed = YES;
         AVCaptureSession *session = self.captureSession;
         self.captureSession = nil;
+        self.metadataOutput = nil;
         if (session != nil && session.isRunning) {
             dispatch_async(self.sessionQueue, ^{
                 [session stopRunning];
@@ -66,43 +96,13 @@ static const int ALAN_QR_STATUS_ERROR = 2;
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor blackColor];
 
-    AVCaptureDevice *device = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
-    if (device == nil) {
+    AVCaptureSession *session = self.captureSession;
+    if (session == nil || self.metadataOutput == nil) {
         [self dismissWithStatus:ALAN_QR_STATUS_ERROR
-                           text:@"Camera is unavailable on this device. Enter a pairing token manually."];
+                           text:@"Camera scanner session was not initialized."];
         return;
     }
-
-    NSError *inputError = nil;
-    AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:device error:&inputError];
-    if (input == nil) {
-        NSString *msg = inputError.localizedDescription ?: @"Unable to open device camera.";
-        [self dismissWithStatus:ALAN_QR_STATUS_ERROR text:msg];
-        return;
-    }
-
-    AVCaptureSession *session = [[AVCaptureSession alloc] init];
-    if (![session canAddInput:input]) {
-        [self dismissWithStatus:ALAN_QR_STATUS_ERROR text:@"Camera input could not be attached."];
-        return;
-    }
-    [session addInput:input];
-
-    AVCaptureMetadataOutput *output = [[AVCaptureMetadataOutput alloc] init];
-    if (![session canAddOutput:output]) {
-        [self dismissWithStatus:ALAN_QR_STATUS_ERROR text:@"QR metadata scanner is unavailable."];
-        return;
-    }
-    [session addOutput:output];
-    [output setMetadataObjectsDelegate:self queue:dispatch_get_main_queue()];
-    if ([output.availableMetadataObjectTypes containsObject:AVMetadataObjectTypeQRCode]) {
-        output.metadataObjectTypes = @[ AVMetadataObjectTypeQRCode ];
-    } else {
-        [self dismissWithStatus:ALAN_QR_STATUS_ERROR text:@"QR code recognition is not supported on this device."];
-        return;
-    }
-
-    self.captureSession = session;
+    [self.metadataOutput setMetadataObjectsDelegate:self queue:dispatch_get_main_queue()];
 
     AVCaptureVideoPreviewLayer *preview = [AVCaptureVideoPreviewLayer layerWithSession:session];
     preview.videoGravity = AVLayerVideoGravityResizeAspectFill;
@@ -263,7 +263,53 @@ static void alan_present_scanner_on_main(void *ctx, AlanQrScanCallback cb) {
         cb(ctx, ALAN_QR_STATUS_ERROR, "Unable to locate active iOS window for camera scanner.");
         return;
     }
-    AlanQrScannerViewController *vc = [[AlanQrScannerViewController alloc] initWithContext:ctx callback:cb];
+    // Never attempt to present while another modal is still presenting or dismissing,
+    // which UIKit would silently drop and stall the Rust caller.
+    if (top.presentedViewController != nil) {
+        cb(ctx,
+           ALAN_QR_STATUS_ERROR,
+           "Another modal transition is in progress. Try scanning the QR code again.");
+        return;
+    }
+
+    // Validate camera hardware, input, session, and QR metadata support BEFORE presenting VC.
+    AVCaptureDevice *device = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+    if (device == nil) {
+        cb(ctx,
+           ALAN_QR_STATUS_ERROR,
+           "Camera is unavailable on this device. Enter a pairing token manually.");
+        return;
+    }
+    NSError *inputError = nil;
+    AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:device error:&inputError];
+    if (input == nil) {
+        NSString *msg = inputError.localizedDescription ?: @"Unable to open device camera.";
+        cb(ctx, ALAN_QR_STATUS_ERROR, [msg UTF8String]);
+        return;
+    }
+    AVCaptureSession *session = [[AVCaptureSession alloc] init];
+    if (![session canAddInput:input]) {
+        cb(ctx, ALAN_QR_STATUS_ERROR, "Camera input could not be attached.");
+        return;
+    }
+    [session addInput:input];
+
+    AVCaptureMetadataOutput *output = [[AVCaptureMetadataOutput alloc] init];
+    if (![session canAddOutput:output]) {
+        cb(ctx, ALAN_QR_STATUS_ERROR, "QR metadata scanner is unavailable.");
+        return;
+    }
+    [session addOutput:output];
+    if (![output.availableMetadataObjectTypes containsObject:AVMetadataObjectTypeQRCode]) {
+        cb(ctx, ALAN_QR_STATUS_ERROR, "QR code recognition is not supported on this device.");
+        return;
+    }
+    output.metadataObjectTypes = @[ AVMetadataObjectTypeQRCode ];
+
+    AlanQrScannerViewController *vc = [[AlanQrScannerViewController alloc] initWithContext:ctx
+                                                                                  callback:cb
+                                                                            captureSession:session
+                                                                            metadataOutput:output];
     [top presentViewController:vc animated:YES completion:nil];
 }
 

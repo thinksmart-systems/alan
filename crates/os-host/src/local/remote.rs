@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::remote_iroh::{
-    IrohRelayConfig, IrohRemoteServer, IrohTransportConfig, PairingToken, RemoteHostStore,
-    RevocationReport, SleepAssertionStatus, default_device_label,
+    IrohRelayConfig, IrohRemoteServer, IrohTransportConfig, PairingToken, PeerRole,
+    RemoteHostStore, RevocationReport, SleepAssertionStatus, default_device_label,
 };
 
 use super::peer_mounts::PeerMountManager;
@@ -81,16 +81,30 @@ impl AlanOsHost {
 }
 
 impl HostCommandPlane {
-    /// Request a short-lived single-use `alan-pair-v1:...` pairing token from the running host.
+    /// Request a short-lived single-use `alan-pair-v1:...` pairing token from the running host
+    /// authorizing [`PeerRole::Standard`].
     pub async fn issue_remote_pair_token(
         &self,
         ttl_secs: u64,
         host_label: Option<String>,
     ) -> Result<PairingToken> {
+        self.issue_remote_pair_token_for_role(ttl_secs, host_label, PeerRole::Standard)
+            .await
+    }
+
+    /// Request a short-lived single-use `alan-pair-v1:...` pairing token from the running host
+    /// bound strictly to `role`.
+    pub async fn issue_remote_pair_token_for_role(
+        &self,
+        ttl_secs: u64,
+        host_label: Option<String>,
+        role: PeerRole,
+    ) -> Result<PairingToken> {
         let response = self
             .call(LocalRequest::IssueRemotePairToken {
                 ttl_secs,
                 host_label,
+                role,
             })
             .await?;
         response
@@ -285,11 +299,12 @@ pub(super) fn handle_issue_pair_token(
     boot_id: uuid::Uuid,
     ttl_secs: u64,
     host_label: Option<String>,
+    role: PeerRole,
 ) -> LocalResponse {
     match remote_server {
         Some(server) => {
             let ttl = Duration::from_secs(ttl_secs.clamp(15, 3600));
-            let token = server.issue_pairing_token(ttl, host_label.as_deref());
+            let token = server.issue_pairing_token_for_role(ttl, host_label.as_deref(), role);
             LocalResponse {
                 pair_token: Some(token),
                 ..LocalResponse::empty(boot_id)
