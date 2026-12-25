@@ -221,21 +221,30 @@ fn decode_sheet(bytes: &[u8]) -> Option<SpriteSheet> {
             let token = stream[i];
             i += 1;
             let color = token & 0x0f;
-            if color == 0x0f {
-                let count = usize::from(*stream.get(i)?);
+            let count = if color == 0x0f {
+                let c = usize::from(*stream.get(i)?);
                 i += 1;
-                pixels.resize(pixels.len().saturating_add(count), 0);
+                c
             } else if color <= 8 {
-                let count = usize::from((token >> 4) + 1);
-                pixels.resize(pixels.len().saturating_add(count), color);
+                usize::from((token >> 4) + 1)
             } else {
                 return None;
+            };
+            let new_len = pixels.len().checked_add(count)?;
+            if new_len > expected_pixels {
+                return None;
             }
+            let fill = if color == 0x0f { 0 } else { color };
+            pixels.resize(new_len, fill);
         }
         if pixels.len() != expected_pixels {
             return None;
         }
         frames.push(pixels);
+    }
+
+    if cursor != bytes.len() {
+        return None;
     }
 
     Some(SpriteSheet { palette, frames })
@@ -345,7 +354,8 @@ pub fn frame_for_tick(mood: MascotMood, tick: u64, reduced_motion: bool) -> Fram
         MascotMood::Thinking => Frame::Think,
         MascotMood::Typing => Frame::WorkType,
         MascotMood::RunGear1 => {
-            let idx = ((tick * 2) / 3) as usize % Frame::RUN_LOOP.len();
+            // Exact period 9 (every 3 ticks advances 2 frames -> ~112ms/frame), overflow-safe for all u64.
+            let idx = (((tick % 9) * 2) / 3) as usize;
             Frame::RUN_LOOP[idx]
         }
         MascotMood::TurboGallop => {
@@ -423,6 +433,9 @@ mod tests {
 
         assert_eq!(frame_for_tick(MascotMood::Error, 0, false), Frame::Error1);
         assert_eq!(frame_for_tick(MascotMood::Error, 5, false), Frame::Error2);
+        // Large u64 ticks must never overflow multiplication in debug builds.
+        let _ = frame_for_tick(MascotMood::RunGear1, u64::MAX, false);
+        let _ = frame_for_tick(MascotMood::TurboGallop, u64::MAX, false);
 
         for mood in [
             MascotMood::Idle,

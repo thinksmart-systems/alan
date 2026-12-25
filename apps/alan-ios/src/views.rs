@@ -574,39 +574,34 @@ pub fn workstream_detail_tape_view(
     insets: SafeAreaInsets,
     on_toggle_steps: Arc<dyn Fn(String) + Send + Sync>,
 ) -> View {
-    let default_mood = if blocking_yield.is_some()
-        || ws.pending_yield_count > 0
-        || ws.activity == WorkstreamActivity::Paused
-    {
-        Some(MascotMood::NeedsYou)
-    } else if ws.activity == WorkstreamActivity::Running {
-        Some(mascot::mood_for_workstream(ws, 1))
-    } else {
-        None
+    let connected = TransportState::Connected {
+        transport_path: String::new(),
     };
-    workstream_detail_tape_view_with_mood(
+    let default_status = mascot::detail_status(ws, blocking_yield.is_some(), &connected, 1);
+    workstream_detail_tape_view_with_status(
         ws,
         blocking_yield,
         tape,
         expanded_steps,
-        default_mood,
+        default_status,
         insets,
         on_toggle_steps,
     )
 }
 
 /// Level 2 Workstream Detail Tape with an explicit transport- and concurrency-aware
-/// [`MascotMood`] (enabling Gear 2 turbo gallop and offline error silhouettes).
+/// mascot status `(mood, label)` (enabling Gear 2 turbo gallop, connecting, and
+/// offline error silhouettes).
 #[allow(
     clippy::too_many_arguments,
-    reason = "pure Detail Tape projection accepting workstream, yield, tape, expanded steps, live mascot mood, insets, and toggle callback"
+    reason = "pure Detail Tape projection accepting workstream, yield, tape, expanded steps, live mascot status, insets, and toggle callback"
 )]
-pub fn workstream_detail_tape_view_with_mood(
+pub fn workstream_detail_tape_view_with_status(
     ws: &WorkstreamSummary,
     blocking_yield: Option<&YieldCard>,
     tape: &[TapeEntry],
     expanded_steps: &BTreeSet<String>,
-    active_mood: Option<MascotMood>,
+    active_status: Option<(MascotMood, &'static str)>,
     insets: SafeAreaInsets,
     on_toggle_steps: Arc<dyn Fn(String) + Send + Sync>,
 ) -> View {
@@ -629,8 +624,8 @@ pub fn workstream_detail_tape_view_with_mood(
         } else {
             "Listening for live updates from this workstream…".to_string()
         };
-        let empty_mark = match active_mood {
-            Some(mood) => mascot::silhouette_view(mood, 28.0),
+        let empty_mark = match active_status {
+            Some((mood, _)) => mascot::silhouette_view(mood, 28.0),
             None => mascot::hero_view(88.0),
         };
         return stream.child(
@@ -727,16 +722,7 @@ pub fn workstream_detail_tape_view_with_mood(
         }
     }
 
-    if let Some(mood) = active_mood {
-        let label = match mood {
-            MascotMood::NeedsYou => "Waiting for your decision",
-            MascotMood::TurboGallop => "Running at full speed…",
-            MascotMood::RunGear1 => "Working…",
-            MascotMood::Error => "Host offline",
-            MascotMood::Thinking | MascotMood::Typing => "Thinking…",
-            MascotMood::Done => "Done",
-            MascotMood::Idle | MascotMood::Chill => "Ready",
-        };
+    if let Some((mood, label)) = active_status {
         let label_color = if mood == MascotMood::Error {
             ThemePalette::STATUS_DANGER
         } else {

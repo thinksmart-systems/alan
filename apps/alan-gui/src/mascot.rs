@@ -1,8 +1,8 @@
 //! Desktop mascot wiring for Alan.app built on the shared [`core`] S2 pixel engine.
 //!
-//! Maps live [`Instance`] activity onto two-gear silhouette micro-animations
-//! (`RunGear1` bipedal run vs. `TurboGallop` quadruped real-rabbit sprint) and
-//! drives a single thread-local shared animation clock that pauses whenever no
+//! Derives two-gear silhouette moods directly from [`AgentPhase`] + [`Instance`]
+//! concurrency (`RunGear1` bipedal run vs. `TurboGallop` quadruped real-rabbit
+//! sprint) and drives a single thread-local shared clock that pauses whenever no
 //! animated mascot is mounted or macOS Reduce Motion is enabled.
 
 #[path = "mascot_core.rs"]
@@ -14,6 +14,7 @@ use std::time::Duration;
 use nsh_core::element::cleanup;
 use nsh_core::prelude::*;
 
+use crate::activity::AgentPhase;
 use crate::components::ink;
 use crate::model::Activity;
 use crate::state::{Instance, Link};
@@ -30,57 +31,41 @@ thread_local! {
     static ACTIVE_SIGNAL: RefCell<Option<Signal<usize>>> = const { RefCell::new(None) };
 }
 
-/// Maps a focused [`Instance`] and live-output flag onto the S2 mascot mood,
-/// including automatic two-gear shifting between Gear 1 (bipedal run) and
-/// Gear 2 (quadruped turbo gallop).
+/// Derives the S2 mascot mood from an already-computed [`AgentPhase`] and
+/// live [`Instance`] concurrency, avoiding duplicated phase precedence rules.
+pub(crate) fn mood_for_phase(phase: AgentPhase, instance: &Instance, has_live: bool) -> MascotMood {
+    match phase {
+        AgentPhase::Error => MascotMood::Error,
+        AgentPhase::Waiting => MascotMood::NeedsYou,
+        AgentPhase::Done => MascotMood::Done,
+        AgentPhase::Working | AgentPhase::Thinking => {
+            if instance.link != Link::Live || !instance.snap_current() {
+                return MascotMood::RunGear1;
+            }
+            let snap = &instance.snap;
+            let running_tools = snap.actions.iter().filter(|a| a.running()).count();
+            let running_peers = snap
+                .peers
+                .iter()
+                .filter(|p| p.activity == Activity::Running)
+                .count();
+            if running_tools >= 2 || running_peers >= 1 {
+                MascotMood::TurboGallop
+            } else if running_tools == 1 {
+                MascotMood::RunGear1
+            } else if has_live {
+                MascotMood::Typing
+            } else {
+                MascotMood::Thinking
+            }
+        }
+    }
+}
+
+/// Convenience helper mapping a focused [`Instance`] onto its S2 mascot mood.
 pub fn mood_for_instance(instance: &Instance, has_live: bool) -> Option<MascotMood> {
-    if matches!(instance.link, Link::Lost(_))
-        || instance.snap.child_issue.is_some()
-        || instance.snap.notice.as_ref().is_some_and(|n| n.is_error)
-    {
-        return Some(MascotMood::Error);
-    }
-    if instance.link != Link::Live || !instance.snap_current() {
-        return Some(MascotMood::RunGear1);
-    }
-    let snap = &instance.snap;
-    if !snap.requests.is_empty() || snap.activity == Activity::Paused || snap.queue.paused {
-        return Some(MascotMood::NeedsYou);
-    }
-    let running_tools = snap.actions.iter().filter(|a| a.running()).count();
-    let running_peers = snap
-        .peers
-        .iter()
-        .filter(|p| p.activity == Activity::Running)
-        .count();
-    let active_turn = snap.activity == Activity::Running
-        || has_live
-        || !snap.queue.active_submission_ids.is_empty();
-    if active_turn {
-        if running_tools >= 2 || running_peers >= 1 {
-            return Some(MascotMood::TurboGallop);
-        }
-        if running_tools == 1 {
-            return Some(MascotMood::RunGear1);
-        }
-        if has_live {
-            return Some(MascotMood::Typing);
-        }
-        return Some(MascotMood::Thinking);
-    }
-    if snap
-        .actions
-        .iter()
-        .rev()
-        .find(|a| a.in_current_turn)
-        .is_some_and(|a| a.failed())
-    {
-        return Some(MascotMood::Error);
-    }
-    let has_work = !snap.messages.is_empty()
-        || !snap.actions.is_empty()
-        || snap.telemetry.turns.is_some_and(|n| n > 0);
-    has_work.then_some(MascotMood::Done)
+    let phase = instance.agent_phase(has_live)?;
+    Some(mood_for_phase(phase, instance, has_live))
 }
 
 /// Semantic tint for monochrome status silhouettes in conversation lines.
@@ -97,37 +82,30 @@ pub fn silhouette_tint(mood: MascotMood) -> Hsla {
 
 /// Installs the single shared app-level mascot clock inside `App()`.
 ///
-/// The interval only ticks when at least one animated mascot view is mounted
-/// and macOS Reduce Motion is off.
+/// Tracks the boolean `active > 0 && !reduce_motion()` edge via a `computed`
+/// memo so mounting/unmounting additional animated mascots (`1 -> 2 -> 1`)
+/// never restarts or cancels the running interval, while NSH's effect owner
+/// automatically cancels it on `true -> false` or window unmount.
 pub fn install_clock() {
-    let tick = signal(0u64);
+    let tick = signal(LAST_TICK.with(Cell::get));
     let active = signal(ANIMATED_MOUNT_COUNT.with(Cell::get));
     TICK_SIGNAL.with(|slot| *slot.borrow_mut() = Some(tick));
     ACTIVE_SIGNAL.with(|slot| *slot.borrow_mut() = Some(active));
-    let running_task: Stored<Option<Spawned<()>>> = stored(None);
+    let should_run = computed(move || active.get() > 0 && !reduce_motion());
 
     effect(move || {
-        let should_run = active.get() > 0 && !reduce_motion();
-        if should_run {
-            if running_task.with(|t| t.is_none()) {
-                let task = set_interval(Duration::from_millis(TICK_MS), move || {
-                    let next = LAST_TICK.with(|c| {
-                        let v = c.get().wrapping_add(1);
-                        c.set(v);
-                        v
-                    });
-                    let _ = tick.try_set(next);
+        if should_run.get() {
+            drop(set_interval(Duration::from_millis(TICK_MS), move || {
+                let next = LAST_TICK.with(|c| {
+                    let v = c.get().wrapping_add(1);
+                    c.set(v);
+                    v
                 });
-                running_task.replace(Some(task));
-            }
-        } else if let Some(prev) = running_task.replace(None) {
-            prev.cancel();
+                let _ = tick.try_set(next);
+            }));
         }
     });
-    cleanup(move || {
-        if let Some(prev) = running_task.replace(None) {
-            prev.cancel();
-        }
+    cleanup(|| {
         TICK_SIGNAL.with(|slot| *slot.borrow_mut() = None);
         ACTIVE_SIGNAL.with(|slot| *slot.borrow_mut() = None);
     });
@@ -168,7 +146,7 @@ fn register_animator() {
 ///
 /// Automatically breathes, blinks, glances over its shoulder, and settles into
 /// Lo-Fi Chill after sustained idle. Clicking triggers a playful `DoneJump`
-/// boop and resets the idle rhythm.
+/// boop and resets the idle rhythm (suppressed when Reduce Motion is enabled).
 pub fn hero(surface: HeroSurface) -> View {
     register_animator();
     let epoch = signal(LAST_TICK.with(Cell::get));
@@ -176,6 +154,9 @@ pub fn hero(surface: HeroSurface) -> View {
     view()
         .cursor_pointer()
         .on_press(move || {
+            if reduce_motion() {
+                return;
+            }
             let now = LAST_TICK.with(Cell::get);
             boop_until.set(now.saturating_add(10));
             epoch.set(now.saturating_add(10));
@@ -198,19 +179,24 @@ pub fn hero(surface: HeroSurface) -> View {
 }
 
 /// Compact monochrome pixel silhouette micro-animation for inline status lines.
+///
+/// Static moods (`Thinking`, `Typing`, `NeedsYou`, `Done`) render directly
+/// without subscribing to the 13.3 Hz animation clock.
 pub fn silhouette(mood: MascotMood, size: f32, tint: impl Fn() -> Hsla + 'static) -> View {
-    if mood.is_animated() {
+    let img = if mood.is_animated() {
         register_animator();
-    }
-    view().flex_shrink_0().w(px(size)).h(px(size)).child(
         image(move || {
             let frame = frame_for_tick(mood, current_tick(), reduce_motion());
             silhouette_image(frame)
         })
-        .w_full()
-        .h_full()
-        .tint_color(tint),
-    )
+    } else {
+        image(silhouette_image(mood.static_frame()))
+    };
+    view()
+        .flex_shrink_0()
+        .w(px(size))
+        .h(px(size))
+        .child(img.w_full().h_full().tint_color(tint))
 }
 
 /// Monochrome silhouette tinted with the semantic color of `mood`.
@@ -308,18 +294,41 @@ mod tests {
     }
 
     #[test]
-    fn hero_and_status_silhouette_mount_and_clean_up_animator_count() {
+    fn hero_and_status_silhouette_track_mount_cleanup_and_1_to_2_to_1_transitions() {
         let before = ANIMATED_MOUNT_COUNT.with(Cell::get);
-        let (mut harness, _) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
-            install_clock();
-            let root = view()
-                .child(hero(HeroSurface::Paper).w(px(96.0)).h(px(96.0)))
-                .child(status_silhouette(MascotMood::TurboGallop, 24.0))
-                .child(status_silhouette(MascotMood::Thinking, 24.0));
-            (root, ())
+        let (mut harness, (show_first, show_second)) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+                install_clock();
+                let show_first = signal(true);
+                let show_second = signal(false);
+                let root = view()
+                    .child(when(
+                        move || show_first.get(),
+                        || hero(HeroSurface::Paper).w(px(96.0)).h(px(96.0)),
+                    ))
+                    .child(when(
+                        move || show_second.get(),
+                        || status_silhouette(MascotMood::TurboGallop, 24.0),
+                    ))
+                    .child(status_silhouette(MascotMood::Thinking, 24.0));
+                (root, (show_first, show_second))
+            });
+        harness.with_agent(move |_| {
+            // Hero (Idle) is animated; Thinking is static (0 animators).
+            assert_eq!(ANIMATED_MOUNT_COUNT.with(Cell::get), before + 1);
+            // Transition 1 -> 2 -> 1 -> 0 must cleanly invoke every cleanup hook.
+            show_second.set(true);
         });
         harness.with_agent(move |_| {
             assert_eq!(ANIMATED_MOUNT_COUNT.with(Cell::get), before + 2);
+            show_second.set(false);
+        });
+        harness.with_agent(move |_| {
+            assert_eq!(ANIMATED_MOUNT_COUNT.with(Cell::get), before + 1);
+            show_first.set(false);
+        });
+        harness.with_agent(move |_| {
+            assert_eq!(ANIMATED_MOUNT_COUNT.with(Cell::get), before);
         });
         drop(harness);
     }

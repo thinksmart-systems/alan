@@ -189,8 +189,10 @@ build_and_package_ipa() {
     cp "$bin_path" "$app_bundle/alan-ios" && chmod 0755 "$app_bundle/alan-ios"
     cp "$PROFILE_PATH" "$app_bundle/embedded.mobileprovision"
     local icon_plist=""
-    if [[ -d "$APP_DIR/assets" ]] && compgen -G "$APP_DIR/assets/AppIcon*.png" >/dev/null; then
-        cp "$APP_DIR/assets"/AppIcon*.png "$app_bundle/"
+    if [[ -f "$APP_DIR/assets/AppIcon60x60@2x.png" && -f "$APP_DIR/assets/AppIcon60x60@3x.png" ]]; then
+        for icon in AppIcon60x60@2x.png AppIcon60x60@3x.png AppIcon76x76@2x.png AppIcon83.5x83.5@2x.png; do
+            [[ -f "$APP_DIR/assets/$icon" ]] && cp "$APP_DIR/assets/$icon" "$app_bundle/"
+        done
         icon_plist='<key>CFBundleIcons</key><dict><key>CFBundlePrimaryIcon</key><dict><key>CFBundleIconFiles</key><array><string>AppIcon60x60</string></array></dict></dict><key>CFBundleIcons~ipad</key><dict><key>CFBundlePrimaryIcon</key><dict><key>CFBundleIconFiles</key><array><string>AppIcon60x60</string><string>AppIcon76x76</string><string>AppIcon83.5x83.5</string></array></dict></dict>'
     fi
     cat > "$app_bundle/Info.plist" <<EOF

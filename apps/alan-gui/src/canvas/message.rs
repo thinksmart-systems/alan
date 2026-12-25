@@ -62,18 +62,17 @@ pub(crate) fn sanitize_streaming_markdown(raw: &str) -> String {
 /// paired with the same-source S2 pixel rabbit monochrome silhouette micro-animation.
 pub(super) fn turn_status_line(store: Store) -> View {
     use crate::activity::AgentPhase;
-    use crate::mascot::{MascotMood, mood_for_instance, status_silhouette};
+    use crate::mascot::{MascotMood, mood_for_phase, status_silhouette};
 
     let celebrated: Signal<Option<(String, String)>> = signal(None);
     let was_active: Stored<Option<(String, String)>> = stored(None);
-    let celebration_timer: Stored<Option<Spawned<()>>> = stored(None);
 
     let live_status = computed(move || {
         let has_live = store.focused_has_live();
         store
             .with_focused(|i| {
                 let phase = i.agent_phase(has_live)?;
-                let mood = mood_for_instance(i, has_live)?;
+                let mood = mood_for_phase(phase, i, has_live);
                 let identity = (i.key().to_string(), i.agent_path());
                 if !phase.is_active() && phase != AgentPhase::Error {
                     return Some((identity, phase, mood, None, None));
@@ -141,28 +140,35 @@ pub(super) fn turn_status_line(store: Store) -> View {
             .flatten()
     });
 
+    // Track only `(identity, phase)` transitions so elapsed-ms ticks never cancel the
+    // 1.4s `DoneJump` timer, and Done-to-Done focus switches always clear prior celebration.
+    let phase_key = computed(move || {
+        live_status.with(|s| s.as_ref().map(|(id, phase, _, _, _)| (id.clone(), *phase)))
+    });
+
     effect(move || {
-        let current = live_status.get();
-        match current {
-            Some((id, phase, _, _, _)) if phase.is_active() => {
+        let current = phase_key.get();
+        untracked(|| match current {
+            Some((id, phase)) if phase.is_active() => {
                 was_active.replace(Some(id));
                 if celebrated.get_untracked().is_some() {
                     celebrated.set(None);
                 }
             }
-            Some((id, AgentPhase::Done, _, _, _)) => {
+            Some((id, AgentPhase::Done)) => {
                 if was_active.replace(None).as_ref() == Some(&id) {
-                    if let Some(prev) = celebration_timer.replace(None) {
-                        prev.cancel();
-                    }
                     let id_check = id.clone();
                     celebrated.set(Some(id));
-                    let task = set_timeout(std::time::Duration::from_millis(1400), move || {
-                        if celebrated.get_untracked().as_ref() == Some(&id_check) {
-                            celebrated.set(None);
-                        }
-                    });
-                    celebration_timer.replace(Some(task));
+                    drop(set_timeout(
+                        std::time::Duration::from_millis(1400),
+                        move || {
+                            if celebrated.get_untracked().as_ref() == Some(&id_check) {
+                                celebrated.set(None);
+                            }
+                        },
+                    ));
+                } else if celebrated.get_untracked().is_some() {
+                    celebrated.set(None);
                 }
             }
             _ => {
@@ -171,12 +177,7 @@ pub(super) fn turn_status_line(store: Store) -> View {
                     celebrated.set(None);
                 }
             }
-        }
-    });
-    nsh_core::element::cleanup(move || {
-        if let Some(prev) = celebration_timer.replace(None) {
-            prev.cancel();
-        }
+        });
     });
 
     let visible = computed(move || {
