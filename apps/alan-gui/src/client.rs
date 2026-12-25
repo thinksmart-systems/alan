@@ -384,6 +384,7 @@ impl Session {
                 .trim()
                 .parse::<u64>()
                 .ok();
+            let title = self.process_title(pid, Some(pid) == root_pid).await;
             nodes.push(ProcessNode {
                 pid,
                 agent_path: format!("/agent/{pid}"),
@@ -393,12 +394,7 @@ impl Session {
                 } else {
                     status
                 },
-                title: if Some(pid) == root_pid {
-                    "Root"
-                } else {
-                    "Subagent"
-                }
-                .into(),
+                title,
             });
         }
         (nodes, complete)

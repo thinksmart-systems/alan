@@ -8,6 +8,14 @@ use super::{
     map_knowledge_error,
 };
 
+pub(super) const DEFAULT_UI_ACTIVITY: &str = r#"{"version":1,"state":"idle"}"#;
+pub(super) const DEFAULT_UI_PLAN: &str = r#"{"version":1,"items":[]}"#;
+pub(super) const DEFAULT_UI_THINKING: &str = r#"{"version":1,"state":"idle","text":""}"#;
+pub(super) const DEFAULT_UI_NOTICE: &str = r#"{"version":1,"kind":"none","message":""}"#;
+pub(super) const DEFAULT_UI_USAGE: &str = r#"{"version":1}"#;
+pub(super) const DEFAULT_UI_BUDGET: &str = r#"{"version":1}"#;
+pub(super) const DEFAULT_UI_SYSTEM1: &str = r#"{"version":1,"calibration":"unavailable"}"#;
+
 impl State {
     pub(super) fn node_of(&self, fid: Fid) -> Result<Node, ErrorCode> {
         if fid == Fid::ROOT {
@@ -56,6 +64,7 @@ impl State {
             Node::MachineDir => match name {
                 "tape" => Ok(Node::Tape),
                 "status" => Ok(Node::Status),
+                "identity" => Ok(Node::Identity),
                 "delegation" => Ok(Node::Delegation),
                 "evaluation" => Ok(Node::Evaluation),
                 "work" => Ok(Node::Work),
@@ -125,7 +134,10 @@ impl State {
             Node::Root => b"io\nmachine\nevents\nrequests\nactions\ncontext\nchildren".to_vec(),
             Node::ContextDir | Node::ChildrenDir => Vec::new(),
             Node::IoDir => b"input\noutput\nevents".to_vec(),
-            Node::MachineDir => b"tape\nstatus\ndelegation\nevaluation\nwork\nctl\nui\ncheckpoints".to_vec(),
+            Node::MachineDir => {
+                b"tape\nstatus\nidentity\ndelegation\nevaluation\nwork\nctl\nui\ncheckpoints"
+                    .to_vec()
+            }
             Node::UiDir => {
                 b"activity\nplan\nthinking\nnotice\nusage\nbudget\nsystem1\nevents\nqueue\nmodels\nskills"
                     .to_vec()
@@ -133,6 +145,7 @@ impl State {
             Node::CheckpointsDir => b"current".to_vec(),
             Node::CurrentCheckpoint => format!("{}\n", self.tape_root).into_bytes(),
             Node::Status => self.status.clone().into_bytes(),
+            Node::Identity => self.identity.clone(),
             Node::Delegation => {
                 if self.delegate.strong_count() == 0 {
                     b"none".to_vec()
@@ -426,6 +439,7 @@ pub(super) fn node_identity(node: &Node) -> (FileKind, u64) {
         Node::Events => (FileKind::Stream, "events".into()),
         Node::UiEvents => (FileKind::Stream, "machine/ui/events".into()),
         Node::Status => (FileKind::File, "machine/status".into()),
+        Node::Identity => (FileKind::File, "machine/identity".into()),
         Node::Delegation => (FileKind::File, "machine/delegation".into()),
         Node::Evaluation => (FileKind::File, "machine/evaluation".into()),
         Node::Work => (FileKind::File, "machine/work".into()),

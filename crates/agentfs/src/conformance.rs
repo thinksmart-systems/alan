@@ -81,6 +81,7 @@ impl AgentConformanceChecker {
             ("machine/checkpoints", FileKind::Dir),
             ("machine/checkpoints/current", FileKind::File),
             ("machine/status", FileKind::File),
+            ("machine/identity", FileKind::File),
             ("machine/evaluation", FileKind::File),
             ("machine/work", FileKind::File),
             ("machine/ctl", FileKind::File),

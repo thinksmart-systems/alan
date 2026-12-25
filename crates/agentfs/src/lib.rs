@@ -93,13 +93,6 @@ evidence_retention_expired    structured output record after storing-server rete
 ";
 
 const TAPE_ROOT_NAME: &str = "machine/tape";
-const DEFAULT_UI_ACTIVITY: &str = r#"{"version":1,"state":"idle"}"#;
-const DEFAULT_UI_PLAN: &str = r#"{"version":1,"items":[]}"#;
-const DEFAULT_UI_THINKING: &str = r#"{"version":1,"state":"idle","text":""}"#;
-const DEFAULT_UI_NOTICE: &str = r#"{"version":1,"kind":"none","message":""}"#;
-const DEFAULT_UI_USAGE: &str = r#"{"version":1}"#;
-const DEFAULT_UI_BUDGET: &str = r#"{"version":1}"#;
-const DEFAULT_UI_SYSTEM1: &str = r#"{"version":1,"calibration":"unavailable"}"#;
 
 #[derive(Default)]
 struct Request {
@@ -147,6 +140,7 @@ struct State {
     /// Agent run-state (machine/status): read-only over aP, transitioned only by
     /// lifecycle verbs on machine/ctl (D7).
     status: String,
+    identity: Vec<u8>,
     evaluation: Vec<u8>,
     work: Vec<u8>,
     ui_skills: String,
@@ -211,6 +205,7 @@ enum Node {
     MachineDir,
     Tape,
     Status,
+    Identity,
     Delegation,
     Evaluation,
     Work,
@@ -291,18 +286,19 @@ impl AgentFs {
                 requests: BTreeMap::new(),
                 actions: BTreeMap::new(),
                 status: "running".to_string(),
+                identity: br#"{"version":1}"#.to_vec(),
                 evaluation: br#"{"observation":null,"version":1}"#.to_vec(),
                 work: br#"{"version":1,"work":null}"#.to_vec(),
                 ui_models: "{\"version\":1,\"publication_version\":0,\"process_path\":\"\",\"known\":false,\"catalog\":null,\"selected_next\":null,\"active\":null,\"admitted\":[]}".into(),
                 ui_queue: "{\"version\":1,\"revision\":0,\"known\":false,\"pending_submission_ids\":[],\"active_submission_ids\":[],\"paused\":false,\"deferred\":false,\"uncertain_submission_ids\":[]}".into(),
-                ui_activity: DEFAULT_UI_ACTIVITY.to_string(),
-                ui_plan: DEFAULT_UI_PLAN.to_string(),
-                ui_thinking: DEFAULT_UI_THINKING.to_string(),
+                ui_activity: surface_state::DEFAULT_UI_ACTIVITY.to_string(),
+                ui_plan: surface_state::DEFAULT_UI_PLAN.to_string(),
+                ui_thinking: surface_state::DEFAULT_UI_THINKING.to_string(),
                 ui_skills: surface_state::UNKNOWN_SKILLS.to_string(),
-                ui_notice: DEFAULT_UI_NOTICE.to_string(),
-                ui_usage: DEFAULT_UI_USAGE.to_string(),
-                ui_budget: DEFAULT_UI_BUDGET.to_string(),
-                ui_system1: DEFAULT_UI_SYSTEM1.to_string(),
+                ui_notice: surface_state::DEFAULT_UI_NOTICE.to_string(),
+                ui_usage: surface_state::DEFAULT_UI_USAGE.to_string(),
+                ui_budget: surface_state::DEFAULT_UI_BUDGET.to_string(),
+                ui_system1: surface_state::DEFAULT_UI_SYSTEM1.to_string(),
                 next_request: 0,
                 next_action: 0,
                 tape_writer: None,
