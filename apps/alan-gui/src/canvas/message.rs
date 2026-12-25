@@ -341,15 +341,136 @@ fn readout(u: &crate::model::Usage, metrics: bool, compact: bool) -> String {
     parts.join(" · ")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContextSeverity {
+    Quiet,
+    Normal,
+    Warn,
+    Danger,
+}
+
+fn context_fill_ratio(u: &crate::model::Usage) -> Option<f32> {
+    (u.context_window > 0)
+        .then(|| (u.context_tokens as f64 / u.context_window as f64).clamp(0.0, 1.0) as f32)
+}
+
+fn context_severity(ratio: f32) -> ContextSeverity {
+    if ratio >= 0.90 {
+        ContextSeverity::Danger
+    } else if ratio >= 0.75 {
+        ContextSeverity::Warn
+    } else if ratio >= 0.20 {
+        ContextSeverity::Normal
+    } else {
+        ContextSeverity::Quiet
+    }
+}
+
+fn context_ring_color(severity: ContextSeverity) -> Hsla {
+    match severity {
+        ContextSeverity::Quiet => ink::faint(),
+        ContextSeverity::Normal => ink::accent(),
+        ContextSeverity::Warn => ink::wait(),
+        ContextSeverity::Danger => ink::danger(),
+    }
+}
+
+fn context_ring_arc_svg(ratio: f32) -> Option<String> {
+    const FULL_RING: &str = "M6.5 1.7 A4.8 4.8 0 1 0 6.5 11.3 A4.8 4.8 0 1 0 6.5 1.7";
+    if ratio <= 0.001 {
+        return None;
+    }
+    if ratio >= 0.999 {
+        return Some(FULL_RING.to_owned());
+    }
+    let clamped = ratio.clamp(0.04, 1.0);
+    let theta = clamped * std::f32::consts::TAU;
+    let end_x = 6.5 + 4.8 * theta.sin();
+    let end_y = 6.5 - 4.8 * theta.cos();
+    let large_arc = u8::from(clamped > 0.5);
+    Some(format!(
+        "M6.5 1.7 A4.8 4.8 0 {large_arc} 1 {end_x:.3} {end_y:.3}"
+    ))
+}
+
+fn secondary_metrics(u: &crate::model::Usage, compact: bool) -> String {
+    let mut parts = Vec::new();
+    if let Some(hit) = u.cached_input_tokens.filter(|_| u.input_tokens > 0) {
+        let pct = hit.min(u.input_tokens) as f64 / u.input_tokens as f64 * 100.;
+        parts.push(format!("cache {pct:.0}%"));
+    }
+    if let Some(ms) = u.generation_ms.filter(|&ms| ms > 0 && u.output_tokens > 0) {
+        parts.push(format!(
+            "{:.1} tok/s",
+            u.output_tokens as f64 * 1000. / ms as f64
+        ));
+    }
+    if !compact && u.session_tokens() > 0 {
+        parts.push(format!(
+            "session {} tok",
+            compact_tokens(u.session_tokens())
+        ));
+    }
+    if let Some(cost) = u.session_cost_usd {
+        parts.push(compact_cost(cost));
+    }
+    parts.join(" · ")
+}
+
+fn usage_tooltip(u: &crate::model::Usage) -> String {
+    let mut lines = Vec::new();
+    if let Some(ratio) = context_fill_ratio(u) {
+        lines.push(format!(
+            "Context: {} / {} tokens ({:.0}%)",
+            compact_tokens(u.context_tokens),
+            compact_tokens(u.context_window),
+            ratio * 100.0
+        ));
+    }
+    let details = secondary_metrics(u, false);
+    if !details.is_empty() {
+        lines.push(details);
+    }
+    lines.push("Click to inspect Usage".into());
+    lines.join("\n")
+}
+
+fn context_ring(usage: Memo<Option<crate::model::Usage>>) -> View {
+    const TRACK_SVG: &str = "M6.5 1.7 A4.8 4.8 0 1 0 6.5 11.3 A4.8 4.8 0 1 0 6.5 1.7";
+    view().flex_shrink_0().child(
+        canvas(move || {
+            let ratio = usage
+                .with(|u| u.as_ref().and_then(context_fill_ratio))
+                .unwrap_or(0.0);
+            let mut painter = Painter::new()
+                .stroke_color(ink::line_strong())
+                .line_width(1.6)
+                .stroke_svg(TRACK_SVG);
+            if let Some(arc) = context_ring_arc_svg(ratio) {
+                painter = painter
+                    .stroke_color(context_ring_color(context_severity(ratio)))
+                    .line_cap(nsh_core::canvas::LineCap::Round)
+                    .line_width(1.6)
+                    .stroke_svg(&arc);
+            }
+            painter
+        })
+        .w(px(13.))
+        .h(px(13.)),
+    )
+}
+
 pub(super) fn usage_footer(store: Store) -> View {
     let compact = signal(false);
-    let line = move |short| {
-        store
-            .focused()
-            .and_then(|i| i.snap.usage)
-            .map(|u| readout(&u, true, short))
-            .unwrap_or_default()
+    let usage = computed(move || store.focused().and_then(|i| i.snap.usage));
+    let has_usage = move || {
+        usage.with(|u| {
+            u.as_ref()
+                .is_some_and(|u| u.context_window > 0 || !secondary_metrics(u, false).is_empty())
+        })
     };
+    let has_context = move || usage.with(|u| u.as_ref().is_some_and(|u| u.context_window > 0));
+
     row()
         .flex_1()
         .min_w(px(0.))
@@ -360,13 +481,73 @@ pub(super) fn usage_footer(store: Store) -> View {
                 compact.set(narrow);
             }
         })
-        .tooltip(crate::desktop::hint(move || {
-            format!(
-                "{}\nCache shows reused input this turn.\nSpeed includes model wait and excludes tools.",
-                line(false)
-            )
+        .child(when(has_usage, move || {
+            row()
+                .cursor_pointer()
+                .rounded(px(R_SM))
+                .px(px(6.))
+                .h(px(22.))
+                .gap(px(5.))
+                .items_center()
+                .min_w(px(0.))
+                .hover(|s| s.bg(ink::hover()))
+                .tooltip(crate::desktop::hint(move || {
+                    usage.with(|u| u.as_ref().map(usage_tooltip).unwrap_or_default())
+                }))
+                .on_press(move || store.stage_tab.set(StageTab::Usage))
+                .child(when(has_context, move || {
+                    row()
+                        .gap(px(5.))
+                        .items_center()
+                        .flex_shrink_0()
+                        .child(context_ring(usage))
+                        .child(
+                            mono_small(move || {
+                                usage
+                                    .with(|u| u.as_ref().and_then(context_fill_ratio))
+                                    .map(|r| format!("ctx {:.0}%", r * 100.0))
+                                    .unwrap_or_default()
+                            })
+                            .text_color(move || {
+                                let sev = usage
+                                    .with(|u| u.as_ref().and_then(context_fill_ratio))
+                                    .map(context_severity)
+                                    .unwrap_or(ContextSeverity::Quiet);
+                                match sev {
+                                    ContextSeverity::Warn => ink::wait(),
+                                    ContextSeverity::Danger => ink::danger(),
+                                    ContextSeverity::Quiet | ContextSeverity::Normal => {
+                                        ink::muted()
+                                    }
+                                }
+                            }),
+                        )
+                }))
+                .child(when(
+                    move || {
+                        let show_extra = !has_context() || !compact.get();
+                        show_extra
+                            && usage.with(|u| {
+                                u.as_ref().is_some_and(|u| {
+                                    !secondary_metrics(u, compact.get()).is_empty()
+                                })
+                            })
+                    },
+                    move || {
+                        mono_small(move || {
+                            let extra = usage
+                                .with(|u| u.as_ref().map(|u| secondary_metrics(u, compact.get())))
+                                .unwrap_or_default();
+                            if has_context() && !extra.is_empty() {
+                                format!("· {extra}")
+                            } else {
+                                extra
+                            }
+                        })
+                        .truncate()
+                    },
+                ))
         }))
-        .child(mono_small(move || line(compact.get())).truncate())
 }
 
 // An explicit namespace location is a navigation hint, never a Host path.
@@ -447,5 +628,33 @@ mod tests {
             sanitize_streaming_markdown("```rust\nlet x = 1;\n```"),
             "```rust\nlet x = 1;\n```"
         );
+    }
+
+    #[test]
+    fn context_ring_clamps_ratio_classifies_severity_and_avoids_duplicate_ctx_label() {
+        let low = parse_usage(
+            br#"{"version":1,"context_tokens":10000,"context_window":100000,"input_tokens":40,"cached_input_tokens":20,"output_tokens":10,"generation_ms":1000}"#,
+        )
+        .unwrap();
+        let low_ratio = context_fill_ratio(&low).unwrap();
+        assert!((low_ratio - 0.10).abs() < 1e-4);
+        assert_eq!(context_severity(low_ratio), ContextSeverity::Quiet);
+        assert!(context_ring_arc_svg(low_ratio).is_some());
+        let extra = secondary_metrics(&low, false);
+        assert!(!extra.contains("ctx"));
+        assert_eq!(extra, "cache 50% · 10.0 tok/s");
+        assert!(usage_tooltip(&low).contains("Click to inspect Usage"));
+
+        assert_eq!(context_severity(0.20), ContextSeverity::Normal);
+        assert_eq!(context_severity(0.74), ContextSeverity::Normal);
+        assert_eq!(context_severity(0.75), ContextSeverity::Warn);
+        assert_eq!(context_severity(0.89), ContextSeverity::Warn);
+        assert_eq!(context_severity(0.90), ContextSeverity::Danger);
+
+        let over = parse_usage(br#"{"version":1,"context_tokens":150000,"context_window":100000}"#)
+            .unwrap();
+        assert_eq!(context_fill_ratio(&over), Some(1.0));
+        assert_eq!(context_severity(1.0), ContextSeverity::Danger);
+        assert!(context_ring_arc_svg(0.0).is_none());
     }
 }

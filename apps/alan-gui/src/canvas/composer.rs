@@ -16,50 +16,6 @@ pub(super) fn dock(store: Store) -> View {
     reading(column().gap(px(0.0)).pb(px(4.)).child(composer(store)))
 }
 
-pub fn decode_file_url(uri: &str) -> Option<PathBuf> {
-    let trimmed = uri.trim();
-    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-    let raw_path = if let Some(rest) = without_query.strip_prefix("file://localhost/") {
-        format!("/{rest}")
-    } else if let Some(rest) = without_query.strip_prefix("file:///") {
-        format!("/{rest}")
-    } else if without_query.starts_with('/') {
-        without_query.to_string()
-    } else {
-        return None;
-    };
-    let mut bytes = Vec::with_capacity(raw_path.len());
-    let raw_bytes = raw_path.as_bytes();
-    let mut i = 0;
-    while i < raw_bytes.len() {
-        if raw_bytes[i] == b'%' && i + 2 < raw_bytes.len() {
-            let hex = std::str::from_utf8(&raw_bytes[i + 1..i + 3]).ok()?;
-            if let Ok(b) = u8::from_str_radix(hex, 16) {
-                bytes.push(b);
-                i += 3;
-                continue;
-            }
-        }
-        bytes.push(raw_bytes[i]);
-        i += 1;
-    }
-    let decoded = String::from_utf8(bytes).ok()?;
-    let trimmed_path = if decoded.len() > 1 {
-        decoded.trim_end_matches('/')
-    } else {
-        decoded.as_str()
-    };
-    Some(PathBuf::from(trimmed_path))
-}
-
-pub(super) fn handle_dropped_files(store: Store, uris: &[String]) {
-    for uri in uris {
-        if let Some(path) = decode_file_url(uri) {
-            store.add_mount_chip(path, false);
-        }
-    }
-}
-
 pub(super) const SLASH_COMMANDS: &[(&str, &str, &str, &str)] = &[
     (
         "/model",
@@ -400,53 +356,6 @@ pub(super) fn modal_or_substage_active(store: Store) -> bool {
         || store.stage_tab.get_untracked() != StageTab::Conversation
 }
 
-pub(super) fn mount_chip_view(
-    store: Store,
-    chip: MountChip,
-    active_chip_path: Signal<Option<PathBuf>>,
-) -> View {
-    let toggle_path = chip.path.clone();
-    let remove_path = chip.path.clone();
-    let (mode_fg, mode_bg) = if chip.read_write {
-        (ink::wait(), ink::warn_wash())
-    } else {
-        (ink::muted(), ink::select())
-    };
-    row()
-        .gap(px(6.0))
-        .h(px(24.0))
-        .pl(px(8.0))
-        .pr(px(4.0))
-        .rounded(px(R_SM))
-        .border_1()
-        .border_color(ink::line)
-        .bg(ink::well)
-        .child(
-            row()
-                .gap(px(6.0))
-                .cursor_pointer()
-                .on_press(move || {
-                    active_chip_path.set(Some(toggle_path.clone()));
-                    store.toggle_mount_chip_rw(&toggle_path);
-                })
-                .child(mono_small(chip.display_name()).text_color(ink::text))
-                .child(tag_toned(chip.mode_label(), mode_fg, mode_bg)),
-        )
-        .child(
-            view()
-                .w(px(18.0))
-                .h(px(18.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(R_SM))
-                .cursor_pointer()
-                .hover(|s| s.bg(ink::hover()))
-                .on_press(move || store.remove_mount_chip(&remove_path))
-                .child(caption("✕")),
-        )
-}
-
 pub(super) fn popover_item_row() -> View {
     row()
         .px(px(8.0))
@@ -518,7 +427,6 @@ pub(super) fn composer(store: Store) -> View {
     let input_ref = draft_parts
         .as_ref()
         .map_or_else(element_ref, InputParts::input_ref);
-    let active_chip_path = signal::<Option<PathBuf>>(None);
     let last_target_key = stored::<Option<String>>(None);
     effect(move || {
         let cur_key = store
@@ -561,22 +469,7 @@ pub(super) fn composer(store: Store) -> View {
 
     // Escape cascade is unified globally through `AgentLayerStack` (`crate::handle_escape`).
     // Global `Tab` is deliberately NOT hijacked for mount RO/RW toggling; users click the explicit badge.
-
-    let chips_row = when(
-        move || !store.mount_chips.with(Vec::is_empty),
-        move || {
-            row()
-                .gap(px(6.0))
-                .flex_wrap()
-                .child(each(
-                    move || store.mount_chips.get(),
-                    |c: &MountChip| (c.path.clone(), c.read_write),
-                    move |item, _| mount_chip_view(store, item.get(), active_chip_path),
-                ))
-                .child(view().flex_1())
-                .child(caption("Click badge to switch RO/RW"))
-        },
-    );
+    let chips_row = chips::chips_strip(store, move || chips::live_scope_key(store), true);
 
     let slash_dismissed_for: Signal<Option<String>> = signal(None);
     let mention_dismissed_for: Signal<Option<String>> = signal(None);
@@ -816,6 +709,42 @@ pub(super) fn composer(store: Store) -> View {
         );
     }
 
+    effect(move || {
+        if !editing.get() {
+            return;
+        }
+        for key in ["ArrowUp", "ArrowDown"] {
+            on_key_with(
+                key,
+                KeyOptions {
+                    when: When::Always,
+                    over_focused: OverFocused::Always,
+                    ..Default::default()
+                },
+                move |_| {
+                    if modal_or_substage_active(store)
+                        || untracked(slash_open)
+                        || untracked(mention_open)
+                    {
+                        return;
+                    }
+                    let scope = chips::live_scope_key(store);
+                    let cur = store.draft.get_untracked();
+                    let next = if key == "ArrowUp" {
+                        store.prompt_history.with(|h| h.step_up(&scope, &cur))
+                    } else if store.prompt_history.with(|h| h.is_browsing(&scope)) {
+                        store.prompt_history.with(|h| h.step_down(&scope))
+                    } else {
+                        None
+                    };
+                    if let Some(val) = next {
+                        store.draft.set(val);
+                    }
+                },
+            );
+        }
+    });
+
     let frame = element_ref();
     let draft_input = {
         let inp = input()
@@ -854,7 +783,11 @@ pub(super) fn composer(store: Store) -> View {
         } else {
             inp.element_ref(&input_ref).on_change(move |v: &str| {
                 store.mark_composer_typing();
-                store.draft.set(v.to_string());
+                let scope = chips::live_scope_key(store);
+                let prev = store.draft.get_untracked();
+                store
+                    .draft
+                    .set(chips::apply_draft_input(store, &scope, &prev, v));
             })
         }
     };
@@ -865,13 +798,21 @@ pub(super) fn composer(store: Store) -> View {
         .child(mention_popover)
         .child(
             column().gap(px(0.)).child(shelf::render(store)).child(
-                composer_frame()
+                chips::style_composer_frame(composer_frame(), is_cmd)
                     .element_ref(&frame)
                     .on_file_drop(move |ev: &FileDropEvent| {
-                        handle_dropped_files(store, &ev.uris);
+                        chips::handle_dropped_files(store, &ev.uris);
                     })
                     .child(chips_row)
-                    .child(composer_text().child(draft_input))
+                    .child(
+                        composer_text().child(
+                            row()
+                                .items_start()
+                                .gap(px(6.))
+                                .child(chips::shell_mode_badge(is_cmd))
+                                .child(view().flex_1().min_w(px(0.)).child(draft_input)),
+                        ),
+                    )
                     .child(
                         composer_tools()
                             .child(project_tool(

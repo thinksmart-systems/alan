@@ -255,7 +255,7 @@ fn draft_project_toggle_and_mount_forwarding_preserve_staged_mounts() {
         assert_eq!(taken[0].path, std::path::PathBuf::from("/tmp/notes"));
         assert!(store.mount_chips.get().is_empty());
         assert_eq!(
-            decode_drop_uri("file:///tmp/my%20docs/"),
+            crate::canvas::decode_file_url("file:///tmp/my%20docs/"),
             Some(std::path::PathBuf::from("/tmp/my docs"))
         );
     });

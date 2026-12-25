@@ -18,7 +18,11 @@ impl Store {
         if self.quitting.get_untracked() {
             return;
         }
-        let body = self.draft.get_untracked();
+        let scope = crate::canvas::live_scope_key(*self);
+        let raw_body = self.draft.get_untracked();
+        let body = self
+            .composer_chips
+            .with_untracked(|c| c.compose_payload(&scope, &raw_body));
         match evaluate_draft_submit(&body) {
             DraftSubmitGate::IgnoreEmpty => return,
             DraftSubmitGate::Reject(msg) => {
@@ -53,6 +57,7 @@ impl Store {
                 return;
             }
             let key = instance.key().to_string();
+            let sent = body.clone();
             self.send(Intent::Submit {
                 model: self.desktop.chat_model(&key, &instance.agent_path()),
                 agent: instance.agent_path(),
@@ -61,15 +66,24 @@ impl Store {
                 steer,
                 mounts,
             });
+            self.prompt_history.with(|h| h.record(&scope, &sent));
+            self.composer_chips.update(|c| {
+                let _ = c.take_payload(&scope, &raw_body);
+            });
             self.draft.set(String::new());
             self.mount_chips.set(Vec::new());
             return;
         }
         if let Some(project) = self.focused_project() {
+            let sent = body.clone();
             if let Err(message) = self.start_with_input(&project, body, steer, mounts) {
                 self.toast.set(Some((message, false)));
                 return;
             }
+            self.prompt_history.with(|h| h.record(&scope, &sent));
+            self.composer_chips.update(|c| {
+                let _ = c.take_payload(&scope, &raw_body);
+            });
             self.draft.set(String::new());
             self.mount_chips.set(Vec::new());
             return;

@@ -11,6 +11,19 @@ fn active_label(raw: &str, tty: bool) -> &'static str {
     }
 }
 
+/// Cycles the default approval posture (`Ask -> Smart -> Trusted -> Ask`)
+/// and persists the updated preference.
+pub(crate) fn cycle_default_posture(store: Store) -> Posture {
+    let next = match store.default_posture.get_untracked() {
+        Posture::Governed => Posture::Smart,
+        Posture::Smart => Posture::Trusted,
+        Posture::Trusted => Posture::Governed,
+    };
+    store.default_posture.set(next);
+    store.persist_prefs();
+    next
+}
+
 pub(crate) fn approval_control(store: Store, live: bool) -> View {
     let open = signal(false);
     let parts = use_popover_parts(
@@ -25,25 +38,28 @@ pub(crate) fn approval_control(store: Store, live: bool) -> View {
         }
     };
     let anchor = element_ref();
-    let trigger = parts.bind_trigger(
-        row()
-            .cursor_pointer()
-            .h(px(24.))
-            .pl(px(8.))
-            .pr(px(6.))
-            .gap(px(2.))
-            .rounded(px(R_SM))
-            .hover(|s| s.bg(ink::hover()))
-            .element_ref(&anchor)
-            .child(small(current).text_color(move || {
-                if current() == "Full access" {
-                    ink::danger()
-                } else {
-                    ink::muted()
-                }
-            }))
-            .child(dropdown_chevron(true)),
-    );
+    let mut trigger_row = row()
+        .cursor_pointer()
+        .h(px(24.))
+        .pl(px(8.))
+        .pr(px(6.))
+        .gap(px(2.))
+        .rounded(px(R_SM))
+        .hover(|s| s.bg(ink::hover()))
+        .element_ref(&anchor)
+        .child(small(current).text_color(move || {
+            if current() == "Full access" {
+                ink::danger()
+            } else {
+                ink::muted()
+            }
+        }))
+        .child(dropdown_chevron(true));
+    if !live {
+        trigger_row =
+            trigger_row.tooltip(crate::desktop::hint("Default approvals · ⇧Tab to cycle"));
+    }
+    let trigger = parts.bind_trigger(trigger_row);
     view().child(trigger).child(when(
         move || open.get(),
         move || {
@@ -167,5 +183,20 @@ mod tests {
         }
         assert_eq!(active_label("", true), "Terminal");
         assert_eq!(Posture::Governed.to_wire(), "governed");
+    }
+
+    #[test]
+    fn cycle_default_posture_wraps_ask_smart_trusted() {
+        let (mut harness, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        harness.with_agent(move |_| {
+            store.default_posture.set(Posture::Governed);
+            assert_eq!(cycle_default_posture(store), Posture::Smart);
+            assert_eq!(store.default_posture.get_untracked(), Posture::Smart);
+            assert_eq!(cycle_default_posture(store), Posture::Trusted);
+            assert_eq!(store.default_posture.get_untracked(), Posture::Trusted);
+            assert_eq!(cycle_default_posture(store), Posture::Governed);
+            assert_eq!(store.default_posture.get_untracked(), Posture::Governed);
+        });
     }
 }
