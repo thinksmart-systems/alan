@@ -4,10 +4,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use alan_ap::InProcessTransport;
-use alan_kernel::{Access, Credentials, LiveNamespace, Namespace, ProcFs};
-use alan_service_manager::{REMOTE_ACCESS_EXECUTABLE, RemoteAccessConfig, RemoteAccessService};
+use alan_agent_engine::{AgentProcessConfig, LlmClient, ToolRegistry};
+use alan_llm::MockLlmProvider;
+use alan_service_manager::RemoteAccessService;
 use tokio::sync::Semaphore;
+
+use crate::{AlanOsHost, HostBootConfig, HostEndpointPaths};
 
 use super::super::dial::build_endpoint;
 use super::super::pairing::PendingPairingRegistry;
@@ -28,27 +30,24 @@ fn loopback_addr(ep: &iroh::Endpoint) -> iroh::EndpointAddr {
     addr
 }
 
-async fn dummy_service() -> Arc<RemoteAccessService> {
-    let procfs = ProcFs::new();
-    let mut ns = Namespace::new();
-    ns.mount(
-        "/proc",
-        InProcessTransport::new(Arc::new(procfs.for_spawner(
-            None,
-            Namespace::new(),
-            Credentials::system(),
-        ))),
-        Access::ReadWrite,
-    );
-    for exec in [REMOTE_ACCESS_EXECUTABLE, "/bin/alan-shell"] {
-        ns.mount(
-            exec,
-            InProcessTransport::new(Arc::new(alan_ap::reference::MemFs::empty())),
-            Access::ReadOnly,
-        );
-    }
-    let live_ns = LiveNamespace::new(ns);
-    RemoteAccessService::new(procfs, live_ns, None, RemoteAccessConfig::default())
+async fn dummy_service() -> (tempfile::TempDir, AlanOsHost, Arc<RemoteAccessService>) {
+    let runtime = tempfile::tempdir().expect("tempdir");
+    let paths = HostEndpointPaths::from_runtime_dir(runtime.path()).expect("paths");
+    let host = AlanOsHost::boot(
+        HostBootConfig::ephemeral(
+            AgentProcessConfig::default(),
+            LlmClient::new(MockLlmProvider::new()),
+            ToolRegistry::new(),
+        ),
+        paths,
+    )
+    .await
+    .expect("boot host");
+    let service = host
+        .enable_remote_access()
+        .await
+        .expect("enable remote access");
+    (runtime, host, service)
 }
 
 #[test]
@@ -155,7 +154,7 @@ async fn pairing_handler_times_out_slowloris_peer_and_releases_semaphore() {
 async fn live_server_bounds_concurrent_pairing_handlers_at_eight() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = RemoteHostStore::from_root(dir.path().join("remote")).expect("store");
-    let service = dummy_service().await;
+    let (_runtime, _host, service) = dummy_service().await;
     let server = IrohRemoteServer::start(
         store,
         service,
@@ -232,7 +231,7 @@ async fn ap_stream_header_read_times_out_when_peer_stalls() {
     .await
     .expect("server ep");
     let server_addr = loopback_addr(&server_ep);
-    let service = dummy_service().await;
+    let (_runtime, _host, service) = dummy_service().await;
 
     let server_task = tokio::spawn({
         let server_ep = server_ep.clone();
