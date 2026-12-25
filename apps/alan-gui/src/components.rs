@@ -522,16 +522,10 @@ pub fn list_row_view(selected: impl Fn() -> bool + 'static) -> View {
         .px(px(8.0))
         .py(px(6.0))
         .rounded(px(R_SM))
-        .bg(move || {
-            if selected() {
-                if is_dark() {
-                    hex(0x233b63)
-                } else {
-                    hex(0xe0e9fb)
-                }
-            } else {
-                ink::clear()
-            }
+        .bg(move || match (selected(), is_dark()) {
+            (true, true) => hex(0x233b63),
+            (true, false) => hex(0xe0e9fb),
+            (false, _) => ink::clear(),
         })
         .cursor_pointer()
         .hover(|s| s.bg(ink::hover()))
@@ -786,6 +780,16 @@ pub fn badge(value: impl IntoReactive<SharedString>) -> View {
 /// Small neutral tag for short machine labels (isolation, `terminal`, `RO`).
 pub fn tag(value: impl IntoReactive<SharedString>) -> View {
     tag_toned(value, ink::muted, ink::select)
+}
+
+/// Warning-toned pill tag (amber text on soft amber wash).
+pub fn warn_pill(label: impl IntoReactive<SharedString>) -> View {
+    tag_toned(label, ink::wait, ink::warn_wash)
+}
+
+/// Danger-toned pill tag (red text on soft red wash).
+pub fn danger_pill(label: impl IntoReactive<SharedString>) -> View {
+    tag_toned(label, ink::danger, ink::danger_wash)
 }
 
 pub fn tag_toned(

@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(test, feature = "test-utils"))]
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[cfg(unix)]
 use tokio::net::UnixStream;
 
+#[cfg(any(test, feature = "test-utils"))]
 use super::policy::normalize_app_key;
 use super::types::{
     DesktopActionRequest, DesktopBackendError, DesktopBounds, DesktopUiElement,
@@ -63,24 +65,6 @@ pub struct NshAppDiscoveryManifest {
 pub trait NshAgentBridge: Send + Sync {
     /// Discover all currently reachable `nsh-agent/0.3` bridge endpoints.
     async fn discover_all(&self) -> Vec<NshBridgeEndpoint>;
-
-    /// Resolve an `nsh-agent/0.3` endpoint matching `app_id`, optional `bundle_id`, or `display_name`.
-    async fn discover_app(
-        &self,
-        app_id: &str,
-        bundle_id: Option<&str>,
-        display_name: &str,
-    ) -> Option<NshBridgeEndpoint> {
-        let targets = [
-            normalize_app_key(app_id),
-            bundle_id.map(normalize_app_key).unwrap_or_default(),
-            normalize_app_key(display_name),
-        ];
-        self.discover_all().await.into_iter().find(|ep| {
-            let ep_key = normalize_app_key(&ep.app_id);
-            targets.iter().any(|t| !t.is_empty() && t == &ep_key)
-        })
-    }
 
     /// Fetch a structured `nsh-agent/0.3` semantic snapshot (`method = "snapshot"`).
     async fn snapshot(&self, endpoint: &NshBridgeEndpoint) -> Result<Value, DesktopBackendError>;
@@ -692,12 +676,14 @@ impl NshAgentBridge for UnixNshAgentBridge {
 }
 
 /// Recorded `nsh-agent/0.3` action call captured by [`MemoryNshAgentBridge`].
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordedNshAction {
     pub app_id: String,
     pub params: Value,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Default)]
 struct MemoryNshState {
     endpoints: BTreeMap<String, NshBridgeEndpoint>,
@@ -712,12 +698,14 @@ struct MemoryNshState {
 }
 
 /// Deterministic in-memory [`NshAgentBridge`] for automated tests on macOS and Linux CI.
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Clone, Default)]
 pub struct MemoryNshAgentBridge {
     state: Arc<Mutex<MemoryNshState>>,
     in_flight_act_started: Arc<tokio::sync::Notify>,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl MemoryNshAgentBridge {
     /// Create an empty [`MemoryNshAgentBridge`].
     pub fn new() -> Self {
@@ -812,6 +800,7 @@ impl MemoryNshAgentBridge {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[async_trait]
 impl NshAgentBridge for MemoryNshAgentBridge {
     async fn discover_all(&self) -> Vec<NshBridgeEndpoint> {

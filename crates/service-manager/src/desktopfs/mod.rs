@@ -34,20 +34,19 @@ use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::sync::{Mutex, watch};
 
 pub use nsh_bridge::{
-    DEFAULT_NSH_IPC_TIMEOUT, MAX_NSH_IPC_LINE_BYTES, MemoryNshAgentBridge, NshActEvaluation,
-    NshAgentBridge, NshAppDiscoveryManifest, NshBridgeEndpoint, RecordedNshAction,
-    UnixNshAgentBridge, build_nsh_act_params, evaluate_nsh_act_result,
-    extract_ui_elements_from_nsh_snapshot, redact_nsh_confirm_tokens,
+    DEFAULT_NSH_IPC_TIMEOUT, MAX_NSH_IPC_LINE_BYTES, NshActEvaluation, NshAgentBridge,
+    NshAppDiscoveryManifest, NshBridgeEndpoint, UnixNshAgentBridge, build_nsh_act_params,
+    evaluate_nsh_act_result, extract_ui_elements_from_nsh_snapshot, redact_nsh_confirm_tokens,
 };
-pub use platform::{
-    DesktopPlatform, MemoryDesktopPlatform, RecordedAccessibilityAction,
-    UnavailableDesktopPlatform, default_platform,
-};
+#[cfg(any(test, feature = "test-utils"))]
+pub use nsh_bridge::{MemoryNshAgentBridge, RecordedNshAction};
+pub use platform::{DesktopPlatform, UnavailableDesktopPlatform, default_platform};
+#[cfg(any(test, feature = "test-utils"))]
+pub use platform::{MemoryDesktopPlatform, RecordedAccessibilityAction};
 pub use policy::{
     AppAllowlist, AppCtlCommand, SensitiveSurfaceKind, SensitiveSurfaceMatch, TopCtlCommand,
-    action_fingerprint, app_ctl_fingerprint, classify_sensitive_app, classify_sensitive_window,
-    normalize_app_key, parse_app_ctl, parse_single_line_ctl, parse_top_ctl, snapshot_fingerprint,
-    valid_app_id,
+    action_fingerprint, classify_sensitive_app, classify_sensitive_window, normalize_app_key,
+    parse_app_ctl, parse_single_line_ctl, parse_top_ctl, snapshot_fingerprint, valid_app_id,
 };
 pub use types::{
     COMPANION_OVERLAY_WINDOW_TITLE, CancelSnapshot, DesktopActionOutcome, DesktopActionReceipt,

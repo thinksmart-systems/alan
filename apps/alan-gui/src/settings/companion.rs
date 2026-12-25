@@ -22,14 +22,6 @@ use crate::state::Store;
 
 use super::{page_header, page_shell, pill_tag, section_head, setting_row, status_pill};
 
-fn warn_pill(label: impl IntoReactive<SharedString>) -> View {
-    tag_toned(label, ink::wait, ink::warn_wash)
-}
-
-fn danger_pill(label: impl IntoReactive<SharedString>) -> View {
-    tag_toned(label, ink::danger, ink::danger_wash)
-}
-
 /// Off-page descriptors published when Settings dialog is closed.
 pub(super) fn off_page_descriptors() -> Vec<OffPageDescriptor> {
     vec![

@@ -460,20 +460,7 @@ impl<B: BrowserBackend> BrowserFs<B> {
                     .map_err(|e| e.code)?;
                 Ok(join_lines(entries.into_iter().map(|e| e.name)))
             }
-            Node::DownloadFile(name) => {
-                let mut state = self.state.lock().await;
-                state.context_tainted_reads = state.context_tainted_reads.saturating_add(1);
-                drop(state);
-                self.backend_read_download(
-                    self.active_backend(),
-                    name,
-                    0,
-                    MAX_DOWNLOAD_BYTES as u32,
-                )
-                .await
-                .map_err(|e| e.code)
-            }
-            Node::TabEvents(_, _) => Err(ErrorCode::Unsupported),
+            Node::DownloadFile(_) | Node::TabEvents(_, _) => Err(ErrorCode::Unsupported),
             _ => unreachable!("handled by static_bytes"),
         }
     }

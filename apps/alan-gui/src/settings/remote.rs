@@ -13,14 +13,6 @@ use crate::state::Store;
 
 use super::{page_header, page_shell, pill_tag, section_head, setting_row, status_pill};
 
-fn warn_pill(label: impl IntoReactive<SharedString>) -> View {
-    tag_toned(label, ink::wait, ink::warn_wash)
-}
-
-fn danger_pill(label: impl IntoReactive<SharedString>) -> View {
-    tag_toned(label, ink::danger, ink::danger_wash)
-}
-
 fn qr_card(store: Store, token: PairingTokenDto) -> View {
     let svg_path = token.qr_svg_path.clone();
     let qr_size = token.qr_size;

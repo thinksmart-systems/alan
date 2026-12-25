@@ -507,7 +507,7 @@ impl AppleContainerSubstrate {
         if needs_restart {
             channel_pid.store(0, Ordering::Release);
             if let Some(mut ch) = session.channel.take() {
-                ch.kill_and_wait(false).await;
+                ch.kill_and_wait().await;
             }
             Self::force_stop_container(&session.cli, vm_id).await;
             let _ = std::fs::remove_file(session.spec.rootfs_dir.join(APPLE_RESTORE_PENDING_FILE));
@@ -765,43 +765,11 @@ impl VmSubstrate for AppleContainerSubstrate {
             // past an error, while preserving the persistent container rootfs for clean recovery.
             channel_pid.store(0, Ordering::Release);
             if let Some(mut ch) = session.channel.take() {
-                ch.kill_and_wait(false).await;
+                ch.kill_and_wait().await;
             }
             Self::force_stop_container(&session.cli, &handle.vm_id).await;
         }
         res
-    }
-
-    async fn suspend_for_snapshot(&self, handle: &VmInstanceHandle) -> Result<()> {
-        let (channel_pid, session_arc) = self.get_session_entry(&handle.vm_id)?;
-        let mut session = session_arc.lock().await;
-        Self::ensure_healthy_channel(&mut session, &channel_pid, &handle.vm_id).await?;
-        // Flush guest filesystem buffers before archiving writable rootfs state so zero in-flight
-        // writes race with `tar`, then stop the microVM before APFS `clonefile(2)`.
-        if let Some(ch) = session.channel.as_mut() {
-            let _ = ch
-                .exec(&handle.vm_id, "sync", Some(Duration::from_secs(10)))
-                .await;
-        }
-        Self::capture_rootfs_overlay_to(&session.cli, &handle.vm_id, &session.spec.rootfs_dir)
-            .await?;
-        Self::stop_container_only(&session.cli, &handle.vm_id).await?;
-        channel_pid.store(0, Ordering::Release);
-        if let Some(mut ch) = session.channel.take() {
-            ch.kill_and_wait(false).await;
-        }
-        Ok(())
-    }
-
-    async fn resume_after_snapshot(&self, handle: &VmInstanceHandle) -> Result<()> {
-        let (channel_pid, session_arc) = self.get_session_entry(&handle.vm_id)?;
-        let mut session = session_arc.lock().await;
-        let _ = std::fs::remove_file(session.spec.rootfs_dir.join(APPLE_RESTORE_PENDING_FILE));
-        let channel = Self::spawn_attached_channel(&session.cli, &handle.vm_id).await?;
-        invalidate_apple_rootfs_capture_freshness(&session.spec.workstation_root);
-        channel_pid.store(channel.pid(), Ordering::Release);
-        session.channel = Some(channel);
-        Ok(())
     }
 
     async fn stop(&self, handle: &VmInstanceHandle) -> Result<()> {
@@ -834,7 +802,7 @@ impl VmSubstrate for AppleContainerSubstrate {
                     .await;
                     entry.channel_pid.store(0, Ordering::Release);
                     if let Some(mut ch) = session.channel.take() {
-                        ch.kill_and_wait(false).await;
+                        ch.kill_and_wait().await;
                     }
                     return res;
                 }
@@ -849,7 +817,7 @@ impl VmSubstrate for AppleContainerSubstrate {
                     &entry.rootfs_dir,
                 )
                 .await;
-                super::substrate_linux::kill_process_group_pid_sync(&entry.channel_pid, None);
+                super::substrate_linux::kill_process_group_pid_sync(&entry.channel_pid);
                 res
             }
             None => {
@@ -866,7 +834,7 @@ impl VmSubstrate for AppleContainerSubstrate {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&handle.vm_id)
         {
-            super::substrate_linux::kill_process_group_pid_sync(&entry.channel_pid, None);
+            super::substrate_linux::kill_process_group_pid_sync(&entry.channel_pid);
         }
         if let Ok(cli) = Self::resolve_verified_cli() {
             let _ = std::process::Command::new(cli)
@@ -884,10 +852,10 @@ impl VmSubstrate for AppleContainerSubstrate {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(vm_id);
         if let Some(entry) = entry {
-            super::substrate_linux::kill_process_group_pid_sync(&entry.channel_pid, None);
+            super::substrate_linux::kill_process_group_pid_sync(&entry.channel_pid);
             let mut session = entry.session.lock().await;
             if let Some(mut ch) = session.channel.take() {
-                ch.kill_and_wait(false).await;
+                ch.kill_and_wait().await;
             }
         }
         let Ok(cli) = Self::resolve_verified_cli() else {

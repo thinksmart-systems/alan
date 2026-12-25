@@ -143,14 +143,6 @@ pub trait VmSubstrate: Send + Sync {
         }
     }
 
-    /// Flush guest buffers and suspend all guest execution/mutations for the duration of an
-    /// online snapshot clone so background guest writers cannot mutate `disk/` mid-clone.
-    async fn suspend_for_snapshot(&self, handle: &VmInstanceHandle) -> Result<()>;
-
-    /// Resume a guest previously suspended by [`VmSubstrate::suspend_for_snapshot`], restoring
-    /// normal execution (must always be invoked after snapshot clone, including on clone errors).
-    async fn resume_after_snapshot(&self, handle: &VmInstanceHandle) -> Result<()>;
-
     /// Gracefully stop the running persistent VM while keeping its private disk intact.
     async fn stop(&self, handle: &VmInstanceHandle) -> Result<()>;
 
@@ -210,14 +202,6 @@ impl VmSubstrate for UnavailableVmSubstrate {
     }
 
     async fn exec(&self, _handle: &VmInstanceHandle, _command: &str) -> Result<VmExecOutput> {
-        bail!("{}", self.reason)
-    }
-
-    async fn suspend_for_snapshot(&self, _handle: &VmInstanceHandle) -> Result<()> {
-        bail!("{}", self.reason)
-    }
-
-    async fn resume_after_snapshot(&self, _handle: &VmInstanceHandle) -> Result<()> {
         bail!("{}", self.reason)
     }
 

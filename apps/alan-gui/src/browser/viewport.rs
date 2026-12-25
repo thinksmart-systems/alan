@@ -17,14 +17,6 @@ use crate::tactile;
 
 use super::{BrowserActionKind, BrowserStatusDto, HighImpactYieldDto};
 
-fn warn_pill(label: impl IntoReactive<SharedString>) -> View {
-    tag_toned(label, ink::wait, ink::warn_wash)
-}
-
-fn danger_pill(label: impl IntoReactive<SharedString>) -> View {
-    tag_toned(label, ink::danger, ink::danger_wash)
-}
-
 fn ok_pill(label: impl IntoReactive<SharedString>) -> View {
     tag_toned(label, ink::run, ink::run_wash)
 }

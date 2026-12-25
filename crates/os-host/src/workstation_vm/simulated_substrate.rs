@@ -2,10 +2,10 @@
 //!
 //! Operates strictly on the Workstation's managed private disk image, persistent rootfs, and
 //! personal directory (zero ambient `$HOME` access) while exercising the real dual-volume
-//! lifecycle, real `AlanOsHost` `aP` attachment endpoint, VM-routed `bash` execution,
-//! suspend/resume snapshot quiescing, and real `aP` host-projection socket boundary.
+//! lifecycle, real `AlanOsHost` `aP` attachment endpoint, VM-routed `bash` execution, and
+//! real `aP` host-projection socket boundary.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -19,10 +19,7 @@ use super::substrate::{
 #[derive(Debug, Default)]
 struct SimulatedState {
     running: HashMap<String, VmLaunchSpec>,
-    suspended: HashSet<String>,
     recorded_commands: Vec<String>,
-    suspend_count: usize,
-    resume_count: usize,
 }
 
 /// Deterministic in-process VM substrate harness for CI and unit/integration tests.
@@ -54,21 +51,6 @@ impl SimulatedVmSubstrate {
             .recorded_commands
             .clone()
     }
-
-    /// Count of `(suspend_for_snapshot, resume_after_snapshot)` calls observed.
-    pub fn suspend_resume_counts(&self) -> (usize, usize) {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        (guard.suspend_count, guard.resume_count)
-    }
-
-    /// Whether `vm_id` is currently suspended for an online snapshot.
-    pub fn is_suspended(&self, vm_id: &str) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .suspended
-            .contains(vm_id)
-    }
 }
 
 #[async_trait]
@@ -89,7 +71,6 @@ impl VmSubstrate for SimulatedVmSubstrate {
             "simulated VM requires provisioned private disk, rootfs, and personal dir"
         );
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.suspended.remove(&spec.vm_id);
         guard.running.insert(spec.vm_id.clone(), spec.clone());
         Ok(VmInstanceHandle {
             backend: VmBackendKind::Simulated,
@@ -102,11 +83,6 @@ impl VmSubstrate for SimulatedVmSubstrate {
     async fn exec(&self, handle: &VmInstanceHandle, command: &str) -> Result<VmExecOutput> {
         let spec = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            ensure!(
-                !guard.suspended.contains(&handle.vm_id),
-                "simulated VM `{}` is suspended for snapshot",
-                handle.vm_id
-            );
             let spec = guard
                 .running
                 .get(&handle.vm_id)
@@ -241,50 +217,19 @@ impl VmSubstrate for SimulatedVmSubstrate {
         bail!("unsupported simulated VM command `{trimmed}`")
     }
 
-    async fn suspend_for_snapshot(&self, handle: &VmInstanceHandle) -> Result<()> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        ensure!(
-            guard.running.contains_key(&handle.vm_id),
-            "simulated VM `{}` is not running",
-            handle.vm_id
-        );
-        ensure!(
-            guard.suspended.insert(handle.vm_id.clone()),
-            "simulated VM `{}` is already suspended",
-            handle.vm_id
-        );
-        guard.suspend_count += 1;
-        Ok(())
-    }
-
-    async fn resume_after_snapshot(&self, handle: &VmInstanceHandle) -> Result<()> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        ensure!(
-            guard.running.contains_key(&handle.vm_id),
-            "simulated VM `{}` is not running",
-            handle.vm_id
-        );
-        guard.suspended.remove(&handle.vm_id);
-        guard.resume_count += 1;
-        Ok(())
-    }
-
     async fn stop(&self, handle: &VmInstanceHandle) -> Result<()> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.suspended.remove(&handle.vm_id);
         guard.running.remove(&handle.vm_id);
         Ok(())
     }
 
     fn stop_sync_on_drop(&self, handle: &VmInstanceHandle) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.suspended.remove(&handle.vm_id);
         guard.running.remove(&handle.vm_id);
     }
 
     async fn delete(&self, vm_id: &str) -> Result<()> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.suspended.remove(vm_id);
         guard.running.remove(vm_id);
         Ok(())
     }

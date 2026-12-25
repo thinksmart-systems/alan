@@ -1,10 +1,13 @@
 //! Internal fid, state cache, node identity, and pure formatting helpers for `GithubFs`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::hash::{Hash, Hasher};
 
 use alan_ap::{ErrorCode, Fid, FileKind, Offset, OpenMode, Qid, Stream, VersionTable};
 use chrono::Utc;
+
+pub(super) use crate::fileserver_util::{
+    encode_pretty_json, join_lines, parse_single_line_ctl, slice_bytes,
+};
 
 use super::backend::{
     CreatedIssue, GithubStatusSnapshot, IssueRecord, MAX_CTL_BYTES, MAX_DOC_BYTES, PullRecord,
@@ -95,23 +98,14 @@ impl GithubFid {
         data: &[u8],
         max_bytes: usize,
     ) -> Result<u32, ErrorCode> {
-        if self.write_failed {
-            return Err(ErrorCode::BadRequest);
-        }
-        let Ok(start) = usize::try_from(offset) else {
-            self.write_failed = true;
-            return Err(ErrorCode::BadRequest);
-        };
-        let Some(end) = start.checked_add(data.len()).filter(|e| *e <= max_bytes) else {
-            self.write_failed = true;
-            return Err(ErrorCode::BadRequest);
-        };
-        if self.write_buf.len() < end {
-            self.write_buf.resize(end, 0);
-        }
-        self.write_buf[start..end].copy_from_slice(data);
-        self.wrote = true;
-        Ok(data.len() as u32)
+        crate::fileserver_util::buffer_write(
+            &mut self.write_buf,
+            &mut self.wrote,
+            &mut self.write_failed,
+            offset,
+            data,
+            max_bytes,
+        )
     }
 }
 
@@ -329,40 +323,6 @@ pub(super) fn parse_positive_u64(raw: &str) -> Option<u64> {
     raw.parse::<u64>().ok().filter(|n| *n > 0)
 }
 
-pub(super) fn parse_single_line_ctl(bytes: &[u8]) -> Result<String, ErrorCode> {
-    let text = std::str::from_utf8(bytes).map_err(|_| ErrorCode::BadRequest)?;
-    if text.contains('\0') {
-        return Err(ErrorCode::BadRequest);
-    }
-    let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
-        return Err(ErrorCode::BadRequest);
-    }
-    Ok(trimmed.to_string())
-}
-
-pub(super) fn join_lines(lines: impl IntoIterator<Item = String>) -> Vec<u8> {
-    lines
-        .into_iter()
-        .collect::<Vec<_>>()
-        .join("\n")
-        .into_bytes()
-}
-
-pub(super) fn encode_pretty_json<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, ErrorCode> {
-    let mut bytes = serde_json::to_vec_pretty(value).map_err(|_| ErrorCode::Io)?;
-    bytes.push(b'\n');
-    Ok(bytes)
-}
-
-pub(super) fn slice_bytes(bytes: &[u8], offset: Offset, count: u32) -> Vec<u8> {
-    let start = usize::try_from(offset)
-        .unwrap_or(usize::MAX)
-        .min(bytes.len());
-    let end = start.saturating_add(count as usize).min(bytes.len());
-    bytes[start..end].to_vec()
-}
-
 fn node_identity(node: &Node) -> (FileKind, u64) {
     let kind = match node {
         Node::Root
@@ -386,7 +346,5 @@ fn node_identity(node: &Node) -> (FileKind, u64) {
         | Node::PullReviews(_, _)
         | Node::PullCtl(_, _) => FileKind::File,
     };
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    node.hash(&mut hasher);
-    (kind, hasher.finish())
+    crate::fileserver_util::node_identity(kind, node)
 }

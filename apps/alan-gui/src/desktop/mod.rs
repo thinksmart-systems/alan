@@ -9,6 +9,7 @@ mod look;
 mod menu;
 mod namespace;
 mod surface;
+mod update_popover;
 mod welcome;
 use crate::model::MountChip;
 use crate::state::{Instance, StageTab, Store};
