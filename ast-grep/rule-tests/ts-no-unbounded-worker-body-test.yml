@@ -1,0 +1,29 @@
+id: ts-no-unbounded-worker-body
+valid:
+  - |
+    async function handle(request: Request) {
+      const raw = await readBoundedBody(request, MAX_REQUEST_BYTES);
+      return raw;
+    }
+  - |
+    async function upstream(apnsResp: Response) {
+      const text = await apnsResp.text();
+      return text;
+    }
+invalid:
+  - |
+    async function badArrayBuffer(request: Request) {
+      return await request.arrayBuffer();
+    }
+  - |
+    async function badText(request: Request) {
+      return await request.text();
+    }
+  - |
+    async function badJson(request: Request) {
+      return await request.json();
+    }
+  - |
+    async function badShortReq(req: Request) {
+      return await req.json();
+    }

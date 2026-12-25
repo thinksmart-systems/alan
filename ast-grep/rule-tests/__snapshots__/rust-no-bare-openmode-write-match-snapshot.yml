@@ -1,0 +1,97 @@
+id: rust-no-bare-openmode-write-match
+snapshots:
+  ? |
+    fn bad_match_arm(mode: OpenMode) -> bool {
+        match mode {
+            OpenMode::Write | OpenMode::ReadWrite => true,
+            _ => false,
+        }
+    }
+  : labels:
+    - source: OpenMode::Write | OpenMode::ReadWrite => true,
+      style: primary
+      start: 68
+      end: 114
+    - source: OpenMode::Write | OpenMode::ReadWrite
+      style: secondary
+      start: 68
+      end: 105
+  ? |
+    fn bad_matches(mode: OpenMode) -> bool {
+        matches!(mode, OpenMode::Write | OpenMode::ReadWrite)
+    }
+  : labels:
+    - source: matches!(mode, OpenMode::Write | OpenMode::ReadWrite)
+      style: primary
+      start: 45
+      end: 98
+    - source: matches
+      style: secondary
+      start: 45
+      end: 52
+    - source: (mode, OpenMode::Write | OpenMode::ReadWrite)
+      style: secondary
+      start: 53
+      end: 98
+  ? |
+    fn bad_matches_reversed(mode: OpenMode) -> bool {
+        matches!(mode, OpenMode::ReadWrite | OpenMode::Write)
+    }
+  : labels:
+    - source: matches!(mode, OpenMode::ReadWrite | OpenMode::Write)
+      style: primary
+      start: 54
+      end: 107
+    - source: matches
+      style: secondary
+      start: 54
+      end: 61
+    - source: (mode, OpenMode::ReadWrite | OpenMode::Write)
+      style: secondary
+      start: 62
+      end: 107
+  ? |
+    fn bad_matches_some(mode: Option<OpenMode>) -> bool {
+        matches!(mode, Some(OpenMode::Write | OpenMode::ReadWrite))
+    }
+  : labels:
+    - source: matches!(mode, Some(OpenMode::Write | OpenMode::ReadWrite))
+      style: primary
+      start: 58
+      end: 117
+    - source: matches
+      style: secondary
+      start: 58
+      end: 65
+    - source: (mode, Some(OpenMode::Write | OpenMode::ReadWrite))
+      style: secondary
+      start: 66
+      end: 117
+  ? |
+    fn bad_multiline(mode: OpenMode) -> bool {
+        matches!(
+            mode,
+            OpenMode::Write | OpenMode::ReadWrite
+        )
+    }
+  : labels:
+    - source: |-
+        matches!(
+                mode,
+                OpenMode::Write | OpenMode::ReadWrite
+            )
+      style: primary
+      start: 47
+      end: 122
+    - source: matches
+      style: secondary
+      start: 47
+      end: 54
+    - source: |-
+        (
+                mode,
+                OpenMode::Write | OpenMode::ReadWrite
+            )
+      style: secondary
+      start: 55
+      end: 122

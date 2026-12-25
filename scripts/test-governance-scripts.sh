@@ -313,4 +313,10 @@ expect_pass "source-size all-zero base ref fallback" \
     env ALAN_QUALITY_BASE_REF="0000000000000000000000000000000000000000" \
     bash "$repo_root/scripts/check-rust-source-size.sh"
 
+# ---------------------------------------------------------------------------
+# 4. check-dead-exports.py
+# ---------------------------------------------------------------------------
+expect_pass "dead-exports unit tests" \
+    python3 "$repo_root/scripts/test_dead_exports.py"
+
 printf 'Governance script self-tests passed.\n'

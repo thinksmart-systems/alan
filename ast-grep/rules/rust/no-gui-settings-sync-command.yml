@@ -1,0 +1,76 @@
+id: rust-no-gui-settings-sync-command
+language: rust
+severity: error
+message: "Avoid blocking `Command::new(...).output()` in `apps/alan-gui/src/settings/`; run subprocesses asynchronously off the UI thread."
+note: >-
+  Synchronous subprocess execution inside settings views stalls the NSH UI
+  event loop and drops frames. Dispatch CLI/host probes through background
+  worker tasks instead.
+files:
+  - "apps/alan-gui/src/settings/**/*.rs"
+ignores:
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/*_test.rs"
+  - "**/*_tests.rs"
+  - "**/*_tests/**"
+  - "**/*_tests_extra.rs"
+  - "**/test_*.rs"
+  - "**/build.rs"
+  - "**/benches/**"
+  - "**/examples/**"
+rule:
+  all:
+    - any:
+        - all:
+            - pattern: $CMD.output()
+            - has:
+                stopBy: end
+                any:
+                  - pattern: Command::new($$$)
+                  - pattern: std::process::Command::new($$$)
+                  - pattern: "::std::process::Command::new($$$)"
+            - not:
+                inside:
+                  kind: await_expression
+        - all:
+            - pattern: $VAR.output()
+            - not:
+                inside:
+                  kind: await_expression
+            - inside:
+                stopBy: end
+                kind: block
+                has:
+                  stopBy: end
+                  any:
+                    - pattern: let mut $VAR = Command::new($$$);
+                    - pattern: let $VAR = Command::new($$$);
+                    - pattern: let mut $VAR = std::process::Command::new($$$);
+                    - pattern: let $VAR = std::process::Command::new($$$);
+                    - pattern: "let mut $VAR = ::std::process::Command::new($$$);"
+                    - pattern: "let $VAR = ::std::process::Command::new($$$);"
+    - not:
+        inside:
+          stopBy: end
+          any:
+            - kind: mod_item
+              follows:
+                stopBy:
+                  not:
+                    any:
+                      - kind: attribute_item
+                      - kind: line_comment
+                      - kind: block_comment
+                kind: attribute_item
+                regex: '^#\[\s*cfg\s*\(\s*test\s*\)\s*\]$'
+            - kind: function_item
+              follows:
+                stopBy:
+                  not:
+                    any:
+                      - kind: attribute_item
+                      - kind: line_comment
+                      - kind: block_comment
+                kind: attribute_item
+                regex: '^#\[\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*::)*test(?:\s*\([^)]*\))?|cfg\s*\(\s*test\s*\))\s*\]$'

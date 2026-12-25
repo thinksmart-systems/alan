@@ -1,0 +1,33 @@
+id: rust-no-gui-settings-sync-command
+valid:
+  - |
+    async fn run_async() {
+        let _ = tokio::process::Command::new("alan").arg("status").output().await;
+    }
+  - |
+    fn non_command_output(hasher: Hasher) -> Vec<u8> {
+        hasher.output()
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn ok_in_test() {
+            let _ = std::process::Command::new("true").output();
+        }
+    }
+invalid:
+  - |
+    fn bad_direct() {
+        let _ = Command::new("alan").output();
+    }
+  - |
+    fn bad_chained() {
+        let _ = std::process::Command::new("alan").arg("status").output();
+    }
+  - |
+    fn bad_let_binding() {
+        let mut cmd = std::process::Command::new("alan");
+        cmd.arg("status");
+        let _ = cmd.output();
+    }

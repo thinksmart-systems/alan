@@ -1,0 +1,54 @@
+id: rust-no-duplicate-reserved-mnt-roots
+language: rust
+severity: error
+message: "Do not define duplicate reserved `/mnt/*` root lists; reuse canonical `RESERVED_MNT_ROOTS` / `RESERVED_MOUNT_NAMESPACE_ROOTS` from `crates/service-manager/src/runtime/embed_mounts.rs`."
+note: >-
+  Duplicated reserved `/mnt/*` name tables drift silently when new system
+  mounts are added. Keep `crates/service-manager/src/runtime/embed_mounts.rs`
+  as the single source of truth; the two existing cross-crate copies are
+  grandfathered until unified.
+ignores:
+  - "crates/service-manager/src/runtime/embed_mounts.rs"
+  # Pre-existing cross-crate copies tracked for future unification:
+  - "crates/alan/src/cli/host_serve_mounts.rs"
+  - "crates/agent-engine/src/runtime/mount_request_tool.rs"
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/*_test.rs"
+  - "**/*_tests.rs"
+  - "**/*_tests/**"
+  - "**/*_tests_extra.rs"
+  - "**/test_*.rs"
+  - "**/build.rs"
+  - "**/benches/**"
+  - "**/examples/**"
+rule:
+  all:
+    - kind: const_item
+    - has:
+        field: name
+        regex: '^RESERVED_(MNT|MOUNT)_(NAMES|ROOTS|NAMESPACE_ROOTS)$'
+    - not:
+        inside:
+          stopBy: end
+          any:
+            - kind: mod_item
+              follows:
+                stopBy:
+                  not:
+                    any:
+                      - kind: attribute_item
+                      - kind: line_comment
+                      - kind: block_comment
+                kind: attribute_item
+                regex: '^#\[\s*cfg\s*\(\s*test\s*\)\s*\]$'
+            - kind: function_item
+              follows:
+                stopBy:
+                  not:
+                    any:
+                      - kind: attribute_item
+                      - kind: line_comment
+                      - kind: block_comment
+                kind: attribute_item
+                regex: '^#\[\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*::)*test(?:\s*\([^)]*\))?|cfg\s*\(\s*test\s*\))\s*\]$'

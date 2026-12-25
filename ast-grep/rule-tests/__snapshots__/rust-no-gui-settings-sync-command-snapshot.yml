@@ -1,0 +1,52 @@
+id: rust-no-gui-settings-sync-command
+snapshots:
+  ? |
+    fn bad_chained() {
+        let _ = std::process::Command::new("alan").arg("status").output();
+    }
+  : labels:
+    - source: std::process::Command::new("alan").arg("status").output()
+      style: primary
+      start: 31
+      end: 88
+    - source: std::process::Command::new("alan")
+      style: secondary
+      start: 31
+      end: 65
+  ? |
+    fn bad_direct() {
+        let _ = Command::new("alan").output();
+    }
+  : labels:
+    - source: Command::new("alan").output()
+      style: primary
+      start: 30
+      end: 59
+    - source: Command::new("alan")
+      style: secondary
+      start: 30
+      end: 50
+  ? |
+    fn bad_let_binding() {
+        let mut cmd = std::process::Command::new("alan");
+        cmd.arg("status");
+        let _ = cmd.output();
+    }
+  : labels:
+    - source: cmd.output()
+      style: primary
+      start: 112
+      end: 124
+    - source: let mut cmd = std::process::Command::new("alan");
+      style: secondary
+      start: 27
+      end: 76
+    - source: |-
+        {
+            let mut cmd = std::process::Command::new("alan");
+            cmd.arg("status");
+            let _ = cmd.output();
+        }
+      style: secondary
+      start: 21
+      end: 127

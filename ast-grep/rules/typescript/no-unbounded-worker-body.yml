@@ -1,0 +1,21 @@
+id: ts-no-unbounded-worker-body
+language: typescript
+severity: error
+message: "Avoid unbounded request body reads (`.arrayBuffer()` / `.text()` / `.json()`) in the APNs wake bridge; use `readBoundedBody(request, MAX_REQUEST_BYTES)`."
+note: >-
+  Cloudflare Worker request helpers buffer the entire body in memory before
+  checking length. Always stream through `readBoundedBody` to enforce
+  `MAX_REQUEST_BYTES` incrementally.
+files:
+  - "services/apns-wake-bridge/src/**/*.ts"
+ignores:
+  - "**/test/**"
+  - "**/*.test.ts"
+rule:
+  any:
+    - pattern: $REQ.arrayBuffer()
+    - pattern: $REQ.text()
+    - pattern: $REQ.json()
+constraints:
+  REQ:
+    regex: '^(request|req)$'
