@@ -423,47 +423,133 @@ impl WorkstationToolExecutionAdapter {
         suffix: &Path,
         display_path: &Path,
     ) -> Result<()> {
-        // Walk up to the deepest existing ancestor, canonicalize it, verify containment inside
-        // `mount.host_root`, and re-check Layer 1 exclusions on the canonical relative path so
-        // symlinks like `$HOME/link -> $HOME/.ssh` cannot bypass Secret Guard policy.
-        let joined = mount.host_root.join(suffix);
-        let mut probe = joined.as_path();
-        let mut trailing: Vec<String> = Vec::new();
-        while !probe.exists() && probe.symlink_metadata().is_err() {
-            if let Some(name) = probe.file_name() {
-                trailing.push(name.to_string_lossy().into_owned());
+        // Iteratively expand all symlinks (including dangling, chained, and relative targets)
+        // component-by-component with a bounded hop count, failing closed on loops or metadata
+        // errors, then enforce BOTH `mount.host_root` containment and Layer 1 Secret Guard policy.
+        const MAX_SYMLINK_HOPS: usize = 40;
+        let mut queue: std::collections::VecDeque<std::ffi::OsString> = suffix
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(part) => Some(part.to_os_string()),
+                Component::ParentDir => Some(std::ffi::OsString::from("..")),
+                Component::CurDir => None,
+                Component::RootDir | Component::Prefix(_) => None,
+            })
+            .collect();
+        let mut current = mount.host_root.clone();
+        let mut hops = 0usize;
+
+        while let Some(part) = queue.pop_front() {
+            if part == "." {
+                continue;
             }
-            match probe.parent() {
-                Some(parent) if parent != probe => probe = parent,
+            if part == ".." {
+                if current != Path::new("/") {
+                    current.pop();
+                }
+                continue;
+            }
+            let candidate = current.join(&part);
+            match std::fs::symlink_metadata(&candidate) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    hops += 1;
+                    ensure!(
+                        hops <= MAX_SYMLINK_HOPS,
+                        "symlink loop resolving path `{}`",
+                        display_path.display()
+                    );
+                    let target = std::fs::read_link(&candidate).with_context(|| {
+                        format!("cannot read symlink for path `{}`", display_path.display())
+                    })?;
+                    let mut expanded = Vec::new();
+                    for comp in target.components() {
+                        match comp {
+                            Component::RootDir => {
+                                current = PathBuf::from("/");
+                            }
+                            Component::CurDir => {}
+                            Component::ParentDir => {
+                                expanded.push(std::ffi::OsString::from(".."));
+                            }
+                            Component::Normal(seg) => expanded.push(seg.to_os_string()),
+                            Component::Prefix(_) => {
+                                bail!(
+                                    "unsupported symlink target prefix in `{}`",
+                                    display_path.display()
+                                )
+                            }
+                        }
+                    }
+                    for seg in expanded.into_iter().rev() {
+                        queue.push_front(seg);
+                    }
+                }
+                Ok(_) => {
+                    current = candidate;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    current = candidate;
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "cannot inspect path `{}` for Secret Guard verification",
+                            display_path.display()
+                        )
+                    });
+                }
+            }
+        }
+
+        // Canonicalize the deepest existing ancestor (e.g. normalizing macOS APFS case or `/tmp`)
+        // while failing closed on any unexpected canonicalization error on an existing path.
+        let mut anc = current.as_path();
+        let mut missing_tail: Vec<String> = Vec::new();
+        while !anc.exists() && anc.symlink_metadata().is_err() {
+            if let Some(name) = anc.file_name() {
+                missing_tail.push(name.to_string_lossy().into_owned());
+            }
+            match anc.parent() {
+                Some(parent) if parent != anc => anc = parent,
                 _ => break,
             }
         }
-        if let Ok(canon) = dunce::canonicalize(probe) {
-            ensure!(
-                canon.starts_with(&mount.host_root),
-                "path `{}` resolves outside workstation mount {}",
-                display_path.display(),
-                mount.namespace_path.display()
-            );
-            let canonical_suffix = canon
-                .strip_prefix(&mount.host_root)
-                .context("checked workstation mount containment")?;
-            let mut canonical_segments: Vec<String> = canonical_suffix
-                .components()
-                .filter_map(|c| match c {
-                    Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
-                    _ => None,
-                })
-                .collect();
-            for tail in trailing.into_iter().rev() {
-                canonical_segments.push(tail);
-            }
-            ensure!(
-                !mount.tree.is_layer1_excluded(&canonical_segments),
-                "path `{}` is excluded by Secret Guard policy",
-                display_path.display()
-            );
+        let resolved_base = if anc.symlink_metadata().is_ok() {
+            dunce::canonicalize(anc).with_context(|| {
+                format!(
+                    "cannot canonicalize ancestor for path `{}`",
+                    display_path.display()
+                )
+            })?
+        } else {
+            anc.to_path_buf()
+        };
+        let mut final_path = resolved_base;
+        for tail in missing_tail.into_iter().rev() {
+            final_path.push(tail);
         }
+
+        ensure!(
+            final_path.starts_with(&mount.host_root),
+            "path `{}` resolves outside workstation mount {}",
+            display_path.display(),
+            mount.namespace_path.display()
+        );
+        let canonical_suffix = final_path
+            .strip_prefix(&mount.host_root)
+            .context("checked workstation mount containment")?;
+        let canonical_segments: Vec<String> = canonical_suffix
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        ensure!(
+            !mount.tree.is_layer1_excluded(&canonical_segments),
+            "path `{}` is excluded by Secret Guard policy",
+            display_path.display()
+        );
         Ok(())
     }
 }

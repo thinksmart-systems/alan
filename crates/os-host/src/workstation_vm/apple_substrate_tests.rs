@@ -189,6 +189,10 @@ fn apple_container_create_args_enforce_controlled_init_and_capability_drop() {
             && !no_proj_init.contains("--unlink-first"),
         "must preserve populated dirs on tar restore without --unlink-first"
     );
+    assert!(
+        no_proj_init.contains("chmod 0777 \"$d\""),
+        "non-projection init must fall back to chmod 0777 if VirtioFS rejects or ignores chown"
+    );
     let drop_pos = no_proj_init
         .find("exec setpriv --reuid=65534 --regid=65534 --clear-groups --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs")
         .expect("setpriv uid/gid + cap drop");
@@ -226,8 +230,12 @@ fn apple_container_create_args_enforce_controlled_init_and_capability_drop() {
         "projected Apple VM bind-mounts /mnt/personal onto Guest FUSE /mnt rather than a shadowed VirtioFS bind"
     );
     let with_proj_init = apple_controlled_init_with_proj_sh();
-    assert!(with_proj_init.contains("grep -q '^[^ ]* /mnt fuse' /proc/mounts"));
+    assert!(with_proj_init.contains("grep -q \"^[^ ]* /mnt fuse\" /proc/mounts"));
     assert!(with_proj_init.contains("mount --bind /personal /mnt/personal"));
+    assert!(with_proj_init.contains(
+        "setpriv --reuid=65534 --regid=65534 --clear-groups --bounding-set=-all,+sys_admin --inh-caps=-all,+sys_admin --ambient-caps=-all,+sys_admin -- /bin/sh -c"
+    ));
+    assert!(with_proj_init.contains("chmod 0777 \"$d\""));
     assert!(with_proj_init.contains("ALAN_MOUNT_HELPER_PID"));
     assert!(
         proj_args
@@ -859,4 +867,93 @@ async fn lock_free_kill_terminates_active_exec_and_loop_prefers_bash() {
         .expect("lock-free process-group kill must unblock active exec immediately")
         .expect("exec task joined");
     assert!(res.is_err(), "killed exec must terminate with error");
+}
+
+#[tokio::test]
+async fn apple_substrate_stop_completes_promptly_while_exec_holds_session_mutex() {
+    use super::substrate::{VmBackendKind, VmInstanceHandle, VmSubstrate};
+    use super::substrate_linux::LIBKRUN_GUEST_AGENT_LOOP_SH;
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let ws_root = dir.path().join("ws-busy-stop");
+    let rootfs = ws_root.join("disk/data/rootfs");
+    fs::create_dir_all(&rootfs).unwrap();
+    let gen_id = uuid::Uuid::new_v4();
+    fs::write(ws_root.join(".alan-apple-gen"), format!("{gen_id}\n")).unwrap();
+
+    let stop_marker = dir.path().join("container-stopped");
+    let fake_cli = dir.path().join("fake-container-busy-stop");
+    fs::write(
+        &fake_cli,
+        format!(
+            r#"#!/bin/sh
+case "$1" in
+  exec) printf 'captured-while-busy'; exit 0 ;;
+  stop) printf 'stopped' > '{}'; exit 0 ;;
+esac
+exit 1
+"#,
+            stop_marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cmd = tokio::process::Command::new("/bin/sh");
+    cmd.env("ALAN_GUEST_WORKDIR", "/tmp")
+        .args(["-c", LIBKRUN_GUEST_AGENT_LOOP_SH]);
+    let ch = FramedGuestChannel::spawn(cmd).await.unwrap();
+
+    let spec = VmLaunchSpec {
+        workstation_name: "busy-stop".to_string(),
+        workstation_root: ws_root.clone(),
+        vm_id: "alan-ws-busy-stop".to_string(),
+        runtime_dir: dir.path().join("rt"),
+        disk_image_path: ws_root.join("disk/image/private.img"),
+        personal_dir: ws_root.join("disk/data/personal"),
+        cache_dir: ws_root.join("disk/data/cache"),
+        browser_profile_dir: ws_root.join("disk/data/browser-profile"),
+        rootfs_dir: rootfs.clone(),
+        projection_ap_socket: None,
+        projection_mount_point: None,
+        cpus: 2,
+        memory_mib: 2048,
+        network_enabled: false,
+    };
+    let substrate = AppleContainerSubstrate::new();
+    let session_arc = substrate.insert_session_for_test(fake_cli, spec, ch);
+    let handle = VmInstanceHandle {
+        vm_id: "alan-ws-busy-stop".to_string(),
+        backend: VmBackendKind::AppleContainer,
+        pid: None,
+        detail: "test".to_string(),
+    };
+
+    // Start a real slow `exec` holding the per-VM session mutex, mirroring a hung 600s command.
+    let exec_task = tokio::spawn({
+        let sub = substrate.clone();
+        let h = handle.clone();
+        async move { sub.exec(&h, "sleep 30").await }
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        session_arc.try_lock().is_err(),
+        "slow exec should hold per-VM session mutex"
+    );
+
+    // `stop()` MUST complete promptly (< 6s), capture rootfs, stop container, and unblock `exec`!
+    tokio::time::timeout(Duration::from_secs(6), substrate.stop(&handle))
+        .await
+        .expect("AppleContainerSubstrate::stop must not block behind stuck exec")
+        .expect("stop succeeded");
+    assert_eq!(
+        fs::read(rootfs.join("rootfs-overlay.tar")).unwrap(),
+        b"captured-while-busy"
+    );
+    assert_eq!(fs::read_to_string(&stop_marker).unwrap(), "stopped");
+    let exec_res = tokio::time::timeout(Duration::from_secs(3), exec_task)
+        .await
+        .expect("stuck exec must unblock immediately after stop signals process group")
+        .expect("exec task joined");
+    assert!(exec_res.is_err());
 }

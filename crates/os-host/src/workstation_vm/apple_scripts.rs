@@ -156,7 +156,12 @@ pub(crate) fn apple_controlled_init_no_proj_sh() -> String {
          export PATH\n\
          {APPLE_RESTORE_ROOTFS_FN_SH}\
          restore_rootfs /var/lib/alan-rootfs /\n\
-         chown {uid}:{gid} /personal /var/lib/alan-cache /var/lib/alan-browser-profile 2>/dev/null || true\n\
+         for d in /personal /var/lib/alan-cache /var/lib/alan-browser-profile; do\n\
+             if [ -d \"$d\" ]; then\n\
+                 chown {uid}:{gid} \"$d\" 2>/dev/null || chmod 0777 \"$d\" 2>/dev/null || true\n\
+                 setpriv --reuid={uid} --regid={gid} --clear-groups -- test -w \"$d\" 2>/dev/null || chmod 0777 \"$d\" 2>/dev/null || true\n\
+             fi\n\
+         done\n\
          chmod 1777 /tmp 2>/dev/null || true\n\
          HOME=/personal\n\
          export HOME\n\
@@ -168,10 +173,10 @@ pub(crate) fn apple_controlled_init_no_proj_sh() -> String {
 
 /// Controlled PID 1 initialization phase run before dropping UID 0 and capabilities (with Host projection).
 ///
-/// Spawns a bounded one-shot mount helper (still holding `CAP_SYS_ADMIN` during controlled init)
-/// that bind-mounts full-POSIX VirtioFS `/personal` onto the `/mnt/personal` mountpoint exposed
-/// inside Guest FUSE `/mnt` as soon as `alan-guest-mount` mounts `/mnt`, and immediately exits
-/// before the non-root capability-free workload shell emits `alan-workstation-ready`.
+/// Spawns a bounded one-shot mount helper under the same unprivileged `APPLE_GUEST_UID`/`APPLE_GUEST_GID`
+/// (matching Linux FUSE `SessionACL::Owner` on `/mnt`) holding only `CAP_SYS_ADMIN` so it can
+/// bind-mount full-POSIX VirtioFS `/personal` onto `/mnt/personal` as soon as `alan-guest-mount`
+/// mounts `/mnt`, and immediately exits before the capability-free workload shell emits readiness.
 pub(crate) fn apple_controlled_init_with_proj_sh() -> String {
     format!(
         "set -eu\n\
@@ -180,26 +185,18 @@ pub(crate) fn apple_controlled_init_with_proj_sh() -> String {
          {APPLE_RESTORE_ROOTFS_FN_SH}\
          restore_rootfs /var/lib/alan-rootfs /\n\
          mkdir -p /run/alan /mnt /agent/self\n\
-         chown {uid}:{gid} /run/alan /mnt /agent/self /personal /var/lib/alan-cache /var/lib/alan-browser-profile 2>/dev/null || true\n\
+         chown {uid}:{gid} /run/alan /mnt /agent/self 2>/dev/null || true\n\
+         for d in /personal /var/lib/alan-cache /var/lib/alan-browser-profile; do\n\
+             if [ -d \"$d\" ]; then\n\
+                 chown {uid}:{gid} \"$d\" 2>/dev/null || chmod 0777 \"$d\" 2>/dev/null || true\n\
+                 setpriv --reuid={uid} --regid={gid} --clear-groups -- test -w \"$d\" 2>/dev/null || chmod 0777 \"$d\" 2>/dev/null || true\n\
+             fi\n\
+         done\n\
          chmod 0666 /dev/fuse 2>/dev/null || true\n\
          chmod 1777 /tmp 2>/dev/null || true\n\
          HOME=/personal\n\
          export HOME\n\
-         (\n\
-             i=0\n\
-             while [ \"$i\" -lt 200 ]; do\n\
-                 if grep -q '^[^ ]* /mnt fuse' /proc/mounts 2>/dev/null \\\n\
-                     && [ -d /mnt/personal ] \\\n\
-                     && [ ! /mnt/personal -ef /personal ]; then\n\
-                     if mount --bind /personal /mnt/personal 2>/dev/null; then\n\
-                         exit 0\n\
-                     fi\n\
-                 fi\n\
-                 sleep 0.1\n\
-                 i=$((i + 1))\n\
-             done\n\
-             exit 1\n\
-         ) &\n\
+         setpriv --reuid={uid} --regid={gid} --clear-groups --bounding-set=-all,+sys_admin --inh-caps=-all,+sys_admin --ambient-caps=-all,+sys_admin -- /bin/sh -c 'i=0; while [ \"$i\" -lt 200 ]; do if grep -q \"^[^ ]* /mnt fuse\" /proc/mounts 2>/dev/null && [ -d /mnt/personal ] && [ ! /mnt/personal -ef /personal ]; then if mount --bind /personal /mnt/personal 2>/dev/null; then exit 0; fi; fi; sleep 0.1; i=$((i + 1)); done; exit 1' &\n\
          ALAN_MOUNT_HELPER_PID=$!\n\
          export ALAN_MOUNT_HELPER_PID\n\
          exec setpriv --reuid={uid} --regid={gid} --clear-groups --bounding-set=-all,+sys_admin,+setpcap --inh-caps=-all,+sys_admin,+setpcap --ambient-caps=-all,+sys_admin,+setpcap -- /opt/alan/mount \"$1\"\n",

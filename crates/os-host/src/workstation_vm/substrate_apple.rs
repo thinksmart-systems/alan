@@ -202,13 +202,16 @@ fn record_apple_instance_meta(
     Ok(())
 }
 
-struct LiveAppleSession {
+pub(crate) struct LiveAppleSession {
     cli: PathBuf,
     spec: VmLaunchSpec,
     channel: Option<FramedGuestChannel>,
 }
 
 struct LiveAppleEntry {
+    cli: PathBuf,
+    workstation_root: PathBuf,
+    rootfs_dir: PathBuf,
     channel_pid: Arc<AtomicU32>,
     session: Arc<tokio::sync::Mutex<LiveAppleSession>>,
 }
@@ -533,16 +536,46 @@ impl AppleContainerSubstrate {
 
     fn insert_session_entry(&self, vm_id: String, session: LiveAppleSession) {
         let pid = session.channel.as_ref().map_or(0, FramedGuestChannel::pid);
+        let cli = session.cli.clone();
+        let workstation_root = session.spec.workstation_root.clone();
+        let rootfs_dir = session.spec.rootfs_dir.clone();
         self.sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(
                 vm_id,
                 LiveAppleEntry {
+                    cli,
+                    workstation_root,
+                    rootfs_dir,
                     channel_pid: Arc::new(AtomicU32::new(pid)),
                     session: Arc::new(tokio::sync::Mutex::new(session)),
                 },
             );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_session_for_test(
+        &self,
+        cli: PathBuf,
+        spec: VmLaunchSpec,
+        channel: FramedGuestChannel,
+    ) -> Arc<tokio::sync::Mutex<LiveAppleSession>> {
+        let vm_id = spec.vm_id.clone();
+        self.insert_session_entry(
+            vm_id.clone(),
+            LiveAppleSession {
+                cli,
+                spec,
+                channel: Some(channel),
+            },
+        );
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&vm_id)
+            .map(|e| Arc::clone(&e.session))
+            .expect("inserted test session")
     }
 }
 
@@ -779,26 +812,44 @@ impl VmSubstrate for AppleContainerSubstrate {
             .remove(&handle.vm_id);
         match entry {
             Some(entry) => {
-                let mut session = entry.session.lock().await;
-                // Quiesce guest filesystem buffers before rootfs archive capture.
-                if let Some(ch) = session.channel.as_mut()
-                    && !ch.needs_restart()
+                // Attempt a brief bounded lock to gracefully `sync` when idle, but NEVER block
+                // shutdown behind a stuck 600s `exec` (`APPLE_CAPTURE_OVERLAY_SH` already runs
+                // `sync` inside its own `container exec` before archiving and stopping).
+                if let Ok(mut session) =
+                    tokio::time::timeout(Duration::from_secs(2), entry.session.lock()).await
                 {
-                    let _ = ch
-                        .exec(&handle.vm_id, "sync", Some(Duration::from_secs(10)))
-                        .await;
+                    if let Some(ch) = session.channel.as_mut()
+                        && !ch.needs_restart()
+                    {
+                        let _ = ch
+                            .exec(&handle.vm_id, "sync", Some(Duration::from_secs(10)))
+                            .await;
+                    }
+                    let res = Self::stop_session_with_cli(
+                        &entry.cli,
+                        &handle.vm_id,
+                        &entry.workstation_root,
+                        &entry.rootfs_dir,
+                    )
+                    .await;
+                    entry.channel_pid.store(0, Ordering::Release);
+                    if let Some(mut ch) = session.channel.take() {
+                        ch.kill_and_wait(false).await;
+                    }
+                    return res;
                 }
+
+                // Busy path: capture & stop the container immediately via the CLI metadata stored
+                // on `LiveAppleEntry`, then signal the attached channel process group lock-free so
+                // any hung `exec` unblocks promptly.
                 let res = Self::stop_session_with_cli(
-                    &session.cli,
+                    &entry.cli,
                     &handle.vm_id,
-                    &session.spec.workstation_root,
-                    &session.spec.rootfs_dir,
+                    &entry.workstation_root,
+                    &entry.rootfs_dir,
                 )
                 .await;
-                entry.channel_pid.store(0, Ordering::Release);
-                if let Some(mut ch) = session.channel.take() {
-                    ch.kill_and_wait(false).await;
-                }
+                super::substrate_linux::kill_process_group_pid_sync(&entry.channel_pid, None);
                 res
             }
             None => {

@@ -705,6 +705,40 @@ async fn workstation_mount_adapter_exempts_personal_root_under_system_store_whil
             .is_err(),
         "resolve_path must block direct file symlink into Layer 1 excluded subtree"
     );
+    // Dangling symlinks targeting Layer 1 excluded paths (e.g. `$HOME/dangling-ssh -> $HOME/Library/Keychains/new.keychain`),
+    // escaping `mount.host_root` (`$HOME/dangling-escape -> /etc/nonexistent-secret`), or looping MUST fail closed!
+    std::os::unix::fs::symlink(
+        library_dir.join("Keychains/nonexistent.keychain"),
+        fake_home.join("dangling-lib"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        ssh_dir.join("authorized_keys"),
+        fake_home.join("dangling-ssh"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(".ssh/authorized_keys", fake_home.join("rel-dangling-ssh")).unwrap();
+    std::os::unix::fs::symlink(
+        "/etc/nonexistent-alan-secret",
+        fake_home.join("dangling-escape"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(fake_home.join("loop-b"), fake_home.join("loop-a")).unwrap();
+    std::os::unix::fs::symlink(fake_home.join("loop-a"), fake_home.join("loop-b")).unwrap();
+    for blocked in [
+        "/mnt/workstation/dangling-lib",
+        "/mnt/workstation/dangling-ssh",
+        "/mnt/workstation/rel-dangling-ssh",
+        "/mnt/workstation/dangling-escape",
+        "/mnt/workstation/loop-a",
+    ] {
+        assert!(
+            adapter
+                .resolve_path(Path::new("/"), Path::new(blocked))
+                .is_err(),
+            "dangling/escaping/looping symlink `{blocked}` must fail closed"
+        );
+    }
     // Ordinary non-sensitive Host files under `/mnt/workstation` stay readable.
     assert_eq!(
         sandbox
