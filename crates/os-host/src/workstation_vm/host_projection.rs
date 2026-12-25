@@ -321,6 +321,13 @@ fn spawn_host_connect_bridge(
             let Ok(stream) = UnixStream::connect(&socket_path).await else {
                 continue;
             };
+            match peer_uid(&stream) {
+                Ok(uid) if uid == current_uid() => {}
+                _ => {
+                    tracing::warn!("rejected foreign-uid workstation host-connect projection peer");
+                    continue;
+                }
+            }
             let (read, write) = stream.into_split();
             let mut reader = BufReader::new(read);
             let ready = tokio::select! {

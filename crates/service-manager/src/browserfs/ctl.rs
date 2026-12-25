@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use alan_ap::ErrorCode;
 
 use super::BrowserFs;
-use super::act::verify_browser_confirm_mac;
+use super::act::{verify_browser_confirm_mac, verify_browser_release_mac};
 use super::policy::{sanitize_url_for_record, validate_browser_url};
 use super::tree::{
     Node, TabState, ctl_failure_receipt, ctl_takeover_receipt, parse_single_line_ctl,
@@ -116,6 +116,7 @@ impl<B: BrowserBackend> BrowserFs<B> {
                         state.tabs.remove(&key);
                         state.active_takeovers.remove(&key);
                         state.clear_tab_confirmations(active_backend, tab_id);
+                        state.prune_tab_versions(active_backend, tab_id);
                         state.bump_tab_mutation_epoch();
                         if state.active_tab_id.as_ref() == Some(&key) {
                             state.active_tab_id = state
@@ -160,7 +161,23 @@ impl<B: BrowserBackend> BrowserFs<B> {
                 state.bump(&Node::Status);
                 Ok(())
             }
-            ["release", tab_id] => {
+            ["release", tab_id] | ["release", tab_id, _] => {
+                let provided_mac = parts.get(2).copied();
+                let authenticated = match (self.host_confirm_key.as_ref(), provided_mac) {
+                    (Some(key), Some(mac_hex)) => verify_browser_release_mac(key, tab_id, mac_hex),
+                    (Some(_), None) | (None, Some(_)) => false,
+                    (None, None) => true,
+                };
+                if !authenticated {
+                    let err = BrowserBackendError::new(
+                        ErrorCode::NoAccess,
+                        "BROWSER_RELEASE_AUTH_FAILED",
+                        "releasing human browser takeover requires Host authentication",
+                    );
+                    self.record_ctl_failure("release", Some(tab_id), active_backend, &err)
+                        .await;
+                    return Err(err.code);
+                }
                 self.ensure_visible_tab(active_backend, tab_id).await?;
                 if let Err(err) = self.backend_release_takeover(active_backend, tab_id).await {
                     self.record_ctl_failure("release", Some(tab_id), active_backend, &err)

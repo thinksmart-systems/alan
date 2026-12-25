@@ -484,17 +484,37 @@ async fn q_install_browser_fileserver_confined_start_isolated_takeover_and_scope
         .collect();
     assert!(parsed_events.iter().any(|e| e.kind == "takeover_requested"));
 
-    // Screenshot blocked during takeover; succeeds after human release.
+    // Screenshot blocked during takeover; untrusted agent CANNOT self-release over `/mnt/browser/ctl`
+    // (neither bare `release` nor forged MAC) and MUST go through Host-authenticated release.
     assert_eq!(
         rw_shell
             .cat("/mnt/browser/tabs/iso-tab-1/screenshot.png")
             .await,
         Err(ErrorCode::NoAccess)
     );
-    rw_shell
-        .write("/mnt/browser/ctl", b"release iso-tab-1")
+    assert_eq!(
+        rw_shell
+            .write("/mnt/browser/ctl", b"release iso-tab-1")
+            .await,
+        Err(ErrorCode::NoAccess)
+    );
+    let forged_release = format!("release iso-tab-1 {}\n", "0".repeat(64));
+    assert_eq!(
+        rw_shell
+            .write("/mnt/browser/ctl", forged_release.as_bytes())
+            .await,
+        Err(ErrorCode::NoAccess)
+    );
+    assert_eq!(
+        rw_shell
+            .cat("/mnt/browser/tabs/iso-tab-1/screenshot.png")
+            .await,
+        Err(ErrorCode::NoAccess)
+    );
+    fs_manager
+        .release_browser_takeover("iso-tab-1")
         .await
-        .unwrap();
+        .expect("Host HMAC release_browser_takeover must unlock tab on confined subprocess");
     let png = rw_shell
         .cat("/mnt/browser/tabs/iso-tab-1/screenshot.png")
         .await
@@ -614,4 +634,226 @@ async fn q_install_browser_fileserver_confined_start_isolated_takeover_and_scope
     fs_manager.stop_all().await.unwrap();
     iso_handle.abort();
     primary_handle.abort();
+}
+
+#[tokio::test]
+async fn host_command_plane_and_cli_confirm_browser_yield_and_release_takeover_e2e() {
+    use alan_os_host::{AlanOsHost, HostBootConfig, HostCommandPlane, HostEndpointPaths};
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let repo_packages =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../service-manager/packages");
+
+    let (iso_cdp_url, _iso_ws_log, iso_handle) = spawn_loopback_cdp_server(vec![]).await.unwrap();
+    let profile_dir = temp.path().join("browser/profile");
+    let downloads_dir = temp.path().join("browser/downloads");
+    std::fs::create_dir_all(&profile_dir).unwrap();
+    std::fs::create_dir_all(&downloads_dir).unwrap();
+
+    let runtime_dir = temp.path().join("host-rt");
+    let paths = HostEndpointPaths::from_runtime_dir(&runtime_dir).unwrap();
+    let cfg = HostBootConfig::ephemeral(
+        AgentProcessConfig::default(),
+        LlmClient::new(MockLlmProvider::new()),
+        ToolRegistry::new(),
+    );
+    let host = AlanOsHost::boot(cfg, paths.clone()).await.unwrap();
+    let fs_manager = host.fileserver_manager();
+    run_with_service(
+        fs_manager.packages(),
+        QArgs {
+            action: QAction::Install {
+                name: None,
+                catalog_only: false,
+                path: repo_packages.join("browser-fileserver"),
+            },
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut runtime_env = BTreeMap::new();
+    runtime_env.insert("ALAN_BIN".into(), env!("CARGO_BIN_EXE_alan").into());
+    runtime_env.insert(
+        "ALAN_BROWSERFS_PROFILE_DIR".into(),
+        profile_dir.display().to_string(),
+    );
+    runtime_env.insert(
+        "ALAN_BROWSERFS_DOWNLOADS_DIR".into(),
+        downloads_dir.display().to_string(),
+    );
+    runtime_env.insert("ALAN_BROWSERFS_CDP_URL".into(), iso_cdp_url);
+
+    let grant = FileserverLaunchGrant::new("browser-fileserver")
+        .with_mount_access(Access::ReadWrite)
+        .with_allow_network(true)
+        .with_host_mounts(vec![
+            SandboxHostMount {
+                namespace_path: PathBuf::from("/host/browser-profile"),
+                host_path: profile_dir.clone(),
+                access: ReifiedMountAccess::ReadWrite,
+            },
+            SandboxHostMount {
+                namespace_path: PathBuf::from("/host/browser-downloads"),
+                host_path: downloads_dir.clone(),
+                access: ReifiedMountAccess::ReadWrite,
+            },
+        ])
+        .with_runtime_env(runtime_env);
+
+    fs_manager.start(grant).await.unwrap();
+    let root_ns = host.live_namespace_for_pid(host.root_pid()).await.unwrap();
+    fs_manager
+        .mount_into_live_namespace(BROWSER_SRV_HANDLE, &root_ns, Access::ReadWrite)
+        .await
+        .unwrap();
+    let rw_shell = Shell::new(InProcessTransport::new(Arc::new(
+        MountFs::from_live_namespace(root_ns),
+    )));
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        host.serve_until(async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    // 1. Trigger takeover on `/mnt/browser`, verify untrusted self-release fails closed, then
+    //    release via real `HostCommandPlane::release_browser_takeover` over the Host Unix socket.
+    rw_shell
+        .write("/mnt/browser/ctl", b"open https://app.example.com/login")
+        .await
+        .unwrap();
+    assert_eq!(
+        rw_shell
+            .write(
+                "/mnt/browser/tabs/iso-tab-1/act",
+                br#"{"action":"type","ref":"e1","text":"secret"}"#,
+            )
+            .await,
+        Err(ErrorCode::NoAccess)
+    );
+    assert_eq!(
+        rw_shell
+            .write("/mnt/browser/ctl", b"release iso-tab-1")
+            .await,
+        Err(ErrorCode::NoAccess)
+    );
+    let cp = HostCommandPlane::new(paths.clone());
+    cp.release_browser_takeover("iso-tab-1")
+        .await
+        .expect("HostCommandPlane::release_browser_takeover must unlock tab");
+    let png = rw_shell
+        .cat("/mnt/browser/tabs/iso-tab-1/screenshot.png")
+        .await
+        .unwrap();
+    assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
+
+    // 2. Re-trigger takeover and release via the real `alan workstation browser release-takeover` CLI.
+    assert_eq!(
+        rw_shell
+            .write(
+                "/mnt/browser/tabs/iso-tab-1/act",
+                br#"{"action":"type","ref":"e1","text":"secret2"}"#,
+            )
+            .await,
+        Err(ErrorCode::NoAccess)
+    );
+    let cli_release = tokio::process::Command::new(env!("CARGO_BIN_EXE_alan"))
+        .args([
+            "workstation",
+            "browser",
+            "release-takeover",
+            "iso-tab-1",
+            "--runtime-dir",
+        ])
+        .arg(&runtime_dir)
+        .arg("--json")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        cli_release.status.success(),
+        "CLI release-takeover failed: {}",
+        String::from_utf8_lossy(&cli_release.stderr)
+    );
+    assert!(
+        rw_shell
+            .cat("/mnt/browser/tabs/iso-tab-1/screenshot.png")
+            .await
+            .unwrap()
+            .starts_with(&[0x89, b'P', b'N', b'G'])
+    );
+
+    // 3. Trigger high-impact yield, confirm via `HostCommandPlane`, then trigger a second yield
+    //    and confirm via `alan workstation browser confirm-yield --approve`.
+    rw_shell
+        .write("/mnt/browser/ctl", b"open https://app.example.com/publish")
+        .await
+        .unwrap();
+    assert_eq!(
+        rw_shell
+            .write("/mnt/browser/tabs/iso-tab-2/act", b"click e2")
+            .await,
+        Err(ErrorCode::NoAccess)
+    );
+    let r1: BrowserActionReceipt = serde_json::from_slice(
+        &rw_shell
+            .cat("/mnt/browser/tabs/iso-tab-2/act")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let y1 = r1.high_impact_yield.unwrap().yield_id;
+    cp.confirm_browser_high_impact_yield(&y1, true)
+        .await
+        .expect("HostCommandPlane::confirm_browser_high_impact_yield must approve yield");
+    rw_shell
+        .write("/mnt/browser/tabs/iso-tab-2/act", b"click e2")
+        .await
+        .expect("confirmed high-impact action must succeed");
+
+    // Second high-impact click requires a fresh confirmation; approve via production CLI subcommand.
+    assert_eq!(
+        rw_shell
+            .write("/mnt/browser/tabs/iso-tab-2/act", b"click e2")
+            .await,
+        Err(ErrorCode::NoAccess)
+    );
+    let r2: BrowserActionReceipt = serde_json::from_slice(
+        &rw_shell
+            .cat("/mnt/browser/tabs/iso-tab-2/act")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let y2 = r2.high_impact_yield.unwrap().yield_id;
+    let cli_confirm = tokio::process::Command::new(env!("CARGO_BIN_EXE_alan"))
+        .args([
+            "workstation",
+            "browser",
+            "confirm-yield",
+            &y2,
+            "--approve",
+            "--runtime-dir",
+        ])
+        .arg(&runtime_dir)
+        .arg("--json")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        cli_confirm.status.success(),
+        "CLI confirm-yield failed: {}",
+        String::from_utf8_lossy(&cli_confirm.stderr)
+    );
+    rw_shell
+        .write("/mnt/browser/tabs/iso-tab-2/act", b"click e2")
+        .await
+        .expect("CLI-confirmed high-impact action must succeed");
+
+    let _ = shutdown_tx.send(());
+    server.await.unwrap().unwrap();
+    iso_handle.abort();
 }

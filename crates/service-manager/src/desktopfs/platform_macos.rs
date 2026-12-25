@@ -212,6 +212,30 @@ function isTrustedCompanionOverlay(w, req) {
   }
   return Number(w.kCGWindowLayer || 0) > 0 && String(w.kCGWindowName || '') === String(req.overlay_title || '');
 }
+function isElevatedSensitiveSystemWindow(w) {
+  const owner = String(w.kCGWindowOwnerName || '').toLowerCase();
+  return owner === 'securityagent' || owner === 'localauthenticationuiagent' || owner === 'coreservicesuiagent' || owner === 'coreauthentication';
+}
+function assertSafeToActuate(proc, req, requireFrontmost) {
+  ObjC.import('Carbon');
+  ObjC.import('CoreGraphics');
+  if ($.IsSecureEventInputEnabled()) {
+    throw new Error('blocked: OS secure input is active');
+  }
+  const cfArr = $.CGWindowListCopyWindowInfo(1 | 16, 0);
+  const rawWins = cfArr ? (ObjC.deepUnwrap(ObjC.castRefToObject(cfArr)) || []) : [];
+  for (const w of rawWins) {
+    if (Number(w.kCGWindowLayer || 0) < 0 || w.kCGWindowIsOnscreen === false) continue;
+    if (isTrustedCompanionOverlay(w, req)) continue;
+    if (isElevatedSensitiveSystemWindow(w)) {
+      throw new Error('blocked: sensitive system authentication window is visible: ' + String(w.kCGWindowOwnerName || ''));
+    }
+  }
+  if (requireFrontmost && !proc.frontmost()) {
+    throw new Error('blocked: target application lost frontmost focus before input dispatch');
+  }
+  return rawWins;
+}
 function run(argv) {
   const req = JSON.parse(argv[0]);
   const se = Application('System Events');
@@ -221,6 +245,7 @@ function run(argv) {
   }
   const proc = procs[0];
   if (req.action === 'focus') {
+    assertSafeToActuate(proc, req, false);
     proc.frontmost = true;
     if (typeof req.target_ref === 'string') {
       const m = /^ax-win-(\d+)$/.exec(req.target_ref);
@@ -238,6 +263,7 @@ function run(argv) {
   }
   if (req.action === 'type_text' && typeof req.text === 'string') {
     proc.frontmost = true;
+    assertSafeToActuate(proc, req, true);
     se.keystroke(req.text);
     return JSON.stringify({ ok: true, action: 'type_text' });
   }
@@ -249,6 +275,7 @@ function run(argv) {
     const winIdx = Number(m[1]);
     const elIdx = Number(m[2]);
     proc.frontmost = true;
+    assertSafeToActuate(proc, req, true);
     const wins = proc.windows();
     if (!wins || winIdx >= wins.length) {
       throw new Error('target AX window not found: ' + req.target_ref);
@@ -266,16 +293,14 @@ function run(argv) {
     return JSON.stringify({ ok: true, action: req.action, target_ref: req.target_ref });
   }
   if ((req.action === 'click' || req.action === 'press') && req.point) {
-    ObjC.import('CoreGraphics');
     proc.frontmost = true;
     const wins = proc.windows();
     if (!wins || wins.length === 0) {
       throw new Error('target application has no visible window');
     }
-    // Live front-to-back hit test immediately before clicking so an always-on-top
-    // unallowlisted floating window cannot intercept clicks addressed to `req.pid`.
-    const cfArr = $.CGWindowListCopyWindowInfo(1 | 16, 0);
-    const rawWins = cfArr ? (ObjC.deepUnwrap(ObjC.castRefToObject(cfArr)) || []) : [];
+    // Atomically verify secure input, sensitive system windows, frontmost focus, and live
+    // front-to-back hit test immediately before clicking so no floating/auth window intercepts.
+    const rawWins = assertSafeToActuate(proc, req, true);
     let topmostPid = null;
     let topmostWindowId = null;
     for (const w of rawWins) {
@@ -493,6 +518,7 @@ impl MacOsDesktopPlatform {
             let stderr = String::from_utf8_lossy(&stderr_bytes);
             let code = if stderr.contains("not allowed assistive access")
                 || stderr.contains("Not authorized")
+                || stderr.contains("blocked:")
                 || stderr.contains("-1743")
                 || stderr.contains("-25211")
             {
@@ -852,6 +878,12 @@ mod tests {
         assert!(JXA_AX_ACT.contains("CGWindowListCopyWindowInfo"));
         assert!(JXA_AX_ACT.contains("kCGWindowOwnerPID"));
         assert!(JXA_AX_ACT.contains("kCGWindowNumber"));
+        assert!(JXA_AX_ACT.contains("IsSecureEventInputEnabled"));
+        assert!(JXA_AX_ACT.contains("proc.frontmost()"));
+        assert!(JXA_AX_ACT.contains("isElevatedSensitiveSystemWindow"));
+        assert!(JXA_AX_ACT.contains("securityagent"));
+        assert!(JXA_AX_ACT.contains("localauthenticationuiagent"));
+        assert!(JXA_AX_ACT.contains("coreservicesuiagent"));
     }
 
     #[tokio::test]

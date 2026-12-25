@@ -626,7 +626,11 @@ impl FileServer for CompanionTermFs {
             if entry.mode.is_some() {
                 return Err(ErrorCode::BadRequest);
             }
-            if matches!(mode, OpenMode::Write | OpenMode::ReadWrite) && !entry.node.is_writable() {
+            if matches!(
+                mode,
+                OpenMode::Write | OpenMode::WriteExclusive | OpenMode::ReadWrite
+            ) && !entry.node.is_writable()
+            {
                 return Err(ErrorCode::NoAccess);
             }
             (
@@ -714,7 +718,10 @@ impl FileServer for CompanionTermFs {
         let (node, backing_fid) = {
             let state = self.state.lock().await;
             let entry = state.fids.get(&fid).ok_or(ErrorCode::NotFound)?;
-            if !matches!(entry.mode, Some(OpenMode::Write | OpenMode::ReadWrite)) {
+            if !matches!(
+                entry.mode,
+                Some(OpenMode::Write | OpenMode::WriteExclusive | OpenMode::ReadWrite)
+            ) {
                 return Err(ErrorCode::NoAccess);
             }
             if !entry.node.is_writable() {
@@ -799,7 +806,10 @@ impl FileServer for CompanionTermFs {
         let active = self.ensure_active().is_ok();
         if let Some(dfid) = entry.backing_desktop_fid {
             if !active {
-                if !matches!(entry.mode, Some(OpenMode::Write | OpenMode::ReadWrite)) {
+                if !matches!(
+                    entry.mode,
+                    Some(OpenMode::Write | OpenMode::WriteExclusive | OpenMode::ReadWrite)
+                ) {
                     let _ = self.desktop.clunk(dfid).await;
                 }
                 // Never commit a buffered GUI actuation after revocation or idle expiry.

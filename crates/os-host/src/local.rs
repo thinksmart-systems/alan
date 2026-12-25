@@ -112,6 +112,13 @@ enum LocalRequest {
         reason: String,
     },
     CompanionTermStatus,
+    ConfirmBrowserHighImpactYield {
+        yield_id: String,
+        approve: bool,
+    },
+    ReleaseBrowserTakeover {
+        tab_id: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -287,6 +294,11 @@ impl AlanOsHost {
     /// Active Owner Companion `/mnt/term` controller owned by this Host's Service Manager.
     pub fn companion_term(&self) -> Arc<alan_service_manager::OwnerCompanionManager> {
         self.service_manager.companion_term()
+    }
+
+    /// Confined `fileserver` package supervisor owned by this Host's Service Manager.
+    pub fn fileserver_manager(&self) -> Arc<alan_service_manager::FileserverManager> {
+        self.service_manager.fileserver_manager()
     }
 
     pub async fn serve_until<F>(mut self, shutdown: F) -> Result<()>
@@ -610,6 +622,20 @@ impl AlanOsHost {
                                 .await;
                                 write_local_response(&mut write, response).await
                             }
+                            LocalRequest::ConfirmBrowserHighImpactYield { yield_id, approve } => {
+                                let result = service_manager
+                                    .fileserver_manager()
+                                    .confirm_browser_high_impact_yield(&yield_id, approve)
+                                    .await;
+                                write_local_response(&mut write, completion(result)).await
+                            }
+                            LocalRequest::ReleaseBrowserTakeover { tab_id } => {
+                                let result = service_manager
+                                    .fileserver_manager()
+                                    .release_browser_takeover(&tab_id)
+                                    .await;
+                                write_local_response(&mut write, completion(result)).await
+                            }
                         }
                     });
                 }
@@ -795,6 +821,29 @@ impl HostCommandPlane {
             .context("Host returned no live root_trust_posture")?;
         alan_agent_engine::TrustPosture::from_internal_token(&raw)
             .map_err(|err| anyhow::anyhow!("unrecognized live root_trust_posture `{raw}`: {err}"))
+    }
+
+    /// Authenticate and resolve a pending `/mnt/browser` high-impact Yield on the running Host.
+    pub async fn confirm_browser_high_impact_yield(
+        &self,
+        yield_id: &str,
+        approve: bool,
+    ) -> Result<()> {
+        self.call(LocalRequest::ConfirmBrowserHighImpactYield {
+            yield_id: yield_id.to_string(),
+            approve,
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Authenticate and release an active `/mnt/browser` human takeover lock on the running Host.
+    pub async fn release_browser_takeover(&self, tab_id: &str) -> Result<()> {
+        self.call(LocalRequest::ReleaseBrowserTakeover {
+            tab_id: tab_id.to_string(),
+        })
+        .await?;
+        Ok(())
     }
 
     async fn call(&self, request: LocalRequest) -> Result<LocalResponse> {

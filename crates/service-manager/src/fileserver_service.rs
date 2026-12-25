@@ -168,6 +168,11 @@ impl FileserverManager {
         }
     }
 
+    /// Underlying Quartermaster package registry used to resolve `fileserver` packages.
+    pub fn packages(&self) -> &Arc<PackageService> {
+        &self.packages
+    }
+
     /// Launch a confined external `fileserver` package, verify aP framing, and publish `/srv/<id>`.
     pub async fn start(&self, grant: FileserverLaunchGrant) -> Result<FileserverStatus> {
         validate_package_id(&grant.package_id)?;
@@ -452,6 +457,28 @@ impl FileserverManager {
         Some(read_stderr_lines(&sink).await)
     }
 
+    async fn send_browser_host_ctl(
+        &self,
+        label: &str,
+        cmd_fn: impl FnOnce(&[u8; 32]) -> String,
+    ) -> Result<()> {
+        let (key, transport) = {
+            let guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(ServiceSlot::Running(inst)) = guard.get("browser") else {
+                bail!("browser fileserver is not running");
+            };
+            (
+                inst.host_confirm_key
+                    .context("browser fileserver lacks a Host confirmation key")?,
+                inst.transport.clone(),
+            )
+        };
+        alan_shell::Shell::new(transport)
+            .write("/ctl", cmd_fn(&key).as_bytes())
+            .await
+            .map_err(|code| anyhow::anyhow!("{label} failed: {code:?}"))
+    }
+
     /// Authenticate and deliver a single-action Host confirmation (`approve` or `reject`) for a
     /// pending `/mnt/browser` high-impact Yield on the running confined `browser-fileserver`.
     pub async fn confirm_browser_high_impact_yield(
@@ -459,29 +486,33 @@ impl FileserverManager {
         yield_id: &str,
         approve: bool,
     ) -> Result<()> {
-        let yield_id = yield_id.trim();
+        let id = yield_id.trim();
         ensure!(
-            !yield_id.is_empty() && !yield_id.chars().any(char::is_whitespace),
+            !id.is_empty() && !id.chars().any(char::is_whitespace),
             "invalid browser high-impact yield_id"
         );
-        let (key, transport) = {
-            let guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(ServiceSlot::Running(inst)) = guard.get("browser") else {
-                bail!("browser fileserver is not running");
-            };
-            let key = inst
-                .host_confirm_key
-                .context("browser fileserver lacks a Host confirmation key")?;
-            (key, inst.transport.clone())
-        };
         let decision = if approve { "approve" } else { "reject" };
-        let mac = crate::browserfs::compute_browser_confirm_mac(&key, yield_id, approve);
-        let cmd = format!("confirm_yield {yield_id} {decision} {mac}\n");
-        let shell = alan_shell::Shell::new(transport);
-        shell
-            .write("/ctl", cmd.as_bytes())
-            .await
-            .map_err(|code| anyhow::anyhow!("browser host confirmation failed: {code:?}"))
+        self.send_browser_host_ctl("browser host confirmation", |key| {
+            format!(
+                "confirm_yield {id} {decision} {}\n",
+                crate::browserfs::compute_browser_confirm_mac(key, id, approve)
+            )
+        })
+        .await
+    }
+
+    /// Authenticate and release an active human takeover lock on `tab_id` for the running
+    /// confined `browser-fileserver`.
+    pub async fn release_browser_takeover(&self, tab_id: &str) -> Result<()> {
+        let id = tab_id.trim();
+        ensure!(crate::browserfs::valid_tab_id(id), "invalid browser tab_id");
+        self.send_browser_host_ctl("browser takeover release", |key| {
+            format!(
+                "release {id} {}\n",
+                crate::browserfs::compute_browser_release_mac(key, id)
+            )
+        })
+        .await
     }
 }
 
@@ -545,16 +576,18 @@ impl RunningFileserver {
             host_mount("/lib/pkg", &content_root, ro),
         ];
         if let Some(dir) = socket_dir.as_ref() {
-            mounts.push(host_mount(
-                "/tmp/fileserver-sock",
-                &fs_canonical_or_owned(dir.path()),
-                rw,
-            ));
+            let p = fs_canonical_or_owned(dir.path());
+            mounts.push(host_mount("/tmp/fileserver-sock", &p, rw));
         }
         mounts.extend(grant.host_mounts.iter().cloned());
 
         let spec = SandboxSpec::from_host_mounts(&mounts);
-        let injected_gh_token = resolve_github_fileserver_token(&export, grant).await;
+        let injected_gh_token = resolve_github_fileserver_token_with_timeout(
+            &export,
+            grant,
+            GITHUB_FILESERVER_TOKEN_TIMEOUT,
+        )
+        .await;
         let host_confirm_key = (export.service_id == "browser"
             && grant.package_id == "browser-fileserver")
             .then(crate::browserfs::generate_browser_confirm_key);
@@ -587,7 +620,6 @@ impl RunningFileserver {
             guard
                 .push_task(tokio::spawn(drain_stderr(stderr, stderr_lines.clone())))
                 .await;
-
             if let Some(sock) = socket_path.as_ref() {
                 let mut stdout = guard
                     .take_stdio("unix_socket missing stdout", |c| c.stdout.take())
@@ -597,12 +629,12 @@ impl RunningFileserver {
                         let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
                     }))
                     .await;
-                let stream =
-                    connect_unix_until_ready(sock, &guard.child, timeout, &stderr_lines).await?;
-                let (r, w) = stream.into_split();
+                let (r, w) = connect_unix_until_ready(sock, &guard.child, timeout, &stderr_lines)
+                    .await?
+                    .into_split();
+                let reader = BoundedLineReader::new(BufReader::new(r), export.max_message_bytes);
                 Ok::<Arc<dyn FileServer>, anyhow::Error>(Arc::new(ImportedFileServer::new(
-                    BoundedLineReader::new(BufReader::new(r), export.max_message_bytes),
-                    w,
+                    reader, w,
                 )))
             } else {
                 let stdin = guard
@@ -611,10 +643,9 @@ impl RunningFileserver {
                 let stdout = guard
                     .take_stdio("stdio missing stdout", |c| c.stdout.take())
                     .await?;
-                Ok(Arc::new(ImportedFileServer::new(
-                    BoundedLineReader::new(BufReader::new(stdout), export.max_message_bytes),
-                    stdin,
-                )) as Arc<dyn FileServer>)
+                let reader =
+                    BoundedLineReader::new(BufReader::new(stdout), export.max_message_bytes);
+                Ok(Arc::new(ImportedFileServer::new(reader, stdin)) as Arc<dyn FileServer>)
             }
         }
         .await
@@ -700,14 +731,6 @@ fn create_private_socket_dir() -> Result<tempfile::TempDir> {
     Ok(dir)
 }
 
-async fn resolve_github_fileserver_token(
-    export: &FileserverPackageExport,
-    grant: &FileserverLaunchGrant,
-) -> Option<String> {
-    resolve_github_fileserver_token_with_timeout(export, grant, GITHUB_FILESERVER_TOKEN_TIMEOUT)
-        .await
-}
-
 async fn resolve_github_fileserver_token_with_timeout(
     export: &FileserverPackageExport,
     grant: &FileserverLaunchGrant,
@@ -717,16 +740,10 @@ async fn resolve_github_fileserver_token_with_timeout(
         || export.service_id != "github"
         || !export.allow_network
         || !grant.allow_network
+        || ["GH_TOKEN", "GITHUB_TOKEN"]
+            .into_iter()
+            .any(|k| grant.runtime_env.get(k).is_some_and(|v| !v.is_empty()))
     {
-        return None;
-    }
-    let has_explicit_token = ["GH_TOKEN", "GITHUB_TOKEN"].into_iter().any(|key| {
-        grant
-            .runtime_env
-            .get(key)
-            .is_some_and(|val| !val.is_empty())
-    });
-    if has_explicit_token {
         return None;
     }
 
@@ -748,19 +765,16 @@ async fn resolve_github_fileserver_token_with_timeout(
         }
     }
 
-    let output = match tokio::time::timeout(timeout, cmd.output()).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(_)) | Err(_) => return None,
-    };
+    let output = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
     if !output.status.success() {
         return None;
     }
     let stdout = String::from_utf8(output.stdout).ok()?;
     let token = stdout.trim();
-    if token.is_empty() || token.contains(['\0', '\n', '\r']) {
-        return None;
-    }
-    Some(token.to_string())
+    (!token.is_empty() && !token.contains(['\0', '\n', '\r'])).then(|| token.to_string())
 }
 
 fn prepare_confined_command(
@@ -863,14 +877,14 @@ async fn connect_unix_until_ready(
 ) -> Result<UnixStream> {
     let deadline = Instant::now() + timeout;
     loop {
-        let exited = {
-            let mut guard = child.lock().await;
-            match guard.as_mut() {
-                Some(child) => child.try_wait()?,
-                None => None,
-            }
-        };
-        if let Some(status) = exited {
+        if let Some(status) = child
+            .lock()
+            .await
+            .as_mut()
+            .map(Child::try_wait)
+            .transpose()?
+            .flatten()
+        {
             let stderr = read_stderr_lines(stderr_lines).await;
             bail!("unix_socket exited before listening ({status}; stderr: {stderr})");
         }
@@ -945,23 +959,19 @@ impl FileserverProcessGuard {
             kill_child_process_group(&mut child, self.process_group_id);
             let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
         }
-        for handle in self.tasks.lock().await.drain(..) {
-            handle.abort();
-        }
+        self.tasks.lock().await.drain(..).for_each(|h| h.abort());
     }
 }
 
 impl Drop for FileserverProcessGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.child.try_lock()
-            && let Some(mut child) = guard.take()
+        if let Ok(mut g) = self.child.try_lock()
+            && let Some(mut c) = g.take()
         {
-            kill_child_process_group(&mut child, self.process_group_id);
+            kill_child_process_group(&mut c, self.process_group_id);
         }
-        if let Ok(mut tasks) = self.tasks.try_lock() {
-            for handle in tasks.drain(..) {
-                handle.abort();
-            }
+        if let Ok(mut t) = self.tasks.try_lock() {
+            t.drain(..).for_each(|h| h.abort());
         }
     }
 }
@@ -970,14 +980,13 @@ async fn drain_stderr(stderr: ChildStderr, sink: Arc<Mutex<VecDeque<String>>>) {
     let mut lines = BufReader::new(stderr).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+        if !trimmed.is_empty() {
+            let mut s = sink.lock().await;
+            if s.len() >= MAX_STDERR_LINES {
+                s.pop_front();
+            }
+            s.push_back(trimmed.chars().take(512).collect());
         }
-        let mut sink = sink.lock().await;
-        if sink.len() >= MAX_STDERR_LINES {
-            sink.pop_front();
-        }
-        sink.push_back(trimmed.chars().take(512).collect());
     }
 }
 

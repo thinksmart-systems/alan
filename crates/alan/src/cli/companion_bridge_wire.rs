@@ -11,14 +11,14 @@ use std::time::Duration;
 #[cfg(any(target_os = "macos", test))]
 use alan_ap::ErrorCode;
 use alan_service_manager::companion_term::{
-    CompanionRevocationReason, CompanionSelectionSnapshot, CompanionTccPermissions,
-    CompanionTermFs, CompanionTier, CompanionTransportKind,
+    CompanionExportHandle, CompanionRevocationReason, CompanionSelectionSnapshot,
+    CompanionTccPermissions, CompanionTermFs, CompanionTier, CompanionTransportKind,
 };
 #[cfg(any(target_os = "macos", test))]
 use alan_service_manager::desktopfs::DesktopBackendError;
 use alan_service_manager::desktopfs::{
-    DesktopPlatform, NshAgentBridge, OverlayState, TrustedOverlayWindow, UnixNshAgentBridge,
-    default_platform,
+    DesktopPlatform, DesktopYieldRequirement, NshAgentBridge, OverlayState, TrustedOverlayWindow,
+    UnixNshAgentBridge, default_platform,
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -110,6 +110,13 @@ pub(crate) enum CompanionBridgeCommand {
         #[serde(default)]
         source_window_title: Option<String>,
     },
+    CompanionApproveYield {
+        yield_id: String,
+    },
+    CompanionDenyYield {
+        yield_id: String,
+    },
+    CompanionReleaseTakeover,
     CompanionRevoke {
         #[serde(default)]
         reason: Option<String>,
@@ -149,6 +156,21 @@ pub(crate) enum CompanionBridgeEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<u64>,
         overlay: OverlayState,
+    },
+    CompanionYields {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
+        pending_yields: Vec<DesktopYieldRequirement>,
+    },
+    CompanionYieldResolved {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
+        yield_id: String,
+        approved: bool,
+    },
+    CompanionTakeoverReleased {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
     },
     CompanionRevoked {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -298,6 +320,127 @@ impl OverlayConfirmationGate {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .pending
             .remove(&generation);
+    }
+}
+
+pub(crate) fn spawn_desktop_watchers(
+    handle: &CompanionExportHandle,
+    request_id: Option<u64>,
+    overlay_sink_attached: bool,
+    event_tx: &mpsc::UnboundedSender<CompanionBridgeEvent>,
+) -> (
+    Option<tokio::task::JoinHandle<()>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let overlay_task = if overlay_sink_attached {
+        None
+    } else {
+        let mut overlay_rx = handle.term_fs().desktop().subscribe_overlay();
+        let overlay_tx = event_tx.clone();
+        Some(tokio::spawn(async move {
+            while overlay_rx.changed().await.is_ok() {
+                let overlay = overlay_rx.borrow().clone();
+                if overlay_tx
+                    .send(CompanionBridgeEvent::CompanionOverlay {
+                        request_id,
+                        overlay,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }))
+    };
+    let mut yields_rx = handle.term_fs().desktop().subscribe_yields();
+    let yields_tx = event_tx.clone();
+    let yields_task = tokio::spawn(async move {
+        let initial = yields_rx.borrow().clone();
+        if !initial.is_empty()
+            && yields_tx
+                .send(CompanionBridgeEvent::CompanionYields {
+                    request_id,
+                    pending_yields: initial,
+                })
+                .is_err()
+        {
+            return;
+        }
+        while yields_rx.changed().await.is_ok() {
+            let pending_yields = yields_rx.borrow().clone();
+            if yields_tx
+                .send(CompanionBridgeEvent::CompanionYields {
+                    request_id,
+                    pending_yields,
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    (overlay_task, yields_task)
+}
+
+pub(crate) async fn resolve_desktop_yield_command(
+    handle: Option<&CompanionExportHandle>,
+    request_id: Option<u64>,
+    yield_id: String,
+    approve: bool,
+    event_tx: &mpsc::UnboundedSender<CompanionBridgeEvent>,
+) {
+    let Some(handle) = handle else {
+        let _ = event_tx.send(CompanionBridgeEvent::CompanionError {
+            request_id: None,
+            reason: "companion mode is not active".into(),
+        });
+        return;
+    };
+    let desktop = handle.term_fs().desktop();
+    let res = if approve {
+        desktop.approve_yield(&yield_id).await
+    } else {
+        desktop.deny_yield(&yield_id).await
+    };
+    match res {
+        Ok(_) => {
+            let _ = event_tx.send(CompanionBridgeEvent::CompanionYieldResolved {
+                request_id,
+                yield_id,
+                approved: approve,
+            });
+        }
+        Err(code) => {
+            let verb = if approve { "approve" } else { "deny" };
+            let _ = event_tx.send(CompanionBridgeEvent::CompanionError {
+                request_id,
+                reason: format!("{verb} desktop yield `{yield_id}` failed: {code:?}"),
+            });
+        }
+    }
+}
+
+pub(crate) async fn teardown_export_handle(
+    handle: CompanionExportHandle,
+    trusted_overlay: &SharedTrustedOverlay,
+    reason: CompanionRevocationReason,
+) {
+    *trusted_overlay
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    handle
+        .term_fs()
+        .desktop()
+        .set_trusted_overlay_window(None)
+        .await;
+    match reason {
+        CompanionRevocationReason::ClientToggleOff => handle.toggle_off().await,
+        CompanionRevocationReason::ScreenLocked => handle.on_screen_lock().await,
+        CompanionRevocationReason::Takeover => handle.on_takeover().await,
+        other => {
+            handle.term_fs().revoke(other).await;
+            handle.close().await;
+        }
     }
 }
 

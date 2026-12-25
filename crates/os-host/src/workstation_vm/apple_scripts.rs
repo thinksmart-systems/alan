@@ -8,16 +8,25 @@ use anyhow::{Context, Result, ensure};
 use super::substrate::VmLaunchSpec;
 use super::substrate_linux::LIBKRUN_GUEST_AGENT_LOOP_SH;
 
+/// Unprivileged non-root UID/GID (`nobody:nogroup`) used for all post-init guest workloads so
+/// untrusted guest code can never overwrite root-owned `/bin/sh`, `/usr/bin/tar`, or `setpriv`
+/// and regain `CAP_SYS_ADMIN` / `CAP_DAC_READ_SEARCH` on the next stop, snapshot, or reboot.
+pub(crate) const APPLE_GUEST_UID: u32 = 65534;
+pub(crate) const APPLE_GUEST_GID: u32 = 65534;
+
 /// Minimal capabilities granted strictly for PID 1 controlled initialization (restoring
 /// non-root ownership/permissions from `rootfs-overlay.tar`, Host-controlled read-only archive
-/// capture of `_apt`-owned directories, and dropping the bounding set via `CAP_SETPCAP`).
-/// All capabilities are permanently dropped + `NoNewPrivs=1` before any user/agent workload runs.
+/// capture of `_apt`-owned directories, switching to unprivileged UID/GID, and dropping the
+/// bounding set via `CAP_SETPCAP`). All capabilities and UID 0 are permanently dropped +
+/// `NoNewPrivs=1` before any user/agent workload runs.
 const APPLE_CONTROLLED_INIT_CAPS: &[&str] = &[
     "CAP_CHOWN",
     "CAP_FOWNER",
     "CAP_DAC_OVERRIDE",
     "CAP_DAC_READ_SEARCH",
     "CAP_SETPCAP",
+    "CAP_SETUID",
+    "CAP_SETGID",
 ];
 
 /// Host-controlled complete persistent rootfs capture script streamed to Host stdout into a
@@ -139,7 +148,7 @@ pub(crate) const APPLE_RESTORE_ROOTFS_FN_SH: &str = r#"restore_rootfs() {
 }
 "#;
 
-/// Controlled PID 1 initialization phase run before dropping capabilities (without Host projection).
+/// Controlled PID 1 initialization phase run before dropping UID 0 and capabilities (without Host projection).
 pub(crate) fn apple_controlled_init_no_proj_sh() -> String {
     format!(
         "set -eu\n\
@@ -147,16 +156,22 @@ pub(crate) fn apple_controlled_init_no_proj_sh() -> String {
          export PATH\n\
          {APPLE_RESTORE_ROOTFS_FN_SH}\
          restore_rootfs /var/lib/alan-rootfs /\n\
-         exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs -- /bin/sh -c \"$1\"\n"
+         chown {uid}:{gid} /personal /var/lib/alan-cache /var/lib/alan-browser-profile 2>/dev/null || true\n\
+         chmod 1777 /tmp 2>/dev/null || true\n\
+         HOME=/personal\n\
+         export HOME\n\
+         exec setpriv --reuid={uid} --regid={gid} --clear-groups --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs -- /bin/sh -c \"$1\"\n",
+        uid = APPLE_GUEST_UID,
+        gid = APPLE_GUEST_GID,
     )
 }
 
-/// Controlled PID 1 initialization phase run before dropping capabilities (with Host projection).
+/// Controlled PID 1 initialization phase run before dropping UID 0 and capabilities (with Host projection).
 ///
 /// Spawns a bounded one-shot mount helper (still holding `CAP_SYS_ADMIN` during controlled init)
 /// that bind-mounts full-POSIX VirtioFS `/personal` onto the `/mnt/personal` mountpoint exposed
 /// inside Guest FUSE `/mnt` as soon as `alan-guest-mount` mounts `/mnt`, and immediately exits
-/// before the capability-free workload shell emits `alan-workstation-ready`.
+/// before the non-root capability-free workload shell emits `alan-workstation-ready`.
 pub(crate) fn apple_controlled_init_with_proj_sh() -> String {
     format!(
         "set -eu\n\
@@ -164,6 +179,12 @@ pub(crate) fn apple_controlled_init_with_proj_sh() -> String {
          export PATH\n\
          {APPLE_RESTORE_ROOTFS_FN_SH}\
          restore_rootfs /var/lib/alan-rootfs /\n\
+         mkdir -p /run/alan /mnt /agent/self\n\
+         chown {uid}:{gid} /run/alan /mnt /agent/self /personal /var/lib/alan-cache /var/lib/alan-browser-profile 2>/dev/null || true\n\
+         chmod 0666 /dev/fuse 2>/dev/null || true\n\
+         chmod 1777 /tmp 2>/dev/null || true\n\
+         HOME=/personal\n\
+         export HOME\n\
          (\n\
              i=0\n\
              while [ \"$i\" -lt 200 ]; do\n\
@@ -181,14 +202,17 @@ pub(crate) fn apple_controlled_init_with_proj_sh() -> String {
          ) &\n\
          ALAN_MOUNT_HELPER_PID=$!\n\
          export ALAN_MOUNT_HELPER_PID\n\
-         exec /opt/alan/mount \"$1\"\n"
+         exec setpriv --reuid={uid} --regid={gid} --clear-groups --bounding-set=-all,+sys_admin,+setpcap --inh-caps=-all,+sys_admin,+setpcap --ambient-caps=-all,+sys_admin,+setpcap -- /opt/alan/mount \"$1\"\n",
+        uid = APPLE_GUEST_UID,
+        gid = APPLE_GUEST_GID,
     )
 }
 
-/// Build the post-capability-drop inner workload script executed after controlled initialization.
+/// Build the post-privilege-drop inner workload script executed after controlled initialization.
 ///
-/// Fails closed if `CapEff`, `CapPrm`, or `CapBnd` is non-zero or `NoNewPrivs` is not `1` before
-/// emitting `alan-workstation-ready` and entering the shared byte-length framed execution loop.
+/// Fails closed if `CapEff`, `CapPrm`, or `CapBnd` is non-zero, `NoNewPrivs` is not `1`, or any
+/// real/effective/saved/fs UID or GID is `0` before emitting `alan-workstation-ready` and entering
+/// the shared byte-length framed execution loop.
 pub(crate) fn build_apple_capability_free_loop_script(
     projection_mount_point: Option<&str>,
 ) -> Result<String> {
@@ -199,6 +223,8 @@ pub(crate) fn build_apple_capability_free_loop_script(
          grep -q '^CapPrm:[[:space:]]*0*$' \"$status_file\" || { echo 'workstation capability drop failed: CapPrm non-zero' >&2; exit 111; }\n\
          grep -q '^CapBnd:[[:space:]]*0*$' \"$status_file\" || { echo 'workstation capability drop failed: CapBnd non-zero' >&2; exit 111; }\n\
          grep -q '^NoNewPrivs:[[:space:]]*1$' \"$status_file\" || { echo 'workstation capability drop failed: NoNewPrivs unset' >&2; exit 111; }\n\
+         awk '/^Uid:/ { ok = (NF >= 5 && $2+0 > 0 && $3+0 > 0 && $4+0 > 0 && $5+0 > 0) } END { exit ok ? 0 : 1 }' \"$status_file\" || { echo 'workstation privilege drop failed: running as uid 0' >&2; exit 111; }\n\
+         awk '/^Gid:/ { ok = (NF >= 5 && $2+0 > 0 && $3+0 > 0 && $4+0 > 0 && $5+0 > 0) } END { exit ok ? 0 : 1 }' \"$status_file\" || { echo 'workstation privilege drop failed: running as gid 0' >&2; exit 111; }\n\
          test -d \"${ALAN_GUEST_WORKDIR:-/personal}\" || { echo 'missing /personal volume' >&2; exit 112; }\n\
          test -d \"${ALAN_GUEST_MNT_PERSONAL:-/mnt/personal}\" || { echo 'missing /mnt/personal volume' >&2; exit 112; }\n",
     );

@@ -147,7 +147,11 @@ where
             biased;
             _ = stop_rx.changed() => {}
             _ = fs_for_task.wait_until_revoked_or_idle_expired() => {}
-            _ = &mut export_fut => {}
+            _ = &mut export_fut => {
+                fs_for_task
+                    .revoke(CompanionRevocationReason::TransportDisconnected)
+                    .await;
+            }
         }
     });
     CompanionExportHandle {

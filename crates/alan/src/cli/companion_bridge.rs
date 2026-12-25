@@ -32,7 +32,8 @@ pub(crate) use wire::platform_factory_with_discovery_dirs;
 pub(crate) use wire::{
     CompanionBridgeCommand, CompanionBridgeEvent, OverlayConfirmationGate, PlatformFactory,
     SharedTrustedOverlay, default_platform_factory, next_sliding_expiry_rfc3339,
-    parse_revocation_reason, spawn_stdin_lines, write_bridge_event,
+    parse_revocation_reason, resolve_desktop_yield_command, spawn_desktop_watchers,
+    spawn_stdin_lines, teardown_export_handle, write_bridge_event,
 };
 
 const STREAM_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(150);
@@ -89,6 +90,7 @@ struct ActiveExport {
     trusted_overlay: SharedTrustedOverlay,
     overlay_gate: OverlayConfirmationGate,
     overlay_task: Option<JoinHandle<()>>,
+    yields_task: JoinHandle<()>,
     revoked_task: JoinHandle<()>,
     refresh_task: Option<JoinHandle<()>>,
     allow_tasks: HashMap<String, JoinHandle<()>>,
@@ -100,6 +102,7 @@ impl ActiveExport {
         if let Some(overlay_task) = self.overlay_task.as_ref() {
             overlay_task.abort();
         }
+        self.yields_task.abort();
         self.revoked_task.abort();
         if let Some(refresh_task) = self.refresh_task.as_ref() {
             refresh_task.abort();
@@ -110,7 +113,7 @@ impl ActiveExport {
     }
 }
 
-struct CompletedActivation {
+pub(crate) struct CompletedActivation {
     request_id: Option<u64>,
     handle: CompanionExportHandle,
     allowlisted_apps: Vec<String>,
@@ -118,6 +121,9 @@ struct CompletedActivation {
     overlay_gate: OverlayConfirmationGate,
     idle_timeout: Duration,
 }
+
+/// Result delivered across the cancel-safe activation channel (`recv_pending_activation`).
+pub(crate) type PendingActivationDelivery = (u64, Result<CompletedActivation, String>);
 
 struct PendingActivation {
     seq: u64,
@@ -127,30 +133,6 @@ struct PendingActivation {
     trusted_overlay: SharedTrustedOverlay,
     overlay_gate: OverlayConfirmationGate,
     task: JoinHandle<()>,
-}
-
-async fn teardown_export_handle(
-    handle: CompanionExportHandle,
-    trusted_overlay: &SharedTrustedOverlay,
-    reason: CompanionRevocationReason,
-) {
-    *trusted_overlay
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-    handle
-        .term_fs()
-        .desktop()
-        .set_trusted_overlay_window(None)
-        .await;
-    match reason {
-        CompanionRevocationReason::ClientToggleOff => handle.toggle_off().await,
-        CompanionRevocationReason::ScreenLocked => handle.on_screen_lock().await,
-        CompanionRevocationReason::Takeover => handle.on_takeover().await,
-        other => {
-            handle.term_fs().revoke(other).await;
-            handle.close().await;
-        }
-    }
 }
 
 /// Live state machine managing at most one active `/mnt/term` export per bridge process.
@@ -206,6 +188,7 @@ impl CompanionBridgeSession {
             trusted_overlay: Arc::new(std::sync::Mutex::new(None)),
             overlay_gate: OverlayConfirmationGate::new(),
             overlay_task: None,
+            yields_task: tokio::spawn(async {}),
             revoked_task: tokio::spawn(async {}),
             refresh_task: None,
             allow_tasks: HashMap::new(),
@@ -531,6 +514,41 @@ impl CompanionBridgeSession {
                     ));
                 }
             }
+            CompanionBridgeCommand::CompanionApproveYield { yield_id } => {
+                resolve_desktop_yield_command(
+                    self.active.as_ref().map(|a| &a.handle),
+                    self.active.as_ref().and_then(|a| a.request_id),
+                    yield_id,
+                    true,
+                    &self.event_tx,
+                )
+                .await;
+            }
+            CompanionBridgeCommand::CompanionDenyYield { yield_id } => {
+                resolve_desktop_yield_command(
+                    self.active.as_ref().map(|a| &a.handle),
+                    self.active.as_ref().and_then(|a| a.request_id),
+                    yield_id,
+                    false,
+                    &self.event_tx,
+                )
+                .await;
+            }
+            CompanionBridgeCommand::CompanionReleaseTakeover => {
+                let Some(active) = self.active.as_ref() else {
+                    let _ = self.event_tx.send(CompanionBridgeEvent::CompanionError {
+                        request_id: None,
+                        reason: "companion mode is not active".into(),
+                    });
+                    return;
+                };
+                active.handle.term_fs().desktop().release_takeover().await;
+                let _ = self
+                    .event_tx
+                    .send(CompanionBridgeEvent::CompanionTakeoverReleased {
+                        request_id: active.request_id,
+                    });
+            }
             CompanionBridgeCommand::CompanionRevoke { reason } => {
                 let parsed = parse_revocation_reason(reason.as_deref());
                 self.revoke_current(parsed).await;
@@ -719,11 +737,17 @@ impl CompanionBridgeSession {
         });
     }
 
-    /// Cancel-safe poll for an in-flight asynchronous Companion activation.
-    pub(crate) async fn poll_pending_activation(&mut self) {
-        let Some((seq, outcome)) = self.activation_rx.recv().await else {
-            return;
-        };
+    /// Cancel-safe receive arm for an in-flight asynchronous Companion activation.
+    ///
+    /// Awaiting ONLY `self.activation_rx.recv()` inside `tokio::select!` ensures no completed
+    /// activation handle or async teardown is ever dropped mid-await if another select arm wins.
+    pub(crate) async fn recv_pending_activation(&mut self) -> Option<PendingActivationDelivery> {
+        self.activation_rx.recv().await
+    }
+
+    /// Process a delivered activation result in a non-cancellable `select!` arm body.
+    pub(crate) async fn finish_pending_activation(&mut self, delivery: PendingActivationDelivery) {
+        let (seq, outcome) = delivery;
         let is_current = self
             .pending_activation
             .as_ref()
@@ -755,26 +779,12 @@ impl CompanionBridgeSession {
         match outcome {
             Ok(completed) => {
                 let request_id = completed.request_id;
-                let overlay_task = if completed.overlay_gate.is_sink_attached() {
-                    None
-                } else {
-                    let mut overlay_rx = completed.handle.term_fs().desktop().subscribe_overlay();
-                    let overlay_tx = self.event_tx.clone();
-                    Some(tokio::spawn(async move {
-                        while overlay_rx.changed().await.is_ok() {
-                            let overlay = overlay_rx.borrow().clone();
-                            if overlay_tx
-                                .send(CompanionBridgeEvent::CompanionOverlay {
-                                    request_id,
-                                    overlay,
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    }))
-                };
+                let (overlay_task, yields_task) = spawn_desktop_watchers(
+                    &completed.handle,
+                    request_id,
+                    completed.overlay_gate.is_sink_attached(),
+                    &self.event_tx,
+                );
 
                 let (revoked_tx, revoked_rx) = oneshot::channel();
                 let watch_fs = Arc::clone(completed.handle.term_fs());
@@ -800,6 +810,7 @@ impl CompanionBridgeSession {
                     trusted_overlay: completed.trusted_overlay,
                     overlay_gate: completed.overlay_gate,
                     overlay_task,
+                    yields_task,
                     revoked_task,
                     refresh_task: None,
                     allow_tasks: HashMap::new(),
@@ -951,7 +962,9 @@ pub(crate) async fn run_local_bridge_loop<W: AsyncWrite + Unpin>(
                 };
                 session.handle_line(&line).await;
             }
-            _ = session.poll_pending_activation(), if session.has_pending_activation() => {}
+            Some(delivery) = session.recv_pending_activation(), if session.has_pending_activation() => {
+                session.finish_pending_activation(delivery).await;
+            }
             _ = poll_interval.tick(), if session.is_active() => {
                 session.poll_active_exit().await;
             }
@@ -968,3 +981,7 @@ pub(crate) async fn run_local_bridge_loop<W: AsyncWrite + Unpin>(
 #[cfg(test)]
 #[path = "companion_bridge_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "companion_bridge_yield_tests.rs"]
+mod yield_tests;

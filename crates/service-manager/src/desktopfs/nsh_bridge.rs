@@ -630,27 +630,23 @@ fn read_verified_app_manifest(path: &Path) -> Option<NshBridgeEndpoint> {
 }
 
 #[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "POSIX kill(pid, 0) checks liveness without spawning /bin/kill"
+)]
 fn is_pid_alive(pid: u32) -> bool {
-    if pid == 0 {
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if raw_pid <= 0 {
         return false;
     }
     if pid == std::process::id() {
         return true;
     }
-    #[cfg(target_os = "linux")]
-    {
-        Path::new(&format!("/proc/{pid}")).exists()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        std::process::Command::new("/bin/kill")
-            .args(["-0", &pid.to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    }
+    // SAFETY: signal 0 only checks process existence/permission without delivering a signal.
+    let rc = unsafe { libc::kill(raw_pid, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 #[cfg(not(unix))]
@@ -659,18 +655,13 @@ fn read_verified_app_manifest(_path: &Path) -> Option<NshBridgeEndpoint> {
 }
 
 #[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "POSIX geteuid() reads the current process effective UID without spawning `id -u`"
+)]
 fn current_euid() -> u32 {
-    static CACHED_UID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *CACHED_UID.get_or_init(|| {
-        std::process::Command::new("id")
-            .arg("-u")
-            .output()
-            .or_else(|_| std::process::Command::new("/usr/bin/id").arg("-u").output())
-            .ok()
-            .and_then(|out| String::from_utf8(out.stdout).ok())
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .unwrap_or(u32::MAX)
-    })
+    // SAFETY: `geteuid` is always safe and cannot fail.
+    unsafe { libc::geteuid() }
 }
 
 #[async_trait]

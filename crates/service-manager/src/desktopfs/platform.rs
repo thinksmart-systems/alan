@@ -59,6 +59,12 @@ pub trait DesktopPlatform: Send + Sync {
     /// Report whether OS secure input (password field / Touch ID / secure keyboard entry) is active.
     async fn is_secure_input_active(&self) -> Result<bool, DesktopBackendError>;
 
+    /// Optional lock-free in-process secure-input check used for cached nonzero-offset reads.
+    /// Returns `None` when checking secure input requires spawning an external probe subprocess.
+    fn fast_secure_input_active(&self) -> Option<bool> {
+        None
+    }
+
     /// Synchronize click-through visible presence overlay state with the platform host.
     async fn sync_overlay(&self, state: &OverlayState) -> Result<(), DesktopBackendError>;
 
@@ -172,6 +178,9 @@ struct MemoryPlatformState {
     overlay_history: Vec<OverlayState>,
     accessibility_actions: Vec<RecordedAccessibilityAction>,
     accessibility_snapshot_calls: usize,
+    list_apps_calls: usize,
+    list_windows_calls: usize,
+    secure_input_calls: usize,
     action_delay: Option<Duration>,
     secure_input_probe_delay: Option<Duration>,
     capture_screen_delay: Option<Duration>,
@@ -309,6 +318,21 @@ impl MemoryDesktopPlatform {
         self.capture_screen_started.notified().await;
     }
 
+    /// Number of `list_apps` calls observed by this mock platform.
+    pub fn list_apps_calls(&self) -> usize {
+        self.state.lock().map(|g| g.list_apps_calls).unwrap_or(0)
+    }
+
+    /// Number of `list_windows` calls observed by this mock platform.
+    pub fn list_windows_calls(&self) -> usize {
+        self.state.lock().map(|g| g.list_windows_calls).unwrap_or(0)
+    }
+
+    /// Number of `is_secure_input_active` calls observed by this mock platform.
+    pub fn secure_input_calls(&self) -> usize {
+        self.state.lock().map(|g| g.secure_input_calls).unwrap_or(0)
+    }
+
     /// Recorded Accessibility actions that completed without cancellation.
     pub fn recorded_accessibility_actions(&self) -> Vec<RecordedAccessibilityAction> {
         self.state
@@ -346,18 +370,20 @@ impl DesktopPlatform for MemoryDesktopPlatform {
     }
 
     async fn list_apps(&self) -> Result<Vec<DesktopAppRecord>, DesktopBackendError> {
-        let guard = self
+        let mut guard = self
             .state
             .lock()
             .map_err(|_| DesktopBackendError::new(ErrorCode::Io, "memory platform poisoned"))?;
+        guard.list_apps_calls = guard.list_apps_calls.saturating_add(1);
         Ok(guard.apps.values().cloned().collect())
     }
 
     async fn list_windows(&self) -> Result<Vec<DesktopWindowInfo>, DesktopBackendError> {
-        let guard = self
+        let mut guard = self
             .state
             .lock()
             .map_err(|_| DesktopBackendError::new(ErrorCode::Io, "memory platform poisoned"))?;
+        guard.list_windows_calls = guard.list_windows_calls.saturating_add(1);
         if let Some(err) = guard.list_windows_error.clone() {
             return Err(err);
         }
@@ -468,16 +494,19 @@ impl DesktopPlatform for MemoryDesktopPlatform {
     }
 
     async fn is_secure_input_active(&self) -> Result<bool, DesktopBackendError> {
-        let delay = self
-            .state
-            .lock()
-            .ok()
-            .and_then(|g| g.secure_input_probe_delay);
+        let delay = self.state.lock().ok().and_then(|mut g| {
+            g.secure_input_calls = g.secure_input_calls.saturating_add(1);
+            g.secure_input_probe_delay
+        });
         if let Some(delay) = delay {
             self.secure_input_probe_started.notify_waiters();
             tokio::time::sleep(delay).await;
         }
         Ok(self.secure_input_active.load(Ordering::SeqCst))
+    }
+
+    fn fast_secure_input_active(&self) -> Option<bool> {
+        Some(self.secure_input_active.load(Ordering::SeqCst))
     }
 
     async fn sync_overlay(&self, state: &OverlayState) -> Result<(), DesktopBackendError> {

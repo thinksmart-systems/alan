@@ -403,7 +403,68 @@ impl WorkstationToolExecutionAdapter {
         let canonical_suffix = host_path
             .strip_prefix(&mount.host_root)
             .context("checked workstation mount containment")?;
+        let canonical_rel_segments: Vec<String> = canonical_suffix
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        ensure!(
+            !mount.tree.is_layer1_excluded(&canonical_rel_segments),
+            "directory `{}` is excluded by Secret Guard policy",
+            namespace_path.display()
+        );
         Ok(mount.namespace_path.join(canonical_suffix))
+    }
+
+    fn ensure_canonical_path_not_layer1_excluded(
+        mount: &ResolvedWorkstationMount,
+        suffix: &Path,
+        display_path: &Path,
+    ) -> Result<()> {
+        // Walk up to the deepest existing ancestor, canonicalize it, verify containment inside
+        // `mount.host_root`, and re-check Layer 1 exclusions on the canonical relative path so
+        // symlinks like `$HOME/link -> $HOME/.ssh` cannot bypass Secret Guard policy.
+        let joined = mount.host_root.join(suffix);
+        let mut probe = joined.as_path();
+        let mut trailing: Vec<String> = Vec::new();
+        while !probe.exists() && probe.symlink_metadata().is_err() {
+            if let Some(name) = probe.file_name() {
+                trailing.push(name.to_string_lossy().into_owned());
+            }
+            match probe.parent() {
+                Some(parent) if parent != probe => probe = parent,
+                _ => break,
+            }
+        }
+        if let Ok(canon) = dunce::canonicalize(probe) {
+            ensure!(
+                canon.starts_with(&mount.host_root),
+                "path `{}` resolves outside workstation mount {}",
+                display_path.display(),
+                mount.namespace_path.display()
+            );
+            let canonical_suffix = canon
+                .strip_prefix(&mount.host_root)
+                .context("checked workstation mount containment")?;
+            let mut canonical_segments: Vec<String> = canonical_suffix
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect();
+            for tail in trailing.into_iter().rev() {
+                canonical_segments.push(tail);
+            }
+            ensure!(
+                !mount.tree.is_layer1_excluded(&canonical_segments),
+                "path `{}` is excluded by Secret Guard policy",
+                display_path.display()
+            );
+        }
+        Ok(())
     }
 }
 
@@ -462,6 +523,7 @@ impl ToolExecutionAdapter for WorkstationToolExecutionAdapter {
                 "path `{}` is excluded by Secret Guard policy",
                 normalized.display()
             );
+            Self::ensure_canonical_path_not_layer1_excluded(mount, suffix, &normalized)?;
             return Ok(mount.host_root.join(suffix));
         }
         if let Some(native) = &self.native_fallback {
