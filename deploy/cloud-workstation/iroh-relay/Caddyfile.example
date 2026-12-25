@@ -1,0 +1,4 @@
+# Replace relay.example.com with a DNS A record pointing at your Workstation VM's static IP.
+relay.example.com {
+    reverse_proxy 127.0.0.1:3340
+}

@@ -306,3 +306,31 @@ fn prepare_fileserver_launch_grant_isolates_browser_profile_and_requires_browser
         );
     }
 }
+
+#[test]
+fn browser_fileserver_forwards_headless_env_and_defaults_on_headless_linux() {
+    assert!(
+        crate::browserfs::cdp_ws::BROWSER_FORWARDED_ENV_VARS.contains(&"ALAN_BROWSERFS_HEADLESS"),
+        "ALAN_BROWSERFS_HEADLESS must be forwarded into confined browser-fileserver"
+    );
+    assert_eq!(
+        crate::browserfs::cdp_ws::resolve_default_headless_env(true, None, None, None),
+        Some("1")
+    );
+    assert_eq!(
+        crate::browserfs::cdp_ws::resolve_default_headless_env(true, Some("0"), None, None),
+        None
+    );
+    assert_eq!(
+        crate::browserfs::cdp_ws::resolve_default_headless_env(true, None, Some(":0"), None),
+        None
+    );
+    assert_eq!(
+        crate::browserfs::cdp_ws::resolve_default_headless_env(true, None, None, Some("wayland-0")),
+        None
+    );
+    assert_eq!(
+        crate::browserfs::cdp_ws::resolve_default_headless_env(false, None, None, None),
+        None
+    );
+}

@@ -1,0 +1,32 @@
+# Optional co-located stateless iroh-relay + automatic HTTPS reverse proxy.
+# Forwards ciphertext only; stores zero accounts, sessions, or plaintext task data.
+#
+# Usage:
+#   cp Caddyfile.example Caddyfile   # edit RELAY_DOMAIN
+#   podman compose up -d             # or: docker compose up -d
+
+services:
+  iroh-relay:
+    image: ghcr.io/n0-computer/iroh-relay:latest
+    restart: unless-stopped
+    command: ["--dev"]
+    ports:
+      - "127.0.0.1:3340:3340"
+      - "3478:3478/udp"
+
+  caddy:
+    image: docker.io/library/caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - iroh-relay
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:
