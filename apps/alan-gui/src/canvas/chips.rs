@@ -117,6 +117,14 @@ impl ComposerChips {
         }
     }
 
+    pub(crate) fn has_scope(&self, scope: &str) -> bool {
+        self.scopes.contains_key(scope)
+    }
+
+    pub(crate) fn remove_scope(&mut self, scope: &str) {
+        self.scopes.remove(scope);
+    }
+
     pub(crate) fn has_any(&self, scope: &str) -> bool {
         self.scopes
             .get(scope)
@@ -145,7 +153,10 @@ impl ComposerChips {
         prev_text: &str,
         next_text: &str,
     ) -> Option<String> {
-        if next_text.len() <= prev_text.len() {
+        if next_text.len() <= prev_text.len()
+            || prev_text.trim_start().starts_with(['!', '/'])
+            || next_text.trim_start().starts_with(['!', '/'])
+        {
             return None;
         }
         let (prefix, suffix) = common_affix_bytes(prev_text, next_text);
@@ -259,6 +270,27 @@ impl PromptHistory {
         }
     }
 
+    pub(crate) fn remove_scope(&mut self, scope: &str) {
+        self.scopes.remove(scope);
+    }
+
+    pub(crate) fn migrate_scope(&mut self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        let Some(source) = self.scopes.remove(from) else {
+            return;
+        };
+        for entry in source.entries {
+            self.record(to, &entry);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_scope(&self, scope: &str) -> bool {
+        self.scopes.contains_key(scope)
+    }
+
     pub(crate) fn step_up(&mut self, scope: &str, current: &str) -> Option<String> {
         let entry = self.scopes.get_mut(scope)?;
         if entry.entries.is_empty() {
@@ -293,11 +325,21 @@ impl PromptHistory {
 }
 
 pub(crate) fn live_scope_key(store: Store) -> String {
+    if let Some((key, agent)) = store.with_focused(|i| (i.key().to_owned(), i.agent_path())) {
+        format!("agent:{key}:{agent}")
+    } else if let Some(p) = store.focused_project() {
+        format!("project:{}", p.project_key)
+    } else {
+        "live:none".to_owned()
+    }
+}
+
+pub(crate) fn live_scope_key_untracked(store: Store) -> String {
     if let Some((key, agent)) =
         store.with_focused_untracked(|i| (i.key().to_owned(), i.agent_path()))
     {
         format!("agent:{key}:{agent}")
-    } else if let Some(p) = store.focused_project() {
+    } else if let Some(p) = untracked(|| store.focused_project()) {
         format!("project:{}", p.project_key)
     } else {
         "live:none".to_owned()
@@ -635,5 +677,113 @@ mod tests {
         assert_eq!(hist.step_down("s").as_deref(), Some("second"));
         assert_eq!(hist.step_down("s").as_deref(), Some(""));
         assert!(!hist.is_browsing("s"));
+    }
+
+    #[test]
+    fn paste_extraction_ignores_shell_and_slash_mode_inputs() {
+        let mut chips = ComposerChips::default();
+        let multi = "echo 1\necho 2\necho 3\necho 4";
+        let long = "a".repeat(850);
+
+        // Typing `!` then pasting >3 lines or >800 chars stays inline and is never orphaned.
+        assert_eq!(
+            chips.maybe_extract_paste("s", "!", &format!("!{multi}")),
+            None
+        );
+        assert_eq!(
+            chips.maybe_extract_paste("s", "  !", &format!("  !{long}")),
+            None
+        );
+        // Pasting a `!` or `/` command into an empty draft also stays inline.
+        assert_eq!(
+            chips.maybe_extract_paste("s", "", &format!("!{multi}")),
+            None
+        );
+        assert_eq!(
+            chips.maybe_extract_paste("s", "/", &format!("/posture {long}")),
+            None
+        );
+        assert_eq!(
+            chips.maybe_extract_paste("s", "", &format!("/cmd\n{multi}")),
+            None
+        );
+        assert!(chips.pastes("s").is_empty());
+        assert_eq!(
+            chips.compose_payload("s", &format!("!{multi}")),
+            format!("!{multi}")
+        );
+    }
+
+    #[test]
+    fn live_scope_key_tracks_focus_and_agent_switches_reactively() {
+        let (mut harness, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        harness.with_agent(move |_| {
+            let b1 = crate::agent_bridge::tests::mock_live_instance("b1", "/agent/8", "/agent/8");
+            let b2 = crate::agent_bridge::tests::mock_live_instance("b2", "/agent/20", "/agent/20");
+            store.instances.set(vec![b1, b2]);
+            store.focus.set(Some("b1".into()));
+
+            let has_chips = computed(move || {
+                let scope = live_scope_key(store);
+                store.composer_chips.with(|c| c.has_any(&scope))
+            });
+            assert!(!has_chips.get());
+
+            store.composer_chips.update(|c| {
+                c.add_reference("agent:b1:/agent/8", "@/mnt/work/a.rs".into(), String::new());
+            });
+            assert!(has_chips.get());
+            assert_eq!(live_scope_key_untracked(store), "agent:b1:/agent/8");
+
+            // Switch to child /agent/12 on the same boot: reactive memo MUST update.
+            store.instances.update(|list| {
+                list[0].agent = Some("/agent/12".into());
+            });
+            assert_eq!(live_scope_key_untracked(store), "agent:b1:/agent/12");
+            assert!(!has_chips.get());
+
+            // Attach a paste chip on /agent/12 -> becomes true.
+            store.composer_chips.update(|c| {
+                let _ = c.maybe_extract_paste("agent:b1:/agent/12", "", "1\n2\n3\n4");
+            });
+            assert!(has_chips.get());
+
+            // Switch focus to boot b2 -> becomes false reactively.
+            store.focus.set(Some("b2".into()));
+            assert_eq!(live_scope_key_untracked(store), "agent:b2:/agent/20");
+            assert!(!has_chips.get());
+
+            // Switch focus back to b1 -> becomes true reactively.
+            store.focus.set(Some("b1".into()));
+            assert!(has_chips.get());
+        });
+    }
+
+    #[test]
+    fn scope_cleanup_and_history_migration_leave_no_leaked_scopes() {
+        let mut chips = ComposerChips::default();
+        let _ = chips.maybe_extract_paste("draft:7", "", "a\nb\nc\nd");
+        assert!(chips.has_scope("draft:7"));
+        chips.remove_scope("draft:7");
+        assert!(!chips.has_scope("draft:7"));
+        assert!(!chips.has_any("draft:7"));
+
+        let mut hist = PromptHistory::default();
+        hist.record("draft:7", "first task");
+        hist.record("draft:7", "second task");
+        hist.migrate_scope("draft:7", "agent:b1:/agent/9");
+        assert!(!hist.has_scope("draft:7"));
+        assert!(hist.has_scope("agent:b1:/agent/9"));
+        assert_eq!(
+            hist.step_up("agent:b1:/agent/9", "").as_deref(),
+            Some("second task")
+        );
+        assert_eq!(
+            hist.step_up("agent:b1:/agent/9", "second task").as_deref(),
+            Some("first task")
+        );
+        hist.remove_scope("agent:b1:/agent/9");
+        assert!(!hist.has_scope("agent:b1:/agent/9"));
     }
 }

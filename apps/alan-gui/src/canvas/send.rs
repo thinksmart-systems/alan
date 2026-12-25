@@ -325,3 +325,41 @@ fn return_and_command_return_swap_only_during_a_run() {
         assert!(!should_steer(false, true, preference));
     }
 }
+
+#[test]
+fn send_action_memo_recomputes_when_switching_agents_with_empty_draft() {
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        let inst = crate::agent_bridge::tests::mock_live_instance("b1", "/agent/8", "/agent/8");
+        store.instances.set(vec![inst]);
+        store.focus.set(Some("b1".into()));
+
+        let current = computed(move || {
+            let scope = chips::live_scope_key(store);
+            let has_chips = store.composer_chips.with(|c| c.has_any(&scope));
+            store.draft.with(|draft| action(false, draft, has_chips))
+        });
+        assert_eq!(current.get(), Action::Empty);
+
+        store.composer_chips.update(|c| {
+            c.add_reference(
+                "agent:b1:/agent/8",
+                "@/mnt/work/src/main.rs".into(),
+                String::new(),
+            );
+        });
+        assert_eq!(current.get(), Action::Send);
+
+        // Switching to a child agent on the same boot must disable Send when child has no chips.
+        store.instances.update(|list| {
+            list[0].agent = Some("/agent/12".into());
+        });
+        assert_eq!(current.get(), Action::Empty);
+
+        // Switching back to Root re-enables Send reactively.
+        store.instances.update(|list| {
+            list[0].agent = Some("/agent/8".into());
+        });
+        assert_eq!(current.get(), Action::Send);
+    });
+}

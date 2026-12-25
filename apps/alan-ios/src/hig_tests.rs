@@ -565,4 +565,15 @@ async fn ota_update_controller_detects_newer_version_and_opens_itms_services_url
             .unwrap_or_default()
             .contains("alan remote pair")
     );
+
+    // Spoofed/invalid manifest during finish_update_check transitions out of Checking into Error.
+    let _ = controller.begin_update_check();
+    let spoofed = OtaManifest {
+        bundle_identifier: "com.example.wrong".to_string(),
+        bundle_version: "9.9.9".to_string(),
+        title: "Spoof".to_string(),
+        ipa_url: TEST_OTA_IPA_URL.to_string(),
+    };
+    assert!(controller.finish_update_check(Ok(spoofed)).is_err());
+    assert!(matches!(controller.update_status(), UpdateStatus::Error(_)));
 }

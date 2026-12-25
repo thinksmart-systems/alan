@@ -707,18 +707,21 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
             if key != session.boot_id {
                 return submit_failed(key, target, body, mounts, "Host changed before delivery");
             }
-            let valid_target = target == "/agent/root"
-                || target
-                    .strip_prefix("/agent/")
-                    .is_some_and(|pid| pid.parse::<u64>().is_ok());
-            if !valid_target || session.shell.stat(&target).await.is_err() {
-                return submit_failed(
-                    key,
-                    target,
-                    body,
-                    mounts,
-                    "Target agent unavailable before delivery",
-                );
+            let pid = target
+                .strip_prefix("/agent/")
+                .and_then(|s| s.parse::<u64>().ok());
+            let exited = match pid {
+                Some(p) => session
+                    .shell
+                    .cat(&format!("/proc/{p}/status"))
+                    .await
+                    .ok()
+                    .is_some_and(|b| String::from_utf8_lossy(&b).trim() != "running"),
+                None => target != "/agent/root",
+            };
+            if exited || session.shell.stat(&target).await.is_err() {
+                let msg = "Target agent unavailable before delivery";
+                return submit_failed(key, target, body, mounts, msg);
             }
             return match session
                 .submit_draft(&target, &body, steer, &mounts, model)
@@ -774,28 +777,24 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
             } else {
                 None
             };
-            let effective_root = resolved_root.as_deref();
-            if let Some(message) = validate_mount_target(agent, effective_root, &mounts) {
+            if let Some(message) = validate_mount_target(agent, resolved_root.as_deref(), &mounts) {
                 return submit_failed(key, target, body, mounts, message);
             }
-            let agent_namespace = if mounts
+            let has_grant_chip = mounts
                 .iter()
-                .any(|c| c.grant_id.is_some() && c.namespace_path.is_some())
-            {
-                if let Some(pid) = agent
+                .any(|c| c.grant_id.is_some() && c.namespace_path.is_some());
+            let agent_namespace = if has_grant_chip
+                && let Some(pid) = agent
                     .strip_prefix("/agent/")
                     .and_then(|s| s.parse::<u64>().ok())
-                {
-                    let ns_file = format!("/proc/{pid}/namespace");
-                    session
-                        .shell
-                        .read_range_bounded(&ns_file, 0, None, 64 * 1024, Duration::from_secs(1))
-                        .await
-                        .ok()
-                        .and_then(|bytes| String::from_utf8(bytes).ok())
-                } else {
-                    None
-                }
+            {
+                let ns_file = format!("/proc/{pid}/namespace");
+                session
+                    .shell
+                    .read_range_bounded(&ns_file, 0, None, 64 * 1024, Duration::from_secs(1))
+                    .await
+                    .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
             } else {
                 None
             };
@@ -815,7 +814,7 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
                     );
                     continue;
                 }
-                if effective_root != Some(agent) {
+                if resolved_root.as_deref() != Some(agent) {
                     return submit_failed(
                         key,
                         target,
@@ -830,13 +829,8 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
                             .with_grant(grant_ref.grant_id, grant_ref.namespace_path),
                     ),
                     Err(err) => {
-                        return submit_failed(
-                            key,
-                            target,
-                            body,
-                            mounts,
-                            format!("Host mount failed: {err:#}"),
-                        );
+                        let msg = format!("Host mount failed: {err:#}");
+                        return submit_failed(key, target, body, mounts, msg);
                     }
                 }
             }
@@ -995,6 +989,9 @@ async fn output_tail(
     }
 }
 
+#[cfg(test)]
+#[path = "worker_delta_tests.rs"]
+mod delta_tests;
 #[cfg(test)]
 #[path = "worker/tests.rs"]
 mod tests;

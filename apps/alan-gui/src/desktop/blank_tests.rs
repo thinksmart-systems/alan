@@ -260,3 +260,87 @@ fn draft_project_toggle_and_mount_forwarding_preserve_staged_mounts() {
         );
     });
 }
+
+#[test]
+fn draft_editor_shortcuts_require_input_focus_to_avoid_popover_collisions() {
+    use crate::host_runner::Posture;
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        store.new_view();
+        let d = store.desktop;
+        let id = d.board.get().active.expect("draft tile");
+        let scope = crate::canvas::draft_scope_key(id);
+        store
+            .prompt_history
+            .with(|h| h.record(&scope, "previous prompt"));
+        store.default_posture.set(Posture::Governed);
+
+        // Unfocused (e.g., Model Picker search input focused): Shift+Tab and ArrowUp/Down are ignored.
+        assert!(!handle_draft_editor_shortcut(store, id, false, "shift+tab"));
+        assert!(!handle_draft_editor_shortcut(store, id, false, "ArrowUp"));
+        assert!(!handle_draft_editor_shortcut(store, id, false, "ArrowDown"));
+        assert_eq!(store.default_posture.get_untracked(), Posture::Governed);
+        assert!(!d.blank_text.get().contains_key(&id));
+
+        // Focused on the draft input: Shift+Tab cycles posture and ArrowUp/ArrowDown recall history.
+        assert!(handle_draft_editor_shortcut(store, id, true, "shift+tab"));
+        assert_eq!(store.default_posture.get_untracked(), Posture::Smart);
+        assert!(handle_draft_editor_shortcut(store, id, true, "ArrowUp"));
+        assert_eq!(
+            d.blank_text.get().get(&id).map(String::as_str),
+            Some("previous prompt")
+        );
+        assert!(handle_draft_editor_shortcut(store, id, true, "ArrowDown"));
+        assert_eq!(d.blank_text.get().get(&id).map(String::as_str), Some(""));
+    });
+}
+
+#[test]
+fn finish_blank_migrates_prompt_history_and_drops_draft_chip_scope() {
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        store.new_view();
+        let d = store.desktop;
+        let id = d.board.get().active.expect("draft tile");
+        let draft_scope = crate::canvas::draft_scope_key(id);
+        store.composer_chips.update(|c| {
+            let _ = c.maybe_extract_paste(&draft_scope, "", "1\n2\n3\n4");
+        });
+        store
+            .prompt_history
+            .with(|h| h.record(&draft_scope, "inspect kernel lock discipline"));
+        d.blank_text.update(|m| {
+            m.insert(id, "inspect kernel lock discipline".into());
+        });
+        d.board.update(|b| {
+            if let Some(t) = b.tiles.iter_mut().find(|t| t.id == id) {
+                t.starting = true;
+            }
+        });
+
+        // Failed startup keeps draft scopes intact for retry.
+        assert_eq!(store.finish_blank(id, None, None), None);
+        assert!(store.composer_chips.with(|c| c.has_scope(&draft_scope)));
+        assert!(store.prompt_history.with(|h| h.has_scope(&draft_scope)));
+
+        // Successful conversion migrates history to `agent:{boot}:{path}` and drops `draft:{id}`.
+        d.board.update(|b| {
+            if let Some(t) = b.tiles.iter_mut().find(|t| t.id == id) {
+                t.starting = true;
+            }
+        });
+        assert_eq!(
+            store.finish_blank(id, Some("boot-9"), Some("/agent/17")),
+            Some(("inspect kernel lock discipline".into(), true))
+        );
+        assert!(!store.composer_chips.with(|c| c.has_scope(&draft_scope)));
+        assert!(!store.prompt_history.with(|h| h.has_scope(&draft_scope)));
+        assert_eq!(
+            store
+                .prompt_history
+                .with(|h| h.step_up("agent:boot-9:/agent/17", ""))
+                .as_deref(),
+            Some("inspect kernel lock discipline")
+        );
+    });
+}
