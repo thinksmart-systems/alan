@@ -392,10 +392,10 @@ impl FileServerActor for RouteFsActor {
         if fid != Fid::ROOT && self.fids.get(&fid).is_some_and(|f| f.mode.is_some()) {
             return Err(ErrorCode::BadRequest);
         }
-        if is_write_mode(mode) && !is_writable(&node) {
+        if mode.is_write() && !is_writable(&node) {
             return Err(ErrorCode::NoAccess);
         }
-        if is_write_mode(mode)
+        if mode.is_write()
             && let Node::Rule(name) = &node
         {
             let f = self.fids.get(&fid).ok_or(ErrorCode::NotFound)?;
@@ -411,7 +411,7 @@ impl FileServerActor for RouteFsActor {
     fn read(&mut self, fid: Fid, offset: Offset, count: u32) -> Result<ActorOutcome, ErrorCode> {
         if fid != Fid::ROOT {
             let f = self.fids.get(&fid).ok_or(ErrorCode::NotFound)?;
-            if !matches!(f.mode, Some(OpenMode::Read | OpenMode::ReadWrite)) {
+            if !f.mode.is_some_and(OpenMode::is_read) {
                 return Err(ErrorCode::NoAccess);
             }
         }
@@ -433,7 +433,7 @@ impl FileServerActor for RouteFsActor {
     fn write(&mut self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
         let node = self.node_of(fid)?;
         let f = self.fids.get(&fid).ok_or(ErrorCode::NotFound)?;
-        if !f.mode.is_some_and(is_write_mode) {
+        if !f.mode.is_some_and(OpenMode::is_write) {
             return Err(ErrorCode::NoAccess);
         }
         if !matches!(node, Node::Send | Node::Rule(_)) {
@@ -553,13 +553,6 @@ impl FileServerActor for RouteFsActor {
 
 fn is_writable(node: &Node) -> bool {
     matches!(node, Node::Send | Node::Rule(_))
-}
-
-fn is_write_mode(mode: OpenMode) -> bool {
-    matches!(
-        mode,
-        OpenMode::Write | OpenMode::WriteExclusive | OpenMode::ReadWrite
-    )
 }
 
 pub(crate) fn valid_name(name: &str) -> bool {

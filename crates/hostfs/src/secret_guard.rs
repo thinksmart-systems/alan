@@ -16,7 +16,7 @@ use std::time::Duration;
 use alan_ap::{ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, Qid, Stat};
 use async_trait::async_trait;
 
-use crate::policy::component_matches;
+use crate::policy::{PathClass, component_matches};
 use crate::{HostDirFs, HostDirPolicy, HostDirState, HostEntryKind, HostFileIdentity, HostHandle};
 
 /// Hard upper bound for one human-approved single-use Layer 2 secret read (1 MiB).
@@ -142,6 +142,11 @@ impl ActiveSecretRead {
 }
 
 impl HostDirFs {
+    /// Classify a mount-relative path into its single authoritative [`PathClass`].
+    pub fn classify_path(&self, rel: &[String]) -> PathClass {
+        self.policy.classify_path(rel)
+    }
+
     /// Whether `rel` falls under a Layer 1 structural exclusion for this export.
     pub fn is_layer1_excluded(&self, rel: &[String]) -> bool {
         self.policy.is_read_denied(rel)
@@ -200,9 +205,10 @@ impl HostDirFs {
     ) -> Result<(), ErrorCode> {
         validate_rel(rel)?;
         let mut state = self.live_state()?;
-        self.policy.check_read(rel)?;
-        if !self.policy.is_layer2_redacted(rel) {
-            return Err(ErrorCode::BadRequest);
+        match self.policy.classify_path(rel) {
+            PathClass::Layer1Excluded => return Err(ErrorCode::NoAccess),
+            PathClass::Normal | PathClass::ProtectedSubpath => return Err(ErrorCode::BadRequest),
+            PathClass::Layer2Secret => {}
         }
         let handle = self.existing_handle(rel)?;
         if !handle.metadata.is_file() || handle.metadata.len() > MAX_SINGLE_USE_SECRET_READ_BYTES {
@@ -322,18 +328,23 @@ pub(crate) fn authorize_open_read_layer2(
     caller_id: Option<u64>,
     rel: &[String],
 ) -> Result<(HostHandle, Option<ActiveSecretRead>), ErrorCode> {
-    if fs.policy.is_layer2_redacted(rel) && fs.entry_kind_for_rel(rel)? == HostEntryKind::File {
-        if !state.secret_reads.has_permit(caller_id, rel) {
-            return Err(ErrorCode::SecretRedacted);
+    match fs.policy.classify_path(rel) {
+        PathClass::Layer1Excluded => Err(ErrorCode::NoAccess),
+        PathClass::Layer2Secret if fs.entry_kind_for_rel(rel)? == HostEntryKind::File => {
+            if !state.secret_reads.has_permit(caller_id, rel) {
+                return Err(ErrorCode::SecretRedacted);
+            }
+            let handle = fs.existing_handle(rel)?;
+            let permit = state
+                .secret_reads
+                .take_matching(caller_id, rel, &handle.metadata)
+                .ok_or(ErrorCode::SecretRedacted)?;
+            Ok((handle, Some(permit)))
         }
-        let handle = fs.existing_handle(rel)?;
-        let permit = state
-            .secret_reads
-            .take_matching(caller_id, rel, &handle.metadata)
-            .ok_or(ErrorCode::SecretRedacted)?;
-        return Ok((handle, Some(permit)));
+        PathClass::Layer2Secret | PathClass::Normal | PathClass::ProtectedSubpath => {
+            Ok((fs.existing_handle(rel)?, None))
+        }
     }
-    Ok((fs.existing_handle(rel)?, None))
 }
 
 pub(crate) fn authorize_read_layer2(
@@ -344,13 +355,16 @@ pub(crate) fn authorize_read_layer2(
     offset: Offset,
     count: u32,
 ) -> Result<u32, ErrorCode> {
-    if metadata.is_file() && policy.is_layer2_redacted(rel) {
-        let permit = permit
-            .filter(|permit| permit.matches_metadata(metadata))
-            .ok_or(ErrorCode::SecretRedacted)?;
-        return permit.bounded_read_count(metadata.len(), offset, count);
+    match policy.classify_path(rel) {
+        PathClass::Layer1Excluded => Err(ErrorCode::NoAccess),
+        PathClass::Layer2Secret if metadata.is_file() => {
+            let permit = permit
+                .filter(|permit| permit.matches_metadata(metadata))
+                .ok_or(ErrorCode::SecretRedacted)?;
+            permit.bounded_read_count(metadata.len(), offset, count)
+        }
+        PathClass::Layer2Secret | PathClass::Normal | PathClass::ProtectedSubpath => Ok(count),
     }
-    Ok(count)
 }
 
 pub(crate) fn map_open_error(error: std::io::Error) -> ErrorCode {

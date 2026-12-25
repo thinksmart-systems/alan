@@ -202,7 +202,7 @@ impl FileServer for CatalogFs {
     }
 
     async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
-        if mode != OpenMode::Read {
+        if mode.is_write() {
             return Err(ErrorCode::NoAccess);
         }
         let node = self.node_of(fid).await?;

@@ -81,13 +81,6 @@ impl AgentActorView {
     }
 }
 
-pub(crate) fn is_write_intent(mode: OpenMode) -> bool {
-    matches!(
-        mode,
-        OpenMode::Write | OpenMode::WriteExclusive | OpenMode::ReadWrite
-    )
-}
-
 fn is_client_writable_agent_path(names: &[String]) -> bool {
     match names {
         [dir, file] if dir == "io" && file == "input" => true,
@@ -220,7 +213,7 @@ impl FileServer for AgentRootView {
 
     async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
         let entry = self.resolve_fid(fid)?;
-        if is_write_intent(mode) && !self.writable(&entry).await {
+        if mode.is_write() && !self.writable(&entry).await {
             return Err(ErrorCode::NoAccess);
         }
         self.root.open(entry.inner_fid, mode).await
@@ -519,7 +512,7 @@ impl FileServer for AgentFsView {
     async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
         let entry = self.resolve_fid(fid)?;
         let target = self.target_for(&entry.names);
-        if is_write_intent(mode) && !self.view.allows_write(&target) {
+        if mode.is_write() && !self.view.allows_write(&target) {
             return Err(ErrorCode::NoAccess);
         }
         self.fs.open(entry.inner_fid, mode).await

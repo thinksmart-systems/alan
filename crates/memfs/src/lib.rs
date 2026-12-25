@@ -559,7 +559,7 @@ impl FileServer for MemFs {
         if fid != Fid::ROOT && state.fids.get(&fid).is_some_and(|f| f.mode.is_some()) {
             return Err(ErrorCode::BadRequest);
         }
-        if !is_writable_node(&node) && matches!(mode, OpenMode::Write | OpenMode::ReadWrite) {
+        if !is_writable_node(&node) && mode.is_write() {
             return Err(ErrorCode::NoAccess);
         }
         if let Node::File(name) = &node
@@ -589,7 +589,7 @@ impl FileServer for MemFs {
         let state = self.state.lock().await;
         if fid != Fid::ROOT {
             let f = state.fids.get(&fid).ok_or(ErrorCode::NotFound)?;
-            if !matches!(f.mode, Some(OpenMode::Read | OpenMode::ReadWrite)) {
+            if !f.mode.is_some_and(OpenMode::is_read) {
                 return Err(ErrorCode::NoAccess);
             }
         }
@@ -611,7 +611,7 @@ impl FileServer for MemFs {
     async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
         let mut state = self.state.lock().await;
         let f = state.fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
-        if !matches!(f.mode, Some(OpenMode::Write | OpenMode::ReadWrite)) {
+        if !f.mode.is_some_and(OpenMode::is_write) {
             return Err(ErrorCode::NoAccess);
         }
         if !matches!(f.node, Node::File(_)) {
@@ -761,7 +761,7 @@ impl FileServer for ReadOnlyMemFs {
     }
 
     async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
-        if matches!(mode, OpenMode::Write | OpenMode::ReadWrite) {
+        if mode.is_write() {
             return Err(ErrorCode::NoAccess);
         }
         let state = self.inner.state.lock().await;
@@ -794,7 +794,7 @@ impl FileServer for ReadOnlyMemFs {
             Node::Root
         } else {
             let f = ro_fids.get(&fid).ok_or(ErrorCode::NotFound)?;
-            if !matches!(f.mode, Some(OpenMode::Read)) {
+            if !f.mode.is_some_and(OpenMode::is_read) {
                 return Err(ErrorCode::NoAccess);
             }
             f.node.clone()

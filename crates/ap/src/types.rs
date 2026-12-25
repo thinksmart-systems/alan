@@ -115,6 +115,18 @@ pub enum OpenMode {
     ReadWrite,
 }
 
+impl OpenMode {
+    /// Whether this open mode requests write authority (`Write`, `WriteExclusive`, or `ReadWrite`).
+    pub const fn is_write(self) -> bool {
+        matches!(self, Self::Write | Self::WriteExclusive | Self::ReadWrite)
+    }
+
+    /// Whether this open mode requests read authority (`Read` or `ReadWrite`).
+    pub const fn is_read(self) -> bool {
+        matches!(self, Self::Read | Self::ReadWrite)
+    }
+}
+
 /// File metadata returned by `stat`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stat {
@@ -180,5 +192,29 @@ mod tests {
         assert_eq!(u64::from(fid), 7);
         assert_eq!(fid.to_string(), "7");
         assert_eq!(Fid::ROOT.as_u64(), 0);
+    }
+
+    #[test]
+    fn open_mode_read_and_write_predicates_cover_all_variants() {
+        const _: () = {
+            assert!(OpenMode::Read.is_read());
+            assert!(!OpenMode::Read.is_write());
+            assert!(!OpenMode::Write.is_read());
+            assert!(OpenMode::Write.is_write());
+            assert!(!OpenMode::WriteExclusive.is_read());
+            assert!(OpenMode::WriteExclusive.is_write());
+            assert!(OpenMode::ReadWrite.is_read());
+            assert!(OpenMode::ReadWrite.is_write());
+        };
+
+        for (mode, expect_read, expect_write) in [
+            (OpenMode::Read, true, false),
+            (OpenMode::Write, false, true),
+            (OpenMode::WriteExclusive, false, true),
+            (OpenMode::ReadWrite, true, true),
+        ] {
+            assert_eq!(mode.is_read(), expect_read, "{mode:?}.is_read()");
+            assert_eq!(mode.is_write(), expect_write, "{mode:?}.is_write()");
+        }
     }
 }

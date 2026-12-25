@@ -5,11 +5,11 @@ use super::command_wrappers::{
 };
 use super::path_literals::{
     TokenPathRole, absolute_path_literal_candidates, is_allowed_absolute_command_path,
-    is_file_redirection_operator, lexically_normalize_path,
-    looks_like_bare_protected_subpath_token, looks_like_path_token, path_like_subtokens,
-    token_path_role,
+    is_file_redirection_operator, looks_like_bare_protected_subpath_token, looks_like_path_token,
+    path_like_subtokens, token_path_role,
 };
 use super::path_safety::{existing_regular_file_has_multiple_links, protected_path_component};
+use super::secret_rules::lexically_normalize_path;
 use super::shell_syntax::{
     ShellToken, normalize_shell_line_continuations, shell_commands, shell_tokens_with_spans,
     validate_shell_features,

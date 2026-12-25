@@ -252,11 +252,7 @@ impl FileServer for CompanionTermBoundary {
             }
             entry.writable
         };
-        if matches!(
-            mode,
-            OpenMode::Write | OpenMode::WriteExclusive | OpenMode::ReadWrite
-        ) && !writable
-        {
+        if mode.is_write() && !writable {
             return Err(ErrorCode::NoAccess);
         }
         let qid = self.inner.open(fid, mode).await?;

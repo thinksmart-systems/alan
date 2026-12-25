@@ -6,11 +6,14 @@
 //! while allowing explicit single-use, non-persistent human overrides for one
 //! Layer 2 secret-named file on an active mount.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use alan_agent_engine::tools::{PROTECTED_SUBPATHS, SandboxSpec};
-use alan_hostfs::{HostDirAccess, HostDirFs, HostDirPolicy};
+use alan_hostfs::{
+    HostDirAccess, HostDirFs, HostDirPolicy, is_cargo_credentials_path, lexically_normalize,
+    path_matches_layer1_deny_entry, resolve_with_existing_parents,
+};
 use alan_service_manager::{
     HostMountAccess, HostMountExport, HostMountGrantRecord, HostMountService,
 };
@@ -38,8 +41,8 @@ pub(crate) fn ensure_host_path_not_layer1_excluded(
     for deny_path in denylist {
         let deny_lexical = lexically_normalize(deny_path);
         let deny_canonical = resolve_with_existing_parents(&deny_lexical);
-        let wildcard = is_cargo_credentials_deny_path(&deny_lexical)
-            || is_cargo_credentials_deny_path(&deny_canonical);
+        let wildcard =
+            is_cargo_credentials_path(&deny_lexical) || is_cargo_credentials_path(&deny_canonical);
         let excluded = path_matches_layer1_deny_entry(&canonical, &deny_canonical, wildcard)
             || path_matches_layer1_deny_entry(&canonical, &deny_lexical, wildcard)
             || path_matches_layer1_deny_entry(&lexical, &deny_canonical, wildcard)
@@ -114,8 +117,8 @@ pub(crate) fn native_export_workspace(
         .filter(|deny| {
             let deny_norm = lexically_normalize(deny);
             let deny_canon = resolve_with_existing_parents(&deny_norm);
-            let wildcard = is_cargo_credentials_deny_path(&deny_norm)
-                || is_cargo_credentials_deny_path(&deny_canon);
+            let wildcard =
+                is_cargo_credentials_path(&deny_norm) || is_cargo_credentials_path(&deny_canon);
             !path_matches_layer1_deny_entry(&canonical, &deny_canon, wildcard)
         })
         .collect();
@@ -203,115 +206,6 @@ pub(super) fn native_export_with_denylist(
     }))
 }
 
-fn lexically_normalize(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-            Component::RootDir => normalized.push(component.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            Component::Normal(part) => normalized.push(part),
-        }
-    }
-    normalized
-}
-
-fn resolve_with_existing_parents(path: &Path) -> PathBuf {
-    if let Ok(canonical) = std::fs::canonicalize(path) {
-        return canonical;
-    }
-    let mut tail = Vec::new();
-    let mut current = path;
-    while let Some(parent) = current.parent() {
-        if let Some(name) = current.file_name() {
-            tail.push(name.to_os_string());
-        }
-        if let Ok(mut canonical_parent) = std::fs::canonicalize(parent) {
-            for part in tail.into_iter().rev() {
-                canonical_parent.push(part);
-            }
-            return canonical_parent;
-        }
-        current = parent;
-    }
-    path.to_path_buf()
-}
-
-fn component_matches(expected: &str, actual: &str) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        expected.eq_ignore_ascii_case(actual)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        expected == actual
-    }
-}
-
-fn component_starts_with(prefix: &str, actual: &str) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        actual
-            .get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        actual.starts_with(prefix)
-    }
-}
-
-fn is_cargo_credentials_deny_path(deny: &Path) -> bool {
-    let deny_parts: Vec<&str> = deny
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(part) => part.to_str(),
-            _ => None,
-        })
-        .collect();
-    deny_parts.len() >= 2
-        && component_matches(".cargo", deny_parts[deny_parts.len() - 2])
-        && component_matches("credentials", deny_parts[deny_parts.len() - 1])
-}
-
-fn path_matches_layer1_deny_entry(path: &Path, deny: &Path, wildcard_tail: bool) -> bool {
-    let path_parts: Vec<&str> = path
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(part) => part.to_str(),
-            _ => None,
-        })
-        .collect();
-    let deny_parts: Vec<&str> = deny
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(part) => part.to_str(),
-            _ => None,
-        })
-        .collect();
-    if path.is_absolute() != deny.is_absolute()
-        || deny_parts.is_empty()
-        || path_parts.len() < deny_parts.len()
-    {
-        return false;
-    }
-    let cargo_credentials_wildcard = wildcard_tail
-        || (deny_parts.len() >= 2
-            && component_matches(".cargo", deny_parts[deny_parts.len() - 2])
-            && component_matches("credentials", deny_parts[deny_parts.len() - 1]));
-    deny_parts.iter().enumerate().all(|(idx, expected)| {
-        let actual = path_parts[idx];
-        if cargo_credentials_wildcard && idx + 1 == deny_parts.len() {
-            component_starts_with(expected, actual)
-        } else {
-            component_matches(expected, actual)
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,30 +216,102 @@ mod tests {
 
     #[test]
     fn layer2_filename_matcher_matches_between_hostfs_and_sandbox_spec() {
-        for sample in [
-            ".env",
-            ".ENV",
-            ".env.local",
-            ".env.production",
-            ".env.example",
-            ".env.sample",
-            ".env.template",
-            ".env.example.local",
-            "cert.pem",
-            "private.key",
-            "bundle.p12",
-            "credentials.json",
-            "gcp_credentials.json",
-            "service-account-credentials-prod.JSON",
-            "config.json",
-            "README.md",
-            "Cargo.toml",
-            "my.env",
-        ] {
+        let matrix: &[(&str, bool)] = &[
+            // `.env` and `.env.*` secret variants (case-insensitive)
+            (".env", true),
+            (".ENV", true),
+            (".Env", true),
+            (".env.local", true),
+            (".env.production", true),
+            (".env.staging", true),
+            (".env.dev", true),
+            (".env.test", true),
+            (".env.development.local", true),
+            (".env.example.local", true),
+            (".env.sample.prod", true),
+            (".env.template.bak", true),
+            (".env.", true),
+            (".ENV.LOCAL", true),
+            // Allowed `.env` templates (case-insensitive)
+            (".env.example", false),
+            (".env.sample", false),
+            (".env.template", false),
+            (".ENV.EXAMPLE", false),
+            (".ENV.SAMPLE", false),
+            (".ENV.TEMPLATE", false),
+            (".Env.Example", false),
+            (".Env.Sample", false),
+            (".Env.Template", false),
+            // Near-miss `.env` filenames
+            ("my.env", false),
+            ("app.env.local", false),
+            (".envrc", false),
+            (".environment", false),
+            ("env", false),
+            ("env.local", false),
+            (".env_local", false),
+            (".env-local", false),
+            // Key/certificate extensions (`*.pem`, `*.key`, `*.p12`)
+            ("cert.pem", true),
+            ("CERT.PEM", true),
+            (".pem", true),
+            ("server.cert.pem", true),
+            ("private.key", true),
+            ("tls.KEY", true),
+            (".key", true),
+            ("api.Key", true),
+            ("bundle.p12", true),
+            ("CLIENT.P12", true),
+            (".p12", true),
+            ("日本語.pem", true),
+            // Near-miss key/certificate filenames
+            ("pem.rs", false),
+            ("key.txt", false),
+            ("p12.md", false),
+            ("cert.pem.bak", false),
+            ("private.key.pub", false),
+            ("bundle.p12.txt", false),
+            ("pem", false),
+            ("key", false),
+            ("p12", false),
+            // `*credentials*.json` variants
+            ("credentials.json", true),
+            ("CREDENTIALS.JSON", true),
+            ("gcp_credentials.json", true),
+            ("service-account-credentials-prod.JSON", true),
+            ("application_default_credentials.json", true),
+            ("myCredentialsFile.Json", true),
+            ("credentials_.json", true),
+            ("_credentials.json", true),
+            ("日本語_credentials.json", true),
+            // Near-miss credentials and ordinary filenames
+            ("credentials.txt", false),
+            ("credentials.toml", false),
+            ("credentials.yaml", false),
+            ("credentials.json.bak", false),
+            ("credential.json", false),
+            ("creds.json", false),
+            ("config.json", false),
+            ("package.json", false),
+            ("README.md", false),
+            ("Cargo.toml", false),
+            (".gitignore", false),
+            ("", false),
+            (".", false),
+            ("..", false),
+            ("日本語.env", false),
+        ];
+
+        for &(sample, expected) in matrix {
+            let hostfs = alan_hostfs::is_layer2_secret_filename(sample);
+            let engine = SandboxSpec::is_layer2_secret_filename(sample);
             assert_eq!(
-                alan_hostfs::is_layer2_secret_filename(sample),
-                SandboxSpec::is_layer2_secret_filename(sample),
-                "Layer 2 parity mismatch for {sample}"
+                hostfs, engine,
+                "Layer 2 parity mismatch between alan-hostfs and alan-agent-engine for `{sample}`"
+            );
+            assert_eq!(
+                hostfs, expected,
+                "unexpected Layer 2 classification for `{sample}`"
             );
         }
     }

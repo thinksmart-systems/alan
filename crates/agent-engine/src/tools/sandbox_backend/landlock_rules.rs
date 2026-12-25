@@ -10,11 +10,14 @@
 
 use crate::tools::SandboxSpec;
 use crate::tools::reified_namespace::{ReifiedSecretMask, ReifiedSecretMaskKind};
+use crate::tools::sandbox::secret_rules::{
+    component_bytes_starts_with, is_cargo_credentials_deny_path,
+};
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::seatbelt::{is_cargo_credentials_deny_path, read_denylist_excluding_writable_roots};
+use super::seatbelt::read_denylist_excluding_writable_roots;
 
 /// Upper bound on filesystem entries scanned when discovering Layer 2 secrets.
 /// Exceeding this fails closed rather than silently skipping secret enforcement.
@@ -633,12 +636,7 @@ fn collect_cargo_credentials_wildcard_matches(deny_path: &Path, out: &mut BTreeS
                 insert_existing_path_and_target(&dir, out);
                 break;
             };
-            if entry
-                .file_name()
-                .as_encoded_bytes()
-                .get(..b"credentials".len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"credentials"))
-            {
+            if component_bytes_starts_with(b"credentials", entry.file_name().as_encoded_bytes()) {
                 insert_existing_path_and_target(&entry.path(), out);
             }
         }

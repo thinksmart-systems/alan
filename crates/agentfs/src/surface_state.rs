@@ -5,7 +5,7 @@ use alan_knowledge::{ContentHash, RootAccess};
 
 use super::{
     ACTIONS_HELP, MACHINE_CTL_HELP, Node, State, TAPE_ROOT_NAME, action_output_root_name,
-    is_write_intent, map_knowledge_error,
+    map_knowledge_error,
 };
 
 impl State {
@@ -279,7 +279,7 @@ impl State {
         node: &Node,
         mode: OpenMode,
     ) -> Result<(), ErrorCode> {
-        if !requires_write_exclusive(node) || !is_write_intent(mode) {
+        if !requires_write_exclusive(node) || !mode.is_write() {
             return Ok(());
         }
         if mode != OpenMode::WriteExclusive {
