@@ -83,33 +83,33 @@ pub mod ink {
     }
 
     pub fn window() -> Hsla {
-        pick(0xffffff, 0x25272d)
+        pick(0xffffff, 0x16191e)
     }
     pub fn sidebar() -> Hsla {
-        pick(0xf8f9fb, 0x202227)
+        pick(0xf7f8fa, 0x12151a)
     }
     /// Raised surface: cards, composer, popovers.
     pub fn card() -> Hsla {
-        pick(0xffffff, 0x2b2e34)
+        pick(0xffffff, 0x1d2128)
     }
     /// Inset rows, code and readouts.
     pub fn well() -> Hsla {
-        pick(0xeff1f4, 0x30343d)
+        pick(0xeceef2, 0x101217)
     }
     pub fn line() -> Hsla {
-        pick(0xe2e5eb, 0x393d45)
+        pick(0xe4e7ec, 0x292d35)
     }
     pub fn line_strong() -> Hsla {
-        pick(0xc6ccd5, 0x4c596b)
+        pick(0xcfd4dc, 0x3c414d)
     }
     pub fn text() -> Hsla {
-        pick(0x222733, 0xe5e7ec)
+        pick(0x1f2328, 0xe7edf3)
     }
     pub fn muted() -> Hsla {
-        pick(0x626b79, 0xacaeba)
+        pick(0x646a73, 0x8b919c)
     }
     pub fn faint() -> Hsla {
-        pick(0x687287, 0x929aad)
+        pick(0x878d96, 0x666b75)
     }
     /// The single accent: primary action, current selection, "act here".
     pub fn accent() -> Hsla {
@@ -125,10 +125,10 @@ pub mod ink {
         pick_a(0x002fa766, 0x97baff73)
     }
     pub fn select() -> Hsla {
-        pick_a(0x0000000f, 0xffffff12)
+        pick_a(0x1f232811, 0xe7edf311)
     }
     pub fn hover() -> Hsla {
-        pick_a(0x00000009, 0xffffff0a)
+        pick_a(0x1f232809, 0xe7edf309)
     }
     pub fn run() -> Hsla {
         pick(0x00654f, 0x22c55e)
@@ -160,24 +160,9 @@ pub mod ink {
     }
 }
 
-pub(crate) fn layer(x: f32, y: f32, blur: f32, spread: f32, color: u32) -> BoxShadow {
-    BoxShadow {
-        offset_x: Points(x),
-        offset_y: Points(y),
-        blur: Points(blur),
-        spread: Points(spread),
-        color: hexa(color).into(),
-        inset: false,
-    }
-}
-
-/// Floating layers (palette, dialogs, popovers): one soft shadow.
+/// Floating layers (palette, dialogs, popovers): soft shadow + dark top rim.
 pub fn floating() -> Vec<BoxShadow> {
-    if is_dark() {
-        vec![layer(0.0, 4.0, 12.0, -3.0, 0x00000055)]
-    } else {
-        vec![layer(0.0, 4.0, 12.0, -3.0, 0x00000019)]
-    }
+    crate::tactile::floating()
 }
 
 pub fn draft_font(text: &str) -> &'static str {
@@ -439,8 +424,14 @@ fn button_view_inner(
         Tone::Quiet => b
             .hover(|s| s.bg(ink::hover()).text_color(ink::text()))
             .active(|s| s.bg(ink::select())),
-        Tone::Primary => b.hover(|s| s.opacity(0.9)).active(|s| s.opacity(0.8)),
+        Tone::Primary => b
+            .relative()
+            .child(crate::tactile::overlay(R_SM, crate::tactile::primary_btn))
+            .hover(|s| s.opacity(0.9))
+            .active(|s| s.opacity(0.8)),
         Tone::Plain | Tone::Danger => b
+            .relative()
+            .child(crate::tactile::overlay(R_SM, crate::tactile::secondary_btn))
             .hover(|s| s.bg(ink::well()))
             .active(|s| s.bg(ink::select())),
     }
@@ -458,11 +449,13 @@ pub fn button_sized(
 /// Segmented control track.
 pub fn segmented_bar() -> View {
     row()
+        .relative()
         .gap(px(2.0))
         .p(px(2.0))
         .h(px(28.0))
         .rounded(px(R_MD))
-        .bg(ink::select)
+        .bg(ink::well)
+        .child(crate::tactile::overlay(R_MD, crate::tactile::well))
 }
 
 /// Visual-only segment without a press handler, for Headless Parts binding.
@@ -473,7 +466,9 @@ pub fn segment_view(
     let active = std::rc::Rc::new(active);
     let active_bg = active.clone();
     let active_border = active.clone();
+    let active_shadow = active.clone();
     view()
+        .relative()
         .h(px(24.0))
         .px(px(10.0))
         .rounded(px(R_SM))
@@ -497,6 +492,10 @@ pub fn segment_view(
                 ink::clear()
             }
         })
+        .child(when(
+            move || active_shadow(),
+            || crate::tactile::overlay(R_SM, crate::tactile::thumb),
+        ))
         .child(
             text(label)
                 .text_size(px(ts::SMALL))
@@ -623,12 +622,13 @@ pub fn kbd(value: impl IntoReactive<SharedString>) -> View {
 /// Drafts and live chats use the same reading column and toolbar geometry.
 pub fn composer_frame() -> View {
     column()
+        .relative()
         .gap(px(0.))
         .rounded(px(14.))
         .border_1()
         .border_color(ink::line)
-        .shadow(vec![layer(0., 1., 2., 0., 0x1625410b)])
         .bg(ink::card)
+        .child(crate::tactile::overlay(14., crate::tactile::composer))
 }
 
 pub fn composer_text() -> View {
