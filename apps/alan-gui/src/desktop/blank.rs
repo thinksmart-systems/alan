@@ -207,10 +207,14 @@ impl Store {
                 }
             })
             .ok_or("Select this view before sending")?;
-        let body = d
+        let scope = crate::canvas::draft_scope_key(id);
+        let raw_body = d
             .blank_text
             .with_untracked(|m| m.get(&id).cloned())
             .unwrap_or_default();
+        let body = self
+            .composer_chips
+            .with_untracked(|c| c.compose_payload(&scope, &raw_body));
         if body.trim().is_empty() {
             return Err("Enter a question or command".into());
         }
@@ -260,6 +264,14 @@ impl Store {
             if let Some(t) = b.tiles.iter_mut().find(|t| t.id == id) {
                 t.starting = true
             }
+        });
+        let mut sent = String::new();
+        self.composer_chips.update(|c| {
+            sent = c.take_payload(&scope, &raw_body);
+        });
+        self.prompt_history.with(|h| h.record(&scope, &sent));
+        d.blank_text.update(|m| {
+            m.insert(id, sent);
         });
         let mounts = self.take_draft_mounts();
         self.spawn_project_host(
@@ -357,105 +369,6 @@ pub(crate) fn empty_conversation() -> View {
                 .letter_spacing(px(-0.7)),
         )
         .child(small("Ask Alan, or type ! for a command."))
-}
-
-fn decode_drop_uri(uri: &str) -> Option<std::path::PathBuf> {
-    let trimmed = uri.trim();
-    let base = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-    let raw = if let Some(rest) = base.strip_prefix("file://localhost/") {
-        format!("/{rest}")
-    } else if let Some(rest) = base.strip_prefix("file:///") {
-        format!("/{rest}")
-    } else if base.starts_with('/') {
-        base.to_string()
-    } else {
-        return None;
-    };
-    let mut out = Vec::with_capacity(raw.len());
-    let b = raw.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && let Ok(hex_str) = std::str::from_utf8(&b[i + 1..i + 3])
-            && let Ok(byte) = u8::from_str_radix(hex_str, 16)
-        {
-            out.push(byte);
-            i += 3;
-            continue;
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    let decoded = String::from_utf8(out).ok()?;
-    let clean = decoded.trim_end_matches('/');
-    Some(std::path::PathBuf::from(if clean.is_empty() {
-        "/"
-    } else {
-        clean
-    }))
-}
-
-fn draft_mount_chips(store: Store) -> View {
-    view().child(when(
-        move || !store.mount_chips.with(Vec::is_empty),
-        move || {
-            row()
-                .px(px(12.))
-                .pt(px(8.))
-                .gap(px(6.))
-                .flex_wrap()
-                .child(each(
-                    move || store.mount_chips.get(),
-                    |c: &crate::model::MountChip| (c.path.clone(), c.read_write),
-                    move |item, _| {
-                        let chip = item.get();
-                        let toggle_path = chip.path.clone();
-                        let remove_path = chip.path.clone();
-                        let is_rw = chip.read_write;
-                        row()
-                            .h(px(24.))
-                            .pl(px(8.))
-                            .pr(px(4.))
-                            .gap(px(5.))
-                            .rounded(px(R_SM))
-                            .border_1()
-                            .border_color(ink::line)
-                            .bg(ink::well)
-                            .child(small(chip.display_name()).text_color(ink::text))
-                            .child(
-                                row()
-                                    .px(px(4.))
-                                    .h(px(16.))
-                                    .rounded(px(4.))
-                                    .cursor_pointer()
-                                    .bg(if is_rw { ink::accent_wash } else { ink::select })
-                                    .on_press(move || store.toggle_mount_chip_rw(&toggle_path))
-                                    .child(
-                                        caption(chip.mode_label())
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(if is_rw {
-                                                ink::accent
-                                            } else {
-                                                ink::muted
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                row()
-                                    .w(px(16.))
-                                    .h(px(16.))
-                                    .justify_center()
-                                    .rounded(px(4.))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(ink::hover()))
-                                    .on_press(move || store.remove_mount_chip(&remove_path))
-                                    .child(caption("×").text_color(ink::muted)),
-                            )
-                    },
-                ))
-        },
-    ))
 }
 
 fn draft_project_selector(
@@ -851,18 +764,24 @@ pub(super) fn render(store: Store, id: Id) -> View {
                 .child(crate::canvas::reading(
                     crate::settings::memory::morning_brief_card(store, brief_domain),
                 ))
-                .child(crate::canvas::reading(
-                    composer_frame()
+                .child(crate::canvas::reading({
+                    let is_cmd = move || draft().trim_start().starts_with('!');
+                    let has_chips = move || {
+                        store
+                            .composer_chips
+                            .with(|c| c.has_any(&crate::canvas::draft_scope_key(id)))
+                    };
+                    crate::canvas::style_composer_frame(composer_frame(), is_cmd)
                         .on_file_drop(move |ev: &FileDropEvent| {
                             if !starting {
-                                for uri in &ev.uris {
-                                    if let Some(p) = decode_drop_uri(uri) {
-                                        store.add_mount_chip(p, false);
-                                    }
-                                }
+                                crate::canvas::handle_dropped_files(store, &ev.uris);
                             }
                         })
-                        .child(draft_mount_chips(store))
+                        .child(crate::canvas::chips_strip(
+                            store,
+                            move || crate::canvas::draft_scope_key(id),
+                            false,
+                        ))
                         .child(
                             when(active, move || {
                                 on_key_with(
@@ -874,25 +793,96 @@ pub(super) fn render(store: Store, id: Id) -> View {
                                     },
                                     move |_| submit(),
                                 );
+                                on_key_with(
+                                    "shift+tab",
+                                    KeyOptions {
+                                        when: When::Always,
+                                        over_focused: OverFocused::Always,
+                                        ..Default::default()
+                                    },
+                                    move |_| {
+                                        if !store.desktop_shortcuts_blocked()
+                                            && d.menu.get_untracked().is_none()
+                                        {
+                                            let _ = crate::canvas::cycle_default_posture(store);
+                                        }
+                                    },
+                                );
+                                for key in ["ArrowUp", "ArrowDown"] {
+                                    on_key_with(
+                                        key,
+                                        KeyOptions {
+                                            when: When::Always,
+                                            over_focused: OverFocused::Always,
+                                            ..Default::default()
+                                        },
+                                        move |_| {
+                                            if store.desktop_shortcuts_blocked()
+                                                || d.menu.get_untracked().is_some()
+                                            {
+                                                return;
+                                            }
+                                            let scope = crate::canvas::draft_scope_key(id);
+                                            let cur = d
+                                                .blank_text
+                                                .with_untracked(|m| m.get(&id).cloned())
+                                                .unwrap_or_default();
+                                            let next = if key == "ArrowUp" {
+                                                store
+                                                    .prompt_history
+                                                    .with(|h| h.step_up(&scope, &cur))
+                                            } else if store
+                                                .prompt_history
+                                                .with(|h| h.is_browsing(&scope))
+                                            {
+                                                store.prompt_history.with(|h| h.step_down(&scope))
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(val) = next {
+                                                d.blank_text.update(|m| {
+                                                    m.insert(id, val);
+                                                });
+                                            }
+                                        },
+                                    );
+                                }
                                 composer_text().child(
-                                    input()
-                                        .multiline(true)
-                                        .placeholder(PROMPT)
-                                        .h(move || d.composer_height(&draft()))
-                                        .font_family(move || draft_font(&draft()))
-                                        .text_size(px(ts::READING))
-                                        .text_color(ink::text)
-                                        .caret_color(ink::accent())
-                                        .value(draft)
-                                        .auto_focus(true)
-                                        .element_ref(&editor)
-                                        .submit_behavior(SubmitBehavior::Submit)
-                                        .on_change(move |s: &str| {
-                                            d.blank_text.update(|m| {
-                                                m.insert(id, s.to_owned());
-                                            })
-                                        })
-                                        .on_submit(move |_: &str| submit()),
+                                    row()
+                                        .items_start()
+                                        .gap(px(6.))
+                                        .child(crate::canvas::shell_mode_badge(is_cmd))
+                                        .child(
+                                            view().flex_1().min_w(px(0.)).child(
+                                                input()
+                                                    .multiline(true)
+                                                    .placeholder(PROMPT)
+                                                    .h(move || d.composer_height(&draft()))
+                                                    .font_family(move || draft_font(&draft()))
+                                                    .text_size(px(ts::READING))
+                                                    .text_color(ink::text)
+                                                    .caret_color(ink::accent())
+                                                    .value(draft)
+                                                    .auto_focus(true)
+                                                    .element_ref(&editor)
+                                                    .submit_behavior(SubmitBehavior::Submit)
+                                                    .on_change(move |s: &str| {
+                                                        let scope =
+                                                            crate::canvas::draft_scope_key(id);
+                                                        let prev = d
+                                                            .blank_text
+                                                            .with_untracked(|m| m.get(&id).cloned())
+                                                            .unwrap_or_default();
+                                                        let next = crate::canvas::apply_draft_input(
+                                                            store, &scope, &prev, s,
+                                                        );
+                                                        d.blank_text.update(|m| {
+                                                            m.insert(id, next);
+                                                        })
+                                                    })
+                                                    .on_submit(move |_: &str| submit()),
+                                            ),
+                                        ),
                                 )
                             })
                             .otherwise(move || {
@@ -941,14 +931,12 @@ pub(super) fn render(store: Store, id: Id) -> View {
                                     },
                                 ))
                                 .child(view().flex_1())
-                                .child(model_tool(
-                                    store,
-                                    move || draft().trim_start().starts_with('!'),
-                                    Some(id),
-                                ))
+                                .child(model_tool(store, is_cmd, Some(id)))
                                 .child(
                                     crate::canvas::send_control(
-                                        move || starting || draft().trim().is_empty(),
+                                        move || {
+                                            starting || (draft().trim().is_empty() && !has_chips())
+                                        },
                                         move || {
                                             let chrome =
                                                 crate::platform_chrome::PlatformChrome::current();
@@ -956,7 +944,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                                                 "Starting Alan…"
                                             } else if connect() {
                                                 "Connect a model"
-                                            } else if draft().trim_start().starts_with('!') {
+                                            } else if is_cmd() {
                                                 chrome.run_command_label()
                                             } else {
                                                 chrome.send_label()
@@ -966,13 +954,13 @@ pub(super) fn render(store: Store, id: Id) -> View {
                                     .on_press(move || {
                                         if !active() {
                                             store.activate(id)
-                                        } else if !draft().trim().is_empty() {
+                                        } else if !draft().trim().is_empty() || has_chips() {
                                             submit()
                                         }
                                     }),
                                 ),
-                        ),
-                ))
+                        )
+                }))
                 .child(crate::canvas::reading(
                     row().h(px(30.)).items_center().child(when(active, move || {
                         crate::canvas::approval_control(store, false)

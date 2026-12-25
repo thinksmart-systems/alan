@@ -55,7 +55,11 @@ pub(crate) fn register_canvas_controls(store: Store) {
             move || untracked(|| store.draft.try_get()).unwrap_or_default(),
             move |next| {
                 store.mark_composer_typing();
-                store.draft.set(next.to_string());
+                let scope = chips::live_scope_key(store);
+                let prev = store.draft.get_untracked();
+                store
+                    .draft
+                    .set(chips::apply_draft_input(store, &scope, &prev, next));
                 Ok(())
             },
         )
@@ -944,7 +948,14 @@ fn transcript(store: Store) -> View {
 mod kept_work;
 
 mod approvals;
-pub(crate) use approvals::approval_control;
+pub(crate) use approvals::{approval_control, cycle_default_posture};
+mod chips;
+#[cfg(test)]
+pub(crate) use chips::decode_file_url;
+pub(crate) use chips::{
+    ComposerChips, PromptHistory, apply_draft_input, chips_strip, draft_scope_key,
+    handle_dropped_files, live_scope_key, shell_mode_badge, style_composer_frame, target_scope_key,
+};
 mod message;
 pub(crate) use message::{message_row, usage_readout};
 

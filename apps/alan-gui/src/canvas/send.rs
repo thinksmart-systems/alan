@@ -74,13 +74,13 @@ enum Action {
     Command,
 }
 
-fn action(running: bool, draft: &str) -> Action {
-    match (running, draft.trim()) {
-        (false, "") => Action::Empty,
-        (true, "") => Action::Stop,
-        (false, _) => Action::Send,
-        (true, text) if text.starts_with('!') => Action::Command,
-        (true, _) => Action::FollowUp,
+fn action(running: bool, draft: &str, has_chips: bool) -> Action {
+    match (running, draft.trim(), has_chips) {
+        (false, "", false) => Action::Empty,
+        (true, "", false) => Action::Stop,
+        (false, _, _) => Action::Send,
+        (true, text, _) if text.starts_with('!') => Action::Command,
+        (true, _, _) => Action::FollowUp,
     }
 }
 
@@ -105,7 +105,13 @@ pub(super) fn controls(
     let submit = use_part::<ButtonParts>(ids::COMPOSER_SUBMIT);
     let steer = use_part::<ButtonParts>(ids::COMPOSER_STEER);
     let interrupt = use_part::<ButtonParts>(ids::COMPOSER_INTERRUPT);
-    let current = computed(move || store.draft.with(|draft| action(running(), draft)));
+    let current = computed(move || {
+        let scope = chips::live_scope_key(store);
+        let has_chips = store.composer_chips.with(|c| c.has_any(&scope));
+        store
+            .draft
+            .with(|draft| action(running(), draft, has_chips))
+    });
     row()
         .gap(px(8.))
         .min_w(px(0.))
@@ -300,12 +306,14 @@ fn split_send(
 
 #[test]
 fn running_turn_replaces_stop_with_send_until_the_draft_clears() {
-    assert_eq!(action(false, ""), Action::Empty);
-    assert_eq!(action(false, "hello"), Action::Send);
-    assert_eq!(action(true, "  \n"), Action::Stop);
-    assert_eq!(action(true, "one more thing"), Action::FollowUp);
-    assert_eq!(action(true, "  !pwd"), Action::Command);
-    assert_eq!(action(true, ""), Action::Stop);
+    assert_eq!(action(false, "", false), Action::Empty);
+    assert_eq!(action(false, "", true), Action::Send);
+    assert_eq!(action(false, "hello", false), Action::Send);
+    assert_eq!(action(true, "  \n", false), Action::Stop);
+    assert_eq!(action(true, "  \n", true), Action::FollowUp);
+    assert_eq!(action(true, "one more thing", false), Action::FollowUp);
+    assert_eq!(action(true, "  !pwd", false), Action::Command);
+    assert_eq!(action(true, "", false), Action::Stop);
 }
 
 #[test]
