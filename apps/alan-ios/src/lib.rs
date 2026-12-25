@@ -161,14 +161,32 @@ async fn run_pair_and_connect_with_progress(
     controller: &mut AlanIosController,
     raw_token: &str,
     on_state: &Arc<dyn Fn(MobileUiState) + Send + Sync>,
+    disconnect_rx: &mut tokio::sync::watch::Receiver<u64>,
+    pending_disconnects: &std::sync::atomic::AtomicUsize,
 ) {
+    if pending_disconnects.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        return;
+    }
+    disconnect_rx.borrow_and_update();
+    if pending_disconnects.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        return;
+    }
     controller.begin_pairing("Pairing with host…");
     on_state(controller.ui_state());
-    match controller.pair_with_raw_token(raw_token).await {
+    let pair_result = tokio::select! {
+        biased;
+        _ = disconnect_rx.changed() => return,
+        res = controller.pair_with_raw_token(raw_token) => res,
+    };
+    match pair_result {
         Ok(paired) => {
             controller.begin_pairing(format!("Paired with {}. Connecting…", paired.host_label));
             on_state(controller.ui_state());
-            let _ = controller.connect_or_reattach().await;
+            tokio::select! {
+                biased;
+                _ = disconnect_rx.changed() => return,
+                _ = controller.connect_or_reattach() => {}
+            }
             on_state(controller.ui_state());
         }
         Err(err) => {
@@ -186,6 +204,10 @@ pub fn spawn_controller_bridge(
     on_state: Arc<dyn Fn(MobileUiState) + Send + Sync>,
 ) -> ActionCallback {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiAction>();
+    let (disconnect_tx, mut disconnect_rx) = tokio::sync::watch::channel(0u64);
+    let (user_action_tx, mut user_action_rx) = tokio::sync::watch::channel(0u64);
+    let pending_disconnects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pending_disconnects_cb = Arc::clone(&pending_disconnects);
     let loop_tx = tx.clone();
     on_state(controller.ui_state());
 
@@ -207,6 +229,7 @@ pub fn spawn_controller_bridge(
                 foreground_poll.tick().await;
                 loop {
                     tokio::select! {
+                        biased;
                         maybe_action = rx.recv() => {
                             let Some(action) = maybe_action else {
                                 break;
@@ -234,6 +257,17 @@ pub fn spawn_controller_bridge(
                                     }
                                     continue;
                                 }
+                                UiAction::DisconnectHost => {
+                                    pending_disconnects.fetch_sub(
+                                        1,
+                                        std::sync::atomic::Ordering::SeqCst,
+                                    );
+                                    pairing_in_flight = false;
+                                    let next_state =
+                                        controller.handle_action(UiAction::DisconnectHost).await;
+                                    on_state(next_state);
+                                    continue;
+                                }
                                 UiAction::PairViaQr => {
                                     if pairing_in_flight {
                                         continue;
@@ -256,6 +290,8 @@ pub fn spawn_controller_bridge(
                                                 &mut controller,
                                                 &raw_token,
                                                 &on_state,
+                                                &mut disconnect_rx,
+                                                &pending_disconnects,
                                             )
                                             .await;
                                         }
@@ -277,6 +313,8 @@ pub fn spawn_controller_bridge(
                                         &mut controller,
                                         &raw_token,
                                         &on_state,
+                                        &mut disconnect_rx,
+                                        &pending_disconnects,
                                     )
                                     .await;
                                     continue;
@@ -285,27 +323,79 @@ pub fn spawn_controller_bridge(
                                     if !controller.is_connected()
                                         && controller.paired_host().is_some() =>
                                 {
+                                    if pending_disconnects
+                                        .load(std::sync::atomic::Ordering::SeqCst)
+                                        > 0
+                                    {
+                                        continue;
+                                    }
                                     let label = controller
                                         .paired_host()
                                         .map(|h| h.host_label.clone())
                                         .unwrap_or_default();
+                                    disconnect_rx.borrow_and_update();
+                                    if pending_disconnects
+                                        .load(std::sync::atomic::Ordering::SeqCst)
+                                        > 0
+                                    {
+                                        continue;
+                                    }
                                     controller.begin_pairing(format!("Connecting to {label}…"));
                                     on_state(controller.ui_state());
-                                    let next_state =
-                                        controller.handle_action(UiAction::Refresh).await;
+                                    let next_state = tokio::select! {
+                                        biased;
+                                        _ = disconnect_rx.changed() => continue,
+                                        state = controller.handle_action(UiAction::Refresh) => state,
+                                    };
                                     on_state(next_state);
                                     continue;
                                 }
                                 other => {
-                                    let next_state = controller.handle_action(other).await;
+                                    if pending_disconnects
+                                        .load(std::sync::atomic::Ordering::SeqCst)
+                                        > 0
+                                    {
+                                        continue;
+                                    }
+                                    disconnect_rx.borrow_and_update();
+                                    if pending_disconnects
+                                        .load(std::sync::atomic::Ordering::SeqCst)
+                                        > 0
+                                    {
+                                        continue;
+                                    }
+                                    let next_state = tokio::select! {
+                                        biased;
+                                        _ = disconnect_rx.changed() => continue,
+                                        state = controller.handle_action(other) => state,
+                                    };
                                     on_state(next_state);
                                 }
                             }
                         }
                         _ = foreground_poll.tick() => {
-                            if controller.is_connected() {
-                                let next_state = controller.handle_action(UiAction::Refresh).await;
-                                on_state(next_state);
+                            if controller.is_connected()
+                                && pending_disconnects
+                                    .load(std::sync::atomic::Ordering::SeqCst)
+                                    == 0
+                            {
+                                user_action_rx.borrow_and_update();
+                                disconnect_rx.borrow_and_update();
+                                if pending_disconnects
+                                    .load(std::sync::atomic::Ordering::SeqCst)
+                                    > 0
+                                {
+                                    continue;
+                                }
+                                let completed = tokio::select! {
+                                    biased;
+                                    _ = disconnect_rx.changed() => false,
+                                    _ = user_action_rx.changed() => false,
+                                    _ = controller.poll_refresh_once() => true,
+                                };
+                                if completed {
+                                    on_state(controller.ui_state());
+                                }
                             }
                         }
                     }
@@ -314,6 +404,11 @@ pub fn spawn_controller_bridge(
         });
 
     Arc::new(move |action: UiAction| {
+        if matches!(action, UiAction::DisconnectHost) {
+            pending_disconnects_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            disconnect_tx.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        }
+        user_action_tx.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
         let _ = tx.send(action);
     })
 }

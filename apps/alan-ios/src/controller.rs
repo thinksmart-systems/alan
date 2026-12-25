@@ -404,11 +404,44 @@ impl AlanIosController {
         Ok(&self.snapshot)
     }
 
+    /// Poll the active `aP` attachment once with a bounded 6s timeout (used by the
+    /// background foreground poll so a dead QUIC stream never stalls UI actions).
+    pub async fn poll_refresh_once(&mut self) -> Result<&MobileSnapshot> {
+        match tokio::time::timeout(std::time::Duration::from_secs(6), self.refresh_once()).await {
+            Ok(Ok(())) => Ok(&self.snapshot),
+            Ok(Err(err)) => {
+                if let Some(old) = self.attachment.take() {
+                    old.suspend();
+                }
+                let friendly = humanize_pairing_error(&err);
+                self.session.transport_state = TransportState::Offline {
+                    reason: friendly.clone(),
+                };
+                self.last_status = Some(friendly);
+                Err(err)
+            }
+            Err(_) => {
+                if let Some(old) = self.attachment.take() {
+                    old.suspend();
+                }
+                let reason = "Connection lost. Tap Reconnect in Settings.".to_string();
+                self.session.transport_state = TransportState::Offline {
+                    reason: reason.clone(),
+                };
+                self.last_status = Some(reason.clone());
+                Err(anyhow!(reason))
+            }
+        }
+    }
+
     async fn refresh_once(&mut self) -> Result<()> {
         let client = self.ap_client()?;
-        let snap = client
-            .refresh_snapshot(&mut self.session.stream_offsets)
-            .await?;
+        let snap = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            client.refresh_snapshot(&mut self.session.stream_offsets),
+        )
+        .await
+        .map_err(|_| anyhow!("remote host poll timed out"))??;
         if self.selected_capture_agent.is_none() {
             self.selected_capture_agent = snap
                 .capture_targets

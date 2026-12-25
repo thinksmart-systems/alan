@@ -1175,3 +1175,84 @@ async fn bridge_attach_failure_preserves_host_and_reconnect_recovers_cleanly() {
         "failed re-pair while already Connected must restore Connected transport_state and keep live session"
     );
 }
+
+#[tokio::test]
+async fn bridge_disconnect_preempts_stalled_connect_immediately() {
+    use crate::controller::UiAction;
+    use crate::spawn_controller_bridge;
+    use crate::views::MobileUiState;
+
+    struct StalledAttachConnector;
+
+    #[async_trait]
+    impl RemoteNamespaceConnector for StalledAttachConnector {
+        async fn provision_wake_secret(&self, _: &str, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+        async fn pair(
+            &self,
+            _: [u8; 32],
+            _: &PairingToken,
+            _: MobilePairRequest,
+        ) -> Result<PairedHost> {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            anyhow::bail!("unreachable")
+        }
+        async fn attach(
+            &self,
+            _: [u8; 32],
+            _: &PairedHost,
+            _: Option<&str>,
+        ) -> Result<RemoteAttachment> {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            anyhow::bail!("unreachable")
+        }
+    }
+
+    let host_node_id = iroh::SecretKey::generate().public().to_string();
+    let platform = Arc::new(HostStubPlatform::new([0x77; 32]));
+    let mut controller = AlanIosController::new(
+        platform,
+        Arc::new(StalledAttachConnector),
+        "Morris iPhone Air",
+        None,
+    );
+    controller.set_paired_host(PairedHost {
+        peer_id: host_node_id,
+        host_label: "officelab".to_string(),
+        relay_url: None,
+        direct_addrs: Vec::new(),
+        wake_bridge_url: None,
+    });
+
+    let (state_tx, mut state_rx) = tokio::sync::mpsc::unbounded_channel::<MobileUiState>();
+    let dispatch = spawn_controller_bridge(
+        controller,
+        Arc::new(move |s| {
+            let _ = state_tx.send(s);
+        }),
+    );
+    let _ = state_rx.recv().await.unwrap();
+
+    // Start a stalled 60s connect attempt, wait for Connecting state, then immediately Disconnect.
+    dispatch(UiAction::Refresh);
+    let connecting = tokio::time::timeout(std::time::Duration::from_secs(2), state_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(connecting.transport_state, TransportState::Connecting);
+
+    let start = tokio::time::Instant::now();
+    dispatch(UiAction::DisconnectHost);
+    let disconnected = tokio::time::timeout(std::time::Duration::from_secs(1), state_rx.recv())
+        .await
+        .expect("DisconnectHost must preempt stalled 60s connect within 1s")
+        .unwrap();
+    assert_eq!(disconnected.transport_state, TransportState::Disconnected);
+    assert!(disconnected.host_label.is_empty());
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(500),
+        "DisconnectHost took {:?}, expected instantaneous preemption",
+        start.elapsed()
+    );
+}

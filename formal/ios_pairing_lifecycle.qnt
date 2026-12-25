@@ -219,10 +219,11 @@ module ios_pairing_lifecycle {
     hostTokenFresh' = hostTokenFresh,
   }
 
-  // User taps "Disconnect Machine" in Settings -> clean reset, ready to re-pair immediately.
+  // User taps "Disconnect Machine" in Settings -> immediately preempts any in-flight
+  // Connecting/Pairing network operation, cleans up, and is ready to re-pair immediately.
   action tapDisconnect: bool = all {
     settingsOpen,
-    phase == "Idle",
+    phase != "Scanning",
     pairedHostPresent,
     phase' = "Idle",
     transportState' = "Disconnected",
@@ -362,6 +363,23 @@ module ios_pairing_lifecycle {
         assert(not(scanButtonDisabled)),
         assert(safetyInv),
         tapScanQr,
+      })
+  }
+
+  // Trace 5: Disconnect immediately preempts an in-flight Connecting attempt without waiting for timeout.
+  run disconnectPreemptsInFlightConnectTest = {
+    init
+      .then(openSettings)
+      .then(tapScanQr)
+      .then(qrScanDecoded)
+      .then(pairSuccess)
+      .then(all { assert(phase == "Connecting"), assert(pairedHostPresent), tapDisconnect })
+      .then(all {
+        assert(phase == "Idle"),
+        assert(transportState == "Disconnected"),
+        assert(not(pairedHostPresent)),
+        assert(safetyInv),
+        openSettings,
       })
   }
 }
