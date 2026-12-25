@@ -195,7 +195,14 @@ async fn execute(shell: &Shell, action: Action) -> Result<Value> {
                 .map_err(|error| exited_target_hint(&target, error.into()))
                 .context("read work status")?;
             let activity: Value = serde_json::from_slice(&bytes)?;
-            Ok(json!({"success":true,"target":target,"activity":activity}))
+            let mut result = json!({"success":true,"target":target,"activity":activity});
+            if let Ok(id_bytes) = shell.cat(&format!("{base}/machine/identity")).await
+                && let Ok(identity) = serde_json::from_slice::<Value>(&id_bytes)
+                && (identity.get("stream_name").is_some() || identity.get("role").is_some())
+            {
+                result["identity"] = identity;
+            }
+            Ok(result)
         }
         Action::Submit { target, text } => {
             ensure!(!text.trim().is_empty(), "work text must not be empty");

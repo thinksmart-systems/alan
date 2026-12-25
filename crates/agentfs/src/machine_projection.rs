@@ -101,4 +101,44 @@ impl AgentFs {
         }
         Ok(())
     }
+
+    /// Publish runtime-owned read-only launch identity (`stream_name`, `role`).
+    ///
+    /// Confers no authority or routing identity; public aP actors cannot write it.
+    pub async fn publish_identity(
+        &self,
+        stream_name: Option<&str>,
+        role: Option<&str>,
+    ) -> Result<(), ErrorCode> {
+        fn clean(raw: Option<&str>) -> Result<Option<&str>, ErrorCode> {
+            let Some(val) = raw else {
+                return Ok(None);
+            };
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if trimmed.chars().count() > 128 || trimmed.chars().any(char::is_control) {
+                return Err(ErrorCode::BadRequest);
+            }
+            Ok(Some(trimmed))
+        }
+        let mut obj = serde_json::Map::new();
+        obj.insert("version".into(), serde_json::json!(1));
+        if let Some(name) = clean(stream_name)? {
+            obj.insert("stream_name".into(), serde_json::json!(name));
+        }
+        if let Some(role) = clean(role)? {
+            obj.insert("role".into(), serde_json::json!(role));
+        }
+        let bytes = serde_json::to_vec(&serde_json::Value::Object(obj))
+            .map_err(|_| ErrorCode::BadRequest)?;
+        let mut state = self.state.lock().await;
+        if state.identity != bytes {
+            state.identity = bytes;
+            state.bump(&Node::Identity);
+            state.events.append(b"identity\n").await;
+        }
+        Ok(())
+    }
 }
