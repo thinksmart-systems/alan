@@ -912,3 +912,347 @@ async fn expired_lease_on_foreground_return_recovers_with_fresh_bootstrap() {
     ));
     assert_eq!(inner.bootstrap_count.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn bridge_qr_pairing_emits_live_progress_deduplicates_taps_and_supports_disconnect_repair() {
+    use crate::controller::UiAction;
+    use crate::spawn_controller_bridge;
+    use crate::views::MobileUiState;
+
+    struct CountingQrPlatform {
+        inner: HostStubPlatform,
+        scan_calls: Arc<AtomicUsize>,
+        scan_gate: Arc<tokio::sync::Barrier>,
+    }
+
+    impl crate::platform_ios::PlatformIos for CountingQrPlatform {
+        fn load_or_create_device_key(&self) -> Result<[u8; 32]> {
+            self.inner.load_or_create_device_key()
+        }
+        fn confirm_biometric(
+            &self,
+            prompt: &crate::platform_ios::BiometricPrompt,
+        ) -> Result<BiometricDecision> {
+            self.inner.confirm_biometric(prompt)
+        }
+        fn scan_pairing_qr(&self) -> Result<Option<String>> {
+            self.scan_calls.fetch_add(1, Ordering::SeqCst);
+            let _ = &self.scan_gate;
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            self.inner.scan_pairing_qr()
+        }
+        fn register_apns_token(&self) -> Result<Option<String>> {
+            self.inner.register_apns_token()
+        }
+        fn capture_voice_transcript(&self) -> Result<Option<String>> {
+            self.inner.capture_voice_transcript()
+        }
+        fn open_url(&self, url: &str) -> Result<()> {
+            self.inner.open_url(url)
+        }
+    }
+
+    let host_node_id = iroh::SecretKey::generate().public().to_string();
+    let fixture = InMemoryRemoteFixture::new(&host_node_id).await;
+    let secret = "0123456789abcdef0123456789abcdef";
+    let qr_token = format!("alan-pair-v1:{host_node_id}:{secret}:");
+
+    let stub = HostStubPlatform::new([0x55; 32]);
+    stub.set_qr_payload(Some(qr_token));
+    let scan_calls = Arc::new(AtomicUsize::new(0));
+    let platform = Arc::new(CountingQrPlatform {
+        inner: stub,
+        scan_calls: Arc::clone(&scan_calls),
+        scan_gate: Arc::new(tokio::sync::Barrier::new(1)),
+    });
+
+    let controller = AlanIosController::new(platform, fixture, "Morris iPhone Air", None);
+    let (state_tx, mut state_rx) = tokio::sync::mpsc::unbounded_channel::<MobileUiState>();
+    let dispatch = spawn_controller_bridge(
+        controller,
+        Arc::new(move |s| {
+            let _ = state_tx.send(s);
+        }),
+    );
+
+    // Initial state is Disconnected.
+    let initial = state_rx.recv().await.unwrap();
+    assert_eq!(initial.transport_state, TransportState::Disconnected);
+
+    // Rapid duplicate taps must invoke the camera scanner EXACTLY ONCE.
+    dispatch(UiAction::PairViaQr);
+    dispatch(UiAction::PairViaQr);
+
+    let mut saw_pairing_progress = false;
+    let mut saw_connecting_host_progress = false;
+    let mut connected = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(s)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), state_rx.recv()).await
+        {
+            if s.transport_state == TransportState::Connecting
+                && s.status_banner
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("Pairing")
+            {
+                saw_pairing_progress = true;
+            }
+            if s.transport_state == TransportState::Connecting && !s.host_label.is_empty() {
+                saw_connecting_host_progress = true;
+            }
+            if matches!(s.transport_state, TransportState::Connected { .. })
+                && !s.snapshot.workstreams.is_empty()
+            {
+                connected = true;
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        scan_calls.load(Ordering::SeqCst),
+        1,
+        "duplicate PairViaQr taps while scanning must be ignored"
+    );
+    assert!(
+        saw_pairing_progress,
+        "must emit immediate Connecting('Pairing...') before pair completes"
+    );
+    assert!(
+        saw_connecting_host_progress,
+        "must emit intermediate Connecting('<host>') after pair and before attach completes"
+    );
+    assert!(
+        connected,
+        "must reach Connected with loaded workstreams without relaunch"
+    );
+
+    // Disconnect and immediately re-pair on the SAME live bridge without restarting the app.
+    dispatch(UiAction::DisconnectHost);
+    let disconnected = tokio::time::timeout(std::time::Duration::from_secs(2), state_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(disconnected.transport_state, TransportState::Disconnected);
+    assert!(disconnected.host_label.is_empty());
+
+    dispatch(UiAction::PairViaQr);
+    let mut reconnected = false;
+    let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline2 {
+        if let Ok(Some(s)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), state_rx.recv()).await
+            && matches!(s.transport_state, TransportState::Connected { .. })
+            && !s.snapshot.workstreams.is_empty()
+        {
+            reconnected = true;
+            break;
+        }
+    }
+    assert!(
+        reconnected,
+        "re-pairing immediately after Disconnect must reach Connected without relaunch"
+    );
+    assert_eq!(scan_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn bridge_attach_failure_preserves_host_and_reconnect_recovers_cleanly() {
+    use crate::controller::UiAction;
+    use crate::spawn_controller_bridge;
+    use crate::views::MobileUiState;
+
+    struct FlakyAttachConnector {
+        inner: Arc<InMemoryRemoteFixture>,
+        fail_first_attach: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl RemoteNamespaceConnector for FlakyAttachConnector {
+        async fn provision_wake_secret(&self, a: &str, b: &str) -> Result<Option<String>> {
+            self.inner.provision_wake_secret(a, b).await
+        }
+        async fn pair(
+            &self,
+            key: [u8; 32],
+            token: &PairingToken,
+            req: MobilePairRequest,
+        ) -> Result<PairedHost> {
+            self.inner.pair(key, token, req).await
+        }
+        async fn attach(
+            &self,
+            key: [u8; 32],
+            host: &PairedHost,
+            lease: Option<&str>,
+        ) -> Result<RemoteAttachment> {
+            if self.fail_first_attach.swap(false, Ordering::SeqCst) {
+                anyhow::bail!("connecting to host timed out after 30s");
+            }
+            self.inner.attach(key, host, lease).await
+        }
+    }
+
+    let host_node_id = iroh::SecretKey::generate().public().to_string();
+    let inner = InMemoryRemoteFixture::new(&host_node_id).await;
+    let connector = Arc::new(FlakyAttachConnector {
+        inner,
+        fail_first_attach: std::sync::atomic::AtomicBool::new(true),
+    });
+    let platform = Arc::new(HostStubPlatform::new([0x66; 32]));
+    let controller = AlanIosController::new(platform, connector, "Morris iPhone Air", None);
+    let (state_tx, mut state_rx) = tokio::sync::mpsc::unbounded_channel::<MobileUiState>();
+    let dispatch = spawn_controller_bridge(
+        controller,
+        Arc::new(move |s| {
+            let _ = state_tx.send(s);
+        }),
+    );
+    let _ = state_rx.recv().await.unwrap();
+
+    let token = format!("alan-pair-v1:{host_node_id}:0123456789abcdef0123456789abcdef:");
+    dispatch(UiAction::PairWithToken(token));
+
+    // Must land in Offline while PRESERVING paired host_label so user can tap Reconnect.
+    let mut offline_with_host = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(s)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), state_rx.recv()).await
+            && matches!(s.transport_state, TransportState::Offline { .. })
+            && !s.host_label.is_empty()
+        {
+            offline_with_host = true;
+            break;
+        }
+    }
+    assert!(
+        offline_with_host,
+        "initial attach failure must keep paired host_label in Offline state"
+    );
+
+    // Tapping Reconnect (UiAction::Refresh) emits Connecting -> Connected cleanly.
+    dispatch(UiAction::Refresh);
+    let mut saw_reconnecting = false;
+    let mut recovered = false;
+    let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline2 {
+        if let Ok(Some(s)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), state_rx.recv()).await
+        {
+            if s.transport_state == TransportState::Connecting {
+                saw_reconnecting = true;
+            }
+            if matches!(s.transport_state, TransportState::Connected { .. })
+                && !s.snapshot.workstreams.is_empty()
+            {
+                recovered = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_reconnecting, "Reconnect must emit immediate Connecting");
+    assert!(recovered, "Reconnect must reach Connected without deleting");
+
+    // Failed re-pair attempt while already Connected must keep the existing live connection intact.
+    let bad_token = format!("alan-pair-v1:{host_node_id}:not-a-valid-secret");
+    dispatch(UiAction::PairWithToken(bad_token));
+    let mut kept_connected = false;
+    let deadline3 = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline3 {
+        if let Ok(Some(s)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), state_rx.recv()).await
+            && matches!(s.transport_state, TransportState::Connected { .. })
+            && s.status_banner.is_some()
+        {
+            kept_connected = true;
+            break;
+        }
+    }
+    assert!(
+        kept_connected,
+        "failed re-pair while already Connected must restore Connected transport_state and keep live session"
+    );
+}
+
+#[tokio::test]
+async fn bridge_disconnect_preempts_stalled_connect_immediately() {
+    use crate::controller::UiAction;
+    use crate::spawn_controller_bridge;
+    use crate::views::MobileUiState;
+
+    struct StalledAttachConnector;
+
+    #[async_trait]
+    impl RemoteNamespaceConnector for StalledAttachConnector {
+        async fn provision_wake_secret(&self, _: &str, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+        async fn pair(
+            &self,
+            _: [u8; 32],
+            _: &PairingToken,
+            _: MobilePairRequest,
+        ) -> Result<PairedHost> {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            anyhow::bail!("unreachable")
+        }
+        async fn attach(
+            &self,
+            _: [u8; 32],
+            _: &PairedHost,
+            _: Option<&str>,
+        ) -> Result<RemoteAttachment> {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            anyhow::bail!("unreachable")
+        }
+    }
+
+    let host_node_id = iroh::SecretKey::generate().public().to_string();
+    let platform = Arc::new(HostStubPlatform::new([0x77; 32]));
+    let mut controller = AlanIosController::new(
+        platform,
+        Arc::new(StalledAttachConnector),
+        "Morris iPhone Air",
+        None,
+    );
+    controller.set_paired_host(PairedHost {
+        peer_id: host_node_id,
+        host_label: "officelab".to_string(),
+        relay_url: None,
+        direct_addrs: Vec::new(),
+        wake_bridge_url: None,
+    });
+
+    let (state_tx, mut state_rx) = tokio::sync::mpsc::unbounded_channel::<MobileUiState>();
+    let dispatch = spawn_controller_bridge(
+        controller,
+        Arc::new(move |s| {
+            let _ = state_tx.send(s);
+        }),
+    );
+    let _ = state_rx.recv().await.unwrap();
+
+    // Start a stalled 60s connect attempt, wait for Connecting state, then immediately Disconnect.
+    dispatch(UiAction::Refresh);
+    let connecting = tokio::time::timeout(std::time::Duration::from_secs(2), state_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(connecting.transport_state, TransportState::Connecting);
+
+    let start = tokio::time::Instant::now();
+    dispatch(UiAction::DisconnectHost);
+    let disconnected = tokio::time::timeout(std::time::Duration::from_secs(1), state_rx.recv())
+        .await
+        .expect("DisconnectHost must preempt stalled 60s connect within 1s")
+        .unwrap();
+    assert_eq!(disconnected.transport_state, TransportState::Disconnected);
+    assert!(disconnected.host_label.is_empty());
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(500),
+        "DisconnectHost took {:?}, expected instantaneous preemption",
+        start.elapsed()
+    );
+}
