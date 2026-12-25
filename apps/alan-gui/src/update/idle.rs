@@ -126,6 +126,12 @@ pub fn idle_blockers(store: Store) -> Vec<String> {
     let mut ephemeral_sessions = 0usize;
     let mut active_delegations = 0usize;
 
+    let vm_identity = store.workstation.with(|w| {
+        w.status
+            .as_ref()
+            .map(|s| (s.boot_id.clone(), s.endpoint_dir.clone()))
+    });
+
     store.instances.with(|list| {
         for inst in list {
             if matches!(inst.snap.delegation, Some(("takeover", _))) {
@@ -137,7 +143,17 @@ pub fn idle_blockers(store: Store) -> Vec<String> {
                 .iter()
                 .filter(|p| matches!(p.delegation, Some(("takeover", _))))
                 .count();
-            if !inst.managed {
+            let is_remote = inst.candidate.status.owner_kind == "remote_proxy"
+                || store
+                    .remote
+                    .with(|r| r.attachment_for_boot(inst.key()).is_some());
+            let is_vm = vm_identity.as_ref().is_some_and(|(boot_id, endpoint)| {
+                boot_id.as_deref() == Some(inst.key())
+                    || endpoint
+                        .as_ref()
+                        .is_some_and(|dir| crate::state::same_dir(dir, &inst.candidate.runtime_dir))
+            });
+            if !inst.managed && !is_remote && !is_vm {
                 continue;
             }
             let work = inst.work();
@@ -146,13 +162,15 @@ pub fn idle_blockers(store: Store) -> Vec<String> {
             partial |= work.partial;
             active_children += active_child_count(inst);
             pending_writes += inst.writes.len();
-            let has_live_output = store
-                .live_output
-                .with(|m| m.get(inst.key()).is_some_and(|s| !s.is_empty()));
-            if is_non_empty_ephemeral(inst, has_live_output)
-                || has_non_empty_ephemeral_scoped(store, inst, has_live_output)
-            {
-                ephemeral_sessions += 1;
+            if inst.managed {
+                let has_live_output = store
+                    .live_output
+                    .with(|m| m.get(inst.key()).is_some_and(|s| !s.is_empty()));
+                if is_non_empty_ephemeral(inst, has_live_output)
+                    || has_non_empty_ephemeral_scoped(store, inst, has_live_output)
+                {
+                    ephemeral_sessions += 1;
+                }
             }
         }
     });
@@ -182,6 +200,27 @@ pub fn idle_blockers(store: Store) -> Vec<String> {
         blockers.push(format!(
             "{active_delegations} active external delegation(s)"
         ));
+    }
+
+    if store.companion.with(|c| c.tier.is_active() || c.activating) {
+        blockers.push("Companion mode active".into());
+    }
+
+    if store.workstation.with(|w| w.is_busy()) {
+        blockers.push("Workstation VM operation in progress".into());
+    }
+
+    if store.browser.with(|b| b.open) {
+        blockers.push("Browser Takeover viewport open".into());
+    }
+
+    let (remote_busy, remote_attachments) =
+        store.remote.with(|r| (r.is_busy(), r.attachments.len()));
+    if remote_busy {
+        blockers.push("Remote operation in progress".into());
+    }
+    if remote_attachments > 0 {
+        blockers.push(format!("{remote_attachments} remote attachment(s)"));
     }
 
     let has_unsent_drafts = !store.draft.with(|s| s.trim().is_empty())

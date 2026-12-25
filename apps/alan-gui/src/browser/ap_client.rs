@@ -144,6 +144,34 @@ pub async fn write_act(
     res
 }
 
+/// Build a fail-closed `BrowserUpdate` when a `BrowserIntent` is rejected (e.g. session lost).
+pub(crate) fn reject_intent(intent: BrowserIntent, message: String) -> BrowserUpdate {
+    let BrowserIntent {
+        key,
+        request_id,
+        op,
+    } = intent;
+    match op {
+        BrowserOp::RefreshFrame { tab_id } => BrowserUpdate::Frame {
+            key,
+            request_id,
+            frame: BrowserViewportFrame {
+                tab_id,
+                error: Some(message),
+                captured_at: chrono::Local::now().format("%H:%M:%S").to_string(),
+                ..Default::default()
+            },
+        },
+        BrowserOp::Ctl { .. } | BrowserOp::Act { .. } => BrowserUpdate::OpResult {
+            key,
+            request_id,
+            ok: false,
+            message,
+            blocked_by_takeover: false,
+        },
+    }
+}
+
 /// Handle one `Intent::Browser` inside the attached `aP` worker loop.
 pub(crate) async fn handle_intent(
     session: &Session,
@@ -151,21 +179,18 @@ pub(crate) async fn handle_intent(
     dirty: &Notify,
     updates: &mpsc::UnboundedSender<Update>,
 ) {
+    if intent.key != session.boot_id {
+        let _ = updates.send(Update::Browser(reject_intent(
+            intent,
+            "Browser host changed before operation.".to_string(),
+        )));
+        return;
+    }
     let BrowserIntent {
         key,
         request_id,
         op,
     } = intent;
-    if key != session.boot_id {
-        let _ = updates.send(Update::Browser(BrowserUpdate::OpResult {
-            key,
-            request_id,
-            ok: false,
-            message: "Browser host changed before operation.".to_string(),
-            blocked_by_takeover: false,
-        }));
-        return;
-    }
 
     match op {
         BrowserOp::RefreshFrame { tab_id } => {

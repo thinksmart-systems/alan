@@ -633,3 +633,128 @@ fn clear_mcp_draft_only_when_unchanged_unblocks_idle() {
         assert!(is_globally_idle(store));
     });
 }
+
+#[test]
+fn idle_blockers_cover_companion_workstation_browser_remote_and_attached_vm_or_remote_work() {
+    let (mut harness, store) = AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        assert!(is_globally_idle(store));
+
+        // Companion active or activating blocks.
+        store
+            .companion
+            .update(|c| c.tier = crate::companion::CompanionTier::Tier1ReadOnly);
+        assert!(idle_blockers(store).iter().any(|b| b.contains("Companion")));
+        store.companion.update(|c| {
+            c.tier = crate::companion::CompanionTier::Off;
+            c.activating = true;
+        });
+        assert!(idle_blockers(store).iter().any(|b| b.contains("Companion")));
+        store.companion.update(|c| c.activating = false);
+        assert!(is_globally_idle(store));
+
+        // Busy Workstation VM operation blocks.
+        store.workstation.update(|w| {
+            w.begin_operation(crate::workstation::WorkstationOperation::Boot);
+        });
+        assert!(
+            idle_blockers(store)
+                .iter()
+                .any(|b| b.contains("Workstation VM"))
+        );
+        store.workstation.update(|w| {
+            w.cancel_in_flight();
+        });
+        assert!(is_globally_idle(store));
+
+        // Open Browser Takeover viewport blocks.
+        store.browser.update(|b| b.open = true);
+        assert!(
+            idle_blockers(store)
+                .iter()
+                .any(|b| b.contains("Browser Takeover"))
+        );
+        store.browser.update(|b| b.open = false);
+        assert!(is_globally_idle(store));
+
+        // Remote operations and remote attachments block.
+        store.remote.update(|r| r.begin_op());
+        assert!(
+            idle_blockers(store)
+                .iter()
+                .any(|b| b.contains("Remote operation"))
+        );
+        store.remote.update(|r| r.finish_op());
+        assert!(is_globally_idle(store));
+
+        store
+            .remote
+            .update(|r| r.begin_attach("peer-1", "Mac Studio", None));
+        assert!(
+            idle_blockers(store)
+                .iter()
+                .any(|b| b.contains("remote attachment"))
+        );
+        store.remote.update(|r| {
+            r.remove_attachment_for_peer("peer-1");
+        });
+        assert!(is_globally_idle(store));
+
+        // Active work on an attached unmanaged Local VM instance blocks.
+        let mut vm_inst = idle_managed_instance("boot-vm-idle");
+        vm_inst.managed = false;
+        vm_inst.snap.activity = Activity::Running;
+        store.workstation.update(|w| {
+            w.status = Some(crate::workstation::WorkstationStatusReport {
+                boot_id: Some("boot-vm-idle".into()),
+                ..Default::default()
+            });
+        });
+        store.instances.set(vec![vm_inst]);
+        assert!(
+            idle_blockers(store)
+                .iter()
+                .any(|b| b.contains("running agent"))
+        );
+        store
+            .instances
+            .update(|list| list[0].snap.activity = Activity::Idle);
+        assert!(is_globally_idle(store));
+
+        // Active work on an attached unmanaged remote_proxy instance blocks.
+        let mut remote_inst = idle_managed_instance("boot-rem-1");
+        remote_inst.managed = false;
+        remote_inst.candidate.status.owner_kind = "remote_proxy".into();
+        remote_inst.snap.activity = Activity::Running;
+        store.instances.set(vec![remote_inst]);
+        assert!(
+            idle_blockers(store)
+                .iter()
+                .any(|b| b.contains("running agent"))
+        );
+    });
+}
+
+#[test]
+fn failed_install_with_notice_prioritizes_error_over_available_status() {
+    let mut st = UpdateState {
+        current_version: "0.2.0".into(),
+        applying: true,
+        notice: Some(UpdateNotice {
+            latest_version: "0.2.1".into(),
+            channel: ReleaseChannel::Stable,
+            release_url: None,
+        }),
+        ..Default::default()
+    };
+    let (_, ok) = st.apply_install_outcome(Err("checksum mismatch".into()));
+    assert!(!ok);
+    assert!(st.notice.is_some());
+    assert!(st.last_error.is_some());
+    assert_eq!(st.popover_phase(), UpdatePopoverPhase::Failed);
+    assert!(st.compact_version_status().contains("Update failed"));
+    assert!(st.subtitle().contains("update failed: checksum mismatch"));
+
+    st.last_error = None;
+    assert_eq!(st.popover_phase(), UpdatePopoverPhase::Available);
+}

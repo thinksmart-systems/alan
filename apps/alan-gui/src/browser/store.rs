@@ -12,8 +12,8 @@ use crate::worker::{Intent, Key};
 use super::ap_client::focus_local_browser_window;
 use super::{
     BrowserActPayload, BrowserActionKind, BrowserIntent, BrowserOp, BrowserStatusDto,
-    BrowserUpdate, BrowserViewportHintDto, PendingTakeoverResolution, valid_element_ref,
-    valid_tab_id,
+    BrowserUpdate, BrowserViewportHintDto, BrowserWindowHandoffTarget, PendingTakeoverResolution,
+    resolve_browser_handoff_target, valid_element_ref, valid_tab_id,
 };
 
 const FRAME_POLL_INTERVAL: Duration = Duration::from_millis(1500);
@@ -33,7 +33,7 @@ impl Store {
                     store
                         .browser
                         .try_get()
-                        .is_some_and(|b| b.open && b.auto_refresh && !b.loading_frame)
+                        .is_some_and(|b| b.should_auto_refresh_frame())
                 });
                 if should_refresh {
                     store.refresh_browser_frame();
@@ -113,8 +113,8 @@ impl Store {
                 .and_then(|s| s.preferred_tab_id().map(ToString::to_string))
         });
 
+        self.clear_browser_drafts();
         self.browser.update(|b| {
-            b.clear_ephemeral_inputs();
             b.open = true;
             b.instance_key = Some(inst_key);
             b.selected_tab_id = chosen_tab;
@@ -127,11 +127,16 @@ impl Store {
         self.refresh_browser_frame();
     }
 
+    pub(crate) fn clear_browser_drafts(&self) {
+        self.browser_drafts.update(|d| d.clear());
+    }
+
     /// Close the Browser Takeover Viewport and immediately wipe all ephemeral sensitive inputs.
     pub fn close_browser_viewport(&self) {
         let active_yield = self
             .active_browser_status_untracked()
             .and_then(|(_, st)| st.takeover.pending_yield.map(|y| y.yield_id));
+        self.clear_browser_drafts();
         self.browser.update(|b| {
             b.close_and_wipe(active_yield.as_deref());
         });
@@ -207,8 +212,8 @@ impl Store {
             });
             return;
         }
-        let ref_id = self.browser.with_untracked(|b| {
-            let r = b.action_ref_draft.trim();
+        let ref_id = self.browser_drafts.with_untracked(|d| {
+            let r = d.action_ref_draft.trim();
             valid_element_ref(r).then(|| r.to_string())
         });
         self.dispatch_browser_act(BrowserActPayload {
@@ -219,9 +224,56 @@ impl Store {
         });
     }
 
+    /// Determine whether local macOS `open -a Chromium` handoff is valid for the active browser instance.
+    pub fn browser_window_handoff_target(&self) -> BrowserWindowHandoffTarget {
+        let key = self
+            .browser
+            .with(|b| b.instance_key.clone())
+            .or_else(|| self.active_browser_status().map(|(k, _)| k));
+        let remote_label = key.as_deref().and_then(|k| {
+            self.remote
+                .with(|r| r.attachment_for_boot(k).map(|a| a.device_label.clone()))
+                .or_else(|| {
+                    self.instances.with(|list| {
+                        list.iter()
+                            .find(|i| {
+                                i.key() == k && i.candidate.status.owner_kind == "remote_proxy"
+                            })
+                            .map(|i| i.label())
+                    })
+                })
+        });
+        let (placement, workstation_name, vm_boot, vm_ep) = self.workstation.with(|w| {
+            (
+                w.placement,
+                w.workstation_name.clone(),
+                w.status.as_ref().and_then(|s| s.boot_id.clone()),
+                w.status.as_ref().and_then(|s| s.endpoint_dir.clone()),
+            )
+        });
+        let is_vm_instance = key.as_deref().is_some_and(|k| {
+            vm_boot.as_deref() == Some(k)
+                || vm_ep.as_ref().is_some_and(|ep| {
+                    self.instances.with(|list| {
+                        list.iter()
+                            .find(|i| i.key() == k)
+                            .is_some_and(|i| crate::state::same_dir(ep, &i.candidate.runtime_dir))
+                    })
+                })
+        });
+        resolve_browser_handoff_target(
+            crate::platform_chrome::PlatformChrome::current().macos_shortcuts,
+            placement,
+            &workstation_name,
+            remote_label.as_deref(),
+            is_vm_instance,
+        )
+    }
+
     /// Explicitly hand off focus to the local isolated Chromium window for direct credential entry.
     ///
-    /// Runs `open -a` off the UI thread so the desktop event loop never stalls.
+    /// Runs `open -a` off the UI thread on macOS Local Host-Native only; shows truthful guidance
+    /// without invoking `open -a` for `LocalVm`, remote attachments, or Linux.
     pub fn focus_browser_takeover_window(&self) {
         if nsh_ui_sdk::is_agent_action_in_progress() {
             self.browser.update(|b| {
@@ -242,6 +294,14 @@ impl Store {
                 credential_isolation: "direct_human_viewport_only".to_string(),
                 ..Default::default()
             });
+        let target = untracked(|| self.browser_window_handoff_target());
+        if !target.can_focus_local_window() {
+            self.browser.update(|b| {
+                b.last_error = None;
+                b.last_notice = Some(target.guidance(&hint.window_title));
+            });
+            return;
+        }
         let store = *self;
         spawn_detached(async move {
             let result = blocking(move || focus_local_browser_window(&hint))
@@ -279,7 +339,7 @@ impl Store {
         if self.browser.with_untracked(|b| b.is_releasing()) {
             return;
         }
-        self.browser.update(|b| b.clear_ephemeral_inputs());
+        self.clear_browser_drafts();
         let linked = self.find_linked_takeover_attention();
         let active_yield = self
             .active_browser_status_untracked()
@@ -334,9 +394,9 @@ impl Store {
         } else {
             "Browser takeover cancelled"
         };
+        self.clear_browser_drafts();
         self.browser.update(|b| {
             if approve {
-                b.clear_ephemeral_inputs();
                 b.open = false;
                 b.loading_frame = false;
                 b.pending_resolution = None;
@@ -397,12 +457,13 @@ impl Store {
             .browser
             .with_untracked(|b| b.instance_key.as_deref() == Some(key));
         if matches_viewport {
+            self.clear_browser_drafts();
             self.browser.update(|b| {
-                b.clear_ephemeral_inputs();
                 b.open = false;
                 b.loading_frame = false;
                 b.pending_resolution = None;
                 b.frame = None;
+                b.frame_revision = b.frame_revision.wrapping_add(1);
                 b.instance_key = None;
                 b.linked_attention_id = None;
             });
@@ -411,8 +472,8 @@ impl Store {
 
     /// Wipe ephemeral viewport inputs immediately on app quit.
     pub(crate) fn clear_browser_on_quit(&self) {
+        self.clear_browser_drafts();
         self.browser.update(|b| {
-            b.clear_ephemeral_inputs();
             b.pending_resolution = None;
             b.open = false;
         });
@@ -453,6 +514,7 @@ impl Store {
                     }
                     if blocked_by_takeover && let Some(frame) = b.frame.as_mut() {
                         frame.blocked_by_takeover = true;
+                        b.frame_revision = b.frame_revision.wrapping_add(1);
                     }
                 });
                 if let Some(res) = completed_resolution {

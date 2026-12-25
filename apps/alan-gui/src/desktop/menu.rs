@@ -310,7 +310,7 @@ pub(super) fn agents_monitor_capsule(store: Store) -> View {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UpdateIndicatorKind {
+pub(crate) enum UpdateIndicatorKind {
     Available,
     Applying(Option<u8>),
     ReadyToRestart,
@@ -318,7 +318,7 @@ enum UpdateIndicatorKind {
     Failed,
 }
 
-fn update_indicator_kind(st: &crate::update::UpdateState) -> UpdateIndicatorKind {
+pub(crate) fn update_indicator_kind(st: &crate::update::UpdateState) -> UpdateIndicatorKind {
     if st.applied_version.is_some() {
         if st.pending_auto_restart {
             UpdateIndicatorKind::Deferred
@@ -327,6 +327,8 @@ fn update_indicator_kind(st: &crate::update::UpdateState) -> UpdateIndicatorKind
         }
     } else if st.applying {
         UpdateIndicatorKind::Applying(st.progress_percent.map(|p| p.min(100)))
+    } else if st.last_error.is_some() {
+        UpdateIndicatorKind::Failed
     } else if st.notice.is_some() {
         if st.is_deferred_update() {
             UpdateIndicatorKind::Deferred
@@ -340,7 +342,7 @@ fn update_indicator_kind(st: &crate::update::UpdateState) -> UpdateIndicatorKind
 
 /// SVG arc path for a 16x16 circular progress ring (radius 6 centered at 8,8)
 /// sweeping clockwise from 12 o'clock by `fraction` in `0.0..=1.0`.
-fn progress_ring_arc_svg(fraction: f32) -> String {
+pub(crate) fn progress_ring_arc_svg(fraction: f32) -> String {
     let clamped = fraction.clamp(0.06, 1.0);
     if clamped >= 0.999 {
         return "M8 2 A6 6 0 1 0 8 14 A6 6 0 1 0 8 2".to_owned();
@@ -352,10 +354,19 @@ fn progress_ring_arc_svg(fraction: f32) -> String {
     format!("M8 2 A6 6 0 {large_arc} 1 {end_x:.3} {end_y:.3}")
 }
 
+/// Symmetric 4-segment indeterminate ring path (no fake determinate percentage).
+pub(crate) const INDETERMINATE_RING_SVG: &str = "M8 2 A6 6 0 0 1 11 2.804 M14 8 A6 6 0 0 1 13.196 11 M8 14 A6 6 0 0 1 5 13.196 M2 8 A6 6 0 0 1 2.804 5";
+
+pub(crate) fn progress_ring_svg(progress_percent: Option<u8>) -> String {
+    match progress_percent {
+        Some(pct) => progress_ring_arc_svg(pct.min(100) as f32 / 100.0),
+        None => INDETERMINATE_RING_SVG.to_owned(),
+    }
+}
+
 fn progress_ring(progress_percent: Option<u8>, klein: bool) -> View {
     const TRACK_SVG: &str = "M8 2 A6 6 0 1 0 8 14 A6 6 0 1 0 8 2";
-    let fraction = progress_percent.map_or(0.35, |pct| pct as f32 / 100.0);
-    let arc_svg = progress_ring_arc_svg(fraction);
+    let arc_svg = progress_ring_svg(progress_percent);
     view().flex_shrink_0().child(
         canvas(move || {
             let track = if klein {
@@ -388,74 +399,65 @@ fn update_popover(store: Store) -> View {
         .shadow(floating())
         .child(dynamic(move || {
             let st = store.update.get();
+            let phase = st.popover_phase();
             let blockers = crate::update::idle_blockers(store);
             let is_idle = blockers.is_empty();
             type ColorFn = fn() -> Hsla;
+            use crate::update::UpdatePopoverPhase as Phase;
             let (icon_path, icon_fg, icon_bg, heading): (
                 &'static str,
                 ColorFn,
                 ColorFn,
                 &'static str,
-            ) = if st.applied_version.is_some() {
-                if st.pending_auto_restart {
-                    (
-                        include_str!("../../assets/iconmcp/clock.path"),
-                        ink::wait,
-                        ink::warn_wash,
-                        "Restart queued for idle",
-                    )
-                } else {
-                    (
-                        include_str!("../../assets/iconmcp/refresh.path"),
-                        ink::run,
-                        ink::run_wash,
-                        "Ready to restart",
-                    )
-                }
-            } else if st.applying {
-                (
+            ) = match phase {
+                Phase::DeferredRestart => (
+                    include_str!("../../assets/iconmcp/clock.path"),
+                    ink::wait,
+                    ink::warn_wash,
+                    "Restart queued for idle",
+                ),
+                Phase::ReadyToRestart => (
+                    include_str!("../../assets/iconmcp/refresh.path"),
+                    ink::run,
+                    ink::run_wash,
+                    "Ready to restart",
+                ),
+                Phase::Applying => (
                     include_str!("../../assets/iconmcp/arrow-down.path"),
                     ink::accent,
                     ink::accent_wash,
                     "Downloading update",
-                )
-            } else if st.checking {
-                (
+                ),
+                Phase::Checking => (
                     include_str!("../../assets/iconmcp/refresh.path"),
                     ink::accent,
                     ink::accent_wash,
                     "Checking for updates",
-                )
-            } else if st.notice.is_some() {
-                if st.is_deferred_update() {
-                    (
-                        include_str!("../../assets/iconmcp/clock.path"),
-                        ink::wait,
-                        ink::warn_wash,
-                        "Update queued for idle",
-                    )
-                } else {
-                    (
-                        include_str!("../../assets/iconmcp/arrow-up.path"),
-                        ink::accent,
-                        ink::accent_wash,
-                        "Update available",
-                    )
-                }
-            } else if st.last_error.is_some() {
-                (
+                ),
+                Phase::Failed => (
                     include_str!("../../assets/iconmcp/arrow-up.path"),
                     ink::danger,
                     ink::danger_wash,
                     "Update failed",
-                )
-            } else {
-                (
+                ),
+                Phase::DeferredUpdate => (
+                    include_str!("../../assets/iconmcp/clock.path"),
+                    ink::wait,
+                    ink::warn_wash,
+                    "Update queued for idle",
+                ),
+                Phase::Available => (
+                    include_str!("../../assets/iconmcp/arrow-up.path"),
+                    ink::accent,
+                    ink::accent_wash,
+                    "Update available",
+                ),
+                Phase::UpToDate => (
                     include_str!("../../assets/iconmcp/check.path"),
                     ink::run,
                     ink::run_wash,
                     "Alan is up to date",
-                )
+                ),
             };
 
             let target_version = st
@@ -549,32 +551,35 @@ fn update_popover(store: Store) -> View {
                     })
                 };
                 let pct = st.progress_percent.map(|p| p.min(100));
-                let fill = if let Some(p) = pct {
+                let bar = if let Some(p) = pct {
                     let w = (TRACK_W * (p as f32 / 100.0)).max(6.0);
-                    view().h_full().w(px(w)).rounded(px(3.)).bg(ink::accent)
-                } else {
                     view()
-                        .h_full()
-                        .w(px(TRACK_W * 0.38))
-                        .ml(px(TRACK_W * 0.16))
+                        .w_full()
+                        .h(px(6.))
                         .rounded(px(3.))
-                        .bg(ink::accent)
+                        .bg(ink::well)
+                        .overflow_hidden()
+                        .child(view().h_full().w(px(w)).rounded(px(3.)).bg(ink::accent))
+                } else {
+                    let mut dashes = row().w_full().h(px(6.)).gap(px(6.));
+                    for _ in 0..4 {
+                        dashes = dashes.child(
+                            view()
+                                .flex_1()
+                                .h_full()
+                                .rounded(px(3.))
+                                .bg(ink::accent_wash),
+                        );
+                    }
+                    dashes
                 };
                 let mut stage_row = row().gap(px(8.)).child(small(stage).flex_1().min_w(px(0.)));
                 if let Some(p) = pct {
                     stage_row = stage_row.child(mono_small(format!("{p}%")).text_color(ink::text));
+                } else {
+                    stage_row = stage_row.child(caption("Working…"));
                 }
-                content = content.child(
-                    column().gap(px(6.)).child(stage_row).child(
-                        view()
-                            .w_full()
-                            .h(px(6.))
-                            .rounded(px(3.))
-                            .bg(ink::well)
-                            .overflow_hidden()
-                            .child(fill),
-                    ),
-                );
+                content = content.child(column().gap(px(6.)).child(stage_row).child(bar));
             } else if let Some(err) = st.last_error.clone() {
                 content = content.child(
                     view()
@@ -603,118 +608,112 @@ fn update_popover(store: Store) -> View {
                 )));
             }
 
-            let actions = if st.applying || st.checking {
-                row().gap(px(8.)).child(view().flex_1()).child(button_sized(
-                    "Hide",
-                    Tone::Quiet,
-                    BtnSize::Sm,
-                    move || {
-                        store.close_update_popover();
-                    },
-                ))
-            } else if st.applied_version.is_some() {
-                let mut r = row().gap(px(8.)).child(view().flex_1());
-                if st.pending_auto_restart {
-                    r = r.child(button_sized(
-                        "Cancel",
-                        Tone::Quiet,
-                        BtnSize::Sm,
-                        move || {
-                            store.cancel_deferred_update();
-                        },
-                    ));
-                } else {
-                    r = r.child(button_sized("Later", Tone::Quiet, BtnSize::Sm, move || {
-                        store.close_update_popover();
-                    }));
-                    if !is_idle {
-                        r = r.child(button_sized(
-                            "When idle",
-                            Tone::Plain,
-                            BtnSize::Sm,
-                            move || {
-                                store.queue_update_when_idle();
-                                store.close_update_popover();
-                            },
-                        ));
-                    }
-                }
-                r.child(button_sized(
-                    "Restart now",
-                    Tone::Primary,
-                    BtnSize::Sm,
-                    move || {
-                        store.close_update_popover();
-                        store.restart_after_update();
-                    },
-                ))
-            } else if st.notice.is_some() {
-                let mut r = row().gap(px(8.)).child(view().flex_1());
-                if st.is_deferred_update() {
-                    r = r.child(button_sized(
-                        "Cancel",
-                        Tone::Quiet,
-                        BtnSize::Sm,
-                        move || {
-                            store.cancel_deferred_update();
-                        },
-                    ));
-                } else {
-                    r = r.child(button_sized("Later", Tone::Quiet, BtnSize::Sm, move || {
-                        store.close_update_popover();
-                    }));
-                    if !is_idle {
-                        r = r.child(button_sized(
-                            "When idle",
-                            Tone::Plain,
-                            BtnSize::Sm,
-                            move || {
-                                store.queue_update_when_idle();
-                                store.close_update_popover();
-                            },
-                        ));
-                    }
-                }
-                r.child(button_sized(
-                    if st.is_deferred_update() {
-                        "Update now"
-                    } else {
-                        "Install update"
-                    },
-                    Tone::Primary,
-                    BtnSize::Sm,
-                    move || {
-                        store.start_update_apply();
-                    },
-                ))
-            } else if st.last_error.is_some() {
-                let has_notice = st.notice.is_some();
-                row()
+            let actions = match phase {
+                Phase::Applying | Phase::Checking => row()
                     .gap(px(8.))
                     .child(view().flex_1())
-                    .child(button_sized(
-                        "Dismiss",
-                        Tone::Quiet,
-                        BtnSize::Sm,
-                        move || {
-                            store.update.update(|u| u.last_error = None);
+                    .child(button_sized("Hide", Tone::Quiet, BtnSize::Sm, move || {
+                        store.close_update_popover();
+                    })),
+                Phase::DeferredRestart | Phase::ReadyToRestart => {
+                    let mut r = row().gap(px(8.)).child(view().flex_1());
+                    if phase == Phase::DeferredRestart {
+                        r = r.child(button_sized(
+                            "Cancel",
+                            Tone::Quiet,
+                            BtnSize::Sm,
+                            move || store.cancel_deferred_update(),
+                        ));
+                    } else {
+                        r = r.child(button_sized("Later", Tone::Quiet, BtnSize::Sm, move || {
                             store.close_update_popover();
-                        },
-                    ))
-                    .child(button_sized(
-                        "Retry",
+                        }));
+                        if !is_idle {
+                            r = r.child(button_sized(
+                                "When idle",
+                                Tone::Plain,
+                                BtnSize::Sm,
+                                move || {
+                                    store.queue_update_when_idle();
+                                    store.close_update_popover();
+                                },
+                            ));
+                        }
+                    }
+                    r.child(button_sized(
+                        "Restart now",
                         Tone::Primary,
                         BtnSize::Sm,
                         move || {
-                            if has_notice {
-                                store.start_update_apply();
-                            } else {
-                                store.start_update_check(false);
-                            }
+                            store.close_update_popover();
+                            store.restart_after_update();
                         },
                     ))
-            } else {
-                row()
+                }
+                Phase::Failed => {
+                    let has_notice = st.notice.is_some();
+                    row()
+                        .gap(px(8.))
+                        .child(view().flex_1())
+                        .child(button_sized(
+                            "Dismiss",
+                            Tone::Quiet,
+                            BtnSize::Sm,
+                            move || {
+                                store.update.update(|u| u.last_error = None);
+                                store.close_update_popover();
+                            },
+                        ))
+                        .child(button_sized(
+                            "Retry",
+                            Tone::Primary,
+                            BtnSize::Sm,
+                            move || {
+                                if has_notice {
+                                    store.start_update_apply();
+                                } else {
+                                    store.start_update_check(false);
+                                }
+                            },
+                        ))
+                }
+                Phase::DeferredUpdate | Phase::Available => {
+                    let mut r = row().gap(px(8.)).child(view().flex_1());
+                    if phase == Phase::DeferredUpdate {
+                        r = r.child(button_sized(
+                            "Cancel",
+                            Tone::Quiet,
+                            BtnSize::Sm,
+                            move || store.cancel_deferred_update(),
+                        ));
+                    } else {
+                        r = r.child(button_sized("Later", Tone::Quiet, BtnSize::Sm, move || {
+                            store.close_update_popover();
+                        }));
+                        if !is_idle {
+                            r = r.child(button_sized(
+                                "When idle",
+                                Tone::Plain,
+                                BtnSize::Sm,
+                                move || {
+                                    store.queue_update_when_idle();
+                                    store.close_update_popover();
+                                },
+                            ));
+                        }
+                    }
+                    r.child(button_sized(
+                        if phase == Phase::DeferredUpdate {
+                            "Update now"
+                        } else {
+                            "Install update"
+                        },
+                        Tone::Primary,
+                        BtnSize::Sm,
+                        move || store.start_update_apply(),
+                    ))
+                }
+                Phase::UpToDate => row()
                     .gap(px(8.))
                     .child(view().flex_1())
                     .child(button_sized("Done", Tone::Quiet, BtnSize::Sm, move || {
@@ -724,10 +723,8 @@ fn update_popover(store: Store) -> View {
                         "Check again",
                         Tone::Plain,
                         BtnSize::Sm,
-                        move || {
-                            store.start_update_check(false);
-                        },
-                    ))
+                        move || store.start_update_check(false),
+                    )),
             };
 
             content.child(divider_h()).child(actions)
@@ -965,15 +962,22 @@ mod tests {
 
         st.pending_auto_restart = false;
         st.applied_version = None;
+        // Failed install while `notice` is still Some must report Failed (red), never Available.
+        st.last_error = Some("install checksum mismatch".into());
+        assert_eq!(update_indicator_kind(&st), UpdateIndicatorKind::Failed);
         st.notice = None;
         st.last_error = Some("network timeout".into());
         assert_eq!(update_indicator_kind(&st), UpdateIndicatorKind::Failed);
 
+        // Unknown progress uses explicit indeterminate ring, never fake static 35%.
+        assert_eq!(
+            super::progress_ring_svg(None),
+            super::INDETERMINATE_RING_SVG
+        );
+        assert_ne!(super::progress_ring_svg(None), progress_ring_arc_svg(0.35));
         // 25% sweeps clockwise from 12 o'clock (8,2) to 3 o'clock (14,8) with large_arc=0.
         assert_eq!(progress_ring_arc_svg(0.25), "M8 2 A6 6 0 0 1 14.000 8.000");
-        // 75% sweeps clockwise to 9 o'clock (2,8) with large_arc=1.
         assert_eq!(progress_ring_arc_svg(0.75), "M8 2 A6 6 0 1 1 2.000 8.000");
-        // 100% closes the full circle.
         assert_eq!(
             progress_ring_arc_svg(1.0),
             "M8 2 A6 6 0 1 0 8 14 A6 6 0 1 0 8 2"

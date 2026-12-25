@@ -640,7 +640,7 @@ pub fn render(store: Store) -> View {
                 "Zero-account peer-to-peer aP access over Iroh QUIC with local Ed25519 allowlists.",
                 button_sized(
                     move || {
-                        if store.remote.with(|r| r.busy) {
+                        if store.remote.with(|r| r.is_busy()) {
                             "Syncing…"
                         } else {
                             "Refresh"
