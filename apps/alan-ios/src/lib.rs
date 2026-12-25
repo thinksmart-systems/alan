@@ -29,10 +29,11 @@ use crate::controller::{AlanIosController, MobileRoute, UiAction};
 use crate::platform_ios::{AppLifecycleEvent, PlatformIos, default_paired_host_path};
 #[cfg(not(target_os = "ios"))]
 use crate::platform_ios::{default_device_key_path, load_or_create_persisted_device_key};
-use crate::remote_client::IrohApConnector;
+use crate::remote_client::{IrohApConnector, TransportState};
 use crate::sheets::{
     ActiveSheet, diff_evidence_sheet, host_connection_section, host_settings_sheet_with_slots,
-    host_update_and_disconnect_section, manual_token_section, workstream_actions_sheet,
+    host_update_and_disconnect_section, manual_token_section, pairing_actions_section,
+    workstream_actions_sheet,
 };
 use crate::theme::ThemePalette;
 use crate::views::{
@@ -156,6 +157,27 @@ fn build_default_platform() -> Arc<dyn PlatformIos> {
     }
 }
 
+async fn run_pair_and_connect_with_progress(
+    controller: &mut AlanIosController,
+    raw_token: &str,
+    on_state: &Arc<dyn Fn(MobileUiState) + Send + Sync>,
+) {
+    controller.begin_pairing("Pairing with host…");
+    on_state(controller.ui_state());
+    match controller.pair_with_raw_token(raw_token).await {
+        Ok(paired) => {
+            controller.begin_pairing(format!("Paired with {}. Connecting…", paired.host_label));
+            on_state(controller.ui_state());
+            let _ = controller.connect_or_reattach().await;
+            on_state(controller.ui_state());
+        }
+        Err(err) => {
+            controller.finish_pairing_failure(&err);
+            on_state(controller.ui_state());
+        }
+    }
+}
+
 /// Spawn the background Tokio controller runtime wired to `AlanIosController`, returning
 /// an action dispatcher callback that drives every UI action and publishes each resulting
 /// [`MobileUiState`] through `on_state`.
@@ -179,6 +201,7 @@ pub fn spawn_controller_bridge(
             };
             rt.block_on(async move {
                 let mut controller = controller;
+                let mut pairing_in_flight = false;
                 let mut foreground_poll = tokio::time::interval(std::time::Duration::from_secs(3));
                 foreground_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 foreground_poll.tick().await;
@@ -188,29 +211,96 @@ pub fn spawn_controller_bridge(
                             let Some(action) = maybe_action else {
                                 break;
                             };
-                            if matches!(action, UiAction::CheckForUpdate) {
-                                if let Some(url) = controller.begin_update_check() {
-                                    on_state(controller.ui_state());
-                                    let done_tx = loop_tx.clone();
-                                    tokio::spawn(async move {
-                                        let handle = tokio::spawn(async move {
-                                            crate::ota_update::fetch_manifest(&url)
-                                                .await
-                                                .map_err(|err| err.to_string())
+                            match action {
+                                UiAction::CheckForUpdate => {
+                                    if let Some(url) = controller.begin_update_check() {
+                                        on_state(controller.ui_state());
+                                        let done_tx = loop_tx.clone();
+                                        tokio::spawn(async move {
+                                            let handle = tokio::spawn(async move {
+                                                crate::ota_update::fetch_manifest(&url)
+                                                    .await
+                                                    .map_err(|err| err.to_string())
+                                            });
+                                            let outcome = match handle.await {
+                                                Ok(result) => result,
+                                                Err(join_err) => Err(format!(
+                                                    "update check task failed: {join_err}"
+                                                )),
+                                            };
+                                            let _ = done_tx
+                                                .send(UiAction::UpdateCheckCompleted(outcome));
                                         });
-                                        let outcome = match handle.await {
-                                            Ok(result) => result,
-                                            Err(join_err) => {
-                                                Err(format!("update check task failed: {join_err}"))
-                                            }
-                                        };
-                                        let _ = done_tx.send(UiAction::UpdateCheckCompleted(outcome));
-                                    });
+                                    }
+                                    continue;
                                 }
-                                continue;
+                                UiAction::PairViaQr => {
+                                    if pairing_in_flight {
+                                        continue;
+                                    }
+                                    pairing_in_flight = true;
+                                    let platform = controller.platform();
+                                    let done_tx = loop_tx.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        let outcome = platform
+                                            .scan_pairing_qr()
+                                            .map_err(|err| err.to_string());
+                                        let _ = done_tx.send(UiAction::QrScanCompleted(outcome));
+                                    });
+                                    continue;
+                                }
+                                UiAction::QrScanCompleted(outcome) => {
+                                    match outcome {
+                                        Ok(Some(raw_token)) => {
+                                            run_pair_and_connect_with_progress(
+                                                &mut controller,
+                                                &raw_token,
+                                                &on_state,
+                                            )
+                                            .await;
+                                        }
+                                        Ok(None) => {}
+                                        Err(err) => {
+                                            controller
+                                                .finish_pairing_failure(&anyhow::anyhow!(err));
+                                            on_state(controller.ui_state());
+                                        }
+                                    }
+                                    pairing_in_flight = false;
+                                    continue;
+                                }
+                                UiAction::PairWithToken(raw_token) => {
+                                    if pairing_in_flight {
+                                        continue;
+                                    }
+                                    run_pair_and_connect_with_progress(
+                                        &mut controller,
+                                        &raw_token,
+                                        &on_state,
+                                    )
+                                    .await;
+                                    continue;
+                                }
+                                UiAction::Refresh
+                                    if !controller.is_connected()
+                                        && controller.paired_host().is_some() =>
+                                {
+                                    let label = controller
+                                        .paired_host()
+                                        .map(|h| h.host_label.clone())
+                                        .unwrap_or_default();
+                                    controller.begin_pairing(format!("Connecting to {label}…"));
+                                    on_state(controller.ui_state());
+                                    let next_state =
+                                        controller.handle_action(UiAction::Refresh).await;
+                                    on_state(next_state);
+                                    continue;
+                                }
+                                other => {
+                                    let next_state = controller.handle_action(other).await;
+                                    on_state(next_state);
+                                }
                             }
-                            let next_state = controller.handle_action(action).await;
-                            on_state(next_state);
                         }
                         _ = foreground_poll.tick() => {
                             if controller.is_connected() {
@@ -278,8 +368,20 @@ pub fn AlanIosApp() -> impl IntoElement {
         }),
     );
     drop(spawn(async move {
+        let mut was_connecting = false;
         while let Some(next_state) = state_rx.recv().await {
+            let is_connected =
+                matches!(next_state.transport_state, TransportState::Connected { .. });
+            let is_connecting = matches!(next_state.transport_state, TransportState::Connecting);
             let _ = ui_state.try_set(next_state);
+            if was_connecting
+                && is_connected
+                && active_sheet.get_untracked() == ActiveSheet::HostSettings
+            {
+                haptic(Haptic::Notification(HapticNotification::Success));
+                let _ = active_sheet.try_set(ActiveSheet::None);
+            }
+            was_connecting = is_connecting;
         }
     }));
     register_app_dispatcher(Arc::clone(&dispatch));
@@ -741,6 +843,20 @@ pub fn AlanIosApp() -> impl IntoElement {
                             )
                         },
                     );
+                    let pairing_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let pairing_cb = Arc::clone(&cb);
+                    let pairing_slot = each(
+                        move || {
+                            let val = chrome_memo.get();
+                            let r = pairing_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            vec![(r, val)]
+                        },
+                        |(r, _)| *r,
+                        move |entry, _| {
+                            let (_, (host_label, transport, _, _, _)) = entry.get();
+                            pairing_actions_section(&host_label, &transport, &pairing_cb)
+                        },
+                    );
                     let manual_cb = Arc::clone(&cb);
                     let manual_toggle = Arc::clone(&toggle_manual_token);
                     let manual_slot = each(
@@ -760,10 +876,10 @@ pub fn AlanIosApp() -> impl IntoElement {
                     );
                     host_settings_sheet_with_slots(
                         conn_slot,
+                        pairing_slot,
                         manual_slot,
                         update_slot,
                         insets,
-                        &cb,
                         close,
                     )
                     .into_element()

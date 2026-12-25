@@ -32,6 +32,8 @@ pub const PAIR_TOKEN_PREFIX: &str = "alan-pair-v1:";
 
 const MAX_PAIR_FRAME_BYTES: usize = 16 * 1024;
 const MAX_STREAM_HEADER_BYTES: usize = 512;
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const RELAY_FALLBACK_GRACE: Duration = Duration::from_secs(3);
 
 /// Peer authorization role in the host's allowlist (matches M3 Section 1 contract).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -369,7 +371,7 @@ pub struct IrohApConnector {
 impl Default for IrohApConnector {
     fn default() -> Self {
         Self {
-            timeout: Duration::from_secs(10),
+            timeout: DEFAULT_CONNECT_TIMEOUT,
             use_default_relay: true,
             wake_register_secret: None,
         }
@@ -458,17 +460,23 @@ impl RemoteNamespaceConnector for IrohApConnector {
         mut request: MobilePairRequest,
     ) -> Result<PairedHost> {
         let secret_key = SecretKey::from_bytes(&device_key_seed);
-        let endpoint = build_client_endpoint(secret_key, self.use_default_relay).await?;
         let dest_addr = token.to_endpoint_addr()?;
+        let (endpoint, conn) = connect_with_relay_fallback(
+            secret_key,
+            dest_addr,
+            ALPN_PAIR_V1,
+            self.use_default_relay,
+            "pairing host",
+            self.timeout,
+        )
+        .await
+        .context("connect to host over alan/pair/1")?;
+
         let local_addr = endpoint.addr();
         request.relay_url = local_addr.relay_urls().next().map(ToString::to_string);
         request.direct_addrs = local_addr.ip_addrs().map(ToString::to_string).collect();
 
         let result = tokio::time::timeout(self.timeout, async {
-            let conn = endpoint
-                .connect(dest_addr, ALPN_PAIR_V1)
-                .await
-                .context("connect to host over alan/pair/1")?;
             let remote_id = conn.remote_id().to_string();
             ensure!(
                 remote_id == token.host_node_id,
@@ -523,14 +531,19 @@ impl RemoteNamespaceConnector for IrohApConnector {
         reattach_lease_id: Option<&str>,
     ) -> Result<RemoteAttachment> {
         let secret_key = SecretKey::from_bytes(&device_key_seed);
-        let endpoint = build_client_endpoint(secret_key, self.use_default_relay).await?;
         let dest_addr = host.to_endpoint_addr()?;
+        let (endpoint, conn) = connect_with_relay_fallback(
+            secret_key,
+            dest_addr,
+            ALPN_AP_V1,
+            self.use_default_relay,
+            &host.host_label,
+            self.timeout,
+        )
+        .await
+        .with_context(|| format!("connect to remote host `{}`", host.host_label))?;
 
         let connect_result = tokio::time::timeout(self.timeout, async {
-            let conn = endpoint
-                .connect(dest_addr, ALPN_AP_V1)
-                .await
-                .with_context(|| format!("connect to remote host `{}`", host.host_label))?;
             let transport_path = classify_transport_path(&conn);
             let (lease_id, entry_pid) = match reattach_lease_id {
                 Some(existing) => {
@@ -666,23 +679,110 @@ async fn verify_reattachable_lease(conn: &Connection, lease_id: &str) -> Result<
         .context("parse lease entry_pid")
 }
 
-async fn build_client_endpoint(secret_key: SecretKey, use_default_relay: bool) -> Result<Endpoint> {
-    let (builder, relay_mode) = if use_default_relay {
+async fn build_client_endpoint(
+    secret_key: SecretKey,
+    use_default_relay: bool,
+    disable_ip_transports: bool,
+) -> Result<Endpoint> {
+    let (mut builder, relay_mode) = if use_default_relay {
         (Endpoint::builder(presets::N0), RelayMode::Default)
     } else {
         (
             Endpoint::builder(presets::Minimal)
+                .clear_ip_transports()
                 .bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
                 .context("bind localhost UDP socket")?,
             RelayMode::Disabled,
         )
     };
+    if disable_ip_transports && use_default_relay {
+        builder = builder.clear_ip_transports();
+    }
     builder
         .secret_key(secret_key)
         .relay_mode(relay_mode)
         .bind()
         .await
         .context("bind Iroh client endpoint")
+}
+
+fn relay_only_endpoint_addr(addr: &EndpointAddr) -> Option<EndpointAddr> {
+    let mut relays = addr.relay_urls().peekable();
+    relays.peek()?;
+    let mut out = EndpointAddr::new(addr.id);
+    for relay in relays {
+        out = out.with_relay_url(relay.clone());
+    }
+    Some(out)
+}
+
+async fn connect_with_relay_fallback(
+    secret_key: SecretKey,
+    dest_addr: EndpointAddr,
+    alpn: &[u8],
+    use_default_relay: bool,
+    peer_label: &str,
+    timeout: Duration,
+) -> Result<(Endpoint, Connection)> {
+    let relay_addr = if use_default_relay {
+        relay_only_endpoint_addr(&dest_addr)
+    } else {
+        None
+    };
+    let has_direct_addrs = dest_addr.ip_addrs().next().is_some();
+    let can_fallback = has_direct_addrs && relay_addr.is_some();
+
+    let primary_timeout = if can_fallback {
+        timeout.min(RELAY_FALLBACK_GRACE)
+    } else {
+        timeout
+    };
+
+    let primary_ep = build_client_endpoint(secret_key.clone(), use_default_relay, false).await?;
+    let started = tokio::time::Instant::now();
+    match tokio::time::timeout(primary_timeout, primary_ep.connect(dest_addr, alpn)).await {
+        Ok(Ok(conn)) => return Ok((primary_ep, conn)),
+        Ok(Err(err)) if !can_fallback => {
+            primary_ep.close().await;
+            return Err(err).with_context(|| format!("connect to `{peer_label}`"));
+        }
+        Err(_) if !can_fallback => {
+            primary_ep.close().await;
+            anyhow::bail!(
+                "connecting to `{peer_label}` timed out after {}s",
+                timeout.as_secs()
+            );
+        }
+        Ok(Err(_)) | Err(_) => {
+            primary_ep.close().await;
+        }
+    }
+
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        anyhow::bail!(
+            "connecting to `{peer_label}` timed out after {}s",
+            timeout.as_secs()
+        );
+    }
+    let Some(relay_dest) = relay_addr else {
+        anyhow::bail!("no relay URL available for `{peer_label}`");
+    };
+    let relay_ep = build_client_endpoint(secret_key, use_default_relay, true).await?;
+    match tokio::time::timeout(remaining, relay_ep.connect(relay_dest, alpn)).await {
+        Ok(Ok(conn)) => Ok((relay_ep, conn)),
+        Ok(Err(err)) => {
+            relay_ep.close().await;
+            Err(err).with_context(|| format!("relay connect to `{peer_label}`"))
+        }
+        Err(_) => {
+            relay_ep.close().await;
+            anyhow::bail!(
+                "relay connect to `{peer_label}` timed out after {}s",
+                timeout.as_secs()
+            )
+        }
+    }
 }
 
 fn classify_transport_path(conn: &Connection) -> String {
