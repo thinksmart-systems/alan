@@ -509,8 +509,9 @@ fn seatbelt_scanner_prunes_heavy_dirs_ignores_regular_files_caches_and_fails_clo
     .unwrap();
     assert!(invalidated.literal_secret_files.contains(&late_backing));
 
-    // When real non-pruned subdirs exceed the node budget, Seatbelt marks unvisited frontier
-    // subtrees fail-closed in `unscannable_dirs` rather than returning an error that bricks bash.
+    // When real non-pruned subdirs exceed the node budget, Seatbelt marks the
+    // partially-scanned parent and unvisited frontier fail-closed in
+    // `unscannable_dirs` so NO unread sibling subdir/symlink can slip through.
     let overflow_dir = anchor.join("many_dirs");
     for idx in 0..6 {
         std::fs::create_dir_all(overflow_dir.join(format!("dir_{idx}"))).unwrap();
@@ -523,8 +524,13 @@ fn seatbelt_scanner_prunes_heavy_dirs_ignores_regular_files_caches_and_fails_clo
         2,
     )
     .unwrap();
-    assert!(
-        !bounded.unscannable_dirs.is_empty(),
-        "unvisited frontier dirs must be recorded fail-closed"
-    );
+    for idx in 0..6 {
+        let sub = overflow_dir.join(format!("dir_{idx}"));
+        assert!(
+            is_path_covered_by(&sub, &bounded.unscannable_dirs),
+            "every subdir ({}) must be covered fail-closed by unscannable_dirs: {:?}",
+            sub.display(),
+            bounded.unscannable_dirs
+        );
+    }
 }

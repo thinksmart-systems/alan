@@ -291,10 +291,12 @@ fn extract_shell_wrapper_script(fragment: &str) -> Option<String> {
         return None;
     }
 
+    let mut saw_c = false;
     let mut idx = 1usize;
     while let Some(arg) = tokens.get(idx) {
-        if arg == "--" {
-            return None;
+        if matches!(arg.as_str(), "--" | "-") {
+            idx += 1;
+            break;
         }
         if matches!(arg.as_str(), "-o" | "+o" | "--rcfile" | "--init-file") {
             idx += 2;
@@ -308,22 +310,20 @@ fn extract_shell_wrapper_script(fragment: &str) -> Option<String> {
             && !flags.is_empty()
         {
             if flags.contains('c') {
-                let script_idx = if flags.contains('o') {
-                    idx + 2
-                } else {
-                    idx + 1
-                };
-                return tokens
-                    .get(script_idx)
-                    .filter(|script| !script.trim().is_empty())
-                    .cloned();
+                saw_c = true;
             }
-            idx += 1;
+            idx += if flags.contains('o') { 2 } else { 1 };
             continue;
         }
+        break;
+    }
+    if !saw_c {
         return None;
     }
-    None
+    tokens
+        .get(idx)
+        .filter(|script| !script.trim().is_empty())
+        .cloned()
 }
 
 fn split_shell_words(fragment: &str) -> Vec<String> {

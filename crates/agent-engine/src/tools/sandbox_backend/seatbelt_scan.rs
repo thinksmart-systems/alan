@@ -217,6 +217,10 @@ fn scan_seatbelt_targets_uncached(
             if file_type.is_symlink() {
                 nodes_scanned = nodes_scanned.saturating_add(1);
                 if nodes_scanned > max_scan_nodes {
+                    // Fail closed on `dir` itself so remaining unread sibling
+                    // entries in this `read_dir` iterator cannot escape scanning,
+                    // plus the symlink target and every queued frontier dir.
+                    targets.unscannable_dirs.insert(dir);
                     if let Ok(target) = std::fs::canonicalize(&path) {
                         targets.unscannable_dirs.insert(target);
                     }
@@ -254,6 +258,9 @@ fn scan_seatbelt_targets_uncached(
                 }
                 nodes_scanned = nodes_scanned.saturating_add(1);
                 if nodes_scanned > max_scan_nodes {
+                    // Fail closed on `dir` itself (covering `path` and all
+                    // remaining unread entries in `dir`) plus the queued frontier.
+                    targets.unscannable_dirs.insert(dir);
                     targets.unscannable_dirs.insert(path);
                     drain_unvisited_frontier(&mut queue, &mut targets.unscannable_dirs);
                     break 'bfs;

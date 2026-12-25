@@ -474,6 +474,22 @@ fn desktop_mount_bash_cwd_wrappers_substitutions_and_unconfined_network_are_enfo
             TaintEgressCategory::ExternalEgress,
         ),
         (
+            "sh -c -- 'git push origin main'",
+            TaintEgressCategory::ExternalEgress,
+        ),
+        (
+            "sh -c -e 'git push origin main'",
+            TaintEgressCategory::ExternalEgress,
+        ),
+        (
+            "sh -c - 'git push origin main'",
+            TaintEgressCategory::ExternalEgress,
+        ),
+        (
+            "bash -c -o pipefail 'git push origin main'",
+            TaintEgressCategory::ExternalEgress,
+        ),
+        (
             "env bash -o pipefail -c 'echo x > /mnt/term/input'",
             TaintEgressCategory::ReverseTerminalMutation,
         ),
