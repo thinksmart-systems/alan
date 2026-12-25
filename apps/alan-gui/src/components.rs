@@ -691,6 +691,7 @@ pub fn model_tool(
         })
     };
     let source = move || selection().map(|s| s.labels().1).unwrap_or_default();
+    let has_override = move || store.desktop.tile_model(draft).is_some();
     row()
         .gap(px(0.))
         .child(when(command, || {
@@ -740,6 +741,14 @@ pub fn model_tool(
                             meta.push_str(e.as_str());
                         }
                         meta
+                    }))
+                    .child(when(has_override, || {
+                        view()
+                            .w(px(5.))
+                            .h(px(5.))
+                            .rounded(px(999.))
+                            .bg(ink::accent)
+                            .flex_shrink_0()
                     }))
                     .child(dropdown_chevron(false));
                 chooser(store, "chat", selection, trigger, move |pick| {

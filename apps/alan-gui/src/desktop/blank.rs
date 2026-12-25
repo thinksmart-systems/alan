@@ -159,15 +159,31 @@ impl Store {
     }
 
     pub(crate) fn set_draft_project(&self, id: Id, key: String) {
+        self.set_draft_env(id, Environment::Project(key));
+    }
+
+    pub(crate) fn set_draft_home(&self, id: Id) {
+        self.set_draft_env(id, Environment::Home);
+    }
+
+    fn set_draft_env(&self, id: Id, env: Environment) {
         self.desktop.board.update(|b| {
             if let Some(tile) = b
                 .tiles
                 .iter_mut()
                 .find(|t| t.id == id && !t.starting && matches!(t.target, Target::Blank(_)))
             {
-                tile.target = Target::Blank(Environment::Project(key));
+                tile.target = Target::Blank(env);
             }
         })
+    }
+
+    fn take_draft_mounts(&self) -> Vec<crate::model::MountChip> {
+        let mounts = self.mount_chips.get_untracked();
+        if !mounts.is_empty() {
+            self.mount_chips.set(Vec::new());
+        }
+        mounts
     }
     fn ask_from_view(&self, id: Id) -> Result<(), String> {
         if self.quitting.get_untracked() {
@@ -245,11 +261,12 @@ impl Store {
                 t.starting = true
             }
         });
+        let mounts = self.take_draft_mounts();
         self.spawn_project_host(
             dir,
             mode,
             self.default_posture.get_untracked(),
-            vec![],
+            mounts,
             Some((id, temporary)),
             None,
         );
@@ -340,6 +357,260 @@ pub(crate) fn empty_conversation() -> View {
                 .letter_spacing(px(-0.7)),
         )
         .child(small("Ask Alan, or type ! for a command."))
+}
+
+fn decode_drop_uri(uri: &str) -> Option<std::path::PathBuf> {
+    let trimmed = uri.trim();
+    let base = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let raw = if let Some(rest) = base.strip_prefix("file://localhost/") {
+        format!("/{rest}")
+    } else if let Some(rest) = base.strip_prefix("file:///") {
+        format!("/{rest}")
+    } else if base.starts_with('/') {
+        base.to_string()
+    } else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(raw.len());
+    let b = raw.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(hex_str) = std::str::from_utf8(&b[i + 1..i + 3])
+            && let Ok(byte) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(byte);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    let clean = decoded.trim_end_matches('/');
+    Some(std::path::PathBuf::from(if clean.is_empty() {
+        "/"
+    } else {
+        clean
+    }))
+}
+
+fn draft_mount_chips(store: Store) -> View {
+    view().child(when(
+        move || !store.mount_chips.with(Vec::is_empty),
+        move || {
+            row()
+                .px(px(12.))
+                .pt(px(8.))
+                .gap(px(6.))
+                .flex_wrap()
+                .child(each(
+                    move || store.mount_chips.get(),
+                    |c: &crate::model::MountChip| (c.path.clone(), c.read_write),
+                    move |item, _| {
+                        let chip = item.get();
+                        let toggle_path = chip.path.clone();
+                        let remove_path = chip.path.clone();
+                        let is_rw = chip.read_write;
+                        row()
+                            .h(px(24.))
+                            .pl(px(8.))
+                            .pr(px(4.))
+                            .gap(px(5.))
+                            .rounded(px(R_SM))
+                            .border_1()
+                            .border_color(ink::line)
+                            .bg(ink::well)
+                            .child(small(chip.display_name()).text_color(ink::text))
+                            .child(
+                                row()
+                                    .px(px(4.))
+                                    .h(px(16.))
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .bg(if is_rw { ink::accent_wash } else { ink::select })
+                                    .on_press(move || store.toggle_mount_chip_rw(&toggle_path))
+                                    .child(
+                                        caption(chip.mode_label())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if is_rw {
+                                                ink::accent
+                                            } else {
+                                                ink::muted
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .w(px(16.))
+                                    .h(px(16.))
+                                    .justify_center()
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(ink::hover()))
+                                    .on_press(move || store.remove_mount_chip(&remove_path))
+                                    .child(caption("×").text_color(ink::muted)),
+                            )
+                    },
+                ))
+        },
+    ))
+}
+
+fn draft_project_selector(
+    store: Store,
+    id: Id,
+    starting: bool,
+    env: impl Fn() -> Environment + Copy + 'static,
+) -> View {
+    let anchor = element_ref();
+    let opened = signal(false);
+    let close = move || opened.set(false);
+    let trigger = row()
+        .element_ref(&anchor)
+        .min_w(px(0.))
+        .h(px(28.))
+        .rounded(px(R_SM))
+        .px(px(7.))
+        .gap(px(6.))
+        .hover(|s| s.bg(ink::hover()))
+        .cursor_pointer()
+        .tooltip(super::hint(move || match env() {
+            Environment::Home => "Temporary workspace · click to choose project".into(),
+            e => format!("{} · Project access (RW)", label(store, &e)),
+        }))
+        .on_press(move || {
+            if !starting {
+                opened.update(|o| *o = !*o);
+            }
+        })
+        .child(symbol_sized(
+            include_str!("../../assets/iconmcp/folder.path"),
+            14.,
+            ink::muted,
+        ))
+        .child(
+            body(move || match env() {
+                Environment::Home => "Temporary".into(),
+                e => label(store, &e),
+            })
+            .min_w(px(0.))
+            .truncate(),
+        )
+        .child(when(
+            move || env() != Environment::Home,
+            || caption("RW").text_color(ink::wait),
+        ))
+        .child(dropdown_chevron(true));
+
+    view().min_w(px(0.)).child(trigger).child(when(
+        move || opened.get(),
+        move || {
+            let cur_env = env();
+            let is_temp = cur_env == Environment::Home;
+            let projects = store.projects.get();
+            let mut menu = column()
+                .w(px(264.))
+                .p(px(5.))
+                .gap(px(1.))
+                .rounded(px(R_MD))
+                .border_1()
+                .border_color(ink::line_strong)
+                .bg(ink::card)
+                .shadow(floating())
+                .child(
+                    row()
+                        .h(px(30.))
+                        .px(px(8.))
+                        .gap(px(8.))
+                        .rounded(px(R_SM))
+                        .cursor_pointer()
+                        .bg(if is_temp {
+                            ink::accent_wash
+                        } else {
+                            ink::clear
+                        })
+                        .hover(|s| s.bg(ink::hover()))
+                        .on_press(move || {
+                            store.set_draft_home(id);
+                            close();
+                        })
+                        .child(body("Temporary").flex_1().text_color(if is_temp {
+                            ink::accent
+                        } else {
+                            ink::text
+                        }))
+                        .child(caption("Ephemeral")),
+                );
+            if !projects.is_empty() {
+                menu = menu.child(hairline().my(px(3.)));
+                for p in projects {
+                    let pkey = p.project_key.clone();
+                    let active_p = cur_env == Environment::Project(pkey.clone());
+                    let name = p.display_name();
+                    menu = menu.child(
+                        row()
+                            .h(px(30.))
+                            .px(px(8.))
+                            .gap(px(8.))
+                            .rounded(px(R_SM))
+                            .cursor_pointer()
+                            .bg(if active_p {
+                                ink::accent_wash
+                            } else {
+                                ink::clear
+                            })
+                            .hover(|s| s.bg(ink::hover()))
+                            .on_press(move || {
+                                store.set_draft_project(id, pkey.clone());
+                                close();
+                            })
+                            .child(symbol_sized(
+                                include_str!("../../assets/iconmcp/folder.path"),
+                                13.,
+                                if active_p { ink::accent } else { ink::muted },
+                            ))
+                            .child(
+                                body(name)
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_color(if active_p { ink::accent } else { ink::text }),
+                            ),
+                    );
+                }
+            }
+            menu = menu.child(hairline().my(px(3.))).child(
+                row()
+                    .h(px(30.))
+                    .px(px(8.))
+                    .gap(px(8.))
+                    .rounded(px(R_SM))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(ink::hover()))
+                    .on_press(move || {
+                        close();
+                        store.pick_project_for(ProjectAction::Draft(id));
+                    })
+                    .child(symbol_sized(
+                        include_str!("../../assets/iconmcp/plus.path"),
+                        13.,
+                        ink::muted,
+                    ))
+                    .child(body("Browse local folder…").text_color(ink::muted)),
+            );
+            nsh_core::element::overlay()
+                .anchor(&anchor)
+                .placement(nsh_core::overlay::Placement::Top)
+                .align(nsh_core::overlay::Align::Start)
+                .offset(px(5.))
+                .margin(px(8.))
+                .on_press_outside(move |_: &Point<Points>| close())
+                .on_cancel(close)
+                .child(menu)
+        },
+    ))
 }
 
 pub(super) fn render(store: Store, id: Id) -> View {
@@ -582,6 +853,16 @@ pub(super) fn render(store: Store, id: Id) -> View {
                 ))
                 .child(crate::canvas::reading(
                     composer_frame()
+                        .on_file_drop(move |ev: &FileDropEvent| {
+                            if !starting {
+                                for uri in &ev.uris {
+                                    if let Some(p) = decode_drop_uri(uri) {
+                                        store.add_mount_chip(p, false);
+                                    }
+                                }
+                            }
+                        })
+                        .child(draft_mount_chips(store))
                         .child(
                             when(active, move || {
                                 on_key_with(
@@ -601,6 +882,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                                         .font_family(move || draft_font(&draft()))
                                         .text_size(px(ts::READING))
                                         .text_color(ink::text)
+                                        .caret_color(ink::accent())
                                         .value(draft)
                                         .auto_focus(true)
                                         .element_ref(&editor)
@@ -647,25 +929,15 @@ pub(super) fn render(store: Store, id: Id) -> View {
                         )
                         .child(
                             composer_tools()
+                                .child(draft_project_selector(store, id, starting, env))
                                 .child(project_tool(
-                                    move || match env() {
-                                        Environment::Home => "Temporary".into(),
-                                        e => label(store, &e),
-                                    },
-                                    "Choose a project",
+                                    || "Mount".into(),
+                                    crate::platform_chrome::PlatformChrome::current()
+                                        .shift_mod_key("M"),
                                     move || {
                                         if !starting {
-                                            store.pick_project_for(ProjectAction::Draft(id))
+                                            store.open_mount_picker();
                                         }
-                                    },
-                                ))
-                                .child(when(
-                                    move || env() != Environment::Home,
-                                    || {
-                                        view()
-                                            .flex_shrink_0()
-                                            .tooltip(super::hint("Project access · read and write"))
-                                            .child(small("RW").text_color(ink::wait))
                                     },
                                 ))
                                 .child(view().flex_1())
@@ -702,260 +974,13 @@ pub(super) fn render(store: Store, id: Id) -> View {
                         ),
                 ))
                 .child(crate::canvas::reading(
-                    row()
-                        .h(px(34.))
-                        .pb(px(6.))
-                        .items_center()
-                        .child(when(active, move || {
-                            crate::canvas::approval_control(store, false)
-                        })),
+                    row().h(px(30.)).items_center().child(when(active, move || {
+                        crate::canvas::approval_control(store, false)
+                    })),
                 )),
         )
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn scope_changes_and_cancelled_setup_never_submit_the_first_task() {
-        let (mut harness, store) =
-            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
-        harness.with_agent(move |_| {
-            store.new_view();
-            let d = store.desktop;
-            let id = d.board.get().active.expect("first draft");
-            d.blank_text.update(|m| {
-                m.insert(id, "!pwd".into());
-            });
-            store.open_tile(Target::Settings, false);
-            let settings = d.board.get().active.expect("connection settings");
-            assert_eq!(
-                store.ask_from_view(id),
-                Err("Select this view before sending".into())
-            );
-            assert_eq!(d.board.get().active, Some(settings));
-            store.activate(id);
-            assert_eq!(d.blank_text.get()[&id], "!pwd");
-            store.activate(settings);
-            store.dismiss(settings, true);
-            assert_eq!(d.board.get().active, Some(id));
-            store.set_draft_project(id, "project".into());
-            assert_eq!(store.focus_view()["environment"]["project_key"], "project");
-            assert_eq!(d.blank_text.get()[&id], "!pwd");
-            assert!(store.instances.get().is_empty() && store.waking_projects.get().is_empty());
-            store.recover_blank("retry".into());
-            let restored = d.board.get().active.expect("recovered draft");
-            assert_ne!(restored, id);
-            assert_eq!(d.blank_text.get()[&restored], "retry");
-            assert_eq!(d.blank_text.get()[&id], "!pwd");
-        });
-    }
-
-    #[test]
-    fn choosing_an_open_project_preselects_its_scope_without_sending() {
-        use crate::agent_bridge::tests::mock_live_instance;
-        let (mut harness, store) =
-            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
-        harness.with_agent(move |_| {
-            store.new_view();
-            let d = store.desktop;
-            let id = d.board.get().active.unwrap();
-            d.blank_text.update(|m| {
-                m.insert(id, "!pwd".into());
-            });
-            let a = mock_live_instance("a", "/agent/7", "/agent/1");
-            let dir = a.project_dir.clone().unwrap();
-            let mut b = mock_live_instance("b", "/agent/8", "/agent/2");
-            b.project_dir = Some(dir);
-            store.instances.set(vec![a, b]);
-            store.set_draft_project(id, "project".into());
-            assert!(!store.palette_open.get());
-            assert_eq!(store.focus_view()["environment"]["project_key"], "project");
-            assert_eq!(d.board.get().active, Some(id));
-            assert_eq!(d.blank_text.get()[&id], "!pwd");
-            assert!(store.waking_projects.get().is_empty());
-        });
-    }
-
-    #[test]
-    fn new_chat_keeps_its_tile_and_finishing_in_the_background_does_not_take_focus() {
-        let (mut harness, store) =
-            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
-        harness.with_agent(move |_| {
-            let d = store.desktop;
-            d.board.update(|b| {
-                b.open(Target::Agent("old".into(), "/agent/8".into()), false);
-            });
-            store.new_view();
-            let id = d.board.get().active.unwrap();
-            assert_eq!(store.focus_view()["environment"]["boot_id"], "old");
-            d.blank_text.update(|m| {
-                m.insert(id, "!ls".into());
-            });
-            d.board.update(|b| b.tiles[1].starting = true);
-            assert!(store.ask_from_view(id).is_err());
-            assert_eq!(store.finish_blank(id, None, None), None);
-            assert_eq!(d.blank_text.get()[&id], "!ls");
-            let pool = crate::submissions::Selection {
-                target: "pools/review".into(),
-                effort: None,
-            };
-            d.set_tile_model(id, Some(pool.clone()));
-            d.board.update(|b| b.tiles[1].starting = true);
-            store.new_unbound_view();
-            let fresh = store.focus_view();
-            assert!(fresh["environment"].is_null());
-            assert_eq!(
-                store.finish_blank(id, Some("new"), Some("/agent/17")),
-                Some(("!ls".into(), false))
-            );
-            assert_eq!(store.finish_blank(id, Some("new"), None), None);
-            assert_eq!(d.chat_model("new", "/agent/17"), Some(pool));
-            assert_eq!(d.tile_model(None), None);
-            assert_eq!(store.focus_view(), fresh);
-            let board = d.board.get();
-            assert_eq!(board.tiles.len(), 3);
-            assert_eq!(board.tiles[0].target.boot(), Some("old"));
-            assert_eq!(board.tiles[1].id, id);
-            assert_eq!(board.tiles[1].target.boot(), Some("new"));
-            assert!(d.blank_text.get().is_empty());
-        });
-    }
-
-    #[test]
-    fn new_views_share_only_an_environment_and_keep_separate_drafts() {
-        let (mut harness, store) =
-            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
-        harness.with_agent(move |_| {
-            let d = store.desktop;
-            d.board.update(|b| {
-                b.open(Target::Agent("original".into(), "/agent/9".into()), false);
-            });
-            store.new_view();
-            let a = store.focus_view();
-            let first = a["tile_id"].as_u64().unwrap();
-            assert_eq!(
-                a,
-                json!({"kind":"blank","tile_id":first,"environment":{"boot_id":"original"}})
-            );
-            d.blank_text.update(|m| {
-                m.insert(first, "!pwd".into());
-            });
-            store.new_view();
-            let second = store.focus_view()["tile_id"].as_u64().unwrap();
-            assert_ne!(first, second);
-            assert!(store.focused().is_none() && store.selected_project.get().is_none());
-            assert!(store.instances.get().is_empty() && store.waking_projects.get().is_empty());
-            assert!(store.ask_from_view(first).is_err());
-            assert!(store.ask_from_view(second).is_err());
-            store.dismiss(second, false);
-            assert_eq!(store.focus_view(), a);
-            assert!(store.ask_from_view(first).unwrap_err().contains("offline"));
-            assert_eq!(d.blank_text.get()[&first], "!pwd");
-            store.activate(second);
-            store.dismiss(first, true);
-            assert!(d.blank_text.get().is_empty());
-            store.leave_blank();
-            assert_eq!(store.focus_view()["kind"], "home");
-        });
-    }
-
-    #[test]
-    fn pick_project_is_suppressed_during_agent_action() {
-        let (mut harness, store) =
-            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
-        harness.with_agent(move |_| {
-            assert!(!nsh_ui_sdk::is_agent_action_in_progress());
-            store.new_view();
-            let id = store.desktop.board.get().active.expect("blank tile");
-            nsh_ui_sdk::with_agent_action_guard(|| {
-                assert!(nsh_ui_sdk::is_agent_action_in_progress());
-                store.pick_project();
-                store.pick_project_for(ProjectAction::NewInstance);
-                store.pick_project_for(ProjectAction::Draft(id));
-            });
-            assert!(!nsh_ui_sdk::is_agent_action_in_progress());
-            assert!(store.confirm_action.get().is_none());
-            assert!(store.selected_project.get().is_none());
-            assert!(store.projects.get().is_empty());
-            assert!(store.waking_projects.get().is_empty());
-            assert!(store.toast.get().is_none());
-        });
-    }
-
-    #[test]
-    fn new_view_from_scoped_project_stays_pinned_after_switching_agents() {
-        use crate::agent_bridge::tests::mock_live_instance;
-        let (mut harness, store) =
-            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
-        harness.with_agent(move |_| {
-            let proj_a = crate::cli_bridge::ProjectRecordDto {
-                project_key: "proj-a".into(),
-                canonical_root_path: std::path::PathBuf::from("/tmp/alpha"),
-                grant_ref: None,
-                counts: Default::default(),
-                active_non_archived: 0,
-                unread_inbox_count: 0,
-                streams: Vec::new(),
-            };
-            let proj_b = crate::cli_bridge::ProjectRecordDto {
-                project_key: "proj-b".into(),
-                canonical_root_path: std::path::PathBuf::from("/tmp/beta"),
-                grant_ref: None,
-                counts: Default::default(),
-                active_non_archived: 0,
-                unread_inbox_count: 0,
-                streams: Vec::new(),
-            };
-            store.projects.set(vec![proj_a, proj_b]);
-            let inst = mock_live_instance("canonical", "/agent/1", "/agent/2");
-            store.instances.set(vec![inst]);
-            store.scoped_workstreams.with(|list| {
-                list.push((
-                    "canonical".into(),
-                    "/agent/2".into(),
-                    std::path::PathBuf::from("/tmp/alpha"),
-                    "governed".into(),
-                ));
-                list.push((
-                    "canonical".into(),
-                    "/agent/3".into(),
-                    std::path::PathBuf::from("/tmp/beta"),
-                    "governed".into(),
-                ));
-            });
-            store.open_tile(Target::Agent("canonical".into(), "/agent/2".into()), true);
-            store.new_view();
-            let blank_id = store.desktop.board.get().active.expect("blank tile");
-            assert_eq!(
-                store.focus_view()["environment"],
-                json!({"project_key": "proj-a"})
-            );
-            // Switch the canonical instance to Project B and confirm the blank
-            // view created from Project A stays pinned to Project A.
-            store.focus_agent("canonical", "/agent/3".into());
-            store.activate(blank_id);
-            assert_eq!(
-                store.focus_view()["environment"],
-                json!({"project_key": "proj-a"})
-            );
-            // Unbound ephemeral scoped Agents preserve Home identity on Command-N.
-            store
-                .ephemeral_scoped_agents
-                .with(|list| list.push(("canonical".into(), "/agent/4".into())));
-            store.open_tile(Target::Agent("canonical".into(), "/agent/4".into()), true);
-            store.new_view();
-            assert_eq!(store.focus_view()["environment"], Value::Null);
-            // Project-backed ephemeral Agents still preserve their project binding.
-            store
-                .ephemeral_scoped_agents
-                .with(|list| list.push(("canonical".into(), "/agent/2".into())));
-            store.open_tile(Target::Agent("canonical".into(), "/agent/2".into()), true);
-            store.new_view();
-            assert_eq!(
-                store.focus_view()["environment"],
-                json!({"project_key": "proj-a"})
-            );
-        });
-    }
-}
+#[path = "blank_tests.rs"]
+mod tests;

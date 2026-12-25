@@ -547,12 +547,22 @@ pub(crate) fn status(store: Store) -> impl IntoElement {
                                     .unwrap_or(false)
                             },
                             move || {
-                                button_sized(
-                                    "Resume queue",
-                                    Tone::Primary,
-                                    BtnSize::Sm,
-                                    move || store.continue_queue(),
-                                )
+                                if let Some(parts) = nsh_ui_sdk::use_part::<nsh_ui_sdk::ButtonParts>(
+                                    crate::agent_bridge::ids::COMPOSER_CONTINUE_QUEUE,
+                                ) {
+                                    parts.bind_trigger_with_presence(button_sized_view(
+                                        "Resume queue",
+                                        Tone::Primary,
+                                        BtnSize::Sm,
+                                    ))
+                                } else {
+                                    button_sized(
+                                        "Resume queue",
+                                        Tone::Primary,
+                                        BtnSize::Sm,
+                                        move || store.continue_queue(),
+                                    )
+                                }
                             },
                         ))
                 }))
