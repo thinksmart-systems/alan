@@ -182,10 +182,15 @@ impl Store {
     }
 
     pub fn respond(&self, attention: &Attention, answer: &str) {
-        if self.instances.with_untracked(|list| {
-            list.iter()
-                .any(|i| i.key() == attention.key && i.agent_path() != attention.agent)
-        }) {
+        let same_boot_focused = self
+            .focused()
+            .is_some_and(|i| i.key() == attention.key && i.link == Link::Live);
+        if !same_boot_focused
+            && self.instances.with_untracked(|list| {
+                list.iter()
+                    .any(|i| i.key() == attention.key && i.agent_path() != attention.agent)
+            })
+        {
             self.jump_to_yield(attention);
         }
         self.send(Intent::Respond {
@@ -561,7 +566,7 @@ impl Store {
         self.yield_at_offset(0)
     }
 
-    pub(super) fn select_yield(&self, attention: &Attention) {
+    pub(crate) fn select_yield(&self, attention: &Attention) {
         let id = attention.identity();
         if self.yield_selection.get_untracked().as_ref() != Some(&id) {
             self.yield_selection.set(Some(id));

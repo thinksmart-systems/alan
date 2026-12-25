@@ -321,7 +321,7 @@ pub struct Store {
     pub mount_picker_query: Signal<String>,
     pub recent_mount_grants: Signal<Vec<String>>,
     pub saved_grants: Signal<Vec<SavedGrantDto>>,
-    yield_selection: Signal<Option<String>>,
+    pub(crate) yield_selection: Signal<Option<String>>,
     pub yield_inspect_open: Signal<bool>,
     pub(crate) receipts: Signal<Vec<crate::submissions::ChildReceipt>>,
     pub toast: Signal<Option<(String, bool)>>,

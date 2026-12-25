@@ -200,18 +200,80 @@ impl Instance {
 }
 
 impl Store {
+    /// Pending decisions surfaced inline in the focused Conversation shelf.
+    ///
+    /// When focused on Root, aggregates both Root and live child Workstream
+    /// requests on the same boot so operators can answer every child in place
+    /// without switching tiles. Focused agent requests sort ahead of children.
+    pub(crate) fn inline_attention(&self) -> Vec<crate::state::Attention> {
+        if self.stage_obscured() || self.stage_tab.get() != crate::state::StageTab::Conversation {
+            return Vec::new();
+        }
+        let Some((key, agent, is_root)) = self.with_focused(|i| {
+            let active = i.agent_path();
+            let root = i.snap.root_agent.is_empty() || active == i.snap.root_agent;
+            (i.key().to_string(), active, root)
+        }) else {
+            return Vec::new();
+        };
+        let mut items: Vec<_> = self
+            .attention()
+            .into_iter()
+            .filter(|a| a.key == key && (is_root || a.agent == agent))
+            .collect();
+        items.sort_by_key(|a| a.agent != agent);
+        items
+    }
+
+    /// Active `(index, total, attention)` for the single-card inline shelf pager.
+    pub(crate) fn current_inline_attention(
+        &self,
+    ) -> Option<(usize, usize, crate::state::Attention)> {
+        let list = self.inline_attention();
+        let len = list.len();
+        if len == 0 {
+            return None;
+        }
+        let idx = self
+            .yield_selection
+            .with(|selected| {
+                selected
+                    .as_ref()
+                    .and_then(|id| list.iter().position(|a| a.identity() == *id))
+            })
+            .unwrap_or(0);
+        list.into_iter().nth(idx).map(|att| (idx, len, att))
+    }
+
+    pub(crate) fn step_inline_attention(&self, offset: isize) {
+        let list = self.inline_attention();
+        let len = list.len();
+        if len <= 1 {
+            return;
+        }
+        let current = self
+            .yield_selection
+            .with_untracked(|selected| {
+                selected
+                    .as_ref()
+                    .and_then(|id| list.iter().position(|a| a.identity() == *id))
+            })
+            .unwrap_or(0);
+        let next = (current as isize + offset).rem_euclid(len as isize) as usize;
+        if let Some(att) = list.get(next) {
+            self.select_yield(att);
+        }
+    }
+
     pub(crate) fn background_attention(&self) -> Vec<crate::state::Attention> {
-        let inline = (!self.stage_obscured()
-            && self.stage_tab.get() == crate::state::StageTab::Conversation)
-            .then(|| self.focused())
-            .flatten();
+        let inline_ids: std::collections::HashSet<String> = self
+            .inline_attention()
+            .into_iter()
+            .map(|a| a.identity())
+            .collect();
         self.attention()
             .into_iter()
-            .filter(|a| {
-                inline
-                    .as_ref()
-                    .is_none_or(|i| a.key != i.key() || a.agent != i.agent_path())
-            })
+            .filter(|a| !inline_ids.contains(&a.identity()))
             .collect()
     }
 
@@ -426,5 +488,150 @@ mod tests {
             is_error: true,
         });
         assert_eq!(i.agent_phase(false), Some(AgentPhase::Error));
+    }
+
+    fn root_with_waiting_children(boot: &str) -> crate::state::Instance {
+        use crate::client::Peer;
+        use crate::model::{Activity, PendingRequest, ProcessNode};
+        let mut inst = crate::agent_bridge::tests::mock_live_instance(boot, "/agent/8", "/agent/8");
+        inst.snap.activity = Activity::Idle;
+        inst.snap.processes = vec![
+            ProcessNode {
+                pid: 8,
+                parent_pid: None,
+                agent_path: "/agent/8".into(),
+                status: "running".into(),
+                title: "Root".into(),
+            },
+            ProcessNode {
+                pid: 12,
+                parent_pid: Some(8),
+                agent_path: "/agent/12".into(),
+                status: "running".into(),
+                title: "ws-checkout".into(),
+            },
+            ProcessNode {
+                pid: 13,
+                parent_pid: Some(8),
+                agent_path: "/agent/13".into(),
+                status: "running".into(),
+                title: "ws-shipping".into(),
+            },
+        ];
+        inst.snap.peers = vec![
+            Peer {
+                path: "/agent/12".into(),
+                activity: Activity::Paused,
+                requests: vec![PendingRequest::from_files(
+                    "r1",
+                    "question",
+                    "Checkout tone",
+                    r#"{"title":"Checkout tone","question":{"id":"tone","prompt":"Which tone?","options":[{"value":"concise","label":"Concise"}]}}"#,
+                )],
+                requests_complete: true,
+                messages: Vec::new(),
+                queue: Default::default(),
+                delegation: None,
+            },
+            Peer {
+                path: "/agent/13".into(),
+                activity: Activity::Paused,
+                requests: vec![PendingRequest::from_files(
+                    "r2",
+                    "confirmation",
+                    "Shipping threshold",
+                    "{}",
+                )],
+                requests_complete: true,
+                messages: Vec::new(),
+                queue: Default::default(),
+                delegation: None,
+            },
+        ];
+        inst
+    }
+
+    #[test]
+    fn root_inline_attention_aggregates_same_boot_children_without_duplicating_background_bar() {
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            (nsh_core::prelude::view(), crate::state::Store::new())
+        });
+        harness.with_agent(move |_| {
+            let root_inst = root_with_waiting_children("boot-1");
+            let mut other_boot =
+                crate::agent_bridge::tests::mock_live_instance("boot-2", "/agent/20", "/agent/20");
+            other_boot.snap.requests = vec![PendingRequest::from_files(
+                "r9",
+                "confirmation",
+                "Approve deploy",
+                "{}",
+            )];
+
+            store.instances.set(vec![root_inst, other_boot]);
+            store.focus.set(Some("boot-1".into()));
+
+            let inline = store.inline_attention();
+            assert_eq!(inline.len(), 2);
+            assert_eq!(inline[0].agent, "/agent/12");
+            assert_eq!(inline[1].agent, "/agent/13");
+
+            // Same-boot child requests shown inline never duplicate in background_attention.
+            let bg = store.background_attention();
+            assert_eq!(bg.len(), 1);
+            assert_eq!(bg[0].key, "boot-2");
+
+            assert_eq!(
+                store.current_inline_attention().map(|(i, n, _)| (i, n)),
+                Some((0, 2))
+            );
+            store.step_inline_attention(1);
+            assert_eq!(
+                store
+                    .current_inline_attention()
+                    .map(|(i, n, a)| (i, n, a.agent)),
+                Some((1, 2, "/agent/13".into()))
+            );
+        });
+    }
+
+    #[test]
+    fn answering_same_boot_child_from_root_preserves_root_focus() {
+        use crate::worker::Intent;
+
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            (nsh_core::prelude::view(), crate::state::Store::new())
+        });
+        harness.with_agent(move |_| {
+            let mut rx = store.record_intents();
+            store
+                .instances
+                .set(vec![root_with_waiting_children("boot-1")]);
+            store.focus.set(Some("boot-1".into()));
+
+            let child_att = store
+                .inline_attention()
+                .into_iter()
+                .find(|a| a.agent == "/agent/12")
+                .expect("child attention present");
+            store.respond(&child_att, "concise");
+
+            match rx.try_recv().expect("respond intent queued") {
+                Intent::Respond {
+                    key,
+                    agent,
+                    request_id,
+                    ..
+                } => {
+                    assert_eq!(key, "boot-1");
+                    assert_eq!(agent, "/agent/12");
+                    assert_eq!(request_id, "r1");
+                }
+                other => panic!("expected Intent::Respond, got {other:?}"),
+            }
+            assert_eq!(
+                store.with_focused(|i| (i.key().to_string(), i.agent_path())),
+                Some(("boot-1".into(), "/agent/8".into()))
+            );
+        });
     }
 }

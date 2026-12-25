@@ -701,8 +701,24 @@ impl Session {
         })
     }
 
+    /// Check whether an agent path currently refers to a live process on this boot.
+    pub async fn agent_live(&self, agent: &str) -> bool {
+        if !is_valid_agent_path(agent) {
+            return false;
+        }
+        let proc_ok = match agent.strip_prefix("/agent/").filter(|p| *p != "root") {
+            Some(pid) => matches!(
+                self.shell.cat(&format!("/proc/{pid}/status")).await,
+                Ok(b) if String::from_utf8_lossy(&b).trim() == "running"
+            ),
+            None => true,
+        };
+        proc_ok && self.shell.ls(agent).await.is_ok()
+    }
+
     /// Answer a pending request; the owner rejects stale or terminal requests.
     pub async fn respond(&self, agent: &str, request_id: &str, bytes: &[u8]) -> Result<()> {
+        ensure!(is_valid_agent_path(agent), "invalid agent path");
         ensure!(
             request_id.starts_with('r') && request_id[1..].chars().all(|c| c.is_ascii_digit()),
             "invalid request id"
@@ -794,6 +810,13 @@ impl Session {
 
 const PROCESS_DETAIL_LIMIT: usize = 32;
 const PEER_TAPE_LIMIT: u64 = 128 * 1024;
+
+fn is_valid_agent_path(agent: &str) -> bool {
+    agent == "/agent/root"
+        || agent
+            .strip_prefix("/agent/")
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
 
 // Pin the range to the observed EOF. A concurrent append belongs to the next refresh.
 fn peer_tape_range(size: u64) -> (u64, u64) {
