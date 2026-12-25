@@ -103,14 +103,17 @@ fn landlock_plan_splits_read_only_secrets_and_keeps_clean_writable_root_unsplit(
 }
 
 #[test]
-fn landlock_plan_fails_closed_when_writable_root_contains_secret() {
+fn landlock_plan_splits_writable_root_containing_secret_fail_closed_without_bricking() {
     let root = tempfile::tempdir().unwrap();
     let anchor = std::fs::canonicalize(root.path()).unwrap();
     let repo = anchor.join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
+    let src = repo.join("src");
+    std::fs::create_dir_all(&src).unwrap();
     std::fs::write(repo.join(".env"), "API_KEY=secret\n").unwrap();
+    std::fs::write(repo.join(".env.example"), "API_KEY=example\n").unwrap();
+    std::fs::write(src.join("lib.rs"), "pub fn ok() {}\n").unwrap();
 
-    let err = plan_landlock_fs_anchored(
+    let plan = plan_landlock_fs_anchored(
         &anchor,
         std::slice::from_ref(&repo),
         std::slice::from_ref(&repo),
@@ -119,13 +122,22 @@ fn landlock_plan_fails_closed_when_writable_root_contains_secret() {
         &[],
         MAX_LAYER2_SCAN_ENTRIES,
     )
-    .unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
-    assert!(
-        err.to_string()
-            .contains("Landlock cannot enforce Two-Layer Secret Guard on writable root"),
-        "unexpected error: {err}"
-    );
+    .unwrap();
+
+    // `.env` must be completely absent from every Landlock allow bucket (no read,
+    // no write, no truncate, no unlink/rename).
+    let env_file = repo.join(".env");
+    assert!(!plan.read_full.contains(&env_file));
+    assert!(!plan.read_dir_only.contains(&env_file));
+    assert!(!plan.write_full.contains(&env_file));
+    assert!(!plan.write_without_read_file.contains(&env_file));
+    // Split parent gets ReadDir only (never write_full or write_without_read_file)
+    // while clean subdirs and existing non-secret siblings stay fully writable.
+    assert!(plan.read_dir_only.contains(&repo));
+    assert!(!plan.write_full.contains(&repo));
+    assert!(!plan.write_without_read_file.contains(&repo));
+    assert!(plan.write_full.contains(&src));
+    assert!(plan.write_full.contains(&repo.join(".env.example")));
 }
 
 #[test]
@@ -393,8 +405,9 @@ fn unscannable_execute_only_directory_fails_closed_across_backends() {
     assert!(plan.read_dir_only.contains(&repo));
     assert!(plan.read_full.contains(&repo.join("visible.txt")));
 
-    // 2. Writable Landlock root containing an execute-only dir fails closed.
-    let writable_err = plan_landlock_fs_anchored(
+    // 2. Writable Landlock root containing an execute-only dir splits fail-closed
+    //    so `hidden_dir` has zero access while clean siblings remain writable.
+    let writable_plan = plan_landlock_fs_anchored(
         &anchor,
         std::slice::from_ref(&repo),
         std::slice::from_ref(&repo),
@@ -403,8 +416,14 @@ fn unscannable_execute_only_directory_fails_closed_across_backends() {
         &[],
         MAX_LAYER2_SCAN_ENTRIES,
     )
-    .unwrap_err();
-    assert_eq!(writable_err.kind(), io::ErrorKind::Unsupported);
+    .unwrap();
+    assert!(writable_plan.read_dir_only.contains(&repo));
+    assert!(!writable_plan.write_full.contains(&repo));
+    assert!(!writable_plan.write_without_read_file.contains(&repo));
+    assert!(!writable_plan.read_full.contains(&hidden_dir));
+    assert!(!writable_plan.write_full.contains(&hidden_dir));
+    assert!(!writable_plan.write_without_read_file.contains(&hidden_dir));
+    assert!(writable_plan.write_full.contains(&repo.join("visible.txt")));
 
     // 3. LinuxReifiedNamespace masks the execute-only directory and .cargo directory.
     let masks =
@@ -422,4 +441,90 @@ fn unscannable_execute_only_directory_fails_closed_across_backends() {
     let sb_targets =
         collect_layer2_seatbelt_targets(std::slice::from_ref(&repo), &[], &[], &[]).unwrap();
     assert!(sb_targets.unscannable_dirs.contains(&hidden_dir));
+}
+
+#[test]
+fn seatbelt_scanner_prunes_heavy_dirs_ignores_regular_files_caches_and_fails_closed_on_node_budget()
+{
+    let root = tempfile::tempdir().unwrap();
+    let anchor = std::fs::canonicalize(root.path()).unwrap();
+    let repo = anchor.join("repo");
+    let src = repo.join("src");
+    let external = anchor.join("external_dir");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&external).unwrap();
+
+    // Populate heavy pruned directories with many subdirs + files that would blow a small budget.
+    for heavy in ["target", "node_modules", ".git", ".cargo"] {
+        for idx in 0..12 {
+            let sub = repo.join(heavy).join(format!("pkg_{idx}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("artifact.txt"), "ok").unwrap();
+        }
+    }
+    // Many regular files in non-pruned dirs must not consume the Seatbelt node budget.
+    for idx in 0..40 {
+        std::fs::write(src.join(format!("mod_{idx}.rs")), "pub fn f() {}").unwrap();
+    }
+    let plain_secret = src.join("backing_plain.txt");
+    std::fs::write(&plain_secret, "SECRET=1\n").unwrap();
+    symlink(&plain_secret, repo.join(".env.linked")).unwrap();
+    symlink(&external, repo.join("ext_link")).unwrap();
+
+    // Tiny node budget (10) succeeds cleanly because heavy dirs are pruned and regular files
+    // are enforced dynamically by SBPL regex rather than counted against the scan budget.
+    let first = super::super::seatbelt_scan::collect_layer2_seatbelt_targets_with_limit(
+        std::slice::from_ref(&repo),
+        &[],
+        std::slice::from_ref(&repo),
+        &[],
+        10,
+    )
+    .unwrap();
+    assert!(first.external_symlink_dirs.contains(&external));
+    assert!(first.literal_secret_files.contains(&plain_secret));
+    assert!(first.unscannable_dirs.is_empty());
+
+    // Cache hit returns identical targets; adding a new secret symlink invalidates immediately.
+    let cached = super::super::seatbelt_scan::collect_layer2_seatbelt_targets_with_limit(
+        std::slice::from_ref(&repo),
+        &[],
+        std::slice::from_ref(&repo),
+        &[],
+        10,
+    )
+    .unwrap();
+    assert_eq!(cached, first);
+
+    let late_backing = src.join("late_plain.txt");
+    std::fs::write(&late_backing, "LATE=1\n").unwrap();
+    symlink(&late_backing, src.join(".env.late")).unwrap();
+    let invalidated = super::super::seatbelt_scan::collect_layer2_seatbelt_targets_with_limit(
+        std::slice::from_ref(&repo),
+        &[],
+        std::slice::from_ref(&repo),
+        &[],
+        10,
+    )
+    .unwrap();
+    assert!(invalidated.literal_secret_files.contains(&late_backing));
+
+    // When real non-pruned subdirs exceed the node budget, Seatbelt marks unvisited frontier
+    // subtrees fail-closed in `unscannable_dirs` rather than returning an error that bricks bash.
+    let overflow_dir = anchor.join("many_dirs");
+    for idx in 0..6 {
+        std::fs::create_dir_all(overflow_dir.join(format!("dir_{idx}"))).unwrap();
+    }
+    let bounded = super::super::seatbelt_scan::collect_layer2_seatbelt_targets_with_limit(
+        std::slice::from_ref(&overflow_dir),
+        &[],
+        &[],
+        &[],
+        2,
+    )
+    .unwrap();
+    assert!(
+        !bounded.unscannable_dirs.is_empty(),
+        "unvisited frontier dirs must be recorded fail-closed"
+    );
 }

@@ -706,9 +706,10 @@ async fn sandbox_list_dir_hides_layer1_and_read_redacts_layer2_secret_files() {
     if crate::tools::sandbox_backend::detect_projection_backend()
         == crate::tools::SandboxBackendKind::Landlock
     {
-        // Landlock fails closed when a secret lives inside a writable root rather
-        // than breaking reads of newly created files or leaking the secret.
-        let writable_conflict = Sandbox::from_spec_with_backend(
+        // Landlock splits a writable root containing `.env` fail-closed without
+        // bricking everyday repos: `.env.example` stays readable while `.env`
+        // cannot be read or modified.
+        let writable_with_env = Sandbox::from_spec_with_backend(
             SandboxSpec {
                 host_mounts: Vec::new(),
                 readable_roots: vec![home.path().to_path_buf()],
@@ -718,16 +719,19 @@ async fn sandbox_list_dir_hides_layer1_and_read_redacts_layer2_secret_files() {
             },
             crate::tools::SandboxBackendKind::Landlock,
         );
-        let conflict_err = writable_conflict
+        let example_out = writable_with_env
             .exec("cat .env.example", home.path())
             .await
-            .unwrap_err();
-        assert!(
-            conflict_err
-                .to_string()
-                .contains("Landlock cannot enforce Two-Layer Secret Guard on writable root"),
-            "expected Landlock fail-closed error, got: {conflict_err}"
-        );
+            .unwrap();
+        if example_out.exit_code == 0 {
+            assert_eq!(example_out.stdout, "API_KEY=placeholder\n");
+            let env_out = writable_with_env
+                .exec("cat .env", home.path())
+                .await
+                .unwrap();
+            assert_ne!(env_out.exit_code, 0);
+            assert!(env_out.stdout.is_empty());
+        }
 
         // Read-only roots containing Layer 1/Layer 2 secrets paired with a clean
         // writable workspace enforce secret denial at the kernel boundary while

@@ -521,4 +521,38 @@ async fn two_layer_secret_guard_enforces_layer1_hiding_and_layer2_redaction_acro
         .await
         .unwrap_err();
     assert!(sibling_err.to_string().contains("secret-redacted"));
+
+    // 6. Write/create parity on a writable mount denies Layer 2 files with `secret-redacted`.
+    let rw_root = tempfile::tempdir().unwrap();
+    std::fs::write(rw_root.path().join(".env"), "ORIGINAL=1\n").unwrap();
+    let rw_policy =
+        HostDirPolicy::for_host_mount(rw_root.path(), &[], &[".git", ".alan", ".agents"]);
+    let rw_fs = Arc::new(
+        HostDirFs::new(rw_root.path(), HostDirAccess::ReadWrite)
+            .unwrap()
+            .with_policy(rw_policy),
+    );
+    let mut rw_ns = Namespace::new();
+    rw_ns.mount(
+        "/mnt/repo",
+        InProcessTransport::new(rw_fs),
+        Access::ReadWrite,
+    );
+    let rw_ctx = tool_ctx_with_view("/mnt/repo", Arc::new(MountFs::new(rw_ns)));
+    for target in ["/mnt/repo/.env", "/mnt/repo/new_secret.key"] {
+        let write_err = WriteFileTool::new()
+            .execute(json!({"path": target, "content": "TAMPER=1\n"}), &rw_ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            write_err.to_string().contains("secret-redacted")
+                || write_err.to_string().contains("SecretRedacted"),
+            "write to {target} must fail closed as secret-redacted, got: {write_err}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(rw_root.path().join(".env")).unwrap(),
+        "ORIGINAL=1\n"
+    );
+    assert!(!rw_root.path().join("new_secret.key").exists());
 }

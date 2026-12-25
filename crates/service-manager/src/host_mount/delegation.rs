@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 
 use super::{
     HostMountAccess, HostMountExport, State, namespace_paths_strictly_overlap,
-    validate_mount_namespace_path,
+    validate_child_or_direct_mount_namespace_path,
 };
 
 pub(super) struct DelegatedProjection {
@@ -106,7 +106,7 @@ pub(super) fn validate_child_mount_requests(requested: &[SpawnHostMount]) -> Res
             .target
             .to_str()
             .context("child Host Mount target is not UTF-8")?;
-        validate_mount_namespace_path(target)?;
+        validate_child_or_direct_mount_namespace_path(target)?;
         ensure!(
             !targets
                 .iter()

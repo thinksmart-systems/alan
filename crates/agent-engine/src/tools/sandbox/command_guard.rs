@@ -352,7 +352,7 @@ impl Sandbox {
         &self,
         token: &str,
         cwd: &Path,
-        operator: &str,
+        _operator: &str,
     ) -> Result<()> {
         if token.is_empty() {
             return Err(anyhow!("Command ends with an incomplete redirection"));
@@ -379,11 +379,9 @@ impl Sandbox {
         }
         self.ensure_path_not_protected(&validation_path, "process path reference")?;
         self.ensure_path_not_multiply_linked(&validation_path, "process path reference")?;
-        if matches!(operator, "<" | "<>") {
-            self.ensure_path_not_read_denied(&validation_path, "process path reference")?;
-            if !self.active_backend().is_os_enforced() {
-                self.ensure_path_not_layer2_secret(&validation_path, "process path reference")?;
-            }
+        self.ensure_path_not_read_denied(&validation_path, "process path reference")?;
+        if !self.active_backend().is_os_enforced() {
+            self.ensure_path_not_layer2_secret(&validation_path, "process path reference")?;
         }
         Ok(())
     }

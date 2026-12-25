@@ -237,7 +237,22 @@ impl HostMountService {
                 .await;
         }
 
-        if let Some(rel) = parse_workstation_namespace_path(&document.namespace_path)? {
+        let workstation_rel = match parse_workstation_namespace_path(&document.namespace_path) {
+            Ok(rel) => rel,
+            Err(ErrorCode::NoAccess) => {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                audit(
+                    &mut state,
+                    "reject_secret_guard",
+                    &request_id,
+                    "secret-guard".to_string(),
+                    vec![requesting_pid],
+                );
+                return Err(ErrorCode::NoAccess);
+            }
+            Err(code) => return Err(code),
+        };
+        if let Some(rel) = workstation_rel {
             let label = explicit_label.unwrap_or_else(|| default_label(&document.namespace_path));
             return self
                 .commit_workstation_request(
@@ -455,7 +470,7 @@ impl HostMountService {
             if !ws_active || !caller_eligible || duplicate || conflict || backing_conflict {
                 derived_export.revoke();
                 drop(state);
-                if duplicate {
+                if duplicate || backing_conflict {
                     return Err(ErrorCode::BadRequest);
                 }
                 self.enqueue_with_code(request).map_err(|(code, _)| code)?;
@@ -696,7 +711,7 @@ fn has_jit_projection_conflict(state: &State, pid: Pid, namespace_path: &str) ->
     })
 }
 
-fn collect_existing_projections_for_pid(
+pub(super) fn collect_existing_projections_for_pid(
     state: &State,
     pid: Pid,
     replacing_namespace_path: &str,

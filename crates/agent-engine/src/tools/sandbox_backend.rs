@@ -18,6 +18,7 @@
 
 mod landlock_rules;
 mod seatbelt;
+mod seatbelt_scan;
 
 use std::fmt;
 #[cfg(target_os = "linux")]

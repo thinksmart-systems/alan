@@ -158,33 +158,24 @@ pub(crate) fn plan_landlock_fs_anchored(
         );
     }
 
-    // Explicit writable roots override broader read-only ancestors. Landlock's
-    // additive allow-list model cannot both deny `ReadFile` on an existing
-    // secret inside a writable directory and permit `ReadFile`/`O_RDWR` on
-    // newly created non-secret files in that same directory, so fail closed
-    // whenever a secret resides inside an explicit writable root.
+    // Explicit writable roots override broader read-only ancestors. When a
+    // writable root contains Layer 1/Layer 2 secrets or unscannable dirs, split
+    // the tree so every clean subdirectory and existing non-secret file receives
+    // full read/write access while split ancestor directories receive only
+    // `ReadDir` (keeping the secret unreadable, unwritable, and undeletable
+    // fail-closed without bricking everyday repositories that contain `.env`).
     for writable in &canonical_writable {
         let scoped_forbidden = if is_path_covered_by(writable, &canonical_exempt) {
             forbidden_for_exempt_root(writable, &exclusions.combined)
         } else {
             exclusions.combined.clone()
         };
-        if let Some(conflict) = first_forbidden_in_root(writable, &scoped_forbidden) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "Landlock cannot enforce Two-Layer Secret Guard on writable root '{}' containing secret '{}' without blocking reads of newly created files; use LinuxReifiedNamespace or mount this directory read-only",
-                    writable.display(),
-                    conflict.display()
-                ),
-            ));
-        }
         split_tree(
             writable,
             &scoped_forbidden,
             &empty_skips,
             &mut write_full,
-            &mut write_without_read_file,
+            &mut read_dir_only,
         );
     }
 
@@ -390,7 +381,7 @@ fn split_reified_dir_around_exempt(
 /// Layer 2 targets discovered for macOS Seatbelt kernel rules when granted
 /// roots contain symlinks pointing to external directories, secret targets,
 /// or unscannable (e.g. execute-only) directories.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Layer2SeatbeltTargets {
     /// Canonical directory-symlink targets discovered outside the initial scan roots.
     pub external_symlink_dirs: BTreeSet<PathBuf>,
@@ -400,44 +391,87 @@ pub(super) struct Layer2SeatbeltTargets {
     pub unscannable_dirs: BTreeSet<PathBuf>,
 }
 
+/// Heavy generated, VCS, cache, and toolchain directory names safe to prune
+/// during secret-guard walks (real directories only, never symlinks or
+/// explicit scan roots).
+pub(super) fn is_pruned_heavy_dir_name(name: &str) -> bool {
+    matches!(
+        name,
+        "target"
+            | "node_modules"
+            | ".git"
+            | ".rustup"
+            | ".cache"
+            | ".npm"
+            | ".pnpm-store"
+            | ".yarn"
+            | "DerivedData"
+            | "Pods"
+            | "__pycache__"
+            | ".venv"
+            | "venv"
+            | ".gradle"
+            | ".m2"
+            | ".pyenv"
+            | ".nvm"
+            | ".rbenv"
+            | ".Trash"
+            | "bower_components"
+            | ".next"
+            | ".nuxt"
+            | ".turbo"
+    )
+}
+
+fn is_pruned_landlock_dir(
+    path: &Path,
+    initial_roots: &BTreeSet<PathBuf>,
+    canonical_exempt: &BTreeSet<PathBuf>,
+) -> bool {
+    if initial_roots.contains(path)
+        || canonical_exempt
+            .iter()
+            .any(|exempt| exempt.starts_with(path))
+    {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if is_pruned_heavy_dir_name(name) {
+        return true;
+    }
+    // Keep top-level `.cargo` so Layer 1 `.cargo/credentials*` checks stay intact,
+    // while pruning massive downloaded crate/toolchain caches underneath it.
+    matches!(name, "registry" | "git" | "bin")
+        && path
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|parent| parent.to_str())
+            .is_some_and(|parent| parent == ".cargo")
+}
+
 /// Discover external directory-symlink targets, symlink-resolved Layer 2
-/// secret files, and unscannable directories for macOS Seatbelt, using the
-/// same cycle-tracked and entry-budgeted scanner as Linux Landlock.
+/// secret files, and unscannable directories for macOS Seatbelt using the
+/// pruned, cached Seatbelt scanner.
 pub(super) fn collect_layer2_seatbelt_targets(
     roots: &[PathBuf],
     read_denylist: &[PathBuf],
     writable_roots: &[PathBuf],
     exempt_read_roots: &[PathBuf],
 ) -> io::Result<Layer2SeatbeltTargets> {
-    let exclusions = collect_secret_exclusions(
+    super::seatbelt_scan::collect_layer2_seatbelt_targets(
         roots,
         read_denylist,
         writable_roots,
         exempt_read_roots,
-        MAX_LAYER2_SCAN_ENTRIES,
-    )?;
-    Ok(Layer2SeatbeltTargets {
-        external_symlink_dirs: exclusions.external_symlink_dirs,
-        literal_secret_files: exclusions.seatbelt_literal_secrets,
-        unscannable_dirs: exclusions.unscannable_dirs,
-    })
+    )
 }
 
-#[derive(Debug, Default)]
-struct SecretExclusions {
-    combined: BTreeSet<PathBuf>,
-    external_symlink_dirs: BTreeSet<PathBuf>,
-    seatbelt_literal_secrets: BTreeSet<PathBuf>,
-    unscannable_dirs: BTreeSet<PathBuf>,
-}
-
-fn collect_secret_exclusions(
-    layer2_scan_roots: &[PathBuf],
+pub(super) fn collect_layer1_exclusions(
     read_denylist: &[PathBuf],
     writable_roots: &[PathBuf],
-    exempt_read_roots: &[PathBuf],
-    max_scan_entries: usize,
-) -> io::Result<SecretExclusions> {
+) -> BTreeSet<PathBuf> {
     let mut layer1 = BTreeSet::new();
     let effective_denylist = read_denylist_excluding_writable_roots(read_denylist, writable_roots);
     for deny_path in &effective_denylist {
@@ -449,12 +483,25 @@ fn collect_secret_exclusions(
             insert_existing_path_and_target(deny_path, &mut layer1);
         }
     }
+    layer1
+}
+
+#[derive(Debug, Default)]
+struct SecretExclusions {
+    combined: BTreeSet<PathBuf>,
+}
+
+fn collect_secret_exclusions(
+    layer2_scan_roots: &[PathBuf],
+    read_denylist: &[PathBuf],
+    writable_roots: &[PathBuf],
+    exempt_read_roots: &[PathBuf],
+    max_scan_entries: usize,
+) -> io::Result<SecretExclusions> {
+    let layer1 = collect_layer1_exclusions(read_denylist, writable_roots);
 
     let canonical_exempt = canonical_existing_set(exempt_read_roots);
     let mut layer2 = BTreeSet::new();
-    let mut external_symlink_dirs = BTreeSet::new();
-    let mut seatbelt_literal_secrets = BTreeSet::new();
-    let mut unscannable_dirs = BTreeSet::new();
     let initial_roots = canonical_existing_set(layer2_scan_roots);
     let deduped_roots = deduplicate_ancestor_roots(initial_roots.clone());
     let mut visited_dirs = BTreeSet::new();
@@ -494,15 +541,13 @@ fn collect_secret_exclusions(
                     // An execute-only (e.g. mode 0111) or otherwise unlistable
                     // directory may conceal secrets reachable by exact path.
                     // Exclude the unscannable directory fail-closed.
-                    layer2.insert(dir.clone());
-                    unscannable_dirs.insert(dir);
+                    layer2.insert(dir);
                     continue;
                 }
             };
             for entry_res in entries {
                 let Ok(entry) = entry_res else {
-                    layer2.insert(dir.clone());
-                    unscannable_dirs.insert(dir);
+                    layer2.insert(dir);
                     break;
                 };
                 scanned += 1;
@@ -515,6 +560,9 @@ fn collect_secret_exclusions(
                     continue;
                 };
                 if file_type.is_dir() {
+                    if is_pruned_landlock_dir(&path, &initial_roots, &canonical_exempt) {
+                        continue;
+                    }
                     if (!is_path_covered_by(&path, &layer1)
                         || canonical_exempt
                             .iter()
@@ -534,23 +582,14 @@ fn collect_secret_exclusions(
                                 || canonical_exempt.iter().any(|exempt| {
                                     exempt.starts_with(&target) || target.starts_with(exempt)
                                 });
-                            if allowed {
-                                if !is_path_covered_by(&target, &initial_roots) {
-                                    external_symlink_dirs.insert(target.clone());
-                                }
-                                if visited_dirs.insert(target.clone()) {
-                                    stack.push(target);
-                                }
+                            if allowed && visited_dirs.insert(target.clone()) {
+                                stack.push(target);
                             }
                         } else if name_is_secret || is_layer2_path_name(&target) {
-                            seatbelt_literal_secrets.insert(target.clone());
                             layer2.insert(target);
                         }
                     }
                 } else if is_layer2_path_name(&path) {
-                    if !is_path_covered_by(&path, &initial_roots) {
-                        seatbelt_literal_secrets.insert(path.clone());
-                    }
                     layer2.insert(path);
                 }
             }
@@ -559,12 +598,7 @@ fn collect_secret_exclusions(
 
     let mut combined = layer1;
     combined.extend(layer2);
-    Ok(SecretExclusions {
-        combined,
-        external_symlink_dirs,
-        seatbelt_literal_secrets,
-        unscannable_dirs,
-    })
+    Ok(SecretExclusions { combined })
 }
 
 fn collect_cargo_credentials_wildcard_matches(deny_path: &Path, out: &mut BTreeSet<PathBuf>) {
@@ -693,14 +727,6 @@ fn split_tree(
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn first_forbidden_in_root<'a>(
-    root: &Path,
-    forbidden: &'a BTreeSet<PathBuf>,
-) -> Option<&'a PathBuf> {
-    forbidden.iter().find(|path| path.starts_with(root))
-}
-
-#[cfg(any(target_os = "linux", test))]
 fn forbidden_for_exempt_root(
     exempt_root: &Path,
     combined: &BTreeSet<PathBuf>,
@@ -712,7 +738,7 @@ fn forbidden_for_exempt_root(
         .collect()
 }
 
-fn canonical_existing_set(paths: &[PathBuf]) -> BTreeSet<PathBuf> {
+pub(super) fn canonical_existing_set(paths: &[PathBuf]) -> BTreeSet<PathBuf> {
     paths
         .iter()
         .filter_map(|path| std::fs::canonicalize(path).ok())
@@ -723,7 +749,7 @@ fn canonical_or_existing(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn deduplicate_ancestor_roots(roots: BTreeSet<PathBuf>) -> Vec<PathBuf> {
+pub(super) fn deduplicate_ancestor_roots(roots: BTreeSet<PathBuf>) -> Vec<PathBuf> {
     let mut kept: Vec<PathBuf> = Vec::with_capacity(roots.len());
     for root in roots {
         if !kept.iter().any(|ancestor| root.starts_with(ancestor)) {
@@ -733,7 +759,7 @@ fn deduplicate_ancestor_roots(roots: BTreeSet<PathBuf>) -> Vec<PathBuf> {
     kept
 }
 
-fn is_path_covered_by(path: &Path, set: &BTreeSet<PathBuf>) -> bool {
+pub(super) fn is_path_covered_by(path: &Path, set: &BTreeSet<PathBuf>) -> bool {
     let mut current = Some(path);
     while let Some(candidate) = current {
         if set.contains(candidate) {
@@ -744,7 +770,7 @@ fn is_path_covered_by(path: &Path, set: &BTreeSet<PathBuf>) -> bool {
     false
 }
 
-fn is_layer2_path_name(path: &Path) -> bool {
+pub(super) fn is_layer2_path_name(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(SandboxSpec::is_layer2_secret_filename)

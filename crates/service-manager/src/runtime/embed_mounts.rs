@@ -5,8 +5,11 @@ use anyhow::{Result, ensure};
 
 use crate::BootUnit;
 
-/// Mount segments under `/mnt/` owned by Alan OS system services and reserved
-/// against caller-supplied overrides.
+/// Mount segments under `/mnt/` owned by Alan OS system services (non-package
+/// built-in mounts) and reserved against package ID collisions and caller mount
+/// propagation overrides. Note: `"desktop"` is a first-party fileserver package
+/// ID, so it is excluded here while remaining reserved in
+/// [`RESERVED_MOUNT_NAMESPACE_ROOTS`].
 pub(crate) const RESERVED_MNT_ROOTS: &[&str] = &[
     "catalog",
     "connections",
@@ -17,30 +20,45 @@ pub(crate) const RESERVED_MNT_ROOTS: &[&str] = &[
     "package",
     "route",
     "service-manager",
+    "term",
     "work",
 ];
 
-fn reserved_mnt_root(path: &str) -> Option<&'static str> {
+/// Canonical reserved `/mnt/<root>` namespace segments across Host Mount
+/// requests, `request_mount`, and caller embed mount validation.
+pub(crate) const RESERVED_MOUNT_NAMESPACE_ROOTS: &[&str] = &[
+    "catalog",
+    "connections",
+    "desktop",
+    "host-mount",
+    "llm",
+    "mem",
+    "metrics",
+    "package",
+    "route",
+    "service-manager",
+    "term",
+    "work",
+];
+
+fn reserved_root_in(path: &str, roots: &[&'static str]) -> Option<&'static str> {
     if path == "/mnt" {
         return Some("");
     }
     let suffix = path.strip_prefix("/mnt/")?;
     let segment = suffix.split('/').next()?;
-    RESERVED_MNT_ROOTS
-        .iter()
-        .copied()
-        .find(|reserved| *reserved == segment)
+    roots.iter().copied().find(|reserved| *reserved == segment)
 }
 
 /// Extract caller mounts and reject `/mnt` itself and all subtrees named
-/// in [`RESERVED_MNT_ROOTS`].
+/// in [`RESERVED_MOUNT_NAMESPACE_ROOTS`].
 pub(crate) fn caller_mnt_mounts(namespace: &Namespace) -> Result<Vec<(String, Access)>> {
     let mut mounts = Vec::new();
     for (path, access) in namespace.describe() {
         if path == "/mnt" {
             anyhow::bail!("caller cannot supply `/mnt` directly; use `/mnt/<name>`");
         }
-        if let Some(reserved) = reserved_mnt_root(&path) {
+        if let Some(reserved) = reserved_root_in(&path, RESERVED_MOUNT_NAMESPACE_ROOTS) {
             anyhow::bail!("caller cannot supply reserved `/mnt/{reserved}` mount `{path}`");
         }
         if path.starts_with("/mnt/") {
@@ -55,7 +73,7 @@ pub(crate) fn caller_mnt_mounts(namespace: &Namespace) -> Result<Vec<(String, Ac
 pub(crate) fn non_reserved_mnt_mounts(namespace: &Namespace) -> Vec<(String, Access)> {
     let mut mounts = Vec::new();
     for (path, access) in namespace.describe() {
-        if path.starts_with("/mnt/") && reserved_mnt_root(&path).is_none() {
+        if path.starts_with("/mnt/") && reserved_root_in(&path, RESERVED_MNT_ROOTS).is_none() {
             mounts.push((path, access));
         }
     }
@@ -119,14 +137,18 @@ mod tests {
             "/mnt/catalog",
             "/mnt/catalog/repos",
             "/mnt/connections",
+            "/mnt/desktop",
+            "/mnt/desktop/windows",
             "/mnt/host-mount",
             "/mnt/llm",
             "/mnt/mem",
+            "/mnt/metrics",
+            "/mnt/metrics/events",
             "/mnt/package",
             "/mnt/route",
             "/mnt/service-manager",
-            "/mnt/metrics",
-            "/mnt/metrics/events",
+            "/mnt/term",
+            "/mnt/term/input",
             "/mnt/work",
             "/mnt/work/catalog",
             "/mnt/llm/nested",
@@ -142,6 +164,34 @@ mod tests {
                 "expected `{reserved}` to be rejected"
             );
         }
+        assert_eq!(
+            RESERVED_MOUNT_NAMESPACE_ROOTS,
+            &[
+                "catalog",
+                "connections",
+                "desktop",
+                "host-mount",
+                "llm",
+                "mem",
+                "metrics",
+                "package",
+                "route",
+                "service-manager",
+                "term",
+                "work",
+            ]
+        );
+        // First-party `/mnt/desktop` package mount stays visible to `non_reserved_mnt_mounts`.
+        let mut system_ns = Namespace::new();
+        system_ns.mount(
+            "/mnt/desktop",
+            InProcessTransport::new(Arc::new(alan_ap::reference::MemFs::writable())),
+            Access::ReadWrite,
+        );
+        assert_eq!(
+            non_reserved_mnt_mounts(&system_ns),
+            vec![("/mnt/desktop".to_string(), Access::ReadWrite)]
+        );
     }
 
     #[test]

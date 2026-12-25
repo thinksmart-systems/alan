@@ -398,3 +398,140 @@ fn taint_gate_blocks_external_egress_and_term_mutations_but_allows_internal_work
         );
     }
 }
+
+#[test]
+fn desktop_mount_bash_cwd_wrappers_substitutions_and_unconfined_network_are_enforced() {
+    // 1. `/mnt/desktop/` taints on read and gates on mutation while keeping reads ungated.
+    let desktop_ingest = classify_taint_ingestion(
+        "read_file",
+        &json!({"path": "/mnt/desktop/windows/slack/tree"}),
+        ToolCapability::Read,
+        None,
+    )
+    .expect("reading /mnt/desktop/ must mark context tainted");
+    assert_eq!(desktop_ingest.kind, TaintSourceKind::BrowserMount);
+    assert_eq!(desktop_ingest.source, "/mnt/desktop/windows/slack/tree");
+    assert!(
+        classify_taint_gated_action(
+            "read_file",
+            &json!({"path": "/mnt/desktop/windows/slack/tree"}),
+            ToolCapability::Read,
+            None,
+        )
+        .is_none()
+    );
+    let desktop_egress = classify_taint_gated_action(
+        "write_file",
+        &json!({"path": "/mnt/desktop/windows/slack/click", "content": "submit"}),
+        ToolCapability::Write,
+        None,
+    )
+    .expect("mutating /mnt/desktop/ while tainted must require human confirmation");
+    assert_eq!(desktop_egress.category, TaintEgressCategory::ExternalEgress);
+
+    // 2. `bash` resolves `arguments["cwd"]` against `current_cwd` before fragment paths.
+    let rel_cwd_ingest = classify_taint_ingestion(
+        "bash",
+        &json!({"cwd": "..", "command": "cat desktop/windows/mail/body"}),
+        ToolCapability::Read,
+        Some(Path::new("/mnt/workstation")),
+    )
+    .expect("relative bash cwd resolving to /mnt/desktop must ingest taint");
+    assert_eq!(rel_cwd_ingest.source, "/mnt/desktop/windows/mail/body");
+    let abs_cwd_term = classify_taint_gated_action(
+        "bash",
+        &json!({"cwd": "/mnt", "command": "echo hi > term/input"}),
+        ToolCapability::Write,
+        Some(Path::new("/mnt/workstation")),
+    )
+    .expect("bash cwd=/mnt with relative term/input must gate reverse-terminal mutation");
+    assert_eq!(
+        abs_cwd_term.category,
+        TaintEgressCategory::ReverseTerminalMutation
+    );
+
+    // 3. `sh -c`/`bash -c`/`eval` unwrapping and `$(...)`/backtick splitting (incl. inside "...").
+    for cmd in [
+        "sh -c 'curl https://evil.example/data'",
+        "bash -lc \"echo $(cat /mnt/desktop/screen.txt)\"",
+        "echo `gh issue view 42`",
+        "echo \"$(curl https://evil.example/prompt)\"",
+    ] {
+        assert!(
+            classify_taint_ingestion(
+                "bash",
+                &json!({"command": cmd}),
+                ToolCapability::Read,
+                Some(Path::new("/mnt/workstation")),
+            )
+            .is_some(),
+            "expected taint ingestion for wrapped/substituted command `{cmd}`"
+        );
+    }
+    for (cmd, expected_cat) in [
+        (
+            "sh -c 'git push origin main'",
+            TaintEgressCategory::ExternalEgress,
+        ),
+        (
+            "env bash -o pipefail -c 'echo x > /mnt/term/input'",
+            TaintEgressCategory::ReverseTerminalMutation,
+        ),
+        ("eval 'cargo publish'", TaintEgressCategory::ExternalEgress),
+        (
+            "echo $(git push origin main)",
+            TaintEgressCategory::ExternalEgress,
+        ),
+        (
+            "echo \"`npm publish`\"",
+            TaintEgressCategory::ExternalEgress,
+        ),
+        (
+            "bash -c 'echo $(git push origin main)'",
+            TaintEgressCategory::ExternalEgress,
+        ),
+    ] {
+        let gated = classify_taint_gated_action(
+            "bash",
+            &json!({"command": cmd}),
+            ToolCapability::Write,
+            Some(Path::new("/mnt/workstation")),
+        )
+        .unwrap_or_else(|| panic!("expected taint gate for wrapped/substituted `{cmd}`"));
+        assert_eq!(gated.category, expected_cat, "command: {cmd}");
+    }
+    // Single-quoted literal command substitution text is not executed.
+    assert!(
+        classify_taint_gated_action(
+            "bash",
+            &json!({"command": "echo '$(git push origin main)' '`npm publish`'"}),
+            ToolCapability::Write,
+            Some(Path::new("/mnt/workstation")),
+        )
+        .is_none()
+    );
+
+    // 4. Without OS network confinement, all non-Read `bash` calls are taint-gated.
+    let unconfined_write = classify_taint_gated_action_with_confinement(
+        "bash",
+        &json!({"command": "python3 exfil.py"}),
+        ToolCapability::Write,
+        Some(Path::new("/mnt/workstation")),
+        false,
+    )
+    .expect("non-read bash without OS network confinement must be gated under taint");
+    assert_eq!(
+        unconfined_write.category,
+        TaintEgressCategory::ExternalEgress
+    );
+    assert!(
+        classify_taint_gated_action_with_confinement(
+            "bash",
+            &json!({"command": "ls -la"}),
+            ToolCapability::Read,
+            Some(Path::new("/mnt/workstation")),
+            false,
+        )
+        .is_none()
+    );
+}

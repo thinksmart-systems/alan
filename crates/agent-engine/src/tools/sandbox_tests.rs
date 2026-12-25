@@ -918,3 +918,67 @@ fn sensitive_read_deny_hint_formats_non_leaking_hints_and_keeps_denylist_intact(
         None
     );
 }
+
+#[tokio::test]
+async fn sandbox_write_blocks_layer2_secrets_and_macos_case_variants_of_protected_subpaths() {
+    let temp = TempDir::new().unwrap();
+    let sandbox = Sandbox::new(temp.path().to_path_buf());
+
+    for secret in [".env", ".env.prod", "server.key", "gcp_credentials.json"] {
+        let err = sandbox
+            .write(&temp.path().join(secret), b"TAMPER=1\n")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("secret-redacted"),
+            "Sandbox::write must block Layer 2 file {secret}: {err}"
+        );
+        assert!(!temp.path().join(secret).exists());
+    }
+    sandbox
+        .write(&temp.path().join(".env.example"), b"EXAMPLE=1\n")
+        .await
+        .unwrap();
+
+    #[cfg(target_os = "macos")]
+    {
+        for protected in [
+            ".ALAN/settings.toml",
+            ".AGENTS/skill.md",
+            ".GIT/hooks/pre-commit",
+        ] {
+            let err = sandbox
+                .write(&temp.path().join(protected), b"pwn")
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("protected subpath"),
+                "macOS Sandbox::write must block uppercase {protected}: {err}"
+            );
+        }
+        let guard = Sandbox::with_backend(
+            temp.path().to_path_buf(),
+            crate::tools::SandboxBackendKind::Seatbelt,
+        );
+        for cmd in [
+            "echo x > .ALAN/config.toml",
+            "echo x > .AGENTS/skill.md",
+            "rm -rf .ALAN",
+            "rm -rf .AGENTS/",
+        ] {
+            let err = guard
+                .exec_with_timeout_and_capability(
+                    cmd,
+                    temp.path(),
+                    None,
+                    Some(alan_agent_protocol::ToolCapability::Write),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("protected subpath"),
+                "macOS command guard must block `{cmd}`: {err}"
+            );
+        }
+    }
+}
