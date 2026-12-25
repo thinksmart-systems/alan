@@ -889,17 +889,17 @@ mod tests {
         fs.clunk(Fid::new(1)).await.unwrap();
 
         // Creating new Layer 2 files fails with SecretRedacted; Layer 1 returns NoAccess.
-        for secret_name in [
+        for blocked_file in [
             ".env.prod",
             "server.key",
             "cert.pem",
             "gcp_credentials.json",
         ] {
             assert_eq!(
-                fs.create(Fid::ROOT, Fid::new(2), secret_name, FileKind::File)
+                fs.create(Fid::ROOT, Fid::new(2), blocked_file, FileKind::File)
                     .await,
                 Err(ErrorCode::SecretRedacted),
-                "creating {secret_name} must fail with SecretRedacted"
+                "creating {blocked_file} must fail with SecretRedacted"
             );
         }
         assert_eq!(

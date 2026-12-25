@@ -607,7 +607,7 @@ exec '{setpriv}' --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-ne
         .env("MOCK_DROP_CAPS", "1")
         .env("MOCK_UID", "0")
         .args(["-c", &test_init, "alan-init", &inner_loop]);
-    let uid0_err = match FramedGuestChannel::spawn(uid0_cmd).await {
+    let boot_err = match FramedGuestChannel::spawn(uid0_cmd).await {
         Ok(mut ch) => {
             ch.kill_and_wait().await;
             panic!("boot must fail closed when guest remains uid 0");
@@ -615,10 +615,10 @@ exec '{setpriv}' --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-ne
         Err(err) => err,
     };
     assert!(
-        uid0_err
+        boot_err
             .to_string()
             .contains("workstation privilege drop failed: running as uid 0"),
-        "expected fail-closed uid 0 error, got {uid0_err:?}"
+        "expected fail-closed uid 0 privilege-drop rejection"
     );
 }
 

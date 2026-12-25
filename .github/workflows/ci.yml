@@ -302,7 +302,7 @@ jobs:
           cargo machete apps/alan-ios
           cargo clippy --manifest-path apps/alan-ios/Cargo.toml --locked --all-targets -- -D warnings
           cargo test --manifest-path apps/alan-ios/Cargo.toml --locked
-          xcrun --sdk iphoneos clang -fsyntax-only -fobjc-arc -Wall -Wextra -Werror -x objective-c apps/alan-ios/src/ios_qr_scanner.m
+          xcrun --sdk iphoneos clang -target arm64-apple-ios17.0 -fsyntax-only -fobjc-arc -Wall -Wextra -Werror -x objective-c apps/alan-ios/src/ios_qr_scanner.m
           bash apps/alan-ios/scripts/test-ota-tailscale.sh
 
   apns-wake-bridge:

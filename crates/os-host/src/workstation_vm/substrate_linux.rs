@@ -615,17 +615,19 @@ impl VmSubstrate for LibkrunKvmSubstrate {
 
     async fn stop(&self, handle: &VmInstanceHandle) -> Result<()> {
         #[cfg(target_os = "linux")]
-        if let Some(entry) = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&handle.vm_id)
         {
-            // Signal the process group lock-free first so any in-flight 600s `exec` unblocks
-            // immediately, then reap the child under the per-VM mutex.
-            kill_process_group_pid_sync(&entry.pid);
-            let mut session = entry.session.lock().await;
-            session.channel.kill_and_wait().await;
+            let entry = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&handle.vm_id);
+            if let Some(entry) = entry {
+                // Signal the process group lock-free first so any in-flight 600s `exec` unblocks
+                // immediately, then reap the child under the per-VM mutex.
+                kill_process_group_pid_sync(&entry.pid);
+                let mut session = entry.session.lock().await;
+                session.channel.kill_and_wait().await;
+            }
         }
         let _ = handle;
         Ok(())
@@ -649,15 +651,17 @@ impl VmSubstrate for LibkrunKvmSubstrate {
 
     async fn delete(&self, vm_id: &str) -> Result<()> {
         #[cfg(target_os = "linux")]
-        if let Some(entry) = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(vm_id)
         {
-            kill_process_group_pid_sync(&entry.pid);
-            let mut session = entry.session.lock().await;
-            session.channel.kill_and_wait().await;
+            let entry = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(vm_id);
+            if let Some(entry) = entry {
+                kill_process_group_pid_sync(&entry.pid);
+                let mut session = entry.session.lock().await;
+                session.channel.kill_and_wait().await;
+            }
         }
         let _ = vm_id;
         Ok(())

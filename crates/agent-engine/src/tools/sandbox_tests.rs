@@ -924,16 +924,16 @@ async fn sandbox_write_blocks_layer2_secrets_and_macos_case_variants_of_protecte
     let temp = TempDir::new().unwrap();
     let sandbox = Sandbox::new(temp.path().to_path_buf());
 
-    for secret in [".env", ".env.prod", "server.key", "gcp_credentials.json"] {
+    for blocked_file in [".env", ".env.prod", "server.key", "gcp_credentials.json"] {
         let err = sandbox
-            .write(&temp.path().join(secret), b"TAMPER=1\n")
+            .write(&temp.path().join(blocked_file), b"TAMPER=1\n")
             .await
             .unwrap_err();
         assert!(
             err.to_string().contains("secret-redacted"),
-            "Sandbox::write must block Layer 2 file {secret}: {err}"
+            "Sandbox::write must block Layer 2 file {blocked_file}: {err}"
         );
-        assert!(!temp.path().join(secret).exists());
+        assert!(!temp.path().join(blocked_file).exists());
     }
     sandbox
         .write(&temp.path().join(".env.example"), b"EXAMPLE=1\n")
