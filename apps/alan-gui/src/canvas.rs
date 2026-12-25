@@ -54,6 +54,7 @@ pub(crate) fn register_canvas_controls(store: Store) {
             "Composer Draft",
             move || untracked(|| store.draft.try_get()).unwrap_or_default(),
             move |next| {
+                store.mark_composer_typing();
                 store.draft.set(next.to_string());
                 Ok(())
             },
@@ -518,7 +519,6 @@ fn stage_conversation(store: Store) -> View {
                                     move || {
                                         column()
                                             .gap(px(0.))
-                                            .child(plan(store))
                                             .child(process_receipts(store))
                                             .child(transcript(store))
                                             .child(handoff_receipt(store))
@@ -878,33 +878,6 @@ fn notice_banner(store: Store) -> View {
     ))
 }
 
-fn plan(store: Store) -> View {
-    let steps = computed(move || {
-        store
-            .with_focused(|i| i.snap.plan.clone())
-            .unwrap_or_default()
-    });
-    view().child(when(
-        move || !steps.with(Vec::is_empty),
-        move || {
-            card()
-                .p(px(16.0))
-                .gap(px(6.0))
-                .child(section("Plan"))
-                .child(each(
-                    move || steps.get(),
-                    |s: &PlanStep| s.content.clone(),
-                    |step, _| {
-                        body(move || {
-                            let s = step.get();
-                            format!("{}  {}", plan_glyph(&s.status), s.content)
-                        })
-                    },
-                ))
-        },
-    ))
-}
-
 fn transcript(store: Store) -> View {
     let messages = computed(move || {
         store
@@ -978,6 +951,7 @@ pub(crate) use message::{message_row, usage_readout};
 mod composer;
 mod handoff;
 mod send;
+mod shelf;
 use composer::*;
 use handoff::*;
 pub(crate) use send::send_control;

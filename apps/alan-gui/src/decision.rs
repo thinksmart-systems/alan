@@ -195,6 +195,28 @@ pub(crate) fn render(store: Store, attention: Attention) -> View {
     tactile::reveal(decision_card, 0.0, 10.0, Some(0.98), tactile::CARD_MS, true)
 }
 
+/// Denies a pending confirmation using its exact wire choice and, when a
+/// non-empty steering note is provided, preserves or submits it as follow-up guidance.
+pub(crate) fn deny_with_steering(
+    store: Store,
+    attention: &Attention,
+    reject_choice: &str,
+    note: &str,
+) {
+    store.respond(attention, reject_choice);
+    let trimmed = note.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    store.draft.set(trimmed.to_string());
+    let matches_focused = store
+        .focused()
+        .is_some_and(|i| i.key() == attention.key && i.agent_path() == attention.agent);
+    if matches_focused {
+        store.submit(false);
+    }
+}
+
 pub(crate) fn answers(store: Store, attention: &Attention) -> View {
     let request = &attention.request;
     let mut choices = row().gap(px(12.0));
@@ -230,6 +252,10 @@ pub(crate) fn answers(store: Store, attention: &Attention) -> View {
                 },
             ));
     } else if request.kind == RequestKind::Confirmation {
+        let guard_hint = signal(false);
+        let deny_note_open = signal(false);
+        let deny_note = signal(String::new());
+        let reject_choice = request.choices().into_iter().find(|o| is_reject(o));
         choices = choices.justify_end().flex_wrap().gap(px(6.));
         if let Some(meta) = &request.browser {
             let key = attention.key.clone();
@@ -249,7 +275,8 @@ pub(crate) fn answers(store: Store, attention: &Attention) -> View {
             }));
         }
         for option in request.choices() {
-            let tone = if is_reject(&option) {
+            let reject = is_reject(&option);
+            let tone = if reject {
                 Tone::Danger
             } else if Some(&option) == request.default_option.as_ref()
                 || (request.default_option.is_none() && option == "approve")
@@ -263,9 +290,99 @@ pub(crate) fn answers(store: Store, attention: &Attention) -> View {
                 option_label(&option),
                 tone,
                 BtnSize::Xs,
-                move || store.respond(&attention, &option),
+                move || {
+                    if !reject && store.composer_typing_guarded() {
+                        guard_hint.set(true);
+                        crate::state::spawn_detached(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                            let _ = guard_hint.try_set(false);
+                        });
+                        return;
+                    }
+                    store.respond(&attention, &option);
+                },
             ));
         }
+        if let Some(reject_wire) = reject_choice {
+            choices = choices.child(button_sized(
+                move || {
+                    if deny_note_open.get() {
+                        "Hide note"
+                    } else {
+                        "Deny + note"
+                    }
+                },
+                Tone::Quiet,
+                BtnSize::Xs,
+                move || deny_note_open.update(|v| *v = !*v),
+            ));
+            let att_submit = attention.clone();
+            let wire_submit = reject_wire.clone();
+            let att_btn = attention.clone();
+            let wire_btn = reject_wire;
+            return column()
+                .gap(px(8.))
+                .child(choices)
+                .child(when(
+                    move || guard_hint.get(),
+                    || {
+                        small("Paused briefly while typing — click again to confirm.")
+                            .text_color(ink::muted)
+                    },
+                ))
+                .child(when(
+                    move || deny_note_open.get(),
+                    move || {
+                        let att_s = att_submit.clone();
+                        let wire_s = wire_submit.clone();
+                        let att_b = att_btn.clone();
+                        let wire_b = wire_btn.clone();
+                        row()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .h(px(28.))
+                                    .px(px(10.))
+                                    .justify_center()
+                                    .rounded(px(R_SM))
+                                    .border_1()
+                                    .border_color(ink::line_strong)
+                                    .bg(ink::card)
+                                    .child(
+                                        input()
+                                            .placeholder("Tell Alan what to do instead…")
+                                            .value(move || deny_note.get())
+                                            .on_change(move |v: &str| deny_note.set(v.to_string()))
+                                            .on_submit(move |v: &str| {
+                                                deny_note_open.set(false);
+                                                deny_with_steering(store, &att_s, &wire_s, v);
+                                                deny_note.set(String::new());
+                                            }),
+                                    ),
+                            )
+                            .child(button_sized(
+                                "Deny & guide",
+                                Tone::Danger,
+                                BtnSize::Xs,
+                                move || {
+                                    let note = deny_note.get_untracked();
+                                    deny_note_open.set(false);
+                                    deny_with_steering(store, &att_b, &wire_b, &note);
+                                    deny_note.set(String::new());
+                                },
+                            ))
+                    },
+                ));
+        }
+        return column().gap(px(6.)).child(choices).child(when(
+            move || guard_hint.get(),
+            || {
+                small("Paused briefly while typing — click again to confirm.")
+                    .text_color(ink::muted)
+            },
+        ));
     } else {
         for (wire, label) in request.quick_answers() {
             let attention = attention.clone();
@@ -365,5 +482,23 @@ mod tests {
         let (long_headline, _, preserved) = format_request_copy(&long_req);
         assert_eq!(long_headline, "Run a shell command");
         assert_eq!(preserved.as_deref(), Some(long_title));
+    }
+
+    #[test]
+    fn deny_with_steering_preserves_guidance_note_in_draft() {
+        let (mut harness, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        let req = PendingRequest::from_files("r4", "confirmation", "Run rm -rf", "{}");
+        let att = Attention {
+            key: "boot-1".into(),
+            agent: "/agent/root".into(),
+            instance_label: "alan".into(),
+            source: "/agent/root/yield/r4".into(),
+            request: req,
+        };
+        harness.with_agent(move |_| {
+            deny_with_steering(store, &att, "reject", "  Use git clean -n instead  ");
+            assert_eq!(store.draft.get_untracked(), "Use git clean -n instead");
+        });
     }
 }

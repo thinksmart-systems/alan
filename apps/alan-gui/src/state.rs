@@ -416,6 +416,7 @@ pub struct Store {
     awaiting_root: Stored<HashMap<Key, BoundPrompts>>,
     pub(crate) waking_projects: Signal<HashSet<PathBuf>>,
     scan_gen: Stored<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    last_composer_typing: Stored<Option<std::time::Instant>>,
 }
 
 impl Default for Store {
@@ -514,7 +515,29 @@ impl Store {
             awaiting_root: stored(HashMap::new()),
             waking_projects: signal(HashSet::new()),
             scan_gen: stored(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0))),
+            last_composer_typing: stored(None),
         }
+    }
+
+    pub(crate) const COMPOSER_TYPING_GUARD_MS: u128 = 1_000;
+
+    /// Records composer typing activity without writing any reactive signal.
+    pub(crate) fn mark_composer_typing(&self) {
+        self.last_composer_typing.with(|ts| {
+            *ts = Some(std::time::Instant::now());
+        });
+    }
+
+    /// True within 1,000ms of the most recent composer keystroke (typing guard for approvals).
+    pub(crate) fn composer_typing_guarded(&self) -> bool {
+        self.last_composer_typing.with(|ts| {
+            ts.is_some_and(|at| at.elapsed().as_millis() < Self::COMPOSER_TYPING_GUARD_MS)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_composer_typing_instant(&self, at: Option<std::time::Instant>) {
+        self.last_composer_typing.with(|ts| *ts = at);
     }
 
     /// Start the aP worker and pump its updates on the engine thread. Detached
@@ -919,6 +942,21 @@ mod async_scan_tests {
                 .candidates
                 .with_untracked(|c| c.iter().map(|x| x.status.boot_id.clone()).collect());
             assert_eq!(ids, vec!["fresh-boot"]);
+        });
+    }
+
+    #[test]
+    fn composer_typing_guard_expires_after_one_second() {
+        let (mut harness, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        harness.with_agent(move |_| {
+            assert!(!store.composer_typing_guarded());
+            store.mark_composer_typing();
+            assert!(store.composer_typing_guarded());
+            store.set_composer_typing_instant(
+                std::time::Instant::now().checked_sub(std::time::Duration::from_millis(1_100)),
+            );
+            assert!(!store.composer_typing_guarded());
         });
     }
 }

@@ -11,19 +11,9 @@ pub(super) fn focused_attention(store: Store) -> Vec<Attention> {
         .collect()
 }
 
-/// Decisions + composer, docked at the bottom of the reading column.
+/// Unified activity shelf + composer, docked at the bottom of the reading column.
 pub(super) fn dock(store: Store) -> View {
-    reading(
-        column()
-            .gap(px(8.0))
-            .pb(px(4.))
-            .child(each(
-                move || focused_attention(store),
-                Clone::clone,
-                move |a, _| crate::decision::render(store, a.get()),
-            ))
-            .child(composer(store)),
-    )
+    reading(column().gap(px(0.0)).pb(px(4.)).child(composer(store)))
 }
 
 pub fn decode_file_url(uri: &str) -> Option<PathBuf> {
@@ -862,8 +852,10 @@ pub(super) fn composer(store: Store) -> View {
         if let Some(p) = &draft_parts {
             p.bind_text_input(inp)
         } else {
-            inp.element_ref(&input_ref)
-                .on_change(move |v: &str| store.draft.set(v.to_string()))
+            inp.element_ref(&input_ref).on_change(move |v: &str| {
+                store.mark_composer_typing();
+                store.draft.set(v.to_string());
+            })
         }
     };
 
@@ -871,64 +863,30 @@ pub(super) fn composer(store: Store) -> View {
         .gap(px(4.))
         .child(slash_popover)
         .child(mention_popover)
-        .child(crate::submissions::status(store))
-        .child(crate::settings::memory::morning_brief_card(
-            store,
-            move || store.active_memory_domain(),
-        ))
-        .child(when(
-            move || store.parked_count() > 0,
-            move || {
-                row()
-                    .gap(px(8.))
-                    .child(
-                        view().flex_1().min_w(px(0.)).child(
-                            caption(move || {
-                                if let Some(text) = store.missed_steer_preview() {
-                                    format!("Steer not delivered · {text}")
-                                } else {
-                                    format!("Saved drafts · {}", store.parked_count())
-                                }
-                            })
-                            .truncate(),
-                        ),
-                    )
-                    .child(button_sized(
-                        move || {
-                            if store.missed_steer_preview().is_some() {
-                                "Restore draft"
-                            } else {
-                                "Next draft"
-                            }
-                        },
-                        Tone::Quiet,
-                        BtnSize::Xs,
-                        move || store.next_draft(),
-                    ))
-            },
-        ))
         .child(
-            composer_frame()
-                .element_ref(&frame)
-                .on_file_drop(move |ev: &FileDropEvent| {
-                    handle_dropped_files(store, &ev.uris);
-                })
-                .child(chips_row)
-                .child(composer_text().child(draft_input))
-                .child(
-                    composer_tools()
-                        .child(project_tool(
-                            || "Mount".to_string(),
-                            format!(
-                                "Mount a folder  {}",
-                                crate::platform_chrome::PlatformChrome::current()
-                                    .shift_mod_key("M")
-                            ),
-                            move || store.open_mount_picker(),
-                        ))
-                        .child(view().flex_1())
-                        .child(send::controls(store, move || running.get(), is_cmd, frame)),
-                ),
+            column().gap(px(0.)).child(shelf::render(store)).child(
+                composer_frame()
+                    .element_ref(&frame)
+                    .on_file_drop(move |ev: &FileDropEvent| {
+                        handle_dropped_files(store, &ev.uris);
+                    })
+                    .child(chips_row)
+                    .child(composer_text().child(draft_input))
+                    .child(
+                        composer_tools()
+                            .child(project_tool(
+                                || "Mount".to_string(),
+                                format!(
+                                    "Mount a folder  {}",
+                                    crate::platform_chrome::PlatformChrome::current()
+                                        .shift_mod_key("M")
+                                ),
+                                move || store.open_mount_picker(),
+                            ))
+                            .child(view().flex_1())
+                            .child(send::controls(store, move || running.get(), is_cmd, frame)),
+                    ),
+            ),
         )
         .child(
             row()
