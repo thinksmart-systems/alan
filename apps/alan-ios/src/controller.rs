@@ -371,14 +371,23 @@ impl AlanIosController {
 
         match final_attempt {
             Ok(attached) => {
+                let transport_path = attached.transport_path.clone();
                 self.session.peer_id = Some(attached.peer_id.clone());
                 self.session.lease_id = Some(attached.lease_id.clone());
                 self.session.entry_pid = Some(attached.entry_pid);
-                self.session.transport_state = TransportState::Connected {
-                    transport_path: attached.transport_path.clone(),
-                };
                 self.attachment = Some(attached);
-                self.refresh_once().await?;
+                if let Err(err) = self.refresh_once().await {
+                    if let Some(old) = self.attachment.take() {
+                        old.suspend();
+                    }
+                    let friendly = humanize_pairing_error(&err);
+                    self.session.transport_state = TransportState::Offline {
+                        reason: friendly.clone(),
+                    };
+                    self.last_status = Some(friendly);
+                    return Err(err);
+                }
+                self.session.transport_state = TransportState::Connected { transport_path };
                 self.last_status = None;
                 Ok(&self.snapshot)
             }

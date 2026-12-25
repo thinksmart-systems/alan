@@ -1256,3 +1256,379 @@ async fn bridge_disconnect_preempts_stalled_connect_immediately() {
         start.elapsed()
     );
 }
+
+#[tokio::test]
+async fn connect_or_reattach_rolls_back_to_offline_when_initial_refresh_fails() {
+    use crate::should_auto_dismiss_host_settings;
+
+    struct BrokenRefreshConnector {
+        suspend_count: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl RemoteNamespaceConnector for BrokenRefreshConnector {
+        async fn provision_wake_secret(&self, _: &str, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+        async fn pair(
+            &self,
+            _: [u8; 32],
+            _: &PairingToken,
+            _: MobilePairRequest,
+        ) -> Result<PairedHost> {
+            anyhow::bail!("unused")
+        }
+        async fn attach(
+            &self,
+            _: [u8; 32],
+            host: &PairedHost,
+            _: Option<&str>,
+        ) -> Result<RemoteAttachment> {
+            // Empty MemFs lacks `/agent`, so `refresh_once()` fails immediately after attach.
+            let empty_fs = Arc::new(MemFs::writable());
+            let shell = Shell::new(InProcessTransport::new(empty_fs as Arc<dyn FileServer>));
+            let suspends = Arc::clone(&self.suspend_count);
+            Ok(RemoteAttachment::new(
+                host.peer_id.clone(),
+                "lease-broken".to_string(),
+                100,
+                "direct-quic".to_string(),
+                shell,
+                Some(Box::new(move || {
+                    suspends.fetch_add(1, Ordering::SeqCst);
+                })),
+            ))
+        }
+    }
+
+    let host_node_id = iroh::SecretKey::generate().public().to_string();
+    let suspend_count = Arc::new(AtomicUsize::new(0));
+    let connector = Arc::new(BrokenRefreshConnector {
+        suspend_count: Arc::clone(&suspend_count),
+    });
+    let platform = Arc::new(HostStubPlatform::new([0x88; 32]));
+    let mut controller = AlanIosController::new(platform, connector, "Morris iPhone Air", None);
+    controller.set_paired_host(PairedHost {
+        peer_id: host_node_id,
+        host_label: "officelab".to_string(),
+        relay_url: None,
+        direct_addrs: Vec::new(),
+        wake_bridge_url: None,
+    });
+    controller.begin_pairing("Paired with officelab. Connecting…");
+
+    let err = controller.connect_or_reattach().await;
+    assert!(err.is_err(), "refresh failure must propagate as Err");
+    assert!(
+        !controller.is_connected(),
+        "failed initial refresh must never leave controller Connected"
+    );
+    assert_eq!(
+        suspend_count.load(Ordering::SeqCst),
+        1,
+        "broken attachment must be suspended and cleared on refresh rollback"
+    );
+    let ui = controller.ui_state();
+    assert!(
+        matches!(ui.transport_state, TransportState::Offline { .. }),
+        "transport_state must roll back to Offline, got {:?}",
+        ui.transport_state
+    );
+    assert!(
+        ui.status_banner
+            .as_deref()
+            .is_some_and(|b| !b.contains("Connecting…")),
+        "status_banner must not remain stuck on Connecting…, got {:?}",
+        ui.status_banner
+    );
+    assert!(!should_auto_dismiss_host_settings(true, &ui, true));
+}
+
+#[tokio::test]
+async fn failed_repair_while_connected_does_not_auto_dismiss_settings_and_reconnect_timeout_is_humanized()
+ {
+    use crate::controller::UiAction;
+    use crate::views::MobileUiState;
+    use crate::{should_auto_dismiss_host_settings, spawn_controller_bridge};
+
+    struct TimeoutAttachConnector;
+
+    #[async_trait]
+    impl RemoteNamespaceConnector for TimeoutAttachConnector {
+        async fn provision_wake_secret(&self, _: &str, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+        async fn pair(
+            &self,
+            _: [u8; 32],
+            _: &PairingToken,
+            _: MobilePairRequest,
+        ) -> Result<PairedHost> {
+            anyhow::bail!("unused")
+        }
+        async fn attach(
+            &self,
+            _: [u8; 32],
+            _: &PairedHost,
+            _: Option<&str>,
+        ) -> Result<RemoteAttachment> {
+            anyhow::bail!("connecting to host timed out after 30s")
+        }
+    }
+
+    // Item 8: `handle_action(UiAction::Refresh)` must preserve humanized timeout copy.
+    let host_node_id = iroh::SecretKey::generate().public().to_string();
+    let mut offline_ctrl = AlanIosController::new(
+        Arc::new(HostStubPlatform::new([0x89; 32])),
+        Arc::new(TimeoutAttachConnector),
+        "Morris iPhone Air",
+        None,
+    );
+    offline_ctrl.set_paired_host(PairedHost {
+        peer_id: host_node_id.clone(),
+        host_label: "officelab".to_string(),
+        relay_url: None,
+        direct_addrs: Vec::new(),
+        wake_bridge_url: None,
+    });
+    let after_refresh = offline_ctrl.handle_action(UiAction::Refresh).await;
+    assert!(matches!(
+        after_refresh.transport_state,
+        TransportState::Offline { .. }
+    ));
+    let banner = after_refresh.status_banner.as_deref().unwrap_or_default();
+    assert!(
+        banner.contains("Host did not respond in time")
+            && banner.contains("alan host serve --remote"),
+        "handle_action(Refresh) must not clobber humanized timeout copy with raw error: {banner}"
+    );
+
+    // Item 4: Genuine connect auto-dismisses Settings, but failed re-pair while connected MUST NOT.
+    let fixture = InMemoryRemoteFixture::new(&host_node_id).await;
+    let platform = Arc::new(HostStubPlatform::new([0x8A; 32]));
+    let controller = AlanIosController::new(platform, fixture, "Morris iPhone Air", None);
+    let (state_tx, mut state_rx) = tokio::sync::mpsc::unbounded_channel::<MobileUiState>();
+    let dispatch = spawn_controller_bridge(
+        controller,
+        Arc::new(move |s| {
+            let _ = state_tx.send(s);
+        }),
+    );
+    let _ = state_rx.recv().await.unwrap();
+
+    let good_token = format!("alan-pair-v1:{host_node_id}:0123456789abcdef0123456789abcdef:");
+    dispatch(UiAction::PairWithToken(good_token));
+
+    let mut was_connecting = false;
+    let mut auto_dismissed_on_success = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(s)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), state_rx.recv()).await
+        {
+            if should_auto_dismiss_host_settings(was_connecting, &s, true) {
+                auto_dismissed_on_success = true;
+            }
+            let connected = matches!(s.transport_state, TransportState::Connected { .. });
+            was_connecting = matches!(s.transport_state, TransportState::Connecting);
+            if connected && s.status_banner.is_none() {
+                break;
+            }
+        }
+    }
+    assert!(
+        auto_dismissed_on_success,
+        "genuine connect success must auto-dismiss HostSettings"
+    );
+
+    // Now scan an invalid token while already Connected and HostSettings is reopened.
+    let bad_token = format!("alan-pair-v1:{host_node_id}:not-a-valid-secret");
+    dispatch(UiAction::PairWithToken(bad_token));
+
+    let mut saw_restored_connected_with_error = false;
+    let mut falsely_dismissed = false;
+    let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline2 {
+        if let Ok(Some(s)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), state_rx.recv()).await
+        {
+            if should_auto_dismiss_host_settings(was_connecting, &s, true) {
+                falsely_dismissed = true;
+            }
+            let connected = matches!(s.transport_state, TransportState::Connected { .. });
+            was_connecting = matches!(s.transport_state, TransportState::Connecting);
+            if connected && s.status_banner.is_some() {
+                saw_restored_connected_with_error = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_restored_connected_with_error);
+    assert!(
+        !falsely_dismissed,
+        "failed re-pair while already Connected must NOT auto-dismiss HostSettings or hide error"
+    );
+}
+
+#[tokio::test]
+async fn bridge_recovers_from_qr_panic_ignores_stale_scan_after_disconnect_and_completes_ota_check()
+{
+    use crate::controller::UiAction;
+    use crate::ota_update::{OtaManifest, UpdateStatus};
+    use crate::spawn_controller_bridge;
+    use crate::views::MobileUiState;
+
+    struct ScriptedQrPlatform {
+        inner: HostStubPlatform,
+        attempt: AtomicUsize,
+        block_second_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        second_started_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+
+    impl crate::platform_ios::PlatformIos for ScriptedQrPlatform {
+        fn load_or_create_device_key(&self) -> Result<[u8; 32]> {
+            self.inner.load_or_create_device_key()
+        }
+        fn confirm_biometric(
+            &self,
+            prompt: &crate::platform_ios::BiometricPrompt,
+        ) -> Result<BiometricDecision> {
+            self.inner.confirm_biometric(prompt)
+        }
+        fn scan_pairing_qr(&self) -> Result<Option<String>> {
+            match self.attempt.fetch_add(1, Ordering::SeqCst) {
+                // Attempt 0: simulate native QR thread panic.
+                0 => panic!("simulated AVFoundation camera crash"),
+                // Attempt 1: block until DisconnectHost completes, then return a stale token.
+                1 => {
+                    if let Some(tx) = self.second_started_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.block_second_rx.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(std::time::Duration::from_secs(3));
+                    }
+                    self.inner.scan_pairing_qr()
+                }
+                // Attempt 2: normal post-disconnect scan succeeds.
+                _ => self.inner.scan_pairing_qr(),
+            }
+        }
+        fn register_apns_token(&self) -> Result<Option<String>> {
+            self.inner.register_apns_token()
+        }
+        fn capture_voice_transcript(&self) -> Result<Option<String>> {
+            self.inner.capture_voice_transcript()
+        }
+        fn open_url(&self, url: &str) -> Result<()> {
+            self.inner.open_url(url)
+        }
+    }
+
+    let host_node_id = iroh::SecretKey::generate().public().to_string();
+    let fixture = InMemoryRemoteFixture::new(&host_node_id).await;
+    let qr_token = format!("alan-pair-v1:{host_node_id}:0123456789abcdef0123456789abcdef:");
+    let stub = HostStubPlatform::new([0x91; 32]);
+    stub.set_qr_payload(Some(qr_token));
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let platform = Arc::new(ScriptedQrPlatform {
+        inner: stub,
+        attempt: AtomicUsize::new(0),
+        block_second_rx: Mutex::new(Some(release_rx)),
+        second_started_tx: Mutex::new(Some(started_tx)),
+    });
+
+    let controller = AlanIosController::new(platform, fixture, "Morris iPhone Air", None)
+        .with_ota_manifest_url("https://ota.example.test/alan-ios/manifest.plist")
+        .with_installed_version("0.2.0");
+    let (state_tx, mut state_rx) = tokio::sync::mpsc::unbounded_channel::<MobileUiState>();
+    let dispatch = spawn_controller_bridge(
+        controller,
+        Arc::new(move |s| {
+            let _ = state_tx.send(s);
+        }),
+    );
+    let _ = state_rx.recv().await.unwrap();
+
+    // 7(a): Panicking QR scan must emit an error banner and release `pairing_in_flight`.
+    dispatch(UiAction::PairViaQr);
+    let panic_state = tokio::time::timeout(std::time::Duration::from_secs(2), state_rx.recv())
+        .await
+        .expect("QR panic must emit failure state instead of jamming pairing_in_flight")
+        .unwrap();
+    assert!(
+        panic_state
+            .status_banner
+            .as_deref()
+            .unwrap_or_default()
+            .contains("QR scanner task failed"),
+        "expected JoinError banner, got {:?}",
+        panic_state.status_banner
+    );
+
+    // 7(b): Start attempt 1 (blocked in scanner), disconnect while scanning, then release scan.
+    dispatch(UiAction::PairViaQr);
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("second QR scan started");
+    dispatch(UiAction::DisconnectHost);
+    let disconnected = tokio::time::timeout(std::time::Duration::from_secs(2), state_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(disconnected.transport_state, TransportState::Disconnected);
+
+    // Release stale scan from before DisconnectHost — it MUST be ignored and NEVER re-pair.
+    let _ = release_tx.send(());
+    let unexpected =
+        tokio::time::timeout(std::time::Duration::from_millis(250), state_rx.recv()).await;
+    assert!(
+        unexpected.is_err(),
+        "stale QR scan completed after DisconnectHost must be ignored, got {unexpected:?}"
+    );
+
+    // 7(c): UpdateCheckCompleted queued concurrently with DisconnectHost must NOT be dropped.
+    let manifest = OtaManifest {
+        bundle_identifier: crate::APP_ID.to_string(),
+        bundle_version: "0.2.0".to_string(),
+        title: "Alan".to_string(),
+        ipa_url: "https://ota.example.test/alan-ios/alan-ios.ipa".to_string(),
+    };
+    dispatch(UiAction::DisconnectHost);
+    dispatch(UiAction::UpdateCheckCompleted(Ok(manifest)));
+    let mut saw_up_to_date = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(s)) =
+            tokio::time::timeout(std::time::Duration::from_millis(300), state_rx.recv()).await
+            && matches!(s.update_status, UpdateStatus::UpToDate { .. })
+        {
+            saw_up_to_date = true;
+            break;
+        }
+    }
+    assert!(
+        saw_up_to_date,
+        "UpdateCheckCompleted must not be dropped when DisconnectHost is pending"
+    );
+
+    // Fresh PairViaQr (attempt 2) still pairs and connects cleanly after panic + disconnect.
+    dispatch(UiAction::PairViaQr);
+    let mut paired = false;
+    let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline2 {
+        if let Ok(Some(s)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), state_rx.recv()).await
+            && matches!(s.transport_state, TransportState::Connected { .. })
+            && !s.snapshot.workstreams.is_empty()
+        {
+            paired = true;
+            break;
+        }
+    }
+    assert!(
+        paired,
+        "fresh PairViaQr must succeed after panic and stale-scan disconnect"
+    );
+}

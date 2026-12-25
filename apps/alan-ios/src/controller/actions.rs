@@ -36,7 +36,15 @@ impl AlanIosController {
         outcome: std::result::Result<OtaManifest, String>,
     ) -> Result<UpdateStatus> {
         match outcome {
-            Ok(manifest) => self.apply_ota_manifest(&manifest),
+            Ok(manifest) => match self.apply_ota_manifest(&manifest) {
+                Ok(status) => Ok(status),
+                Err(err) => {
+                    let message = format!("Update check failed: {err}");
+                    self.update_status = UpdateStatus::Error(message.clone());
+                    self.last_status = Some(message);
+                    Err(err)
+                }
+            },
             Err(err) => {
                 let message = format!("Update check failed: {err}");
                 self.update_status = UpdateStatus::Error(message.clone());
@@ -309,14 +317,18 @@ impl AlanIosController {
             UiAction::WakeNotification(raw_json) => {
                 self.handle_wake_notification(&raw_json).await.map(|_| ())
             }
-            UiAction::CheckForUpdate => self.check_for_update().await.map(|_| ()),
+            UiAction::CheckForUpdate => {
+                let _ = self.check_for_update().await;
+                Ok(())
+            }
             UiAction::UpdateCheckCompleted(outcome) => {
-                self.finish_update_check(outcome).map(|_| ())
+                let _ = self.finish_update_check(outcome);
+                Ok(())
             }
             UiAction::InstallUpdate => self.install_available_update().map(|_| ()),
         };
         if let Err(err) = result {
-            self.last_status = Some(err.to_string());
+            self.last_status = Some(super::humanize_pairing_error(&err));
         }
         self.ui_state()
     }

@@ -199,6 +199,54 @@ async fn run_pair_and_connect_with_progress(
     }
 }
 
+async fn handle_qr_scan_outcome(
+    controller: &mut AlanIosController,
+    outcome: std::result::Result<Option<String>, String>,
+    on_state: &Arc<dyn Fn(MobileUiState) + Send + Sync>,
+    disconnect_rx: &mut tokio::sync::watch::Receiver<u64>,
+    pending_disconnects: &std::sync::atomic::AtomicUsize,
+) {
+    match outcome {
+        Ok(Some(raw_token)) => {
+            run_pair_and_connect_with_progress(
+                controller,
+                &raw_token,
+                on_state,
+                disconnect_rx,
+                pending_disconnects,
+            )
+            .await;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            controller.finish_pairing_failure(&anyhow::anyhow!(err));
+            on_state(controller.ui_state());
+        }
+    }
+}
+
+/// Returns true only when transitioning out of `Connecting` into a clean `Connected`
+/// state (no error banner) while the Host Settings sheet is open, so failed re-pairing
+/// while already connected keeps Settings open and displays the error banner.
+pub(crate) fn should_auto_dismiss_host_settings(
+    was_connecting: bool,
+    next_state: &MobileUiState,
+    settings_open: bool,
+) -> bool {
+    was_connecting
+        && settings_open
+        && matches!(next_state.transport_state, TransportState::Connected { .. })
+        && next_state.status_banner.is_none()
+}
+
+enum BridgeMsg {
+    Action(UiAction),
+    QrScanDone {
+        scan_gen: u64,
+        outcome: std::result::Result<Option<String>, String>,
+    },
+}
+
 /// Spawn the background Tokio controller runtime wired to `AlanIosController`, returning
 /// an action dispatcher callback that drives every UI action and publishes each resulting
 /// [`MobileUiState`] through `on_state`.
@@ -206,7 +254,7 @@ pub fn spawn_controller_bridge(
     controller: AlanIosController,
     on_state: Arc<dyn Fn(MobileUiState) + Send + Sync>,
 ) -> ActionCallback {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiAction>();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<BridgeMsg>();
     let (disconnect_tx, mut disconnect_rx) = tokio::sync::watch::channel(0u64);
     let (user_action_tx, mut user_action_rx) = tokio::sync::watch::channel(0u64);
     let pending_disconnects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -227,18 +275,19 @@ pub fn spawn_controller_bridge(
             rt.block_on(async move {
                 let mut controller = controller;
                 let mut pairing_in_flight = false;
+                let mut scan_gen: u64 = 0;
                 let mut foreground_poll = tokio::time::interval(std::time::Duration::from_secs(3));
                 foreground_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 foreground_poll.tick().await;
                 loop {
                     tokio::select! {
                         biased;
-                        maybe_action = rx.recv() => {
-                            let Some(action) = maybe_action else {
+                        maybe_msg = rx.recv() => {
+                            let Some(msg) = maybe_msg else {
                                 break;
                             };
-                            match action {
-                                UiAction::CheckForUpdate => {
+                            match msg {
+                                BridgeMsg::Action(UiAction::CheckForUpdate) => {
                                     if let Some(url) = controller.begin_update_check() {
                                         on_state(controller.ui_state());
                                         let done_tx = loop_tx.clone();
@@ -254,63 +303,105 @@ pub fn spawn_controller_bridge(
                                                     "update check task failed: {join_err}"
                                                 )),
                                             };
-                                            let _ = done_tx
-                                                .send(UiAction::UpdateCheckCompleted(outcome));
+                                            let _ = done_tx.send(BridgeMsg::Action(
+                                                UiAction::UpdateCheckCompleted(outcome),
+                                            ));
                                         });
                                     } else {
                                         on_state(controller.ui_state());
                                     }
                                     continue;
                                 }
-                                UiAction::DisconnectHost => {
+                                BridgeMsg::Action(UiAction::UpdateCheckCompleted(outcome)) => {
+                                    let _ = controller.finish_update_check(outcome);
+                                    on_state(controller.ui_state());
+                                    continue;
+                                }
+                                BridgeMsg::Action(UiAction::DisconnectHost) => {
                                     pending_disconnects.fetch_sub(
                                         1,
                                         std::sync::atomic::Ordering::SeqCst,
                                     );
+                                    scan_gen = scan_gen.wrapping_add(1);
                                     pairing_in_flight = false;
                                     let next_state =
                                         controller.handle_action(UiAction::DisconnectHost).await;
                                     on_state(next_state);
                                     continue;
                                 }
-                                UiAction::PairViaQr => {
-                                    if pairing_in_flight {
+                                BridgeMsg::Action(UiAction::PairViaQr) => {
+                                    if pairing_in_flight
+                                        || pending_disconnects
+                                            .load(std::sync::atomic::Ordering::SeqCst)
+                                            > 0
+                                    {
                                         continue;
                                     }
                                     pairing_in_flight = true;
+                                    let this_gen = scan_gen;
                                     let platform = controller.platform();
                                     let done_tx = loop_tx.clone();
-                                    tokio::task::spawn_blocking(move || {
-                                        let outcome = platform
-                                            .scan_pairing_qr()
-                                            .map_err(|err| err.to_string());
-                                        let _ = done_tx.send(UiAction::QrScanCompleted(outcome));
+                                    tokio::spawn(async move {
+                                        let outcome = match tokio::task::spawn_blocking(move || {
+                                            platform
+                                                .scan_pairing_qr()
+                                                .map_err(|err| err.to_string())
+                                        })
+                                        .await
+                                        {
+                                            Ok(res) => res,
+                                            Err(join_err) => {
+                                                Err(format!("QR scanner task failed: {join_err}"))
+                                            }
+                                        };
+                                        let _ = done_tx.send(BridgeMsg::QrScanDone {
+                                            scan_gen: this_gen,
+                                            outcome,
+                                        });
                                     });
                                     continue;
                                 }
-                                UiAction::QrScanCompleted(outcome) => {
-                                    match outcome {
-                                        Ok(Some(raw_token)) => {
-                                            run_pair_and_connect_with_progress(
-                                                &mut controller,
-                                                &raw_token,
-                                                &on_state,
-                                                &mut disconnect_rx,
-                                                &pending_disconnects,
-                                            )
-                                            .await;
-                                        }
-                                        Ok(None) => {}
-                                        Err(err) => {
-                                            controller
-                                                .finish_pairing_failure(&anyhow::anyhow!(err));
-                                            on_state(controller.ui_state());
-                                        }
+                                BridgeMsg::QrScanDone {
+                                    scan_gen: done_gen,
+                                    outcome,
+                                } => {
+                                    if done_gen != scan_gen
+                                        || pending_disconnects
+                                            .load(std::sync::atomic::Ordering::SeqCst)
+                                            > 0
+                                    {
+                                        continue;
                                     }
+                                    handle_qr_scan_outcome(
+                                        &mut controller,
+                                        outcome,
+                                        &on_state,
+                                        &mut disconnect_rx,
+                                        &pending_disconnects,
+                                    )
+                                    .await;
                                     pairing_in_flight = false;
                                     continue;
                                 }
-                                UiAction::PairWithToken(raw_token) => {
+                                BridgeMsg::Action(UiAction::QrScanCompleted(outcome)) => {
+                                    if pending_disconnects
+                                        .load(std::sync::atomic::Ordering::SeqCst)
+                                        > 0
+                                    {
+                                        continue;
+                                    }
+                                    handle_qr_scan_outcome(
+                                        &mut controller,
+                                        outcome,
+                                        &on_state,
+                                        &mut disconnect_rx,
+                                        &pending_disconnects,
+                                    )
+                                    .await;
+                                    pairing_in_flight = false;
+                                    continue;
+                                }
+                                BridgeMsg::Action(UiAction::PairWithToken(raw_token)) => {
                                     if pairing_in_flight {
                                         continue;
                                     }
@@ -324,7 +415,7 @@ pub fn spawn_controller_bridge(
                                     .await;
                                     continue;
                                 }
-                                UiAction::Refresh
+                                BridgeMsg::Action(UiAction::Refresh)
                                     if !controller.is_connected()
                                         && controller.paired_host().is_some() =>
                                 {
@@ -355,7 +446,7 @@ pub fn spawn_controller_bridge(
                                     on_state(next_state);
                                     continue;
                                 }
-                                other => {
+                                BridgeMsg::Action(other) => {
                                     if pending_disconnects
                                         .load(std::sync::atomic::Ordering::SeqCst)
                                         > 0
@@ -414,7 +505,7 @@ pub fn spawn_controller_bridge(
             disconnect_tx.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
         }
         user_action_tx.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
-        let _ = tx.send(action);
+        let _ = tx.send(BridgeMsg::Action(action));
     })
 }
 
@@ -470,14 +561,14 @@ pub fn AlanIosApp() -> impl IntoElement {
     drop(spawn(async move {
         let mut was_connecting = false;
         while let Some(next_state) = state_rx.recv().await {
-            let is_connected =
-                matches!(next_state.transport_state, TransportState::Connected { .. });
             let is_connecting = matches!(next_state.transport_state, TransportState::Connecting);
+            let should_dismiss = should_auto_dismiss_host_settings(
+                was_connecting,
+                &next_state,
+                active_sheet.get_untracked() == ActiveSheet::HostSettings,
+            );
             let _ = ui_state.try_set(next_state);
-            if was_connecting
-                && is_connected
-                && active_sheet.get_untracked() == ActiveSheet::HostSettings
-            {
+            if should_dismiss {
                 haptic(Haptic::Notification(HapticNotification::Success));
                 let _ = active_sheet.try_set(ActiveSheet::None);
             }
