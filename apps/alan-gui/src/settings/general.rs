@@ -1,6 +1,6 @@
 //! General preferences: appearance, defaults for new projects, and the command line.
 
-use std::path::PathBuf;
+use std::path::Path;
 
 use nsh_core::prelude::*;
 use nsh_ui_sdk::{AgentChoice, SelectParts, use_part};
@@ -8,6 +8,8 @@ use nsh_ui_sdk::{AgentChoice, SelectParts, use_part};
 use crate::agent_bridge::ids;
 use crate::components::*;
 use crate::host_runner::{LaunchMode, Posture, resolve_alan_bin};
+use crate::integrations::CliLinkStatus;
+use crate::platform_chrome::PlatformChrome;
 use crate::state::Store;
 use crate::update::{
     ALAN_GITHUB_URL, ALAN_RELEASES_URL, ALAN_WEBSITE_URL, ReleaseChannel, UpdatePolicy,
@@ -16,31 +18,77 @@ use crate::update::{
 
 use super::{page_header, page_shell, section_head, setting_row, status_pill};
 
+fn cli_path_row_summary(
+    chrome: PlatformChrome,
+    resolved_cli: Option<&Path>,
+    link_status: Option<&CliLinkStatus>,
+) -> (&'static str, bool, String) {
+    if !chrome.supports_app_bundle_relaunch {
+        return match resolved_cli {
+            Some(p) => ("Ready", true, p.display().to_string()),
+            None => ("Missing", false, chrome.cli_install_hint.to_string()),
+        };
+    }
+    match link_status {
+        Some(CliLinkStatus::Linked { link_path, .. }) => {
+            ("Linked", true, link_path.display().to_string())
+        }
+        Some(CliLinkStatus::Drifted {
+            link_path,
+            actual_target: Some(actual),
+            ..
+        }) => (
+            "Drifted",
+            false,
+            format!(
+                "{} -> {} (relink in Settings → Integrations)",
+                link_path.display(),
+                actual.display()
+            ),
+        ),
+        Some(CliLinkStatus::Drifted {
+            link_path,
+            actual_target: None,
+            ..
+        }) => (
+            "Drifted",
+            false,
+            format!(
+                "{} is a standalone file (relink in Settings → Integrations)",
+                link_path.display()
+            ),
+        ),
+        Some(CliLinkStatus::Missing { link_path, .. }) => (
+            "Not linked",
+            false,
+            format!(
+                "{} — link in Settings → Integrations or run scripts/install-app.sh",
+                link_path.display()
+            ),
+        ),
+        Some(CliLinkStatus::BundleUnavailable { link_path, .. }) => (
+            "Unavailable",
+            false,
+            format!("{} — {}", link_path.display(), chrome.cli_install_hint),
+        ),
+        None => ("Not linked", false, "HOME is not set".into()),
+    }
+}
+
 pub fn render(store: Store) -> View {
     let launch_parts = use_part::<SelectParts>(ids::SETTINGS_LAUNCH_MODE);
     let posture_parts = use_part::<SelectParts>(ids::SETTINGS_POSTURE);
-    let chrome = crate::platform_chrome::PlatformChrome::current();
+    let chrome = PlatformChrome::current();
     let resolved_cli = resolve_alan_bin();
     let resolved_ok = resolved_cli.is_some();
     let resolved_text = resolved_cli
+        .as_deref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| chrome.cli_install_hint.into());
 
-    let local_bin = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|h| h.join(".local/bin/alan"));
-    let symlink_ok = local_bin
-        .as_ref()
-        .is_some_and(|p| std::fs::symlink_metadata(p).is_ok());
-    let symlink_text = local_bin
-        .map(|p| {
-            if symlink_ok {
-                p.display().to_string()
-            } else {
-                format!("{} — run scripts/install-app.sh to link", p.display())
-            }
-        })
-        .unwrap_or_else(|| "HOME is not set".into());
+    let cli_link_status = crate::integrations::inspect_cli_link();
+    let (symlink_badge, symlink_ok, symlink_text) =
+        cli_path_row_summary(chrome, resolved_cli.as_deref(), cli_link_status.as_ref());
 
     let appearance_group = super::look::appearance(store);
 
@@ -169,10 +217,15 @@ pub fn render(store: Store) -> View {
         .child(hairline())
         .child(setting_row(
             "Reopen workspaces",
-            "Restore managed non-ephemeral tiles and drafts to their latest checkpoint on launch without replaying interrupted work.",
+            "Off by default while canonical-host rollout resume is unavailable. When enabled, saved workspaces reopen as Start Fresh recovery cards on launch.",
             crate::session_restore::reopen_toggle_row(store, false),
         ));
 
+    let cli_title = if chrome.supports_app_bundle_relaunch {
+        "Bundled alan CLI"
+    } else {
+        "alan CLI"
+    };
     let cli_group = column()
         .gap(px(0.0))
         .child(section_head("Command line", None))
@@ -185,7 +238,7 @@ pub fn render(store: Store) -> View {
                         .flex_1()
                         .min_w(px(0.0))
                         .gap(px(3.0))
-                        .child(body("Bundled alan CLI").font_weight(FontWeight::MEDIUM))
+                        .child(body(cli_title).font_weight(FontWeight::MEDIUM))
                         .child(path(resolved_text)),
                 )
                 .child(status_pill(
@@ -206,10 +259,7 @@ pub fn render(store: Store) -> View {
                         .child(body("alan on your PATH").font_weight(FontWeight::MEDIUM))
                         .child(path(symlink_text)),
                 )
-                .child(status_pill(
-                    if symlink_ok { "Linked" } else { "Not linked" },
-                    symlink_ok,
-                )),
+                .child(status_pill(symlink_badge, symlink_ok)),
         );
 
     let updates_group = {
@@ -323,4 +373,66 @@ pub fn render(store: Store) -> View {
             .child(updates_group)
             .child(cli_group),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn cli_path_row_summary_uses_inspect_cli_link_on_macos_and_platform_chrome_copy_on_linux() {
+        let mac = PlatformChrome::macos();
+        let linux = PlatformChrome::linux();
+        let link = PathBuf::from("/Users/test/.local/bin/alan");
+        let bundle = PathBuf::from("/Applications/Alan.app/Contents/Resources/bin/alan");
+
+        let (badge, ok, text) = cli_path_row_summary(
+            mac,
+            Some(&bundle),
+            Some(&CliLinkStatus::Linked {
+                link_path: link.clone(),
+                target_path: bundle.clone(),
+            }),
+        );
+        assert_eq!((badge, ok), ("Linked", true));
+        assert_eq!(text, link.display().to_string());
+
+        let (badge, ok, text) = cli_path_row_summary(
+            mac,
+            Some(&bundle),
+            Some(&CliLinkStatus::Drifted {
+                link_path: link.clone(),
+                actual_target: Some(PathBuf::from("/opt/other/alan")),
+                expected_target: bundle.clone(),
+            }),
+        );
+        assert_eq!((badge, ok), ("Drifted", false));
+        assert!(text.contains("Settings → Integrations"));
+
+        let (badge, ok, text) = cli_path_row_summary(
+            mac,
+            Some(&bundle),
+            Some(&CliLinkStatus::Drifted {
+                link_path: link,
+                actual_target: None,
+                expected_target: bundle.clone(),
+            }),
+        );
+        assert_eq!((badge, ok), ("Drifted", false));
+        assert!(text.contains("standalone file"));
+
+        // Linux never leaks macOS `scripts/install-app.sh` or `Alan.app` copy.
+        let (badge, ok, text) = cli_path_row_summary(linux, None, None);
+        assert_eq!((badge, ok), ("Missing", false));
+        assert_eq!(text, linux.cli_install_hint);
+        assert!(!text.contains("scripts/install-app.sh"));
+        assert!(!text.contains("Alan.app"));
+
+        let linux_bin = PathBuf::from("/usr/local/bin/alan");
+        let (badge, ok, text) = cli_path_row_summary(linux, Some(&linux_bin), None);
+        assert_eq!((badge, ok), ("Ready", true));
+        assert_eq!(text, "/usr/local/bin/alan");
+    }
 }

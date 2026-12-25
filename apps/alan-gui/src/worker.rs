@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use tokio::sync::{Notify, mpsc};
 
+use crate::browser::ap_client;
 use crate::client::{Session, Snapshot, attach};
 use crate::discovery::Candidate;
 use crate::model::{MountChip, Utf8Carry, parse_submission_intent};
@@ -297,6 +298,7 @@ fn reject_write(intent: Intent, updates: &mpsc::UnboundedSender<Update>) {
             message,
             ok: false,
         },
+        Intent::Browser(cmd) => Update::Browser(ap_client::reject_intent(cmd, message)),
         _ => return,
     };
     let _ = updates.send(update);
@@ -589,9 +591,7 @@ async fn refresh_loop(
                         let page=crate::desktop::read_page(session,&path).await;
                         let _=updates.send(Update::Namespace{key:key.into(),seq,page});
                     }
-                    Intent::Browser(cmd) => {
-                        crate::browser::ap_client::handle_intent(session, cmd, dirty, updates).await;
-                    }
+                    Intent::Browser(cmd) => ap_client::handle_intent(session, cmd, dirty, updates).await,
                     Intent::RevokeHostGrant { key: req_key, grant_id } => {
                         let res = if req_key == session.boot_id { session.revoke_host_mount(&grant_id).await } else { Err(anyhow::anyhow!("Host changed before revocation")) };
                         let (ok, message) = match res {

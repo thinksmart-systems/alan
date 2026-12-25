@@ -187,11 +187,18 @@ pub(super) fn list_running_apps() -> Vec<PlatformAppSummary> {
 }
 
 /// Read general pasteboard text and frontmost application label (caller guarantees no secure input).
-pub(super) fn read_selection_snapshot() -> Option<SelectionPayload> {
+/// Checks `NSPasteboard::changeCount()` first so unchanged 1s ticks skip pasteboard IPC entirely.
+pub(super) fn read_selection_snapshot(
+    last_change_count: &mut Option<isize>,
+) -> Option<SelectionPayload> {
     if is_secure_input_active() {
         return None;
     }
     let pasteboard = NSPasteboard::generalPasteboard();
+    let current_count = pasteboard.changeCount();
+    if !super::should_read_pasteboard(last_change_count, current_count) {
+        return None;
+    }
     // SAFETY: `NSPasteboardTypeString` is a static AppKit pasteboard type constant.
     let clipboard_text = unsafe { pasteboard.stringForType(NSPasteboardTypeString) }
         .map(|s| s.to_string())

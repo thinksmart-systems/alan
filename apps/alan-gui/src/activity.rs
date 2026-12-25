@@ -237,8 +237,6 @@ impl Store {
     }
 
     pub fn request_quit(&self) {
-        self.clear_browser_on_quit();
-        self.cancel_workstation_operation();
         if self.quitting.get_untracked() {
             return;
         }

@@ -142,6 +142,9 @@ pub fn classify_prohibited_app(
                 | "org.alacritty"
                 | "dev.warp.warp-stable"
                 | "co.zeit.hyper"
+                | "hyper"
+                | "org.tabby"
+                | "com.raphaelamorim.rio"
                 | "terminal"
                 | "iterm"
                 | "iterm2"
@@ -155,31 +158,88 @@ pub fn classify_prohibited_app(
             return Some("Blocked: terminal & shell apps are never exported over /mnt/term");
         }
         if s.contains("keychain")
-            || s == "com.apple.keychainaccess"
-            || s == "com.apple.securityagent"
-            || s == "com.apple.localauthenticationuiagent"
+            || matches!(
+                s,
+                "com.apple.keychainaccess"
+                    | "com.apple.securityagent"
+                    | "com.apple.localauthenticationuiagent"
+                    | "com.apple.coreauthentication"
+                    | "com.apple.coreservicesuiagent"
+                    | "com.apple.authkit"
+                    | "keychain-access"
+                    | "keychain_access"
+                    | "keychainaccess"
+                    | "keychain access"
+                    | "securityagent"
+            )
+            || s.starts_with("com.apple.keychain")
+            || s.starts_with("com.apple.securityagent")
             || s.contains("securityagent")
         {
             return Some("Blocked: Keychain & OS security dialogs are never exported");
         }
         if s.contains("1password")
+            || s.contains("agilebits")
             || s.contains("bitwarden")
             || s.contains("keepass")
             || s.contains("dashlane")
             || s.contains("lastpass")
             || s.contains("enpass")
+            || s.contains("protonpass")
+            || s.contains("me.proton.pass")
+            || s.contains("nordpass")
+            || s.contains("roboform")
+            || s.contains("keepersecurity")
+            || s.contains("secrets.app")
             || s == "com.apple.passwords"
             || s == "passwords"
         {
             return Some("Blocked: password managers & credentials are never exported");
         }
-        if s == "com.apple.systempreferences"
-            || s == "com.apple.preferences"
-            || s == "system settings"
-            || s == "system preferences"
+        if matches!(
+            s,
+            "com.apple.systempreferences"
+                | "com.apple.preferences"
+                | "system-settings"
+                | "system_settings"
+                | "systemsettings"
+                | "system settings"
+                | "system preferences"
+                | "systempreferences"
+        ) || s.starts_with("com.apple.systempreferences.")
         {
             return Some("Blocked: macOS System Settings is never exported over /mnt/term");
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::classify_prohibited_app;
+
+    #[test]
+    fn prohibited_apps_align_with_backend_desktopfs_policy() {
+        for blocked in [
+            "com.apple.coreauthentication",
+            "com.apple.coreservicesuiagent",
+            "com.apple.authkit",
+            "protonpass",
+            "me.proton.pass",
+            "nordpass",
+            "org.tabby",
+            "com.raphaelamorim.rio",
+            "hyper",
+            "roboform",
+            "keepersecurity",
+            "system-settings",
+            "com.apple.systempreferences.security",
+        ] {
+            assert!(
+                classify_prohibited_app(blocked, Some(blocked), blocked).is_some(),
+                "expected `{blocked}` to be prohibited to match backend desktopfs policy"
+            );
+        }
+        assert!(classify_prohibited_app("com.apple.TextEdit", None, "TextEdit").is_none());
+    }
 }

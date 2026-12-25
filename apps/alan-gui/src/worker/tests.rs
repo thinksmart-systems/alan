@@ -558,3 +558,87 @@ fn reference_targets_require_a_real_mount_at_a_component_boundary() {
     assert!(!covers_path(ns, "/mnt/work/catalog"));
     assert!(!covers_path(ns, "/lib/boot/unit"));
 }
+
+#[test]
+fn reject_write_unblocks_browser_refresh_frame_and_takeover_ops() {
+    use crate::browser::{
+        BrowserActPayload, BrowserActionKind, BrowserIntent, BrowserOp, BrowserUpdate,
+    };
+
+    let (updates, mut rx) = mpsc::unbounded_channel();
+
+    reject_write(
+        Intent::Browser(BrowserIntent {
+            key: "boot-lost".into(),
+            request_id: 11,
+            op: BrowserOp::RefreshFrame {
+                tab_id: "tab-1".into(),
+            },
+        }),
+        &updates,
+    );
+    match rx.try_recv() {
+        Ok(Update::Browser(BrowserUpdate::Frame {
+            key,
+            request_id,
+            frame,
+        })) => {
+            assert_eq!(key, "boot-lost");
+            assert_eq!(request_id, 11);
+            assert_eq!(frame.tab_id, "tab-1");
+            assert!(
+                frame
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("withheld"))
+            );
+        }
+        other => panic!("expected rejected BrowserUpdate::Frame, got {other:?}"),
+    }
+
+    reject_write(
+        Intent::Browser(BrowserIntent {
+            key: "boot-lost".into(),
+            request_id: 12,
+            op: BrowserOp::Ctl {
+                command: "release tab-1".into(),
+            },
+        }),
+        &updates,
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Update::Browser(BrowserUpdate::OpResult {
+            key,
+            request_id: 12,
+            ok: false,
+            ..
+        })) if key == "boot-lost"
+    ));
+
+    reject_write(
+        Intent::Browser(BrowserIntent {
+            key: "boot-lost".into(),
+            request_id: 13,
+            op: BrowserOp::Act {
+                tab_id: "tab-1".into(),
+                payload: BrowserActPayload {
+                    action: BrowserActionKind::Reload,
+                    ref_id: None,
+                    key: None,
+                    delta_y: None,
+                },
+            },
+        }),
+        &updates,
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Update::Browser(BrowserUpdate::OpResult {
+            key,
+            request_id: 13,
+            ok: false,
+            ..
+        })) if key == "boot-lost"
+    ));
+}

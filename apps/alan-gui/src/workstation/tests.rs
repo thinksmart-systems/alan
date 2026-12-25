@@ -130,7 +130,12 @@ impl WorkstationCliRunner for MockCliRunner {
                 Ok(serde_json::to_string(&*st)?)
             }
             "snapshot" => {
-                let id = args.get(2).cloned().unwrap_or_else(|| "snap".into());
+                let id = args
+                    .iter()
+                    .position(|a| a == "--")
+                    .and_then(|i| args.get(i + 1))
+                    .cloned()
+                    .unwrap_or_else(|| "snap".into());
                 let rec = sample_snapshot(&id);
                 st.snapshots.retain(|s| s.id != id);
                 st.snapshots.push(rec.clone());
@@ -138,7 +143,12 @@ impl WorkstationCliRunner for MockCliRunner {
                 Ok(serde_json::to_string(&rec)?)
             }
             "rollback" => {
-                let id = args.get(2).cloned().unwrap_or_default();
+                let id = args
+                    .iter()
+                    .position(|a| a == "--")
+                    .and_then(|i| args.get(i + 1))
+                    .cloned()
+                    .unwrap_or_default();
                 if !st.snapshots.iter().any(|s| s.id == id) {
                     bail!("snapshot `{id}` not found");
                 }
@@ -230,8 +240,7 @@ fn cli_request_args_and_json_parsing_match_alan_workstation_contract() {
             "4",
             "--memory-mib",
             "4096",
-            "--host-root",
-            "/Users/alice/code",
+            "--host-root=/Users/alice/code",
             "--network",
             "--json"
         ]
@@ -246,12 +255,28 @@ fn cli_request_args_and_json_parsing_match_alan_workstation_contract() {
         vec![
             "workstation",
             "snapshot",
-            "clean-v1",
             "--name",
             "dev",
-            "--note",
-            "pre-upgrade",
-            "--json"
+            "--note=pre-upgrade",
+            "--json",
+            "--",
+            "clean-v1",
+        ]
+    );
+    assert_eq!(
+        WorkstationCliRequest::Rollback {
+            name: "dev".into(),
+            snapshot_id: "clean-v1".into(),
+        }
+        .build_args(),
+        vec![
+            "workstation",
+            "rollback",
+            "--name",
+            "dev",
+            "--json",
+            "--",
+            "clean-v1",
         ]
     );
     assert_eq!(
@@ -647,4 +672,97 @@ fn refresh_and_concurrent_mutations_never_kill_in_flight_vm_operation() {
         assert!(store.workstation.with_untracked(|w| w.is_vm_running()));
     });
     assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn validate_identifier_and_cli_args_block_dash_flag_injection_and_pid_kill_guard() {
+    // Leading `-` rejected in workstation & snapshot identifiers.
+    assert!(validate_identifier("workstation name", "-evil").is_err());
+    assert!(validate_identifier("snapshot ID", "--json").is_err());
+    assert!(validate_identifier("snapshot ID", "-").is_err());
+    assert!(validate_identifier("snapshot ID", "ok-1_a").is_ok());
+
+    // Arbitrary paths/notes use `--flag=value` and positionals follow `--`.
+    let boot_args = WorkstationCliRequest::Boot {
+        name: "dev".into(),
+        disk_size_gib: 20,
+        cpus: 2,
+        memory_mib: 2048,
+        host_root: Some(PathBuf::from("-weird-dir")),
+        network: false,
+    }
+    .build_args();
+    assert!(boot_args.iter().any(|a| a == "--host-root=-weird-dir"));
+
+    let snap_args = WorkstationCliRequest::Snapshot {
+        name: "dev".into(),
+        snapshot_id: "clean-v1".into(),
+        note: Some("--purge-snapshots".into()),
+    }
+    .build_args();
+    assert_eq!(
+        snap_args,
+        vec![
+            "workstation",
+            "snapshot",
+            "--name",
+            "dev",
+            "--note=--purge-snapshots",
+            "--json",
+            "--",
+            "clean-v1",
+        ]
+    );
+
+    // PID guard rejects 0 and values > i32::MAX before libc::kill.
+    assert_eq!(super::cli::validated_kill_pid(0), None);
+    assert_eq!(super::cli::validated_kill_pid(u32::MAX), None);
+    assert_eq!(super::cli::validated_kill_pid(i32::MAX as u32 + 1), None);
+    assert_eq!(super::cli::validated_kill_pid(4242), Some(4242));
+}
+
+#[test]
+fn local_vm_cold_start_bootstrap_refreshes_vm_status_without_attaching_canonical() {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let _guard = rt.enter();
+    let runner = Arc::new(MockCliRunner::new(sample_status(true, true, vec![])));
+    let calls = Arc::clone(&runner.calls);
+    let runner_for_mount = Arc::clone(&runner);
+
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(move || {
+        let store = Store::new();
+        store.set_workstation_cli_runner(runner_for_mount);
+        (view(), store)
+    });
+
+    harness.with_agent(move |_| {
+        store.workstation.update(|w| {
+            w.placement = WorkstationPlacement::LocalVm;
+        });
+        assert!(store.workstation.with_untracked(|w| w.status.is_none()));
+        store.start_placement_bootstrap();
+    });
+
+    for _ in 0..80 {
+        harness.flush_tasks();
+        if harness.with_agent(move |_| store.workstation.with_untracked(|w| w.status.is_some())) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    harness.with_agent(move |_| {
+        assert!(store.workstation.with_untracked(|w| w.is_vm_running()));
+        assert!(
+            store.instances.with_untracked(|list| list.is_empty()),
+            "LocalVm cold start must not attach a Local Host-Native canonical host"
+        );
+    });
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|argv| argv.get(1).map(String::as_str) == Some("status"))
+    );
 }

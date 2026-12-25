@@ -541,7 +541,7 @@ impl WorkstationState {
     }
 }
 
-/// Validate a workstation name or snapshot identifier (`[a-zA-Z0-9_-]`, 1..=64 chars).
+/// Validate a workstation name or snapshot identifier (`[a-zA-Z0-9][a-zA-Z0-9_-]*`, 1..=64 chars).
 pub fn validate_identifier(kind: &str, raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -549,6 +549,9 @@ pub fn validate_identifier(kind: &str, raw: &str) -> Result<String, String> {
     }
     if trimmed.len() > 64 {
         return Err(format!("{kind} must be 64 characters or fewer"));
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!("{kind} `{trimmed}` cannot start with `-`"));
     }
     if !trimmed
         .bytes()

@@ -225,13 +225,25 @@ pub struct RemoteState {
     pub join_token_draft: String,
     pub join_as_companion: bool,
     pub attachments: Vec<RemoteAttachmentEntry>,
-    pub busy: bool,
+    pub in_flight: usize,
     pub reachability_toggling: bool,
     pub(crate) status_epoch: u64,
     pub last_error: Option<String>,
 }
 
 impl RemoteState {
+    pub fn is_busy(&self) -> bool {
+        self.in_flight > 0 || self.reachability_toggling
+    }
+
+    pub fn begin_op(&mut self) {
+        self.in_flight = self.in_flight.saturating_add(1);
+    }
+
+    pub fn finish_op(&mut self) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+    }
+
     pub fn effective_node_id(&self) -> Option<&str> {
         self.status
             .node_id
@@ -266,15 +278,17 @@ impl RemoteState {
             return false;
         }
         self.reachability_toggling = true;
-        self.busy = true;
+        self.begin_op();
         self.status_epoch = self.status_epoch.wrapping_add(1);
         self.last_error = None;
         true
     }
 
     pub fn finish_reachability_toggle(&mut self) {
-        self.reachability_toggling = false;
-        self.busy = false;
+        if self.reachability_toggling {
+            self.reachability_toggling = false;
+            self.finish_op();
+        }
     }
 
     pub fn apply_refresh_if_current(
@@ -533,47 +547,41 @@ impl Store {
             .with(|r| r.attachment_for_boot(boot_id).cloned())
     }
 
+    fn report_remote_error(&self, msg: String) {
+        self.remote.update(|r| r.last_error = Some(msg.clone()));
+        self.toast.set(Some((msg, false)));
+    }
+
     pub fn refresh_remote(&self) {
         let store = *self;
         let epoch = store.remote.with_untracked(|r| r.status_epoch);
-        store.remote.update(|r| r.busy = true);
+        store.remote.update(RemoteState::begin_op);
         spawn_detached(async move {
             let res = blocking(|| {
                 let status = fetch_remote_status_sync()?;
                 let peers = fetch_remote_peers_sync()?;
                 Ok::<_, anyhow::Error>((status, peers))
             })
-            .await;
-            store.remote.update(|r| {
-                if !r.reachability_toggling {
-                    r.busy = false;
-                }
-            });
+            .await
+            .map_err(|err| format!("{err}"))
+            .and_then(|inner| inner.map_err(|err| format!("{err:#}")));
+            if untracked(|| store.remote.try_get()).is_none() {
+                return;
+            }
+            store.remote.update(RemoteState::finish_op);
             match res {
-                Ok(Ok((status, peers))) => {
+                Ok((status, peers)) => {
                     store.remote.update(|r| {
                         let _ = r.apply_refresh_if_current(epoch, status, peers);
                     });
                 }
-                Ok(Err(err)) => {
-                    if store
+                Err(msg) => {
+                    if !store
                         .remote
                         .with_untracked(|r| r.reachability_toggling || r.status_epoch != epoch)
                     {
-                        return;
+                        store.remote.update(|r| r.last_error = Some(msg));
                     }
-                    let msg = format!("{err:#}");
-                    store.remote.update(|r| r.last_error = Some(msg));
-                }
-                Err(err) => {
-                    if store
-                        .remote
-                        .with_untracked(|r| r.reachability_toggling || r.status_epoch != epoch)
-                    {
-                        return;
-                    }
-                    let msg = format!("{err}");
-                    store.remote.update(|r| r.last_error = Some(msg));
                 }
             }
         });
@@ -581,6 +589,17 @@ impl Store {
 
     pub fn toggle_remote_reachability(&self, enabled: bool) {
         if self.quitting.get_untracked() {
+            return;
+        }
+        if enabled
+            && self.workstation.with_untracked(|w| {
+                w.placement == crate::workstation::WorkstationPlacement::LocalVm
+            })
+        {
+            self.report_remote_error(
+                "Remote Reachability cannot spawn a Local Host-Native host while Local VM Workstation placement is active. Switch placement to Local Host-Native in Settings → Workstation to enable host reachability."
+                    .into(),
+            );
             return;
         }
         let mut started = false;
@@ -625,17 +644,21 @@ impl Store {
                     Ok((owned_host, status, peers))
                 },
             )
-            .await;
-            if store.quitting.get_untracked() {
-                if let Ok(Ok((Some(host), _, _))) = res {
+            .await
+            .map_err(|err| format!("{err}"))
+            .and_then(|inner| inner.map_err(|err| format!("{err:#}")));
+            if store.quitting.try_get().unwrap_or(true) {
+                if let Ok((Some(host), _, _)) = res {
                     store.drain_resources(Vec::new(), Some(host));
                 }
-                store.remote.update(RemoteState::finish_reachability_toggle);
+                if untracked(|| store.remote.try_get()).is_some() {
+                    store.remote.update(RemoteState::finish_reachability_toggle);
+                }
                 return;
             }
             store.remote.update(RemoteState::finish_reachability_toggle);
             match res {
-                Ok(Ok((owned_host, status, peers))) => {
+                Ok((owned_host, status, peers)) => {
                     if let Some(host) = owned_host {
                         store.attach_canonical_owned(host, false);
                     }
@@ -652,16 +675,7 @@ impl Store {
                         true,
                     )));
                 }
-                Ok(Err(err)) => {
-                    let msg = format!("{err:#}");
-                    store.remote.update(|r| r.last_error = Some(msg.clone()));
-                    store.toast.set(Some((msg, false)));
-                }
-                Err(err) => {
-                    let msg = format!("{err}");
-                    store.remote.update(|r| r.last_error = Some(msg.clone()));
-                    store.toast.set(Some((msg, false)));
-                }
+                Err(msg) => store.report_remote_error(msg),
             }
         });
     }
@@ -669,30 +683,27 @@ impl Store {
     pub fn generate_remote_pairing_token(&self) {
         let store = *self;
         store.remote.update(|r| {
-            r.busy = true;
+            r.begin_op();
             r.last_error = None;
         });
         spawn_detached(async move {
-            let res = blocking(issue_pairing_token_sync).await;
-            store.remote.update(|r| r.busy = false);
+            let res = blocking(issue_pairing_token_sync)
+                .await
+                .map_err(|err| format!("{err}"))
+                .and_then(|inner| inner.map_err(|err| format!("{err:#}")));
+            if untracked(|| store.remote.try_get()).is_none() {
+                return;
+            }
+            store.remote.update(RemoteState::finish_op);
             match res {
-                Ok(Ok(token)) => {
+                Ok(token) => {
                     store.remote.update(|r| r.apply_pairing_token(token));
                     store.toast.set(Some((
                         "Generated single-use pairing QR & token".into(),
                         true,
                     )));
                 }
-                Ok(Err(err)) => {
-                    let msg = format!("{err:#}");
-                    store.remote.update(|r| r.last_error = Some(msg.clone()));
-                    store.toast.set(Some((msg, false)));
-                }
-                Err(err) => {
-                    let msg = format!("{err}");
-                    store.remote.update(|r| r.last_error = Some(msg.clone()));
-                    store.toast.set(Some((msg, false)));
-                }
+                Err(msg) => store.report_remote_error(msg),
             }
         });
     }
@@ -712,32 +723,27 @@ impl Store {
         }
         let store = *self;
         store.remote.update(|r| {
-            r.busy = true;
+            r.begin_op();
             r.last_error = None;
         });
         let as_companion = self.remote.with_untracked(|r| r.join_as_companion);
         spawn_detached(async move {
-            let res = blocking(move || join_remote_peer_sync(&trimmed, None, as_companion)).await;
-            store.remote.update(|r| r.busy = false);
+            let res = blocking(move || join_remote_peer_sync(&trimmed, None, as_companion))
+                .await
+                .map_err(|err| format!("{err}"))
+                .and_then(|inner| inner.map_err(|err| format!("{err:#}")));
+            if untracked(|| store.remote.try_get()).is_none() {
+                return;
+            }
+            store.remote.update(RemoteState::finish_op);
             match res {
-                Ok(Ok(peer)) => {
+                Ok(peer) => {
                     let name = peer.device_label;
-                    store.remote.update(|r| {
-                        r.join_token_draft.clear();
-                    });
+                    store.remote.update(|r| r.join_token_draft.clear());
                     store.refresh_remote();
                     store.toast.set(Some((format!("Paired with {name}"), true)));
                 }
-                Ok(Err(err)) => {
-                    let msg = format!("{err:#}");
-                    store.remote.update(|r| r.last_error = Some(msg.clone()));
-                    store.toast.set(Some((msg, false)));
-                }
-                Err(err) => {
-                    let msg = format!("{err}");
-                    store.remote.update(|r| r.last_error = Some(msg.clone()));
-                    store.toast.set(Some((msg, false)));
-                }
+                Err(msg) => store.report_remote_error(msg),
             }
         });
     }
@@ -745,15 +751,21 @@ impl Store {
     pub fn revoke_remote_peer(&self, peer_id: String, label: String) {
         let store = *self;
         store.remote.update(|r| {
-            r.busy = true;
+            r.begin_op();
             r.last_error = None;
         });
         spawn_detached(async move {
             let pid = peer_id.clone();
-            let res = blocking(move || revoke_remote_peer_sync(&pid)).await;
-            store.remote.update(|r| r.busy = false);
+            let res = blocking(move || revoke_remote_peer_sync(&pid))
+                .await
+                .map_err(|err| format!("{err}"))
+                .and_then(|inner| inner.map_err(|err| format!("{err:#}")));
+            if untracked(|| store.remote.try_get()).is_none() {
+                return;
+            }
+            store.remote.update(RemoteState::finish_op);
             match res {
-                Ok(Ok(report)) => {
+                Ok(report) => {
                     let mut outcome = (None, String::new(), true);
                     store.remote.update(|r| {
                         outcome = r.apply_peer_revoked_report(&peer_id, &label, &report);
@@ -767,16 +779,7 @@ impl Store {
                         store.refresh_remote();
                     }
                 }
-                Ok(Err(err)) => {
-                    let msg = format!("{err:#}");
-                    store.remote.update(|r| r.last_error = Some(msg.clone()));
-                    store.toast.set(Some((msg, false)));
-                }
-                Err(err) => {
-                    let msg = format!("{err}");
-                    store.remote.update(|r| r.last_error = Some(msg.clone()));
-                    store.toast.set(Some((msg, false)));
-                }
+                Err(msg) => store.report_remote_error(msg),
             }
         });
     }
@@ -973,8 +976,20 @@ impl Store {
         if proxies.is_empty() {
             return;
         }
+        let store = *self;
+        self.stopping.update(|count| *count += 1);
         spawn_detached(async move {
             let _ = blocking(move || shutdown_proxies(proxies)).await;
+            if untracked(|| store.stopping.try_get()).is_none() {
+                return;
+            }
+            store
+                .stopping
+                .update(|count| *count = count.saturating_sub(1));
+            if store.quitting.get_untracked() {
+                store.try_finalize_quit_snapshot();
+            }
+            store.finish_shutdown();
         });
     }
 }

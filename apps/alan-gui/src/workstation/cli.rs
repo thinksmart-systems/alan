@@ -60,12 +60,16 @@ impl WorkstationCancelToken {
     }
 }
 
+/// Convert a child `u32` PID into a positive `i32` valid for `libc::kill` (rejects `0` and
+/// values overflowing `i32::MAX` so we never signal our own process group or all processes).
+pub(crate) fn validated_kill_pid(pid: u32) -> Option<i32> {
+    i32::try_from(pid).ok().filter(|&raw| raw > 0)
+}
+
 #[cfg(unix)]
 fn terminate_pid(pid: u32) {
-    if let Ok(raw) = i32::try_from(pid)
-        && raw > 0
-    {
-        // SAFETY: sending SIGTERM to our own directly spawned child PID is safe on Unix.
+    if let Some(raw) = validated_kill_pid(pid) {
+        // SAFETY: `raw > 0` guarantees we signal only our directly spawned child PID.
         let _ = unsafe { libc::kill(raw, libc::SIGTERM) };
     }
 }
@@ -150,8 +154,7 @@ impl WorkstationCliRequest {
                     memory_mib.to_string(),
                 ]);
                 if let Some(root) = host_root {
-                    args.push("--host-root".into());
-                    args.push(root.display().to_string());
+                    args.push(format!("--host-root={}", root.display()));
                 }
                 if *network {
                     args.push("--network".into());
@@ -171,25 +174,22 @@ impl WorkstationCliRequest {
                 snapshot_id,
                 note,
             } => {
-                args.extend([
-                    "snapshot".into(),
-                    snapshot_id.clone(),
-                    "--name".into(),
-                    name.clone(),
-                ]);
+                args.extend(["snapshot".into(), "--name".into(), name.clone()]);
                 if let Some(note) = note.as_deref().filter(|n| !n.trim().is_empty()) {
-                    args.push("--note".into());
-                    args.push(note.trim().to_string());
+                    args.push(format!("--note={}", note.trim()));
                 }
                 args.push("--json".into());
+                args.push("--".into());
+                args.push(snapshot_id.clone());
             }
             Self::Rollback { name, snapshot_id } => {
                 args.extend([
                     "rollback".into(),
-                    snapshot_id.clone(),
                     "--name".into(),
                     name.clone(),
                     "--json".into(),
+                    "--".into(),
+                    snapshot_id.clone(),
                 ]);
             }
             Self::Reset {

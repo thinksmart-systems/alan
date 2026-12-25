@@ -356,6 +356,8 @@ impl Store {
         if self.quitting.get_untracked() {
             return;
         }
+        self.clear_browser_on_quit();
+        self.cancel_workstation_operation();
         self.capture_quit_snapshot();
         self.quitting.set(true);
         self.confirm_quit.set(false);
@@ -679,7 +681,9 @@ pub(crate) fn reopen_toggle_row(store: Store, compact: bool) -> View {
             .cursor_pointer()
             .on_press(toggle)
             .child(check_box)
-            .child(body("Reopen workspaces on next launch"))
+            .child(body(
+                "Reopen workspaces as Start Fresh recovery cards on next launch",
+            ))
     } else {
         button_sized(
             move || {

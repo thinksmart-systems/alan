@@ -234,18 +234,33 @@ pub fn list_running_apps() -> Vec<PlatformAppSummary> {
     }
 }
 
+/// Decide whether `NSPasteboard` text must be fetched given the cached and current `changeCount`.
+/// Returns `true` and updates `last_change_count` only when the pasteboard actually changed.
+pub fn should_read_pasteboard(last_change_count: &mut Option<isize>, current: isize) -> bool {
+    if *last_change_count == Some(current) {
+        return false;
+    }
+    *last_change_count = Some(current);
+    true
+}
+
 /// Read the current clipboard / frontmost-app selection for Tier 1 `/mnt/term/selection`.
-/// Always returns `None` while OS secure input is active.
-pub fn read_selection_snapshot(secure_input_active: bool) -> Option<SelectionPayload> {
+/// Always returns `None` while OS secure input is active or when the pasteboard `changeCount`
+/// has not advanced since the last read.
+pub fn read_selection_snapshot(
+    secure_input_active: bool,
+    last_change_count: &mut Option<isize>,
+) -> Option<SelectionPayload> {
     if secure_input_active || cfg!(test) {
         return None;
     }
     #[cfg(target_os = "macos")]
     {
-        macos::read_selection_snapshot()
+        macos::read_selection_snapshot(last_change_count)
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = last_change_count;
         None
     }
 }
@@ -389,5 +404,22 @@ impl PresenceOverlayController {
 impl Drop for PresenceOverlayController {
     fn drop(&mut self) {
         self.hide_and_close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_read_pasteboard;
+
+    #[test]
+    fn pasteboard_change_count_skips_unchanged_ticks_and_reads_on_change_or_reset() {
+        let mut last = None;
+        assert!(should_read_pasteboard(&mut last, 10));
+        assert_eq!(last, Some(10));
+        assert!(!should_read_pasteboard(&mut last, 10));
+        assert!(should_read_pasteboard(&mut last, 11));
+        assert_eq!(last, Some(11));
+        last = None;
+        assert!(should_read_pasteboard(&mut last, 11));
     }
 }

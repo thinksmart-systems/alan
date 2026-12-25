@@ -602,3 +602,95 @@ fn non_offline_attach_errors_and_concurrent_reachability_toggles_behave_truthful
         "toggle is re-enabled cleanly once prior toggle finishes"
     );
 }
+
+#[test]
+fn in_flight_counter_keeps_remote_busy_across_overlapping_ops() {
+    let mut state = RemoteState::default();
+    assert!(!state.is_busy());
+
+    state.begin_op(); // e.g. refresh_remote
+    state.begin_op(); // e.g. generate_remote_pairing_token
+    assert!(state.is_busy());
+    assert_eq!(state.in_flight, 2);
+
+    // First op finishing must NOT clear busy while second op is still running.
+    state.finish_op();
+    assert!(state.is_busy());
+    assert_eq!(state.in_flight, 1);
+
+    // Overlapping reachability toggle increments in_flight too.
+    assert!(state.begin_reachability_toggle());
+    assert_eq!(state.in_flight, 2);
+    state.finish_op();
+    assert!(state.is_busy());
+    assert!(state.reachability_toggling);
+
+    state.finish_reachability_toggle();
+    assert!(!state.is_busy());
+    assert_eq!(state.in_flight, 0);
+}
+
+#[test]
+fn remote_cli_arg_builders_block_dash_flag_injection_and_drop_reaps_proxy() {
+    assert_eq!(
+        proxy::build_proxy_args("-weird-peer", Some("-lease-id")),
+        vec!["remote", "proxy", "--lease=-lease-id", "--", "-weird-peer"]
+    );
+    assert_eq!(
+        proxy::build_join_peer_args("-token-val", Some("--evil-flag"), true),
+        vec![
+            "remote",
+            "pair",
+            "--join=-token-val",
+            "--json",
+            "--companion",
+            "--label=--evil-flag",
+        ]
+    );
+    assert_eq!(
+        proxy::build_revoke_peer_args("-peer-id"),
+        vec!["remote", "revoke", "--json", "--", "-peer-id"]
+    );
+
+    #[cfg(unix)]
+    {
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exec sleep 60"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn proxy fixture");
+        let pid = child.id();
+        let ready = parse_proxy_ready_line(
+            r#"{"type":"remote_ready","peer_id":"peer-drop","device_label":"Drop Mac","lease_id":"lease-d","entry_pid":1,"transport_path":"direct","boot_id":"b00d0000-0000-4000-8000-000000000010","pid":9002,"runtime_dir":"/tmp/alanr-drop","socket":"/tmp/alanr-drop/namespace.ap.sock"}"#,
+        )
+        .expect("ready");
+        let proxy = RemoteProxy::from_test_child(ready, child);
+        drop(proxy);
+        let raw = i32::try_from(pid).expect("pid fits i32");
+        // SAFETY: signal 0 checks whether the dropped child process was killed & reaped.
+        let rc = unsafe { libc::kill(raw, 0) };
+        assert_ne!(rc, 0, "RemoteProxy::drop must kill and reap child");
+    }
+}
+
+#[test]
+fn toggle_remote_reachability_refuses_host_native_spawn_under_local_vm_placement() {
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        store.workstation.update(|w| {
+            w.placement = crate::workstation::WorkstationPlacement::LocalVm;
+        });
+        store.toggle_remote_reachability(true);
+        assert!(
+            !store
+                .remote
+                .with_untracked(|r| r.is_busy() || r.reachability_toggling),
+            "LocalVm placement must fail closed before spawning Host-Native"
+        );
+        assert!(store.remote.with_untracked(|r| {
+            r.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Local VM Workstation"))
+        }));
+    });
+}
