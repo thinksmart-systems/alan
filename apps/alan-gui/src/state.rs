@@ -401,10 +401,13 @@ pub struct Store {
     pub memory_query: Signal<String>,
     pub remote: Signal<crate::remote::RemoteState>,
     pub companion: Signal<crate::companion::CompanionState>,
+    pub workstation: Signal<crate::workstation::WorkstationState>,
+    pub browser: Signal<crate::browser::BrowserViewportState>,
     bridge: Stored<Option<Bridge>>,
     pub(crate) canonical_host: Stored<Option<ManagedHost>>,
     pub(crate) remote_proxies: Stored<HashMap<Key, crate::remote::RemoteProxy>>,
     pub(crate) companion_runtime: Stored<crate::companion::CompanionRuntimeHandles>,
+    pub(crate) workstation_runtime: Stored<crate::workstation::WorkstationRuntimeHandles>,
     pub(crate) scoped_workstreams: Stored<Vec<(Key, String, PathBuf, String)>>,
     pub(crate) ephemeral_scoped_agents: Stored<Vec<(Key, String)>>,
     pub(crate) reified_mounts: Stored<HashMap<Key, ReifiedMount>>,
@@ -497,10 +500,13 @@ impl Store {
             memory_query: signal(String::new()),
             remote: signal(crate::remote::RemoteState::default()),
             companion: signal(crate::companion::CompanionState::default()),
+            workstation: signal(crate::workstation::WorkstationState::default()),
+            browser: signal(crate::browser::BrowserViewportState::default()),
             bridge: stored(None),
             canonical_host: stored(None),
             remote_proxies: stored(HashMap::new()),
             companion_runtime: stored(crate::companion::CompanionRuntimeHandles::default()),
+            workstation_runtime: stored(crate::workstation::WorkstationRuntimeHandles::default()),
             scoped_workstreams: stored(Vec::new()),
             ephemeral_scoped_agents: stored(Vec::new()),
             reified_mounts: stored(HashMap::new()),
@@ -563,6 +569,12 @@ impl Store {
         let (companion_idle_timeout_secs, companion_allowlisted_apps) = self
             .companion
             .with_untracked(|c| (Some(c.idle_timeout_secs), c.allowlisted_app_ids()));
+        let (workstation_placement, workstation_name) = self.workstation.with_untracked(|w| {
+            (
+                Some(w.placement.to_wire().to_string()),
+                Some(w.workstation_name.clone()),
+            )
+        });
         crate::prefs::save(&crate::prefs::GuiPrefs {
             last_project_key: selected,
             look: untracked(|| self.desktop.look()),
@@ -574,6 +586,8 @@ impl Store {
             update_policy: Some(update_policy),
             companion_idle_timeout_secs,
             companion_allowlisted_apps,
+            workstation_placement,
+            workstation_name,
         });
     }
 

@@ -397,6 +397,7 @@ impl Store {
             SettingsTab::Memory => self.refresh_memory("all".into(), String::new()),
             SettingsTab::Remote => self.refresh_remote(),
             SettingsTab::Companion => self.refresh_companion_environment(),
+            SettingsTab::Workstation => self.refresh_workstation_status(),
             SettingsTab::General | SettingsTab::Integrations => {}
         }
     }
@@ -671,6 +672,7 @@ impl Store {
             Update::Snapshot { key, epoch, snap } => {
                 let prev_wm = self.live_watermarks.with(|m| m.get(&key).copied());
                 let mut cleared = None;
+                let browser_snap = snap.browser.clone();
                 self.edit(&key, |i| {
                     if let Some(wm) = prev_wm {
                         i.output_watermark = i.output_watermark.max(wm);
@@ -682,6 +684,13 @@ impl Store {
                 if let Some(wm) = cleared {
                     self.clear_live_for(&key, Some(wm));
                 }
+                if browser_snap.is_some()
+                    && let Some(inst) = self
+                        .instances
+                        .with_untracked(|list| list.iter().find(|i| i.key() == key).cloned())
+                {
+                    self.sync_browser_snapshot(&key, &inst.snap);
+                }
             }
             Update::Output {
                 key,
@@ -691,6 +700,7 @@ impl Store {
                 text,
             } => self.apply_output_chunk(key, &agent, epoch, end_offset, text),
             Update::Lost { key, reason } => {
+                self.clear_browser_on_disconnect(&key);
                 self.on_companion_target_lost(&key);
                 self.remote.update(|r| {
                     r.apply_boot_lost(&key, reason.clone());
@@ -698,7 +708,12 @@ impl Store {
                 self.edit(&key, |i| i.link = Link::Lost(reason));
                 self.release_start_prompts(&key, None);
             }
-            Update::Detached(_) => {}
+            Update::Detached(key) => {
+                self.clear_browser_on_disconnect(&key);
+            }
+            Update::Browser(update) => {
+                self.apply_browser_update(update);
+            }
             Update::CreationFailed { request, message } => {
                 self.desktop.failed_creations.update(|list| {
                     if !list.contains(&request) {

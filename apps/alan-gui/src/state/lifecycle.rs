@@ -69,6 +69,40 @@ impl Store {
         if self.quitting.get_untracked() {
             return;
         }
+        // Fail closed when Local VM Workstation placement is selected: never silently fall back
+        // to Local Host-Native (`inspect_canonical` / `spawn_canonical`).
+        let vm_endpoint: Option<PathBuf> = match self.workstation.with_untracked(|w| {
+            if w.placement != crate::workstation::WorkstationPlacement::LocalVm {
+                return Ok(None);
+            }
+            if w.is_fail_closed_blocked() {
+                return Err(w.unavailable_remediation());
+            }
+            match w.status.as_ref() {
+                Some(st)
+                    if st.backend_available
+                        && st.state == crate::workstation::WorkstationLifecycleState::Running
+                        && st.endpoint_dir.is_some() =>
+                {
+                    Ok(st.endpoint_dir.clone())
+                }
+                _ => Err(format!(
+                    "Local VM Workstation `{}` is not running. Boot it in Settings → Workstation (or explicitly switch placement to Local Host-Native); Alan will not silently downgrade to Host-Native.",
+                    w.workstation_name
+                )),
+            }
+        }) {
+            Ok(ep) => ep,
+            Err(msg) => {
+                if let Some((id, _)) = draft {
+                    self.finish_blank(id, None, None);
+                }
+                self.workstation
+                    .update(|w| w.last_error = Some(msg.clone()));
+                self.toast.set(Some((msg, false)));
+                return;
+            }
+        };
         let mut started_new = false;
         self.waking_projects.update(|set| {
             started_new = mark_waking(set, &project_dir);
@@ -109,24 +143,32 @@ impl Store {
                         }
                         resolved_chips.push(chip);
                     }
-                    // Always reinspect the live canonical endpoint so an exited or
-                    // restarted host never reuses a stale cached Candidate/boot_id.
-                    let (owned_host, candidate) =
-                        if let Ok(cand) = crate::discovery::inspect_canonical() {
-                            (None, cand)
-                        } else {
-                            match ManagedHost::spawn_canonical(posture) {
-                                Ok(host) => {
-                                    let cand = host.candidate.clone();
-                                    (Some(host), cand)
-                                }
-                                Err(err) => {
-                                    let cand =
-                                        crate::discovery::inspect_canonical().map_err(|_| err)?;
-                                    (None, cand)
-                                }
+                    // Always reinspect the live endpoint so an exited or restarted host never
+                    // reuses a stale cached Candidate/boot_id. When Local VM placement is active,
+                    // target ONLY the VM endpoint and fail closed without falling back to Host-Native.
+                    let (owned_host, candidate) = if let Some(ep) = vm_endpoint {
+                        let cand = crate::discovery::inspect_live(&ep).map_err(|err| {
+                            anyhow::anyhow!(
+                                "Local VM Workstation endpoint {} is not attachable ({err:?}); refusing to fall back to Local Host-Native",
+                                ep.display()
+                            )
+                        })?;
+                        (None, cand)
+                    } else if let Ok(cand) = crate::discovery::inspect_canonical() {
+                        (None, cand)
+                    } else {
+                        match ManagedHost::spawn_canonical(posture) {
+                            Ok(host) => {
+                                let cand = host.candidate.clone();
+                                (Some(host), cand)
                             }
-                        };
+                            Err(err) => {
+                                let cand =
+                                    crate::discovery::inspect_canonical().map_err(|_| err)?;
+                                (None, cand)
+                            }
+                        }
+                    };
                     let opened = match crate::client::open_session_sync(
                         &candidate,
                         &dir,

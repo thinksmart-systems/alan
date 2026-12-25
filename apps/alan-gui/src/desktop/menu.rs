@@ -139,6 +139,9 @@ pub(crate) fn menu(store: Store, name: &'static str) -> View {
                 s.open_update_popover();
                 s.start_update_check(false);
             }))
+            .child(item("Workstation…", String::new(), |s| {
+                s.open_settings_tab(crate::state::SettingsTab::Workstation);
+            }))
             .child(item("Companion…", String::new(), |s| {
                 s.open_settings_tab(crate::state::SettingsTab::Companion);
             }))
@@ -839,6 +842,8 @@ pub(crate) fn bar(store: Store) -> View {
         .child(agents_monitor_capsule(store))
         .child(selection(store))
         .child(view().flex_1().h_full().window_drag(true))
+        .child(crate::browser::viewport::render_top_bar_pills(store))
+        .child(crate::settings::workstation::render_top_bar_pill(store))
         .child(crate::settings::companion::render_top_bar_pill(store))
         .child(update_pill(store))
         .child(

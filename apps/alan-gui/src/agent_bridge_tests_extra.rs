@@ -150,6 +150,7 @@ fn confirmed_guarded_controls_reject_missing_explicit_targets() {
             default_option: None,
             has_questions: false,
             question: None,
+            browser: None,
         });
         store.instances.set(vec![inst]);
         store.focus.set(Some("boot-g1".to_string()));

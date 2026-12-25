@@ -90,6 +90,13 @@ pub mod ids {
     pub const SETTINGS_COMPANION_TAKEOVER: &str = "alan.settings.companion_takeover";
     pub const SETTINGS_COMPANION_CUSTOM_APP: &str = "alan.settings.companion_custom_app";
     pub const SETTINGS_COMPANION_ALLOWLIST: &str = "alan.settings.companion_allowlist";
+    pub const SETTINGS_WORKSTATION_STATUS: &str = "alan.settings.workstation_status";
+    pub const SETTINGS_WORKSTATION_PLACEMENT: &str = "alan.settings.workstation_placement";
+    pub const SETTINGS_WORKSTATION_SNAPSHOT_ID: &str = "alan.settings.workstation_snapshot_id";
+    pub const SETTINGS_WORKSTATION_ACTIONS: &str = "alan.settings.workstation_actions";
+    pub const BROWSER_STATUS: &str = "alan.browser.status";
+    pub const BROWSER_VIEWPORT_OPEN: &str = "alan.browser.viewport_open";
+    pub const BROWSER_ACTIONS: &str = "alan.browser.actions";
     pub const PALETTE_OPEN: &str = "alan.palette.open";
     pub const PALETTE_QUERY: &str = "alan.palette.query";
     pub const OPEN_PROMPT_DIALOG: &str = "alan.open_prompt.open";
@@ -144,6 +151,7 @@ pub fn install_agent_bridge(store: Store) -> AgentRegistry {
     crate::inspector::register_inspector_controls(store);
     crate::register_yield_and_topbar_controls(store);
     crate::settings::register_settings_controls(store);
+    crate::browser::viewport::register_controls(store);
     if let Some(layers) = nsh_ui_sdk::use_layer_stack() {
         layers.register_layer(
             "alan.desktop.agents_monitor",
