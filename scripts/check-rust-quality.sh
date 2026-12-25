@@ -12,5 +12,6 @@ fi
 cargo fmt --all -- --check
 cargo fmt --manifest-path apps/alan-gui/Cargo.toml --all -- --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo clippy --locked -p alan --no-default-features --lib --bins -- -D warnings
 RUSTDOCFLAGS='-D warnings' cargo doc --locked --workspace --all-features --no-deps \
     --document-private-items
