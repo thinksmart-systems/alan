@@ -7,6 +7,7 @@
 pub mod ap_model;
 pub mod chrome;
 pub mod controller;
+pub mod mascot;
 pub mod ota_update;
 pub mod platform_ios;
 pub mod remote_client;
@@ -39,7 +40,7 @@ use crate::theme::ThemePalette;
 use crate::views::{
     ActionCallback, MobileUiState, detail_top_chrome, effective_safe_area_insets, home_list_view,
     home_quick_dispatch_dock, home_top_chrome, select_blocking_yield,
-    workstream_detail_bottom_dock, workstream_detail_tape_view,
+    workstream_detail_bottom_dock, workstream_detail_tape_view_with_status,
 };
 
 /// iOS bundle identifier for the Alan Anywhere companion app.
@@ -483,8 +484,16 @@ pub fn AlanIosApp() -> impl IntoElement {
     if has_paired_host {
         dispatch(UiAction::Refresh);
     }
+    mascot::install_clock(move || ui_state.with(mascot::should_animate_state));
 
     let route_memo = computed(move || ui_state.with(|s| s.route.clone()));
+    let transport_memo = computed(move || ui_state.with(|s| s.transport_state.clone()));
+    let hero_screen_memo = computed(move || ui_state.with(mascot::hero_screen_key));
+    effect(move || {
+        if hero_screen_memo.get().is_some() {
+            mascot::reset_hero_idle();
+        }
+    });
     let chrome_memo = computed(move || {
         ui_state.with(|s| {
             (
@@ -700,7 +709,12 @@ pub fn AlanIosApp() -> impl IntoElement {
                     let tape_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
                     let tape_view = each(
                         move || {
-                            let val = (detail_memo.get(), expanded_steps.get(), safe_area());
+                            let val = (
+                                detail_memo.get(),
+                                transport_memo.get(),
+                                expanded_steps.get(),
+                                safe_area(),
+                            );
                             let r = tape_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             vec![(r, val)]
                         },
@@ -710,12 +724,20 @@ pub fn AlanIosApp() -> impl IntoElement {
                                 _,
                                 (
                                     (workstreams, yields, tapes, _, _, focused_yield_id, _),
+                                    transport,
                                     expanded,
                                     reported,
                                 ),
                             ) = entry.get();
                             let insets =
                                 effective_safe_area_insets(reported, cfg!(target_os = "ios"));
+                            let running_total = workstreams
+                                .iter()
+                                .filter(|w| {
+                                    w.pending_yield_count == 0
+                                        && w.activity == WorkstreamActivity::Running
+                                })
+                                .count();
                             let ws = workstreams
                                 .iter()
                                 .find(|w| w.agent_path == tape_agent)
@@ -729,11 +751,18 @@ pub fn AlanIosApp() -> impl IntoElement {
                             let blocking =
                                 select_blocking_yield(&ws_yields, focused_yield_id.as_deref());
                             let tape = tapes.get(&tape_agent).cloned().unwrap_or_default();
-                            workstream_detail_tape_view(
+                            let active_status = mascot::detail_status(
+                                &ws,
+                                blocking.is_some(),
+                                &transport,
+                                running_total,
+                            );
+                            workstream_detail_tape_view_with_status(
                                 &ws,
                                 blocking,
                                 &tape,
                                 &expanded,
+                                active_status,
                                 insets,
                                 Arc::clone(&tape_toggle),
                             )

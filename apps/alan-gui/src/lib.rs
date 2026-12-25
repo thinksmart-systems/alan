@@ -26,6 +26,7 @@ mod frame_telemetry;
 pub mod host_runner;
 mod inspector;
 mod integrations;
+pub mod mascot;
 pub mod model;
 mod palette;
 pub(crate) mod platform_chrome;
@@ -328,6 +329,7 @@ pub fn App() -> impl IntoElement {
                 }
             });
             frame_telemetry::install();
+            mascot::install_clock();
             workbench_root(store)
         })
 }

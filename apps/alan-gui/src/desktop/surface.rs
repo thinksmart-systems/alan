@@ -667,7 +667,7 @@ pub(crate) fn render(store: Store) -> View {
                         column()
                             .items_center()
                             .gap(px(18.))
-                            .child(super::blank::rabbit().w(px(128.)).h(px(160.)))
+                            .child(super::blank::rabbit().w(px(136.)).h(px(136.)))
                             .child(
                                 row()
                                     .child(button("New chat", Tone::Primary, move || {
