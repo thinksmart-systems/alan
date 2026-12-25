@@ -305,27 +305,9 @@ pub fn snapshot_fingerprint(app_id: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Deterministic SHA-256 fingerprint for a per-app `ctl` verb Yield request.
-pub fn app_ctl_fingerprint(app_id: &str, verb: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"app-ctl\0");
-    hasher.update(normalize_app_key(app_id).as_bytes());
-    hasher.update(b"\0");
-    hasher.update(verb.trim().as_bytes());
-    hex::encode(hasher.finalize())
-}
-
 /// Parse a single-line UTF-8 control command written to `ctl`.
 pub fn parse_single_line_ctl(bytes: &[u8]) -> Result<String, ErrorCode> {
-    let text = std::str::from_utf8(bytes).map_err(|_| ErrorCode::BadRequest)?;
-    if text.contains('\0') {
-        return Err(ErrorCode::BadRequest);
-    }
-    let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
-        return Err(ErrorCode::BadRequest);
-    }
-    Ok(trimmed.to_string())
+    crate::fileserver_util::parse_single_line_ctl(bytes)
 }
 
 /// Narrowing-only top-level `/mnt/desktop/ctl` commands accepted over `aP`.

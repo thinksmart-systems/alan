@@ -116,10 +116,6 @@ fn trigger_relink_action(
     }
 }
 
-fn warn_pill(label: impl IntoReactive<SharedString>) -> View {
-    tag_toned(label, ink::wait, ink::warn_wash)
-}
-
 fn code_block(snippet: impl IntoReactive<SharedString>) -> View {
     view()
         .w_full()

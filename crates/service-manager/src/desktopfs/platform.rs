@@ -1,22 +1,32 @@
 //! Platform adapter trait for OS Accessibility, screen capture, secure-input detection,
 //! visible click-through overlay hooks, and immediate actuation cancellation.
 
+#[cfg(any(test, feature = "test-utils"))]
 use std::collections::BTreeMap;
+use std::sync::Arc;
+#[cfg(any(test, feature = "test-utils"))]
+use std::sync::Mutex;
+#[cfg(any(test, feature = "test-utils"))]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+#[cfg(any(test, feature = "test-utils"))]
 use std::time::Duration;
 
 use alan_ap::ErrorCode;
 use async_trait::async_trait;
+#[cfg(any(test, feature = "test-utils"))]
 use chrono::Utc;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(any(test, feature = "test-utils"))]
+use serde_json::json;
 
+#[cfg(any(test, feature = "test-utils"))]
 use super::policy::normalize_app_key;
 use super::types::{
-    DesktopActionRequest, DesktopAppDriver, DesktopAppRecord, DesktopBackendError,
-    DesktopCancelSignal, DesktopScreenCapture, DesktopSnapshot, DesktopUiElement,
-    DesktopWindowInfo, OverlayState,
+    DesktopActionRequest, DesktopAppRecord, DesktopBackendError, DesktopCancelSignal,
+    DesktopScreenCapture, DesktopSnapshot, DesktopWindowInfo, OverlayState,
 };
+#[cfg(any(test, feature = "test-utils"))]
+use super::types::{DesktopAppDriver, DesktopUiElement};
 
 /// Pluggable OS desktop backend isolated behind a clean async trait so Linux CI
 /// compiles and tests cleanly without macOS frameworks.
@@ -160,12 +170,14 @@ pub fn default_platform() -> Arc<dyn DesktopPlatform> {
 }
 
 /// Recorded Accessibility action observed by [`MemoryDesktopPlatform`].
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordedAccessibilityAction {
     pub app_id: String,
     pub request: DesktopActionRequest,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Default)]
 struct MemoryPlatformState {
     apps: BTreeMap<String, DesktopAppRecord>,
@@ -187,6 +199,7 @@ struct MemoryPlatformState {
 }
 
 /// Deterministic in-memory [`DesktopPlatform`] for cross-platform automated tests.
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Clone)]
 pub struct MemoryDesktopPlatform {
     state: Arc<Mutex<MemoryPlatformState>>,
@@ -197,12 +210,14 @@ pub struct MemoryDesktopPlatform {
     capture_screen_started: Arc<tokio::sync::Notify>,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl Default for MemoryDesktopPlatform {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl MemoryDesktopPlatform {
     /// Construct an empty deterministic [`MemoryDesktopPlatform`] with a minimal PNG fixture.
     pub fn new() -> Self {
@@ -363,6 +378,7 @@ impl MemoryDesktopPlatform {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[async_trait]
 impl DesktopPlatform for MemoryDesktopPlatform {
     fn platform_name(&self) -> &'static str {

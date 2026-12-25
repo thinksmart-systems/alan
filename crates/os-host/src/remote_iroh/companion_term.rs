@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use alan_ap::{ErrorCode, FileServer, ImportedFileServer};
+use alan_ap::ErrorCode;
 use alan_service_manager::{
     CompanionActivityRefresher, CompanionExportHandle, CompanionMountSpec,
     CompanionRevocationReason, CompanionTermFs, CompanionTier, CompanionTransportKind,
@@ -20,11 +20,10 @@ use alan_service_manager::{
 use anyhow::{Context, Result, ensure};
 use tokio::io::{AsyncWriteExt, BufReader};
 
-use super::IrohRelayConfig;
 use super::pairing::PairingToken;
-use super::read_stream_header;
 use super::store::{PairedPeerRecord, RemoteHostStore};
 use super::transport::{IrohRemoteClient, RemoteAttachedNamespace};
+use super::{InstalledImportedMount, IrohRelayConfig, read_stream_header, serve_imported_mount};
 
 impl IrohRemoteClient {
     /// Complete zero-account mutual Ed25519 pairing as an authorized `owner_companion`
@@ -269,7 +268,6 @@ pub(super) async fn handle_companion_term_stream(
         return Ok(());
     }
 
-    let imported = Arc::new(ImportedFileServer::new(reader, send));
     let spec = CompanionMountSpec {
         tier,
         transport: CompanionTransportKind::IrohQuic,
@@ -279,59 +277,38 @@ pub(super) async fn handle_companion_term_stream(
         idle_timeout,
     };
 
-    // Hold the imported writer lock across mount installation and `"ok ..."` ACK so zero
-    // `aP` request frames can race ahead of the stream header acknowledgement.
-    let inner_server: Arc<dyn FileServer> = imported.clone();
-    let mut writer_guard = imported.lock_writer().await;
-    let mut mount = match companion
-        .mount_companion(root_pid, root_ns, spec, inner_server)
-        .await
-    {
-        Ok(handle) => handle,
-        Err(code) => {
-            if let Some(send) = writer_guard.as_mut() {
-                let _ = send.write_all(format!("err {code:?}\n").as_bytes()).await;
-                let _ = send.finish();
-            }
-            drop(writer_guard);
-            imported.close().await;
-            service.unbind_companion_lease(lease_id, bind_id).await;
-            return Ok(());
-        }
-    };
-
-    let ack_line = format!("ok {} {}\n", mount.session_id, mount.lease_expires_at);
-    let ack_result: Result<()> = match writer_guard.as_mut() {
-        Some(send) => match send.write_all(ack_line.as_bytes()).await {
-            Ok(()) => send.flush().await.map_err(anyhow::Error::from),
-            Err(error) => Err(error.into()),
+    let companion_install = Arc::clone(&companion);
+    let result = serve_imported_mount(
+        reader,
+        send,
+        move |inner_server| async move {
+            let mut mount = companion_install
+                .mount_companion(root_pid, root_ns, spec, inner_server)
+                .await
+                .map_err(|code| format!("err {code:?}\n").into_bytes())?;
+            let ack_bytes =
+                format!("ok {} {}\n", mount.session_id, mount.lease_expires_at).into_bytes();
+            let mount_gen = mount.mount_gen;
+            let revoked = async move {
+                tokio::select! {
+                    biased;
+                    () = lease_revoked.cancelled() => CompanionRevocationReason::LeaseRevoked,
+                    reason = mount.cancelled() => reason,
+                }
+            };
+            Ok(InstalledImportedMount {
+                ack_bytes,
+                teardown_state: mount_gen,
+                revoked,
+            })
         },
-        None => Err(anyhow::anyhow!(
-            "Owner Companion writer closed before acknowledgement"
-        )),
-    };
-    drop(writer_guard);
-    if let Err(error) = ack_result {
-        imported.close().await;
-        companion
-            .unmount_if_gen(
-                mount.mount_gen,
-                CompanionRevocationReason::TransportDisconnected,
-            )
-            .await;
-        service.unbind_companion_lease(lease_id, bind_id).await;
-        return Err(error);
-    }
+        move |mount_gen, reason| async move {
+            let exit_reason = reason.unwrap_or(CompanionRevocationReason::TransportDisconnected);
+            companion.unmount_if_gen(mount_gen, exit_reason).await;
+        },
+    )
+    .await;
 
-    let exit_reason = tokio::select! {
-        biased;
-        () = lease_revoked.cancelled() => CompanionRevocationReason::LeaseRevoked,
-        reason = mount.cancelled() => reason,
-        () = imported.closed() => CompanionRevocationReason::TransportDisconnected,
-    };
-
-    imported.close().await;
-    companion.unmount_if_gen(mount.mount_gen, exit_reason).await;
     service.unbind_companion_lease(lease_id, bind_id).await;
-    Ok(())
+    result
 }

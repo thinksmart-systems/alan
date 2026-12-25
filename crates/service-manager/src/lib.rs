@@ -16,6 +16,7 @@ mod connection_profile;
 mod control_fs;
 pub mod desktopfs;
 mod fileserver_service;
+pub(crate) mod fileserver_util;
 mod flat_fs;
 pub mod gdrivefs;
 pub mod githubfs;

@@ -2,13 +2,14 @@
 //! for [`super::DesktopFs`].
 
 use std::collections::{BTreeMap, HashMap};
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use alan_ap::{ErrorCode, Fid, FileKind, Offset, OpenMode, Qid, VersionTable};
 use chrono::Utc;
 use tokio::sync::{Mutex, watch};
+
+pub(super) use crate::fileserver_util::{encode_pretty_json, join_lines, slice_bytes};
 
 use super::DesktopFs;
 use super::platform::DesktopPlatform;
@@ -200,23 +201,14 @@ impl DesktopFid {
         data: &[u8],
         max_bytes: usize,
     ) -> Result<u32, ErrorCode> {
-        if self.write_failed {
-            return Err(ErrorCode::BadRequest);
-        }
-        let Ok(start) = usize::try_from(offset) else {
-            self.write_failed = true;
-            return Err(ErrorCode::BadRequest);
-        };
-        let Some(end) = start.checked_add(data.len()).filter(|e| *e <= max_bytes) else {
-            self.write_failed = true;
-            return Err(ErrorCode::BadRequest);
-        };
-        if self.write_buf.len() < end {
-            self.write_buf.resize(end, 0);
-        }
-        self.write_buf[start..end].copy_from_slice(data);
-        self.wrote = true;
-        Ok(data.len() as u32)
+        crate::fileserver_util::buffer_write(
+            &mut self.write_buf,
+            &mut self.wrote,
+            &mut self.write_failed,
+            offset,
+            data,
+            max_bytes,
+        )
     }
 }
 
@@ -730,28 +722,6 @@ fn oldest_yield_id<'a>(keys: impl Iterator<Item = &'a String>) -> Option<String>
     .cloned()
 }
 
-pub(super) fn join_lines(lines: impl IntoIterator<Item = String>) -> Vec<u8> {
-    lines
-        .into_iter()
-        .collect::<Vec<_>>()
-        .join("\n")
-        .into_bytes()
-}
-
-pub(super) fn encode_pretty_json<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, ErrorCode> {
-    let mut bytes = serde_json::to_vec_pretty(value).map_err(|_| ErrorCode::Io)?;
-    bytes.push(b'\n');
-    Ok(bytes)
-}
-
-pub(super) fn slice_bytes(bytes: &[u8], offset: Offset, count: u32) -> Vec<u8> {
-    let start = usize::try_from(offset)
-        .unwrap_or(usize::MAX)
-        .min(bytes.len());
-    let end = start.saturating_add(count as usize).min(bytes.len());
-    bytes[start..end].to_vec()
-}
-
 fn node_identity(node: &Node) -> (FileKind, u64) {
     let kind = match node {
         Node::Root | Node::WindowsDir | Node::AppsDir | Node::AppDir(_) => FileKind::Dir,
@@ -764,9 +734,7 @@ fn node_identity(node: &Node) -> (FileKind, u64) {
         | Node::AppAct(_)
         | Node::AppCtl(_) => FileKind::File,
     };
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    node.hash(&mut hasher);
-    (kind, hasher.finish())
+    crate::fileserver_util::node_identity(kind, node)
 }
 
 #[cfg(test)]

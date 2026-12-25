@@ -53,6 +53,7 @@ alan-llmfs = { path = "../llmfs" }
 alan-llm = { workspace = true, features = ["mock"] }
 alan-agent-engine = { workspace = true, features = ["mock"] }
 alan-os-host = { workspace = true, features = ["test-utils"] }
+alan-service-manager = { workspace = true, features = ["test-utils"] }
 async-trait.workspace = true
 futures.workspace = true
 tempfile.workspace = true

@@ -571,7 +571,7 @@ exec '{setpriv}' --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-ne
     assert_eq!(out.exit_code, 0);
     assert!(out.stdout.contains("NoNewPrivs:\t1"));
     assert!(out.stdout.ends_with("ok"));
-    channel.kill_and_wait(false).await;
+    channel.kill_and_wait().await;
 
     // Fail-closed check: if capabilities are NOT dropped, boot MUST abort before readiness!
     fs::write(&status_file, privileged_status).unwrap();
@@ -585,7 +585,7 @@ exec '{setpriv}' --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-ne
         .args(["-c", &test_init, "alan-init", &inner_loop]);
     let err = match FramedGuestChannel::spawn(fail_cmd).await {
         Ok(mut ch) => {
-            ch.kill_and_wait(false).await;
+            ch.kill_and_wait().await;
             panic!("boot must fail closed when capabilities remain set");
         }
         Err(err) => err,
@@ -609,7 +609,7 @@ exec '{setpriv}' --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-ne
         .args(["-c", &test_init, "alan-init", &inner_loop]);
     let uid0_err = match FramedGuestChannel::spawn(uid0_cmd).await {
         Ok(mut ch) => {
-            ch.kill_and_wait(false).await;
+            ch.kill_and_wait().await;
             panic!("boot must fail closed when guest remains uid 0");
         }
         Err(err) => err,
@@ -861,7 +861,7 @@ async fn lock_free_kill_terminates_active_exec_and_loop_prefers_bash() {
         "per-VM mutex should be held by active exec"
     );
 
-    kill_process_group_pid_sync(&pid_slot, None);
+    kill_process_group_pid_sync(&pid_slot);
     let res = tokio::time::timeout(Duration::from_secs(3), exec_task)
         .await
         .expect("lock-free process-group kill must unblock active exec immediately")

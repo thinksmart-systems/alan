@@ -811,8 +811,19 @@ pub(super) async fn collect_rollout_contrast_reflections(
 ) -> Vec<DreamAnalyzedReflection> {
     let mut signals = Vec::new();
     for rollout in rollouts {
-        if let Ok(items) = crate::rollout::RolloutRecorder::load_history(&rollout.path).await {
-            signals.extend(extract_arena_contrast_signals(&rollout.rollout_id, &items));
+        if !rollout
+            .rendered_text
+            .contains(crate::runtime::executable_arena::ARENA_CONTRAST_RECORD_BEGIN)
+        {
+            continue;
+        }
+        let mut seen_keys = std::collections::BTreeSet::new();
+        for signal in
+            extract_arena_contrast_signals_from_text(&rollout.rollout_id, &rollout.rendered_text)
+        {
+            if seen_keys.insert(signal.pattern_key.clone()) {
+                signals.push(signal);
+            }
         }
     }
     signals

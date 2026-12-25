@@ -567,7 +567,6 @@ async fn workstation_mount_adapter_exempts_personal_root_under_system_store_whil
     use alan_hostfs::{HostDirAccess, HostDirFs, HostDirPolicy};
     use alan_kernel::{LiveNamespace, Namespace, Pid};
     use alan_service_manager::{HostMountAccess, HostMountService};
-    use tokio::sync::RwLock;
 
     use super::mount_adapter::{WorkstationHostMountExportAdapter, WorkstationMountExport};
 
@@ -611,10 +610,9 @@ async fn workstation_mount_adapter_exempts_personal_root_under_system_store_whil
             "Workstation Personal".to_string(),
             "/mnt/personal".to_string(),
             HostMountAccess::ReadWrite,
-            Arc::new(WorkstationMountExport::quiescable_personal(
+            Arc::new(WorkstationMountExport::personal(
                 personal_fs,
                 personal_dir.clone(),
-                Arc::new(RwLock::new(())),
             )),
             "workstation-vm",
             Vec::new(),

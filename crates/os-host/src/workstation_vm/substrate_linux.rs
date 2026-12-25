@@ -2,7 +2,7 @@
     unix,
     allow(
         unsafe_code,
-        reason = "process-group SIGSTOP/SIGCONT/SIGKILL for crash-consistent online snapshots and cancelled/timed-out guest workload termination"
+        reason = "process-group SIGKILL for cancelled/timed-out guest workload termination"
     )
 )]
 //! Linux KVM / `libkrun` persistent Workstation VM substrate and cancel-safe byte-length framed
@@ -36,8 +36,6 @@ const MAX_GUEST_EXEC_STREAM_BYTES: usize = 32 * 1024 * 1024;
 /// Startup readiness line emitted once by the guest agent loop after mounting persistent volumes.
 pub(crate) const GUEST_READY_MARKER: &str = "alan-workstation-ready";
 const GUEST_BOOT_TIMEOUT: Duration = Duration::from_secs(20);
-#[cfg(target_os = "linux")]
-const GUEST_SUSPEND_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Atomically write or refresh a read-only executable file (`mode 0o555`) inside a writable
 /// parent directory by staging a temp sibling and renaming over `dest`.
@@ -179,13 +177,10 @@ fn signal_process_group(pid: u32, sig: libc::c_int) -> Result<()> {
 ///
 /// Always succeeds even when an in-flight `exec` currently holds the per-VM async session mutex,
 /// ensuring `Drop` / `stop_sync_on_drop` never leaks a running VM process.
-pub(crate) fn kill_process_group_pid_sync(pid: &AtomicU32, suspended: Option<&AtomicBool>) {
+pub(crate) fn kill_process_group_pid_sync(pid: &AtomicU32) {
     let raw = pid.swap(0, Ordering::AcqRel);
     if raw == 0 {
         return;
-    }
-    if suspended.is_some_and(|flag| flag.swap(false, Ordering::AcqRel)) {
-        let _ = signal_process_group(raw, libc::SIGCONT);
     }
     let _ = signal_process_group(raw, libc::SIGKILL);
 }
@@ -221,8 +216,8 @@ pub(crate) struct FramedGuestChannel {
 
 impl FramedGuestChannel {
     pub(crate) async fn spawn(mut cmd: Command) -> Result<Self> {
-        // Isolate the child into its own process group so `SIGSTOP`/`SIGCONT` snapshots and
-        // `SIGKILL` timeout/cancellation recovery atomically terminate the entire workload tree.
+        // Isolate the child into its own process group so `SIGKILL` timeout/cancellation recovery
+        // atomically terminates the entire workload tree.
         cmd.process_group(0)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
@@ -302,7 +297,7 @@ impl FramedGuestChannel {
                     // any background descendants or grandchildren) before reporting timeout, and
                     // schedule a clean respawn on the next invocation.
                     self.needs_restart.store(true, Ordering::SeqCst);
-                    self.kill_and_wait(false).await;
+                    self.kill_and_wait().await;
                     guard.completed = true;
                     bail!(
                         "Local VM Workstation command timed out after {}s in `{vm_id}`",
@@ -317,20 +312,14 @@ impl FramedGuestChannel {
         Ok(output)
     }
 
-    pub(crate) async fn kill_and_wait(&mut self, was_suspended: bool) {
-        if was_suspended {
-            let _ = signal_process_group(self.pid, libc::SIGCONT);
-        }
+    pub(crate) async fn kill_and_wait(&mut self) {
         let _ = signal_process_group(self.pid, libc::SIGKILL);
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn kill_sync(&mut self, was_suspended: bool) {
-        if was_suspended {
-            let _ = signal_process_group(self.pid, libc::SIGCONT);
-        }
+    pub(crate) fn kill_sync(&mut self) {
         let _ = signal_process_group(self.pid, libc::SIGKILL);
         let _ = self.child.start_kill();
     }
@@ -340,13 +329,11 @@ impl FramedGuestChannel {
 struct LiveLibkrunSession {
     spec: VmLaunchSpec,
     channel: FramedGuestChannel,
-    suspended: bool,
 }
 
 #[cfg(target_os = "linux")]
 struct LiveLibkrunEntry {
     pid: Arc<AtomicU32>,
-    suspended: Arc<AtomicBool>,
     session: Arc<tokio::sync::Mutex<LiveLibkrunSession>>,
 }
 
@@ -513,13 +500,10 @@ impl LibkrunKvmSubstrate {
     async fn ensure_healthy_channel(
         session: &mut LiveLibkrunSession,
         pid_slot: &AtomicU32,
-        suspended_slot: &AtomicBool,
     ) -> Result<()> {
         if session.channel.needs_restart() {
             pid_slot.store(0, Ordering::Release);
-            session.channel.kill_and_wait(session.suspended).await;
-            session.suspended = false;
-            suspended_slot.store(false, Ordering::Release);
+            session.channel.kill_and_wait().await;
             session.channel = Self::spawn_channel(&session.spec)
                 .await
                 .context("recover libkrun persistent VM session after timeout/cancellation")?;
@@ -532,11 +516,7 @@ impl LibkrunKvmSubstrate {
     fn get_session_entry(
         &self,
         vm_id: &str,
-    ) -> Result<(
-        Arc<AtomicU32>,
-        Arc<AtomicBool>,
-        Arc<tokio::sync::Mutex<LiveLibkrunSession>>,
-    )> {
+    ) -> Result<(Arc<AtomicU32>, Arc<tokio::sync::Mutex<LiveLibkrunSession>>)> {
         let guard = self
             .sessions
             .lock()
@@ -544,28 +524,7 @@ impl LibkrunKvmSubstrate {
         let entry = guard
             .get(vm_id)
             .with_context(|| format!("libkrun VM `{vm_id}` is not running"))?;
-        Ok((
-            Arc::clone(&entry.pid),
-            Arc::clone(&entry.suspended),
-            Arc::clone(&entry.session),
-        ))
-    }
-
-    #[cfg(target_os = "linux")]
-    async fn wait_until_stopped(pid: u32) -> Result<()> {
-        let stat_path = format!("/proc/{pid}/stat");
-        let deadline = tokio::time::Instant::now() + GUEST_SUSPEND_POLL_TIMEOUT;
-        while tokio::time::Instant::now() < deadline {
-            if let Ok(stat) = std::fs::read_to_string(&stat_path)
-                && let Some((_, rest)) = stat.rsplit_once(')')
-                && let Some(state) = rest.split_whitespace().next()
-                && matches!(state, "T" | "t")
-            {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        bail!("timed out waiting for libkrun VM pid {pid} to enter stopped state after SIGSTOP")
+        Ok((Arc::clone(&entry.pid), Arc::clone(&entry.session)))
     }
 }
 
@@ -603,11 +562,9 @@ impl VmSubstrate for LibkrunKvmSubstrate {
                 spec.vm_id.clone(),
                 LiveLibkrunEntry {
                     pid: Arc::new(AtomicU32::new(pid)),
-                    suspended: Arc::new(AtomicBool::new(false)),
                     session: Arc::new(tokio::sync::Mutex::new(LiveLibkrunSession {
                         spec: spec.clone(),
                         channel,
-                        suspended: false,
                     })),
                 },
             );
@@ -639,14 +596,9 @@ impl VmSubstrate for LibkrunKvmSubstrate {
         command: &str,
         timeout: Option<Duration>,
     ) -> Result<VmExecOutput> {
-        let (pid_slot, suspended_slot, session_arc) = self.get_session_entry(&handle.vm_id)?;
+        let (pid_slot, session_arc) = self.get_session_entry(&handle.vm_id)?;
         let mut session = session_arc.lock().await;
-        ensure!(
-            !session.suspended,
-            "libkrun VM `{}` is currently suspended for snapshot",
-            handle.vm_id
-        );
-        Self::ensure_healthy_channel(&mut session, &pid_slot, &suspended_slot).await?;
+        Self::ensure_healthy_channel(&mut session, &pid_slot).await?;
         session.channel.exec(&handle.vm_id, command, timeout).await
     }
 
@@ -661,70 +613,6 @@ impl VmSubstrate for LibkrunKvmSubstrate {
         unreachable!()
     }
 
-    #[cfg(target_os = "linux")]
-    async fn suspend_for_snapshot(&self, handle: &VmInstanceHandle) -> Result<()> {
-        let out = self.exec(handle, "sync").await?;
-        ensure!(
-            out.exit_code == 0,
-            "libkrun guest sync before snapshot failed (exit={})",
-            out.exit_code
-        );
-        let (_, suspended_slot, session_arc) = self.get_session_entry(&handle.vm_id)?;
-        let pid = {
-            let mut session = session_arc.lock().await;
-            ensure!(
-                !session.suspended,
-                "libkrun VM `{}` is already suspended",
-                handle.vm_id
-            );
-            let pid = session.channel.pid();
-            signal_process_group(pid, libc::SIGSTOP)?;
-            session.suspended = true;
-            suspended_slot.store(true, Ordering::Release);
-            pid
-        };
-        if let Err(err) = Self::wait_until_stopped(pid).await {
-            let _ = signal_process_group(pid, libc::SIGCONT);
-            let mut session = session_arc.lock().await;
-            session.suspended = false;
-            suspended_slot.store(false, Ordering::Release);
-            return Err(err);
-        }
-        Ok(())
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    async fn suspend_for_snapshot(&self, _handle: &VmInstanceHandle) -> Result<()> {
-        Self::check_prerequisites()?;
-        unreachable!()
-    }
-
-    #[cfg(target_os = "linux")]
-    async fn resume_after_snapshot(&self, handle: &VmInstanceHandle) -> Result<()> {
-        let (_, suspended_slot, session_arc) = self.get_session_entry(&handle.vm_id)?;
-        {
-            let mut session = session_arc.lock().await;
-            if session.suspended {
-                signal_process_group(session.channel.pid(), libc::SIGCONT)?;
-                session.suspended = false;
-                suspended_slot.store(false, Ordering::Release);
-            }
-        }
-        let check = self.exec(handle, "true").await?;
-        ensure!(
-            check.exit_code == 0,
-            "libkrun guest liveness probe after snapshot resume failed (exit={})",
-            check.exit_code
-        );
-        Ok(())
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    async fn resume_after_snapshot(&self, _handle: &VmInstanceHandle) -> Result<()> {
-        Self::check_prerequisites()?;
-        unreachable!()
-    }
-
     async fn stop(&self, handle: &VmInstanceHandle) -> Result<()> {
         #[cfg(target_os = "linux")]
         if let Some(entry) = self
@@ -735,10 +623,9 @@ impl VmSubstrate for LibkrunKvmSubstrate {
         {
             // Signal the process group lock-free first so any in-flight 600s `exec` unblocks
             // immediately, then reap the child under the per-VM mutex.
-            kill_process_group_pid_sync(&entry.pid, Some(&entry.suspended));
+            kill_process_group_pid_sync(&entry.pid);
             let mut session = entry.session.lock().await;
-            session.channel.kill_and_wait(session.suspended).await;
-            session.suspended = false;
+            session.channel.kill_and_wait().await;
         }
         let _ = handle;
         Ok(())
@@ -752,10 +639,9 @@ impl VmSubstrate for LibkrunKvmSubstrate {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&handle.vm_id)
         {
-            kill_process_group_pid_sync(&entry.pid, Some(&entry.suspended));
+            kill_process_group_pid_sync(&entry.pid);
             if let Ok(mut session) = entry.session.try_lock() {
-                session.channel.kill_sync(session.suspended);
-                session.suspended = false;
+                session.channel.kill_sync();
             }
         }
         let _ = handle;
@@ -769,10 +655,9 @@ impl VmSubstrate for LibkrunKvmSubstrate {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(vm_id)
         {
-            kill_process_group_pid_sync(&entry.pid, Some(&entry.suspended));
+            kill_process_group_pid_sync(&entry.pid);
             let mut session = entry.session.lock().await;
-            session.channel.kill_and_wait(session.suspended).await;
-            session.suspended = false;
+            session.channel.kill_and_wait().await;
         }
         let _ = vm_id;
         Ok(())

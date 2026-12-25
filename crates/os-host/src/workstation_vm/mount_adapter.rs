@@ -1,7 +1,6 @@
-//! Workstation Host Mount export, quiescable `/mnt/personal` wrapper, and combined
-//! [`ToolExecutionAdapter`] enabling shared `! cd` and read-only/read-write sandbox enforcement
-//! across `/mnt/personal`, optional guarded `/mnt/workstation`, and any additional native Host
-//! Mount grants.
+//! Workstation Host Mount export and combined [`ToolExecutionAdapter`] enabling shared `! cd`
+//! and read-only/read-write sandbox enforcement across `/mnt/personal`, optional guarded
+//! `/mnt/workstation`, and any additional native Host Mount grants.
 
 use std::any::Any;
 use std::path::{Component, Path, PathBuf};
@@ -10,96 +9,26 @@ use std::sync::Arc;
 use alan_agent_engine::tools::{
     ReifiedMountAccess, Sandbox, SandboxHostMount, SandboxSpec, ToolExecutionAdapter,
 };
-use alan_ap::{
-    ErrorCode, Fid, FileKind, FileServer, InProcessTransport, Offset, OpenMode, Qid, Stat,
-};
+use alan_ap::{ErrorCode, InProcessTransport};
 use alan_hostfs::HostDirFs;
 use alan_service_manager::{
     HostMountAccess, HostMountExport, HostMountExportAdapter, HostMountToolProjection,
     PackageScriptProjection,
 };
 use anyhow::{Context, Result, bail, ensure};
-use async_trait::async_trait;
-use tokio::sync::RwLock;
 
 use crate::host_mounts::{
     NativeHostMountExportAdapter, native_export_host_path, native_export_is_staged_workspace,
 };
 
-/// Wrapper around a [`FileServer`] for `/mnt/personal` that shares a read lock across active
-/// `aP` operations so online VM snapshots can acquire an exclusive write lock and drain
-/// in-flight `/mnt/personal` mutations before cloning `disk/`.
-pub(crate) struct QuiescablePersonalFs {
-    inner: Arc<dyn FileServer>,
-    quiesce_gate: Arc<RwLock<()>>,
-}
-
-impl QuiescablePersonalFs {
-    pub(crate) fn new(inner: Arc<dyn FileServer>, quiesce_gate: Arc<RwLock<()>>) -> Self {
-        Self {
-            inner,
-            quiesce_gate,
-        }
-    }
-}
-
-#[async_trait]
-impl FileServer for QuiescablePersonalFs {
-    async fn walk(&self, fid: Fid, newfid: Fid, names: &[String]) -> Result<Qid, ErrorCode> {
-        let _guard = self.quiesce_gate.read().await;
-        self.inner.walk(fid, newfid, names).await
-    }
-
-    async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
-        let _guard = self.quiesce_gate.read().await;
-        self.inner.open(fid, mode).await
-    }
-
-    async fn create(
-        &self,
-        fid: Fid,
-        newfid: Fid,
-        name: &str,
-        kind: FileKind,
-    ) -> Result<Qid, ErrorCode> {
-        let _guard = self.quiesce_gate.read().await;
-        self.inner.create(fid, newfid, name, kind).await
-    }
-
-    async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
-        let _guard = self.quiesce_gate.read().await;
-        self.inner.read(fid, offset, count).await
-    }
-
-    async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
-        let _guard = self.quiesce_gate.read().await;
-        self.inner.write(fid, offset, data).await
-    }
-
-    async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
-        let _guard = self.quiesce_gate.read().await;
-        self.inner.stat(fid).await
-    }
-
-    async fn remove(&self, fid: Fid) -> Result<(), ErrorCode> {
-        let _guard = self.quiesce_gate.read().await;
-        self.inner.remove(fid).await
-    }
-
-    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
-        let _guard = self.quiesce_gate.read().await;
-        self.inner.clunk(fid).await
-    }
-}
-
-/// Host Mount export backing a Local VM Workstation's `/mnt/personal` (quiescable RW) or
-/// optional Secret-Guard `/mnt/workstation` (RO) mount so `HostMountService::reconcile` and
+/// Host Mount export backing a Local VM Workstation's `/mnt/personal` (RW) or optional
+/// Secret-Guard `/mnt/workstation` (RO) mount so `HostMountService::reconcile` and
 /// standalone `! cd` resolve directories cleanly without separate Host Mount grants.
 pub(crate) struct WorkstationMountExport {
     tree: Arc<HostDirFs>,
     host_root: PathBuf,
     maximum_access: HostMountAccess,
-    quiesce_gate: Option<Arc<RwLock<()>>>,
+    is_personal: bool,
     read_denylist: Vec<PathBuf>,
 }
 
@@ -107,22 +36,18 @@ impl std::fmt::Debug for WorkstationMountExport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WorkstationMountExport")
             .field("maximum_access", &self.maximum_access)
-            .field("quiescable", &self.quiesce_gate.is_some())
+            .field("is_personal", &self.is_personal)
             .finish()
     }
 }
 
 impl WorkstationMountExport {
-    pub(crate) fn quiescable_personal(
-        tree: Arc<HostDirFs>,
-        host_root: PathBuf,
-        quiesce_gate: Arc<RwLock<()>>,
-    ) -> Self {
+    pub(crate) fn personal(tree: Arc<HostDirFs>, host_root: PathBuf) -> Self {
         Self {
             tree,
             host_root,
             maximum_access: HostMountAccess::ReadWrite,
-            quiesce_gate: Some(quiesce_gate),
+            is_personal: true,
             read_denylist: Vec::new(),
         }
     }
@@ -136,7 +61,7 @@ impl WorkstationMountExport {
             tree,
             host_root,
             maximum_access: HostMountAccess::ReadOnly,
-            quiesce_gate: None,
+            is_personal: false,
             read_denylist,
         }
     }
@@ -144,23 +69,11 @@ impl WorkstationMountExport {
 
 impl HostMountExport for WorkstationMountExport {
     fn file_tree(&self) -> InProcessTransport {
-        match &self.quiesce_gate {
-            Some(gate) => InProcessTransport::new(Arc::new(QuiescablePersonalFs::new(
-                self.tree.clone(),
-                gate.clone(),
-            ))),
-            None => InProcessTransport::new(self.tree.clone()),
-        }
+        InProcessTransport::new(self.tree.clone())
     }
 
     fn file_tree_for_process(&self, pid: u64) -> InProcessTransport {
-        let scoped = self.tree.scoped_for_caller(pid);
-        match &self.quiesce_gate {
-            Some(gate) => {
-                InProcessTransport::new(Arc::new(QuiescablePersonalFs::new(scoped, gate.clone())))
-            }
-            None => InProcessTransport::new(scoped),
-        }
+        InProcessTransport::new(self.tree.scoped_for_caller(pid))
     }
 
     fn revoke(&self) {
@@ -259,8 +172,7 @@ impl HostMountExportAdapter for WorkstationHostMountExportAdapter {
                 // ancestor Layer 1 denials (`System Store`, `~/Library`) so native read-only
                 // tools (`grep`/`glob`) can inspect `/mnt/personal` without weakening denials
                 // on the rest of `System Store` or `~/Library`. Never exempt Host projections.
-                if ws_export.quiesce_gate.is_some()
-                    && !exempt_roots.iter().any(|r| r == &ws_export.host_root)
+                if ws_export.is_personal && !exempt_roots.iter().any(|r| r == &ws_export.host_root)
                 {
                     exempt_roots.push(ws_export.host_root.clone());
                 }

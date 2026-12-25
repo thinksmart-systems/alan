@@ -564,7 +564,7 @@ impl WorkstationVmManager {
         let paths = HostEndpointPaths::from_endpoint_dir(&endpoint_dir)?;
         request_host_stop(&paths).await?;
 
-        // Allow sufficient budget for graceful guest quiesce, Apple container rootfs capture, and
+        // Allow sufficient budget for graceful guest shutdown, Apple container rootfs capture, and
         // clean hypervisor shutdown without falsely timing out mid-capture.
         let stop_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
         while tokio::time::Instant::now() < stop_deadline {
@@ -741,73 +741,6 @@ impl RunningWorkstationVm {
             .as_ref()
             .context("workstation VM is not running")?;
         self.manager.substrate.exec(handle, command).await
-    }
-
-    /// Drain `/mnt/personal` `aP` writes and VM `bash` tool execution, flush and suspend the
-    /// guest VM for the entire clone window, take an atomic CoW snapshot of `disk/`, and always
-    /// resume the guest afterward (including on snapshot errors).
-    pub async fn snapshot(
-        &self,
-        snapshot_id: &str,
-        note: Option<String>,
-    ) -> Result<WorkstationSnapshotRecord> {
-        validate_store_segment("snapshot id", snapshot_id)?;
-        let handle = self
-            .handle
-            .as_ref()
-            .context("workstation VM is not running")?;
-        let ap_endpoint = self
-            .ap_endpoint
-            .as_ref()
-            .context("workstation aP endpoint is not running")?;
-        // Drain all active `/mnt/personal` aP writes and VM tool commands while cloning.
-        let _personal_quiesce_guard = ap_endpoint.quiesce_personal().await;
-        // Flush and suspend guest execution so background writers cannot mutate `disk/` mid-clone.
-        self.manager.substrate.suspend_for_snapshot(handle).await?;
-        let snapshot_res = self
-            .layout
-            .create_snapshot(snapshot_id, note)
-            .and_then(|record| {
-                update_last_snapshot(&self.layout.root, Some(record.id.clone()))?;
-                Ok(record)
-            });
-        // Always resume the suspended guest before releasing the quiesce guard, even on errors.
-        let resume_res = self.manager.substrate.resume_after_snapshot(handle).await;
-        match (snapshot_res, resume_res) {
-            (Ok(record), Ok(())) => Ok(record),
-            (Err(snap_err), Ok(())) => Err(snap_err),
-            (Ok(_), Err(resume_err)) => {
-                Err(resume_err.context("snapshot created, but resuming suspended VM failed"))
-            }
-            (Err(snap_err), Err(resume_err)) => Err(snap_err.context(format!(
-                "additionally failed to resume suspended VM after snapshot error: {resume_err}"
-            ))),
-        }
-    }
-
-    /// Cleanly stop the VM, atomically roll back the private disk to `snapshot_id`, and reboot
-    /// the VM + unified `AlanOsHost` `aP` surface onto the restored snapshot state.
-    pub async fn rollback(&mut self, snapshot_id: &str) -> Result<WorkstationStatus> {
-        validate_store_segment("snapshot id", snapshot_id)?;
-        let vm_id = self
-            .handle
-            .as_ref()
-            .map_or_else(|| default_vm_id(&self.config.name), |h| h.vm_id.clone());
-        // Online rollback is about to discard the live container and restore `snapshot_id`,
-        // so tolerate a failed capture of the about-to-be-discarded live container.
-        let _ = self.teardown_live_layers().await;
-        let _ = self.manager.substrate.delete(&vm_id).await;
-        clear_live_state(&self.layout.root)?;
-        self.layout.rollback_to_snapshot(snapshot_id)?;
-        substrate::invalidate_apple_container_generation(&self.layout.root);
-        update_last_snapshot(&self.layout.root, Some(snapshot_id.to_string()))?;
-
-        let (handle, projection, ap_endpoint) =
-            Box::pin(self.manager.start_live_layers(&self.config, &self.layout)).await?;
-        self.handle = Some(handle);
-        self.projection = projection;
-        self.ap_endpoint = Some(ap_endpoint);
-        self.status()
     }
 
     /// Gracefully stop the VM, revoke any Host projection, tear down the `AlanOsHost` endpoint,

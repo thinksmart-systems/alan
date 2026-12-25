@@ -6,6 +6,9 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[features]
+test-utils = []
+
 [dependencies]
 alan-ap = { path = "../ap" }
 alan-agent-engine.workspace = true

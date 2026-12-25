@@ -2,6 +2,7 @@
 //! upsert with multiline string and multiline array awareness.
 
 use std::fs;
+use std::ops::ControlFlow;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -60,15 +61,11 @@ pub(crate) fn inspect_codex_toml(content: &str, expected_bin: &Path) -> CodexMcp
         return CodexMcpStatus::NotConfigured;
     };
 
-    let mut command = None;
-    let mut args = None;
-    let mut idx = start + 1;
+    let (mut command, mut args, mut idx) = (None, None, start + 1);
     while idx < end {
-        if in_multiline[idx] {
-            idx += 1;
-            continue;
-        }
-        if let Some((key, value)) = parse_toml_kv(lines[idx]) {
+        if !in_multiline[idx]
+            && let Some((key, value)) = parse_toml_kv(lines[idx])
+        {
             if key == "command" {
                 command = parse_toml_string(value);
             } else if key == "args" {
@@ -118,15 +115,9 @@ pub(crate) fn upsert_codex_toml(existing: &str, alan_bin: &Path) -> Result<Strin
     let in_multiline = scan_multiline_string_lines(&lines)?;
 
     if let Some((start, end)) = find_codex_alan_section(&lines, &in_multiline)? {
-        let mut out: Vec<String> = Vec::with_capacity(lines.len() + 2);
-        for line in &lines[..=start] {
-            out.push((*line).to_string());
-        }
-
-        let mut saw_command = false;
-        let mut saw_args = false;
-        let mut section_body: Vec<String> = Vec::with_capacity(end - start);
-        let mut idx = start + 1;
+        let mut out: Vec<String> = lines[..=start].iter().map(|l| (*l).to_string()).collect();
+        let (mut saw_command, mut saw_args, mut idx) = (false, false, start + 1);
+        let mut section_body = Vec::with_capacity(end - start);
         while idx < end {
             let line = lines[idx];
             if !in_multiline[idx]
@@ -146,12 +137,10 @@ pub(crate) fn upsert_codex_toml(existing: &str, alan_bin: &Path) -> Result<Strin
                     continue;
                 }
                 if key == "args" {
-                    let end_idx = if value.trim_start().starts_with('[') {
-                        let (span_end, _) = scan_toml_array_span(&lines, idx, end, value)?;
-                        span_end
-                    } else {
+                    if !value.trim_start().starts_with('[') {
                         bail!("unsupported non-array TOML value for `args` in [mcp_servers.alan]");
-                    };
+                    }
+                    let (end_idx, _) = scan_toml_array_span(&lines, idx, end, value)?;
                     if !saw_args {
                         section_body.push(args_line.clone());
                         saw_args = true;
@@ -168,22 +157,14 @@ pub(crate) fn upsert_codex_toml(existing: &str, alan_bin: &Path) -> Result<Strin
         while insert_at > 0 && section_body[insert_at - 1].trim().is_empty() {
             insert_at -= 1;
         }
-        let mut missing = Vec::new();
-        if !saw_command {
-            missing.push(command_line);
-        }
-        if !saw_args {
-            missing.push(args_line);
-        }
-        if !missing.is_empty() {
-            section_body.splice(insert_at..insert_at, missing);
-        }
+        let missing: Vec<String> = [(!saw_command, command_line), (!saw_args, args_line)]
+            .into_iter()
+            .filter_map(|(need, line)| need.then_some(line))
+            .collect();
+        section_body.splice(insert_at..insert_at, missing);
 
         out.extend(section_body);
-        for line in &lines[end..] {
-            out.push((*line).to_string());
-        }
-
+        out.extend(lines[end..].iter().map(|l| (*l).to_string()));
         let mut rendered = out.join("\n");
         if had_trailing_newline || !rendered.is_empty() {
             rendered.push('\n');
@@ -234,9 +215,66 @@ enum MultilineState {
     Literal,
 }
 
+/// Walks every unquoted character `(byte_idx, ch)` of `raw`, skipping single-quoted
+/// literals and backslash-escaped double-quoted basic strings. Returns `Err(())` if
+/// `raw` ends inside an unterminated quote.
+fn walk_unquoted<T>(
+    raw: &str,
+    mut visit: impl FnMut(usize, char) -> ControlFlow<T>,
+) -> std::result::Result<Option<T>, ()> {
+    let (mut in_double, mut in_single, mut escaped) = (false, false, false);
+    for (idx, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_double = false,
+                _ => {}
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            _ => {
+                if let ControlFlow::Break(val) = visit(idx, ch) {
+                    return Ok(Some(val));
+                }
+            }
+        }
+    }
+    if in_double || in_single {
+        return Err(());
+    }
+    Ok(None)
+}
+
+fn split_unquoted(raw: &str, sep: char) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    walk_unquoted(raw, |idx, ch| {
+        if ch == sep {
+            parts.push(&raw[start..idx]);
+            start = idx + ch.len_utf8();
+        }
+        ControlFlow::<()>::Continue(())
+    })
+    .ok()?;
+    parts.push(&raw[start..]);
+    Some(parts)
+}
+
 /// Returns a per-line boolean indicating whether `lines[idx]` starts inside an
-/// open `"""` or `'''` multiline string. Fails closed if a multiline string is
-/// still open at EOF.
+/// open `"""` or `'''` multiline string. Fails closed if still open at EOF.
 fn scan_multiline_string_lines(lines: &[&str]) -> Result<Vec<bool>> {
     let mut starts_inside = Vec::with_capacity(lines.len());
     let mut state = MultilineState::None;
@@ -245,73 +283,62 @@ fn scan_multiline_string_lines(lines: &[&str]) -> Result<Vec<bool>> {
         starts_inside.push(state != MultilineState::None);
         let bytes = line.as_bytes();
         let mut i = 0;
-
         while i < bytes.len() {
             match state {
                 MultilineState::Basic => {
                     if bytes[i] == b'\\' {
                         i = (i + 2).min(bytes.len());
-                    } else if bytes[i..].starts_with(b"\"\"\"\"\"") {
-                        i += 5;
-                        state = MultilineState::None;
-                    } else if bytes[i..].starts_with(b"\"\"\"\"") {
-                        i += 4;
-                        state = MultilineState::None;
-                    } else if bytes[i..].starts_with(b"\"\"\"") {
-                        i += 3;
+                    } else if let Some(n) = closing_triple_len(&bytes[i..], b'"') {
+                        i += n;
                         state = MultilineState::None;
                     } else {
                         i += 1;
                     }
                 }
                 MultilineState::Literal => {
-                    if bytes[i..].starts_with(b"'''''") {
-                        i += 5;
-                        state = MultilineState::None;
-                    } else if bytes[i..].starts_with(b"''''") {
-                        i += 4;
-                        state = MultilineState::None;
-                    } else if bytes[i..].starts_with(b"'''") {
-                        i += 3;
+                    if let Some(n) = closing_triple_len(&bytes[i..], b'\'') {
+                        i += n;
                         state = MultilineState::None;
                     } else {
                         i += 1;
                     }
                 }
-                MultilineState::None => {
-                    if bytes[i] == b'#' {
-                        break;
-                    } else if bytes[i..].starts_with(b"\"\"\"") {
+                MultilineState::None => match bytes[i] {
+                    b'#' => break,
+                    b'"' if bytes[i..].starts_with(b"\"\"\"") => {
                         i += 3;
                         state = MultilineState::Basic;
-                    } else if bytes[i..].starts_with(b"'''") {
+                    }
+                    b'\'' if bytes[i..].starts_with(b"'''") => {
                         i += 3;
                         state = MultilineState::Literal;
-                    } else if bytes[i] == b'"' {
+                    }
+                    b'"' => {
                         i += 1;
                         while i < bytes.len() {
                             if bytes[i] == b'\\' {
                                 i = (i + 2).min(bytes.len());
-                            } else if bytes[i] == b'"' {
-                                i += 1;
-                                break;
                             } else {
+                                let done = bytes[i] == b'"';
                                 i += 1;
+                                if done {
+                                    break;
+                                }
                             }
                         }
-                    } else if bytes[i] == b'\'' {
+                    }
+                    b'\'' => {
                         i += 1;
                         while i < bytes.len() {
-                            if bytes[i] == b'\'' {
-                                i += 1;
+                            let done = bytes[i] == b'\'';
+                            i += 1;
+                            if done {
                                 break;
                             }
-                            i += 1;
                         }
-                    } else {
-                        i += 1;
                     }
-                }
+                    _ => i += 1,
+                },
             }
         }
     }
@@ -322,9 +349,13 @@ fn scan_multiline_string_lines(lines: &[&str]) -> Result<Vec<bool>> {
     Ok(starts_inside)
 }
 
+fn closing_triple_len(slice: &[u8], quote: u8) -> Option<usize> {
+    let run = slice.iter().take(5).take_while(|&&b| b == quote).count();
+    (run >= 3).then_some(run)
+}
+
 /// Scans a single-line or multiline TOML array starting at `lines[start_idx]`
-/// (whose RHS value is `first_rhs`) up to `section_end`. Returns `(end_idx, combined)`
-/// where `end_idx` is the inclusive line index containing the matching `]`.
+/// up to `section_end`, returning `(end_idx, combined)`.
 fn scan_toml_array_span(
     lines: &[&str],
     start_idx: usize,
@@ -340,60 +371,35 @@ fn scan_toml_array_span(
         } else {
             strip_toml_inline_comment(line)
         };
-
         if segment.contains("\"\"\"") || segment.contains("'''") {
             bail!("unsupported multiline string inside `args` array in [mcp_servers.alan]");
         }
-
-        let mut in_double = false;
-        let mut in_single = false;
-        let mut escaped = false;
-        let mut closed_at = None;
-
-        for (byte_idx, ch) in segment.char_indices() {
-            if escaped {
-                escaped = false;
-                continue;
+        let closed = walk_unquoted(segment, |byte_idx, ch| match ch {
+            '[' => {
+                depth += 1;
+                ControlFlow::Continue(())
             }
-            if in_double {
-                match ch {
-                    '\\' => escaped = true,
-                    '"' => in_double = false,
-                    _ => {}
+            ']' => {
+                depth -= 1;
+                if depth <= 0 {
+                    ControlFlow::Break(if depth == 0 {
+                        Ok(byte_idx + ch.len_utf8())
+                    } else {
+                        Err("malformed TOML array for `args` in [mcp_servers.alan]")
+                    })
+                } else {
+                    ControlFlow::Continue(())
                 }
-                continue;
             }
-            if in_single {
-                if ch == '\'' {
-                    in_single = false;
-                }
-                continue;
-            }
-            match ch {
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                '[' => depth += 1,
-                ']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        closed_at = Some(byte_idx + ch.len_utf8());
-                        break;
-                    }
-                    if depth < 0 {
-                        bail!("malformed TOML array for `args` in [mcp_servers.alan]");
-                    }
-                }
-                _ => {}
-            }
-        }
+            _ => ControlFlow::Continue(()),
+        })
+        .map_err(|()| {
+            anyhow::anyhow!("unterminated string inside `args` array in [mcp_servers.alan]")
+        })?;
 
-        if in_double || in_single {
-            bail!("unterminated string inside `args` array in [mcp_servers.alan]");
-        }
-
-        if let Some(end_byte) = closed_at {
-            let trailing = segment[end_byte..].trim();
-            if !trailing.is_empty() {
+        if let Some(res) = closed {
+            let end_byte = res.map_err(anyhow::Error::msg)?;
+            if !segment[end_byte..].trim().is_empty() {
                 bail!("unexpected trailing content after `args` array in [mcp_servers.alan]");
             }
             combined.push_str(segment[..end_byte].trim());
@@ -412,9 +418,6 @@ fn scan_toml_array_span(
     bail!("unclosed multiline TOML array for `args` in [mcp_servers.alan]")
 }
 
-/// Returns `true` if `lines` already define `mcp_servers.alan` (or an inline
-/// `mcp_servers = { ... }` table) via inline tables or dotted keys, which would
-/// conflict with appending a `[mcp_servers.alan]` table header.
 fn has_inline_or_dotted_alan_table(lines: &[&str], in_multiline: &[bool]) -> Result<bool> {
     let mut current_table: Option<Vec<String>> = None;
     for (idx, line) in lines.iter().enumerate() {
@@ -435,22 +438,18 @@ fn has_inline_or_dotted_alan_table(lines: &[&str], in_multiline: &[bool]) -> Res
         let Some(segments) = split_toml_key_path(trimmed[..eq_idx].trim()) else {
             continue;
         };
-        match current_table.as_deref() {
+        let conflicts = match current_table.as_deref() {
             None => {
-                if segments.len() == 1 && segments[0] == "mcp_servers" {
-                    return Ok(true);
-                }
-                if segments.len() >= 2 && segments[0] == "mcp_servers" && segments[1] == "alan" {
-                    return Ok(true);
-                }
+                segments.first().map(String::as_str) == Some("mcp_servers")
+                    && (segments.len() == 1 || segments.get(1).map(String::as_str) == Some("alan"))
             }
-            Some([table])
-                if table == "mcp_servers"
-                    && segments.first().map(String::as_str) == Some("alan") =>
-            {
-                return Ok(true);
+            Some([table]) => {
+                table == "mcp_servers" && segments.first().map(String::as_str) == Some("alan")
             }
-            _ => {}
+            _ => false,
+        };
+        if conflicts {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -460,57 +459,10 @@ fn split_toml_key_path(raw: &str) -> Option<Vec<String>> {
     if raw.is_empty() {
         return None;
     }
-    let mut segments = Vec::new();
-    let mut current = String::new();
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-
-    for ch in raw.chars() {
-        if escaped {
-            current.push(ch);
-            escaped = false;
-            continue;
-        }
-        if in_double {
-            current.push(ch);
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            current.push(ch);
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => {
-                in_double = true;
-                current.push(ch);
-            }
-            '\'' => {
-                in_single = true;
-                current.push(ch);
-            }
-            '.' => {
-                let seg = parse_toml_key_segment(current.trim())?;
-                segments.push(seg);
-                current.clear();
-            }
-            _ => current.push(ch),
-        }
-    }
-    if in_double || in_single {
-        return None;
-    }
-    let tail = parse_toml_key_segment(current.trim())?;
-    segments.push(tail);
-    Some(segments)
+    split_unquoted(raw, '.')?
+        .into_iter()
+        .map(|seg| parse_toml_key_segment(seg.trim()))
+        .collect()
 }
 
 fn parse_toml_key_segment(raw: &str) -> Option<String> {
@@ -524,8 +476,6 @@ fn parse_toml_key_segment(raw: &str) -> Option<String> {
     }
 }
 
-/// Finds the line range `[start, end)` of `[mcp_servers.alan]` in TOML lines,
-/// ignoring lines that start inside a multiline string literal.
 fn find_codex_alan_section(
     lines: &[&str],
     in_multiline: &[bool],
@@ -556,16 +506,17 @@ fn parse_toml_table_header(trimmed: &str) -> Result<Option<Vec<String>>> {
         return Ok(None);
     }
     let without_comment = strip_toml_inline_comment(trimmed).trim();
-    let inner = if without_comment.starts_with("[[") && without_comment.ends_with("]]") {
-        &without_comment[2..without_comment.len() - 2]
-    } else if without_comment.starts_with('[') && without_comment.ends_with(']') {
-        &without_comment[1..without_comment.len() - 1]
-    } else {
-        bail!("malformed TOML table header in config.toml: {trimmed}");
-    };
-    let Some(segments) = split_toml_key_path(inner.trim()) else {
-        bail!("unsupported TOML table header in config.toml: {trimmed}");
-    };
+    let inner = without_comment
+        .strip_prefix("[[")
+        .and_then(|s| s.strip_suffix("]]"))
+        .or_else(|| {
+            without_comment
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+        })
+        .with_context(|| format!("malformed TOML table header in config.toml: {trimmed}"))?;
+    let segments = split_toml_key_path(inner.trim())
+        .with_context(|| format!("unsupported TOML table header in config.toml: {trimmed}"))?;
     Ok(Some(segments))
 }
 
@@ -575,84 +526,35 @@ fn parse_toml_kv(line: &str) -> Option<(String, &str)> {
         return None;
     }
     let eq_idx = find_toml_kv_separator(trimmed)?;
-    let raw_key = trimmed[..eq_idx].trim();
-    if raw_key.is_empty() {
-        return None;
-    }
-    let key = if raw_key.starts_with('"') || raw_key.starts_with('\'') {
-        parse_toml_string(raw_key)?
-    } else {
-        raw_key.to_string()
-    };
-    let rest = &trimmed[eq_idx + 1..];
-    Some((key, strip_toml_inline_comment(rest).trim()))
+    let key = parse_toml_key_segment(trimmed[..eq_idx].trim())?;
+    Some((
+        key,
+        strip_toml_inline_comment(&trimmed[eq_idx + 1..]).trim(),
+    ))
 }
 
 fn find_toml_kv_separator(trimmed: &str) -> Option<usize> {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in trimmed.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double {
-            match ch {
-                '\\' => escaped = true,
-                '"' => in_double = false,
-                _ => {}
-            }
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_double = true,
-            '\'' => in_single = true,
-            '=' => return Some(idx),
-            '#' => return None,
-            _ => {}
-        }
-    }
-    None
+    walk_unquoted(trimmed, |idx, ch| match ch {
+        '=' => ControlFlow::Break(Some(idx)),
+        '#' => ControlFlow::Break(None),
+        _ => ControlFlow::Continue(()),
+    })
+    .ok()
+    .flatten()
+    .flatten()
 }
 
 fn strip_toml_inline_comment(raw: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in raw.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
+    match walk_unquoted(raw, |idx, ch| {
+        if ch == '#' {
+            ControlFlow::Break(idx)
+        } else {
+            ControlFlow::Continue(())
         }
-        if in_double {
-            match ch {
-                '\\' => escaped = true,
-                '"' => in_double = false,
-                _ => {}
-            }
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_double = true,
-            '\'' => in_single = true,
-            '#' => return &raw[..idx],
-            _ => {}
-        }
+    }) {
+        Ok(Some(idx)) => &raw[..idx],
+        _ => raw,
     }
-    raw
 }
 
 fn parse_toml_string(raw: &str) -> Option<String> {
@@ -663,43 +565,36 @@ fn parse_toml_string(raw: &str) -> Option<String> {
     {
         return Some(inner.to_string());
     }
-    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                match chars.next()? {
-                    '\\' => out.push('\\'),
-                    '"' => out.push('"'),
-                    'b' => out.push('\u{0008}'),
-                    'f' => out.push('\u{000C}'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    'u' => out.push(parse_toml_unicode_escape(&mut chars, 4)?),
-                    'U' => out.push(parse_toml_unicode_escape(&mut chars, 8)?),
-                    _ => return None,
-                }
-            } else {
-                out.push(ch);
-            }
+    let inner = trimmed.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            out.push(match chars.next()? {
+                '\\' => '\\',
+                '"' => '"',
+                'b' => '\u{0008}',
+                'f' => '\u{000C}',
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                'u' => parse_toml_unicode_escape(&mut chars, 4)?,
+                'U' => parse_toml_unicode_escape(&mut chars, 8)?,
+                _ => return None,
+            });
+        } else {
+            out.push(ch);
         }
-        return Some(out);
     }
-    None
+    Some(out)
 }
 
 fn parse_toml_unicode_escape(chars: &mut std::str::Chars<'_>, digits: usize) -> Option<char> {
-    let mut hex = String::with_capacity(digits);
-    for _ in 0..digits {
-        let c = chars.next()?;
-        if !c.is_ascii_hexdigit() {
-            return None;
-        }
-        hex.push(c);
+    let hex: String = chars.take(digits).collect();
+    if hex.len() != digits || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
     }
-    let code = u32::from_str_radix(&hex, 16).ok()?;
-    char::from_u32(code)
+    char::from_u32(u32::from_str_radix(&hex, 16).ok()?)
 }
 
 fn parse_toml_string_array(raw: &str) -> Option<Vec<String>> {
@@ -707,56 +602,10 @@ fn parse_toml_string_array(raw: &str) -> Option<Vec<String>> {
     if inner.is_empty() {
         return Some(Vec::new());
     }
-    let mut items = Vec::new();
-    let mut current = String::new();
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-
-    for ch in inner.chars() {
-        if escaped {
-            current.push(ch);
-            escaped = false;
-            continue;
-        }
-        if in_double {
-            current.push(ch);
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            current.push(ch);
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => {
-                in_double = true;
-                current.push(ch);
-            }
-            '\'' => {
-                in_single = true;
-                current.push(ch);
-            }
-            ',' => {
-                let token = current.trim();
-                if !token.is_empty() {
-                    items.push(parse_toml_string(token)?);
-                }
-                current.clear();
-            }
-            _ => current.push(ch),
-        }
-    }
-    let tail = current.trim();
-    if !tail.is_empty() {
-        items.push(parse_toml_string(tail)?);
-    }
-    Some(items)
+    split_unquoted(inner, ',')?
+        .into_iter()
+        .map(str::trim)
+        .filter(|tok| !tok.is_empty())
+        .map(parse_toml_string)
+        .collect()
 }
