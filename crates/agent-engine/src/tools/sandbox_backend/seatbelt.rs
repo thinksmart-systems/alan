@@ -164,7 +164,13 @@ fn seatbelt_profile_with_network_rule(
     // tampering is instead blocked by the path-guard parser (direct +
     // shell-wrapper-nested path writes), which leaves program-internal writes
     // (git porcelain, memory) intact.
-    // The OS sandbox's role here is the host_mount + network boundary.
+    let protected_subpath_write_blocks =
+        seatbelt_protected_subpath_write_denies(&canonical_writables);
+    // Deny writes to `.git/hooks`, `.git/config`, `.agents`, and `.alan` at the
+    // macOS Seatbelt kernel boundary (case-insensitively for APFS) while
+    // leaving ordinary git staging/commit objects (`.git/index`, `.git/HEAD`,
+    // `.git/objects`, `.git/refs`) and explicitly granted `.alan` memory roots
+    // writable.
     format!(
         "(version 1)\n\
          (allow default)\n\
@@ -173,8 +179,42 @@ fn seatbelt_profile_with_network_rule(
          (deny file-write*)\n\
          {write_allows}\n\
          {read_deny_write_blocks}\
+         {protected_subpath_write_blocks}\
          (allow file-write-data (literal \"/dev/null\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))\n"
     )
+}
+
+fn seatbelt_protected_subpath_write_denies(canonical_writables: &[PathBuf]) -> String {
+    let mut rules = String::new();
+    let mut emitted = std::collections::BTreeSet::new();
+    for writable in canonical_writables {
+        let canonical = writable.display().to_string();
+        if !emitted.insert(canonical.clone()) {
+            continue;
+        }
+        let quoted = sbpl_quote(&canonical);
+        // Preserve writes when the writable root itself is an explicitly
+        // mounted `.alan` subtree (e.g. channel-scoped process memory).
+        let writable_is_under_alan = writable.components().any(|component| {
+            matches!(
+                component,
+                Component::Normal(name)
+                    if name.to_str().is_some_and(|segment| segment.eq_ignore_ascii_case(".alan"))
+            )
+        });
+        let alan_branch = if writable_is_under_alan {
+            ""
+        } else {
+            " (regex #\"/\\.[aA][lL][aA][nN](/|$)\")"
+        };
+        rules.push_str(&format!(
+            "(deny file-write* file-clone file-link (require-all (subpath {quoted}) (require-any \
+             (regex #\"/\\.[gG][iI][tT]/[hH][oO][oO][kK][sS](/|$)\") \
+             (regex #\"/\\.[gG][iI][tT]/[cC][oO][nN][fF][iI][gG](\\.[^/]+|/|$)\") \
+             (regex #\"/\\.[aA][gG][eE][nN][tT][sS](/|$)\"){alan_branch})))\n"
+        ));
+    }
+    rules
 }
 
 /// Re-allow reading explicitly Host-staged CoW workspace trees located under
@@ -226,20 +266,24 @@ pub(crate) fn seatbelt_layer2_secret_read_denies(
     {
         ambient_temp_roots.push(PathBuf::from(tmpdir.trim_end_matches('/')));
     }
-    let subpath_roots = roots.iter().chain(ambient_temp_roots.iter()).chain(
-        targets
-            .external_symlink_dirs
-            .iter()
-            .filter(|dir| !is_system_tls_cert_prefix(dir)),
-    );
+    let home_roots = layer2_global_home_roots(read_denylist);
+    let subpath_roots = roots
+        .iter()
+        .chain(home_roots.iter())
+        .chain(ambient_temp_roots.iter())
+        .chain(targets.external_symlink_dirs.iter());
     for root in subpath_roots {
         for canonical in read_deny_target_strings(root) {
-            if !emitted_subpaths.insert(canonical.clone()) {
+            let canonical_path = Path::new(&canonical);
+            if is_system_tls_cert_path(canonical_path)
+                || !emitted_subpaths.insert(canonical.clone())
+            {
                 continue;
             }
             let quoted = sbpl_quote(&canonical);
+            let tls_exclusions = system_tls_exclusions_for_ancestor(canonical_path);
             rules.push_str(&format!(
-                "(deny file-read-data file-write* file-clone file-link (require-all (subpath {quoted}) (require-any \
+                "(deny file-read-data file-write* file-clone file-link (require-all (subpath {quoted}){tls_exclusions} (require-any \
                  (require-all (regex #\"/\\.[eE][nN][vV](\\.[^/]+)?$\") \
                  (require-not (regex #\"/\\.[eE][nN][vV]\\.([eE][xX][aA][mM][pP][lL][eE]|[sS][aA][mM][pP][lL][eE]|[tT][eE][mM][pP][lL][aA][tT][eE])$\"))) \
                  (regex #\"/[^/]*\\.([pP][eE][mM]|[kK][eE][yY]|[pP]12)$\") \
@@ -330,8 +374,50 @@ fn emit_ancestor_unlink_locks(
     }
 }
 
+const SYSTEM_TLS_ROOTS: &[&str] = &["/etc/ssl", "/private/etc/ssl", "/System/Library/OpenSSL"];
+
+fn layer2_global_home_roots(read_denylist: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+    {
+        roots.push(home);
+    }
+    // Also cover synthetic home roots inferred from `read_denylist` (e.g.
+    // `<home>/.ssh`) so unmounted sibling repos under a test/override home
+    // enforce the same global Layer 2 protection.
+    for entry in read_denylist {
+        if entry
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == ".ssh")
+            && let Some(parent) = entry.parent()
+            && !parent.as_os_str().is_empty()
+            && !roots.iter().any(|existing| existing == parent)
+        {
+            roots.push(parent.to_path_buf());
+        }
+    }
+    roots
+}
+
+fn system_tls_exclusions_for_ancestor(path: &Path) -> String {
+    let mut exclusions = String::new();
+    for sys_root in SYSTEM_TLS_ROOTS {
+        let sys_path = Path::new(sys_root);
+        if sys_path.starts_with(path) && sys_path != path {
+            exclusions.push_str(&format!(
+                " (require-not (subpath {}))",
+                sbpl_quote(sys_root)
+            ));
+        }
+    }
+    exclusions
+}
+
 fn is_system_tls_cert_prefix(path: &Path) -> bool {
-    const SYSTEM_TLS_ROOTS: &[&str] = &["/etc/ssl", "/private/etc/ssl", "/System/Library/OpenSSL"];
     SYSTEM_TLS_ROOTS.iter().any(|sys_root| {
         let sys_path = Path::new(sys_root);
         sys_path.starts_with(path) || path.starts_with(sys_path)
@@ -339,7 +425,6 @@ fn is_system_tls_cert_prefix(path: &Path) -> bool {
 }
 
 fn is_system_tls_cert_path(path: &Path) -> bool {
-    const SYSTEM_TLS_ROOTS: &[&str] = &["/etc/ssl", "/private/etc/ssl", "/System/Library/OpenSSL"];
     SYSTEM_TLS_ROOTS
         .iter()
         .any(|sys_root| path.starts_with(Path::new(sys_root)))

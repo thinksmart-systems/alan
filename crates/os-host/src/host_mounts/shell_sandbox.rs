@@ -210,20 +210,26 @@ pub(super) fn build_shell_sandbox_for_mount(
     selected: &NativeToolMount,
 ) -> Sandbox {
     let sandbox_mounts = sandbox_host_mounts(mounts);
-    // Keep the cwd grant first for command/runtime inspection.
+    // Keep the cwd grant first for command/runtime inspection. Omit the broad
+    // `workstation_read_root` (`$HOME` / `/mnt/workstation`) from sibling
+    // shell mounts when `selected` is a narrower project mount; Personal Root
+    // still reads `/mnt/workstation` through `HostDirFs` without expanding
+    // every project `bash` sandbox to `$HOME`.
     let mut shell_mounts: Vec<_> = sandbox_mounts
         .iter()
         .filter(|mount| mount.namespace_path == selected.namespace_path)
         .cloned()
         .collect();
     shell_mounts.extend(
-        sandbox_mounts
+        mounts
             .iter()
-            .filter(|mount| {
+            .zip(sandbox_mounts.iter())
+            .filter(|(native, mount)| {
                 mount.access == ReifiedMountAccess::ReadOnly
                     && mount.namespace_path != selected.namespace_path
+                    && !native.workstation_read_root
             })
-            .cloned(),
+            .map(|(_, mount)| mount.clone()),
     );
     let mut package_script_roots = Vec::with_capacity(package_scripts.len());
     for script_mount in package_scripts {

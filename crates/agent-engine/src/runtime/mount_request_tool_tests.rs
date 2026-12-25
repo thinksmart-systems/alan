@@ -402,3 +402,43 @@ async fn jit_ro_lease_settles_immediately_without_human_yield() {
     assert_eq!(result["access"], "read_only");
     assert!(!result.to_string().contains("host_path"));
 }
+
+#[test]
+fn request_mount_rejects_all_canonical_reserved_namespace_roots() {
+    for root in [
+        "catalog",
+        "connections",
+        "desktop",
+        "host-mount",
+        "llm",
+        "mem",
+        "metrics",
+        "package",
+        "route",
+        "service-manager",
+        "term",
+        "work",
+    ] {
+        for candidate in [format!("/mnt/{root}"), format!("/mnt/{root}/sub")] {
+            let err = parse_mount_request(&json!({
+                "namespace_path": candidate,
+                "access": "read_only",
+                "reason": "reserved root contract check"
+            }))
+            .unwrap_err();
+            assert!(
+                err.contains("reserved mount root"),
+                "expected reserved root rejection for {candidate}, got: {err}"
+            );
+        }
+    }
+    // Logical `/mnt/catalog/repos/<id>` remains allowed for JIT workstation resolution.
+    assert!(
+        parse_mount_request(&json!({
+            "namespace_path": "/mnt/catalog/repos/demo",
+            "access": "read_only",
+            "reason": "sibling repo lookup"
+        }))
+        .is_ok()
+    );
+}

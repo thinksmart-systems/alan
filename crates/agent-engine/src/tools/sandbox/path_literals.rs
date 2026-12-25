@@ -563,10 +563,11 @@ pub(super) fn looks_like_path_token(token: &str) -> bool {
 }
 
 pub(super) fn looks_like_bare_protected_subpath_token(token: &str) -> bool {
+    let trimmed = token.trim_end_matches('/');
     PROTECTED_SUBPATHS
         .iter()
         .copied()
-        .any(|protected| token.trim_end_matches('/') == protected)
+        .any(|protected| super::path_safety::protected_subpath_matches(protected, trimmed))
 }
 
 pub(super) fn path_like_subtokens(token: &str) -> Vec<&str> {

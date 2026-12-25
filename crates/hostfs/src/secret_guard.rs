@@ -103,6 +103,13 @@ impl SingleUseSecretReads {
         }
     }
 
+    pub(crate) fn revoke(&mut self, caller_id: Option<u64>, rel: &[String]) -> bool {
+        let before = self.permits.len();
+        self.permits
+            .retain(|existing| existing.caller_id != caller_id || !rel_matches(&existing.rel, rel));
+        self.permits.len() != before
+    }
+
     pub(crate) fn clear(&mut self) {
         self.permits.clear();
     }
@@ -165,6 +172,16 @@ impl HostDirFs {
         rel: &[String],
     ) -> Result<(), ErrorCode> {
         self.grant_single_use_secret_read_inner(Some(caller_id), rel)
+    }
+
+    /// Revoke any unconsumed single-use Layer 2 secret read permit previously
+    /// granted to `caller_id` for `rel` (e.g. when approval rolls back after
+    /// concurrent grant/process revocation).
+    pub fn revoke_single_use_secret_read_for_caller(&self, caller_id: u64, rel: &[String]) -> bool {
+        let Ok(mut state) = self.live_state() else {
+            return false;
+        };
+        state.secret_reads.revoke(Some(caller_id), rel)
     }
 
     /// Return a caller-scoped [`FileServer`] view over this export whose fids
@@ -812,6 +829,101 @@ mod tests {
                 64
             ),
             Ok(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn layer2_write_create_remove_and_permit_revoke_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(dir.path().join(".env.example"), "EXAMPLE=1\n").unwrap();
+        std::fs::create_dir_all(dir.path().join(".ssh")).unwrap();
+        std::fs::write(dir.path().join(".ssh/id_rsa"), "KEY").unwrap();
+
+        let policy = HostDirPolicy::for_host_mount(
+            dir.path(),
+            &[dir.path().join(".ssh")],
+            &[".git", ".alan", ".agents"],
+        );
+        let fs = Arc::new(
+            HostDirFs::new(dir.path(), HostDirAccess::ReadWrite)
+                .unwrap()
+                .with_policy(policy),
+        );
+
+        // Stat reports Layer 2 files as non-writable while templates stay writable.
+        fs.walk(Fid::ROOT, Fid::new(1), &[".env".into()])
+            .await
+            .unwrap();
+        assert!(!fs.stat(Fid::new(1)).await.unwrap().writable);
+        for mode in [
+            OpenMode::Write,
+            OpenMode::WriteExclusive,
+            OpenMode::ReadWrite,
+        ] {
+            assert_eq!(
+                fs.open(Fid::new(1), mode).await,
+                Err(ErrorCode::SecretRedacted),
+                "Layer 2 open({mode:?}) must fail with SecretRedacted"
+            );
+        }
+        assert_eq!(
+            fs.remove(Fid::new(1)).await,
+            Err(ErrorCode::SecretRedacted),
+            "Layer 2 remove must fail with SecretRedacted"
+        );
+        fs.clunk(Fid::new(1)).await.unwrap();
+
+        // Creating new Layer 2 files fails with SecretRedacted; Layer 1 returns NoAccess.
+        for secret_name in [
+            ".env.prod",
+            "server.key",
+            "cert.pem",
+            "gcp_credentials.json",
+        ] {
+            assert_eq!(
+                fs.create(Fid::ROOT, Fid::new(2), secret_name, FileKind::File)
+                    .await,
+                Err(ErrorCode::SecretRedacted),
+                "creating {secret_name} must fail with SecretRedacted"
+            );
+        }
+        assert_eq!(
+            fs.create(Fid::ROOT, Fid::new(2), ".ssh", FileKind::Dir)
+                .await,
+            Err(ErrorCode::NoAccess)
+        );
+        // Templates remain writable and removable.
+        fs.walk(Fid::ROOT, Fid::new(3), &[".env.example".into()])
+            .await
+            .unwrap();
+        assert!(fs.stat(Fid::new(3)).await.unwrap().writable);
+        fs.open(Fid::new(3), OpenMode::Write).await.unwrap();
+        fs.write(Fid::new(3), 0, b"UPDATED=1\n").await.unwrap();
+        fs.clunk(Fid::new(3)).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".env.example")).unwrap(),
+            "UPDATED=1\n"
+        );
+
+        // Revoking an unconsumed caller-scoped permit removes it so subsequent open fails closed.
+        let caller = fs.scoped_for_caller(42);
+        fs.grant_single_use_secret_read_for_caller(42, &[".env".into()])
+            .unwrap();
+        assert!(fs.revoke_single_use_secret_read_for_caller(42, &[".env".into()]));
+        assert!(!fs.revoke_single_use_secret_read_for_caller(42, &[".env".into()]));
+        caller
+            .walk(Fid::ROOT, Fid::new(4), &[".env".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            caller.open(Fid::new(4), OpenMode::Read).await,
+            Err(ErrorCode::SecretRedacted)
+        );
+        caller.clunk(Fid::new(4)).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".env")).unwrap(),
+            "SECRET=1\n"
         );
     }
 }

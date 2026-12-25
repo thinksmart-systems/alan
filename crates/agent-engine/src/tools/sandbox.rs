@@ -407,6 +407,7 @@ impl Sandbox {
             ));
         }
         self.ensure_path_not_read_denied(path, "write")?;
+        self.ensure_path_not_layer2_secret(path, "write")?;
         self.ensure_path_not_protected(path, "write")?;
         self.ensure_path_not_multiply_linked(path, "write")?;
 
@@ -550,7 +551,14 @@ impl Sandbox {
                 .await;
         }
 
-        let mut command = self.build_confined_command(cmd, cwd, allow_network, backend)?;
+        let sandbox_for_build = self.clone();
+        let cmd_owned = cmd.to_string();
+        let cwd_owned = cwd.to_path_buf();
+        let mut command = tokio::task::spawn_blocking(move || {
+            sandbox_for_build.build_confined_command(&cmd_owned, &cwd_owned, allow_network, backend)
+        })
+        .await
+        .map_err(|err| anyhow!("failed to build confined command on blocking pool: {err}"))??;
         command
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -600,7 +608,20 @@ impl Sandbox {
         timeout: Option<Duration>,
         allow_network: bool,
     ) -> Result<ExecResult> {
-        let input = self.reified_namespace_input_for_command(cmd, cwd, allow_network)?;
+        let sandbox_for_plan = self.clone();
+        let cmd_owned = cmd.to_string();
+        let cwd_owned = cwd.to_path_buf();
+        let input = tokio::task::spawn_blocking(move || {
+            sandbox_for_plan.reified_namespace_input_for_command(
+                &cmd_owned,
+                &cwd_owned,
+                allow_network,
+            )
+        })
+        .await
+        .map_err(|err| {
+            anyhow!("failed to build reified namespace input on blocking pool: {err}")
+        })??;
         #[cfg(target_os = "linux")]
         let input = super::reified_namespace::configure_linux_command_environment(
             input,

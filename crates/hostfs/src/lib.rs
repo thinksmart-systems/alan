@@ -338,11 +338,6 @@ impl HostDirFs {
                 }
             },
             OpenMode::ReadWrite => {
-                if self.policy.is_layer2_redacted(&rel)
-                    && self.entry_kind_for_rel(&rel)? == HostEntryKind::File
-                {
-                    return Err(ErrorCode::SecretRedacted);
-                }
                 let handle = self.existing_handle(&rel)?;
                 let qid = self.qid_for_metadata(&handle.metadata)?;
                 if qid.kind == FileKind::Dir {
@@ -444,9 +439,9 @@ impl HostDirFs {
         ) {
             return Err(ErrorCode::NoAccess);
         }
-        if self.policy.check_write(&fid_state.rel).is_err() {
+        if let Err(err) = self.policy.check_write(&fid_state.rel) {
             fid_state.write_failed = true;
-            return Err(ErrorCode::NoAccess);
+            return Err(err);
         }
         match self.entry_kind_for_rel(&fid_state.rel) {
             Ok(HostEntryKind::File) => {}

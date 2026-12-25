@@ -125,14 +125,21 @@ impl HostDirPolicy {
     }
 
     /// Whether `rel` is subject to Layer 2 filename-pattern redaction (visible in
-    /// `readdir`/`stat`, denied on `open`/`read` with `SecretRedacted` unless a
-    /// single-use override is active).
+    /// `readdir`/`stat`, denied on `open`/`read`/`write`/`create`/`remove` with
+    /// `SecretRedacted` unless a single-use read override is active).
     pub(crate) fn is_layer2_redacted(&self, rel: &[String]) -> bool {
         self.redact_secret_filenames
             && !self.is_read_denied(rel)
             && rel
                 .last()
                 .is_some_and(|name| crate::secret_guard::is_layer2_secret_filename(name))
+    }
+
+    /// Whether `[parent_rel..., child_name]` matches Layer 2 filename-pattern redaction.
+    pub(crate) fn is_child_layer2_redacted(&self, parent_rel: &[String], child_name: &str) -> bool {
+        self.redact_secret_filenames
+            && !self.is_child_read_denied(parent_rel, child_name)
+            && crate::secret_guard::is_layer2_secret_filename(child_name)
     }
 
     /// Whether writes, creates, or removes at `rel` are blocked by policy.
@@ -142,6 +149,7 @@ impl HostDirPolicy {
             || rel
                 .iter()
                 .any(|segment| self.is_protected_component(segment))
+            || self.is_layer2_redacted(rel)
     }
 
     /// Whether creating `child_name` under `parent_rel` is blocked by policy.
@@ -152,6 +160,7 @@ impl HostDirPolicy {
             || parent_rel
                 .iter()
                 .any(|segment| self.is_protected_component(segment))
+            || self.is_child_layer2_redacted(parent_rel, child_name)
     }
 
     pub(crate) fn check_read(&self, rel: &[String]) -> Result<(), ErrorCode> {
@@ -163,10 +172,17 @@ impl HostDirPolicy {
     }
 
     pub(crate) fn check_write(&self, rel: &[String]) -> Result<(), ErrorCode> {
-        if self.is_write_protected(rel) {
-            Err(ErrorCode::NoAccess)
-        } else {
+        if !self.is_write_protected(rel) {
             Ok(())
+        } else if self.is_layer2_redacted(rel)
+            && !self.root_write_protected
+            && !rel
+                .iter()
+                .any(|segment| self.is_protected_component(segment))
+        {
+            Err(ErrorCode::SecretRedacted)
+        } else {
+            Err(ErrorCode::NoAccess)
         }
     }
 
@@ -175,10 +191,18 @@ impl HostDirPolicy {
         parent_rel: &[String],
         child_name: &str,
     ) -> Result<(), ErrorCode> {
-        if self.is_child_write_protected(parent_rel, child_name) {
-            Err(ErrorCode::NoAccess)
-        } else {
+        if !self.is_child_write_protected(parent_rel, child_name) {
             Ok(())
+        } else if self.is_child_layer2_redacted(parent_rel, child_name)
+            && !self.root_write_protected
+            && !self.is_protected_component(child_name)
+            && !parent_rel
+                .iter()
+                .any(|segment| self.is_protected_component(segment))
+        {
+            Err(ErrorCode::SecretRedacted)
+        } else {
+            Err(ErrorCode::NoAccess)
         }
     }
 

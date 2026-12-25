@@ -315,14 +315,12 @@ async fn start_scoped_canonical_session(
     }
 
     let opened = HostCommandPlane::new(paths.clone())
-        .open_session(OpenSessionRequest {
-            cwd: granted_cwd.map(|cwd| cwd.namespace_path.to_string_lossy().into_owned()),
-            trust_posture: Some(posture),
-            llm_connection: None,
-            ephemeral_rollout: Some(args.ephemeral),
+        .open_session(canonical_open_session_request(
+            granted_cwd.map(|cwd| cwd.namespace_path.to_string_lossy().into_owned()),
+            posture,
+            args.ephemeral,
             host_mounts,
-            external_trigger: false,
-        })
+        ))
         .await?;
 
     let setup = async {
@@ -852,6 +850,24 @@ async fn tool_stop(registry: &McpRegistry, args: Value) -> Result<Value> {
     Ok(json!({ "stopped": true }))
 }
 
+fn canonical_open_session_request(
+    cwd: Option<String>,
+    posture: TrustPosture,
+    ephemeral: bool,
+    host_mounts: Vec<SessionMountSpec>,
+) -> OpenSessionRequest {
+    OpenSessionRequest {
+        cwd,
+        trust_posture: Some(posture),
+        llm_connection: None,
+        ephemeral_rollout: Some(ephemeral),
+        host_mounts,
+        // MCP automation sessions are always externally triggered so JIT
+        // workstation leases cannot auto-approve without human confirmation.
+        external_trigger: true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -946,5 +962,19 @@ mod tests {
             serde_json::from_str(missing_inst["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(payload["error_code"], "UNKNOWN_INSTANCE");
         assert!(payload["remediation"].as_str().is_some());
+    }
+
+    #[test]
+    fn canonical_mcp_open_session_request_always_sets_external_trigger() {
+        let req = canonical_open_session_request(
+            Some("/mnt/project".to_string()),
+            TrustPosture::Governed,
+            true,
+            Vec::new(),
+        );
+        assert!(
+            req.external_trigger,
+            "MCP automation sessions must default to external_trigger: true"
+        );
     }
 }

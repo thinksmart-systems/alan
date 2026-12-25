@@ -140,12 +140,15 @@ fn pre_refactor_single_host_mount_profile(host_mount_root: &Path, allow_network:
     } else {
         "(deny network*)\n"
     };
+    let protected_subpath_write_blocks =
+        seatbelt_protected_subpath_write_denies(&[PathBuf::from(&canonical_root)]);
     format!(
         "(version 1)\n\
          (allow default)\n\
          {network_rule}\
          (deny file-write*)\n\
          {write_allows}\n\
+         {protected_subpath_write_blocks}\
          (allow file-write-data (literal \"/dev/null\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))\n"
     )
 }
@@ -529,4 +532,158 @@ fn seatbelt_enforces_layer2_secret_read_data_redaction_while_keeping_readdir_and
             String::from_utf8_lossy(&out.stdout)
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seatbelt_blocks_unmounted_sibling_repo_and_late_symlinks_under_home_while_allowing_tls() {
+    if !super::super::seatbelt_available() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let canonical_home = std::fs::canonicalize(home.path()).unwrap();
+    let mounted_repo = canonical_home.join("repo_a");
+    let unmounted_sibling = canonical_home.join("repo_b");
+    std::fs::create_dir_all(&mounted_repo).unwrap();
+    std::fs::create_dir_all(&unmounted_sibling).unwrap();
+    std::fs::write(unmounted_sibling.join(".env"), "SIBLING_SECRET=42\n").unwrap();
+    std::fs::write(unmounted_sibling.join("private.key"), "SIBLING_KEY\n").unwrap();
+    std::fs::write(
+        unmounted_sibling.join(".env.example"),
+        "SIBLING_EXAMPLE=1\n",
+    )
+    .unwrap();
+
+    let denylist = SandboxSpec::sensitive_read_denylist_for_home(&canonical_home);
+    let mut profile = seatbelt_profile(std::slice::from_ref(&mounted_repo), &denylist, false);
+    profile.push_str(
+        &seatbelt_layer2_secret_read_denies(
+            std::slice::from_ref(&mounted_repo),
+            &denylist,
+            std::slice::from_ref(&mounted_repo),
+            &[],
+        )
+        .unwrap(),
+    );
+
+    let run = |script: String| {
+        std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &profile, "/bin/sh", "-c", &script])
+            .output()
+            .unwrap()
+    };
+
+    let example = run(format!(
+        "cat '{}'",
+        unmounted_sibling.join(".env.example").display()
+    ));
+    if !example.status.success() {
+        return; // Restricted CI runner cannot invoke sandbox-exec.
+    }
+    assert_eq!(example.stdout, b"SIBLING_EXAMPLE=1\n");
+
+    // Unmounted sibling repo Layer 2 files and runtime-created symlinks to them are blocked.
+    for cmd in [
+        format!("cat '{}'", unmounted_sibling.join(".env").display()),
+        format!("cat '{}'", unmounted_sibling.join("private.key").display()),
+        format!(
+            "ln -s '{}' '{}/late_env' && cat '{}/late_env'",
+            unmounted_sibling.join(".env").display(),
+            mounted_repo.display(),
+            mounted_repo.display()
+        ),
+        format!(
+            "ln -s '{}' '{}/late_key' && cat '{}/late_key'",
+            unmounted_sibling.join("private.key").display(),
+            mounted_repo.display(),
+            mounted_repo.display()
+        ),
+    ] {
+        let out = run(cmd.clone());
+        assert!(!out.status.success(), "Seatbelt must deny `{cmd}`");
+        assert!(out.stdout.is_empty(), "Seatbelt leaked stdout for `{cmd}`");
+    }
+
+    // System TLS root certificates remain readable.
+    if Path::new("/etc/ssl/cert.pem").exists() {
+        let tls = run("head -c 32 /etc/ssl/cert.pem".to_string());
+        assert!(tls.status.success(), "/etc/ssl/cert.pem must stay readable");
+        assert!(!tls.stdout.is_empty());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seatbelt_blocks_protected_subpath_writes_case_insensitively_while_allowing_git_index_and_memory()
+{
+    if !super::super::seatbelt_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let repo = std::fs::canonicalize(root.path()).unwrap().join("repo");
+    std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+    std::fs::create_dir_all(repo.join(".agents")).unwrap();
+    std::fs::create_dir_all(repo.join(".alan")).unwrap();
+    std::fs::write(repo.join(".git/config"), "[core]\n").unwrap();
+
+    let profile = seatbelt_profile(std::slice::from_ref(&repo), &[], false);
+    let run = |script: String| {
+        std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &profile, "/bin/sh", "-c", &script])
+            .output()
+            .unwrap()
+    };
+
+    // Normal repo + git index/commit writes succeed.
+    let allowed = run(format!(
+        "echo ok > '{0}/normal.txt' && echo idx > '{0}/.git/index' && echo msg > '{0}/.git/COMMIT_EDITMSG'",
+        repo.display()
+    ));
+    if !allowed.status.success() {
+        return;
+    }
+
+    // Direct writes (including uppercase APFS case variants) to protected subpaths fail at kernel.
+    for rel in [
+        ".git/hooks/pre-commit",
+        ".GIT/HOOKS/evil",
+        ".git/config",
+        ".git/config.lock",
+        ".agents/evil.md",
+        ".AGENTS/evil.md",
+        ".alan/evil.toml",
+        ".ALAN/evil.toml",
+    ] {
+        let target = repo.join(rel);
+        let out = run(format!("echo pwn > '{}'", target.display()));
+        assert!(
+            !out.status.success(),
+            "Seatbelt must deny kernel write to {rel}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(repo.join(".git/config")).unwrap(),
+        "[core]\n"
+    );
+
+    // Explicitly mounted `.alan` process memory dir stays writable.
+    let mem_dir = std::fs::canonicalize(root.path())
+        .unwrap()
+        .join(".alan/memory");
+    std::fs::create_dir_all(&mem_dir).unwrap();
+    let mem_profile = seatbelt_profile(std::slice::from_ref(&mem_dir), &[], false);
+    let mem_write = std::process::Command::new("/usr/bin/sandbox-exec")
+        .args([
+            "-p",
+            &mem_profile,
+            "/bin/sh",
+            "-c",
+            &format!("echo ok > '{}/note.md'", mem_dir.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        mem_write.status.success(),
+        "explicitly mounted .alan/memory root must remain writable"
+    );
 }

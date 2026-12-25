@@ -21,15 +21,22 @@ const JIT_RO_LEASE_PROVENANCE: &str = "jit-ro-lease";
 
 pub(crate) use runtime_inputs::MountRequestRuntime;
 
+/// Canonical reserved `/mnt/<root>` namespace segments synchronized with
+/// `alan-service-manager` (`embed_mounts::RESERVED_MOUNT_NAMESPACE_ROOTS` and
+/// `host_mount`).
 const RESERVED_MOUNT_NAMESPACE_ROOTS: &[&str] = &[
     "catalog",
     "connections",
+    "desktop",
     "host-mount",
     "llm",
     "mem",
+    "metrics",
     "package",
     "route",
     "service-manager",
+    "term",
+    "work",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
