@@ -62,7 +62,7 @@ jobs:
             echo "gui=$(match '^(Cargo\.toml|Cargo\.lock|\.cargo/|apps/alan-gui/|crates/ap/|crates/shell/|crates/agent-protocol/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
             echo "ios=$(match '^(Cargo\.toml|Cargo\.lock|\.cargo/|apps/alan-ios/|crates/ap/|crates/shell/|crates/agent-protocol/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
             echo "apns=$(match '^(services/apns-wake-bridge/|\.github/workflows/ci\.yml)')"
-            echo "formal=$(match '^(formal/|crates/kernel/src/(mountfs|process)|crates/agent-engine/src/(agent_machine/transition|runtime/transition)|justfile$|\.github/workflows/ci\.yml)')"
+            echo "formal=$(match '^(formal/|crates/kernel/src/(mountfs|process)|crates/agent-engine/src/(agent_machine/(transition|context_taint)|runtime/transition|policy/taint)|crates/service-manager/src/(remote_access|browserfs|desktopfs|companion_term)/|crates/os-host/src/remote_iroh/|justfile$|\.github/workflows/ci\.yml)')"
             echo "openspec=$(match '^(openspec/|scripts/.*openspec|\.github/workflows/ci\.yml)')"
           } >> "$GITHUB_OUTPUT"
 

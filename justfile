@@ -94,12 +94,20 @@ formal-check:
     quint typecheck formal/ios_pairing_lifecycle.qnt
     quint test --backend=typescript formal/ios_pairing_lifecycle.qnt
     quint run --backend=typescript --invariant=safetyInv --max-samples=1000 --max-steps=50 formal/ios_pairing_lifecycle.qnt
+    quint typecheck formal/remote_delegation.qnt
+    quint test --backend=typescript formal/remote_delegation.qnt
+    quint run --backend=typescript --invariant=safetyInv --max-samples=1000 --max-steps=50 formal/remote_delegation.qnt
+    quint typecheck formal/taint_and_takeover.qnt
+    quint test --backend=typescript formal/taint_and_takeover.qnt
+    quint run --backend=typescript --invariant=safetyInv --max-samples=1000 --max-steps=50 formal/taint_and_takeover.qnt
 
 # Symbolically check reachable lifecycle states through four transitions (Java 21).
 formal-verify:
     quint verify --backend=apalache --apalache-version=0.62.4 --invariant=safetyInv --max-steps=4 formal/mountfs_lifecycle.qnt
     quint verify --backend=apalache --apalache-version=0.62.4 --invariant=safetyInv --max-steps=4 formal/agent_transition.qnt
     quint verify --backend=apalache --apalache-version=0.62.4 --invariant=safetyInv --max-steps=4 formal/ios_pairing_lifecycle.qnt
+    quint verify --backend=apalache --apalache-version=0.62.4 --invariant=safetyInv --max-steps=4 formal/remote_delegation.qnt
+    quint verify --backend=apalache --apalache-version=0.62.4 --invariant=safetyInv --max-steps=4 formal/taint_and_takeover.qnt
 
 # Run structural Rust & TypeScript AST checks via ast-grep
 ast-check:
