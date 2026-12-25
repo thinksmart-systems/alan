@@ -7,15 +7,35 @@ pub(crate) fn send_control(
     tip: impl IntoReactive<SharedString>,
 ) -> View {
     row()
+        .relative()
         .w(px(28.))
         .h(px(28.))
         .rounded(px(8.))
         .justify_center()
         .flex_shrink_0()
         .bg(move || if empty() { ink::well() } else { ink::action() })
+        .bg_linear_to_b()
+        .gradient_from(move || {
+            if empty() {
+                ink::well()
+            } else {
+                crate::tactile::primary_grad_from()
+            }
+        })
+        .gradient_to(move || {
+            if empty() {
+                ink::well()
+            } else {
+                crate::tactile::primary_grad_to()
+            }
+        })
         .cursor_pointer()
-        .hover(|s| s.opacity(0.86))
+        .hover(|s| s.opacity(0.9))
         .tooltip(hint(tip))
+        .child(when(
+            move || !empty(),
+            || crate::tactile::overlay(8., crate::tactile::primary_btn),
+        ))
         .child(send_arrow(move || {
             if empty() { ink::muted() } else { hex(0xffffff) }
         }))
@@ -198,12 +218,17 @@ fn split_send(
     let steer = steer.clone();
     let interrupt = interrupt.clone();
     row()
+        .relative()
         .gap(px(0.))
         .h(px(28.))
         .rounded(px(8.))
         .bg(ink::action)
+        .bg_linear_to_b()
+        .gradient_from(crate::tactile::primary_grad_from)
+        .gradient_to(crate::tactile::primary_grad_to)
         .flex_shrink_0()
         .overflow_hidden()
+        .child(crate::tactile::overlay(8., crate::tactile::primary_btn))
         .child(bind(submit, primary, move || {
             submit_composer_or_slash(store, false)
         }))

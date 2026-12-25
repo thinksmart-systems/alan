@@ -75,14 +75,13 @@ pub fn render_usage(store: Store) -> View {
 }
 
 fn tab_surface(content: View) -> View {
-    view()
+    column()
         .relative()
         .overflow_hidden()
-        .flex()
-        .flex_col()
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))
+        .gap(px(0.0))
         .bg(ink::window)
         .child(content)
 }
@@ -110,21 +109,14 @@ fn parse_grant_row(raw: &str) -> (String, String) {
     }
 }
 
-fn policy_pill(label: impl IntoReactive<SharedString>) -> View {
-    tag(label)
-}
-
 fn mnt_tab(store: Store) -> View {
-    let body_view = view()
-        .flex()
-        .flex_col()
+    let body_view = column()
         .gap(px(20.0))
         .p(px(16.0))
         .child(project_mounts_section(store))
         .child(memory_section(store))
         .child(inbox_section(store));
-
-    view().flex().flex_col().flex_1().min_h(px(0.0)).child(
+    column().flex_1().min_h(px(0.0)).gap(px(0.0)).child(
         scroll()
             .flex_1()
             .min_h(px(0.0))
@@ -173,9 +165,7 @@ fn project_mounts_section(store: Store) -> View {
         }
     };
 
-    view()
-        .flex()
-        .flex_col()
+    column()
         .gap(px(8.0))
         .child(
             row()
@@ -232,7 +222,7 @@ fn project_mounts_section(store: Store) -> View {
                     .gap(px(6.0))
                     .child(caption("Project backing"))
                     .child(view().flex_1())
-                    .child(policy_pill(label))
+                    .child(tag(label))
                     .child(caption(subtag.unwrap_or_default()))
             },
         ))
@@ -260,9 +250,7 @@ fn project_mounts_section(store: Store) -> View {
         .child(when(
             move || !store.mount_chips.with(Vec::is_empty),
             move || {
-                view()
-                    .flex()
-                    .flex_col()
+                column()
                     .gap(px(4.0))
                     .child(caption(
                         "Pending Mount Chips (RO default · click toggles RW)",
@@ -317,16 +305,12 @@ fn project_mounts_section(store: Store) -> View {
         .child(when(
             move || store.focused().is_some(),
             move || {
-                view()
-                    .flex()
-                    .flex_col()
+                column()
                     .gap(px(6.0))
                     .child(when(
                         move || !jit_leases().is_empty(),
                         move || {
-                            view()
-                                .flex()
-                                .flex_col()
+                            column()
                                 .gap(px(4.0))
                                 .child(caption("JIT Read-Only Leases (Workstream-scoped)"))
                                 .child(each(
@@ -348,7 +332,7 @@ fn project_mounts_section(store: Store) -> View {
                                                     .gap(px(6.0))
                                                     .child(path(lease.namespace_path))
                                                     .child(view().flex_1())
-                                                    .child(policy_pill(badge))
+                                                    .child(tag(badge))
                                                     .child(button_sized(
                                                         "Revoke",
                                                         Tone::Danger,
@@ -372,22 +356,26 @@ fn project_mounts_section(store: Store) -> View {
                     .child(when(
                         move || !static_grants().is_empty(),
                         move || {
-                            view().flex().flex_col().gap(px(3.0)).child(each(
+                            card().px(px(10.0)).py(px(2.0)).gap(px(0.0)).child(each(
                                 static_grants,
                                 Clone::clone,
-                                move |entry, _| {
+                                move |entry, idx| {
                                     let (ns, mode) = entry.get();
-                                    row()
-                                        .px(px(8.0))
-                                        .py(px(4.0))
-                                        .rounded(px(crate::components::R_MD))
-                                        .border_1()
-                                        .border_color(ink::line)
-                                        .bg(ink::card)
-                                        .gap(px(6.0))
-                                        .child(path(ns))
-                                        .child(view().flex_1())
-                                        .child(policy_pill(mode))
+                                    column()
+                                        .gap(px(0.0))
+                                        .child(when(move || idx.get() > 0, divider_h))
+                                        .child(
+                                            row()
+                                                .py(px(7.0))
+                                                .gap(px(8.0))
+                                                .child(symbol_sized(
+                                                    include_str!("../assets/iconmcp/folder.path"),
+                                                    14.0,
+                                                    ink::muted,
+                                                ))
+                                                .child(path(ns).flex_1().min_w(px(0.0)).truncate())
+                                                .child(tag(mode)),
+                                        )
                                 },
                             ))
                         },
@@ -472,13 +460,40 @@ fn project_mounts_section(store: Store) -> View {
         ))
 }
 
+fn refresh_button(action: impl Fn() + 'static) -> View {
+    row()
+        .relative()
+        .overflow_hidden()
+        .h(px(28.0))
+        .px(px(10.0))
+        .gap(px(5.0))
+        .flex_shrink_0()
+        .rounded(px(R_SM))
+        .border_1()
+        .border_color(ink::line_strong)
+        .bg(ink::card)
+        .cursor_pointer()
+        .hover(|s| s.bg(ink::well()))
+        .active(|s| s.bg(ink::select()))
+        .on_press(action)
+        .child(symbol_sized(
+            include_str!("../assets/iconmcp/refresh.path"),
+            13.0,
+            ink::muted,
+        ))
+        .child(
+            small("Refresh")
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ink::text),
+        )
+        .child(crate::tactile::overlay(R_SM, crate::tactile::secondary_btn))
+}
+
 fn memory_section(store: Store) -> View {
     let entries = move || store.memory_list.get().entries;
     let domains = move || store.memory_list.get().domains;
 
-    view()
-        .flex()
-        .flex_col()
+    column()
         .gap(px(6.0))
         .child(hairline())
         .child(
@@ -488,15 +503,12 @@ fn memory_section(store: Store) -> View {
                 .child(section("Memory"))
                 .child(when(
                     move || !entries().is_empty(),
-                    move || policy_pill(move || format!("{}", entries().len())),
+                    move || tag(move || format!("{}", entries().len())),
                 ))
                 .child(view().flex_1())
-                .child(button_sized(
-                    "Refresh",
-                    Tone::Quiet,
-                    BtnSize::Xs,
-                    move || store.refresh_memory("all".into(), String::new()),
-                ))
+                .child(refresh_button(move || {
+                    store.refresh_memory("all".into(), String::new())
+                }))
                 .child(button_sized("Hub", Tone::Plain, BtnSize::Xs, move || {
                     store.open_settings_tab(SettingsTab::Memory)
                 })),
@@ -541,12 +553,10 @@ fn memory_section(store: Store) -> View {
         .child(when(
             move || store.memory_show.get().is_some(),
             move || {
-                view()
-                    .flex()
-                    .flex_col()
+                column()
                     .gap(px(4.0))
                     .p(px(8.0))
-                    .rounded(px(crate::components::R_MD))
+                    .rounded(px(R_MD))
                     .border_1()
                     .border_color(ink::line)
                     .bg(ink::well)
@@ -601,9 +611,7 @@ fn inbox_section(store: Store) -> View {
             .unwrap_or_default()
     };
 
-    view()
-        .flex()
-        .flex_col()
+    column()
         .gap(px(6.0))
         .child(hairline())
         .child(
@@ -619,7 +627,7 @@ fn inbox_section(store: Store) -> View {
                 .child(when(
                     move || store.focused_project().is_some(),
                     move || {
-                        button_sized("Refresh", Tone::Quiet, BtnSize::Xs, move || {
+                        refresh_button(move || {
                             if let Some(p) = store.focused_project() {
                                 store.refresh_project_inbox(p.canonical_root_path);
                             }
@@ -665,15 +673,11 @@ fn inbox_section(store: Store) -> View {
                 .collect::<Vec<_>>()
                 .join(" · ");
                 let meta_check = meta.clone();
-                view()
-                    .flex()
-                    .flex_col()
+                column()
                     .gap(px(0.0))
                     .child(when(move || idx.get() > 0, hairline))
                     .child(
-                        view()
-                            .flex()
-                            .flex_col()
+                        column()
                             .gap(px(2.5))
                             .py(px(6.0))
                             .child(
@@ -709,99 +713,75 @@ fn ratio(used: u64, limit: u64) -> Option<f32> {
     (limit > 0).then(|| used as f32 / limit as f32)
 }
 
+fn limit_value(used: u64, max: u64) -> String {
+    if max > 0 {
+        format!("{used} / {max}")
+    } else {
+        format!("{used} / unlimited")
+    }
+}
+
 fn usage_lines(i: &crate::state::Instance) -> (Vec<UsageLine>, Vec<UsageLine>) {
+    let ul = |label, value, ratio| UsageLine {
+        label,
+        value,
+        ratio,
+    };
     let mut tokens = Vec::new();
     if let Some(u) = &i.snap.usage {
         if u.context_window > 0 {
-            tokens.push(UsageLine {
-                label: "Context window",
-                value: format!(
-                    "{} / {}",
-                    compact_tokens(u.context_tokens),
-                    compact_tokens(u.context_window)
-                ),
-                ratio: ratio(u.context_tokens, u.context_window),
-            });
+            let v = format!(
+                "{} / {}",
+                compact_tokens(u.context_tokens),
+                compact_tokens(u.context_window)
+            );
+            tokens.push(ul(
+                "Context window",
+                v,
+                ratio(u.context_tokens, u.context_window),
+            ));
         }
-        tokens.push(UsageLine {
-            label: "Input",
-            value: compact_tokens(u.session_input_tokens),
-            ratio: None,
-        });
-        if let Some(cached) = u.session_cached_input_tokens {
-            tokens.push(UsageLine {
-                label: "Cached input",
-                value: compact_tokens(cached),
-                ratio: None,
-            });
+        tokens.push(ul("Input", compact_tokens(u.session_input_tokens), None));
+        if let Some(c) = u.session_cached_input_tokens {
+            tokens.push(ul("Cached input", compact_tokens(c), None));
         }
-        tokens.push(UsageLine {
-            label: "Output",
-            value: compact_tokens(u.session_output_tokens),
-            ratio: None,
-        });
-        if let Some(reasoning) = u.reasoning_tokens {
-            tokens.push(UsageLine {
-                label: "Reasoning (last turn)",
-                value: compact_tokens(reasoning),
-                ratio: None,
-            });
+        tokens.push(ul("Output", compact_tokens(u.session_output_tokens), None));
+        if let Some(r) = u.reasoning_tokens {
+            tokens.push(ul("Reasoning (last turn)", compact_tokens(r), None));
         }
-        tokens.push(UsageLine {
-            label: "Session total",
-            value: compact_tokens(u.session_tokens()),
-            ratio: None,
-        });
+        tokens.push(ul(
+            "Session total",
+            compact_tokens(u.session_tokens()),
+            None,
+        ));
         if let Some(cost) = u.session_cost_usd {
-            tokens.push(UsageLine {
-                label: "Session cost",
-                value: compact_cost(cost),
-                ratio: None,
-            });
+            tokens.push(ul("Session cost", compact_cost(cost), None));
         }
     }
-    let limits = i
-        .snap
-        .budget
-        .as_ref()
-        .map(|b| {
-            vec![
-                UsageLine {
-                    label: "Run time",
-                    value: if b.max_secs > 0 {
-                        format!(
-                            "{} / {}",
-                            compact_secs(b.elapsed_secs),
-                            compact_secs(b.max_secs)
-                        )
-                    } else {
-                        format!("{} / unlimited", compact_secs(b.elapsed_secs))
-                    },
-                    ratio: (b.max_secs > 0)
-                        .then(|| ratio(b.elapsed_secs, b.max_secs))
-                        .flatten(),
-                },
-                UsageLine {
-                    label: "Tool calls",
-                    value: if b.max_tool_calls > 0 {
-                        format!("{} / {}", b.tool_calls, b.max_tool_calls)
-                    } else {
-                        format!("{} / unlimited", b.tool_calls)
-                    },
-                    ratio: ratio(b.tool_calls, b.max_tool_calls),
-                },
-                UsageLine {
-                    label: "Model calls",
-                    value: if b.max_model_calls > 0 {
-                        format!("{} / {}", b.model_calls, b.max_model_calls)
-                    } else {
-                        format!("{} / unlimited", b.model_calls)
-                    },
-                    ratio: ratio(b.model_calls, b.max_model_calls),
-                },
-            ]
-        })
-        .unwrap_or_default();
+    let limits = i.snap.budget.as_ref().map_or_else(Vec::new, |b| {
+        let run = if b.max_secs > 0 {
+            format!(
+                "{} / {}",
+                compact_secs(b.elapsed_secs),
+                compact_secs(b.max_secs)
+            )
+        } else {
+            format!("{} / unlimited", compact_secs(b.elapsed_secs))
+        };
+        vec![
+            ul("Run time", run, ratio(b.elapsed_secs, b.max_secs)),
+            ul(
+                "Tool calls",
+                limit_value(b.tool_calls, b.max_tool_calls),
+                ratio(b.tool_calls, b.max_tool_calls),
+            ),
+            ul(
+                "Model calls",
+                limit_value(b.model_calls, b.max_model_calls),
+                ratio(b.model_calls, b.max_model_calls),
+            ),
+        ]
+    });
     (tokens, limits)
 }
 
@@ -885,11 +865,10 @@ fn usage_tab(store: Store) -> View {
                 )
         },
     ));
-    view()
-        .flex()
-        .flex_col()
+    column()
         .flex_1()
         .min_h(px(0.0))
+        .gap(px(0.0))
         .child(when(
             move || store.focused().is_none(),
             || {

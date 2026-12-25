@@ -420,21 +420,7 @@ fn button_view_inner(
             .font_weight(FontWeight::MEDIUM)
             .text_color(fg),
     );
-    match tone {
-        Tone::Quiet => b
-            .hover(|s| s.bg(ink::hover()).text_color(ink::text()))
-            .active(|s| s.bg(ink::select())),
-        Tone::Primary => b
-            .relative()
-            .child(crate::tactile::overlay(R_SM, crate::tactile::primary_btn))
-            .hover(|s| s.opacity(0.9))
-            .active(|s| s.opacity(0.8)),
-        Tone::Plain | Tone::Danger => b
-            .relative()
-            .child(crate::tactile::overlay(R_SM, crate::tactile::secondary_btn))
-            .hover(|s| s.bg(ink::well()))
-            .active(|s| s.bg(ink::select())),
-    }
+    crate::tactile::style_button(b, tone)
 }
 
 pub fn button_sized(
@@ -480,7 +466,7 @@ pub fn segment_view(
         .border_1()
         .border_color(move || {
             if active_border() {
-                ink::line()
+                hexa(if is_dark() { 0xffffff14 } else { 0x0000000f })
             } else {
                 ink::clear()
             }
@@ -809,20 +795,21 @@ pub fn tag_toned(
         )
 }
 
-/// Thin horizontal meter (0.0–1.0).
+/// Tactile horizontal meter (0.0–1.0).
 pub fn meter(ratio: impl Fn() -> f32 + 'static) -> View {
     let ratio = std::rc::Rc::new(ratio);
     let color_ratio = ratio.clone();
     view()
+        .relative()
         .w_full()
-        .h(px(4.0))
-        .rounded(px(R_MD))
-        .bg(ink::select)
+        .h(px(5.0))
+        .rounded(px(999.0))
+        .bg(ink::well)
         .overflow_hidden()
         .child(
             view()
                 .h_full()
-                .rounded(px(R_MD))
+                .rounded(px(999.0))
                 .w(move || Length::from(Percentage(ratio().clamp(0.0, 1.0))))
                 .bg(move || {
                     let r = color_ratio();
@@ -835,6 +822,7 @@ pub fn meter(ratio: impl Fn() -> f32 + 'static) -> View {
                     }
                 }),
         )
+        .child(crate::tactile::overlay(999.0, crate::tactile::well))
 }
 
 /// NSH base token palette JSON for the resolved appearance.
