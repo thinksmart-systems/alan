@@ -1,76 +1,8 @@
 use super::*;
 
-pub(super) fn focused_attention(store: Store) -> Vec<Attention> {
-    let Some((key, agent)) = store.with_focused(|i| (i.key().to_string(), i.agent_path())) else {
-        return Vec::new();
-    };
-    store
-        .attention()
-        .into_iter()
-        .filter(|a| a.key == key && a.agent == agent)
-        .collect()
-}
-
-/// Decisions + composer, docked at the bottom of the reading column.
+/// Unified activity shelf + composer, docked at the bottom of the reading column.
 pub(super) fn dock(store: Store) -> View {
-    reading(
-        column()
-            .gap(px(8.0))
-            .pb(px(4.))
-            .on_file_drop(move |ev: &FileDropEvent| {
-                handle_dropped_files(store, &ev.uris);
-            })
-            .child(each(
-                move || focused_attention(store),
-                Clone::clone,
-                move |a, _| crate::decision::render(store, a.get()),
-            ))
-            .child(composer(store)),
-    )
-}
-
-pub fn decode_file_url(uri: &str) -> Option<PathBuf> {
-    let trimmed = uri.trim();
-    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-    let raw_path = if let Some(rest) = without_query.strip_prefix("file://localhost/") {
-        format!("/{rest}")
-    } else if let Some(rest) = without_query.strip_prefix("file:///") {
-        format!("/{rest}")
-    } else if without_query.starts_with('/') {
-        without_query.to_string()
-    } else {
-        return None;
-    };
-    let mut bytes = Vec::with_capacity(raw_path.len());
-    let raw_bytes = raw_path.as_bytes();
-    let mut i = 0;
-    while i < raw_bytes.len() {
-        if raw_bytes[i] == b'%' && i + 2 < raw_bytes.len() {
-            let hex = std::str::from_utf8(&raw_bytes[i + 1..i + 3]).ok()?;
-            if let Ok(b) = u8::from_str_radix(hex, 16) {
-                bytes.push(b);
-                i += 3;
-                continue;
-            }
-        }
-        bytes.push(raw_bytes[i]);
-        i += 1;
-    }
-    let decoded = String::from_utf8(bytes).ok()?;
-    let trimmed_path = if decoded.len() > 1 {
-        decoded.trim_end_matches('/')
-    } else {
-        decoded.as_str()
-    };
-    Some(PathBuf::from(trimmed_path))
-}
-
-pub(super) fn handle_dropped_files(store: Store, uris: &[String]) {
-    for uri in uris {
-        if let Some(path) = decode_file_url(uri) {
-            store.add_mount_chip(path, false);
-        }
-    }
+    reading(column().gap(px(0.0)).pb(px(4.)).child(composer(store)))
 }
 
 pub(super) const SLASH_COMMANDS: &[(&str, &str, &str, &str)] = &[
@@ -227,6 +159,24 @@ pub(super) fn run_local_slash_command(store: Store, raw_cmd: &str) -> bool {
     true
 }
 
+pub(super) fn accept_slash_item(store: Store, cmd: &str, group: &str) {
+    if !run_local_slash_command(store, cmd) {
+        store.draft.set(if group == "Skill" {
+            format!("${} ", cmd.trim_start_matches('/'))
+        } else {
+            format!("{cmd} ")
+        });
+    }
+}
+
+pub(super) fn local_command_footer_label(draft: &str) -> &'static str {
+    if draft.trim_start().starts_with('!') {
+        "·   Local command"
+    } else {
+        ""
+    }
+}
+
 pub(super) fn last_whitespace_end(draft: &str) -> usize {
     draft
         .rfind(char::is_whitespace)
@@ -245,6 +195,41 @@ pub(super) fn replace_active_at_mention(draft: &str, replacement: &str) -> Strin
     format!("{}@{} ", &draft[..last_ws], replacement)
 }
 
+fn mention_rank(label: &str, q: &str) -> Option<usize> {
+    let lower = label.to_ascii_lowercase();
+    if !lower.contains(q) {
+        return None;
+    }
+    let basename = lower
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    Some(if q.is_empty() || lower == q {
+        0
+    } else if basename == q {
+        1
+    } else if basename.starts_with(q) || lower.starts_with(q) {
+        2
+    } else {
+        3
+    })
+}
+
+fn push_ranked_mention(
+    out: &mut Vec<(usize, String, &'static str)>,
+    q: &str,
+    label: String,
+    kind: &'static str,
+) {
+    if out.iter().any(|(_, existing, _)| existing == &label) {
+        return;
+    }
+    if let Some(rank) = mention_rank(&label, q) {
+        out.push((rank, label, kind));
+    }
+}
+
 pub(super) fn project_mention_candidates(
     root: Option<&Path>,
     streams: &[WorkstreamDto],
@@ -253,33 +238,11 @@ pub(super) fn project_mention_candidates(
 ) -> Vec<(String, &'static str)> {
     let q = query.trim().to_ascii_lowercase();
     let mut out = Vec::new();
-    let mut push = |label: String, kind: &'static str| {
-        let lower = label.to_ascii_lowercase();
-        if !lower.contains(&q) || out.iter().any(|(_, existing, _)| existing == &label) {
-            return;
-        }
-        let basename = lower
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .unwrap_or_default();
-        let rank = if q.is_empty() || lower == q {
-            0
-        } else if basename == q {
-            1
-        } else if basename.starts_with(&q) || lower.starts_with(&q) {
-            2
-        } else {
-            3
-        };
-        out.push((rank, label, kind));
-    };
-
     for chip in chips {
-        push(chip.display_name(), chip.mode_label());
+        push_ranked_mention(&mut out, &q, chip.display_name(), chip.mode_label());
     }
     for s in streams {
-        push(s.name.clone(), "stream");
+        push_ranked_mention(&mut out, &q, s.name.clone(), "stream");
     }
     let visible = |entry: std::io::Result<std::fs::DirEntry>| {
         let entry = entry.ok()?;
@@ -314,8 +277,60 @@ pub(super) fn project_mention_candidates(
         }
         paths.sort();
         for (rel, kind) in paths {
-            push(rel, kind);
+            push_ranked_mention(&mut out, &q, rel, kind);
         }
+    }
+    out.sort_by_key(|(rank, _, _)| *rank);
+    out.into_iter()
+        .take(6)
+        .map(|(_, label, kind)| (label, kind))
+        .collect()
+}
+
+pub(super) fn namespace_mention_candidates(
+    root: Option<&Path>,
+    grants: &[String],
+    streams: &[WorkstreamDto],
+    chips: &[MountChip],
+    query: &str,
+) -> Vec<(String, &'static str)> {
+    let q = query.trim().to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut work_prefix: Option<&str> = None;
+    let kind = |m: &str| {
+        if m.eq_ignore_ascii_case("rw") {
+            "RW"
+        } else {
+            "RO"
+        }
+    };
+    for grant in grants {
+        let mut parts = grant.split(" · ");
+        let ns = parts.next().unwrap_or_default().trim();
+        let mode = parts.next().unwrap_or_default().trim();
+        if ns.starts_with("/mnt/") {
+            if ns == "/mnt/work" || work_prefix.is_none() {
+                work_prefix = Some(ns);
+            }
+            push_ranked_mention(&mut out, &q, ns.to_string(), kind(mode));
+        }
+    }
+    for chip in chips {
+        let label = chip
+            .namespace_path
+            .clone()
+            .filter(|ns| ns.starts_with("/mnt/"))
+            .unwrap_or_else(|| chip.display_name());
+        push_ranked_mention(&mut out, &q, label, chip.mode_label());
+    }
+    for (rel, kind) in project_mention_candidates(root, streams, &[], query) {
+        let formatted = match (kind, work_prefix) {
+            ("file" | "dir", Some(prefix)) if !rel.starts_with('/') => {
+                format!("{}/{rel}", prefix.trim_end_matches('/'))
+            }
+            _ => rel,
+        };
+        push_ranked_mention(&mut out, &q, formatted, kind);
     }
     out.sort_by_key(|(rank, _, _)| *rank);
     out.into_iter()
@@ -330,53 +345,6 @@ pub(super) fn modal_or_substage_active(store: Store) -> bool {
         || store.stage_tab.get_untracked() != StageTab::Conversation
 }
 
-pub(super) fn mount_chip_view(
-    store: Store,
-    chip: MountChip,
-    active_chip_path: Signal<Option<PathBuf>>,
-) -> View {
-    let toggle_path = chip.path.clone();
-    let remove_path = chip.path.clone();
-    let (mode_fg, mode_bg) = if chip.read_write {
-        (ink::wait(), ink::warn_wash())
-    } else {
-        (ink::muted(), ink::select())
-    };
-    row()
-        .gap(px(6.0))
-        .h(px(24.0))
-        .pl(px(8.0))
-        .pr(px(4.0))
-        .rounded(px(R_SM))
-        .border_1()
-        .border_color(ink::line)
-        .bg(ink::well)
-        .child(
-            row()
-                .gap(px(6.0))
-                .cursor_pointer()
-                .on_press(move || {
-                    active_chip_path.set(Some(toggle_path.clone()));
-                    store.toggle_mount_chip_rw(&toggle_path);
-                })
-                .child(mono_small(chip.display_name()).text_color(ink::text))
-                .child(tag_toned(chip.mode_label(), mode_fg, mode_bg)),
-        )
-        .child(
-            view()
-                .w(px(18.0))
-                .h(px(18.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(R_SM))
-                .cursor_pointer()
-                .hover(|s| s.bg(ink::hover()))
-                .on_press(move || store.remove_mount_chip(&remove_path))
-                .child(caption("✕")),
-        )
-}
-
 pub(super) fn popover_item_row() -> View {
     row()
         .px(px(8.0))
@@ -387,6 +355,16 @@ pub(super) fn popover_item_row() -> View {
         .hover(|s| s.bg(ink::hover()))
 }
 
+fn highlight_row(active: impl Fn() -> bool + 'static) -> View {
+    popover_item_row().bg(move || {
+        if active() {
+            ink::accent_wash()
+        } else {
+            ink::clear()
+        }
+    })
+}
+
 pub(super) fn popover_card(child: impl IntoElement) -> View {
     card().p(px(4.0)).shadow(floating()).child(
         scroll()
@@ -395,12 +373,49 @@ pub(super) fn popover_card(child: impl IntoElement) -> View {
     )
 }
 
+fn bind_popover_nav_keys(
+    store: Store,
+    editing: Signal<bool>,
+    selected: Signal<usize>,
+    len: impl Fn() -> usize + Copy + 'static,
+    accept: impl Fn(usize) -> bool + Copy + 'static,
+) {
+    effect(move || {
+        if !editing.get() {
+            return;
+        }
+        for key in ["ArrowUp", "ArrowDown", "Tab"] {
+            on_key_with(
+                key,
+                KeyOptions {
+                    when: When::Always,
+                    over_focused: OverFocused::Always,
+                    ..Default::default()
+                },
+                move |_| {
+                    if modal_or_substage_active(store) {
+                        return;
+                    }
+                    let count = len();
+                    let current = selected.get_untracked().min(count.saturating_sub(1));
+                    if key == "Tab" {
+                        accept(current);
+                    } else if let Some(next) =
+                        crate::palette::move_highlight_index(current, count, key)
+                    {
+                        selected.set(next);
+                    }
+                },
+            );
+        }
+    });
+}
+
 pub(super) fn composer(store: Store) -> View {
     let draft_parts = use_part::<InputParts>(ids::COMPOSER_DRAFT);
     let input_ref = draft_parts
         .as_ref()
         .map_or_else(element_ref, InputParts::input_ref);
-    let active_chip_path = signal::<Option<PathBuf>>(None);
     let last_target_key = stored::<Option<String>>(None);
     effect(move || {
         let cur_key = store
@@ -443,25 +458,13 @@ pub(super) fn composer(store: Store) -> View {
 
     // Escape cascade is unified globally through `AgentLayerStack` (`crate::handle_escape`).
     // Global `Tab` is deliberately NOT hijacked for mount RO/RW toggling; users click the explicit badge.
-
-    let chips_row = when(
-        move || !store.mount_chips.with(Vec::is_empty),
-        move || {
-            row()
-                .gap(px(6.0))
-                .flex_wrap()
-                .child(each(
-                    move || store.mount_chips.get(),
-                    |c: &MountChip| (c.path.clone(), c.read_write),
-                    move |item, _| mount_chip_view(store, item.get(), active_chip_path),
-                ))
-                .child(view().flex_1())
-                .child(caption("Click badge to switch RO/RW"))
-        },
-    );
+    let chips_row = chips::chips_strip(store, move || chips::live_scope_key(store), true);
 
     let slash_dismissed_for: Signal<Option<String>> = signal(None);
     let mention_dismissed_for: Signal<Option<String>> = signal(None);
+    let slash_selected = signal(0usize);
+    let selected = signal(0usize);
+    let editing = signal(false);
     let packages_requested = std::cell::Cell::new(false);
     effect(move || {
         let cur = store.draft.get();
@@ -470,6 +473,11 @@ pub(super) fn composer(store: Store) -> View {
             && !packages_requested.replace(true)
         {
             store.refresh_packages();
+        }
+        if slash_selected.get_untracked() != 0 {
+            spawn(async move {
+                let _ = slash_selected.try_set(0);
+            });
         }
         for dismissed in [slash_dismissed_for, mention_dismissed_for] {
             if dismissed.with_untracked(|d| d.as_deref().is_some_and(|prev| prev != cur)) {
@@ -496,24 +504,35 @@ pub(super) fn composer(store: Store) -> View {
         slash_popover_items(store, &draft)
     };
     let slash_open = move || !slash_hints().is_empty();
+    let accept_slash = move |index: usize| -> bool {
+        let items = untracked(slash_hints);
+        let Some((cmd, _, group, _)) = items.get(index.min(items.len().saturating_sub(1))) else {
+            return false;
+        };
+        accept_slash_item(store, cmd, group);
+        input_ref.focus();
+        true
+    };
     let slash_popover = when(slash_open, move || {
+        bind_popover_nav_keys(
+            store,
+            editing,
+            slash_selected,
+            move || untracked(slash_hints).len(),
+            accept_slash,
+        );
         popover_card(each(
             slash_hints,
             |(cmd, _, group, _): &(String, String, String, String)| (cmd.clone(), group.clone()),
-            move |item, _| {
+            move |item, index| {
                 let (cmd, desc, group, hint) = item.get();
-                let is_skill = group == "Skill";
-                let exec_cmd = cmd.clone();
-                popover_item_row()
+                let active = move || {
+                    let len = slash_hints().len();
+                    slash_selected.get().min(len.saturating_sub(1)) == index.get()
+                };
+                highlight_row(active)
                     .on_press(move || {
-                        if !run_local_slash_command(store, &exec_cmd) {
-                            store.draft.set(if is_skill {
-                                format!("${} ", exec_cmd.trim_start_matches('/'))
-                            } else {
-                                format!("{exec_cmd} ")
-                            });
-                        }
-                        input_ref.focus();
+                        accept_slash(index.get_untracked());
                     })
                     .child(mono(cmd))
                     .child(small(desc).truncate())
@@ -524,12 +543,16 @@ pub(super) fn composer(store: Store) -> View {
         ))
     });
 
-    let selected = signal(0usize);
-    let editing = signal(false);
     let at_mentions_cache: Signal<Vec<(String, &'static str)>> = signal(Vec::new());
     let mention_scan_gen = std::rc::Rc::new(std::cell::Cell::new(0u64));
     let last_mention_key = std::rc::Rc::new(std::cell::RefCell::new(
-        None::<(String, Option<PathBuf>, Vec<String>, Vec<(PathBuf, bool)>)>,
+        None::<(
+            String,
+            Option<PathBuf>,
+            Vec<String>,
+            Vec<String>,
+            Vec<(PathBuf, Option<String>, bool)>,
+        )>,
     ));
     {
         effect(move || {
@@ -552,6 +575,9 @@ pub(super) fn composer(store: Store) -> View {
                 .with_focused(|i| i.project_dir.clone())
                 .flatten()
                 .or_else(|| store.focused_project().map(|p| p.canonical_root_path));
+            let grants = store
+                .with_focused(|i| i.snap.grants.clone())
+                .unwrap_or_default();
             let streams = store
                 .focused_project()
                 .map(|p| p.streams)
@@ -560,10 +586,11 @@ pub(super) fn composer(store: Store) -> View {
             let scan_key = (
                 query.clone(),
                 root.clone(),
+                grants.clone(),
                 streams.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
                 chips
                     .iter()
-                    .map(|c| (c.path.clone(), c.read_write))
+                    .map(|c| (c.path.clone(), c.namespace_path.clone(), c.read_write))
                     .collect::<Vec<_>>(),
             );
             if last_mention_key.borrow().as_ref() == Some(&scan_key) {
@@ -574,7 +601,13 @@ pub(super) fn composer(store: Store) -> View {
             mention_scan_gen.set(next_gen);
             let (tx, rx) = tokio::sync::oneshot::channel();
             std::thread::spawn(move || {
-                let found = project_mention_candidates(root.as_deref(), &streams, &chips, &query);
+                let found = namespace_mention_candidates(
+                    root.as_deref(),
+                    &grants,
+                    &streams,
+                    &chips,
+                    &query,
+                );
                 let _ = tx.send(found);
             });
             let scan_gen_done = mention_scan_gen.clone();
@@ -591,49 +624,27 @@ pub(super) fn composer(store: Store) -> View {
             });
         });
     }
+    let accept_mention = move |index: usize| -> bool {
+        let Some((label, _)) = at_mentions_cache
+            .with_untracked(|items| items.get(index.min(items.len().saturating_sub(1))).cloned())
+        else {
+            return false;
+        };
+        store
+            .draft
+            .update(|d| *d = replace_active_at_mention(d, &label));
+        input_ref.focus();
+        true
+    };
     let mention_open = move || !at_mentions_cache.with(Vec::is_empty);
     let mention_popover = when(mention_open, move || {
-        let insert = move |index: usize| {
-            let Some((label, _)) =
-                at_mentions_cache.with_untracked(|items| items.get(index).cloned())
-            else {
-                return;
-            };
-            store
-                .draft
-                .update(|d| *d = replace_active_at_mention(d, &label));
-            input_ref.focus();
-        };
-        effect(move || {
-            if !editing.get() {
-                return;
-            }
-            for key in ["ArrowUp", "ArrowDown", "Tab"] {
-                on_key_with(
-                    key,
-                    KeyOptions {
-                        when: When::Always,
-                        over_focused: OverFocused::Always,
-                        ..Default::default()
-                    },
-                    move |_| {
-                        if modal_or_substage_active(store) {
-                            return;
-                        }
-                        let current = selected.get_untracked();
-                        if key == "Tab" {
-                            insert(current);
-                        } else if let Some(next) = crate::palette::move_highlight_index(
-                            current,
-                            at_mentions_cache.with_untracked(Vec::len),
-                            key,
-                        ) {
-                            selected.set(next);
-                        }
-                    },
-                );
-            }
-        });
+        bind_popover_nav_keys(
+            store,
+            editing,
+            selected,
+            move || at_mentions_cache.with_untracked(Vec::len),
+            accept_mention,
+        );
         popover_card(each(
             move || at_mentions_cache.get(),
             Clone::clone,
@@ -647,15 +658,10 @@ pub(super) fn composer(store: Store) -> View {
                     _ => "Mount · Read/write",
                 };
                 let active = move || selected.get() == index.get();
-                popover_item_row()
-                    .bg(move || {
-                        if active() {
-                            ink::accent_wash()
-                        } else {
-                            ink::clear()
-                        }
+                highlight_row(active)
+                    .on_press(move || {
+                        accept_mention(index.get_untracked());
                     })
-                    .on_press(move || insert(index.get_untracked()))
                     .child(mono(rel).truncate().flex_1())
                     .child(caption(source))
                     .child(
@@ -692,6 +698,42 @@ pub(super) fn composer(store: Store) -> View {
         );
     }
 
+    effect(move || {
+        if !editing.get() {
+            return;
+        }
+        for key in ["ArrowUp", "ArrowDown"] {
+            on_key_with(
+                key,
+                KeyOptions {
+                    when: When::Always,
+                    over_focused: OverFocused::Always,
+                    ..Default::default()
+                },
+                move |_| {
+                    if modal_or_substage_active(store)
+                        || untracked(slash_open)
+                        || untracked(mention_open)
+                    {
+                        return;
+                    }
+                    let scope = chips::live_scope_key(store);
+                    let cur = store.draft.get_untracked();
+                    let next = if key == "ArrowUp" {
+                        store.prompt_history.with(|h| h.step_up(&scope, &cur))
+                    } else if store.prompt_history.with(|h| h.is_browsing(&scope)) {
+                        store.prompt_history.with(|h| h.step_down(&scope))
+                    } else {
+                        None
+                    };
+                    if let Some(val) = next {
+                        store.draft.set(val);
+                    }
+                },
+            );
+        }
+    });
+
     let frame = element_ref();
     let draft_input = {
         let inp = input()
@@ -712,12 +754,30 @@ pub(super) fn composer(store: Store) -> View {
             })
             .caret_color(ink::accent())
             .value(move || store.draft.get())
-            .on_submit(move |_: &str| send::keyboard(store, false));
+            .on_submit(move |_: &str| {
+                if !at_mentions_cache.with_untracked(Vec::is_empty)
+                    && accept_mention(selected.get_untracked())
+                {
+                    return;
+                }
+                if !untracked(slash_hints).is_empty()
+                    && accept_slash(slash_selected.get_untracked())
+                {
+                    return;
+                }
+                send::keyboard(store, false);
+            });
         if let Some(p) = &draft_parts {
             p.bind_text_input(inp)
         } else {
-            inp.element_ref(&input_ref)
-                .on_change(move |v: &str| store.draft.set(v.to_string()))
+            inp.element_ref(&input_ref).on_change(move |v: &str| {
+                store.mark_composer_typing();
+                let scope = chips::live_scope_key(store);
+                let prev = store.draft.get_untracked();
+                store
+                    .draft
+                    .set(chips::apply_draft_input(store, &scope, &prev, v));
+            })
         }
     };
 
@@ -725,91 +785,95 @@ pub(super) fn composer(store: Store) -> View {
         .gap(px(4.))
         .child(slash_popover)
         .child(mention_popover)
-        .child(crate::submissions::status(store))
-        .child(crate::settings::memory::morning_brief_card(
-            store,
-            move || store.active_memory_domain(),
-        ))
-        .child(when(
-            move || store.parked_count() > 0,
-            move || {
-                row()
-                    .gap(px(8.))
+        .child(
+            column().gap(px(0.)).child(shelf::render(store)).child(
+                chips::style_composer_frame(composer_frame(), is_cmd)
+                    .element_ref(&frame)
+                    .on_file_drop(move |ev: &FileDropEvent| {
+                        chips::handle_dropped_files(store, &ev.uris);
+                    })
+                    .child(chips_row)
                     .child(
-                        view().flex_1().min_w(px(0.)).child(
-                            caption(move || {
-                                if let Some(text) = store.missed_steer_preview() {
-                                    format!("Steer not delivered · {text}")
-                                } else {
-                                    format!("Saved drafts · {}", store.parked_count())
-                                }
-                            })
-                            .truncate(),
+                        composer_text().child(
+                            row()
+                                .items_start()
+                                .gap(px(6.))
+                                .child(chips::shell_mode_badge(is_cmd))
+                                .child(view().flex_1().min_w(px(0.)).child(draft_input)),
                         ),
                     )
-                    .child(button_sized(
-                        move || {
-                            if store.missed_steer_preview().is_some() {
-                                "Restore draft"
-                            } else {
-                                "Next draft"
-                            }
-                        },
-                        Tone::Quiet,
-                        BtnSize::Xs,
-                        move || store.next_draft(),
-                    ))
-            },
-        ))
-        .child(
-            composer_frame()
-                .element_ref(&frame)
-                .on_file_drop(move |ev: &FileDropEvent| {
-                    handle_dropped_files(store, &ev.uris);
-                })
-                .child(chips_row)
-                .child(composer_text().child(draft_input))
-                .child(
-                    composer_tools()
-                        .child(project_tool(
-                            move || {
-                                store
-                                    .with_focused(|i| i.project_name.clone())
-                                    .flatten()
-                                    .unwrap_or_else(|| "Mount".into())
-                            },
-                            format!(
-                                "Mount a folder  {}",
-                                crate::platform_chrome::PlatformChrome::current()
-                                    .shift_mod_key("M")
-                            ),
-                            move || store.open_mount_picker(),
-                        ))
-                        .child(view().flex_1())
-                        .child(send::controls(store, move || running.get(), is_cmd, frame)),
-                ),
+                    .child(
+                        composer_tools()
+                            .child(project_tool(
+                                || "Mount".to_string(),
+                                format!(
+                                    "Mount a folder  {}",
+                                    crate::platform_chrome::PlatformChrome::current()
+                                        .shift_mod_key("M")
+                                ),
+                                move || store.open_mount_picker(),
+                            ))
+                            .child(view().flex_1())
+                            .child(send::controls(store, move || running.get(), is_cmd, frame)),
+                    ),
+            ),
         )
         .child(
             row()
+                .h(px(30.))
+                .items_center()
                 .pr(px(8.))
                 .gap(px(4.))
                 .child(approval_control(store, true))
                 .child(small(move || {
-                    if is_cmd()
-                        || store
-                            .with_focused(|i| {
-                                i.snap
-                                    .messages
-                                    .last()
-                                    .is_some_and(|m| m.role == Role::Command)
-                            })
-                            .unwrap_or(false)
-                    {
-                        "·   Local command"
-                    } else {
-                        ""
-                    }
+                    store.draft.with(|d| local_command_footer_label(d))
                 }))
                 .child(message::usage_footer(store)),
         )
+}
+
+#[cfg(test)]
+mod composer_foundation_tests {
+    use super::*;
+
+    #[test]
+    fn slash_acceptance_expands_skills_and_runs_builtin_commands() {
+        let (mut harness, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        harness.with_agent(move |_| {
+            store.draft.set("/my-skill".into());
+            accept_slash_item(store, "/my-skill", "Skill");
+            assert_eq!(store.draft.get_untracked(), "$my-skill ");
+            store.draft.set("/posture".into());
+            accept_slash_item(store, "/posture", "Core");
+            assert_eq!(store.draft.get_untracked(), "/posture ");
+        });
+        assert_eq!(local_command_footer_label(""), "");
+        assert_eq!(local_command_footer_label("hello"), "");
+        assert_eq!(local_command_footer_label("  !git"), "·   Local command");
+    }
+
+    #[test]
+    fn mention_candidates_prefer_mnt_namespace_paths() {
+        let root = std::env::temp_dir().join(format!("alan9_ns_mention_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.rs"), b"fn main() {}").unwrap();
+        let grants = vec!["/mnt/work · rw".into(), "/mnt/docs · ro".into()];
+        let chips = vec![
+            MountChip::new(PathBuf::from("/tmp/notes"), false)
+                .with_grant("g1".into(), "/mnt/notes".into()),
+        ];
+        let res = namespace_mention_candidates(Some(&root), &grants, &[], &chips, "main.rs");
+        assert_eq!(res[0], ("/mnt/work/src/main.rs".into(), "file"));
+        assert_eq!(
+            namespace_mention_candidates(Some(&root), &grants, &[], &chips, "notes")[0],
+            ("/mnt/notes".into(), "RO")
+        );
+        assert_eq!(
+            replace_active_at_mention("inspect @mai", &res[0].0),
+            "inspect @/mnt/work/src/main.rs "
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

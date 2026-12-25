@@ -56,6 +56,32 @@ fn targets(
     entries
 }
 
+fn supported_efforts_for(
+    choice: &Selection,
+    catalogs: &[UiProfileModelCatalog],
+    published: Option<&alan_agent_protocol::UiModelCatalog>,
+    checked: Option<&Selection>,
+) -> Vec<alan_agent_protocol::ReasoningEffort> {
+    let Some((id, m)) = choice.target.split_once("::") else {
+        return Vec::new();
+    };
+    let mut efforts = catalogs
+        .iter()
+        .find(|c| c.profile == id)
+        .or_else(|| published?.profiles.iter().find(|c| c.profile == id))
+        .and_then(|c| c.models.iter().find(|x| x.model == m))
+        .map(|x| x.supported_reasoning_efforts.clone())
+        .unwrap_or_default();
+    if let Some(cur) = checked
+        .filter(|v| v.target == choice.target)
+        .and_then(|v| v.effort)
+        && !efforts.contains(&cur)
+    {
+        efforts.push(cur);
+    }
+    efforts
+}
+
 pub(crate) fn chooser(
     store: Store,
     role: &'static str,
@@ -86,6 +112,7 @@ pub(crate) fn chooser(
             } else {
                 None
             };
+            let published_store = stored(published);
             let catalogs = signal(Vec::<UiProfileModelCatalog>::new());
             let query = signal(String::new());
             let cursor = signal(None::<usize>);
@@ -102,6 +129,7 @@ pub(crate) fn chooser(
             let head = row()
                 .px(px(12.))
                 .h(px(34.))
+                .gap(px(6.))
                 .bg(ink::sidebar)
                 .child(
                     small(scope)
@@ -109,6 +137,19 @@ pub(crate) fn chooser(
                         .text_color(ink::text),
                 )
                 .child(view().flex_1())
+                .child(when(
+                    move || chat && store.desktop.tile_model(owner.get()).is_some(),
+                    move || {
+                        button_sized("Reset to default", Tone::Quiet, BtnSize::Xs, move || {
+                            if let Some(id) =
+                                owner.get_untracked().or_else(|| store.desktop.active_id())
+                            {
+                                store.desktop.set_tile_model(id, None);
+                            }
+                            close();
+                        })
+                    },
+                ))
                 .child(
                     view()
                         .p(px(4.))
@@ -130,12 +171,31 @@ pub(crate) fn chooser(
                     .get_untracked()
                     .filter(|s| s.target == choice.target)
                     .and_then(|s| s.effort);
+                if chat {
+                    let efforts = catalogs.with_untracked(|cs| {
+                        published_store.with(|pub_cat| {
+                            supported_efforts_for(
+                                &choice,
+                                cs,
+                                pub_cat.as_deref(),
+                                checked.get_untracked().as_ref(),
+                            )
+                        })
+                    });
+                    if efforts.is_empty() {
+                        apply(choice);
+                        close();
+                        return;
+                    }
+                }
                 selected.set(Some(choice))
             };
             let menu = column()
                 .w(px(372.))
                 .max_w(px(372.))
                 .gap(px(0.))
+                .rounded(px(R_MD))
+                .overflow_hidden()
                 .border_1()
                 .border_color(ink::line_strong)
                 .bg(ink::card)
@@ -156,31 +216,18 @@ pub(crate) fn chooser(
                                 )
                                 .child(small(source)),
                         );
-                        if let Some((id, m)) = choice.target.split_once("::") {
+                        if choice.target.contains("::") {
                             let efforts = catalogs.with(|cs| {
-                                cs.iter()
-                                    .find(|c| c.profile == id)
-                                    .or_else(|| {
-                                        published
-                                            .as_ref()?
-                                            .profiles
-                                            .iter()
-                                            .find(|c| c.profile == id)
-                                    })
-                                    .and_then(|c| c.models.iter().find(|x| x.model == m))
-                                    .map(|x| x.supported_reasoning_efforts.clone())
-                                    .unwrap_or_default()
+                                published_store.with(|pub_cat| {
+                                    supported_efforts_for(
+                                        &choice,
+                                        cs,
+                                        pub_cat.as_deref(),
+                                        checked.get().as_ref(),
+                                    )
+                                })
                             });
                             if !efforts.is_empty() || choice.effort.is_some() {
-                                let mut efforts = efforts;
-                                if let Some(current) = checked
-                                    .get()
-                                    .filter(|v| v.target == choice.target)
-                                    .and_then(|v| v.effort)
-                                    && !efforts.contains(&current)
-                                {
-                                    efforts.push(current)
-                                }
                                 let mut options = row().flex_wrap().gap(px(2.));
                                 for e in std::iter::once(None).chain(efforts.into_iter().map(Some))
                                 {
@@ -256,16 +303,17 @@ pub(crate) fn chooser(
                                     })),
                             );
                     }
-                    let published_for_list = published.clone();
                     let choices = computed(move || {
                         let mut merged = catalogs.get();
-                        if let Some(pub_cat) = &published_for_list {
-                            for p in &pub_cat.profiles {
-                                if !merged.iter().any(|c| c.profile == p.profile) {
-                                    merged.push(p.clone());
+                        published_store.with(|pub_cat| {
+                            if let Some(pub_cat) = pub_cat {
+                                for p in &pub_cat.profiles {
+                                    if !merged.iter().any(|c| c.profile == p.profile) {
+                                        merged.push(p.clone());
+                                    }
                                 }
                             }
-                        }
+                        });
                         let q = query.get();
                         let limit = if q.trim().is_empty() { 40 } else { 60 };
                         store.routing.with(|r| {
@@ -352,6 +400,7 @@ pub(crate) fn chooser(
                                     item_ref.reveal(nsh_core::RevealOptions::default())
                                 }
                             });
+                            let choice_click = choice.clone();
                             let mut item = row()
                                 .element_ref(&item_ref)
                                 .gap(px(8.))
@@ -366,7 +415,7 @@ pub(crate) fn chooser(
                                     }
                                 })
                                 .hover(|s| s.bg(ink::hover()))
-                                .on_press(move || choose(choice.clone()))
+                                .on_press(move || choose(choice_click.clone()))
                                 .child(icon)
                                 .child(
                                     body(name)
@@ -385,7 +434,54 @@ pub(crate) fn chooser(
                                 ))
                             }
                             item = item.child(mark);
-                            list = list.child(item)
+                            list = list.child(item);
+                            if chat {
+                                let efforts = catalogs.with(|cs| {
+                                    published_store.with(|pub_cat| {
+                                        supported_efforts_for(
+                                            &choice,
+                                            cs,
+                                            pub_cat.as_deref(),
+                                            checked.get().as_ref(),
+                                        )
+                                    })
+                                });
+                                if !efforts.is_empty() {
+                                    let active_effort = checked
+                                        .get()
+                                        .filter(|s| s.target == choice.target)
+                                        .and_then(|s| s.effort);
+                                    let mut pills = row()
+                                        .flex_wrap()
+                                        .pl(px(30.))
+                                        .pr(px(8.))
+                                        .pb(px(6.))
+                                        .gap(px(4.));
+                                    for e in
+                                        std::iter::once(None).chain(efforts.into_iter().map(Some))
+                                    {
+                                        let target = choice.target.clone();
+                                        let selected_pill = yes && e == active_effort;
+                                        pills = pills.child(button_sized(
+                                            e.map_or("Auto", |v| v.as_str()),
+                                            if selected_pill {
+                                                Tone::Plain
+                                            } else {
+                                                Tone::Quiet
+                                            },
+                                            BtnSize::Xs,
+                                            move || {
+                                                apply(Selection {
+                                                    target: target.clone(),
+                                                    effort: e,
+                                                });
+                                                close();
+                                            },
+                                        ));
+                                    }
+                                    list = list.child(pills);
+                                }
+                            }
                         }
                         if total > shown {
                             list = list.child(
@@ -550,4 +646,56 @@ fn targets_merge_published_profile_catalogs_and_keep_configured_model() {
     assert!(all.contains(&"commandcode-main::deepseek/deepseek-v4-flash".into()));
     assert!(all.contains(&"vertex-main::gemini-4-neon".into()));
     assert!(all.contains(&"vertex-main::gemini-4-carbon".into()));
+}
+
+#[test]
+fn chat_picker_detects_one_click_targets_and_resets_tile_override() {
+    use alan_agent_protocol::{ReasoningEffort, UiModelChoice, UiProfileModelCatalog};
+    let catalogs = vec![UiProfileModelCatalog {
+        profile: "vertex-main".into(),
+        provider: "google_gemini_generate_content".into(),
+        models: vec![
+            UiModelChoice {
+                model: "gemini-flash".into(),
+                supported_reasoning_efforts: vec![],
+                default_reasoning_effort: None,
+                driver: None,
+            },
+            UiModelChoice {
+                model: "gemini-pro".into(),
+                supported_reasoning_efforts: vec![ReasoningEffort::Low, ReasoningEffort::High],
+                default_reasoning_effort: None,
+                driver: None,
+            },
+        ],
+    }];
+    let pool = Selection {
+        target: "pools/default".into(),
+        effort: None,
+    };
+    let flash = Selection {
+        target: "vertex-main::gemini-flash".into(),
+        effort: None,
+    };
+    let pro = Selection {
+        target: "vertex-main::gemini-pro".into(),
+        effort: None,
+    };
+    assert!(supported_efforts_for(&pool, &catalogs, None, None).is_empty());
+    assert!(supported_efforts_for(&flash, &catalogs, None, None).is_empty());
+    assert_eq!(
+        supported_efforts_for(&pro, &catalogs, None, None),
+        vec![ReasoningEffort::Low, ReasoningEffort::High]
+    );
+
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        store.new_view();
+        let id = store.desktop.active_id().expect("draft tile");
+        assert_eq!(store.desktop.tile_model(Some(id)), None);
+        store.desktop.set_tile_model(id, Some(flash.clone()));
+        assert_eq!(store.desktop.tile_model(Some(id)), Some(flash));
+        store.desktop.set_tile_model(id, None);
+        assert_eq!(store.desktop.tile_model(Some(id)), None);
+    });
 }

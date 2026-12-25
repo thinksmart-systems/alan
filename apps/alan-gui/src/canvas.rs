@@ -25,9 +25,7 @@ use crate::model::{
     ActionReceipt, Activity, BranchInfo, Message, MountChip, PlanStep, Role, TurnTelemetry,
     compact_cost, compact_ms, compact_tokens, content_hash, is_passing_branch_check, plan_glyph,
 };
-use crate::state::{
-    Attention, ConfirmedSubmitTarget, Instance, Link, SettingsTab, StageTab, Store, preview,
-};
+use crate::state::{ConfirmedSubmitTarget, Instance, Link, SettingsTab, StageTab, Store, preview};
 use crate::{tactile, tape_view};
 
 const READING: f32 = 776.0;
@@ -54,7 +52,12 @@ pub(crate) fn register_canvas_controls(store: Store) {
             "Composer Draft",
             move || untracked(|| store.draft.try_get()).unwrap_or_default(),
             move |next| {
-                store.draft.set(next.to_string());
+                store.mark_composer_typing();
+                let scope = chips::live_scope_key(store);
+                let prev = store.draft.get_untracked();
+                store
+                    .draft
+                    .set(chips::apply_draft_input(store, &scope, &prev, next));
                 Ok(())
             },
         )
@@ -292,8 +295,31 @@ pub fn render(store: Store) -> View {
         .child(when(show_dock, move || dock(store)))
 }
 
+fn calm_sibling_status(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "" | "idle" | "sleeping" => String::new(),
+        "switching" | "attaching" | "starting" | "starting…" | "starting..." => {
+            "Connecting…".into()
+        }
+        "working" | "running" | "busy" => "Working…".into(),
+        "needs you" | "yield" | "paused" | "waiting" => "Waiting for approval".into(),
+        "disconnected" | "lost" => "Disconnected".into(),
+        "exited" => "Exited".into(),
+        "unavailable" => "Unavailable".into(),
+        "error" | "paused_error" | "failed" => "Attention needed".into(),
+        _ => {
+            let mut chars = trimmed.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        }
+    }
+}
+
 /// Read-only projection for a second Agent tile when another Agent tile owns
-/// the live composer; preserves full messages and composer geometry on blur.
+/// the live composer; preserves messages and any unsent draft without a ghost toolbar.
 pub(crate) fn sibling_view(
     store: Store,
     messages: impl Fn() -> Vec<Message> + Copy + 'static,
@@ -302,41 +328,23 @@ pub(crate) fn sibling_view(
     live: impl Fn() -> String + Copy + 'static,
     activate: impl Fn() + Copy + 'static,
 ) -> View {
-    let empty_draft = move || draft().trim().is_empty();
+    let has_draft = move || !draft().trim().is_empty();
     let draft_height = move || store.desktop.composer_height(&draft());
-    let composer_mirror = reading(
-        column().gap(px(4.)).pb(px(4.)).child(
-            composer_frame()
-                .child(
-                    composer_text().child(
-                        view().h(draft_height).overflow_hidden().child(
-                            text(move || {
-                                let v = draft();
-                                if v.is_empty() {
-                                    "Ask Alan, or type / for actions…".into()
-                                } else {
-                                    v
-                                }
-                            })
-                            .text_size(px(ts::READING))
-                            .text_color(move || {
-                                if empty_draft() {
-                                    ink::muted()
-                                } else {
-                                    ink::text()
-                                }
-                            }),
-                        ),
+    let draft_preview = when(has_draft, move || {
+        reading(
+            column().gap(px(0.)).pb(px(10.)).child(
+                composer_frame().child(
+                    composer_text().pb(px(8.)).child(
+                        view()
+                            .h(draft_height)
+                            .overflow_hidden()
+                            .child(text(draft).text_size(px(ts::READING)).text_color(ink::text)),
                     ),
-                )
-                .child(
-                    composer_tools()
-                        .child(project_tool(|| "Mount".into(), "Click to focus", activate))
-                        .child(view().flex_1())
-                        .child(send_control(empty_draft, "Click to focus")),
                 ),
-        ),
-    );
+            ),
+        )
+    });
+    let status_label = move || calm_sibling_status(&status());
     column()
         .flex_1()
         .min_h(px(0.))
@@ -348,12 +356,17 @@ pub(crate) fn sibling_view(
                     .py(px(12.))
                     .gap(px(12.))
                     .child(when(
-                        move || messages().is_empty() && status() == "idle",
+                        move || messages().is_empty() && status_label().is_empty(),
                         crate::desktop::empty_conversation,
                     ))
                     .child(when(
-                        move || messages().is_empty() && status() != "idle",
-                        move || small(status),
+                        move || messages().is_empty() && !status_label().is_empty(),
+                        move || {
+                            column()
+                                .pt(px(96.))
+                                .items_center()
+                                .child(small(status_label))
+                        },
                     ))
                     .child(each(
                         move || messages().into_iter().enumerate().collect::<Vec<_>>(),
@@ -363,7 +376,7 @@ pub(crate) fn sibling_view(
                     .child(body(live)),
             )),
         )
-        .child(composer_mirror)
+        .child(draft_preview)
 }
 
 /// Centered reading column (`max_w 776px`).
@@ -508,7 +521,6 @@ fn stage_conversation(store: Store) -> View {
                                     move || {
                                         column()
                                             .gap(px(0.))
-                                            .child(plan(store))
                                             .child(process_receipts(store))
                                             .child(transcript(store))
                                             .child(handoff_receipt(store))
@@ -868,33 +880,6 @@ fn notice_banner(store: Store) -> View {
     ))
 }
 
-fn plan(store: Store) -> View {
-    let steps = computed(move || {
-        store
-            .with_focused(|i| i.snap.plan.clone())
-            .unwrap_or_default()
-    });
-    view().child(when(
-        move || !steps.with(Vec::is_empty),
-        move || {
-            card()
-                .p(px(16.0))
-                .gap(px(6.0))
-                .child(section("Plan"))
-                .child(each(
-                    move || steps.get(),
-                    |s: &PlanStep| s.content.clone(),
-                    |step, _| {
-                        body(move || {
-                            let s = step.get();
-                            format!("{}  {}", plan_glyph(&s.status), s.content)
-                        })
-                    },
-                ))
-        },
-    ))
-}
-
 fn transcript(store: Store) -> View {
     let messages = computed(move || {
         store
@@ -961,13 +946,21 @@ fn transcript(store: Store) -> View {
 mod kept_work;
 
 mod approvals;
-pub(crate) use approvals::approval_control;
+pub(crate) use approvals::{approval_control, cycle_default_posture};
+mod chips;
+#[cfg(test)]
+pub(crate) use chips::decode_file_url;
+pub(crate) use chips::{
+    ComposerChips, PromptHistory, apply_draft_input, chips_strip, draft_scope_key,
+    handle_dropped_files, live_scope_key, shell_mode_badge, style_composer_frame, target_scope_key,
+};
 mod message;
 pub(crate) use message::{message_row, usage_readout};
 
 mod composer;
 mod handoff;
 mod send;
+mod shelf;
 use composer::*;
 use handoff::*;
 pub(crate) use send::send_control;

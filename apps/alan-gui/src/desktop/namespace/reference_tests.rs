@@ -85,7 +85,14 @@ fn namespace_reference_returns_to_the_original_draft_without_submitting() {
             store.active_target(),
             Some(Target::Agent("a".into(), "/agent/8".into()))
         );
-        assert_eq!(store.draft.get(), "Explain @/mnt/work/lib.sh:2-3 ");
+        assert_eq!(store.draft.get(), "Explain");
+        let scope8 = crate::canvas::target_scope_key(&Target::Agent("a".into(), "/agent/8".into()));
+        assert_eq!(
+            store
+                .composer_chips
+                .with(|c| c.compose_payload(&scope8, &store.draft.get())),
+            "Explain @/mnt/work/lib.sh:2-3"
+        );
         store.draft.set("!echo".into());
         store.open_tile(Target::Namespace("a".into()), false);
         store.ask_alan();
@@ -109,14 +116,24 @@ fn namespace_reference_returns_to_the_original_draft_without_submitting() {
             store.active_target(),
             Some(Target::Agent("a".into(), "/agent/9".into()))
         );
-        assert_eq!(store.draft.get(), "@/mnt/work/lib.sh:2-3 ");
+        assert_eq!(store.draft.get(), "");
+        let scope9 = crate::canvas::target_scope_key(&Target::Agent("a".into(), "/agent/9".into()));
+        assert_eq!(
+            store
+                .composer_chips
+                .with(|c| c.compose_payload(&scope9, &store.draft.get())),
+            "@/mnt/work/lib.sh:2-3"
+        );
         store.open_tile(Target::Namespace("a".into()), false);
         store.add_reference("a", None);
         assert!(matches!(store.active_target(), Some(Target::Blank(_))));
         let id = store.desktop.board.with_untracked(|b| b.active.unwrap());
+        let draft_scope = crate::canvas::draft_scope_key(id);
         assert_eq!(
-            store.desktop.blank_text.get()[&id],
-            "@/mnt/work/lib.sh:2-3 "
+            store
+                .composer_chips
+                .with(|c| c.compose_payload(&draft_scope, "")),
+            "@/mnt/work/lib.sh:2-3"
         );
         assert!(store.stage_obscured());
         store.select_instance("b");

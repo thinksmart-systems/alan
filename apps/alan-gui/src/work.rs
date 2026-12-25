@@ -64,10 +64,17 @@ fn project(bytes: &[u8], boot: &str, root: &str, nodes: &mut [ProcessNode]) -> O
             && c.running == Some(true)
             && c.root_pid == target.root_pid
             && !c.child_run_id.is_empty()
-            && !c.role.trim().is_empty()
-            && !c.role.chars().any(char::is_control)
+            && let Some(label) = c
+                .stream_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                .or_else(|| {
+                    let role = c.role.trim();
+                    (!role.is_empty() && !role.chars().any(char::is_control)).then_some(role)
+                })
         {
-            node.title = crate::state::preview(&c.role, 64);
+            node.title = crate::state::preview(label, 64);
         }
     }
     Some(catalog)
@@ -184,5 +191,17 @@ mod tests {
         let target = project(bytes.as_bytes(), "b", "/agent/8", &mut nodes).unwrap();
         assert_eq!(target.root.project_key, "p");
         assert_eq!(nodes[0].title, "Reviewer");
+
+        // stream_name takes precedence over role (even when role is empty).
+        cat["active"] = serde_json::json!([{
+            "root_pid": 8,
+            "child_pid": 9,
+            "child_run_id": "run",
+            "running": true,
+            "stream_name": "ws-checkout",
+            "role": ""
+        }]);
+        assert!(project(cat.to_string().as_bytes(), "b", "/agent/8", &mut nodes).is_some());
+        assert_eq!(nodes[0].title, "ws-checkout");
     }
 }

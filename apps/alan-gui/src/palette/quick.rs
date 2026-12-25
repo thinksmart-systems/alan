@@ -137,7 +137,8 @@ pub fn render(store: Store) -> View {
                         .element_ref(&anchor)
                         .child(when(first, move || {
                             row()
-                                .h(px(32.))
+                                .mt(move || px(if index.get() > 0 { 6. } else { 0. }))
+                                .h(px(30.))
                                 .px(px(10.))
                                 .child(
                                     text(title.to_uppercase())
@@ -216,8 +217,19 @@ pub fn render(store: Store) -> View {
                 .h(px(34.))
                 .px(px(18.))
                 .gap(px(16.))
-                .child(small("↑ ↓   Navigate"))
-                .child(small("↵   Open"))
+                .child(
+                    row()
+                        .gap(px(4.))
+                        .child(kbd("↑"))
+                        .child(kbd("↓"))
+                        .child(small("Navigate").pl(px(3.))),
+                )
+                .child(
+                    row()
+                        .gap(px(4.))
+                        .child(kbd("↵"))
+                        .child(small("Open").pl(px(3.))),
+                )
                 .child(view().flex_1())
                 .child(small("Quick Open")),
         );

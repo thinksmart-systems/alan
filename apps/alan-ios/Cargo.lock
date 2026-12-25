@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "alan-ios"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "alan-agent-protocol",
  "alan-ap",

@@ -388,6 +388,7 @@ pub async fn run(args: AttachArgs) -> Result<()> {
 }
 
 /// Build the local Host project/grant control handler shared by bare `alan` and local `alan attach`.
+#[cfg(feature = "tui")]
 pub fn build_local_project_control_handler(
     paths: HostEndpointPaths,
     project_boot: uuid::Uuid,
@@ -842,6 +843,7 @@ mod tests {
         bridge_task.abort();
     }
 
+    #[cfg(feature = "tui")]
     #[tokio::test]
     async fn local_attach_project_control_revokes_host_mount_grant() {
         let runtime = tempfile::tempdir_in("/tmp").unwrap();

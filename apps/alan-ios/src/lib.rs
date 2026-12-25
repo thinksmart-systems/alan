@@ -7,6 +7,7 @@
 pub mod ap_model;
 pub mod chrome;
 pub mod controller;
+pub mod mascot;
 pub mod ota_update;
 pub mod platform_ios;
 pub mod remote_client;
@@ -31,16 +32,17 @@ use crate::controller::{AlanIosController, MobileRoute, UiAction};
 use crate::platform_ios::{AppLifecycleEvent, PlatformIos, default_paired_host_path};
 #[cfg(not(target_os = "ios"))]
 use crate::platform_ios::{default_device_key_path, load_or_create_persisted_device_key};
-use crate::remote_client::IrohApConnector;
+use crate::remote_client::{IrohApConnector, TransportState};
 use crate::sheets::{
     ActiveSheet, diff_evidence_sheet, host_connection_section, host_settings_sheet_with_slots,
-    host_update_and_disconnect_section, manual_token_section, workstream_actions_sheet,
+    host_update_and_disconnect_section, manual_token_section, pairing_actions_section,
+    workstream_actions_sheet,
 };
 use crate::theme::ThemePalette;
 use crate::views::{
     ActionCallback, MobileUiState, detail_top_chrome, effective_safe_area_insets, home_list_view,
     home_quick_dispatch_dock, home_top_chrome, select_blocking_yield,
-    workstream_detail_bottom_dock, workstream_detail_tape_view,
+    workstream_detail_bottom_dock, workstream_detail_tape_view_with_status,
 };
 
 /// iOS bundle identifier for the Alan Anywhere companion app.
@@ -158,6 +160,45 @@ fn build_default_platform() -> Arc<dyn PlatformIos> {
     }
 }
 
+async fn run_pair_and_connect_with_progress(
+    controller: &mut AlanIosController,
+    raw_token: &str,
+    on_state: &Arc<dyn Fn(MobileUiState) + Send + Sync>,
+    disconnect_rx: &mut tokio::sync::watch::Receiver<u64>,
+    pending_disconnects: &std::sync::atomic::AtomicUsize,
+) {
+    if pending_disconnects.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        return;
+    }
+    disconnect_rx.borrow_and_update();
+    if pending_disconnects.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        return;
+    }
+    controller.begin_pairing("Pairing with host…");
+    on_state(controller.ui_state());
+    let pair_result = tokio::select! {
+        biased;
+        _ = disconnect_rx.changed() => return,
+        res = controller.pair_with_raw_token(raw_token) => res,
+    };
+    match pair_result {
+        Ok(paired) => {
+            controller.begin_pairing(format!("Paired with {}. Connecting…", paired.host_label));
+            on_state(controller.ui_state());
+            tokio::select! {
+                biased;
+                _ = disconnect_rx.changed() => return,
+                _ = controller.connect_or_reattach() => {}
+            }
+            on_state(controller.ui_state());
+        }
+        Err(err) => {
+            controller.finish_pairing_failure(&err);
+            on_state(controller.ui_state());
+        }
+    }
+}
+
 /// Spawn the background Tokio controller runtime wired to `AlanIosController`, returning
 /// an action dispatcher callback that drives every UI action and publishes each resulting
 /// [`MobileUiState`] through `on_state`.
@@ -166,6 +207,10 @@ pub fn spawn_controller_bridge(
     on_state: Arc<dyn Fn(MobileUiState) + Send + Sync>,
 ) -> ActionCallback {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiAction>();
+    let (disconnect_tx, mut disconnect_rx) = tokio::sync::watch::channel(0u64);
+    let (user_action_tx, mut user_action_rx) = tokio::sync::watch::channel(0u64);
+    let pending_disconnects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pending_disconnects_cb = Arc::clone(&pending_disconnects);
     let loop_tx = tx.clone();
     on_state(controller.ui_state());
 
@@ -181,45 +226,181 @@ pub fn spawn_controller_bridge(
             };
             rt.block_on(async move {
                 let mut controller = controller;
+                let mut pairing_in_flight = false;
                 let mut foreground_poll = tokio::time::interval(std::time::Duration::from_secs(3));
                 foreground_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 foreground_poll.tick().await;
                 loop {
                     tokio::select! {
+                        biased;
                         maybe_action = rx.recv() => {
                             let Some(action) = maybe_action else {
                                 break;
                             };
-                            if matches!(action, UiAction::CheckForUpdate) {
-                                if let Some(url) = controller.begin_update_check() {
-                                    on_state(controller.ui_state());
-                                    let done_tx = loop_tx.clone();
-                                    tokio::spawn(async move {
-                                        let handle = tokio::spawn(async move {
-                                            crate::ota_update::fetch_manifest(&url)
-                                                .await
-                                                .map_err(|err| err.to_string())
+                            match action {
+                                UiAction::CheckForUpdate => {
+                                    if let Some(url) = controller.begin_update_check() {
+                                        on_state(controller.ui_state());
+                                        let done_tx = loop_tx.clone();
+                                        tokio::spawn(async move {
+                                            let handle = tokio::spawn(async move {
+                                                crate::ota_update::fetch_manifest(&url)
+                                                    .await
+                                                    .map_err(|err| err.to_string())
+                                            });
+                                            let outcome = match handle.await {
+                                                Ok(result) => result,
+                                                Err(join_err) => Err(format!(
+                                                    "update check task failed: {join_err}"
+                                                )),
+                                            };
+                                            let _ = done_tx
+                                                .send(UiAction::UpdateCheckCompleted(outcome));
                                         });
-                                        let outcome = match handle.await {
-                                            Ok(result) => result,
-                                            Err(join_err) => {
-                                                Err(format!("update check task failed: {join_err}"))
-                                            }
-                                        };
-                                        let _ = done_tx.send(UiAction::UpdateCheckCompleted(outcome));
-                                    });
-                                } else {
-                                    on_state(controller.ui_state());
+                                    } else {
+                                        on_state(controller.ui_state());
+                                    }
+                                    continue;
                                 }
-                                continue;
+                                UiAction::DisconnectHost => {
+                                    pending_disconnects.fetch_sub(
+                                        1,
+                                        std::sync::atomic::Ordering::SeqCst,
+                                    );
+                                    pairing_in_flight = false;
+                                    let next_state =
+                                        controller.handle_action(UiAction::DisconnectHost).await;
+                                    on_state(next_state);
+                                    continue;
+                                }
+                                UiAction::PairViaQr => {
+                                    if pairing_in_flight {
+                                        continue;
+                                    }
+                                    pairing_in_flight = true;
+                                    let platform = controller.platform();
+                                    let done_tx = loop_tx.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        let outcome = platform
+                                            .scan_pairing_qr()
+                                            .map_err(|err| err.to_string());
+                                        let _ = done_tx.send(UiAction::QrScanCompleted(outcome));
+                                    });
+                                    continue;
+                                }
+                                UiAction::QrScanCompleted(outcome) => {
+                                    match outcome {
+                                        Ok(Some(raw_token)) => {
+                                            run_pair_and_connect_with_progress(
+                                                &mut controller,
+                                                &raw_token,
+                                                &on_state,
+                                                &mut disconnect_rx,
+                                                &pending_disconnects,
+                                            )
+                                            .await;
+                                        }
+                                        Ok(None) => {}
+                                        Err(err) => {
+                                            controller
+                                                .finish_pairing_failure(&anyhow::anyhow!(err));
+                                            on_state(controller.ui_state());
+                                        }
+                                    }
+                                    pairing_in_flight = false;
+                                    continue;
+                                }
+                                UiAction::PairWithToken(raw_token) => {
+                                    if pairing_in_flight {
+                                        continue;
+                                    }
+                                    run_pair_and_connect_with_progress(
+                                        &mut controller,
+                                        &raw_token,
+                                        &on_state,
+                                        &mut disconnect_rx,
+                                        &pending_disconnects,
+                                    )
+                                    .await;
+                                    continue;
+                                }
+                                UiAction::Refresh
+                                    if !controller.is_connected()
+                                        && controller.paired_host().is_some() =>
+                                {
+                                    if pending_disconnects
+                                        .load(std::sync::atomic::Ordering::SeqCst)
+                                        > 0
+                                    {
+                                        continue;
+                                    }
+                                    let label = controller
+                                        .paired_host()
+                                        .map(|h| h.host_label.clone())
+                                        .unwrap_or_default();
+                                    disconnect_rx.borrow_and_update();
+                                    if pending_disconnects
+                                        .load(std::sync::atomic::Ordering::SeqCst)
+                                        > 0
+                                    {
+                                        continue;
+                                    }
+                                    controller.begin_pairing(format!("Connecting to {label}…"));
+                                    on_state(controller.ui_state());
+                                    let next_state = tokio::select! {
+                                        biased;
+                                        _ = disconnect_rx.changed() => continue,
+                                        state = controller.handle_action(UiAction::Refresh) => state,
+                                    };
+                                    on_state(next_state);
+                                    continue;
+                                }
+                                other => {
+                                    if pending_disconnects
+                                        .load(std::sync::atomic::Ordering::SeqCst)
+                                        > 0
+                                    {
+                                        continue;
+                                    }
+                                    disconnect_rx.borrow_and_update();
+                                    if pending_disconnects
+                                        .load(std::sync::atomic::Ordering::SeqCst)
+                                        > 0
+                                    {
+                                        continue;
+                                    }
+                                    let next_state = tokio::select! {
+                                        biased;
+                                        _ = disconnect_rx.changed() => continue,
+                                        state = controller.handle_action(other) => state,
+                                    };
+                                    on_state(next_state);
+                                }
                             }
-                            let next_state = controller.handle_action(action).await;
-                            on_state(next_state);
                         }
                         _ = foreground_poll.tick() => {
-                            if controller.is_connected() {
-                                let next_state = controller.handle_action(UiAction::Refresh).await;
-                                on_state(next_state);
+                            if controller.is_connected()
+                                && pending_disconnects
+                                    .load(std::sync::atomic::Ordering::SeqCst)
+                                    == 0
+                            {
+                                user_action_rx.borrow_and_update();
+                                disconnect_rx.borrow_and_update();
+                                if pending_disconnects
+                                    .load(std::sync::atomic::Ordering::SeqCst)
+                                    > 0
+                                {
+                                    continue;
+                                }
+                                let completed = tokio::select! {
+                                    biased;
+                                    _ = disconnect_rx.changed() => false,
+                                    _ = user_action_rx.changed() => false,
+                                    _ = controller.poll_refresh_once() => true,
+                                };
+                                if completed {
+                                    on_state(controller.ui_state());
+                                }
                             }
                         }
                     }
@@ -228,6 +409,11 @@ pub fn spawn_controller_bridge(
         });
 
     Arc::new(move |action: UiAction| {
+        if matches!(action, UiAction::DisconnectHost) {
+            pending_disconnects_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            disconnect_tx.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        }
+        user_action_tx.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
         let _ = tx.send(action);
     })
 }
@@ -282,16 +468,36 @@ pub fn AlanIosApp() -> impl IntoElement {
         }),
     );
     drop(spawn(async move {
+        let mut was_connecting = false;
         while let Some(next_state) = state_rx.recv().await {
+            let is_connected =
+                matches!(next_state.transport_state, TransportState::Connected { .. });
+            let is_connecting = matches!(next_state.transport_state, TransportState::Connecting);
             let _ = ui_state.try_set(next_state);
+            if was_connecting
+                && is_connected
+                && active_sheet.get_untracked() == ActiveSheet::HostSettings
+            {
+                haptic(Haptic::Notification(HapticNotification::Success));
+                let _ = active_sheet.try_set(ActiveSheet::None);
+            }
+            was_connecting = is_connecting;
         }
     }));
     register_app_dispatcher(Arc::clone(&dispatch));
     if has_paired_host {
         dispatch(UiAction::Refresh);
     }
+    mascot::install_clock(move || ui_state.with(mascot::should_animate_state));
 
     let route_memo = computed(move || ui_state.with(|s| s.route.clone()));
+    let transport_memo = computed(move || ui_state.with(|s| s.transport_state.clone()));
+    let hero_screen_memo = computed(move || ui_state.with(mascot::hero_screen_key));
+    effect(move || {
+        if hero_screen_memo.get().is_some() {
+            mascot::reset_hero_idle();
+        }
+    });
     let chrome_memo = computed(move || {
         ui_state.with(|s| {
             (
@@ -507,7 +713,12 @@ pub fn AlanIosApp() -> impl IntoElement {
                     let tape_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
                     let tape_view = each(
                         move || {
-                            let val = (detail_memo.get(), expanded_steps.get(), safe_area());
+                            let val = (
+                                detail_memo.get(),
+                                transport_memo.get(),
+                                expanded_steps.get(),
+                                safe_area(),
+                            );
                             let r = tape_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             vec![(r, val)]
                         },
@@ -517,12 +728,20 @@ pub fn AlanIosApp() -> impl IntoElement {
                                 _,
                                 (
                                     (workstreams, yields, tapes, _, _, focused_yield_id, _),
+                                    transport,
                                     expanded,
                                     reported,
                                 ),
                             ) = entry.get();
                             let insets =
                                 effective_safe_area_insets(reported, cfg!(target_os = "ios"));
+                            let running_total = workstreams
+                                .iter()
+                                .filter(|w| {
+                                    w.pending_yield_count == 0
+                                        && w.activity == WorkstreamActivity::Running
+                                })
+                                .count();
                             let ws = workstreams
                                 .iter()
                                 .find(|w| w.agent_path == tape_agent)
@@ -536,11 +755,18 @@ pub fn AlanIosApp() -> impl IntoElement {
                             let blocking =
                                 select_blocking_yield(&ws_yields, focused_yield_id.as_deref());
                             let tape = tapes.get(&tape_agent).cloned().unwrap_or_default();
-                            workstream_detail_tape_view(
+                            let active_status = mascot::detail_status(
+                                &ws,
+                                blocking.is_some(),
+                                &transport,
+                                running_total,
+                            );
+                            workstream_detail_tape_view_with_status(
                                 &ws,
                                 blocking,
                                 &tape,
                                 &expanded,
+                                active_status,
                                 insets,
                                 Arc::clone(&tape_toggle),
                             )
@@ -745,6 +971,20 @@ pub fn AlanIosApp() -> impl IntoElement {
                             )
                         },
                     );
+                    let pairing_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let pairing_cb = Arc::clone(&cb);
+                    let pairing_slot = each(
+                        move || {
+                            let val = chrome_memo.get();
+                            let r = pairing_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            vec![(r, val)]
+                        },
+                        |(r, _)| *r,
+                        move |entry, _| {
+                            let (_, (host_label, transport, _, _, _)) = entry.get();
+                            pairing_actions_section(&host_label, &transport, &pairing_cb)
+                        },
+                    );
                     let manual_cb = Arc::clone(&cb);
                     let manual_toggle = Arc::clone(&toggle_manual_token);
                     let manual_slot = each(
@@ -764,10 +1004,10 @@ pub fn AlanIosApp() -> impl IntoElement {
                     );
                     host_settings_sheet_with_slots(
                         conn_slot,
+                        pairing_slot,
                         manual_slot,
                         update_slot,
                         insets,
-                        &cb,
                         close,
                     )
                     .into_element()

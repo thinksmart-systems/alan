@@ -7,15 +7,35 @@ pub(crate) fn send_control(
     tip: impl IntoReactive<SharedString>,
 ) -> View {
     row()
+        .relative()
         .w(px(28.))
         .h(px(28.))
         .rounded(px(8.))
         .justify_center()
         .flex_shrink_0()
         .bg(move || if empty() { ink::well() } else { ink::action() })
+        .bg_linear_to_b()
+        .gradient_from(move || {
+            if empty() {
+                ink::well()
+            } else {
+                crate::tactile::primary_grad_from()
+            }
+        })
+        .gradient_to(move || {
+            if empty() {
+                ink::well()
+            } else {
+                crate::tactile::primary_grad_to()
+            }
+        })
         .cursor_pointer()
-        .hover(|s| s.opacity(0.86))
+        .hover(|s| s.opacity(0.9))
         .tooltip(hint(tip))
+        .child(when(
+            move || !empty(),
+            || crate::tactile::overlay(8., crate::tactile::primary_btn),
+        ))
         .child(send_arrow(move || {
             if empty() { ink::muted() } else { hex(0xffffff) }
         }))
@@ -54,13 +74,13 @@ enum Action {
     Command,
 }
 
-fn action(running: bool, draft: &str) -> Action {
-    match (running, draft.trim()) {
-        (false, "") => Action::Empty,
-        (true, "") => Action::Stop,
-        (false, _) => Action::Send,
-        (true, text) if text.starts_with('!') => Action::Command,
-        (true, _) => Action::FollowUp,
+fn action(running: bool, draft: &str, has_chips: bool) -> Action {
+    match (running, draft.trim(), has_chips) {
+        (false, "", false) => Action::Empty,
+        (true, "", false) => Action::Stop,
+        (false, _, _) => Action::Send,
+        (true, text, _) if text.starts_with('!') => Action::Command,
+        (true, _, _) => Action::FollowUp,
     }
 }
 
@@ -85,12 +105,23 @@ pub(super) fn controls(
     let submit = use_part::<ButtonParts>(ids::COMPOSER_SUBMIT);
     let steer = use_part::<ButtonParts>(ids::COMPOSER_STEER);
     let interrupt = use_part::<ButtonParts>(ids::COMPOSER_INTERRUPT);
-    let current = computed(move || store.draft.with(|draft| action(running(), draft)));
+    let current = computed(move || {
+        let scope = chips::live_scope_key(store);
+        let has_chips = store.composer_chips.with(|c| c.has_any(&scope));
+        store
+            .draft
+            .with(|draft| action(running(), draft, has_chips))
+    });
     row()
         .gap(px(8.))
         .min_w(px(0.))
         .child(when(
-            move || matches!(current.get(), Action::Empty | Action::Send | Action::Stop),
+            move || {
+                matches!(
+                    current.get(),
+                    Action::Empty | Action::Send | Action::Stop | Action::FollowUp
+                )
+            },
             move || model_tool(store, command, None),
         ))
         .child(each(
@@ -198,12 +229,17 @@ fn split_send(
     let steer = steer.clone();
     let interrupt = interrupt.clone();
     row()
+        .relative()
         .gap(px(0.))
         .h(px(28.))
         .rounded(px(8.))
         .bg(ink::action)
+        .bg_linear_to_b()
+        .gradient_from(crate::tactile::primary_grad_from)
+        .gradient_to(crate::tactile::primary_grad_to)
         .flex_shrink_0()
         .overflow_hidden()
+        .child(crate::tactile::overlay(8., crate::tactile::primary_btn))
         .child(bind(submit, primary, move || {
             submit_composer_or_slash(store, false)
         }))
@@ -270,12 +306,14 @@ fn split_send(
 
 #[test]
 fn running_turn_replaces_stop_with_send_until_the_draft_clears() {
-    assert_eq!(action(false, ""), Action::Empty);
-    assert_eq!(action(false, "hello"), Action::Send);
-    assert_eq!(action(true, "  \n"), Action::Stop);
-    assert_eq!(action(true, "one more thing"), Action::FollowUp);
-    assert_eq!(action(true, "  !pwd"), Action::Command);
-    assert_eq!(action(true, ""), Action::Stop);
+    assert_eq!(action(false, "", false), Action::Empty);
+    assert_eq!(action(false, "", true), Action::Send);
+    assert_eq!(action(false, "hello", false), Action::Send);
+    assert_eq!(action(true, "  \n", false), Action::Stop);
+    assert_eq!(action(true, "  \n", true), Action::FollowUp);
+    assert_eq!(action(true, "one more thing", false), Action::FollowUp);
+    assert_eq!(action(true, "  !pwd", false), Action::Command);
+    assert_eq!(action(true, "", false), Action::Stop);
 }
 
 #[test]

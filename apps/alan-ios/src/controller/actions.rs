@@ -170,8 +170,18 @@ impl AlanIosController {
                     Err(err) => Err(err),
                 }
             }
+            UiAction::QrScanCompleted(outcome) => match outcome {
+                Ok(Some(raw_qr)) => match self.pair_with_raw_token(&raw_qr).await {
+                    Ok(_) => self.connect_or_reattach().await.map(|_| ()),
+                    Err(err) => Err(err),
+                },
+                Ok(None) => Ok(()),
+                Err(err) => Err(anyhow!(err)),
+            },
             UiAction::DisconnectHost => {
-                self.attachment = None;
+                if let Some(old) = self.attachment.take() {
+                    old.suspend();
+                }
                 self.paired_host = None;
                 self.session = LeaseSessionState::default();
                 self.snapshot = MobileSnapshot::default();

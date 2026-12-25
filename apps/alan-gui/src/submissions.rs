@@ -330,6 +330,7 @@ pub(crate) fn reconcile(writes: &mut Vec<InputWrite>, snap: &Snapshot) {
     });
 }
 
+#[cfg(test)]
 fn rows(snap: &Snapshot, writes: &[InputWrite], live: bool) -> Vec<String> {
     let q = &snap.queue;
     let known = live && q.known && q.is_valid();
@@ -464,101 +465,229 @@ fn summary(snap: &Snapshot, writes: &[InputWrite], live: bool) -> String {
     text
 }
 
-pub(crate) fn status(store: Store) -> impl IntoElement {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QueueItem {
+    badge: String,
+    preview: String,
+    recallable: bool,
+}
+
+fn queue_items(snap: &Snapshot, writes: &[InputWrite], live: bool) -> Vec<QueueItem> {
+    let q = &snap.queue;
+    let known = live && q.known && q.is_valid();
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut queued_index = 0usize;
+    if known {
+        for (kind, ids) in [
+            ("Uncertain", &q.uncertain_submission_ids),
+            ("Active", &q.active_submission_ids),
+            ("Queued", &q.pending_submission_ids),
+        ] {
+            for id in ids {
+                if seen.insert(id) {
+                    let write = writes.iter().find(|w| w.agent == snap.agent && &w.id == id);
+                    let badge = match kind {
+                        "Queued" => {
+                            if write.is_some_and(|w| w.steer) {
+                                "Steer".to_string()
+                            } else {
+                                queued_index += 1;
+                                format!("#{queued_index}")
+                            }
+                        }
+                        other => other.to_string(),
+                    };
+                    let preview = write
+                        .map(|w| w.preview.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| match kind {
+                            "Active" => "Active turn".into(),
+                            "Uncertain" => "Delivery uncertain".into(),
+                            _ => "Queued follow-up".into(),
+                        });
+                    let recallable =
+                        kind != "Active" && write.is_some_and(|w| !w.preview.trim().is_empty());
+                    out.push(QueueItem {
+                        badge,
+                        preview,
+                        recallable,
+                    });
+                }
+            }
+        }
+    }
+    for w in writes
+        .iter()
+        .filter(|w| w.agent == snap.agent && !seen.contains(&w.id))
+    {
+        let badge = if w.uncertain {
+            "Uncertain".into()
+        } else if w.steer {
+            "Steer".into()
+        } else {
+            queued_index += 1;
+            format!("#{queued_index}")
+        };
+        let preview = if w.preview.trim().is_empty() {
+            "Sending…".into()
+        } else {
+            w.preview.trim().to_string()
+        };
+        out.push(QueueItem {
+            badge,
+            preview,
+            recallable: !w.preview.trim().is_empty(),
+        });
+    }
+    out
+}
+
+fn recall_to_draft(store: Store, preview: &str) -> bool {
+    let trimmed = preview.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if store.draft.with_untracked(|d| !d.trim().is_empty()) {
+        store.toast.set(Some((
+            "Clear the composer first to recall a queued prompt.".into(),
+            false,
+        )));
+        return false;
+    }
+    store.draft.set(trimmed.to_string());
+    true
+}
+
+/// True when there are queued/pending/uncertain submissions for Zone 0.
+pub(crate) fn has_shelf_queue(store: Store) -> bool {
+    store
+        .with_focused(|i| !summary(&i.snap, &i.writes, fresh(i)).is_empty())
+        .unwrap_or(false)
+}
+
+/// Clean interactive Queue section for the Unified Activity Shelf (no outer card border).
+pub(crate) fn queue_shelf_section(store: Store) -> View {
     let label = computed(move || {
         store
             .with_focused(|i| summary(&i.snap, &i.writes, fresh(i)))
             .unwrap_or_default()
     });
     let ready = move || store.with_focused(settled).unwrap_or(false);
-    when(
-        move || {
-            !label.get().is_empty() || crate::desktop::delegation::control_item(store).is_some()
-        },
-        move || {
-            let expanded = signal(false);
-            let entries = move || {
-                store
-                    .with_focused(|i| rows(&i.snap, &i.writes, fresh(i)))
-                    .unwrap_or_default()
-            };
-            column()
-                .gap(px(2.))
-                .child(hairline())
-                .child(
-                    row()
-                        .gap(px(0.))
-                        .flex_wrap()
-                        .child(crate::desktop::delegation::control_row(store))
-                        .child(view().flex_1())
-                        .child(when(
-                            move || !label.get().is_empty(),
-                            move || {
-                                row()
-                                    .h(px(28.))
-                                    .gap(px(4.))
-                                    .px(px(8.))
-                                    .hover(|s| s.bg(ink::hover()))
-                                    .cursor_pointer()
-                                    .tooltip(crate::desktop::hint("Queue details"))
-                                    .on_press(move || expanded.update(|v| *v = !*v))
-                                    .child(small(move || label.get()))
-                                    .child(dropdown_chevron(true))
-                            },
-                        )),
-                )
+    let expanded = signal(false);
+    let items = move || {
+        store
+            .with_focused(|i| queue_items(&i.snap, &i.writes, fresh(i)))
+            .unwrap_or_default()
+    };
+    column()
+        .gap(px(4.))
+        .px(px(10.))
+        .py(px(6.))
+        .child(
+            row()
+                .gap(px(6.))
+                .flex_wrap()
+                .items_center()
+                .child(view().flex_1())
                 .child(when(
-                    move || expanded.get() && !label.get().is_empty(),
+                    move || !label.get().is_empty(),
                     move || {
-                        scroll()
-                            .h(move || px((entries().len().min(4) * 21 + 6) as f32))
-                            .child(mono_small(move || entries().join("\n")))
+                        row()
+                            .h(px(24.))
+                            .gap(px(4.))
+                            .px(px(6.))
+                            .rounded(px(R_SM))
+                            .hover(|s| s.bg(ink::hover()))
+                            .cursor_pointer()
+                            .tooltip(crate::desktop::hint("Queue details"))
+                            .on_press(move || expanded.update(|v| *v = !*v))
+                            .child(small(move || label.get()))
+                            .child(dropdown_chevron(true))
+                    },
+                )),
+        )
+        .child(when(
+            move || expanded.get() && !label.get().is_empty(),
+            move || {
+                scroll()
+                    .max_h(px(112.))
+                    .child(column().gap(px(4.)).child(each(
+                        items,
+                        |item: &QueueItem| (item.badge.clone(), item.preview.clone()),
+                        move |item, _| {
+                            let item = item.get();
+                            let recall_text = item.preview.clone();
+                            let recallable = item.recallable;
+                            let mut r = row()
+                                .gap(px(6.))
+                                .h(px(24.))
+                                .px(px(6.))
+                                .rounded(px(R_SM))
+                                .bg(ink::well)
+                                .items_center()
+                                .child(tag(item.badge))
+                                .child(small(item.preview).truncate().flex_1());
+                            if recallable {
+                                r = r.child(button_sized(
+                                    "Recall",
+                                    Tone::Quiet,
+                                    BtnSize::Xs,
+                                    move || {
+                                        recall_to_draft(store, &recall_text);
+                                    },
+                                ));
+                            }
+                            r
+                        },
+                    )))
+            },
+        ))
+        .child(when(ready, move || {
+            row()
+                .gap(px(8.))
+                .items_center()
+                .child(view().flex_1())
+                .child(when(
+                    move || {
+                        store
+                            .with_focused(|i| {
+                                !i.snap.queue.pending_submission_ids.is_empty()
+                                    || !i.snap.queue.uncertain_submission_ids.is_empty()
+                            })
+                            .unwrap_or(false)
+                    },
+                    move || {
+                        button_sized("Discard all…", Tone::Quiet, BtnSize::Sm, move || {
+                            store.discard_queue()
+                        })
                     },
                 ))
-                .child(when(ready, move || {
-                    row()
-                        .gap(px(12.))
-                        .items_center()
-                        .child(view().flex_1())
-                        .child(when(
-                            move || {
-                                store
-                                    .with_focused(|i| {
-                                        !i.snap.queue.pending_submission_ids.is_empty()
-                                            || !i.snap.queue.uncertain_submission_ids.is_empty()
-                                    })
-                                    .unwrap_or(false)
-                            },
-                            move || {
-                                button_sized(
-                                    "Discard all…",
-                                    Tone::Quiet,
-                                    BtnSize::Sm,
-                                    move || store.discard_queue(),
-                                )
-                            },
-                        ))
-                        .child(when(
-                            move || {
-                                store
-                                    .with_focused(|i| {
-                                        i.snap.queue.uncertain_submission_ids.is_empty()
-                                    })
-                                    .unwrap_or(false)
-                            },
-                            move || {
-                                button_sized(
-                                    "Resume queue",
-                                    Tone::Primary,
-                                    BtnSize::Sm,
-                                    move || store.continue_queue(),
-                                )
-                            },
-                        ))
-                }))
-        },
-    )
+                .child(when(
+                    move || {
+                        store
+                            .with_focused(|i| i.snap.queue.uncertain_submission_ids.is_empty())
+                            .unwrap_or(false)
+                    },
+                    move || {
+                        if let Some(parts) = nsh_ui_sdk::use_part::<nsh_ui_sdk::ButtonParts>(
+                            crate::agent_bridge::ids::COMPOSER_CONTINUE_QUEUE,
+                        ) {
+                            parts.bind_trigger_with_presence(button_sized_view(
+                                "Resume queue",
+                                Tone::Primary,
+                                BtnSize::Sm,
+                            ))
+                        } else {
+                            button_sized("Resume queue", Tone::Primary, BtnSize::Sm, move || {
+                                store.continue_queue()
+                            })
+                        }
+                    },
+                ))
+        }))
 }
+
 #[test]
 fn only_unconsumed_steering_is_recoverable() {
     let result = |ids: Vec<String>, reason: &str| {
@@ -631,6 +760,42 @@ mod tests {
         reconcile(&mut writes, &snap);
         assert!(writes.is_empty());
         assert_eq!(rows(&snap, &[], true), ["Active · job"]);
+    }
+
+    #[test]
+    fn queue_items_omit_raw_uuids_and_recall_populates_empty_draft() {
+        let mut w1 = InputWrite::from_result("/agent/1", "uuid-secret-111".into(), Ok(())).unwrap();
+        w1.preview = "Add unit tests".into();
+        let mut w2 = InputWrite::from_result("/agent/1", "uuid-secret-222".into(), Ok(())).unwrap();
+        w2.preview = "Switch to dark mode".into();
+        w2.steer = true;
+        let mut snap = Snapshot {
+            agent: "/agent/1".into(),
+            ..Default::default()
+        };
+        snap.queue.known = true;
+        snap.queue.revision = 1;
+        snap.queue.pending_submission_ids =
+            vec!["uuid-secret-111".into(), "uuid-secret-222".into()];
+
+        let items = queue_items(&snap, &[w1, w2], true);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].badge, "#1");
+        assert_eq!(items[0].preview, "Add unit tests");
+        assert!(items[0].recallable);
+        assert_eq!(items[1].badge, "Steer");
+        assert_eq!(items[1].preview, "Switch to dark mode");
+        assert!(!items.iter().any(|it| it.preview.contains("uuid-secret")));
+
+        let (mut harness, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        harness.with_agent(move |_| {
+            assert!(recall_to_draft(store, "Add unit tests"));
+            assert_eq!(store.draft.get_untracked(), "Add unit tests");
+            // Never clobbers a non-empty draft.
+            assert!(!recall_to_draft(store, "Other prompt"));
+            assert_eq!(store.draft.get_untracked(), "Add unit tests");
+        });
     }
 
     #[tokio::test]

@@ -464,29 +464,64 @@ pub fn manual_token_section(
     card
 }
 
-/// Native iOS Settings & Hosts Sheet (`Medium`/`Large` detents, grabber) accepting
-/// reactive connection/manual-token/OTA slots so live status & updates refresh cleanly.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "sheet builder accepting reactive connection, manual token, and OTA slots plus insets and callbacks"
-)]
-pub fn host_settings_sheet_with_slots(
-    connection_slot: impl IntoElement,
-    manual_token_slot: impl IntoElement,
-    update_slot: impl IntoElement,
-    insets: SafeAreaInsets,
+/// Reactive pairing / reconnect primary actions inside Settings & Hosts Sheet.
+/// Disables taps while `TransportState::Connecting` so users never double-scan.
+pub fn pairing_actions_section(
+    host_label: &str,
+    transport_state: &TransportState,
     on_action: &ActionCallback,
-    on_close: Arc<dyn Fn() + Send + Sync>,
-) -> Dialog {
-    let close_cancel = Arc::clone(&on_close);
-    let close_btn = Arc::clone(&on_close);
-    let qr_cb = Arc::clone(on_action);
+) -> View {
+    let is_paired = !host_label.is_empty();
+    let is_connecting = matches!(transport_state, TransportState::Connecting);
+    let is_offline = is_paired
+        && matches!(
+            transport_state,
+            TransportState::Offline { .. } | TransportState::Suspended { .. }
+        );
 
-    let scan_qr_cta = pill_button(
-        "Scan QR Code",
+    if is_connecting {
+        let label = if is_paired {
+            format!("Connecting to {host_label}…")
+        } else {
+            "Pairing…".to_string()
+        };
+        return hstack()
+            .w_full()
+            .min_h(px(50.0))
+            .px(px(18.0))
+            .py(px(10.0))
+            .justify_center()
+            .rounded(px(PILL_RADIUS_PT))
+            .border_curve(BorderCurve::Continuous)
+            .bg(ThemePalette::ACCENT_BLUE_TINT)
+            .child(
+                text(label)
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ThemePalette::ACCENT_BLUE)
+                    .truncate(),
+            );
+    }
+
+    let qr_cb = Arc::clone(on_action);
+    let scan_label = if is_paired {
+        "Pair Different Machine (QR)"
+    } else {
+        "Scan QR Code"
+    };
+    let scan_btn = pill_button(
+        scan_label,
         Some(icons::QR_CODE),
-        ThemePalette::ACTION_PRIMARY,
-        ThemePalette::TEXT_ON_ACCENT,
+        if is_offline {
+            ThemePalette::SURFACE_GROUPED_CARD
+        } else {
+            ThemePalette::ACTION_PRIMARY
+        },
+        if is_offline {
+            ThemePalette::ACCENT_BLUE
+        } else {
+            ThemePalette::TEXT_ON_ACCENT
+        },
         move || {
             haptic(Haptic::Impact(HapticImpact::Light));
             qr_cb(UiAction::PairViaQr);
@@ -495,10 +530,51 @@ pub fn host_settings_sheet_with_slots(
     .w_full()
     .min_h(px(50.0));
 
+    if is_offline {
+        let reconnect_cb = Arc::clone(on_action);
+        let reconnect_btn = pill_button(
+            format!("Reconnect to {host_label}"),
+            None,
+            ThemePalette::ACTION_PRIMARY,
+            ThemePalette::TEXT_ON_ACCENT,
+            move || {
+                haptic(Haptic::Impact(HapticImpact::Medium));
+                reconnect_cb(UiAction::Refresh);
+            },
+        )
+        .w_full()
+        .min_h(px(50.0));
+        return vstack()
+            .w_full()
+            .gap(px(10.0))
+            .child(reconnect_btn)
+            .child(scan_btn);
+    }
+
+    scan_btn
+}
+
+/// Native iOS Settings & Hosts Sheet (`Medium`/`Large` detents, grabber) accepting
+/// reactive connection/pairing/manual-token/OTA slots so live status & updates refresh cleanly.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "sheet builder accepting reactive connection, pairing actions, manual token, and OTA slots plus insets and callbacks"
+)]
+pub fn host_settings_sheet_with_slots(
+    connection_slot: impl IntoElement,
+    pairing_slot: impl IntoElement,
+    manual_token_slot: impl IntoElement,
+    update_slot: impl IntoElement,
+    insets: SafeAreaInsets,
+    on_close: Arc<dyn Fn() + Send + Sync>,
+) -> Dialog {
+    let close_cancel = Arc::clone(&on_close);
+    let close_btn = Arc::clone(&on_close);
+
     let pairing_group = vstack()
         .w_full()
         .gap(px(10.0))
-        .child(scan_qr_cta)
+        .child(pairing_slot)
         .child(manual_token_slot);
 
     let body = vstack()
@@ -541,6 +617,7 @@ pub fn host_settings_sheet(
         &state.transport_state,
         state.status_banner.as_deref(),
     );
+    let pairing = pairing_actions_section(&state.host_label, &state.transport_state, on_action);
     let token_snapshot = state.pairing_token_draft.clone();
     let manual = manual_token_section(
         false,
@@ -556,7 +633,7 @@ pub fn host_settings_sheet(
         on_action,
         Arc::clone(&on_close),
     );
-    host_settings_sheet_with_slots(conn, manual, update, insets, on_action, on_close)
+    host_settings_sheet_with_slots(conn, pairing, manual, update, insets, on_close)
 }
 
 fn diff_stats_label(diff: &str) -> String {

@@ -168,10 +168,17 @@ impl Store {
         if self.active_target() != Some(Target::Namespace(key.into())) {
             return;
         }
-        let Some((path, reference)) = self.desktop.pages.with_untracked(|pages| {
+        let Some((path, reference, preview)) = self.desktop.pages.with_untracked(|pages| {
             let page = pages.get(key)?;
-            page.can_reference()
-                .then(|| (page.path.clone(), page.reference()))
+            page.can_reference().then(|| {
+                let preview = match &page.content {
+                    PageContent::File(f) => {
+                        f.content.lines().take(3).collect::<Vec<_>>().join("\n")
+                    }
+                    _ => String::new(),
+                };
+                (page.path.clone(), page.reference(), preview)
+            })
         }) else {
             return;
         };
@@ -183,8 +190,9 @@ impl Store {
         let Some(target) = target else {
             self.new_view();
             if let Some(id) = self.desktop.board.with_untracked(|b| b.active) {
-                self.desktop.blank_text.update(|m| {
-                    m.insert(id, format!("{reference} "));
+                let scope = crate::canvas::draft_scope_key(id);
+                self.composer_chips.update(|c| {
+                    c.add_reference(&scope, reference, preview);
                 });
             }
             return;
@@ -218,13 +226,13 @@ impl Store {
                 )));
                 return;
             }
-            store.append_reference(&key, target, reference);
+            store.append_reference(&key, target, reference, preview);
         });
     }
 
-    fn append_reference(&self, key: &str, target: Target, reference: String) {
+    fn append_reference(&self, key: &str, target: Target, reference: String, preview: String) {
         let current = self.desktop.owner.get_untracked() == target;
-        let mut draft = if current {
+        let draft = if current {
             self.draft.get_untracked()
         } else {
             self.desktop
@@ -238,18 +246,10 @@ impl Store {
             )));
             return;
         }
-        if !draft.is_empty() && !draft.ends_with(char::is_whitespace) {
-            draft.push(' ');
-        }
-        draft.push_str(&reference);
-        draft.push(' ');
-        if current {
-            self.draft.set(draft)
-        } else {
-            self.desktop
-                .drafts
-                .update(|m| m.entry(target.clone()).or_default().text = draft);
-        }
+        let scope = crate::canvas::target_scope_key(&target);
+        self.composer_chips.update(|c| {
+            c.add_reference(&scope, reference, preview);
+        });
         if let Some((id, _)) = self.reference_origin(key).filter(|(_, t)| t == &target) {
             self.activate_tab(id, StageTab::Conversation);
         } else {

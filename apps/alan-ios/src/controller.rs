@@ -39,6 +39,7 @@ pub enum UiAction {
     UpdatePairingTokenDraft(String),
     PairWithToken(String),
     PairViaQr,
+    QrScanCompleted(std::result::Result<Option<String>, String>),
     DisconnectHost,
     Refresh,
     UpdateYieldDraft {
@@ -246,6 +247,35 @@ impl AlanIosController {
         self.last_status.as_deref()
     }
 
+    /// Return a handle to the underlying platform adapter for non-blocking camera/OS flows.
+    pub fn platform(&self) -> Arc<dyn PlatformIos> {
+        Arc::clone(&self.platform)
+    }
+
+    /// Enter the live `Connecting` state with an immediate status message so the UI
+    /// updates before network I/O begins.
+    pub fn begin_pairing(&mut self, status: impl Into<String>) {
+        self.session.transport_state = TransportState::Connecting;
+        self.last_status = Some(status.into());
+    }
+
+    /// Record a pairing or camera failure cleanly and restore truthful `transport_state`.
+    pub fn finish_pairing_failure(&mut self, err: &anyhow::Error) {
+        let friendly = humanize_pairing_error(err);
+        if let Some(attached) = &self.attachment {
+            self.session.transport_state = TransportState::Connected {
+                transport_path: attached.transport_path.clone(),
+            };
+        } else if self.paired_host.is_none() {
+            self.session.transport_state = TransportState::Disconnected;
+        } else if matches!(self.session.transport_state, TransportState::Connecting) {
+            self.session.transport_state = TransportState::Offline {
+                reason: friendly.clone(),
+            };
+        }
+        self.last_status = Some(friendly);
+    }
+
     /// Scan an `alan-pair-v1:...` QR code via `platform_ios`, attach APNs token + random
     /// `wake_secret`, and pair as `owner_mobile` over `alan/pair/1`.
     pub async fn pair_via_qr(&mut self) -> Result<PairedHost> {
@@ -287,7 +317,18 @@ impl AlanIosController {
             self.wake_bridge_url.clone(),
         )?;
         let paired = self.connector.pair(device_key, &token, request).await?;
-        self.session.peer_id = Some(paired.peer_id.clone());
+        if let Some(old) = self.attachment.take() {
+            old.suspend();
+        }
+        self.session = LeaseSessionState {
+            peer_id: Some(paired.peer_id.clone()),
+            transport_state: TransportState::Connecting,
+            ..LeaseSessionState::default()
+        };
+        self.snapshot = MobileSnapshot::default();
+        self.tape_by_agent.clear();
+        self.focused_yield_id = None;
+        self.route = MobileRoute::Home;
         self.paired_host = Some(paired.clone());
         self.pairing_token_draft.clear();
         if let Some(path) = &self.paired_host_path {
@@ -338,13 +379,15 @@ impl AlanIosController {
                 };
                 self.attachment = Some(attached);
                 self.refresh_once().await?;
+                self.last_status = None;
                 Ok(&self.snapshot)
             }
             Err(err) => {
+                let friendly = humanize_pairing_error(&err);
                 self.session.transport_state = TransportState::Offline {
-                    reason: err.to_string(),
+                    reason: friendly.clone(),
                 };
-                self.last_status = Some(format!("Host offline: {err}"));
+                self.last_status = Some(friendly);
                 Err(err)
             }
         }
@@ -365,11 +408,44 @@ impl AlanIosController {
         Ok(&self.snapshot)
     }
 
+    /// Poll the active `aP` attachment once with a bounded 6s timeout (used by the
+    /// background foreground poll so a dead QUIC stream never stalls UI actions).
+    pub async fn poll_refresh_once(&mut self) -> Result<&MobileSnapshot> {
+        match tokio::time::timeout(std::time::Duration::from_secs(6), self.refresh_once()).await {
+            Ok(Ok(())) => Ok(&self.snapshot),
+            Ok(Err(err)) => {
+                if let Some(old) = self.attachment.take() {
+                    old.suspend();
+                }
+                let friendly = humanize_pairing_error(&err);
+                self.session.transport_state = TransportState::Offline {
+                    reason: friendly.clone(),
+                };
+                self.last_status = Some(friendly);
+                Err(err)
+            }
+            Err(_) => {
+                if let Some(old) = self.attachment.take() {
+                    old.suspend();
+                }
+                let reason = "Connection lost. Tap Reconnect in Settings.".to_string();
+                self.session.transport_state = TransportState::Offline {
+                    reason: reason.clone(),
+                };
+                self.last_status = Some(reason.clone());
+                Err(anyhow!(reason))
+            }
+        }
+    }
+
     async fn refresh_once(&mut self) -> Result<()> {
         let client = self.ap_client()?;
-        let snap = client
-            .refresh_snapshot(&mut self.session.stream_offsets)
-            .await?;
+        let snap = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            client.refresh_snapshot(&mut self.session.stream_offsets),
+        )
+        .await
+        .map_err(|_| anyhow!("remote host poll timed out"))??;
         let live_agents: HashSet<&str> = snap
             .workstreams
             .iter()
@@ -738,6 +814,25 @@ impl AlanIosController {
             .as_ref()
             .context("not connected to remote Alan host")?;
         Ok(MobileApClient::new(attached.shell.clone()))
+    }
+}
+
+/// Convert raw host/transport pairing errors into concise user-actionable copy.
+pub fn humanize_pairing_error(err: &anyhow::Error) -> String {
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("already used")
+        || lower.contains("expired")
+        || lower.contains("unknown pairing")
+        || lower.contains("invalid secret")
+    {
+        "Pairing QR code expired or already used. Run 'alan remote pair' to generate a fresh code."
+            .to_string()
+    } else if lower.contains("timed out") {
+        "Host did not respond in time. Make sure 'alan host serve --remote' is running and try again."
+            .to_string()
+    } else {
+        raw
     }
 }
 

@@ -534,4 +534,35 @@ async fn ota_update_controller_detects_newer_version_and_opens_itms_services_url
     );
     let after_cancel = qr_ctrl.handle_action(UiAction::PairViaQr).await;
     assert_eq!(after_cancel.status_banner, None);
+
+    // Pairing progress & human-friendly error copy.
+    qr_ctrl.begin_pairing("Pairing with host…");
+    let pairing_state = qr_ctrl.ui_state();
+    assert_eq!(pairing_state.transport_state, TransportState::Connecting);
+    assert_eq!(
+        pairing_state.status_banner.as_deref(),
+        Some("Pairing with host…")
+    );
+    let _connecting_cta = crate::sheets::pairing_actions_section(
+        "",
+        &TransportState::Connecting,
+        &(Arc::new(|_| {}) as ActionCallback),
+    );
+    let _offline_cta = crate::sheets::pairing_actions_section(
+        "officelab",
+        &TransportState::Offline {
+            reason: "timed out".to_string(),
+        },
+        &(Arc::new(|_| {}) as ActionCallback),
+    );
+    qr_ctrl.finish_pairing_failure(&anyhow::anyhow!("one-time secret already used"));
+    let failed_state = qr_ctrl.ui_state();
+    assert_eq!(failed_state.transport_state, TransportState::Disconnected);
+    assert!(
+        failed_state
+            .status_banner
+            .as_deref()
+            .unwrap_or_default()
+            .contains("alan remote pair")
+    );
 }

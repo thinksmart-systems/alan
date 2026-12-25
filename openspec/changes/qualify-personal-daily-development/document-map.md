@@ -19,7 +19,7 @@ updates below reflect previously merged behavior, not the proposed trust modes.
 
 | Change | Owns | Dependency |
 | --- | --- | --- |
-| [qualify-personal-daily-development](./) | Unified roadmap, bounded pilot, sample/metrics, actual daily-use verdict | Measured final candidate consumes autonomy and continuity |
+| [qualify-personal-daily-development](./) | Unified roadmap, bounded pilot, [frozen sample plan](frozen-sample-plan.md), sample/metrics, actual daily-use verdict | Measured final candidate consumes autonomy and continuity |
 | [delegate-project-autonomy](../archive/2026-11-21-delegate-project-autonomy/) | Saved scope, qualified Guardian, budgets, fewer repeated prompts | Merged (`v0.1.0`), synced & archived 2026-11-21 |
 | [add-explicit-trust-posture](../archive/2026-11-21-add-explicit-trust-posture/) | Invocation-only bypass and distinct Host-account execution | Merged (`v0.1.0`), rebased onto delegation, synced & archived 2026-11-21 |
 | [restore-project-continuity](../archive/2026-11-21-restore-project-continuity/) | History selection, controlled project summaries and explicit recovery | Merged (`v0.1.0`), synced & archived 2026-11-21 |
