@@ -559,12 +559,11 @@ fn recall_to_draft(store: Store, preview: &str) -> bool {
     true
 }
 
-/// True when there are queued/pending/uncertain submissions or delegation controls for Zone 0.
+/// True when there are queued/pending/uncertain submissions for Zone 0.
 pub(crate) fn has_shelf_queue(store: Store) -> bool {
-    let has_summary = store
+    store
         .with_focused(|i| !summary(&i.snap, &i.writes, fresh(i)).is_empty())
-        .unwrap_or(false);
-    has_summary || crate::desktop::delegation::control_item(store).is_some()
+        .unwrap_or(false)
 }
 
 /// Clean interactive Queue section for the Unified Activity Shelf (no outer card border).
@@ -590,7 +589,6 @@ pub(crate) fn queue_shelf_section(store: Store) -> View {
                 .gap(px(6.))
                 .flex_wrap()
                 .items_center()
-                .child(crate::desktop::delegation::control_row(store))
                 .child(view().flex_1())
                 .child(when(
                     move || !label.get().is_empty(),

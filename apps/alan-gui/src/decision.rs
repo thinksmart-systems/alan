@@ -94,24 +94,61 @@ fn format_request_copy(request: &PendingRequest) -> (String, Option<String>, Opt
     (headline, scope, retained_raw)
 }
 
-/// A decision: natural-language intent and choices up front; raw details,
-/// capability, kind, and namespace source behind "Details".
-pub(crate) fn render(store: Store, attention: Attention) -> View {
+/// Named child Workstream label when the request originates from a sibling/child
+/// agent with a meaningful name (omits generic "Subagent"/"Process" placeholders).
+fn child_workstream_name(store: Store, attention: &Attention) -> (bool, Option<String>) {
+    store
+        .with_focused(|inst| {
+            let is_child = inst.key() == attention.key && inst.agent_path() != attention.agent;
+            if !is_child {
+                return (false, None);
+            }
+            let name = inst
+                .snap
+                .processes
+                .iter()
+                .find(|p| p.agent_path == attention.agent)
+                .map(|p| p.title.trim())
+                .filter(|t| !t.is_empty() && !matches!(*t, "Subagent" | "Process" | "Agent"))
+                .map(|t| preview(t, 32));
+            (true, name)
+        })
+        .unwrap_or((false, None))
+}
+
+/// Inline decision section fused flat inside the Activity Shelf: natural-language
+/// intent and choices up front, optional quiet `‹ 1 of N ›` pager when multiple
+/// decisions are pending, and raw evidence + child jump behind "Details".
+pub(crate) fn render_inline(
+    store: Store,
+    attention: Attention,
+    pager: Option<(usize, usize)>,
+) -> View {
     let request = attention.request.clone();
     let (headline, scope, raw_detail) = format_request_copy(&request);
     let id = attention.identity();
     let details_id = id.clone();
     let toggle_id = id.clone();
-    let mut head = column()
-        .gap(px(4.0))
+    let (is_child, child_name) = child_workstream_name(store, &attention);
+    let status_text = if request.kind == RequestKind::Confirmation {
+        "Waiting for approval"
+    } else {
+        "Needs your answer"
+    };
+    let mut eyebrow = row()
+        .gap(px(6.0))
+        .items_center()
+        .child(status_dot(6.0, ink::wait))
         .child(
-            row().gap(px(6.0)).child(status_dot(8.0, ink::wait)).child(
-                small("Waiting for approval")
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(ink::wait),
-            ),
-        )
-        .child(title(headline));
+            small(status_text)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ink::wait),
+        );
+    if let Some(name) = child_name {
+        eyebrow = eyebrow.child(small(format!("·  {name}")).text_color(ink::muted));
+    }
+
+    let mut head = column().gap(px(3.0)).child(eyebrow).child(title(headline));
     if let Some(scope) = &scope {
         head = head.child(body(scope.clone()).text_color(ink::muted));
     }
@@ -126,6 +163,7 @@ pub(crate) fn render(store: Store, attention: Attention) -> View {
     let capability = request.capability.clone();
     let source = attention.source.clone();
     let raw_kind = request.raw_kind;
+    let jump_target = is_child.then(|| attention.clone());
     let details = when(
         move || store.details_open.get().as_deref() == Some(details_id.as_str()),
         move || {
@@ -145,9 +183,17 @@ pub(crate) fn render(store: Store, attention: Attention) -> View {
             if source.chars().count() > 64 {
                 src_view = src_view.tooltip(crate::desktop::hint(full_src));
             }
-            let inner = d.child(small(format!("Kind: {raw_kind}"))).child(src_view);
+            let mut inner = d.child(small(format!("Kind: {raw_kind}"))).child(src_view);
+            if let Some(target) = jump_target.clone() {
+                inner = inner.child(row().pt(px(2.0)).child(button_sized(
+                    "Open agent",
+                    Tone::Quiet,
+                    BtnSize::Xs,
+                    move || store.jump_to_yield(&target),
+                )));
+            }
             let well = column()
-                .p(px(12.0))
+                .p(px(10.0))
                 .rounded(px(R_SM))
                 .bg(ink::well)
                 .child(tactile::stagger_content(inner, 60.0, 120.0));
@@ -155,44 +201,61 @@ pub(crate) fn render(store: Store, attention: Attention) -> View {
         },
     );
 
-    let decision_card = card()
-        .relative()
-        .rounded(px(R_MD))
-        .overflow_hidden()
-        .child(
-            view()
-                .absolute()
-                .left(px(0.))
-                .top(px(0.))
-                .w(px(3.))
-                .h_full()
-                .bg(ink::wait),
-        )
-        .p(px(16.0))
-        .gap(px(12.0))
-        .child(row().items_start().child(head.flex_1()).child(button(
-            move || {
-                if store.details_open.get().as_deref() == Some(id.as_str()) {
-                    "Hide details"
+    let mut header_controls = row().gap(px(4.0)).items_center();
+    if let Some((idx, total)) = pager
+        && total > 1
+    {
+        header_controls = header_controls
+            .child(button_sized("‹", Tone::Quiet, BtnSize::Xs, move || {
+                store.step_inline_attention(-1);
+            }))
+            .child(
+                text(format!("{} of {}", idx + 1, total))
+                    .font_family(MONO)
+                    .tabular_nums()
+                    .text_size(px(ts::CAPTION))
+                    .text_color(ink::muted),
+            )
+            .child(button_sized("›", Tone::Quiet, BtnSize::Xs, move || {
+                store.step_inline_attention(1);
+            }));
+    }
+    header_controls = header_controls.child(button_sized(
+        move || {
+            if store.details_open.get().as_deref() == Some(id.as_str()) {
+                "Hide details"
+            } else {
+                "Details"
+            }
+        },
+        Tone::Quiet,
+        BtnSize::Xs,
+        move || {
+            let id = toggle_id.clone();
+            store.details_open.update(|open| {
+                *open = if open.as_deref() == Some(id.as_str()) {
+                    None
                 } else {
-                    "Details"
+                    Some(id)
                 }
-            },
-            Tone::Quiet,
-            move || {
-                let id = toggle_id.clone();
-                store.details_open.update(|open| {
-                    *open = if open.as_deref() == Some(id.as_str()) {
-                        None
-                    } else {
-                        Some(id)
-                    }
-                })
-            },
-        )))
+            })
+        },
+    ));
+
+    let section = column()
+        .px(px(12.0))
+        .py(px(10.0))
+        .gap(px(10.0))
+        .child(
+            row()
+                .items_start()
+                .gap(px(8.0))
+                .child(head.flex_1().min_w(px(0.0)))
+                .child(header_controls),
+        )
         .child(details)
         .child(answers(store, &attention));
-    tactile::reveal(decision_card, 0.0, 10.0, Some(0.98), tactile::CARD_MS, true)
+    tactile::reveal(section, 0.0, 6.0, None, tactile::CARD_MS, true)
 }
 
 /// Denies a pending confirmation using its exact wire choice and, when a

@@ -25,9 +25,7 @@ use crate::model::{
     ActionReceipt, Activity, BranchInfo, Message, MountChip, PlanStep, Role, TurnTelemetry,
     compact_cost, compact_ms, compact_tokens, content_hash, is_passing_branch_check, plan_glyph,
 };
-use crate::state::{
-    Attention, ConfirmedSubmitTarget, Instance, Link, SettingsTab, StageTab, Store, preview,
-};
+use crate::state::{ConfirmedSubmitTarget, Instance, Link, SettingsTab, StageTab, Store, preview};
 use crate::{tactile, tape_view};
 
 const READING: f32 = 776.0;

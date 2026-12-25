@@ -357,7 +357,7 @@ pub(super) fn render(store: Store) -> impl IntoElement {
     });
     let diff = computed(move || store.with_focused(branch_diff_summary).flatten());
 
-    let has_needs_you = move || !focused_attention(store).is_empty();
+    let has_needs_you = move || store.current_inline_attention().is_some();
     let has_delegation = move || crate::desktop::delegation::control_item(store).is_some();
     let has_plan = move || !plan_steps.with(Vec::is_empty);
     let has_diff = move || diff.with(Option::is_some);
@@ -390,12 +390,20 @@ pub(super) fn render(store: Store) -> impl IntoElement {
             .border_color(ink::line)
             .bg(ink::sidebar)
             .overflow_hidden()
-            // 1. Needs You
+            // 1. Needs You — single paged inline decision flat inside the shelf
             .child(when(has_needs_you, move || {
-                column().p(px(8.)).gap(px(6.)).child(each(
-                    move || focused_attention(store),
-                    Clone::clone,
-                    move |a, _| crate::decision::render(store, a.get()),
+                column().child(each(
+                    move || {
+                        store
+                            .current_inline_attention()
+                            .into_iter()
+                            .collect::<Vec<_>>()
+                    },
+                    |(idx, total, a)| format!("{idx}/{total}:{}", a.identity()),
+                    move |item, _| {
+                        let (idx, total, att) = item.get();
+                        crate::decision::render_inline(store, att, Some((idx, total)))
+                    },
                 ))
             }))
             // 2. Delegation

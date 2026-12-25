@@ -854,11 +854,13 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
             request_id,
             bytes,
         } => {
-            if key != session.boot_id || target_agent != agent {
+            if key != session.boot_id
+                || (target_agent != agent && !session.agent_live(&target_agent).await)
+            {
                 return Update::Receipt {
                     key,
                     message: format!(
-                        "Stale decision ({target_agent} replaced by {agent}); answer withheld"
+                        "Stale decision ({target_agent} no longer active); answer withheld"
                     ),
                     ok: false,
                 };

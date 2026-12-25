@@ -1,16 +1,5 @@
 use super::*;
 
-pub(super) fn focused_attention(store: Store) -> Vec<Attention> {
-    let Some((key, agent)) = store.with_focused(|i| (i.key().to_string(), i.agent_path())) else {
-        return Vec::new();
-    };
-    store
-        .attention()
-        .into_iter()
-        .filter(|a| a.key == key && a.agent == agent)
-        .collect()
-}
-
 /// Unified activity shelf + composer, docked at the bottom of the reading column.
 pub(super) fn dock(store: Store) -> View {
     reading(column().gap(px(0.0)).pb(px(4.)).child(composer(store)))
