@@ -1,0 +1,38 @@
+id: ts-no-unbounded-worker-body
+snapshots:
+  ? |
+    async function badArrayBuffer(request: Request) {
+      return await request.arrayBuffer();
+    }
+  : labels:
+    - source: request.arrayBuffer()
+      style: primary
+      start: 65
+      end: 86
+  ? |
+    async function badJson(request: Request) {
+      return await request.json();
+    }
+  : labels:
+    - source: request.json()
+      style: primary
+      start: 58
+      end: 72
+  ? |
+    async function badShortReq(req: Request) {
+      return await req.json();
+    }
+  : labels:
+    - source: req.json()
+      style: primary
+      start: 58
+      end: 68
+  ? |
+    async function badText(request: Request) {
+      return await request.text();
+    }
+  : labels:
+    - source: request.text()
+      style: primary
+      start: 58
+      end: 72

@@ -1,0 +1,55 @@
+id: rust-no-subprocess-kill-or-id
+language: rust
+severity: error
+message: "Avoid spawning `/bin/kill` or `id` via `Command::new` in `crates/service-manager/src/`; use `libc` (`libc::kill` / `libc::geteuid`) directly."
+note: >-
+  Spawning external `/bin/kill` or `id` subprocesses adds latency, PATH/fork
+  failure modes, and unnecessary process overhead inside service-manager.
+files:
+  - "crates/service-manager/src/**/*.rs"
+ignores:
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/*_test.rs"
+  - "**/*_tests.rs"
+  - "**/*_tests/**"
+  - "**/*_tests_extra.rs"
+  - "**/test_*.rs"
+  - "**/build.rs"
+  - "**/benches/**"
+  - "**/examples/**"
+rule:
+  all:
+    - any:
+        - pattern: Command::new($ARG)
+        - pattern: std::process::Command::new($ARG)
+        - pattern: "::std::process::Command::new($ARG)"
+        - pattern: tokio::process::Command::new($ARG)
+        - pattern: "::tokio::process::Command::new($ARG)"
+    - not:
+        inside:
+          stopBy: end
+          any:
+            - kind: mod_item
+              follows:
+                stopBy:
+                  not:
+                    any:
+                      - kind: attribute_item
+                      - kind: line_comment
+                      - kind: block_comment
+                kind: attribute_item
+                regex: '^#\[\s*cfg\s*\(\s*test\s*\)\s*\]$'
+            - kind: function_item
+              follows:
+                stopBy:
+                  not:
+                    any:
+                      - kind: attribute_item
+                      - kind: line_comment
+                      - kind: block_comment
+                kind: attribute_item
+                regex: '^#\[\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*::)*test(?:\s*\([^)]*\))?|cfg\s*\(\s*test\s*\))\s*\]$'
+constraints:
+  ARG:
+    regex: '^r?#*"(/bin/kill|/usr/bin/kill|kill|/usr/bin/id|id)"#*$'

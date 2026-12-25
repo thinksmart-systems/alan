@@ -26,11 +26,25 @@ check: quality test
 fmt:
     cargo fmt --all
     cargo fmt --manifest-path apps/alan-gui/Cargo.toml --all
+    cargo fmt --manifest-path apps/alan-ios/Cargo.toml --all
 
 # Check formatting
 fmt-check:
     cargo fmt --all -- --check
     cargo fmt --manifest-path apps/alan-gui/Cargo.toml --all -- --check
+    cargo fmt --manifest-path apps/alan-ios/Cargo.toml --all -- --check
+
+# Check Rust source-size ratchet (1,000-line target)
+source-size:
+    ./scripts/check-rust-source-size.sh
+
+# Check Rust workspace and GUI crate dependency architecture
+arch:
+    ./scripts/check-rust-architecture.sh
+
+# Check high-risk pub Rust exports for zero non-test production callers
+dead-exports:
+    python3 scripts/check-dead-exports.py
 
 # Reject implicit Host-directory sources and ambient Host cwd in runtime metadata
 guard-host-source-boundaries:
@@ -39,6 +53,10 @@ guard-host-source-boundaries:
 # Check canonical specs, active changes, and OpenSpec schema instructions
 guard-openspec-current-surfaces:
     bash scripts/check-openspec-current-surfaces.sh
+
+# Fast (<10s) static inner-loop gate for coding agents
+fast-check: ast-check source-size arch guard-host-source-boundaries dead-exports guard-openspec-current-surfaces
+    @echo "✅ Fast static checks passed"
 
 # Run OpenSpec guard fixtures, current-surface checks, and strict validation
 openspec-check:
@@ -58,6 +76,7 @@ lint: quality
 deny:
     cargo deny check
     cargo deny --manifest-path apps/alan-gui/Cargo.toml check
+    cargo deny --manifest-path apps/alan-ios/Cargo.toml --config scripts/alan-ios-deny.toml check
 
 # Run Quint formal specification typecheck, trace tests, and bounded invariant simulation
 formal-check:
@@ -78,7 +97,7 @@ formal-verify:
     quint verify --backend=apalache --apalache-version=0.62.4 --invariant=safetyInv --max-steps=4 formal/mountfs_lifecycle.qnt
     quint verify --backend=apalache --apalache-version=0.62.4 --invariant=safetyInv --max-steps=4 formal/agent_transition.qnt
 
-# Run structural Rust AST checks via ast-grep
+# Run structural Rust & TypeScript AST checks via ast-grep
 ast-check:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -91,7 +110,7 @@ ast-check:
         exit 1
     fi
     "$AST_GREP" test -c ast-grep/sgconfig.yml
-    "$AST_GREP" scan -c ast-grep/sgconfig.yml crates apps/alan-gui/src
+    "$AST_GREP" scan -c ast-grep/sgconfig.yml crates apps/alan-gui/src apps/alan-ios/src services/apns-wake-bridge/src
 
 # Check standalone fuzz targets compile
 fuzz-check:
@@ -107,6 +126,7 @@ unused-deps:
     fi
     cargo machete
     cargo machete apps/alan-gui
+    cargo machete apps/alan-ios
 
 # Install the versioned git hooks (pre-commit and pre-push) for this checkout
 install-hooks:

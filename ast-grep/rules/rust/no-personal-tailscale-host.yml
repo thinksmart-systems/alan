@@ -1,0 +1,50 @@
+id: rust-no-personal-tailscale-host
+language: rust
+severity: error
+message: "Do not hardcode personal Tailscale (`.ts.net`) hostnames in production Rust code."
+note: >-
+  Personal tailnet FQDNs must come from runtime configuration or explicit user
+  input, never hardcoded literals in production code. Generic suffix checks like
+  `".ts.net"` and test modules/files are allowed.
+ignores:
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/*_test.rs"
+  - "**/*_tests.rs"
+  - "**/*_tests/**"
+  - "**/*_tests_extra.rs"
+  - "**/test_*.rs"
+  - "**/build.rs"
+  - "**/benches/**"
+  - "**/examples/**"
+rule:
+  all:
+    - any:
+        - kind: string_literal
+          regex: '(?i)[a-z0-9-]+\.ts\.net\b'
+        - kind: raw_string_literal
+          regex: '(?i)[a-z0-9-]+\.ts\.net\b'
+    - not:
+        inside:
+          stopBy: end
+          any:
+            - kind: mod_item
+              follows:
+                stopBy:
+                  not:
+                    any:
+                      - kind: attribute_item
+                      - kind: line_comment
+                      - kind: block_comment
+                kind: attribute_item
+                regex: '^#\[\s*cfg\s*\(\s*test\s*\)\s*\]$'
+            - kind: function_item
+              follows:
+                stopBy:
+                  not:
+                    any:
+                      - kind: attribute_item
+                      - kind: line_comment
+                      - kind: block_comment
+                kind: attribute_item
+                regex: '^#\[\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*::)*test(?:\s*\([^)]*\))?|cfg\s*\(\s*test\s*\))\s*\]$'

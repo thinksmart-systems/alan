@@ -1,0 +1,25 @@
+id: rust-no-personal-tailscale-host
+snapshots:
+  ? |
+    const DEFAULT_OTA_HOST: &str = "macbook.tail1234.ts.net";
+  : labels:
+    - source: '"macbook.tail1234.ts.net"'
+      style: primary
+      start: 31
+      end: 56
+  ? |
+    const RAW_HOST: &str = r#"https://personal-host.ts.net/alan-ios.ipa"#;
+  : labels:
+    - source: r#"https://personal-host.ts.net/alan-ios.ipa"#
+      style: primary
+      start: 23
+      end: 69
+  ? |
+    fn build_url() -> String {
+        format!("https://morris-mbp.tail5f2a.ts.net/{}", "manifest.plist")
+    }
+  : labels:
+    - source: '"https://morris-mbp.tail5f2a.ts.net/{}"'
+      style: primary
+      start: 39
+      end: 78

@@ -46,3 +46,4 @@ jobs:
         run: |
           cargo deny check
           cargo deny --manifest-path apps/alan-gui/Cargo.toml check
+          cargo deny --manifest-path apps/alan-ios/Cargo.toml --config scripts/alan-ios-deny.toml check

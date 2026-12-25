@@ -1,0 +1,27 @@
+# Explicit allowlist for high-risk `pub` Rust exports that currently have zero
+# non-test Rust callers in `crates/` or `apps/`.
+#
+# Format: <repo-relative-path>|<symbol>|<reason>
+#
+# Prefer wiring a real production caller, deleting dead code, or gating test
+# doubles behind `#[cfg(any(test, feature = "test-utils"))]` rather than adding
+# new entries here.
+
+# iOS C-ABI callbacks exported with `#[unsafe(no_mangle)]` for the native iOS
+# UIApplicationDelegate / UNUserNotificationCenterDelegate / SFSpeechRecognizer
+# host harness (no Rust-side callers by design).
+apps/alan-ios/src/lib.rs|alan_ios_on_lifecycle|C-ABI callback invoked from iOS UIApplicationDelegate outside Rust
+apps/alan-ios/src/lib.rs|alan_ios_on_notification_tap|C-ABI callback invoked from iOS UNUserNotificationCenterDelegate outside Rust
+apps/alan-ios/src/lib.rs|alan_ios_on_apns_token_registered|C-ABI callback invoked from iOS APNs token registration outside Rust
+apps/alan-ios/src/lib.rs|alan_ios_on_voice_transcript|C-ABI callback invoked from iOS SFSpeechRecognizer delegate outside Rust
+
+# Pre-existing Executable Arena / CoW branch arena harness exercised by
+# `crates/os-host/tests/cow_branch_arena_e2e.rs` (linux-guest.yml) while
+# production runtime wiring / cleanup is tracked separately.
+crates/agent-engine/src/runtime/executable_arena/orchestrator.rs|ExecutableArenaCoordinator|Exercised by linux-guest cow_branch_arena_e2e; production wiring tracked separately
+crates/os-host/src/cow_workspaces/adapters.rs|arena_coordinator|Factory for ExecutableArenaCoordinator exercised by linux-guest cow_branch_arena_e2e
+
+# Pre-existing DesktopFS in-memory test doubles scheduled to be gated behind
+# `#[cfg(any(test, feature = "test-utils"))]` in Wave 2 (`w2-lean`).
+crates/service-manager/src/desktopfs/nsh_bridge.rs|MemoryNshAgentBridge|In-memory DesktopFS test double; gating behind test-utils in Wave 2 w2-lean
+crates/service-manager/src/desktopfs/platform.rs|MemoryDesktopPlatform|In-memory DesktopFS test double; gating behind test-utils in Wave 2 w2-lean

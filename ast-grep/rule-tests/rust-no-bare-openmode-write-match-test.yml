@@ -1,0 +1,61 @@
+id: rust-no-bare-openmode-write-match
+valid:
+  - |
+    fn check(mode: OpenMode) -> bool {
+        mode.is_write()
+    }
+  - |
+    fn check_all_write_modes(mode: OpenMode) -> bool {
+        matches!(mode, OpenMode::Write | OpenMode::ReadWrite | OpenMode::WriteExclusive)
+    }
+  - |
+    fn check_opt_all(mode: Option<OpenMode>) -> bool {
+        matches!(mode, Some(OpenMode::Write | OpenMode::WriteExclusive | OpenMode::ReadWrite))
+    }
+  - |
+    fn lease_table(mode: OpenMode) -> u8 {
+        match mode {
+            OpenMode::Read => 0,
+            OpenMode::WriteExclusive => 1,
+            OpenMode::Write | OpenMode::ReadWrite => 2,
+        }
+    }
+  - |
+    fn check_read(mode: OpenMode) -> bool {
+        matches!(mode, OpenMode::Read | OpenMode::ReadWrite)
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn ok_in_tests() {
+            let _ = matches!(OpenMode::Write, OpenMode::Write | OpenMode::ReadWrite);
+        }
+    }
+invalid:
+  - |
+    fn bad_matches(mode: OpenMode) -> bool {
+        matches!(mode, OpenMode::Write | OpenMode::ReadWrite)
+    }
+  - |
+    fn bad_matches_reversed(mode: OpenMode) -> bool {
+        matches!(mode, OpenMode::ReadWrite | OpenMode::Write)
+    }
+  - |
+    fn bad_matches_some(mode: Option<OpenMode>) -> bool {
+        matches!(mode, Some(OpenMode::Write | OpenMode::ReadWrite))
+    }
+  - |
+    fn bad_match_arm(mode: OpenMode) -> bool {
+        match mode {
+            OpenMode::Write | OpenMode::ReadWrite => true,
+            _ => false,
+        }
+    }
+  - |
+    fn bad_multiline(mode: OpenMode) -> bool {
+        matches!(
+            mode,
+            OpenMode::Write | OpenMode::ReadWrite
+        )
+    }
