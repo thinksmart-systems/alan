@@ -23,6 +23,7 @@ pub use crate::chrome::{
     status_dot_color,
 };
 use crate::controller::{MobileRoute, UiAction};
+use crate::mascot::{self, MascotMood};
 use crate::ota_update::UpdateStatus;
 use crate::remote_client::TransportState;
 use crate::sheets::capitalize_label;
@@ -241,9 +242,10 @@ pub fn home_list_view(
             .w_full()
             .items_center()
             .gap(px(12.0))
-            .pt(px(140.0))
+            .pt(px(80.0))
             .pb(px(56.0))
             .px(px(24.0))
+            .child(mascot::hero_view(112.0))
             .child(
                 text(headline)
                     .text_size(px(20.0))
@@ -276,6 +278,7 @@ pub fn home_list_view(
     }
 
     let (needs_you, active, quiet) = group_workstreams(workstreams);
+    let running_total = active.len();
     if needs_you_only {
         let clear_cb = Arc::clone(&on_clear_filter);
         list = list.child(
@@ -375,31 +378,25 @@ pub fn home_list_view(
                 let is_needs_you =
                     ws.pending_yield_count > 0 || ws.activity == WorkstreamActivity::Paused;
 
+                let row_mood = mascot::mood_for_workstream(ws, running_total);
                 let right_indicator = if is_running {
+                    let cue_label = if row_mood == MascotMood::TurboGallop {
+                        "Turbo"
+                    } else {
+                        "Live"
+                    };
                     hstack()
                         .gap(px(6.0))
+                        .child(mascot::silhouette_view(row_mood, 20.0))
                         .child(
-                            view()
-                                .w(px(7.0))
-                                .h(px(7.0))
-                                .rounded(px(PILL_RADIUS_PT))
-                                .bg(ThemePalette::STATUS_LIVE),
-                        )
-                        .child(
-                            text("Live")
+                            text(cue_label)
                                 .text_size(px(13.0))
                                 .text_color(ThemePalette::TEXT_TERTIARY),
                         )
                 } else if is_needs_you {
                     hstack()
                         .gap(px(6.0))
-                        .child(
-                            view()
-                                .w(px(7.0))
-                                .h(px(7.0))
-                                .rounded(px(PILL_RADIUS_PT))
-                                .bg(ThemePalette::STATUS_AMBER),
-                        )
+                        .child(mascot::silhouette_view(MascotMood::NeedsYou, 20.0))
                         .child(
                             text(workstream_row_cue(ws))
                                 .text_size(px(13.0))
@@ -577,6 +574,42 @@ pub fn workstream_detail_tape_view(
     insets: SafeAreaInsets,
     on_toggle_steps: Arc<dyn Fn(String) + Send + Sync>,
 ) -> View {
+    let default_mood = if blocking_yield.is_some()
+        || ws.pending_yield_count > 0
+        || ws.activity == WorkstreamActivity::Paused
+    {
+        Some(MascotMood::NeedsYou)
+    } else if ws.activity == WorkstreamActivity::Running {
+        Some(mascot::mood_for_workstream(ws, 1))
+    } else {
+        None
+    };
+    workstream_detail_tape_view_with_mood(
+        ws,
+        blocking_yield,
+        tape,
+        expanded_steps,
+        default_mood,
+        insets,
+        on_toggle_steps,
+    )
+}
+
+/// Level 2 Workstream Detail Tape with an explicit transport- and concurrency-aware
+/// [`MascotMood`] (enabling Gear 2 turbo gallop and offline error silhouettes).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pure Detail Tape projection accepting workstream, yield, tape, expanded steps, live mascot mood, insets, and toggle callback"
+)]
+pub fn workstream_detail_tape_view_with_mood(
+    ws: &WorkstreamSummary,
+    blocking_yield: Option<&YieldCard>,
+    tape: &[TapeEntry],
+    expanded_steps: &BTreeSet<String>,
+    active_mood: Option<MascotMood>,
+    insets: SafeAreaInsets,
+    on_toggle_steps: Arc<dyn Fn(String) + Send + Sync>,
+) -> View {
     let mut stream = vstack()
         .w_full()
         .gap(px(18.0))
@@ -596,11 +629,25 @@ pub fn workstream_detail_tape_view(
         } else {
             "Listening for live updates from this workstream…".to_string()
         };
+        let empty_mark = match active_mood {
+            Some(mood) => mascot::silhouette_view(mood, 28.0),
+            None => mascot::hero_view(88.0),
+        };
         return stream.child(
-            text(placeholder)
-                .text_size(px(15.5))
-                .line_height(LineHeight::Multiple(1.55))
-                .text_color(ThemePalette::TEXT_PRIMARY),
+            vstack()
+                .w_full()
+                .items_center()
+                .gap(px(12.0))
+                .pt(px(44.0))
+                .child(empty_mark)
+                .child(
+                    text(placeholder)
+                        .max_w(px(300.0))
+                        .text_center()
+                        .text_size(px(15.5))
+                        .line_height(LineHeight::Multiple(1.55))
+                        .text_color(ThemePalette::TEXT_PRIMARY),
+                ),
         );
     }
 
@@ -678,6 +725,30 @@ pub fn workstream_detail_tape_view(
                 );
             }
         }
+    }
+
+    if let Some(mood) = active_mood {
+        let label = match mood {
+            MascotMood::NeedsYou => "Waiting for your decision",
+            MascotMood::TurboGallop => "Running at full speed…",
+            MascotMood::RunGear1 => "Working…",
+            MascotMood::Error => "Host offline",
+            MascotMood::Thinking | MascotMood::Typing => "Thinking…",
+            MascotMood::Done => "Done",
+            MascotMood::Idle | MascotMood::Chill => "Ready",
+        };
+        let label_color = if mood == MascotMood::Error {
+            ThemePalette::STATUS_DANGER
+        } else {
+            ThemePalette::TEXT_SECONDARY
+        };
+        stream = stream.child(
+            hstack()
+                .gap(px(8.0))
+                .pt(px(2.0))
+                .child(mascot::silhouette_view(mood, 22.0))
+                .child(text(label).text_size(px(13.0)).text_color(label_color)),
+        );
     }
 
     stream

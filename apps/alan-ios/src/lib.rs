@@ -7,6 +7,7 @@
 pub mod ap_model;
 pub mod chrome;
 pub mod controller;
+pub mod mascot;
 pub mod ota_update;
 pub mod platform_ios;
 pub mod remote_client;
@@ -39,7 +40,7 @@ use crate::theme::ThemePalette;
 use crate::views::{
     ActionCallback, MobileUiState, detail_top_chrome, effective_safe_area_insets, home_list_view,
     home_quick_dispatch_dock, home_top_chrome, select_blocking_yield,
-    workstream_detail_bottom_dock, workstream_detail_tape_view,
+    workstream_detail_bottom_dock, workstream_detail_tape_view_with_mood,
 };
 
 /// iOS bundle identifier for the Alan Anywhere companion app.
@@ -483,6 +484,29 @@ pub fn AlanIosApp() -> impl IntoElement {
     if has_paired_host {
         dispatch(UiAction::Refresh);
     }
+    mascot::install_clock(move || {
+        ui_state.with(|s| {
+            let has_active_ws = s
+                .snapshot
+                .workstreams
+                .iter()
+                .any(|w| w.activity == WorkstreamActivity::Running);
+            let empty_home = s.route == MobileRoute::Home && s.snapshot.workstreams.is_empty();
+            let empty_detail = match &s.route {
+                MobileRoute::WorkstreamDetail { agent_path } => {
+                    s.tape_by_agent.get(agent_path).is_none_or(Vec::is_empty)
+                }
+                MobileRoute::Home => false,
+            };
+            let transport_animated = matches!(
+                s.transport_state,
+                TransportState::Connecting
+                    | TransportState::Offline { .. }
+                    | TransportState::Disconnected
+            );
+            empty_home || empty_detail || has_active_ws || transport_animated
+        })
+    });
 
     let route_memo = computed(move || ui_state.with(|s| s.route.clone()));
     let chrome_memo = computed(move || {
@@ -700,7 +724,12 @@ pub fn AlanIosApp() -> impl IntoElement {
                     let tape_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
                     let tape_view = each(
                         move || {
-                            let val = (detail_memo.get(), expanded_steps.get(), safe_area());
+                            let val = (
+                                detail_memo.get(),
+                                chrome_memo.get().1,
+                                expanded_steps.get(),
+                                safe_area(),
+                            );
                             let r = tape_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             vec![(r, val)]
                         },
@@ -710,12 +739,20 @@ pub fn AlanIosApp() -> impl IntoElement {
                                 _,
                                 (
                                     (workstreams, yields, tapes, _, _, focused_yield_id, _),
+                                    transport,
                                     expanded,
                                     reported,
                                 ),
                             ) = entry.get();
                             let insets =
                                 effective_safe_area_insets(reported, cfg!(target_os = "ios"));
+                            let running_total = workstreams
+                                .iter()
+                                .filter(|w| {
+                                    w.pending_yield_count == 0
+                                        && w.activity == WorkstreamActivity::Running
+                                })
+                                .count();
                             let ws = workstreams
                                 .iter()
                                 .find(|w| w.agent_path == tape_agent)
@@ -729,11 +766,18 @@ pub fn AlanIosApp() -> impl IntoElement {
                             let blocking =
                                 select_blocking_yield(&ws_yields, focused_yield_id.as_deref());
                             let tape = tapes.get(&tape_agent).cloned().unwrap_or_default();
-                            workstream_detail_tape_view(
+                            let active_mood = mascot::mood_for_detail(
+                                &ws,
+                                blocking.is_some(),
+                                &transport,
+                                running_total,
+                            );
+                            workstream_detail_tape_view_with_mood(
                                 &ws,
                                 blocking,
                                 &tape,
                                 &expanded,
+                                active_mood,
                                 insets,
                                 Arc::clone(&tape_toggle),
                             )

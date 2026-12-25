@@ -111,9 +111,9 @@ pub(super) fn render(store: Store, id: Id) -> View {
                 .items_center()
                 .justify_center()
                 .child(
-                    super::blank::engraving(|| hex(0xfffef9))
+                    crate::mascot::hero(crate::mascot::HeroSurface::KleinBlue)
                         .w(move || px(plate()))
-                        .h(move || px(plate() * 1.248)),
+                        .h(move || px(plate())),
                 )
         }))
         .child(
@@ -131,7 +131,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                         .gap(px(0.))
                         .child(when(
                             move || !wide() && choice.with(Option::is_none),
-                            || super::blank::rabbit().w(px(78.)).h(px(97.)).mb(px(14.)),
+                            || super::blank::rabbit().w(px(88.)).h(px(88.)).mb(px(14.)),
                         ))
                         .child(dynamic(move || {
                             if let Some((k, login)) = choice.get() {

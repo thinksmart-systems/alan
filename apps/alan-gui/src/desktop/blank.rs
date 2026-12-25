@@ -303,44 +303,8 @@ impl Store {
     }
 }
 
-// The website plate is white ink on black. Its luminance is the coverage
-// of the same engraving on the desktop's light and dark paper.
-fn rabbit_ink() -> Hsla {
-    if is_dark() {
-        hex(0xc8daff)
-    } else {
-        ink::accent()
-    }
-}
 pub(super) fn rabbit() -> View {
-    engraving(rabbit_ink)
-}
-pub(super) fn engraving(tint: fn() -> Hsla) -> View {
-    use nsh_core::element::ImageSrc;
-    static PLATE: std::sync::LazyLock<Option<ImageSrc>> = std::sync::LazyLock::new(|| {
-        let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(include_bytes!(
-            "../../../../website/src/assets/plates/rabbit-840.webp"
-        )))
-        .ok()?;
-        let (w, h) = decoder.dimensions();
-        let mut rgb = vec![0; decoder.output_buffer_size()?];
-        decoder.read_image(&mut rgb).ok()?;
-        let rgba = rgb
-            .chunks_exact(if decoder.has_alpha() { 4 } else { 3 })
-            .flat_map(|p| [255, 255, 255, p[0]])
-            .collect::<Vec<u8>>();
-        Some(ImageSrc::rgba(w, h, rgba))
-    });
-    match PLATE.as_ref() {
-        Some(src) => {
-            let src = src.clone();
-            view().child(dynamic(move || {
-                let color = tint();
-                image(src.clone()).w_full().h_full().tint_color(color)
-            }))
-        }
-        None => view(),
-    }
+    crate::mascot::hero(crate::mascot::HeroSurface::Paper)
 }
 
 pub(crate) fn empty_conversation() -> View {
@@ -348,7 +312,7 @@ pub(crate) fn empty_conversation() -> View {
         .pt(px(82.))
         .items_center()
         .gap(px(12.))
-        .child(rabbit().w(px(108.)).h(px(135.)))
+        .child(rabbit().w(px(116.)).h(px(116.)))
         .child(
             text("What are we working on?")
                 .text_color(ink::text)
@@ -820,11 +784,11 @@ pub(super) fn render(store: Store, id: Id) -> View {
                         .gap(px(0.))
                         .child(when(
                             move || height.get() > 480.,
-                            move || rabbit().w(px(84.)).h(px(105.)),
+                            move || rabbit().w(px(96.)).h(px(96.)),
                         ))
                         .child(when(
                             move || height.get() > 400. && height.get() <= 480.,
-                            move || rabbit().w(px(64.)).h(px(80.)),
+                            move || rabbit().w(px(76.)).h(px(76.)),
                         ))
                         .child(
                             view()
@@ -897,7 +861,17 @@ pub(super) fn render(store: Store, id: Id) -> View {
                             })
                             .otherwise(move || {
                                 if starting {
-                                    view().h(px(62.)).p(px(14.)).child(small("Starting Alan…"))
+                                    row()
+                                        .h(px(62.))
+                                        .p(px(14.))
+                                        .gap(px(8.))
+                                        .items_center()
+                                        .child(crate::mascot::silhouette(
+                                            crate::mascot::MascotMood::RunGear1,
+                                            24.,
+                                            ink::accent,
+                                        ))
+                                        .child(small("Starting Alan…"))
                                 } else {
                                     composer_text().child(
                                         view()

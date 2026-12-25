@@ -58,50 +58,34 @@ pub(crate) fn sanitize_streaming_markdown(raw: &str) -> String {
     out
 }
 
-fn phase_mark(phase: crate::activity::AgentPhase) -> View {
-    use crate::activity::AgentPhase;
-    let color = move || match phase {
-        AgentPhase::Error => ink::danger(),
-        AgentPhase::Waiting => ink::muted(),
-        _ => ink::text(),
-    };
-    // Monochrome geometric mark aligned with reading text (Kubai 031).
-    let path = match phase {
-        AgentPhase::Thinking => "M12 4a8 8 0 1 0 8 8",
-        AgentPhase::Working => {
-            "M12 3v4M12 17v4M4.2 7.5l3.5 2M16.3 14.5l3.5 2M19.8 7.5l-3.5 2M7.7 14.5l-3.5 2"
-        }
-        AgentPhase::Waiting => "M9 6v12M15 6v12",
-        AgentPhase::Done => "M5 13l4 4L19 7",
-        AgentPhase::Error => "M6 6l12 12M18 6l-12 12",
-    };
-    view().flex_shrink_0().child(
-        canvas(move || {
-            Painter::new()
-                .scale(0.58, 0.58)
-                .stroke_color(color())
-                .line_width(1.9)
-                .stroke_svg(path)
-        })
-        .w(px(14.))
-        .h(px(14.)),
-    )
-}
-
-/// Single minimal live status row at the bottom of the active turn (Kubai 031).
+/// Single minimal live status row at the bottom of the active turn (Kubai 031),
+/// paired with the same-source S2 pixel rabbit monochrome silhouette micro-animation.
 pub(super) fn turn_status_line(store: Store) -> View {
     use crate::activity::AgentPhase;
-    let status = computed(move || {
+    use crate::mascot::{MascotMood, mood_for_instance, status_silhouette};
+
+    let celebrated: Signal<Option<(String, String)>> = signal(None);
+    let was_active: Stored<Option<(String, String)>> = stored(None);
+    let celebration_timer: Stored<Option<Spawned<()>>> = stored(None);
+
+    let live_status = computed(move || {
         let has_live = store.focused_has_live();
         store
             .with_focused(|i| {
                 let phase = i.agent_phase(has_live)?;
+                let mood = mood_for_instance(i, has_live)?;
+                let identity = (i.key().to_string(), i.agent_path());
                 if !phase.is_active() && phase != AgentPhase::Error {
-                    return None;
+                    return Some((identity, phase, mood, None, None));
                 }
                 let snap = &i.snap;
                 let running_actions: Vec<&ActionReceipt> =
                     snap.actions.iter().filter(|a| a.running()).collect();
+                let running_peers = snap
+                    .peers
+                    .iter()
+                    .filter(|p| p.activity == Activity::Running)
+                    .count();
                 let detail = match phase {
                     AgentPhase::Working => {
                         if running_actions.len() > 1 {
@@ -113,6 +97,12 @@ pub(super) fn turn_status_line(store: Store) -> View {
                     AgentPhase::Thinking => {
                         if i.link != Link::Live || !i.snap_current() {
                             Some("Connecting…".into())
+                        } else if running_peers > 0 {
+                            Some(if running_peers == 1 {
+                                "1 subagent active".into()
+                            } else {
+                                format!("{running_peers} subagents active")
+                            })
                         } else if has_live {
                             Some("Responding…".into())
                         } else {
@@ -146,23 +136,74 @@ pub(super) fn turn_status_line(store: Store) -> View {
                         }),
                     AgentPhase::Done => None,
                 };
-                Some((phase, detail, snap.telemetry.elapsed_ms))
+                Some((identity, phase, mood, detail, snap.telemetry.elapsed_ms))
             })
             .flatten()
     });
+
+    effect(move || {
+        let current = live_status.get();
+        match current {
+            Some((id, phase, _, _, _)) if phase.is_active() => {
+                was_active.replace(Some(id));
+                if celebrated.get_untracked().is_some() {
+                    celebrated.set(None);
+                }
+            }
+            Some((id, AgentPhase::Done, _, _, _)) => {
+                if was_active.replace(None).as_ref() == Some(&id) {
+                    if let Some(prev) = celebration_timer.replace(None) {
+                        prev.cancel();
+                    }
+                    let id_check = id.clone();
+                    celebrated.set(Some(id));
+                    let task = set_timeout(std::time::Duration::from_millis(1400), move || {
+                        if celebrated.get_untracked().as_ref() == Some(&id_check) {
+                            celebrated.set(None);
+                        }
+                    });
+                    celebration_timer.replace(Some(task));
+                }
+            }
+            _ => {
+                was_active.replace(None);
+                if celebrated.get_untracked().is_some() {
+                    celebrated.set(None);
+                }
+            }
+        }
+    });
+    nsh_core::element::cleanup(move || {
+        if let Some(prev) = celebration_timer.replace(None) {
+            prev.cancel();
+        }
+    });
+
+    let visible = computed(move || {
+        let entry = live_status.get()?;
+        let (id, phase, mood, detail, elapsed) = entry;
+        if phase.is_active() || phase == AgentPhase::Error {
+            Some((phase, mood, detail, elapsed))
+        } else if phase == AgentPhase::Done && celebrated.get().as_ref() == Some(&id) {
+            Some((phase, MascotMood::Done, None, elapsed))
+        } else {
+            None
+        }
+    });
+
     view().child(when(
-        move || status.with(Option::is_some),
+        move || visible.with(Option::is_some),
         move || {
-            let phase = move || {
-                status
-                    .with(|s| s.as_ref().map(|(phase, _, _)| *phase))
-                    .unwrap_or(AgentPhase::Thinking)
+            let mood = move || {
+                visible
+                    .with(|s| s.as_ref().map(|(_, mood, _, _)| *mood))
+                    .unwrap_or(MascotMood::Thinking)
             };
-            let is_error = move || phase() == AgentPhase::Error;
+            let is_error = move || mood() == MascotMood::Error;
             let text_label = move || {
-                status
+                visible
                     .with(|s| {
-                        s.as_ref().map(|(phase, detail, _)| match detail {
+                        s.as_ref().map(|(phase, _, detail, _)| match detail {
                             Some(detail) if !detail.is_empty() => {
                                 format!("{} · {detail}", phase.label())
                             }
@@ -172,19 +213,19 @@ pub(super) fn turn_status_line(store: Store) -> View {
                     .unwrap_or_default()
             };
             let elapsed = move || {
-                status
-                    .with(|s| s.as_ref().and_then(|(_, _, ms)| *ms).map(compact_ms))
+                visible
+                    .with(|s| s.as_ref().and_then(|(_, _, _, ms)| *ms).map(compact_ms))
                     .unwrap_or_default()
             };
             row()
                 .px(px(13.))
-                .py(px(4.))
+                .py(px(3.))
                 .gap(px(8.))
                 .items_center()
                 .child(each(
-                    move || vec![phase()],
-                    |p: &AgentPhase| *p,
-                    |p, _| phase_mark(p.get()),
+                    move || vec![mood()],
+                    |m: &MascotMood| *m,
+                    |m, _| status_silhouette(m.get(), 24.),
                 ))
                 .child(
                     small(text_label)
