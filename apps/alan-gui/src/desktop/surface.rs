@@ -32,17 +32,19 @@ pub(crate) fn hint(label: impl IntoReactive<SharedString>) -> View {
         .shadow(floating())
         .child(styled(label, ts::SMALL, 17., ink::card))
 }
-fn scroll_edge_overlay(active: Memo<bool>, d: super::Desktop, offset_x: f32) -> impl IntoElement {
+const TILE_RADIUS: f32 = 10.0;
+
+fn scroll_edge_overlay(
+    active: Memo<bool>,
+    d: super::Desktop,
+    offset_x: f32,
+    radius: impl Fn() -> f32 + Copy + 'static,
+) -> impl IntoElement {
     when(
         move || active.get(),
         move || {
-            crate::tactile::overlay(14., move || {
-                let c = match (d.look().klein, is_dark()) {
-                    (true, _) => 0x00134a38,
-                    (false, true) => 0x00000088,
-                    (false, false) => 0x0b162133,
-                };
-                vec![crate::tactile::inset_layer(offset_x, 0., 12., -10., c)]
+            crate::tactile::overlay_r(radius, move || {
+                crate::tactile::scroll_edge(d.look().klein, offset_x)
             })
         },
     )
@@ -288,7 +290,7 @@ fn tag(store: Store, id: Id) -> View {
             .child(small("Draft").ml(px(5.)).text_color(ink::muted));
     }
     if ns || is_agent_like {
-        let mut stage_tabs = segmented_bar().h(px(24.)).rounded(px(8.));
+        let mut stage_tabs = segmented_bar().h(px(26.)).rounded(px(7.)).ml(px(4.));
         if is_agent_like {
             stage_tabs = stage_tabs.agent_presence_target(ids::STAGE_TAB);
             for (label, tab) in [
@@ -394,8 +396,9 @@ fn tag_tab(
     on_press: impl Fn() + 'static,
 ) -> View {
     segment_view(label, selected)
-        .h(px(20.))
-        .px(px(6.))
+        .h(px(21.))
+        .px(px(8.))
+        .rounded(px(5.))
         .accessible(true)
         .role(AccessibilityRole::Button)
         .label(label)
@@ -555,7 +558,7 @@ fn tile(store: Store, id: Id) -> View {
         .overflow_hidden()
         .border_1()
         .border_color(ink::line)
-        .rounded(px(R_MD))
+        .rounded(px(TILE_RADIUS))
         .bg(move || {
             if matches!(target(store, id), Target::Namespace(_)) {
                 ink::card()
@@ -617,10 +620,11 @@ pub(crate) fn render(store: Store) -> View {
             && d.board
                 .with(|b| (b.extent() - b.viewport).max(0.0) - x.get() > 1.0)
     });
+    let ws_radius = move || TILE_RADIUS + d.board.with(|b| b.gap());
     let workspace = column()
         .relative()
         .mx(px(6.))
-        .rounded(px(14.))
+        .rounded(move || px(ws_radius()))
         .flex_1()
         .min_h(px(0.))
         .bg(desk)
@@ -676,20 +680,10 @@ pub(crate) fn render(store: Store) -> View {
                     )
             },
         ))
-        .child(scroll_edge_overlay(scrolled_left, d, 12.))
-        .child(scroll_edge_overlay(scrolled_right, d, -12.))
-        .child(crate::tactile::overlay(14., move || {
-            let (top_c, ring_c) = if d.look().klein {
-                (0x00134a30, 0x00134a1a)
-            } else if is_dark() {
-                (0x00000066, 0x00000044)
-            } else {
-                (0x0b162124, 0x0b162114)
-            };
-            vec![
-                crate::tactile::inset_layer(0., 1., 3., 0., top_c),
-                crate::tactile::inset_layer(0., 0., 0., 1., ring_c),
-            ]
+        .child(scroll_edge_overlay(scrolled_left, d, 12., ws_radius))
+        .child(scroll_edge_overlay(scrolled_right, d, -12., ws_radius))
+        .child(crate::tactile::overlay_r(ws_radius, move || {
+            crate::tactile::workspace_inset(d.look().klein)
         }));
     let drag = signal(None::<(f32, f32)>);
     let viewport = computed(move || d.board.with(|b| b.dock_viewport(x.get(), map.get())));
@@ -697,7 +691,7 @@ pub(crate) fn render(store: Store) -> View {
         .relative()
         .gap(px(0.))
         .h(px(30.))
-        .rounded(px(7.))
+        .rounded(px(9.))
         .flex_1()
         .bg(move || {
             if d.look().klein {
@@ -709,7 +703,7 @@ pub(crate) fn render(store: Store) -> View {
         .overflow_hidden()
         .child(when(
             move || !d.look().klein,
-            || crate::tactile::overlay(7., crate::tactile::well),
+            || crate::tactile::overlay(9., crate::tactile::well),
         ))
         .on_layout(move |bounds: &Bounds<Points>| {
             let w = bounds.size.width.0;
@@ -754,7 +748,7 @@ pub(crate) fn render(store: Store) -> View {
                 .left(move || px(viewport.get().unwrap_or_default().0))
                 .w(move || px(viewport.get().unwrap_or_default().1))
                 .border(px(1.5))
-                .rounded(px(7.))
+                .rounded(px(9.))
                 .border_color(move || {
                     if viewport.get().is_none() {
                         ink::clear()

@@ -5,7 +5,7 @@
 //! macOS Reduce Motion by collapsing to a short fade. The app emits no sounds
 //! or haptics.
 
-use crate::components::{hexa, is_dark};
+use crate::components::{R_SM, Tone, hex, hexa, ink, is_dark};
 use nsh_core::TransformKind;
 use nsh_core::prelude::*;
 
@@ -105,9 +105,11 @@ pub(crate) fn inset_layer(x: f32, y: f32, blur: f32, spread: f32, color: u32) ->
     }
 }
 
-/// Reactive pointer-transparent shadow overlay so tactile elevation repaints
-/// immediately when switching between Light and Dark appearances.
-pub(crate) fn overlay(radius: f32, shadows: impl Fn() -> Vec<BoxShadow> + 'static) -> View {
+/// Reactive pointer-transparent shadow overlay with dynamic corner radius.
+pub(crate) fn overlay_r(
+    radius: impl Fn() -> f32 + 'static,
+    shadows: impl Fn() -> Vec<BoxShadow> + 'static,
+) -> View {
     view()
         .absolute()
         .inset_0()
@@ -116,14 +118,66 @@ pub(crate) fn overlay(radius: f32, shadows: impl Fn() -> Vec<BoxShadow> + 'stati
             view()
                 .w_full()
                 .h_full()
-                .rounded(px(radius))
+                .rounded(px(radius()))
                 .shadow(shadows())
                 .pointer_events(PointerEvents::None)
         }))
 }
 
-/// L1 · Primary action button: subtle top highlight, bottom thickness,
-/// contact shadow, and faint Klein ambient lift.
+/// Reactive pointer-transparent shadow overlay so tactile elevation repaints
+/// immediately when switching between Light and Dark appearances.
+pub(crate) fn overlay(radius: f32, shadows: impl Fn() -> Vec<BoxShadow> + 'static) -> View {
+    overlay_r(move || radius, shadows)
+}
+
+/// Top stop of the 4-6% vertical micro-gradient for primary buttons.
+pub fn primary_grad_from() -> Hsla {
+    hex(if is_dark() { 0x2258c4 } else { 0x0d42c9 })
+}
+
+/// Bottom stop of the 4-6% vertical micro-gradient for primary buttons.
+pub fn primary_grad_to() -> Hsla {
+    hex(if is_dark() { 0x1644a3 } else { 0x002892 })
+}
+
+/// Top stop of the 4-6% vertical micro-gradient for secondary buttons.
+pub fn secondary_grad_from() -> Hsla {
+    hex(if is_dark() { 0x232730 } else { 0xffffff })
+}
+
+/// Bottom stop of the 4-6% vertical micro-gradient for secondary buttons.
+pub fn secondary_grad_to() -> Hsla {
+    hex(if is_dark() { 0x1c2028 } else { 0xf4f5f8 })
+}
+
+/// Applies restrained L1/L2 micro-gradient and tactile keycap depth to buttons
+/// while keeping `Tone::Quiet` completely flat.
+pub(crate) fn style_button(b: View, tone: Tone) -> View {
+    match tone {
+        Tone::Quiet => b
+            .hover(|s| s.bg(ink::hover()).text_color(ink::text()))
+            .active(|s| s.bg(ink::select())),
+        Tone::Primary => b
+            .relative()
+            .bg_linear_to_b()
+            .gradient_from(primary_grad_from)
+            .gradient_to(primary_grad_to)
+            .child(overlay(R_SM, primary_btn))
+            .hover(|s| s.opacity(0.92))
+            .active(|s| s.opacity(0.84)),
+        Tone::Plain | Tone::Danger => b
+            .relative()
+            .bg_linear_to_b()
+            .gradient_from(secondary_grad_from)
+            .gradient_to(secondary_grad_to)
+            .child(overlay(R_SM, secondary_btn))
+            .hover(|s| s.bg_gradient_none().bg(ink::well()))
+            .active(|s| s.bg_gradient_none().bg(ink::select())),
+    }
+}
+
+/// L1 · Primary action button: crisp top highlight, bottom thickness,
+/// contact shadow, and soft Klein ambient lift.
 pub fn primary_btn() -> Vec<BoxShadow> {
     if is_dark() {
         vec![
@@ -134,15 +188,15 @@ pub fn primary_btn() -> Vec<BoxShadow> {
         ]
     } else {
         vec![
-            inset_layer(0.0, 1.0, 0.0, 0.0, 0xffffff38),
-            inset_layer(0.0, -1.0, 0.0, 0.0, 0x0000002e),
-            drop_layer(0.0, 1.0, 2.0, 0.0, 0x0000001a),
-            drop_layer(0.0, 2.0, 5.0, -1.0, 0x002fa726),
+            inset_layer(0.0, 1.0, 0.0, 0.0, 0xffffff52),
+            inset_layer(0.0, -1.5, 0.0, 0.0, 0x00000047),
+            drop_layer(0.0, 1.0, 2.0, 0.0, 0x001e6e38),
+            drop_layer(0.0, 4.0, 10.0, -2.0, 0x002fa738),
         ]
     }
 }
 
-/// L2 · Secondary button: restrained top highlight, hairline bottom thickness,
+/// L2 · Secondary button: crisp top highlight, hairline bottom thickness,
 /// and 1px contact shadow.
 pub fn secondary_btn() -> Vec<BoxShadow> {
     if is_dark() {
@@ -153,9 +207,9 @@ pub fn secondary_btn() -> Vec<BoxShadow> {
         ]
     } else {
         vec![
-            inset_layer(0.0, 1.0, 0.0, 0.0, 0xffffffd9),
-            inset_layer(0.0, -1.0, 0.0, 0.0, 0x0000000a),
-            drop_layer(0.0, 1.0, 2.0, 0.0, 0x0000000f),
+            inset_layer(0.0, 1.0, 0.0, 0.0, 0xfffffff2),
+            inset_layer(0.0, -1.0, 0.0, 0.0, 0x00000014),
+            drop_layer(0.0, 1.0, 2.0, 0.0, 0x0f172a14),
         ]
     }
 }
@@ -203,7 +257,7 @@ pub fn floating() -> Vec<BoxShadow> {
     }
 }
 
-/// Composer frame elevation: calm light contact shadow, subtle dark top rim.
+/// Composer frame elevation: lifted light contact shadow, subtle dark top rim.
 pub fn composer() -> Vec<BoxShadow> {
     if is_dark() {
         vec![
@@ -211,8 +265,33 @@ pub fn composer() -> Vec<BoxShadow> {
             drop_layer(0.0, 1.0, 3.0, 0.0, 0x00000073),
         ]
     } else {
-        vec![drop_layer(0.0, 1.0, 2.0, 0.0, 0x1625410b)]
+        vec![drop_layer(0.0, 1.0, 3.0, 0.0, 0x0f172a0d)]
     }
+}
+
+/// Workspace trough perimeter inset shadow tailored for Light, Dark, and Klein.
+pub(crate) fn workspace_inset(klein: bool) -> Vec<BoxShadow> {
+    let (top_c, ring_c) = if klein {
+        (0x00134a30, 0x00134a1a)
+    } else if is_dark() {
+        (0x00000066, 0x00000044)
+    } else {
+        (0x0b162124, 0x0b162114)
+    };
+    vec![
+        inset_layer(0.0, 1.0, 3.0, 0.0, top_c),
+        inset_layer(0.0, 0.0, 0.0, 1.0, ring_c),
+    ]
+}
+
+/// Directional horizontal scroll edge-shadow cue for the workspace trough.
+pub(crate) fn scroll_edge(klein: bool, offset_x: f32) -> Vec<BoxShadow> {
+    let c = match (klein, is_dark()) {
+        (true, _) => 0x00134a38,
+        (false, true) => 0x00000088,
+        (false, false) => 0x0b162133,
+    };
+    vec![inset_layer(offset_x, 0.0, 12.0, -10.0, c)]
 }
 
 #[cfg(test)]

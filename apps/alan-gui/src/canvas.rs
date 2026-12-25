@@ -292,8 +292,31 @@ pub fn render(store: Store) -> View {
         .child(when(show_dock, move || dock(store)))
 }
 
+fn calm_sibling_status(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "" | "idle" | "sleeping" => String::new(),
+        "switching" | "attaching" | "starting" | "starting…" | "starting..." => {
+            "Connecting…".into()
+        }
+        "working" | "running" | "busy" => "Working…".into(),
+        "needs you" | "yield" | "paused" | "waiting" => "Waiting for approval".into(),
+        "disconnected" | "lost" => "Disconnected".into(),
+        "exited" => "Exited".into(),
+        "unavailable" => "Unavailable".into(),
+        "error" | "paused_error" | "failed" => "Attention needed".into(),
+        _ => {
+            let mut chars = trimmed.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        }
+    }
+}
+
 /// Read-only projection for a second Agent tile when another Agent tile owns
-/// the live composer; preserves full messages and composer geometry on blur.
+/// the live composer; preserves messages and any unsent draft without a ghost toolbar.
 pub(crate) fn sibling_view(
     store: Store,
     messages: impl Fn() -> Vec<Message> + Copy + 'static,
@@ -302,41 +325,23 @@ pub(crate) fn sibling_view(
     live: impl Fn() -> String + Copy + 'static,
     activate: impl Fn() + Copy + 'static,
 ) -> View {
-    let empty_draft = move || draft().trim().is_empty();
+    let has_draft = move || !draft().trim().is_empty();
     let draft_height = move || store.desktop.composer_height(&draft());
-    let composer_mirror = reading(
-        column().gap(px(4.)).pb(px(4.)).child(
-            composer_frame()
-                .child(
-                    composer_text().child(
-                        view().h(draft_height).overflow_hidden().child(
-                            text(move || {
-                                let v = draft();
-                                if v.is_empty() {
-                                    "Ask Alan, or type / for actions…".into()
-                                } else {
-                                    v
-                                }
-                            })
-                            .text_size(px(ts::READING))
-                            .text_color(move || {
-                                if empty_draft() {
-                                    ink::muted()
-                                } else {
-                                    ink::text()
-                                }
-                            }),
-                        ),
+    let draft_preview = when(has_draft, move || {
+        reading(
+            column().gap(px(0.)).pb(px(10.)).child(
+                composer_frame().child(
+                    composer_text().pb(px(8.)).child(
+                        view()
+                            .h(draft_height)
+                            .overflow_hidden()
+                            .child(text(draft).text_size(px(ts::READING)).text_color(ink::text)),
                     ),
-                )
-                .child(
-                    composer_tools()
-                        .child(project_tool(|| "Mount".into(), "Click to focus", activate))
-                        .child(view().flex_1())
-                        .child(send_control(empty_draft, "Click to focus")),
                 ),
-        ),
-    );
+            ),
+        )
+    });
+    let status_label = move || calm_sibling_status(&status());
     column()
         .flex_1()
         .min_h(px(0.))
@@ -348,12 +353,17 @@ pub(crate) fn sibling_view(
                     .py(px(12.))
                     .gap(px(12.))
                     .child(when(
-                        move || messages().is_empty() && status() == "idle",
+                        move || messages().is_empty() && status_label().is_empty(),
                         crate::desktop::empty_conversation,
                     ))
                     .child(when(
-                        move || messages().is_empty() && status() != "idle",
-                        move || small(status),
+                        move || messages().is_empty() && !status_label().is_empty(),
+                        move || {
+                            column()
+                                .pt(px(96.))
+                                .items_center()
+                                .child(small(status_label))
+                        },
                     ))
                     .child(each(
                         move || messages().into_iter().enumerate().collect::<Vec<_>>(),
@@ -363,7 +373,7 @@ pub(crate) fn sibling_view(
                     .child(body(live)),
             )),
         )
-        .child(composer_mirror)
+        .child(draft_preview)
 }
 
 /// Centered reading column (`max_w 776px`).
