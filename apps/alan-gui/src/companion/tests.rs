@@ -968,3 +968,33 @@ fn companion_overlay_fails_closed_before_ready_and_acks_after_tier2_ready() {
         assert!(store.companion_runtime.with(|rt| rt.test_sent_commands.iter().any(|c| matches!(c, CompanionBridgeCommand::CompanionSetSelection { clipboard_text: None, .. }))));
     });
 }
+
+#[test]
+fn prohibited_app_policy_matches_all_backend_desktopfs_entries() {
+    let src = include_str!("../../../../crates/service-manager/src/desktopfs/policy.rs");
+    let mut checked = 0usize;
+    for list in [
+        "SYSTEM_SETTINGS_EXACT",
+        "KEYCHAIN_AND_AUTH_EXACT",
+        "PASSWORD_MANAGER_TOKENS",
+        "TERMINAL_APP_EXACT",
+    ] {
+        let (_, tail) = src.split_once(list).expect("backend list");
+        let (body, _) = tail
+            .split_once("&[")
+            .expect("open")
+            .1
+            .split_once("];")
+            .expect("close");
+        for e in body.split('"').skip(1).step_by(2) {
+            checked += 1;
+            assert!(
+                classify_prohibited_app(e, None, "").is_some()
+                    && classify_prohibited_app("x", Some(e), "").is_some()
+                    && classify_prohibited_app("x", None, e).is_some(),
+                "GUI companion policy drifted from backend desktopfs entry `{e}`"
+            );
+        }
+    }
+    assert!(checked >= 50, "parsed only {checked} backend entries");
+}

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       mutate_file:
-        description: "Optional single Rust file to mutate (defaults to crates/hostfs/src/policy.rs, crates/kernel/src/namespace.rs, and crates/agent-engine/src/runtime/transition.rs)"
+        description: "Optional single Rust file to mutate (defaults to core security, namespace, taint, remote, browser, and workstation disk modules)"
         required: false
         default: ""
         type: string
@@ -55,8 +55,13 @@ jobs:
           else
             cargo mutants \
               --file crates/hostfs/src/policy.rs \
+              --file crates/hostfs/src/secret_guard.rs \
               --file crates/kernel/src/namespace.rs \
               --file crates/agent-engine/src/runtime/transition.rs \
+              --file crates/agent-engine/src/policy/taint.rs \
+              --file crates/service-manager/src/remote_access/mod.rs \
+              --file crates/service-manager/src/browserfs/ctl.rs \
+              --file crates/os-host/src/workstation_vm/disk.rs \
               --timeout 120 \
               --no-shuffle \
               --output mutants.out \

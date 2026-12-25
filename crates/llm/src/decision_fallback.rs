@@ -170,14 +170,17 @@ pub(crate) fn build_decision_json_schema(request: &DecisionRequest) -> serde_jso
 
     for (question_id, question) in &request.questions {
         answer_required.push(serde_json::Value::String(question_id.clone()));
+        // Omit numeric range keywords (`minimum`/`maximum`) so schemas satisfy both
+        // OpenAI `strict: true` and Anthropic `output_config.format`; `DecisionRequest::validate_response`
+        // enforces `[0.0, 1.0]` bounds in Rust.
         let question_schema = match question {
             DecisionQuestion::Predicate { .. } => serde_json::json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["yes_probability", "confidence"],
                 "properties": {
-                    "yes_probability": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                    "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+                    "yes_probability": { "type": "number" },
+                    "confidence": { "type": "number" }
                 }
             }),
             DecisionQuestion::Choice { options, .. } => {
@@ -187,10 +190,7 @@ pub(crate) fn build_decision_json_schema(request: &DecisionRequest) -> serde_jso
                     .collect();
                 let mut prob_props = serde_json::Map::new();
                 for opt in options {
-                    prob_props.insert(
-                        opt.id.clone(),
-                        serde_json::json!({ "type": "number", "minimum": 0.0, "maximum": 1.0 }),
-                    );
+                    prob_props.insert(opt.id.clone(), serde_json::json!({ "type": "number" }));
                 }
                 serde_json::json!({
                     "type": "object",
@@ -204,7 +204,7 @@ pub(crate) fn build_decision_json_schema(request: &DecisionRequest) -> serde_jso
                             "required": ids,
                             "properties": prob_props
                         },
-                        "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+                        "confidence": { "type": "number" }
                     }
                 })
             }
@@ -215,10 +215,7 @@ pub(crate) fn build_decision_json_schema(request: &DecisionRequest) -> serde_jso
                     .collect();
                 let mut prob_props = serde_json::Map::new();
                 for level in levels {
-                    prob_props.insert(
-                        level.id.clone(),
-                        serde_json::json!({ "type": "number", "minimum": 0.0, "maximum": 1.0 }),
-                    );
+                    prob_props.insert(level.id.clone(), serde_json::json!({ "type": "number" }));
                 }
                 serde_json::json!({
                     "type": "object",
@@ -231,7 +228,7 @@ pub(crate) fn build_decision_json_schema(request: &DecisionRequest) -> serde_jso
                             "required": ids,
                             "properties": prob_props
                         },
-                        "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+                        "confidence": { "type": "number" }
                     }
                 })
             }

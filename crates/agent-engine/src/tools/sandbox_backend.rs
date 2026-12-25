@@ -31,6 +31,7 @@ use std::sync::OnceLock;
 pub(crate) use landlock_rules::collect_reified_secret_masks;
 #[cfg(target_os = "linux")]
 pub(crate) use landlock_rules::plan_landlock_fs;
+pub use landlock_rules::{LandlockFsPlan, MAX_LAYER2_SCAN_ENTRIES, plan_landlock_fs_anchored};
 pub use seatbelt::seatbelt_profile;
 pub(crate) use seatbelt::{
     read_denylist_excluding_writable_roots, seatbelt_host_mount_exclusions,

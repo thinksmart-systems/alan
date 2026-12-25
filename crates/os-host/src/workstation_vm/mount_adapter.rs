@@ -24,7 +24,7 @@ use crate::host_mounts::{
 /// Host Mount export backing a Local VM Workstation's `/mnt/personal` (RW) or optional
 /// Secret-Guard `/mnt/workstation` (RO) mount so `HostMountService::reconcile` and
 /// standalone `! cd` resolve directories cleanly without separate Host Mount grants.
-pub(crate) struct WorkstationMountExport {
+pub struct WorkstationMountExport {
     tree: Arc<HostDirFs>,
     host_root: PathBuf,
     maximum_access: HostMountAccess,
@@ -42,7 +42,8 @@ impl std::fmt::Debug for WorkstationMountExport {
 }
 
 impl WorkstationMountExport {
-    pub(crate) fn personal(tree: Arc<HostDirFs>, host_root: PathBuf) -> Self {
+    /// Construct a read-write export for a Workstation's persistent `/mnt/personal` volume.
+    pub fn personal(tree: Arc<HostDirFs>, host_root: PathBuf) -> Self {
         Self {
             tree,
             host_root,
@@ -52,7 +53,8 @@ impl WorkstationMountExport {
         }
     }
 
-    pub(crate) fn host_projection(
+    /// Construct a read-only Secret-Guard export for an optional Workstation host projection.
+    pub fn host_projection(
         tree: Arc<HostDirFs>,
         host_root: PathBuf,
         read_denylist: Vec<PathBuf>,
@@ -124,7 +126,7 @@ impl std::fmt::Debug for ResolvedWorkstationMount {
 /// constructing one combined [`Sandbox`] preserving every mount's exact read-only/read-write
 /// access and Layer 1 read denylist.
 #[derive(Debug, Default)]
-pub(crate) struct WorkstationHostMountExportAdapter;
+pub struct WorkstationHostMountExportAdapter;
 
 impl HostMountExportAdapter for WorkstationHostMountExportAdapter {
     fn tool_execution_adapter(

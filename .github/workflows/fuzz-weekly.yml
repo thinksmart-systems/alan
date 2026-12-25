@@ -29,7 +29,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [ap_wire, hostfs_path]
+        target:
+          - ap_wire
+          - hostfs_path
+          - taint_shell_parser
+          - remote_wire_headers
+          - browser_ctl_parser
+          - ios_plist_parser
     steps:
       - uses: actions/checkout@v7
 

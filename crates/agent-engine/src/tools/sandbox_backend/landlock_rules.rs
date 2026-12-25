@@ -21,7 +21,7 @@ use super::seatbelt::read_denylist_excluding_writable_roots;
 
 /// Upper bound on filesystem entries scanned when discovering Layer 2 secrets.
 /// Exceeding this fails closed rather than silently skipping secret enforcement.
-pub(crate) const MAX_LAYER2_SCAN_ENTRIES: usize = 500_000;
+pub const MAX_LAYER2_SCAN_ENTRIES: usize = 500_000;
 
 /// Standard ambient writable paths preserved by the Linux Landlock backend.
 #[cfg(target_os = "linux")]
@@ -40,9 +40,8 @@ const STANDARD_LINUX_WRITABLE_EXTRAS: &[&str] = &[
 ];
 
 /// Precomputed Landlock filesystem rule buckets built before `fork()`/`pre_exec`.
-#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(crate) struct LandlockFsPlan {
+pub struct LandlockFsPlan {
     /// Directories/files granted `AccessFs::from_read(fs_abi)`.
     pub read_full: Vec<PathBuf>,
     /// Split ancestor directories granted only `AccessFs::ReadDir`.
@@ -87,8 +86,7 @@ pub(crate) fn plan_landlock_fs(
 
 /// Core Landlock planner parameterized by filesystem anchor and scan bound so
 /// it can be unit-tested exhaustively on both macOS and Linux.
-#[cfg(any(target_os = "linux", test))]
-pub(crate) fn plan_landlock_fs_anchored(
+pub fn plan_landlock_fs_anchored(
     root_anchor: &Path,
     readable_roots: &[PathBuf],
     writable_roots: &[PathBuf],
@@ -652,7 +650,6 @@ fn insert_existing_path_and_target(path: &Path, out: &mut BTreeSet<PathBuf>) {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn split_tree(
     root: &Path,
     forbidden: &BTreeSet<PathBuf>,
@@ -724,7 +721,6 @@ fn split_tree(
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn forbidden_for_exempt_root(
     exempt_root: &Path,
     combined: &BTreeSet<PathBuf>,
