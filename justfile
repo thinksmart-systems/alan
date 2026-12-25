@@ -70,10 +70,10 @@ formal-check:
     quint typecheck formal/mountfs_lifecycle.qnt
     quint run --backend=typescript --invariant=safetyInv --max-samples=1000 --max-steps=50 formal/mountfs_lifecycle.qnt
     quint typecheck formal/agent_transition.qnt
-    quint test formal/agent_transition.qnt
+    quint test --backend=typescript formal/agent_transition.qnt
     quint run --backend=typescript --invariant=safetyInv --max-samples=1000 --max-steps=50 formal/agent_transition.qnt
     quint typecheck formal/ios_pairing_lifecycle.qnt
-    quint test formal/ios_pairing_lifecycle.qnt
+    quint test --backend=typescript formal/ios_pairing_lifecycle.qnt
     quint run --backend=typescript --invariant=safetyInv --max-samples=1000 --max-steps=50 formal/ios_pairing_lifecycle.qnt
 
 # Symbolically check reachable lifecycle states through four transitions (Java 21).
