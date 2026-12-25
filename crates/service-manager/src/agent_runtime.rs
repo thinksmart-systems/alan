@@ -510,6 +510,23 @@ impl AgentRuntimeService {
         }
 
         let agent = Arc::new(alan_agentfs::AgentFs::new());
+        if let Some(request) = launch.request.as_ref() {
+            let role = match &request.spawn.target {
+                alan_agent_engine::SpawnTarget::AdHocSubagent { role } => Some(role.as_str()),
+                alan_agent_engine::SpawnTarget::PackageChildAgent { export_name, .. } => {
+                    Some(export_name.as_str())
+                }
+                alan_agent_engine::SpawnTarget::DefinitionDescriptor { descriptor } => {
+                    Some(descriptor.as_str())
+                }
+            };
+            if let Err(err) = agent
+                .publish_identity(request.workstream_name.as_deref(), role)
+                .await
+            {
+                tracing::warn!(pid = pid.as_u64(), ?err, "failed to publish agent identity");
+            }
+        }
         self.agent_root
             .bind_process(pid.as_u64().to_string(), agent.clone())
             .await;

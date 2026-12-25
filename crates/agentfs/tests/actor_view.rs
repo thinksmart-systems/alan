@@ -315,6 +315,7 @@ async fn client_view_rejects_engine_surfaces_and_allows_client_surfaces() {
             format!("{prefix}/ctl"),
             format!("{prefix}/machine/tape"),
             format!("{prefix}/machine/status"),
+            format!("{prefix}/machine/identity"),
             format!("{prefix}/machine/evaluation"),
             format!("{prefix}/machine/work"),
             format!("{prefix}/machine/ui/activity"),
@@ -480,6 +481,7 @@ async fn engine_view_scopes_engine_writes_to_self_pid_and_allows_child_client_or
     // Backing read-only nodes on own pid remain read-only.
     for ro in [
         format!("/agent/{}/machine/status", fx.root_pid),
+        format!("/agent/{}/machine/identity", fx.root_pid),
         format!("/agent/{}/machine/evaluation", fx.root_pid),
         format!("/agent/{}/machine/work", fx.root_pid),
         format!("/agent/{}/io/events", fx.root_pid),

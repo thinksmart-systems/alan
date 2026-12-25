@@ -40,6 +40,27 @@ struct Child {
     role: String,
 }
 
+/// Parse read-only `/agent/<pid>/machine/identity` JSON into a safe display label,
+/// preferring `stream_name` over `role` and rejecting control characters.
+pub(crate) fn parse_agent_identity_label(bytes: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct AgentIdentity {
+        version: u32,
+        stream_name: Option<String>,
+        role: Option<String>,
+    }
+    let id: AgentIdentity = serde_json::from_slice(bytes).ok()?;
+    if id.version != 1 {
+        return None;
+    }
+    fn clean(s: Option<&str>) -> Option<&str> {
+        s.map(str::trim)
+            .filter(|v| !v.is_empty() && !v.chars().any(char::is_control))
+    }
+    let label = clean(id.stream_name.as_deref()).or_else(|| clean(id.role.as_deref()))?;
+    Some(crate::state::preview(label, 64))
+}
+
 fn project(bytes: &[u8], boot: &str, root: &str, nodes: &mut [ProcessNode]) -> Option<Catalog> {
     let catalog: Catalog = serde_json::from_slice(bytes).ok()?;
     let target = &catalog.root;
@@ -81,6 +102,18 @@ fn project(bytes: &[u8], boot: &str, root: &str, nodes: &mut [ProcessNode]) -> O
 }
 
 impl Session {
+    pub(crate) async fn process_title(&self, pid: u64, is_root: bool) -> String {
+        if is_root {
+            return "Root".into();
+        }
+        self.shell
+            .cat(&format!("/agent/{pid}/machine/identity"))
+            .await
+            .ok()
+            .and_then(|b| parse_agent_identity_label(&b))
+            .unwrap_or_else(|| "Subagent".into())
+    }
+
     pub(crate) async fn project_root(
         &self,
         root: &str,
@@ -203,5 +236,29 @@ mod tests {
         }]);
         assert!(project(cat.to_string().as_bytes(), "b", "/agent/8", &mut nodes).is_some());
         assert_eq!(nodes[0].title, "ws-checkout");
+    }
+
+    #[test]
+    fn agent_identity_label_prefers_stream_name_and_rejects_malformed_values() {
+        assert_eq!(
+            parse_agent_identity_label(
+                br#"{"version":1,"stream_name":"ws-checkout","role":"researcher"}"#
+            )
+            .as_deref(),
+            Some("ws-checkout")
+        );
+        assert_eq!(
+            parse_agent_identity_label(br#"{"version":1,"role":"reviewer"}"#).as_deref(),
+            Some("reviewer")
+        );
+        assert_eq!(parse_agent_identity_label(br#"{"version":1}"#), None);
+        assert_eq!(
+            parse_agent_identity_label(br#"{"version":2,"stream_name":"ws-checkout"}"#),
+            None
+        );
+        assert_eq!(
+            parse_agent_identity_label(br#"{"version":1,"stream_name":"bad\nname"}"#),
+            None
+        );
     }
 }

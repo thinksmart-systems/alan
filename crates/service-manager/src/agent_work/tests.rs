@@ -99,6 +99,9 @@ async fn work_commands_use_only_visible_agent_files_and_preserve_receipt_semanti
         serde_json::from_slice(&manifest()).unwrap();
     manifest.validate_for_name("agent_work").unwrap();
     let fs = Arc::new(alan_agentfs::AgentFs::new());
+    fs.publish_identity(Some("ws-checkout"), Some("researcher"))
+        .await
+        .unwrap();
     let mut namespace = Namespace::new();
     namespace.mount("/agent/7", InProcessTransport::new(fs), Access::ReadWrite);
     let shell = Shell::new(InProcessTransport::new(Arc::new(MountFs::new(
@@ -109,7 +112,10 @@ async fn work_commands_use_only_visible_agent_files_and_preserve_receipt_semanti
         .run(invocation(namespace.clone(), &["status", "7"]))
         .await;
     assert_eq!(status.exit_code, 0);
-    assert!(serde_json::from_slice::<Value>(&status.output).unwrap()["activity"].is_object());
+    let status_json: Value = serde_json::from_slice(&status.output).unwrap();
+    assert!(status_json["activity"].is_object());
+    assert_eq!(status_json["identity"]["stream_name"], "ws-checkout");
+    assert_eq!(status_json["identity"]["role"], "researcher");
     let submitted = runner
         .run(invocation(
             namespace.clone(),
