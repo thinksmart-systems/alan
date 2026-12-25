@@ -7,6 +7,12 @@ edition = "2024"
 [package.metadata]
 cargo-fuzz = true
 
+[package.metadata.cargo-machete]
+# `alan-llm` activates `all-providers` feature unification for `alan-agent-engine`;
+# `anyhow`, `reqwest`, and `rustls` are used via `#[path = "../../apps/alan-ios/src/ota_update.rs"]`
+# in `fuzz_targets/ios_plist_parser.rs` (outside `fuzz/`, so cargo-machete skips it).
+ignored = ["alan-llm", "anyhow", "reqwest", "rustls"]
+
 [dependencies]
 libfuzzer-sys = "0.4"
 alan-agent-engine = { path = "../crates/agent-engine", default-features = false }
