@@ -6,13 +6,38 @@ use std::time::Duration;
 
 use alan_os_host::remote_iroh::{
     DEFAULT_PAIR_TTL_SECS, DEFAULT_REMOTE_CONNECT_TIMEOUT, IrohRelayConfig, IrohRemoteClient,
-    PairingToken, RemoteHostStore, SleepAssertionStatus, default_device_label,
+    PairingToken, PeerRole, RemoteHostStore, SleepAssertionStatus, default_device_label,
 };
 use alan_os_host::{HostCommandPlane, MountPeerRequest, RemoteReachabilityStatus};
 use anyhow::{Context, Result};
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 
 const PAIR_CONNECT_TIMEOUT: Duration = DEFAULT_REMOTE_CONNECT_TIMEOUT;
+
+/// Host-authorized peer role bound to an issued pairing token (`--role`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum PairRoleArg {
+    /// Standard remote peer (cannot resolve human-only Yields or mount Owner Companion `/mnt/term`).
+    #[default]
+    #[value(name = "standard")]
+    Standard,
+    /// Biometric-gated owner mobile device (`alan-ios`).
+    #[value(name = "owner-mobile", alias = "owner_mobile")]
+    OwnerMobile,
+    /// Primary-Mac Owner Companion permitted to project `/mnt/term` into `Personal` Root.
+    #[value(name = "owner-companion", alias = "owner_companion")]
+    OwnerCompanion,
+}
+
+impl From<PairRoleArg> for PeerRole {
+    fn from(value: PairRoleArg) -> Self {
+        match value {
+            PairRoleArg::Standard => Self::Standard,
+            PairRoleArg::OwnerMobile => Self::OwnerMobile,
+            PairRoleArg::OwnerCompanion => Self::OwnerCompanion,
+        }
+    }
+}
 
 /// Top-level `alan remote ...` arguments.
 #[derive(Args, Debug, Clone)]
@@ -44,6 +69,9 @@ pub enum RemoteAction {
         /// Pair as an authorized primary-Mac Owner Companion permitted to project `/mnt/term`
         #[arg(long, requires = "join")]
         companion: bool,
+        /// Authorization role bound to a host-issued pairing token (`standard`, `owner-mobile`, `owner-companion`)
+        #[arg(long, value_enum, conflicts_with = "join", default_value_t = PairRoleArg::Standard)]
+        role: PairRoleArg,
         /// Runtime directory of the live Alan host (defaults to canonical host)
         #[arg(long = "runtime-dir", value_name = "PATH")]
         runtime_dir: Option<PathBuf>,
@@ -186,6 +214,7 @@ pub(crate) async fn run_with_store(store: &RemoteHostStore, args: RemoteArgs) ->
             relays,
             relay_only,
             companion,
+            role,
             runtime_dir,
             json,
         } => {
@@ -226,9 +255,10 @@ pub(crate) async fn run_with_store(store: &RemoteHostStore, args: RemoteArgs) ->
                 return Ok(());
             }
 
+            let allowed_role: PeerRole = role.into();
             let paths = super::attach::resolve_runtime_paths(runtime_dir.as_deref())?;
             let token = HostCommandPlane::new(paths)
-                .issue_remote_pair_token(ttl, label)
+                .issue_remote_pair_token_for_role(ttl, label, allowed_role)
                 .await
                 .context(
                     "failed to issue pairing token from live host (ensure `alan host serve --remote` is running)",
@@ -240,6 +270,7 @@ pub(crate) async fn run_with_store(store: &RemoteHostStore, args: RemoteArgs) ->
                     .unwrap_or_else(|_| (0, String::new()));
                 let payload = serde_json::json!({
                     "token": encoded,
+                    "role": allowed_role.as_str(),
                     "host_node_id": token.host_node_id,
                     "relay_hint": token.relay_hint,
                     "direct_addrs": token.direct_addrs,
@@ -253,13 +284,25 @@ pub(crate) async fn run_with_store(store: &RemoteHostStore, args: RemoteArgs) ->
                     print!("{qr}");
                 }
                 println!(
-                    "Pairing token (single-use, expires in {}s):",
+                    "Pairing token (single-use, role={}, expires in {}s):",
+                    allowed_role.as_str(),
                     ttl.clamp(15, 3600)
                 );
                 println!("{encoded}");
                 println!();
-                println!("On the joining Mac, run:");
-                println!("  alan remote pair --join \"{encoded}\"");
+                match allowed_role {
+                    PeerRole::Standard => {
+                        println!("On the joining Mac, run:");
+                        println!("  alan remote pair --join \"{encoded}\"");
+                    }
+                    PeerRole::OwnerCompanion => {
+                        println!("On the joining Owner Companion Mac, run:");
+                        println!("  alan remote pair --join \"{encoded}\" --companion");
+                    }
+                    PeerRole::OwnerMobile => {
+                        println!("Scan this QR code in Alan iOS to pair as owner_mobile.");
+                    }
+                }
             }
             Ok(())
         }
@@ -741,6 +784,44 @@ mod tests {
                 action: RemoteAction::Mounts { json: true, .. }
             }))
         ));
+
+        // `--role` configures host-issued pairing token role and conflicts with `--join`.
+        let mobile_issue =
+            Cli::try_parse_from(["alan", "remote", "pair", "--role", "owner-mobile"]).unwrap();
+        assert!(matches!(
+            mobile_issue.command,
+            Some(Commands::Remote(RemoteArgs {
+                action: RemoteAction::Pair {
+                    join: None,
+                    role: PairRoleArg::OwnerMobile,
+                    ..
+                }
+            }))
+        ));
+        let companion_issue =
+            Cli::try_parse_from(["alan", "remote", "pair", "--role", "owner_companion"]).unwrap();
+        assert!(matches!(
+            companion_issue.command,
+            Some(Commands::Remote(RemoteArgs {
+                action: RemoteAction::Pair {
+                    join: None,
+                    role: PairRoleArg::OwnerCompanion,
+                    ..
+                }
+            }))
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "alan",
+                "remote",
+                "pair",
+                "--join",
+                "alan-pair-v1:abc:def:",
+                "--role",
+                "owner-mobile",
+            ])
+            .is_err()
+        );
     }
 
     #[tokio::test]

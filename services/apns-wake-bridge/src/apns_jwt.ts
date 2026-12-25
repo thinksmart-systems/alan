@@ -47,12 +47,18 @@ export function pemToPkcs8Bytes(pem: string): Uint8Array {
   return base64Decode(stripped);
 }
 
+async function sha256Base64Url(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+  return base64UrlEncode(new Uint8Array(digest));
+}
+
 export async function signApnsJwt(
   config: ApnsSigningConfig,
   nowMs: number = Date.now(),
 ): Promise<string> {
   const nowSecs = Math.floor(nowMs / 1000);
-  const fingerprint = `${config.teamId}:${config.keyId}:${config.privateKeyPem.length}`;
+  const keyHash = await sha256Base64Url(config.privateKeyPem);
+  const fingerprint = `${config.teamId}:${config.keyId}:${keyHash}`;
   if (
     cachedJwt &&
     cachedJwt.fingerprint === fingerprint &&

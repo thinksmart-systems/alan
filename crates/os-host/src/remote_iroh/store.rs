@@ -45,18 +45,21 @@ pub fn validate_wake_secret(secret: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validate a stateless APNs wake bridge URL (HTTPS required, except loopback HTTP for local tests).
+/// Validate a stateless APNs wake bridge URL (HTTPS required; loopback HTTP allowed only in unit tests).
 pub fn validate_wake_bridge_url(raw: &str) -> Result<()> {
     let parsed = Url::parse(raw.trim()).context("invalid wake_bridge_url")?;
     let is_https = parsed.scheme() == "https";
+    #[cfg(test)]
     let is_loopback_http = parsed.scheme() == "http"
         && matches!(
             parsed.host_str(),
             Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")
         );
+    #[cfg(not(test))]
+    let is_loopback_http = false;
     ensure!(
         is_https || is_loopback_http,
-        "wake_bridge_url must use https:// (or loopback http:// for local tests)"
+        "wake_bridge_url must use https://"
     );
     ensure!(
         parsed.username().is_empty() && parsed.password().is_none(),
@@ -360,6 +363,88 @@ impl RemoteHostStore {
         let removed = file.peers.remove(&peer_id);
         self.write_peers_file(&file)?;
         Ok(removed)
+    }
+
+    /// Offload [`Self::load_or_create_secret_key`] onto Tokio's blocking pool.
+    pub(crate) async fn load_or_create_secret_key_async(&self) -> Result<SecretKey> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.load_or_create_secret_key())
+            .await
+            .context("join blocking load_or_create_secret_key task")?
+    }
+
+    /// Offload [`Self::find_peer`] onto Tokio's blocking pool.
+    pub(crate) async fn find_peer_async(
+        &self,
+        selector: String,
+    ) -> Result<Option<PairedPeerRecord>> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.find_peer(&selector))
+            .await
+            .context("join blocking find_peer task")?
+    }
+
+    /// Offload [`Self::is_allowed`] onto Tokio's blocking pool.
+    pub(crate) async fn is_allowed_async(&self, peer_id: String) -> Result<bool> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.is_allowed(&peer_id))
+            .await
+            .context("join blocking is_allowed task")?
+    }
+
+    /// Offload a batched allowlist check onto Tokio's blocking pool (single file read).
+    pub(crate) async fn filter_disallowed_async(
+        &self,
+        peer_ids: Vec<String>,
+    ) -> Result<Vec<String>> {
+        if peer_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let peers = store.read_peers_file()?.peers;
+            Ok(peer_ids
+                .into_iter()
+                .filter(|peer_id| !peers.contains_key(peer_id))
+                .collect())
+        })
+        .await
+        .context("join blocking filter_disallowed task")?
+    }
+
+    /// Offload [`Self::upsert_peer`] onto Tokio's blocking pool.
+    pub(crate) async fn upsert_peer_async(&self, record: PairedPeerRecord) -> Result<()> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.upsert_peer(record))
+            .await
+            .context("join blocking upsert_peer task")?
+    }
+
+    /// Offload [`Self::touch_peer`] onto Tokio's blocking pool.
+    pub(crate) async fn touch_peer_async(&self, peer_id: String, timestamp: String) -> Result<()> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.touch_peer(&peer_id, timestamp))
+            .await
+            .context("join blocking touch_peer task")?
+    }
+
+    /// Offload [`Self::remove_peer`] onto Tokio's blocking pool.
+    pub(crate) async fn remove_peer_async(
+        &self,
+        selector: String,
+    ) -> Result<Option<PairedPeerRecord>> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.remove_peer(&selector))
+            .await
+            .context("join blocking remove_peer task")?
+    }
+
+    /// Offload [`Self::owner_mobile_wake_peers`] onto Tokio's blocking pool.
+    pub(crate) async fn owner_mobile_wake_peers_async(&self) -> Result<Vec<PairedPeerRecord>> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.owner_mobile_wake_peers())
+            .await
+            .context("join blocking owner_mobile_wake_peers task")?
     }
 
     fn lock_store(&self) -> Result<std::fs::File> {

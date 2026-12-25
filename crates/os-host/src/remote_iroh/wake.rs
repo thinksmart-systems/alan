@@ -285,7 +285,7 @@ impl HostWakeDispatcher {
         }
         validate_opaque_id(&signal.request_id)?;
 
-        let mobile_peers = self.store.owner_mobile_wake_peers()?;
+        let mobile_peers = self.store.owner_mobile_wake_peers_async().await?;
         let mut outcome = WakeDispatchOutcome::default();
 
         for peer in mobile_peers {
@@ -302,10 +302,8 @@ impl HostWakeDispatcher {
                 continue;
             }
 
-            let bridge_url = peer
-                .wake_bridge_url
-                .as_deref()
-                .unwrap_or(&self.config.default_bridge_url);
+            // Always use the host-configured wake bridge URL; never obey peer-supplied URL overrides.
+            let bridge_url = self.config.default_bridge_url.as_str();
             if let Err(error) = validate_wake_bridge_url(bridge_url) {
                 tracing::warn!(
                     peer_id = %peer.peer_id,
@@ -547,3 +545,7 @@ async fn scan_agent_subdir(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "wake_tests.rs"]
+mod tests;

@@ -19,12 +19,13 @@ node --test test/worker.test.ts
 
 ## Deployment (Cloudflare Workers)
 
-Configure Apple Push signing secrets and the stateless capability HMAC secret once:
+Configure Apple Push signing secrets and the stateless capability/registration secrets once:
 
 ```bash
 wrangler secret put APNS_TEAM_ID
 wrangler secret put APNS_KEY_ID
 wrangler secret put APNS_PRIVATE_KEY_P8
 wrangler secret put WAKE_BRIDGE_HMAC_SECRET
+wrangler secret put WAKE_BRIDGE_REGISTER_SECRET
 wrangler deploy
 ```

@@ -487,7 +487,11 @@ async fn iroh_quic_owner_companion_projection_m4_isolation_and_revocation() {
     .unwrap();
 
     let tok_mob = cmd
-        .issue_remote_pair_token(60, Some("mac-mini-workstation".into()))
+        .issue_remote_pair_token_for_role(
+            60,
+            Some("mac-mini-workstation".into()),
+            alan_os_host::remote_iroh::PeerRole::OwnerMobile,
+        )
         .await
         .unwrap();
     IrohRemoteClient::pair_mobile_with_token(
@@ -506,7 +510,11 @@ async fn iroh_quic_owner_companion_projection_m4_isolation_and_revocation() {
     .unwrap();
 
     let tok_comp = cmd
-        .issue_remote_pair_token(60, Some("mac-mini-workstation".into()))
+        .issue_remote_pair_token_for_role(
+            60,
+            Some("mac-mini-workstation".into()),
+            alan_os_host::remote_iroh::PeerRole::OwnerCompanion,
+        )
         .await
         .unwrap();
     IrohRemoteClient::pair_companion_with_token(

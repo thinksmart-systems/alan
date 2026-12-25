@@ -15,6 +15,8 @@ pub mod theme;
 pub mod views;
 
 #[cfg(test)]
+mod hardening_tests;
+#[cfg(test)]
 mod hig_tests;
 #[cfg(test)]
 mod tests;
@@ -206,6 +208,8 @@ pub fn spawn_controller_bridge(
                                         };
                                         let _ = done_tx.send(UiAction::UpdateCheckCompleted(outcome));
                                     });
+                                } else {
+                                    on_state(controller.ui_state());
                                 }
                                 continue;
                             }
