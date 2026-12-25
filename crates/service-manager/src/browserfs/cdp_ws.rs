@@ -422,6 +422,27 @@ fn build_http_client() -> Result<reqwest::Client, BrowserBackendError> {
         })
 }
 
+fn isolated_chromium_args(profile_dir: &Path, headless: bool) -> Vec<String> {
+    let mut args = vec![
+        format!("--user-data-dir={}", profile_dir.display()),
+        "--remote-debugging-address=127.0.0.1".to_string(),
+        "--remote-debugging-port=0".to_string(),
+        "--no-first-run".to_string(),
+        "--no-default-browser-check".to_string(),
+        "--disable-sync".to_string(),
+        "--disable-background-networking".to_string(),
+        "--disable-default-apps".to_string(),
+        // Never touch the host OS keychain/keyring (avoids macOS SecurityAgent -25307 prompts
+        // under temporary HOME or Seatbelt ~/Library/Keychains read-deny, and Linux keyring prompts).
+        "--use-mock-keychain".to_string(),
+        "--password-store=basic".to_string(),
+    ];
+    if headless {
+        args.push("--headless=new".to_string());
+    }
+    args
+}
+
 async fn spawn_isolated_chromium(
     config: &IsolatedChromiumConfig,
 ) -> Result<ManagedChromiumProcess, BrowserBackendError> {
@@ -454,23 +475,13 @@ async fn spawn_isolated_chromium(
 
     let mut cmd = Command::new(&bin);
     cmd.env_remove(super::act::BROWSER_HOST_CONFIRM_KEY_ENV)
-        .arg(format!("--user-data-dir={}", profile_dir.display()))
-        .arg("--remote-debugging-address=127.0.0.1")
-        .arg("--remote-debugging-port=0")
-        .arg("--no-first-run")
-        .arg("--no-default-browser-check")
-        .arg("--disable-sync")
-        .arg("--disable-background-networking")
-        .arg("--disable-default-apps")
+        .args(isolated_chromium_args(&profile_dir, config.headless))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
-    if config.headless {
-        cmd.arg("--headless=new");
-    }
 
     let child = cmd.spawn().map_err(|err| {
         BrowserBackendError::new(
@@ -698,10 +709,26 @@ pub(crate) fn configure_browser_fileserver_grant(
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn isolated_chromium_args_disable_host_keychain_and_password_store() {
+        let profile = Path::new("/tmp/alan-browser-profile");
+        let headless_args = isolated_chromium_args(profile, true);
+        assert!(headless_args.contains(&"--user-data-dir=/tmp/alan-browser-profile".to_string()));
+        assert!(headless_args.contains(&"--use-mock-keychain".to_string()));
+        assert!(headless_args.contains(&"--password-store=basic".to_string()));
+        assert!(headless_args.contains(&"--headless=new".to_string()));
+
+        let headed_args = isolated_chromium_args(profile, false);
+        assert!(headed_args.contains(&"--use-mock-keychain".to_string()));
+        assert!(headed_args.contains(&"--password-store=basic".to_string()));
+        assert!(!headed_args.contains(&"--headless=new".to_string()));
+    }
+
+    #[cfg(unix)]
     #[allow(
         unsafe_code,
         reason = "POSIX kill(pid, 0) checks liveness in process-group cleanup regression tests"
@@ -712,12 +739,14 @@ mod tests {
         rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
 
+    #[cfg(unix)]
     struct PidCleanupGuard {
         pgid: libc::pid_t,
         descendant_pid: Option<libc::pid_t>,
         disarmed: bool,
     }
 
+    #[cfg(unix)]
     impl PidCleanupGuard {
         fn new(pgid: libc::pid_t) -> Self {
             Self {
@@ -732,6 +761,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for PidCleanupGuard {
         #[allow(
             unsafe_code,
@@ -758,6 +788,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn drop_terminates_parent_and_descendant_process_group() {
         let mut cmd = Command::new("/bin/sh");
@@ -826,6 +857,7 @@ mod tests {
         cleanup.disarm();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn drop_skips_process_group_signal_after_child_already_reaped() {
         let mut cmd = Command::new("/bin/sh");
