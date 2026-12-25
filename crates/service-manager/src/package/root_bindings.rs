@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::fs_safety::{ensure_owned_directory, ensure_owned_file};
+use super::grant_dir_guard::validate_fileserver_grant_dir;
 use super::{
     PackageCatalog, PackageExportKind, PackageKind, PackageRecord, PackageService, PackageState,
     validate_package_id,
@@ -63,6 +64,14 @@ impl FileserverMountAccess {
         }
     }
 
+    /// Short wire/CLI access token (`"ro"` or `"rw"`).
+    pub const fn as_short_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "ro",
+            Self::ReadWrite => "rw",
+        }
+    }
+
     /// Convert to Kernel mount access policy.
     pub const fn into_kernel_access(self) -> alan_kernel::Access {
         match self {
@@ -70,6 +79,15 @@ impl FileserverMountAccess {
             Self::ReadWrite => alan_kernel::Access::ReadWrite,
         }
     }
+}
+
+/// Explicit user-approved host directory grant scoped to one confined `fileserver`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileserverGrantDir {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub access: FileserverMountAccess,
 }
 
 /// Explicit runtime activation parameters for a bound `fileserver` package.
@@ -82,6 +100,10 @@ pub struct RootFileserverActivation {
     pub allow_network: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_grant_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grant_dirs: Vec<FileserverGrantDir>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_local_unix_sockets: bool,
 }
 
 /// Durable binding record authorizing Root exposure for one installed Quartermaster package.
@@ -156,7 +178,8 @@ impl PackageService {
             .get(package_id)
             .filter(|record| record.state == PackageState::Installed)
             .with_context(|| format!("package `{package_id}` is not installed"))?;
-        validate_binding_options(record, mode, fileserver.as_ref())?;
+        let normalized_fileserver =
+            validate_and_normalize_binding_options(record, mode, fileserver)?;
 
         let mut bindings = self.load_bindings_under_lock()?;
         ensure_no_skill_collision(&catalog, &bindings, record)?;
@@ -164,7 +187,7 @@ impl PackageService {
         let binding = RootPackageBinding {
             package_id: package_id.to_string(),
             mode,
-            fileserver,
+            fileserver: normalized_fileserver,
             updated_at: chrono::Utc::now(),
         };
         bindings.insert(package_id.to_string(), binding.clone());
@@ -226,26 +249,28 @@ impl PackageService {
     }
 }
 
-fn validate_binding_options(
+fn validate_and_normalize_binding_options(
     record: &PackageRecord,
     mode: RootBindingMode,
-    fileserver: Option<&RootFileserverActivation>,
-) -> Result<()> {
+    fileserver: Option<RootFileserverActivation>,
+) -> Result<Option<RootFileserverActivation>> {
     match (mode, record.export_kind) {
         (RootBindingMode::Mcp2fs | RootBindingMode::Mcp2fsCalls, kind) => {
             ensure!(
                 kind == PackageExportKind::Mcp && fileserver.is_none(),
                 "mcp2fs requires an MCP package without fileserver options"
             );
+            Ok(None)
         }
         (RootBindingMode::SkillsOnly, _) => {
             ensure!(
                 fileserver.is_none(),
                 "skills_only binding must not specify fileserver activation options"
             );
+            Ok(None)
         }
         (RootBindingMode::Active, PackageExportKind::Fileserver) => {
-            let activation = fileserver.with_context(|| {
+            let mut activation = fileserver.with_context(|| {
                 format!(
                     "active fileserver binding for `{}` requires mount access configuration",
                     record.id
@@ -271,15 +296,37 @@ fn validate_binding_options(
                     "invalid host_grant_id `{grant_id}`"
                 );
             }
+            let mut normalized_dirs: Vec<FileserverGrantDir> =
+                Vec::with_capacity(activation.grant_dirs.len());
+            for grant_dir in &activation.grant_dirs {
+                let canonical = validate_fileserver_grant_dir(&grant_dir.path)?;
+                if let Some(existing) = normalized_dirs
+                    .iter()
+                    .find(|existing| existing.path == canonical)
+                {
+                    ensure!(
+                        existing.access == grant_dir.access,
+                        "conflicting access modes for fileserver grant directory `{}`",
+                        canonical.display()
+                    );
+                } else {
+                    normalized_dirs.push(FileserverGrantDir {
+                        path: canonical,
+                        access: grant_dir.access,
+                    });
+                }
+            }
+            activation.grant_dirs = normalized_dirs;
+            Ok(Some(activation))
         }
         (RootBindingMode::Active, _) => {
             ensure!(
                 fileserver.is_none(),
                 "fileserver activation options are only valid for `fileserver` packages"
             );
+            Ok(None)
         }
     }
-    Ok(())
 }
 
 fn ensure_no_skill_collision(

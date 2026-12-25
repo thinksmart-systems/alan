@@ -540,7 +540,7 @@ pub(crate) fn platform_factory_with_discovery_dirs(
             let env_dirs = std::env::var_os(
                 super::super::fileserver_desktop::ENV_DESKTOPFS_NSH_DISCOVERY_DIRS,
             );
-            let discovery_dirs = super::super::fileserver_desktop::parse_discovery_dirs(
+            let discovery_dirs = super::super::fileserver_desktop::resolve_discovery_dirs(
                 &explicit_discovery_dirs,
                 env_dirs.as_deref(),
             );

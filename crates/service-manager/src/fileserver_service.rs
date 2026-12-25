@@ -791,18 +791,12 @@ fn prepare_confined_command(
         FileserverTransportSpec::Stdio { args, env, .. } => (args.as_slice(), Some(env)),
         FileserverTransportSpec::UnixSocket { .. } => (&[][..], None),
     };
-    // Installed package content lives under macOS `~/Library/Application Support/Alan/System Store/packages/`,
-    // and isolated browser storage lives under `~/Library/Application Support/Alan/System Store/browser/`.
-    // Re-allow reading only those explicitly Host-mounted trees while keeping surrounding `~/Library`
-    // (including primary browsers and Keychains) and `Alan/Host Store` denied.
+    // Re-allow only explicitly staged Host mounts while keeping surrounding `~/Library` denied.
     let staged_roots: Vec<PathBuf> = spec
         .host_mounts
         .iter()
-        .filter(|mount| {
-            matches!(
-                mount.namespace_path.to_str(),
-                Some("/lib/pkg" | "/host/browser-profile" | "/host/browser-downloads")
-            )
+        .filter(|m| {
+            crate::runtime::packages_fileserver::is_staged_fileserver_mount(&m.namespace_path)
         })
         .map(|mount| mount.host_path.clone())
         .collect();

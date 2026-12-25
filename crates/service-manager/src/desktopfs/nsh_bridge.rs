@@ -5,7 +5,7 @@
 //! `apps/<id>/act` through this semantic bridge rather than Accessibility pixel scraping.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(any(test, feature = "test-utils"))]
 use std::sync::{Arc, Mutex};
@@ -20,6 +20,12 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[cfg(unix)]
 use tokio::net::UnixStream;
 
+#[cfg(not(unix))]
+use super::nsh_discovery::read_verified_app_manifest;
+#[cfg(unix)]
+use super::nsh_discovery::{
+    read_verified_app_manifest, verify_unix_socket_path_same_uid, verify_unix_stream_peer_uid,
+};
 #[cfg(any(test, feature = "test-utils"))]
 use super::policy::normalize_app_key;
 use super::types::{
@@ -464,6 +470,7 @@ impl UnixNshAgentBridge {
         wire.push(b'\n');
 
         let fut = async {
+            verify_unix_socket_path_same_uid(&endpoint.socket_path)?;
             let stream = UnixStream::connect(&endpoint.socket_path)
                 .await
                 .map_err(|err| {
@@ -475,6 +482,7 @@ impl UnixNshAgentBridge {
                         ),
                     )
                 })?;
+            verify_unix_stream_peer_uid(&endpoint.socket_path, &stream)?;
             let (read_half, mut write_half) = stream.into_split();
             write_half.write_all(&wire).await.map_err(|err| {
                 DesktopBackendError::new(
@@ -578,74 +586,6 @@ impl UnixNshAgentBridge {
             "Unix domain socket nsh-agent/0.3 IPC is unavailable on this platform",
         ))
     }
-}
-
-#[cfg(unix)]
-fn read_verified_app_manifest(path: &Path) -> Option<NshBridgeEndpoint> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    let euid = current_euid();
-    if meta.uid() != euid {
-        return None;
-    }
-    let raw = std::fs::read(path).ok()?;
-    let doc: NshAppDiscoveryManifest = serde_json::from_slice(&raw).ok()?;
-    if doc.uid != euid
-        || !doc.protocol.starts_with(NSH_AGENT_PROTOCOL_PREFIX)
-        || !is_pid_alive(doc.pid)
-    {
-        return None;
-    }
-    let sock_meta = std::fs::symlink_metadata(&doc.socket).ok()?;
-    if !sock_meta.file_type().is_socket() || sock_meta.uid() != euid {
-        return None;
-    }
-    Some(NshBridgeEndpoint {
-        app_id: doc.app_id,
-        protocol: doc.protocol,
-        socket_path: doc.socket,
-        pid: Some(doc.pid),
-        boot_id: doc.boot_id,
-    })
-}
-
-#[cfg(unix)]
-#[allow(
-    unsafe_code,
-    reason = "POSIX kill(pid, 0) checks liveness without spawning /bin/kill"
-)]
-fn is_pid_alive(pid: u32) -> bool {
-    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    if raw_pid <= 0 {
-        return false;
-    }
-    if pid == std::process::id() {
-        return true;
-    }
-    // SAFETY: signal 0 only checks process existence/permission without delivering a signal.
-    let rc = unsafe { libc::kill(raw_pid, 0) };
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(not(unix))]
-fn read_verified_app_manifest(_path: &Path) -> Option<NshBridgeEndpoint> {
-    None
-}
-
-#[cfg(unix)]
-#[allow(
-    unsafe_code,
-    reason = "POSIX geteuid() reads the current process effective UID without spawning `id -u`"
-)]
-fn current_euid() -> u32 {
-    // SAFETY: `geteuid` is always safe and cannot fail.
-    unsafe { libc::geteuid() }
 }
 
 #[async_trait]

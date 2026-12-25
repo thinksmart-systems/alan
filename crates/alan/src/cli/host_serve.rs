@@ -301,16 +301,33 @@ impl alan_ap::FileServer for TransportFileServer {
 }
 
 /// Resolve the runtime directory for `alan host serve`:
-/// `--isolated` -> fresh temp dir, `ALAN_INSTANCE_RUNTIME_DIR` -> explicit dir, else canonical.
+/// `--isolated` / `--app-id` / `--state-dir` -> fresh temp dir (never canonical),
+/// `ALAN_INSTANCE_RUNTIME_DIR` -> explicit dir, else canonical.
 pub(crate) fn resolve_serve_runtime_dir(
     isolated: bool,
+    app_id: Option<&str>,
+    state_dir: Option<&Path>,
 ) -> Result<(HostEndpointPaths, PathBuf, bool)> {
-    if isolated {
+    resolve_serve_runtime_dir_with_env(
+        isolated,
+        app_id,
+        state_dir,
+        std::env::var_os(super::host::INSTANCE_RUNTIME_DIR_ENV).as_deref(),
+    )
+}
+
+fn resolve_serve_runtime_dir_with_env(
+    isolated: bool,
+    app_id: Option<&str>,
+    state_dir: Option<&Path>,
+    env_runtime_dir: Option<&std::ffi::OsStr>,
+) -> Result<(HostEndpointPaths, PathBuf, bool)> {
+    if isolated || app_id.is_some() || state_dir.is_some() {
         let runtime_dir = generated_runtime_dir(&std::env::temp_dir())?;
         let paths = HostEndpointPaths::from_runtime_dir(&runtime_dir)?;
         return Ok((paths, runtime_dir, true));
     }
-    if let Some(runtime_dir) = std::env::var_os(super::host::INSTANCE_RUNTIME_DIR_ENV)
+    if let Some(runtime_dir) = env_runtime_dir
         && !runtime_dir.is_empty()
     {
         let dir = PathBuf::from(runtime_dir);
@@ -507,12 +524,17 @@ pub async fn run(args: HostServeArgs) -> Result<()> {
     );
     let trust_options = super::trust::resolve_bare_trust_options(&args.trust, false)?;
 
-    let (paths, runtime_dir, remove_runtime_dir) = resolve_serve_runtime_dir(args.isolated)?;
+    let effective_isolated = args.isolated || args.app_id.is_some() || args.state_dir.is_some();
+    let (paths, runtime_dir, remove_runtime_dir) = resolve_serve_runtime_dir(
+        args.isolated,
+        args.app_id.as_deref(),
+        args.state_dir.as_deref(),
+    )?;
 
     let ambient_cwd = std::env::current_dir().ok();
     let candidate_cwd = explicit_cwd.or(ambient_cwd);
 
-    let owner_kind = if args.isolated {
+    let owner_kind = if effective_isolated {
         HostOwnerKind::Isolated
     } else {
         HostOwnerKind::Headless
@@ -801,6 +823,54 @@ mod tests {
         let long = Path::new("/").join("x".repeat(120));
         let generated = generated_runtime_dir(&long).unwrap();
         assert!(HostEndpointPaths::from_runtime_dir(&generated).is_ok());
+    }
+
+    #[test]
+    fn resolve_serve_runtime_dir_auto_isolates_for_app_id_and_state_dir() {
+        let canonical = HostEndpointPaths::canonical().unwrap();
+        let state_dir = Path::new("/tmp/embedded-app-state");
+
+        let (app_paths, app_dir, app_remove) =
+            resolve_serve_runtime_dir_with_env(false, Some("slowpage"), None, None).unwrap();
+        assert!(app_remove, "--app-id must auto-isolate into a temp dir");
+        assert_ne!(app_paths.root, canonical.root);
+        assert_ne!(app_paths.lock, canonical.lock);
+        assert!(app_paths.root.starts_with(&app_dir));
+
+        let (state_paths, state_rt, state_remove) =
+            resolve_serve_runtime_dir_with_env(false, None, Some(state_dir), None).unwrap();
+        assert!(
+            state_remove,
+            "--state-dir must auto-isolate into a temp dir"
+        );
+        assert_ne!(state_paths.root, canonical.root);
+        assert_ne!(state_paths.lock, canonical.lock);
+        assert!(state_paths.root.starts_with(&state_rt));
+
+        // Even when `ALAN_INSTANCE_RUNTIME_DIR` is set in ambient env, embedded app flags isolate.
+        let ambient = tempfile::tempdir_in("/tmp").unwrap();
+        let (app_with_env_paths, _, app_with_env_remove) = resolve_serve_runtime_dir_with_env(
+            false,
+            Some("cadio"),
+            None,
+            Some(ambient.path().as_os_str()),
+        )
+        .unwrap();
+        assert!(app_with_env_remove);
+        assert!(!app_with_env_paths.root.starts_with(ambient.path()));
+
+        // Plain `alan host serve` without isolation flags still honors explicit env or canonical.
+        let (env_paths, env_dir, env_remove) =
+            resolve_serve_runtime_dir_with_env(false, None, None, Some(ambient.path().as_os_str()))
+                .unwrap();
+        assert!(!env_remove);
+        assert_eq!(env_dir, ambient.path());
+        assert!(env_paths.root.starts_with(ambient.path()));
+
+        let (canon_paths, _, canon_remove) =
+            resolve_serve_runtime_dir_with_env(false, None, None, None).unwrap();
+        assert!(!canon_remove);
+        assert_eq!(canon_paths.root, canonical.root);
     }
 
     #[tokio::test]

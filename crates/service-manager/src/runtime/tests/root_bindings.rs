@@ -203,7 +203,7 @@ async fn skills_only_and_active_fileserver_root_bindings_enforce_lifecycle_and_m
         fileserver: Some(RootFileserverActivation {
             access: FileserverMountAccess::ReadOnly,
             allow_network: false,
-            host_grant_ids: Vec::new(),
+            ..Default::default()
         }),
         updated_at: chrono::Utc::now(),
     }]);
@@ -260,7 +260,7 @@ async fn skills_only_and_active_fileserver_root_bindings_enforce_lifecycle_and_m
             fileserver: Some(RootFileserverActivation {
                 access: FileserverMountAccess::ReadWrite,
                 allow_network: false,
-                host_grant_ids: Vec::new(),
+                ..Default::default()
             }),
             updated_at: chrono::Utc::now(),
         },
@@ -597,7 +597,7 @@ async fn child_workstream_mount_allowlist_enforces_least_privilege_end_to_end() 
                 fileserver: Some(RootFileserverActivation {
                     access: FileserverMountAccess::ReadWrite,
                     allow_network: false,
-                    host_grant_ids: Vec::new(),
+                    ..Default::default()
                 }),
                 updated_at: chrono::Utc::now(),
             },
@@ -607,7 +607,7 @@ async fn child_workstream_mount_allowlist_enforces_least_privilege_end_to_end() 
                 fileserver: Some(RootFileserverActivation {
                     access: FileserverMountAccess::ReadOnly,
                     allow_network: false,
-                    host_grant_ids: Vec::new(),
+                    ..Default::default()
                 }),
                 updated_at: chrono::Utc::now(),
             },

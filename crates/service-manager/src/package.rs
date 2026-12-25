@@ -18,6 +18,7 @@ mod backend;
 mod bootstrap;
 pub(crate) use bootstrap::PackageBootstrap;
 mod fs_safety;
+mod grant_dir_guard;
 mod inspection;
 pub use inspection::validate_package_store_for_migration;
 mod manifest;
@@ -28,8 +29,10 @@ mod store;
 mod sync;
 mod types;
 
+pub use grant_dir_guard::{validate_fileserver_grant_dir, validate_fileserver_grant_dir_for_env};
 pub use root_bindings::{
-    FileserverMountAccess, RootBindingMode, RootFileserverActivation, RootPackageBinding,
+    FileserverGrantDir, FileserverMountAccess, RootBindingMode, RootFileserverActivation,
+    RootPackageBinding,
 };
 pub use types::{
     FileserverPackageExport, FileserverTransportSpec, McpPackageExport, McpTransportSpec,

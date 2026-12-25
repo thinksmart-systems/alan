@@ -87,12 +87,14 @@ pub use host_mount::{
 };
 pub use local_entry::LocalEntryService;
 pub use package::{
-    FileserverMountAccess, FileserverPackageExport, FileserverTransportSpec, McpPackageExport,
-    McpTransportSpec, PackageCatalog, PackageCommand, PackageCommandResult, PackageExport,
-    PackageExportKind, PackageKind, PackageRecord, PackageReferenceLease, PackageService,
-    PackageSnapshot, PackageSnapshotEntry, PackageState, PackageSyncEntry, ProviderAuthMode,
-    ProviderPackageExport, RootBindingMode, RootFileserverActivation, RootPackageBinding,
-    ToolPackageExport, validate_package_id, validate_package_store_for_migration,
+    FileserverGrantDir, FileserverMountAccess, FileserverPackageExport, FileserverTransportSpec,
+    McpPackageExport, McpTransportSpec, PackageCatalog, PackageCommand, PackageCommandResult,
+    PackageExport, PackageExportKind, PackageKind, PackageRecord, PackageReferenceLease,
+    PackageService, PackageSnapshot, PackageSnapshotEntry, PackageState, PackageSyncEntry,
+    ProviderAuthMode, ProviderPackageExport, RootBindingMode, RootFileserverActivation,
+    RootPackageBinding, ToolPackageExport, validate_fileserver_grant_dir,
+    validate_fileserver_grant_dir_for_env, validate_package_id,
+    validate_package_store_for_migration,
 };
 pub use process_launch::ProcessLaunchContext;
 pub use quartermaster::{

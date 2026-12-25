@@ -12,6 +12,9 @@
 
 mod actuate;
 pub mod nsh_bridge;
+#[cfg(test)]
+mod nsh_bridge_tests;
+mod nsh_discovery;
 pub mod platform;
 #[cfg(target_os = "macos")]
 pub mod platform_macos;
@@ -40,6 +43,7 @@ pub use nsh_bridge::{
 };
 #[cfg(any(test, feature = "test-utils"))]
 pub use nsh_bridge::{MemoryNshAgentBridge, RecordedNshAction};
+pub use nsh_discovery::{default_nsh_discovery_dirs, default_nsh_discovery_dirs_for_env};
 pub use platform::{DesktopPlatform, UnavailableDesktopPlatform, default_platform};
 #[cfg(any(test, feature = "test-utils"))]
 pub use platform::{MemoryDesktopPlatform, RecordedAccessibilityAction};

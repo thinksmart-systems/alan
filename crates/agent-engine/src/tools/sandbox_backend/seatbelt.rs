@@ -221,17 +221,60 @@ fn seatbelt_protected_subpath_write_denies(canonical_writables: &[PathBuf]) -> S
     rules
 }
 
-/// Re-allow reading explicitly Host-staged CoW workspace trees located under
-/// System Store `workspaces/` while keeping all surrounding `~/Library` and
-/// `System Store` paths denied.
+/// Re-allow reading explicitly Host-staged trees (CoW workspaces, installed
+/// packages, explicit fileserver data grants, and `desktopfs` discovery dirs)
+/// while keeping surrounding `~/Library` and any strictly nested Alan `Host Store`
+/// / `System Store` subtrees denied.
 pub(crate) fn seatbelt_staged_workspace_read_allows(staged_roots: &[PathBuf]) -> String {
     staged_roots
         .iter()
         .map(|root| {
-            let root = sbpl_quote(&canonical_string(root));
-            format!("(allow file-read* (subpath {root}))\n")
+            let canonical_root_str = canonical_string(root);
+            let canonical_root = Path::new(&canonical_root_str);
+            let quoted_root = sbpl_quote(&canonical_root_str);
+            let nested_store_denies = staged_root_nested_store_exclusions(canonical_root);
+            if nested_store_denies.is_empty() {
+                format!("(allow file-read* (subpath {quoted_root}))\n")
+            } else {
+                format!("(allow file-read* (require-all (subpath {quoted_root}){nested_store_denies}))\n")
+            }
         })
         .collect()
+}
+
+fn staged_root_nested_store_exclusions(canonical_root: &Path) -> String {
+    let mut candidates = Vec::new();
+    if canonical_root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| component_matches("Alan", name))
+    {
+        for store in ["Host Store", "System Store"] {
+            candidates.push(canonical_root.join(store));
+        }
+    }
+    if let Some(data_dir) = dirs::data_dir() {
+        for store in ["Host Store", "System Store"] {
+            candidates.push(data_dir.join("Alan").join(store));
+        }
+    }
+    let mut emitted = std::collections::BTreeSet::new();
+    let mut clauses = String::new();
+    for candidate in candidates {
+        for target in read_deny_target_strings(&candidate) {
+            let target_path = Path::new(&target);
+            if target_path.starts_with(canonical_root)
+                && target_path != canonical_root
+                && emitted.insert(target.clone())
+            {
+                let quoted = sbpl_quote(&target);
+                clauses.push_str(&format!(
+                    " (require-not (literal {quoted})) (require-not (subpath {quoted}))"
+                ));
+            }
+        }
+    }
+    clauses
 }
 
 /// Enforce Layer 2 filename-pattern redaction at the macOS Seatbelt kernel

@@ -238,6 +238,25 @@ fn seatbelt_profile_mirrors_layer1_home_exclusions_and_staged_workspace_carveout
         "(allow file-read* (subpath \"{}\"))",
         staged.display()
     )));
+
+    // Staging `~/Library/Application Support/Alan` (e.g. for desktopfs `app.json`) MUST keep
+    // nested `Host Store` and `System Store` excluded.
+    let alan_dir = home.join("Library/Application Support/Alan");
+    let alan_allows = seatbelt_staged_workspace_read_allows(std::slice::from_ref(&alan_dir));
+    assert!(
+        alan_allows.contains(&format!(
+            "(require-not (subpath \"{}/Host Store\"))",
+            alan_dir.display()
+        )),
+        "expected Host Store exclusion in: {alan_allows}"
+    );
+    assert!(
+        alan_allows.contains(&format!(
+            "(require-not (subpath \"{}/System Store\"))",
+            alan_dir.display()
+        )),
+        "expected System Store exclusion in: {alan_allows}"
+    );
 }
 
 #[cfg(target_os = "macos")]

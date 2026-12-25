@@ -62,8 +62,23 @@ pub enum QAction {
         /// Authorize outbound network inside OS confinement (requires manifest `allow_network = true`).
         #[arg(long = "allow-network")]
         allow_network: bool,
+        /// Explicitly grant a host directory to a confined `fileserver` (`<PATH>[:ro|:rw]`, repeatable).
+        #[arg(long = "grant-dir", value_name = "PATH[:ro|:rw]")]
+        grant_dirs: Vec<String>,
+        /// Authorize local AF_UNIX socket connections for a confined `fileserver`.
+        #[arg(long = "allow-local-unix-sockets")]
+        allow_local_unix_sockets: bool,
         /// Project MCP discovery files on demand instead of registering direct tools.
-        #[arg(long,conflicts_with_all=["skills_only","allow_network","access"])]
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "skills_only",
+                "allow_network",
+                "access",
+                "grant_dirs",
+                "allow_local_unix_sockets"
+            ]
+        )]
         mcp2fs: bool,
         /// Also accept policy-gated file calls on a persistent project Root.
         #[arg(long, requires = "mcp2fs")]
@@ -211,6 +226,8 @@ pub async fn run_with_service(service: &Arc<PackageService>, args: QArgs) -> Res
             package_id,
             access,
             allow_network,
+            grant_dirs,
+            allow_local_unix_sockets,
             mcp2fs,
             allow_calls,
             skills_only,
@@ -219,7 +236,11 @@ pub async fn run_with_service(service: &Arc<PackageService>, args: QArgs) -> Res
             let record = service.resolve(&package_id)?;
             if mcp2fs {
                 ensure!(
-                    !skills_only && !allow_network && access.is_none(),
+                    !skills_only
+                        && !allow_network
+                        && access.is_none()
+                        && grant_dirs.is_empty()
+                        && !allow_local_unix_sockets,
                     "unexpected mcp2fs options"
                 );
                 let mode = [RootBindingMode::Mcp2fs, RootBindingMode::Mcp2fsCalls]
@@ -232,8 +253,11 @@ pub async fn run_with_service(service: &Arc<PackageService>, args: QArgs) -> Res
             }
             if skills_only {
                 ensure!(
-                    access.is_none() && !allow_network,
-                    "`--skills-only` cannot be combined with `--access` or `--allow-network`"
+                    access.is_none()
+                        && !allow_network
+                        && grant_dirs.is_empty()
+                        && !allow_local_unix_sockets,
+                    "`--skills-only` cannot be combined with `--access`, `--allow-network`, `--grant-dir`, or `--allow-local-unix-sockets`"
                 );
                 service.bind_for_root(&package_id, RootBindingMode::SkillsOnly, None)?;
                 let skills = comma_skill_ids(&record);
@@ -246,22 +270,46 @@ pub async fn run_with_service(service: &Arc<PackageService>, args: QArgs) -> Res
                 let fs_access = access
                     .map(Into::into)
                     .unwrap_or(FileserverMountAccess::ReadOnly);
+                let parsed_grant_dirs = grant_dirs
+                    .iter()
+                    .map(|raw| binding::parse_grant_dir_arg(raw))
+                    .collect::<Result<Vec<_>>>()?;
                 let activation = RootFileserverActivation {
                     access: fs_access,
                     allow_network,
                     host_grant_ids: Vec::new(),
+                    grant_dirs: parsed_grant_dirs,
+                    allow_local_unix_sockets,
                 };
-                service.bind_for_root(&package_id, RootBindingMode::Active, Some(activation))?;
+                let saved = service.bind_for_root(
+                    &package_id,
+                    RootBindingMode::Active,
+                    Some(activation),
+                )?;
                 let service_id = record
                     .fileserver_export
                     .as_ref()
                     .map(|fs| fs.service_id.as_str())
                     .unwrap_or(package_id.as_str());
+                let saved_fs = saved.fileserver.as_ref();
+                let mut extras = String::new();
+                if let Some(fs) = saved_fs {
+                    if !fs.grant_dirs.is_empty() {
+                        extras.push_str(&format!(" grant_dirs={}", fs.grant_dirs.len()));
+                    }
+                    if fs.allow_local_unix_sockets {
+                        extras.push_str(" allow_local_unix_sockets=true");
+                    }
+                }
                 return Ok(format!(
-                    "enabled `{package_id}` (`active` fileserver `/mnt/{service_id}` access={} allow_network={allow_network}; takes effect on next `alan` invocation)\n",
+                    "enabled `{package_id}` (`active` fileserver `/mnt/{service_id}` access={} allow_network={allow_network}{extras}; takes effect on next `alan` invocation)\n",
                     fs_access.as_str()
                 ));
             }
+            ensure!(
+                grant_dirs.is_empty() && !allow_local_unix_sockets,
+                "`--grant-dir` and `--allow-local-unix-sockets` only apply to `fileserver` packages"
+            );
             if record.export_kind == PackageExportKind::Tool {
                 ensure!(
                     access.is_none(),
@@ -560,6 +608,22 @@ fn render_package_inspection(
     if let Some(fs) = binding.and_then(|b| b.fileserver.as_ref()) {
         let _ = writeln!(out, "root_fileserver_access: {}", fs.access.as_str());
         let _ = writeln!(out, "root_fileserver_allow_network: {}", fs.allow_network);
+        if fs.allow_local_unix_sockets {
+            let _ = writeln!(
+                out,
+                "root_fileserver_allow_local_unix_sockets: {}",
+                fs.allow_local_unix_sockets
+            );
+        }
+        if !fs.grant_dirs.is_empty() {
+            let formatted = fs
+                .grant_dirs
+                .iter()
+                .map(|g| format!("{}:{}", g.path.display(), g.access.as_short_str()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(out, "root_fileserver_grant_dirs: {formatted}");
+        }
     }
     let _ = writeln!(out, "refs: {}", record.reference_count);
     if let Some(version) = record.manifest_version.as_deref() {
@@ -641,352 +705,5 @@ fn render_package_inspection(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    async fn run_q(service: &Arc<PackageService>, action: QAction) -> Result<String> {
-        run_with_service(service, QArgs { action }).await
-    }
-
-    async fn install_q(
-        service: &Arc<PackageService>,
-        name: Option<&str>,
-        catalog_only: bool,
-        path: &Path,
-    ) -> Result<String> {
-        run_q(
-            service,
-            QAction::Install {
-                name: name.map(str::to_string),
-                catalog_only,
-                path: path.to_path_buf(),
-            },
-        )
-        .await
-    }
-
-    async fn enable_q(
-        service: &Arc<PackageService>,
-        package_id: &str,
-        access: Option<FileserverAccessArg>,
-        allow_network: bool,
-    ) -> Result<String> {
-        run_q(
-            service,
-            QAction::Enable {
-                package_id: package_id.to_string(),
-                access,
-                allow_network,
-                mcp2fs: false,
-                allow_calls: false,
-                skills_only: false,
-            },
-        )
-        .await
-    }
-
-    #[tokio::test]
-    async fn cli_q_install_list_sync_upgrade_and_uninstall_round_trip() {
-        let service = PackageService::ephemeral().unwrap();
-        let pkg_dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(pkg_dir.path().join("bin")).unwrap();
-        std::fs::write(
-            pkg_dir.path().join("alan-package.toml"),
-            r#"
-kind = "tool"
-description = "CLI q test tool"
-
-[tool]
-name = "cli_probe"
-description = "Probe tool"
-entrypoint = "bin/probe.sh"
-parameters = { type = "object" }
-"#,
-        )
-        .unwrap();
-        std::fs::write(
-            pkg_dir.path().join("bin/probe.sh"),
-            "#!/bin/sh\necho '{\"ok\":true}'\n",
-        )
-        .unwrap();
-
-        let installed = install_q(&service, Some("cli-probe-pack"), false, pkg_dir.path())
-            .await
-            .unwrap();
-        assert!(
-            installed.starts_with("installed cli-probe-pack"),
-            "{installed}"
-        );
-
-        let listing = run_q(&service, QAction::List { json: false })
-            .await
-            .unwrap();
-        assert!(listing.contains("cli-probe-pack"), "{listing}");
-        assert!(listing.contains("export=tool"), "{listing}");
-
-        std::fs::write(
-            pkg_dir.path().join("bin/probe.sh"),
-            "#!/bin/sh\necho '{\"v\":2}'\n",
-        )
-        .unwrap();
-        let synced = run_q(
-            &service,
-            QAction::Sync {
-                name: Some("cli-probe-pack".to_string()),
-                path: Some(pkg_dir.path().to_path_buf()),
-            },
-        )
-        .await
-        .unwrap();
-        assert!(synced.starts_with("upgraded cli-probe-pack"), "{synced}");
-
-        let uninstalled = run_q(
-            &service,
-            QAction::Uninstall {
-                package_id: "cli-probe-pack".to_string(),
-            },
-        )
-        .await
-        .unwrap();
-        assert!(uninstalled.starts_with("uninstalled"), "{uninstalled}");
-    }
-
-    #[tokio::test]
-    async fn cli_q_install_list_and_inspect_displays_fileserver_package() {
-        let service = PackageService::ephemeral().unwrap();
-        let pkg_dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(pkg_dir.path().join("bin")).unwrap();
-        std::fs::write(
-            pkg_dir.path().join("alan-package.toml"),
-            r#"
-schema_version = 1
-kind = "fileserver"
-version = "0.1.0"
-description = "Demo fileserver plugin"
-
-[fileserver]
-id = "demo-fs"
-entrypoint = "bin/demo-fs"
-allow_network = true
-network_domains = ["api.github.com"]
-timeout_secs = 20
-max_message_bytes = 65536
-
-[fileserver.transport]
-type = "stdio"
-args = ["--serve"]
-"#,
-        )
-        .unwrap();
-        std::fs::write(pkg_dir.path().join("bin/demo-fs"), "#!/bin/sh\nexit 0\n").unwrap();
-
-        let installed = install_q(&service, Some("demo-fileserver"), false, pkg_dir.path())
-            .await
-            .unwrap();
-        assert!(
-            installed.starts_with("installed demo-fileserver"),
-            "{installed}"
-        );
-
-        let listing = run_q(&service, QAction::List { json: false })
-            .await
-            .unwrap();
-        assert!(listing.contains("demo-fileserver"), "{listing}");
-        assert!(listing.contains("export=fileserver"), "{listing}");
-        assert!(
-            listing.contains("fileserver=demo-fs(stdio)"),
-            "expected fileserver summary in listing: {listing}"
-        );
-
-        let inspected = run_q(
-            &service,
-            QAction::Inspect {
-                package_id: "demo-fileserver".to_string(),
-                json: false,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(inspected.contains("export_kind: fileserver"), "{inspected}");
-        assert!(inspected.contains("service_id: demo-fs"), "{inspected}");
-        assert!(
-            inspected.contains("srv_handle: /srv/demo-fs"),
-            "{inspected}"
-        );
-        assert!(
-            inspected.contains("mount_path: /mnt/demo-fs"),
-            "{inspected}"
-        );
-        assert!(inspected.contains("transport: stdio"), "{inspected}");
-        assert!(
-            inspected.contains("network_domains: api.github.com"),
-            "{inspected}"
-        );
-    }
-
-    #[tokio::test]
-    async fn cli_q_install_auto_attaches_companion_skills_and_enable_disable_controls_runtime() {
-        let service = PackageService::ephemeral().unwrap();
-        let pkg_dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(pkg_dir.path().join("bin")).unwrap();
-        std::fs::create_dir_all(pkg_dir.path().join("skills/guide")).unwrap();
-        std::fs::write(
-            pkg_dir.path().join("alan-package.toml"),
-            r#"
-schema_version = 1
-kind = "fileserver"
-version = "0.1.0"
-[fileserver]
-id = "guidefs"
-entrypoint = "bin/guidefs"
-allow_network = true
-[fileserver.transport]
-type = "stdio"
-"#,
-        )
-        .unwrap();
-        std::fs::write(pkg_dir.path().join("bin/guidefs"), "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::write(
-            pkg_dir.path().join("skills/guide/SKILL.md"),
-            "---\nname: guide\ndescription: Guide companion skill.\n---\nSetup guide.\n",
-        )
-        .unwrap();
-
-        // 1. Default `alan q install` attaches Companion Skills (`SkillsOnly`) while keeping runtime inactive.
-        let installed = install_q(&service, Some("guide-pack"), false, pkg_dir.path())
-            .await
-            .unwrap();
-        assert!(
-            installed.contains("root_skills: attached (guide)"),
-            "{installed}"
-        );
-        assert!(installed.contains("runtime: inactive"), "{installed}");
-        assert_eq!(
-            service.root_binding("guide-pack").unwrap().unwrap().mode,
-            RootBindingMode::SkillsOnly
-        );
-
-        let inspected = run_q(
-            &service,
-            QAction::Inspect {
-                package_id: "guide-pack".to_string(),
-                json: false,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(
-            inspected.contains("root_binding: skills_only"),
-            "{inspected}"
-        );
-        assert!(inspected.contains("companion_skills: guide"), "{inspected}");
-
-        // 2. `enable` without escalation defaults to `ReadOnly` and `allow_network = false`.
-        let enabled_ro = enable_q(&service, "guide-pack", None, false).await.unwrap();
-        assert!(enabled_ro.contains("access=read_only"), "{enabled_ro}");
-        assert!(enabled_ro.contains("allow_network=false"), "{enabled_ro}");
-
-        // 3. Explicit `enable --access rw --allow-network` updates binding cleanly.
-        let enabled_rw = enable_q(
-            &service,
-            "guide-pack",
-            Some(FileserverAccessArg::ReadWrite),
-            true,
-        )
-        .await
-        .unwrap();
-        assert!(enabled_rw.contains("access=read_write"), "{enabled_rw}");
-        assert!(enabled_rw.contains("allow_network=true"), "{enabled_rw}");
-        let list_rw = run_q(&service, QAction::List { json: false })
-            .await
-            .unwrap();
-        assert!(list_rw.contains("root=active(rw,net)"), "{list_rw}");
-        assert!(list_rw.contains("companion_skills=guide"), "{list_rw}");
-
-        // 4. `disable --keep-skills` downgrades back to `skills_only`; `disable` removes binding.
-        let kept = run_q(
-            &service,
-            QAction::Disable {
-                package_id: "guide-pack".to_string(),
-                keep_skills: true,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(kept.contains("skills_only"), "{kept}");
-        assert_eq!(
-            service.root_binding("guide-pack").unwrap().unwrap().mode,
-            RootBindingMode::SkillsOnly
-        );
-
-        run_q(
-            &service,
-            QAction::Disable {
-                package_id: "guide-pack".to_string(),
-                keep_skills: false,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(service.root_binding("guide-pack").unwrap().is_none());
-
-        // 5. `--catalog-only` skips auto-attaching Root binding.
-        let cat_dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(cat_dir.path().join("bin")).unwrap();
-        std::fs::create_dir_all(cat_dir.path().join("skills/helper")).unwrap();
-        std::fs::write(
-            cat_dir.path().join("alan-package.toml"),
-            r#"
-kind = "tool"
-[tool]
-name = "cat_tool"
-description = "Cat"
-entrypoint = "bin/t.sh"
-parameters = { type = "object" }
-"#,
-        )
-        .unwrap();
-        std::fs::write(cat_dir.path().join("bin/t.sh"), "#!/bin/sh\necho '{}'\n").unwrap();
-        std::fs::write(
-            cat_dir.path().join("skills/helper/SKILL.md"),
-            "---\nname: helper\ndescription: Helper.\n---\nBody.\n",
-        )
-        .unwrap();
-        let cat_out = install_q(&service, Some("cat-pack"), true, cat_dir.path())
-            .await
-            .unwrap();
-        assert!(cat_out.contains("catalog-only"), "{cat_out}");
-        assert!(service.root_binding("cat-pack").unwrap().is_none());
-
-        // Reinstalling the same or `--catalog-only` package preserves existing Active binding.
-        let repo_packages =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../service-manager/packages");
-        let gh_pkg = repo_packages.join("github-fileserver");
-        install_q(&service, None, false, &gh_pkg).await.unwrap();
-        enable_q(
-            &service,
-            "github-fileserver",
-            Some(FileserverAccessArg::ReadWrite),
-            true,
-        )
-        .await
-        .unwrap();
-        for catalog_only in [false, true] {
-            let reinstall = install_q(&service, None, catalog_only, &gh_pkg)
-                .await
-                .unwrap();
-            assert!(
-                reinstall.contains("preserved (active(rw,net))"),
-                "{reinstall}"
-            );
-            let preserved = service.root_binding("github-fileserver").unwrap().unwrap();
-            assert_eq!(preserved.mode, RootBindingMode::Active);
-            let fs = preserved.fileserver.unwrap();
-            assert_eq!(fs.access, FileserverMountAccess::ReadWrite);
-            assert!(fs.allow_network);
-        }
-
-        // Non-network tool `--allow-network` fails cleanly.
-        assert!(enable_q(&service, "cat-pack", None, true).await.is_err());
-    }
-}
+#[path = "q/tests.rs"]
+mod tests;

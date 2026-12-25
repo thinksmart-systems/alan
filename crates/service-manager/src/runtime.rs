@@ -17,6 +17,7 @@ pub(crate) mod boot_setup;
 mod config;
 pub(crate) mod embed_mounts;
 mod packages;
+pub(crate) mod packages_fileserver;
 pub(crate) mod service_activation;
 pub(crate) mod sessions;
 mod supervisor;
