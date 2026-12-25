@@ -259,7 +259,11 @@ impl AlanIosController {
     /// Record a pairing or camera failure cleanly and restore truthful `transport_state`.
     pub fn finish_pairing_failure(&mut self, err: &anyhow::Error) {
         let friendly = humanize_pairing_error(err);
-        if self.paired_host.is_none() {
+        if let Some(attached) = &self.attachment {
+            self.session.transport_state = TransportState::Connected {
+                transport_path: attached.transport_path.clone(),
+            };
+        } else if self.paired_host.is_none() {
             self.session.transport_state = TransportState::Disconnected;
         } else if matches!(self.session.transport_state, TransportState::Connecting) {
             self.session.transport_state = TransportState::Offline {
@@ -375,10 +379,11 @@ impl AlanIosController {
                 Ok(&self.snapshot)
             }
             Err(err) => {
+                let friendly = humanize_pairing_error(&err);
                 self.session.transport_state = TransportState::Offline {
-                    reason: err.to_string(),
+                    reason: friendly.clone(),
                 };
-                self.last_status = Some(format!("Host offline: {err}"));
+                self.last_status = Some(friendly);
                 Err(err)
             }
         }
@@ -871,7 +876,9 @@ impl AlanIosController {
                 Err(err) => Err(anyhow!(err)),
             },
             UiAction::DisconnectHost => {
-                self.attachment = None;
+                if let Some(old) = self.attachment.take() {
+                    old.suspend();
+                }
                 self.paired_host = None;
                 self.session = LeaseSessionState::default();
                 self.snapshot = MobileSnapshot::default();

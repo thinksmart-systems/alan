@@ -150,12 +150,20 @@ module ios_pairing_lifecycle {
   }
 
   // Iroh `alan/pair/1` fails (e.g. token already used/expired or unreachable host).
+  // If a prior live connection existed (`workstreamsLoaded`), preserve `Connected` instead
+  // of falsely marking the active host Offline.
   action pairFailure: bool = all {
     phase == "Pairing",
     phase' = "Idle",
-    transportState' = if (pairedHostPresent) "Offline" else "Disconnected",
+    transportState' = if (workstreamsLoaded) {
+      "Connected"
+    } else if (pairedHostPresent) {
+      "Offline"
+    } else {
+      "Disconnected"
+    },
     pairedHostPresent' = pairedHostPresent,
-    workstreamsLoaded' = false,
+    workstreamsLoaded' = workstreamsLoaded,
     settingsOpen' = settingsOpen,
     scanButtonDisabled' = false,
     statusBanner' = "Pairing QR code expired or already used.",

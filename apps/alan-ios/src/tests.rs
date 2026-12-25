@@ -1154,4 +1154,24 @@ async fn bridge_attach_failure_preserves_host_and_reconnect_recovers_cleanly() {
     }
     assert!(saw_reconnecting, "Reconnect must emit immediate Connecting");
     assert!(recovered, "Reconnect must reach Connected without deleting");
+
+    // Failed re-pair attempt while already Connected must keep the existing live connection intact.
+    let bad_token = format!("alan-pair-v1:{host_node_id}:not-a-valid-secret");
+    dispatch(UiAction::PairWithToken(bad_token));
+    let mut kept_connected = false;
+    let deadline3 = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline3 {
+        if let Ok(Some(s)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), state_rx.recv()).await
+            && matches!(s.transport_state, TransportState::Connected { .. })
+            && s.status_banner.is_some()
+        {
+            kept_connected = true;
+            break;
+        }
+    }
+    assert!(
+        kept_connected,
+        "failed re-pair while already Connected must restore Connected transport_state and keep live session"
+    );
 }
