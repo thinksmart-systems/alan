@@ -18,9 +18,9 @@ impl Desktop {
         if self.look().klein {
             hex(0x002fa7)
         } else if is_dark() {
-            hex(0x181a1f)
+            hex(0x111317)
         } else {
-            hex(0xf4f5f8)
+            hex(0xf3f4f7)
         }
     }
     pub(crate) fn on_frame(self) -> Hsla {

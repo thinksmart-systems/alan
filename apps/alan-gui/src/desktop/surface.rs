@@ -14,14 +14,14 @@ use nsh_ui_sdk::AgentViewExt;
 
 pub(super) fn tag_color(active: bool) -> Hsla {
     match (is_dark(), active) {
-        (false, true) => hex(0xf8f9fc),
+        (false, true) => hex(0xf7f8fb),
         (false, false) => hex(0xffffff),
-        (true, true) => hex(0x2c3039),
-        (true, false) => hex(0x25272d),
+        (true, true) => hex(0x1c2028),
+        (true, false) => hex(0x16191e),
     }
 }
 fn desk() -> Hsla {
-    hex(if is_dark() { 0x14161b } else { 0xe5e8ee })
+    hex(if is_dark() { 0x0c0e11 } else { 0xe6e9ef })
 }
 pub(crate) fn hint(label: impl IntoReactive<SharedString>) -> View {
     view()
@@ -32,36 +32,17 @@ pub(crate) fn hint(label: impl IntoReactive<SharedString>) -> View {
         .shadow(floating())
         .child(styled(label, ts::SMALL, 17., ink::card))
 }
-fn inset_shadow(x: f32, y: f32, blur: f32, spread: f32, color: u32) -> BoxShadow {
-    let mut s = layer(x, y, blur, spread, color);
-    s.inset = true;
-    s
-}
-fn surface_inset_layer(shadows: impl Fn() -> Vec<BoxShadow> + 'static) -> View {
-    view()
-        .absolute()
-        .inset_0()
-        .pointer_events(PointerEvents::None)
-        .child(dynamic(move || {
-            view()
-                .w_full()
-                .h_full()
-                .rounded(px(14.))
-                .shadow(shadows())
-                .pointer_events(PointerEvents::None)
-        }))
-}
 fn scroll_edge_overlay(active: Memo<bool>, d: super::Desktop, offset_x: f32) -> impl IntoElement {
     when(
         move || active.get(),
         move || {
-            surface_inset_layer(move || {
+            crate::tactile::overlay(14., move || {
                 let c = match (d.look().klein, is_dark()) {
                     (true, _) => 0x00134a38,
                     (false, true) => 0x00000088,
                     (false, false) => 0x0b162133,
                 };
-                vec![inset_shadow(offset_x, 0., 12., -10., c)]
+                vec![crate::tactile::inset_layer(offset_x, 0., 12., -10., c)]
             })
         },
     )
@@ -697,7 +678,7 @@ pub(crate) fn render(store: Store) -> View {
         ))
         .child(scroll_edge_overlay(scrolled_left, d, 12.))
         .child(scroll_edge_overlay(scrolled_right, d, -12.))
-        .child(surface_inset_layer(move || {
+        .child(crate::tactile::overlay(14., move || {
             let (top_c, ring_c) = if d.look().klein {
                 (0x00134a30, 0x00134a1a)
             } else if is_dark() {
@@ -706,8 +687,8 @@ pub(crate) fn render(store: Store) -> View {
                 (0x0b162124, 0x0b162114)
             };
             vec![
-                inset_shadow(0., 1., 3., 0., top_c),
-                inset_shadow(0., 0., 0., 1., ring_c),
+                crate::tactile::inset_layer(0., 1., 3., 0., top_c),
+                crate::tactile::inset_layer(0., 0., 0., 1., ring_c),
             ]
         }));
     let drag = signal(None::<(f32, f32)>);
@@ -718,8 +699,18 @@ pub(crate) fn render(store: Store) -> View {
         .h(px(30.))
         .rounded(px(7.))
         .flex_1()
-        .bg(move || d.frame_hover())
+        .bg(move || {
+            if d.look().klein {
+                d.frame_hover()
+            } else {
+                ink::well()
+            }
+        })
         .overflow_hidden()
+        .child(when(
+            move || !d.look().klein,
+            || crate::tactile::overlay(7., crate::tactile::well),
+        ))
         .on_layout(move |bounds: &Bounds<Points>| {
             let w = bounds.size.width.0;
             if w > 0. && (map.get_untracked() - w).abs() > 0.5 {
