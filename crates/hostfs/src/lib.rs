@@ -312,6 +312,11 @@ impl HostDirFs {
         self.policy.check_read(&rel)?;
         if mode.is_write() {
             self.policy.check_write(&rel)?;
+            debug_assert_ne!(
+                self.policy.classify_path(&rel),
+                PathClass::Layer2Secret,
+                "Layer 2 secret path must never pass write open authorization"
+            );
         }
         let mut write_seed = None;
         let mut write_identity = None;
@@ -436,6 +441,11 @@ impl HostDirFs {
             fid_state.write_failed = true;
             return Err(err);
         }
+        debug_assert_ne!(
+            self.policy.classify_path(&fid_state.rel),
+            PathClass::Layer2Secret,
+            "Layer 2 secret path must never pass write_for_caller"
+        );
         match self.entry_kind_for_rel(&fid_state.rel) {
             Ok(HostEntryKind::File) => {}
             Ok(HostEntryKind::Dir) => {
@@ -541,6 +551,11 @@ impl HostDirFs {
         let parent_rel = Self::rel_for_fid(fids, caller_id, fid)?;
         validate_name(name)?;
         self.policy.check_create(&parent_rel, name)?;
+        debug_assert_ne!(
+            self.policy.classify_child(&parent_rel, name),
+            PathClass::Layer2Secret,
+            "Layer 2 secret path must never pass create_for_caller"
+        );
         let parent = self.parent_handle(&parent_rel, name)?;
         match kind {
             FileKind::Dir => mkdir_child(parent.file.as_raw_fd(), name)?,
@@ -601,6 +616,11 @@ impl HostDirFs {
         let fid_state = fids.remove(&(caller_id, fid)).ok_or(ErrorCode::NotFound)?;
         if fid_state.wrote && !fid_state.write_failed {
             self.policy.check_write(&fid_state.rel)?;
+            debug_assert_ne!(
+                self.policy.classify_path(&fid_state.rel),
+                PathClass::Layer2Secret,
+                "Layer 2 secret path must never commit buffered write on clunk"
+            );
             let identity = fid_state.write_identity.ok_or(ErrorCode::BadRequest)?;
             atomic_replace_file(
                 &self.root_dir,

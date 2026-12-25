@@ -8,6 +8,10 @@ use base64::Engine;
 use chrono::Utc;
 use serde_json::Value;
 
+use crate::metrics::runtime_health::{
+    desktopfs_platform_calls_total, track_desktopfs_platform_call as track_platform_call,
+};
+
 use super::DesktopFs;
 use super::nsh_bridge::{
     NshActEvaluation, NshBridgeEndpoint, build_nsh_act_params, evaluate_nsh_act_result,
@@ -32,6 +36,36 @@ enum ActionPrepErr {
 }
 
 impl DesktopFs {
+    /// Total platform backend calls executed across [`DesktopFs`].
+    pub fn platform_calls_total() -> u64 {
+        desktopfs_platform_calls_total()
+    }
+
+    async fn record_err(&self, msg: impl Into<String>) {
+        self.state.lock().await.record_error(msg.into());
+    }
+
+    async fn record_denied(
+        &self,
+        req_id: String,
+        app_id: &str,
+        driver: DesktopAppDriver,
+        reason: String,
+    ) {
+        self.record_terminal_receipt(
+            req_id,
+            app_id,
+            driver,
+            DesktopActionOutcome::Denied,
+            None,
+            reason,
+        )
+        .await;
+    }
+
+    async fn list_windows_tracked(&self) -> Result<Vec<DesktopWindowInfo>, DesktopBackendError> {
+        track_platform_call("list_windows", self.platform.list_windows()).await
+    }
     async fn discover_nsh_bridges(&self) -> BTreeMap<String, NshBridgeEndpoint> {
         let nsh_endpoints = self.nsh_bridge.discover_all().await;
         let mut bridge_by_key: BTreeMap<String, NshBridgeEndpoint> = BTreeMap::new();
@@ -57,13 +91,11 @@ impl DesktopFs {
         preloaded_windows: Option<&[DesktopWindowInfo]>,
     ) -> Result<(Vec<DesktopAppRecord>, BTreeMap<String, NshBridgeEndpoint>), ErrorCode> {
         let mut bridge_by_key = self.discover_nsh_bridges().await;
-        let platform_apps = match self.platform.list_apps().await {
+        let platform_apps = match track_platform_call("list_apps", self.platform.list_apps()).await
+        {
             Ok(apps) => apps,
             Err(err) => {
-                self.state
-                    .lock()
-                    .await
-                    .record_error(format!("list_apps failed: {err}"));
+                self.record_err(format!("list_apps failed: {err}")).await;
                 if bridge_by_key.is_empty() {
                     return Err(err.code);
                 }
@@ -74,7 +106,7 @@ impl DesktopFs {
         let windows = match preloaded_windows {
             Some(ws) => ws,
             None => {
-                fetched_windows = self.platform.list_windows().await.unwrap_or_default();
+                fetched_windows = self.list_windows_tracked().await.unwrap_or_default();
                 &fetched_windows
             }
         };
@@ -172,9 +204,10 @@ impl DesktopFs {
             .allows(raw_id, found.as_ref().and_then(|a| a.bundle_id.as_deref()));
 
         if !allowlisted_direct {
-            self.state.lock().await.record_error(format!(
+            self.record_err(format!(
                 "app `{raw_id}` denied fail-closed: not in explicit per-app allowlist"
-            ));
+            ))
+            .await;
             return Err(ErrorCode::NoAccess);
         }
         let app = found.ok_or(ErrorCode::NotFound)?;
@@ -192,7 +225,7 @@ impl DesktopFs {
     pub(super) async fn resolve_allowlisted_windows(
         &self,
     ) -> Result<Vec<DesktopWindowInfo>, ErrorCode> {
-        let windows = self.platform.list_windows().await.map_err(|err| err.code)?;
+        let windows = self.list_windows_tracked().await.map_err(|err| err.code)?;
         Ok(self.filter_allowlisted_windows(windows).await)
     }
 
@@ -230,26 +263,23 @@ impl DesktopFs {
 
     pub(super) async fn read_screen_payload(&self) -> Result<Vec<u8>, ErrorCode> {
         if self.takeover.is_active() {
-            self.state
-                .lock()
-                .await
-                .record_error("screen capture blocked while Takeover is active");
+            self.record_err("screen capture blocked while Takeover is active")
+                .await;
             return Err(ErrorCode::NoAccess);
         }
         if self.refresh_secure_input().await? {
-            self.state
-                .lock()
-                .await
-                .record_error("screen capture suspended: OS secure input is active");
+            self.record_err("screen capture suspended: OS secure input is active")
+                .await;
             return Err(ErrorCode::NoAccess);
         }
         // Fail closed when window enumeration fails; never capture an uninspected desktop.
-        let all_windows = match self.platform.list_windows().await {
+        let all_windows = match self.list_windows_tracked().await {
             Ok(windows) => windows,
             Err(err) => {
-                self.state.lock().await.record_error(format!(
+                self.record_err(format!(
                     "screen capture failed closed: unable to inspect visible windows ({err})"
-                ));
+                ))
+                .await;
                 return Err(ErrorCode::NoAccess);
             }
         };
@@ -260,17 +290,19 @@ impl DesktopFs {
                 classify_sensitive_app(&win.app_id, win.bundle_id.as_deref(), &win.app_name)
                 && sensitive.kind.gates_snapshot()
             {
-                self.state.lock().await.record_error(format!(
+                self.record_err(format!(
                     "screen capture blocked while sensitive credential app `{}` is visible",
                     win.app_id
-                ));
+                ))
+                .await;
                 return Err(ErrorCode::NoAccess);
             }
             if let Some(sensitive) = classify_sensitive_window(&win.title) {
-                self.state.lock().await.record_error(format!(
+                self.record_err(format!(
                     "screen capture blocked while sensitive dialog is visible: {}",
                     sensitive.reason
-                ));
+                ))
+                .await;
                 return Err(ErrorCode::NoAccess);
             }
         }
@@ -286,29 +318,28 @@ impl DesktopFs {
                 .find(|w| w.focused && w.window_id != 0)
                 .or_else(|| allowlisted_windows.iter().find(|w| w.window_id != 0))
             else {
-                self.state.lock().await.record_error(
-                    "screen capture denied: no visible allowlisted window to capture (whole-screen capture is disabled)",
-                );
+                self.record_err("screen capture denied: no visible allowlisted window to capture (whole-screen capture is disabled)").await;
                 return Err(ErrorCode::NoAccess);
             };
             (Some(target.window_id), "window".to_string())
         };
 
-        let capture = match self.platform.capture_screen(capture_window_id).await {
+        let capture = match track_platform_call(
+            "capture_screen",
+            self.platform.capture_screen(capture_window_id),
+        )
+        .await
+        {
             Ok(cap) => cap,
             Err(err) => {
-                self.state
-                    .lock()
-                    .await
-                    .record_error(format!("screen capture failed: {err}"));
+                self.record_err(format!("screen capture failed: {err}"))
+                    .await;
                 return Err(err.code);
             }
         };
         if capture.bytes.len() > MAX_SCREEN_CAPTURE_BYTES {
-            self.state
-                .lock()
-                .await
-                .record_error("screen capture exceeded maximum allowed payload size");
+            self.record_err("screen capture exceeded maximum allowed payload size")
+                .await;
             return Err(ErrorCode::Io);
         }
         let overlay_visible = self.state.lock().await.overlay.visible;
@@ -329,25 +360,22 @@ impl DesktopFs {
 
     pub(super) async fn read_app_snapshot(&self, app_id: &str) -> Result<Vec<u8>, ErrorCode> {
         if self.takeover.is_active() {
-            self.state
-                .lock()
-                .await
-                .record_error("snapshot rejected: Takeover halt is active");
+            self.record_err("snapshot rejected: Takeover halt is active")
+                .await;
             return Err(ErrorCode::NoAccess);
         }
         if self.refresh_secure_input().await? {
-            self.state
-                .lock()
-                .await
-                .record_error("snapshot suspended: OS secure input is active");
+            self.record_err("snapshot suspended: OS secure input is active")
+                .await;
             return Err(ErrorCode::NoAccess);
         }
-        let all_windows = match self.platform.list_windows().await {
+        let all_windows = match self.list_windows_tracked().await {
             Ok(windows) => windows,
             Err(err) => {
-                self.state.lock().await.record_error(format!(
+                self.record_err(format!(
                     "window sensitivity check failed closed: unable to list windows ({err})"
-                ));
+                ))
+                .await;
                 return Err(ErrorCode::NoAccess);
             }
         };
@@ -366,24 +394,22 @@ impl DesktopFs {
                 DesktopYieldKind::SensitiveSurface,
             );
             if !approved {
-                let yield_req = self
-                    .state
-                    .lock()
-                    .await
-                    .register_pending_yield(PendingYieldDraft {
-                        kind: DesktopYieldKind::SensitiveSurface,
-                        app_id: app.id.clone(),
-                        bundle_id: app.bundle_id.clone(),
-                        reason: sensitive.reason.clone(),
-                        action_summary: format!("snapshot({})", app.id),
-                        action_fingerprint: fp,
-                        confirm_tokens: BTreeMap::new(),
-                        satisfied_prior_kinds: Vec::new(),
-                    });
-                self.state.lock().await.record_error(format!(
+                let mut state = self.state.lock().await;
+                let yield_req = state.register_pending_yield(PendingYieldDraft {
+                    kind: DesktopYieldKind::SensitiveSurface,
+                    app_id: app.id.clone(),
+                    bundle_id: app.bundle_id.clone(),
+                    reason: sensitive.reason.clone(),
+                    action_summary: format!("snapshot({})", app.id),
+                    action_fingerprint: fp,
+                    confirm_tokens: BTreeMap::new(),
+                    satisfied_prior_kinds: Vec::new(),
+                });
+                state.record_error(format!(
                     "{} (yield: {})",
                     sensitive.reason, yield_req.yield_id
                 ));
+                drop(state);
                 self.publish_pending_yields().await;
                 return Err(ErrorCode::NoAccess);
             }
@@ -401,10 +427,8 @@ impl DesktopFs {
             let raw = match self.nsh_bridge.snapshot(&endpoint).await {
                 Ok(raw) => raw,
                 Err(err) => {
-                    self.state
-                        .lock()
-                        .await
-                        .record_error(format!("nsh-agent/0.3 snapshot failed: {err}"));
+                    self.record_err(format!("nsh-agent/0.3 snapshot failed: {err}"))
+                        .await;
                     return Err(err.code);
                 }
             };
@@ -423,13 +447,16 @@ impl DesktopFs {
             return encode_pretty_json(&snapshot);
         }
 
-        let mut snapshot = match self.platform.accessibility_snapshot(&app).await {
+        let mut snapshot = match track_platform_call(
+            "accessibility_snapshot",
+            self.platform.accessibility_snapshot(&app),
+        )
+        .await
+        {
             Ok(snap) => snap,
             Err(err) => {
-                self.state
-                    .lock()
-                    .await
-                    .record_error(format!("accessibility snapshot failed: {err}"));
+                self.record_err(format!("accessibility snapshot failed: {err}"))
+                    .await;
                 return Err(err.code);
             }
         };
@@ -571,12 +598,13 @@ impl DesktopFs {
         // async probes so any concurrent `disallow_app` / `ctl disallow` / Takeover cannot
         // be missed across awaits.
         let initial_signal = self.takeover.begin_signal();
-        let all_windows = match self.platform.list_windows().await {
+        let all_windows = match self.list_windows_tracked().await {
             Ok(windows) => windows,
             Err(err) => {
-                self.state.lock().await.record_error(format!(
+                self.record_err(format!(
                     "actuation failed closed: unable to inspect visible windows ({err})"
-                ));
+                ))
+                .await;
                 return Err(ErrorCode::NoAccess);
             }
         };
@@ -636,12 +664,10 @@ impl DesktopFs {
             .iter()
             .find(|w| w.visible && is_elevated_system_auth_window(w))
         {
-            self.record_terminal_receipt(
+            self.record_denied(
                 req_id,
                 &app.id,
                 driver,
-                DesktopActionOutcome::Denied,
-                None,
                 format!(
                     "actuation blocked while elevated OS auth prompt `{}` is visible",
                     auth_win.app_id
@@ -661,30 +687,14 @@ impl DesktopFs {
                     .validate_coordinate_point(&all_windows, &app, request.window_id, point)
                     .await
                 {
-                    self.record_terminal_receipt(
-                        req_id,
-                        &app.id,
-                        driver,
-                        DesktopActionOutcome::Denied,
-                        None,
-                        reason,
-                    )
-                    .await;
+                    self.record_denied(req_id, &app.id, driver, reason).await;
                     return Err(code);
                 }
             } else if let Some(wanted_wid) = request.window_id
                 && let Err((code, reason)) =
                     validate_target_window_id(&all_windows, &app, wanted_wid)
             {
-                self.record_terminal_receipt(
-                    req_id,
-                    &app.id,
-                    driver,
-                    DesktopActionOutcome::Denied,
-                    None,
-                    reason,
-                )
-                .await;
+                self.record_denied(req_id, &app.id, driver, reason).await;
                 return Err(code);
             }
         }
@@ -812,7 +822,6 @@ impl DesktopFs {
 
         enum DispatchOutcome {
             Completed(Value),
-            CancelledPreDispatch,
             CancelledAfterNshDispatch,
             CancelledLocal,
             Failed(DesktopBackendError),
@@ -827,7 +836,7 @@ impl DesktopFs {
                 }
             };
             if self.takeover.is_active() || cancel_signal.is_cancelled() {
-                DispatchOutcome::CancelledPreDispatch
+                DispatchOutcome::CancelledLocal
             } else {
                 let mut race_cancel = cancel_signal.clone();
                 tokio::select! {
@@ -840,16 +849,18 @@ impl DesktopFs {
                 }
             }
         } else if self.takeover.is_active() || cancel_signal.is_cancelled() {
-            DispatchOutcome::CancelledPreDispatch
+            DispatchOutcome::CancelledLocal
         } else {
             let platform_cancel = cancel_signal.clone();
             tokio::select! {
                 biased;
                 () = cancel_signal.cancelled() => DispatchOutcome::CancelledLocal,
-                res = self.platform.accessibility_act(&app, &request, platform_cancel) => match res {
+                res = track_platform_call(
+                    "accessibility_act",
+                    self.platform.accessibility_act(&app, &request, platform_cancel),
+                ) => match res {
                     Ok(value) => DispatchOutcome::Completed(value),
-                    Err(err) if self.takeover.is_active() || cancel_signal.is_cancelled() => {
-                        let _ = err;
+                    Err(_) if self.takeover.is_active() || cancel_signal.is_cancelled() => {
                         DispatchOutcome::CancelledLocal
                     }
                     Err(err) => DispatchOutcome::Failed(err),
@@ -860,38 +871,32 @@ impl DesktopFs {
         overlay_guard.finish().await;
 
         match dispatch {
-            DispatchOutcome::CancelledPreDispatch | DispatchOutcome::CancelledLocal => {
+            DispatchOutcome::CancelledLocal | DispatchOutcome::CancelledAfterNshDispatch => {
+                // For `CancelledAfterNshDispatch`, dropping client IPC does not prove the remote
+                // `nsh-agent/0.3` app aborted a queued action; preserve `UnknownOutcome`.
                 self.takeover.record_cancelled_action();
-                let _ = self.platform.cancel_pending_actuation().await;
-                self.record_terminal_receipt(
-                    req_id,
-                    &app.id,
-                    driver,
-                    DesktopActionOutcome::CancelledByTakeover,
-                    None,
-                    "actuation halted immediately by Takeover".to_string(),
+                let _ = track_platform_call(
+                    "cancel_pending_actuation",
+                    self.platform.cancel_pending_actuation(),
                 )
                 .await;
-                Err(ErrorCode::NoAccess)
-            }
-            DispatchOutcome::CancelledAfterNshDispatch => {
-                // Dropping the client IPC socket does NOT prove the remote `nsh-agent/0.3`
-                // app aborted an already-queued request; preserve `UnknownOutcome` and direct
-                // the caller to inspect `apps/<id>/snapshot` before retrying.
-                self.takeover.record_cancelled_action();
-                let _ = self.platform.cancel_pending_actuation().await;
-                self.record_terminal_receipt(
-                    req_id,
-                    &app.id,
-                    driver,
-                    DesktopActionOutcome::UnknownOutcome,
-                    None,
-                    format!(
-                        "cancelled after nsh-agent/0.3 IPC dispatch: the remote app may still execute the queued action; inspect apps/{}/snapshot before retrying",
-                        app.id
-                    ),
-                )
-                .await;
+                let after_nsh = matches!(dispatch, DispatchOutcome::CancelledAfterNshDispatch);
+                let (outcome, message) = if after_nsh {
+                    (
+                        DesktopActionOutcome::UnknownOutcome,
+                        format!(
+                            "cancelled after nsh-agent/0.3 IPC dispatch: the remote app may still execute the queued action; inspect apps/{}/snapshot before retrying",
+                            app.id
+                        ),
+                    )
+                } else {
+                    (
+                        DesktopActionOutcome::CancelledByTakeover,
+                        "actuation halted immediately by Takeover".to_string(),
+                    )
+                };
+                self.record_terminal_receipt(req_id, &app.id, driver, outcome, None, message)
+                    .await;
                 Err(ErrorCode::NoAccess)
             }
             DispatchOutcome::Completed(value) => {
@@ -930,16 +935,17 @@ impl DesktopFs {
                             completed_steps,
                             reason,
                         } => {
+                            let msg = format!(
+                                "partial batch execution (completed step indices {completed_steps:?}; {reason}): refusing whole-batch retry to avoid replaying completed effects; inspect apps/{}/snapshot and submit only remaining unexecuted steps",
+                                app.id
+                            );
                             self.record_terminal_receipt(
                                 req_id,
                                 &app.id,
                                 driver,
                                 DesktopActionOutcome::UnknownOutcome,
                                 Some(value),
-                                format!(
-                                    "partial batch execution (completed step indices {completed_steps:?}; {reason}): refusing whole-batch retry to avoid replaying completed effects; inspect apps/{}/snapshot and submit only remaining unexecuted steps",
-                                    app.id
-                                ),
+                                msg,
                             )
                             .await;
                             return Err(ErrorCode::NoAccess);

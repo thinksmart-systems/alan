@@ -5,6 +5,12 @@ use super::Sandbox;
 use anyhow::{Result, anyhow};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+const SANDBOX_PROFILE_BUILD_WARN_MS: u64 = 200;
+static SANDBOX_PROFILE_BUILD_SLOW_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SANDBOX_PROFILE_BUILD_LAST_MS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum ConfinedNetworkMode {
@@ -15,6 +21,16 @@ pub(super) enum ConfinedNetworkMode {
 }
 
 impl Sandbox {
+    /// Total confined sandbox profile builds that exceeded the 200 ms latency threshold.
+    pub fn sandbox_profile_build_slow_total() -> u64 {
+        SANDBOX_PROFILE_BUILD_SLOW_TOTAL.load(Ordering::Relaxed)
+    }
+
+    /// Elapsed duration in milliseconds of the most recent confined sandbox profile build.
+    pub fn sandbox_profile_build_last_ms() -> u64 {
+        SANDBOX_PROFILE_BUILD_LAST_MS.load(Ordering::Relaxed)
+    }
+
     /// Build a confined command for launching a direct non-shell executable
     /// (such as a Quartermaster `tool` package binary or `mcp` stdio server).
     pub fn build_confined_program_command(
@@ -122,6 +138,7 @@ impl Sandbox {
             ));
         }
 
+        let profile_started = Instant::now();
         let mut command = match backend {
             SandboxBackendKind::Seatbelt => {
                 let mut profile = match network_mode {
@@ -236,6 +253,20 @@ impl Sandbox {
                 command
             }
         };
+        let sandbox_profile_build_ms =
+            u64::try_from(profile_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        SANDBOX_PROFILE_BUILD_LAST_MS.store(sandbox_profile_build_ms, Ordering::Relaxed);
+        if sandbox_profile_build_ms > SANDBOX_PROFILE_BUILD_WARN_MS {
+            let slow_total = SANDBOX_PROFILE_BUILD_SLOW_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::warn!(
+                target: "alan::sandbox::profile",
+                sandbox_profile_build_ms,
+                threshold_ms = SANDBOX_PROFILE_BUILD_WARN_MS,
+                backend = ?backend,
+                sandbox_profile_build_slow_total = slow_total,
+                "sandbox profile build exceeded latency budget"
+            );
+        }
         command.current_dir(cwd);
         self.maybe_apply_gh_config_dir_override(&mut command, cwd, backend);
         self.maybe_sanitize_cargo_target_dir(&mut command, cwd, backend);
