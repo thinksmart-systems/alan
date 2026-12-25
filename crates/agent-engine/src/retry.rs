@@ -137,7 +137,9 @@ pub(crate) fn rate_limit_backoff(error: &anyhow::Error) -> Option<(Duration, Str
 
     for source in error.chain() {
         let lowered = source.to_string().to_ascii_lowercase();
-        if lowered.contains("429")
+        if lowered.contains("status 429")
+            || lowered.contains("http 429")
+            || lowered.contains("429 too many")
             || lowered.contains("too many requests")
             || lowered.contains("rate limit")
             || lowered.contains("rate_limit")

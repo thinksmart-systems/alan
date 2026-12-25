@@ -264,7 +264,7 @@ impl Default for RuntimeConfig {
             tool_repeat_limit: 0,
             llm_request_timeout_secs: crate::config::DEFAULT_LLM_REQUEST_TIMEOUT_SECS as u64,
             temperature: 0.3,
-            max_tokens: 65_536,
+            max_tokens: crate::config::DEFAULT_MAX_TOKENS,
             prompt_snapshot_enabled: false,
             prompt_snapshot_max_chars: 8000,
             compaction_trigger_messages: 60,
@@ -306,7 +306,7 @@ impl From<&crate::config::Config> for RuntimeConfig {
             tool_repeat_limit: config.tool_repeat_limit,
             llm_request_timeout_secs: config.llm_request_timeout_secs as u64,
             temperature: 0.3,
-            max_tokens: 65_536,
+            max_tokens: config.effective_max_tokens(),
             prompt_snapshot_enabled: config.prompt_snapshot_enabled,
             prompt_snapshot_max_chars: config.prompt_snapshot_max_chars,
             compaction_trigger_messages: 60,
@@ -420,6 +420,43 @@ mod tests {
         assert_eq!(
             runtime_config.durability_required,
             core_config.durability.required
+        );
+        assert_eq!(runtime_config.max_tokens, crate::config::DEFAULT_MAX_TOKENS);
+    }
+
+    #[test]
+    fn runtime_config_wires_optional_max_tokens_override_from_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let valid_path = dir.path().join("agent.toml");
+        std::fs::write(&valid_path, "max_tokens = 8192\n").expect("write valid config");
+        let loaded = crate::config::Config::from_file(&valid_path).expect("parse valid config");
+        assert_eq!(loaded.max_tokens, Some(8_192));
+        assert_eq!(loaded.effective_max_tokens(), 8_192);
+        let runtime_config = RuntimeConfig::from(&loaded);
+        assert_eq!(runtime_config.max_tokens, 8_192);
+
+        let invalid_path = dir.path().join("invalid.toml");
+        for bad in ["max_tokens = 0\n", "max_tokens = -256\n"] {
+            std::fs::write(&invalid_path, bad).expect("write invalid config");
+            let err = crate::config::Config::from_file(&invalid_path).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid max_tokens"),
+                "unexpected error for `{bad}`: {err}"
+            );
+        }
+
+        let mut direct = crate::config::Config {
+            max_tokens: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            direct.effective_max_tokens(),
+            crate::config::DEFAULT_MAX_TOKENS
+        );
+        direct.max_tokens = Some(-10);
+        assert_eq!(
+            direct.effective_max_tokens(),
+            crate::config::DEFAULT_MAX_TOKENS
         );
     }
 }

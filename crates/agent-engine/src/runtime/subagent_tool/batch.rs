@@ -32,7 +32,8 @@ use super::commit::{
 };
 use super::workstream::{
     LaunchGuard, PreparedWriteIsolation, TrackedWorkstream, apply_isolated_workspace_to_spawn_spec,
-    finalize_tracked_workstream, prepare_workstream_launch,
+    discard_isolated_workspace, finalize_tracked_workstream, prepare_workstream_launch,
+    revalidate_live_host_mounts,
 };
 use super::{
     ActionProgressTracker, SubagentSpawnFn, SubagentSpawnRequest, resolve_subagent_spawn_spec,
@@ -195,56 +196,69 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
                     delegated_result: None,
                 })
             } else {
-                // Run admission checks (pointer resolution against authorized source mounts +
-                // background capacity/backoff limits) BEFORE `prepare_workstream_launch` so a
-                // rejected launch never leaves a persisted workstream stuck in `Running` or
-                // validates `goal_ref` against a rewritten CoW workspace grant.
+                // Run admission checks (live host-mount grant revalidation, pointer resolution
+                // against authorized source mounts, background capacity/backoff limits, and async
+                // budget authorization) BEFORE `prepare_workstream_launch` so a rejected launch
+                // never leaks goal metadata, leaves a persisted workstream stuck in `Running`, or
+                // allocates a CoW/worktree workspace only to drop it.
                 if runtime.machine.is_context_tainted() {
                     spec.runtime_overrides.inherited_taint_provenance =
                         Some(runtime.machine.context_taint().provenance_summary());
                 }
-                let pointers_result = super::evidence_refs::apply_spawn_pointers(
-                    runtime,
-                    &request.evidence_refs,
-                    request.goal_ref.as_ref(),
-                    &request.host_mounts,
-                    &mut spec,
-                )
-                .await;
-                let capacity_result = if request.background {
-                    let has_rw_mount = request
-                        .host_mounts
-                        .iter()
-                        .any(|m| m.access == alan_agent_protocol::SpawnMountAccess::ReadWrite);
-                    let requested_mode = if request.read_only
-                        || request.write_mode == Some(WorkstreamWriteMode::ReadOnly)
-                        || !has_rw_mount
-                    {
-                        Some(WorkstreamWriteMode::ReadOnly)
-                    } else {
-                        Some(
-                            request
-                                .write_mode
-                                .unwrap_or(WorkstreamWriteMode::SharedQueue),
-                        )
-                    };
-                    runtime
-                        .async_workstreams()
-                        .check_launch_capacity(requested_mode)
-                        .map_err(|rej| {
+                let admission = async {
+                    revalidate_live_host_mounts(runtime, &request.host_mounts).await?;
+                    super::evidence_refs::apply_spawn_pointers(
+                        runtime,
+                        &request.evidence_refs,
+                        request.goal_ref.as_ref(),
+                        &request.host_mounts,
+                        &mut spec,
+                    )
+                    .await?;
+                    if request.background {
+                        let has_rw_mount = request
+                            .host_mounts
+                            .iter()
+                            .any(|m| m.access == alan_agent_protocol::SpawnMountAccess::ReadWrite);
+                        let requested_mode = if request.read_only
+                            || request.write_mode == Some(WorkstreamWriteMode::ReadOnly)
+                            || !has_rw_mount
+                        {
+                            Some(WorkstreamWriteMode::ReadOnly)
+                        } else {
+                            Some(
+                                request
+                                    .write_mode
+                                    .unwrap_or(WorkstreamWriteMode::SharedQueue),
+                            )
+                        };
+                        runtime
+                            .async_workstreams()
+                            .check_launch_capacity(requested_mode)
+                            .map_err(|rej| {
+                                Box::new(PrelaunchFailure {
+                                    status: rej.status().to_string(),
+                                    error_kind: rej.status().to_string(),
+                                    message: rej.message(),
+                                    delegated_result: None,
+                                })
+                            })?;
+                        runtime.authorize_async_workstream().await.map_err(|err| {
                             Box::new(PrelaunchFailure {
-                                status: rej.status().to_string(),
-                                error_kind: rej.status().to_string(),
-                                message: rej.message(),
+                                status: "task_budget_exhausted".to_string(),
+                                error_kind: "task_budget_exhausted".to_string(),
+                                message: err.to_string(),
                                 delegated_result: None,
                             })
                         })
-                } else {
-                    Ok(())
-                };
-                match (pointers_result, capacity_result) {
-                    (Err(failure), _) | (_, Err(failure)) => Err(*failure),
-                    (Ok(()), Ok(())) => {
+                    } else {
+                        Ok(None)
+                    }
+                }
+                .await;
+                match admission {
+                    Err(failure) => Err(*failure),
+                    Ok(lease) => {
                         let fork = tool_call.arguments.get("fork_from");
                         let source = fork.and_then(|v| {
                             let id = uuid::Uuid::parse_str(&tool_call.id).ok()?;
@@ -303,43 +317,24 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
                                 {
                                     apply_isolated_workspace_to_spawn_spec(&mut spec, isolated);
                                 }
-                                let lease = if request.background {
-                                    match runtime.authorize_async_workstream().await {
-                                        Ok(lease) => Ok(lease),
-                                        Err(err) => Err(PrelaunchFailure {
-                                            status: "task_budget_exhausted".to_string(),
-                                            error_kind: "task_budget_exhausted".to_string(),
-                                            message: err.to_string(),
-                                            delegated_result: None,
-                                        }),
-                                    }
+                                let child_runtime = runtime.child_launch_runtime_with_lease(
+                                    &spec,
+                                    lease,
+                                    request.stream_name.clone(),
+                                );
+                                let resume = if matches!(guard, LaunchGuard::Normal) {
+                                    crate::agent_machine::pending_resume::resume_target_for(
+                                        &runtime.machine.pending_delegated_resumes,
+                                        &tool_call.id,
+                                    )
                                 } else {
-                                    Ok(None)
-                                };
-                                match lease {
-                                    Ok(lease) => {
-                                        let child_runtime = runtime
-                                            .child_launch_runtime_with_lease(
-                                                &spec,
-                                                lease,
-                                                request.stream_name.clone(),
-                                            );
-                                        let resume = if matches!(guard, LaunchGuard::Normal) {
-                                            crate::agent_machine::pending_resume::resume_target_for(
-                                                &runtime.machine.pending_delegated_resumes,
-                                                &tool_call.id,
-                                            )
-                                        } else {
-                                            None
-                                        }
-                                        .or(prepared_ws.checkpoint_resume);
-                                        tracked_workstream = prepared_ws.tracked;
-                                        prepared_write_isolation =
-                                            Some(Box::new(prepared_ws.write_isolation));
-                                        Ok((child_runtime, spec, resume))
-                                    }
-                                    Err(failure) => Err(failure),
+                                    None
                                 }
+                                .or(prepared_ws.checkpoint_resume);
+                                tracked_workstream = prepared_ws.tracked;
+                                prepared_write_isolation =
+                                    Some(Box::new(prepared_ws.write_isolation));
+                                Ok((child_runtime, spec, resume))
                             }
                             Err(failure) => Err(*failure),
                         }
@@ -684,6 +679,9 @@ where
         }
         Err(SlotExecutionError::SpawnOrJoin(err)) => {
             let tracked = slot.kind.workstream.as_ref();
+            if let Some(write_isolation) = slot.kind.write_isolation.as_deref() {
+                discard_isolated_workspace(write_isolation).await;
+            }
             if task_cancel.is_cancelled()
                 && check_turn_cancelled(
                     &mut *runtime.machine,
@@ -756,11 +754,14 @@ where
             })
         }
         Err(SlotExecutionError::Prelaunch(prelaunch)) => {
-            if let Some(action_id) = slot.action_id.as_deref() {
-                let mut failed = ChildRuntimeResult::cancelled_before_launch();
-                failed.status = super::super::delegated_child_run::ChildRuntimeStatus::Failed;
-                failed.error_message = Some(prelaunch.message.clone());
-                let _ = finalize_action_record(
+            if let Some(write_isolation) = slot.kind.write_isolation.as_deref() {
+                discard_isolated_workspace(write_isolation).await;
+            }
+            let mut failed = ChildRuntimeResult::cancelled_before_launch();
+            failed.status = super::super::delegated_child_run::ChildRuntimeStatus::Failed;
+            failed.error_message = Some(prelaunch.message.clone());
+            let output_reference = if let Some(action_id) = slot.action_id.as_deref() {
+                finalize_action_record(
                     &runtime.agent_files,
                     Some(action_id),
                     &slot.kind,
@@ -768,8 +769,17 @@ where
                     &failed,
                     None,
                 )
-                .await;
-            }
+                .await
+            } else {
+                None
+            };
+            let _ = finalize_tracked_workstream(
+                slot.kind.workstream.as_ref(),
+                runtime.rollouts_dir(),
+                &failed,
+                output_reference.as_ref(),
+            )
+            .await;
             if let Some(delegated_result) = prelaunch.delegated_result {
                 record_slot_completion(
                     runtime,

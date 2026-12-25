@@ -242,11 +242,20 @@ impl Reference {
 }
 
 async fn execute(command: Command) -> Result<Goal> {
+    let goals_dir = SystemStorePaths::detect()?.service("goals")?;
+    execute_in_dir(command, &goals_dir).await
+}
+
+async fn execute_in_dir(command: Command, goals_dir: &Path) -> Result<Goal> {
+    if let Command::Show { id } = command {
+        return Goal::load(&goals_dir.join(format!("{id}.json")), id);
+    }
     let id = match &command {
         Command::Create { .. } => Uuid::new_v4(),
-        Command::Revise { id, .. } | Command::Show { id } | Command::Check { id, .. } => *id,
+        Command::Revise { id, .. } | Command::Check { id, .. } => *id,
+        Command::Show { .. } => unreachable!("handled above"),
     };
-    let path = location(id)?;
+    let path = goals_dir.join(format!("{id}.json"));
     let parent = path.parent().context("missing goal directory")?;
     ensure_real_dir(parent)?;
     // Lock a stable sibling: atomic replacement changes the goal inode.
@@ -279,7 +288,7 @@ async fn execute(command: Command) -> Result<Goal> {
             goal.last_check = None;
             goal
         }
-        Command::Show { .. } => return Goal::load(&path, id),
+        Command::Show { .. } => unreachable!("handled above"),
         Command::Check { revision, .. } => {
             let mut goal = Goal::load(&path, id)?;
             goal.require_current(revision)?;
@@ -290,4 +299,56 @@ async fn execute(command: Command) -> Result<Goal> {
     atomic_write_file(&path, &serde_json::to_vec(&goal)?)?;
     std::fs::File::open(parent)?.sync_all()?;
     Ok(goal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn goal_show_does_not_create_stray_lock_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_id = Uuid::new_v4();
+        assert!(
+            execute_in_dir(Command::Show { id: missing_id }, dir.path())
+                .await
+                .is_err()
+        );
+        assert!(
+            !dir.path().join(format!("{missing_id}.lock")).exists(),
+            "show on missing goal must not leave a stray .lock file"
+        );
+
+        let existing_id = Uuid::new_v4();
+        let goal = Goal {
+            id: existing_id,
+            revision: 1,
+            grant: "proj-grant".to_string(),
+            grant_revision: 1,
+            requirements: Requirements {
+                objective: "Verify artifact integrity".to_string(),
+                artifacts: vec![Artifact {
+                    path: "out.json".to_string(),
+                    checks: Vec::new(),
+                    sha256: Some("a".repeat(64)),
+                }],
+            },
+            last_check: None,
+        };
+        std::fs::write(
+            dir.path().join(format!("{existing_id}.json")),
+            serde_json::to_vec(&goal).expect("serialize goal"),
+        )
+        .expect("write goal");
+
+        let loaded = execute_in_dir(Command::Show { id: existing_id }, dir.path())
+            .await
+            .expect("show existing goal");
+        assert_eq!(loaded.id, existing_id);
+        assert_eq!(loaded.revision, 1);
+        assert!(
+            !dir.path().join(format!("{existing_id}.lock")).exists(),
+            "show on existing goal must not create a .lock file"
+        );
+    }
 }

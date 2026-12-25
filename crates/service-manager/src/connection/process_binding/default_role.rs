@@ -223,9 +223,19 @@ impl ProcessConnection {
         let current = match self.capture_initial().await? {
             Some(current) if &current.identity == identity => return Ok(current),
             _ if identity.provider == "pool" => {
+                ensure!(
+                    self.allow_profile_switch,
+                    "profile switch is outside Process authority"
+                );
+                ensure!(
+                    !identity.profile.is_empty() && !identity.profile.contains('/'),
+                    "invalid pool target"
+                );
+                let role_effort = parse_role_revision_effort(&identity.revision)?;
                 let pool = self
-                    .capture_role_selection(&format!("pools/{}", identity.profile))
-                    .await?;
+                    .capture_default_role(&format!("pools/{}", identity.profile), role_effort)
+                    .await?
+                    .context("admitted generation pool is unavailable")?;
                 ensure!(
                     &pool.identity == identity,
                     "admitted generation pool is unavailable"
@@ -412,8 +422,23 @@ impl ProcessConnection {
     }
 
     pub(super) async fn persist_role_selection(&self, captured: &mut CapturedCallable) {
+        let existing_effort = self
+            .service
+            .role_bindings()
+            .default
+            .and_then(|role| role.reasoning_effort)
+            .or_else(|| {
+                self.role_mounts.as_ref().and_then(|roles| {
+                    roles
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .default_role()
+                        .and_then(|(_, effort)| effort)
+                })
+            });
         let target = if captured.identity.provider == "pool" {
-            let target = store::RoleTarget::pool_target(&captured.identity.profile);
+            let target = store::RoleTarget::pool_target(&captured.identity.profile)
+                .with_reasoning_effort(existing_effort);
             if self.allow_profile_switch {
                 self.service.persist_root_default_role(&target);
             }
@@ -421,7 +446,8 @@ impl ProcessConnection {
         } else {
             let profile = captured.identity.profile.clone();
             let model = captured.identity.model.clone();
-            let target = store::RoleTarget::account_call(&profile, &model);
+            let target = store::RoleTarget::account_call(&profile, &model)
+                .with_reasoning_effort(existing_effort);
             if self.allow_profile_switch {
                 let mut persisted = captured.clone();
                 self.service
@@ -472,8 +498,13 @@ impl ConnectionService {
         let Some(registry) = callables.as_mut() else {
             return;
         };
-        let target = store::RoleTarget::account_call(profile_id, model);
-        let role_changed = self.role_bindings().default.as_ref() != Some(&target);
+        let existing_default = self.role_bindings().default;
+        let existing_effort = existing_default
+            .as_ref()
+            .and_then(|role| role.reasoning_effort);
+        let target = store::RoleTarget::account_call(profile_id, model)
+            .with_reasoning_effort(existing_effort);
+        let role_changed = existing_default.as_ref() != Some(&target);
         let (candidate_profile, default_changed) = {
             let mut committed = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(existing) = committed.connections.profiles.get(profile_id).cloned() else {
@@ -567,9 +598,178 @@ impl ConnectionService {
     }
 }
 
+fn parse_role_revision_effort(revision: &str) -> Result<Option<alan_llm::ReasoningEffort>> {
+    let Some((_, raw_effort)) = revision.split_once(":effort=") else {
+        return Ok(None);
+    };
+    let effort = raw_effort
+        .parse::<alan_llm::ReasoningEffort>()
+        .map_err(|_| anyhow::anyhow!("admitted generation role reasoning effort is invalid"))?;
+    Ok(Some(effort))
+}
+
 fn role_transport(llmfs: alan_llmfs::LlmFs, target: &str) -> alan_ap::InProcessTransport {
     alan_ap::InProcessTransport::new(Arc::new(alan_llmfs::SubtreeFs::new(
         Arc::new(llmfs),
         target,
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::roles::RoleMounts;
+    use crate::connection_profile::{ConnectionCredential, ConnectionProfile, CredentialKind};
+    use crate::{PoolCandidate, PoolFile, RoleTarget};
+    use alan_agent_engine::runtime::model_binding::ConnectionAuthority;
+    use alan_agent_engine::{Config, LlmProvider};
+    use alan_ap::InProcessTransport;
+    use alan_kernel::{Access, LiveNamespace, Namespace};
+    use std::collections::BTreeMap;
+
+    #[derive(Debug, Default)]
+    struct DummyFactory;
+
+    impl LlmClientFactory for DummyFactory {
+        fn create(
+            &self,
+            _base: &Config,
+            _profile: Option<&str>,
+            _connections: &crate::connection_profile::ConnectionsFile,
+        ) -> Result<alan_agent_engine::LlmClient> {
+            Ok(alan_agent_engine::LlmClient::new(
+                alan_llm::MockLlmProvider::new(),
+            ))
+        }
+    }
+
+    fn openai_profile() -> ConnectionProfile {
+        let now = chrono::Utc::now();
+        ConnectionProfile {
+            provider: LlmProvider::OpenAiResponses,
+            label: Some("OpenAI".into()),
+            credential_id: Some("openai-main".into()),
+            created_at: now,
+            updated_at: now,
+            source: "test".into(),
+            settings: BTreeMap::from([
+                ("base_url".into(), "https://api.openai.com/v1".into()),
+                ("model".into(), "gpt-5.4".into()),
+            ]),
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_default_role_restores_pool_with_effort_and_persist_preserves_effort() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+        let service = ConnectionService::open(&bindings).unwrap();
+        let mut connections = service.metadata();
+        connections.profiles.insert("acct".into(), openai_profile());
+        connections.credentials.insert(
+            "openai-main".into(),
+            ConnectionCredential {
+                kind: CredentialKind::SecretString,
+                provider_family: LlmProvider::OpenAiResponses,
+                label: "test".into(),
+                backend: "host_credential_store".into(),
+            },
+        );
+        connections.default_profile = Some("acct".into());
+        service
+            .apply(ConnectionCommand::ReplaceMetadata {
+                expected: service.metadata().fingerprint().unwrap(),
+                connections,
+            })
+            .await
+            .unwrap();
+        bindings
+            .upsert_pool(PoolFile {
+                version: 1,
+                id: "coding".into(),
+                strategy: "ordered".into(),
+                candidates: vec![PoolCandidate {
+                    account: "acct".into(),
+                    model: "gpt-5.4".into(),
+                    reasoning_effort: None,
+                }],
+                cross_model_fallback: false,
+            })
+            .unwrap();
+        bindings
+            .set_role(
+                "default",
+                Some(
+                    RoleTarget::new("pools/coding")
+                        .with_reasoning_effort(Some(alan_llm::ReasoningEffort::High)),
+                ),
+            )
+            .unwrap();
+
+        let llmfs = Arc::new(alan_llmfs::LlmFs::new());
+        service
+            .attach_callable_registry(
+                llmfs.clone(),
+                Arc::new(DummyFactory),
+                Config::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        let namespace = LiveNamespace::new(Namespace::new());
+        namespace.mount(
+            "/mnt/llm",
+            InProcessTransport::new(llmfs.clone()),
+            Access::ReadWrite,
+        );
+        let mounts = RoleMounts::root(llmfs, &service.role_bindings());
+        mounts.mount(&namespace);
+
+        let root = ProcessConnection {
+            service: service.clone(),
+            profile: "acct".into(),
+            namespace,
+            role_mounts: Some(Arc::new(std::sync::Mutex::new(mounts))),
+            evaluator: None,
+            guardian_profile: None,
+            smart_evaluator_profile: None,
+            allow_profile_switch: true,
+            selected_profile: std::sync::Mutex::new(None),
+        };
+
+        // Capture initial pool with :effort=high in revision.
+        let admitted_pool = root.capture_initial().await.unwrap().unwrap();
+        assert_eq!(admitted_pool.identity.provider, "pool");
+        assert!(admitted_pool.identity.revision.ends_with(":effort=high"));
+
+        // Switch /model to an account model and persist: existing default.reasoning_effort must survive!
+        let mut acct_selection = root.capture(Some("acct::gpt-5.4")).await.unwrap();
+        root.persist_selection(&mut acct_selection).await;
+        let saved_after_acct = bindings.read_roles().unwrap().default.unwrap();
+        assert_eq!(saved_after_acct.target, "accounts/acct/call/gpt-5.4");
+        assert_eq!(
+            saved_after_acct.reasoning_effort,
+            Some(alan_llm::ReasoningEffort::High)
+        );
+
+        // /resume restoring the previously admitted pool (:effort=high) must succeed even though
+        // [default] now points to an account target.
+        let restored = root.restore(&admitted_pool.identity).await.unwrap();
+        assert_eq!(restored.identity, admitted_pool.identity);
+
+        // Switch /model back to the pool and persist: existing default.reasoning_effort must survive!
+        let mut pool_selection = root.capture(Some("pools/coding")).await.unwrap();
+        root.persist_selection(&mut pool_selection).await;
+        let saved_after_pool = bindings.read_roles().unwrap().default.unwrap();
+        assert_eq!(saved_after_pool.target, "pools/coding");
+        assert_eq!(
+            saved_after_pool.reasoning_effort,
+            Some(alan_llm::ReasoningEffort::High)
+        );
+
+        // Invalid effort suffix in a tampered pool identity must fail closed.
+        let mut invalid = admitted_pool.identity.clone();
+        invalid.revision = "default-pool:deadbeef:effort=bogus".into();
+        assert!(root.restore(&invalid).await.is_err());
+    }
 }

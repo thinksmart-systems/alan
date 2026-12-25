@@ -131,6 +131,7 @@ pub(super) async fn stream_pool(
         resolve_candidates(&target, shared, None, generation.kind());
     let mut attempts = Attempts::with_initial_fallback(initial_fallback);
     let mut claimed = false;
+    let mut last_failure_reason: Option<&'static str> = None;
     for resolved in candidates {
         if !resolved.is_live(&generation) {
             continue;
@@ -180,6 +181,7 @@ pub(super) async fn stream_pool(
                 {
                     attempts.record_failure(&resolved, kind);
                     record_candidate_cooldown(&generation, &resolved, kind, reason);
+                    last_failure_reason = Some(reason);
                     continue;
                 }
                 fail_generation(&generation, GenStatus::Error, reason).await;
@@ -196,7 +198,12 @@ pub(super) async fn stream_pool(
         }
         return Err(ErrorCode::NoAccess);
     }
-    fail_generation(&generation, GenStatus::Error, "stream_error:unavailable").await;
+    fail_generation(
+        &generation,
+        GenStatus::Error,
+        last_failure_reason.unwrap_or("stream_error:unavailable"),
+    )
+    .await;
     Err(ErrorCode::Io)
 }
 
@@ -506,5 +513,59 @@ mod tests {
         assert_eq!(fb.from_account, "primary");
         assert_eq!(fb.from_model, "m1");
         assert_eq!(fb.reason, "cooldown");
+    }
+
+    #[tokio::test]
+    async fn stream_pool_preserves_last_candidate_rate_limit_reason_when_all_candidates_429() {
+        let fs = crate::LlmFs::new();
+        fs.register_account(
+            "primary",
+            None,
+            None,
+            None,
+            None,
+            vec![("m1".into(), Box::new(RateLimitedProvider))],
+        );
+        fs.register_account(
+            "backup",
+            None,
+            None,
+            None,
+            None,
+            vec![("m2".into(), Box::new(RateLimitedProvider))],
+        );
+        fs.register_pool(
+            "all429",
+            PoolRules::new(
+                PoolStrategy::Ordered,
+                vec![
+                    Candidate::new("primary", "m1"),
+                    Candidate::new("backup", "m2"),
+                ],
+            )
+            .with_cross_model_fallback(true),
+        );
+        let pool = fs.shared.pool("all429").unwrap();
+        let generation = Arc::new(Generation::new(
+            Target::Pool(pool.clone()),
+            "pools/all429".into(),
+            "all429".into(),
+            fs.shared.clone(),
+            0,
+            crate::connection::OperationKind::Generation,
+        ));
+        let req =
+            serde_json::json!({"version": 2, "messages": [{"role": "user", "content": "hi"}]});
+        let err = stream_pool(pool, serde_json::to_vec(&req).unwrap(), generation.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err, ErrorCode::Io);
+        let doc: serde_json::Value =
+            serde_json::from_str(&super::super::generation_status_doc("g0", &generation)).unwrap();
+        assert_eq!(doc["status"], "error");
+        let events_raw = generation.events.read(0, 65_536).await;
+        let event_line = String::from_utf8(events_raw).unwrap();
+        let event: serde_json::Value = serde_json::from_str(event_line.trim()).unwrap();
+        assert_eq!(event["error"], "stream_error:rate_limit");
     }
 }

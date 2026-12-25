@@ -737,3 +737,169 @@ async fn precreated_idle_oneoff_honors_saved_worktree_mode_and_allows_explicit_o
             .unwrap();
     assert_eq!(overridden_rec.write_mode, WorkstreamWriteMode::SharedQueue);
 }
+
+#[derive(Debug, Default)]
+struct TrackingWorkspace {
+    allocations: Arc<AtomicUsize>,
+    discards: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl WorkspaceIsolationPort for TrackingWorkspace {
+    async fn allocate_workspace(
+        &self,
+        _req: IsolatedWorkspaceRequest,
+    ) -> anyhow::Result<IsolatedWorkspaceAllocation> {
+        let idx = self.allocations.fetch_add(1, Ordering::SeqCst);
+        Ok(IsolatedWorkspaceAllocation {
+            workspace_ref: format!("tracked-ws-{idx}"),
+            backing: IsolatedWorkspaceBacking::GitWorktree,
+            narrowed_grant: alan_agent_protocol::SpawnHostMount {
+                grant: format!("tracked-ws-{idx}"),
+                target: "/mnt/worktrees/tracked".into(),
+                access: SpawnMountAccess::ReadWrite,
+            },
+            branch_ref: None,
+        })
+    }
+    async fn collect_handoff(
+        &self,
+        allocation: &IsolatedWorkspaceAllocation,
+        name: &str,
+        rollout: Option<&str>,
+        why: &str,
+    ) -> anyhow::Result<WorkspaceMergeHandoff> {
+        FixtureWorkspace
+            .collect_handoff(allocation, name, rollout, why)
+            .await
+    }
+    async fn sync_back(
+        &self,
+        _: &IsolatedWorkspaceAllocation,
+        _: &WorkspaceMergeHandoff,
+    ) -> anyhow::Result<WorkspaceMergeHandoff> {
+        panic!("no implicit merge")
+    }
+    async fn discard_workspace(&self, _: &str) -> anyhow::Result<()> {
+        self.discards.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn background_budget_rejection_never_locks_ledger_in_running_or_leaks_worktree() {
+    use crate::runtime::project_workstreams::{WorkstreamState, load_workstream_record};
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let projects_root = tmp.path().join("projects");
+    let binding = bind_project_dir(&projects_root, &repo, None).unwrap();
+    let store = ProjectWorkstreamStoreRef {
+        projects_root: projects_root.clone(),
+        project_key: binding.project_key.clone(),
+        grant_ref: None,
+    };
+    let tracker = Arc::new(TrackingWorkspace::default());
+    let mut harness =
+        build_isolation_harness(&repo, store, tmp.path().join("memory"), tracker.clone());
+
+    // Exhaust/stop the parent TaskBudgetBinding so `authorize_async_workstream()` fails.
+    let budget_binding = crate::agent_machine::task_budget::TaskBudgetBinding::default();
+    budget_binding.process_exited();
+    harness.inputs = harness.inputs.with_task_budget_binding(budget_binding);
+
+    let call = NormalizedToolCall {
+        id: "call_bg_budget_denied".to_string(),
+        name: "spawn_subagent".to_string(),
+        arguments: json!({
+            "role": "implementer",
+            "task": "Edit in background worktree",
+            "stream_name": "bg-budget-stream",
+            "persistence": "persistent",
+            "background": true,
+            "write_mode": "worktree",
+            "host_mounts": [{"grant": "repo-rw", "target": "/mnt/project", "access": "read_write"}]
+        }),
+    };
+    let cancel = CancellationToken::new();
+    let mut emit = |_event: Event| async {};
+
+    let slot = prepare_subagent_slot(&mut runtime_of(&mut harness), true, &call, &call.arguments)
+        .await
+        .unwrap();
+    assert!(slot.launch.is_err());
+    // Must reject BEFORE `prepare_workstream_launch`: zero worktree allocations and no Running ledger entry!
+    assert_eq!(tracker.allocations.load(Ordering::SeqCst), 0);
+    assert!(
+        load_workstream_record(&projects_root, &binding.project_key, "bg-budget-stream")
+            .unwrap()
+            .is_none(),
+        "failed budget admission must never persist a Running workstream record"
+    );
+
+    // Also verify post-prepare launch failure (e.g. SpawnOrJoin error) discards worktree and
+    // transitions ledger out of Running so the stream is never permanently wedged.
+    let active_budget_binding = crate::agent_machine::task_budget::TaskBudgetBinding::default();
+    harness.inputs = harness
+        .inputs
+        .with_task_budget_binding(active_budget_binding);
+    let call_fail = NormalizedToolCall {
+        id: "call_bg_spawn_fail".to_string(),
+        name: "spawn_subagent".to_string(),
+        arguments: json!({
+            "role": "implementer",
+            "task": "Fail during spawn after prepare",
+            "stream_name": "bg-fail-stream",
+            "persistence": "one_off",
+            "background": true,
+            "write_mode": "worktree",
+            "host_mounts": [{"grant": "repo-rw", "target": "/mnt/project", "access": "read_write"}]
+        }),
+    };
+    let prepared = prepare_subagent_slot(
+        &mut runtime_of(&mut harness),
+        true,
+        &call_fail,
+        &call_fail.arguments,
+    )
+    .await
+    .unwrap();
+    assert!(prepared.launch.is_ok());
+    assert_eq!(tracker.allocations.load(Ordering::SeqCst), 1);
+    let failing_async_launch: crate::runtime::async_workstreams::AsyncChildLaunchFn =
+        Arc::new(|_, _, _, _, _| Box::pin(async { anyhow::bail!("simulated child spawn crash") }));
+    let executed = execute_prepared_slot_with_async(
+        prepared,
+        harness.agent_files.clone(),
+        harness.async_workstreams.clone(),
+        None,
+        harness.child_run_registry.clone(),
+        cancel.clone(),
+        Arc::new(|_, _, _, _, _| Box::pin(async { anyhow::bail!("unused sync") })),
+        failing_async_launch,
+    )
+    .await;
+    commit_executed_slot(
+        &mut runtime_of(&mut harness),
+        executed,
+        &cancel,
+        &cancel,
+        &mut emit,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        tracker.discards.load(Ordering::SeqCst),
+        1,
+        "failed post-prepare launch must discard allocated isolated workspace"
+    );
+    let rec = load_workstream_record(&projects_root, &binding.project_key, "bg-fail-stream")
+        .unwrap()
+        .expect("record finalized");
+    assert_ne!(
+        rec.state,
+        WorkstreamState::Running,
+        "failed post-prepare launch must never leave workstream stuck in Running"
+    );
+}

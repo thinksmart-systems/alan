@@ -366,19 +366,22 @@ pub(super) async fn prepare_workstream_launch(
                         &write_isolation,
                     );
                     launching.updated_at = chrono::Utc::now().to_rfc3339();
-                    let persisted = upsert_workstream(
+                    let persisted = match upsert_workstream(
                         &store.projects_root,
                         &store.project_key,
                         launching,
-                    )
-                    .map_err(|err| {
-                        prelaunch_err(
-                            "workstream_store_error",
-                            format!(
-                                "Failed to launch pre-created workstream '{stream_name}': {err}"
-                            ),
-                        )
-                    })?;
+                    ) {
+                        Ok(persisted) => persisted,
+                        Err(err) => {
+                            discard_isolated_workspace(&write_isolation).await;
+                            return Err(prelaunch_err(
+                                "workstream_store_error",
+                                format!(
+                                    "Failed to launch pre-created workstream '{stream_name}': {err}"
+                                ),
+                            ));
+                        }
+                    };
 
                     return Ok(PreparedWorkstreamLaunch {
                         tracked: Some(TrackedWorkstream {
@@ -430,14 +433,20 @@ pub(super) async fn prepare_workstream_launch(
                     .model
                     .clone()
                     .or_else(|| existing.model_override.clone());
-                let mut resumed =
-                    resume_workstream(&store.projects_root, &store.project_key, stream_name)
-                        .map_err(|err| {
-                            prelaunch_err(
-                                "workstream_store_error",
-                                format!("Failed to resume workstream '{stream_name}': {err}"),
-                            )
-                        })?;
+                let mut resumed = match resume_workstream(
+                    &store.projects_root,
+                    &store.project_key,
+                    stream_name,
+                ) {
+                    Ok(resumed) => resumed,
+                    Err(err) => {
+                        discard_isolated_workspace(&write_isolation).await;
+                        return Err(prelaunch_err(
+                            "workstream_store_error",
+                            format!("Failed to resume workstream '{stream_name}': {err}"),
+                        ));
+                    }
+                };
 
                 if apply_launch_overrides_to_record(
                     &mut resumed,
@@ -445,15 +454,22 @@ pub(super) async fn prepare_workstream_launch(
                     &effective_model,
                     &write_isolation,
                 ) {
-                    resumed = upsert_workstream(&store.projects_root, &store.project_key, resumed)
-                        .map_err(|err| {
-                            prelaunch_err(
+                    resumed = match upsert_workstream(
+                        &store.projects_root,
+                        &store.project_key,
+                        resumed,
+                    ) {
+                        Ok(resumed) => resumed,
+                        Err(err) => {
+                            discard_isolated_workspace(&write_isolation).await;
+                            return Err(prelaunch_err(
                                 "workstream_store_error",
                                 format!(
                                     "Failed to update resumed workstream '{stream_name}': {err}"
                                 ),
-                            )
-                        })?;
+                            ));
+                        }
+                    };
                 }
 
                 return Ok(PreparedWorkstreamLaunch {
@@ -506,13 +522,16 @@ pub(super) async fn prepare_workstream_launch(
     record.model_override.clone_from(&request.model);
     record.isolation = request.isolation;
 
-    let persisted =
-        upsert_workstream(&store.projects_root, &store.project_key, record).map_err(|err| {
-            prelaunch_err(
+    let persisted = match upsert_workstream(&store.projects_root, &store.project_key, record) {
+        Ok(persisted) => persisted,
+        Err(err) => {
+            discard_isolated_workspace(&write_isolation).await;
+            return Err(prelaunch_err(
                 "workstream_store_error",
                 format!("Failed to persist workstream '{stream_name}': {err}"),
-            )
-        })?;
+            ));
+        }
+    };
 
     Ok(PreparedWorkstreamLaunch {
         tracked: Some(TrackedWorkstream {
@@ -688,6 +707,24 @@ async fn prepare_write_isolation(
                 }),
             })
         }
+    }
+}
+
+/// Best-effort cleanup of an allocated isolated workspace when launch aborts before execution.
+pub(in crate::runtime) async fn discard_isolated_workspace(
+    write_isolation: &PreparedWriteIsolation,
+) {
+    if let Some(ctx) = write_isolation.isolated_workspace.as_ref()
+        && let Err(error) = ctx
+            .port
+            .discard_workspace(&ctx.allocation.workspace_ref)
+            .await
+    {
+        warn!(
+            workspace_ref = %ctx.allocation.workspace_ref,
+            %error,
+            "Failed to discard isolated workspace after aborted subagent launch"
+        );
     }
 }
 

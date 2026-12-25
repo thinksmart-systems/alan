@@ -9,17 +9,19 @@
 //! represents the baseline or the proposed reflection based on `sha256(proposal_id, frame_index)`.
 //! Any LLM error or malformed JSON fails closed (rejecting the frame rather than rubber-stamping).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::evidence::redact_secret_tokens;
-use crate::rollout::RolloutItem;
 use crate::rollout::decision_point_eval::{
     DecisionPoint, DecisionPointKind, extract_decision_points,
 };
+use crate::rollout::{RolloutItem, RolloutRecorder};
 
 use super::reflection::{
     DreamReflectionProposal, deterministic_decision_point_evaluator,
@@ -299,6 +301,91 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         out.push_str("...");
         out
     }
+}
+
+/// Load `RolloutItem` histories for cited `proposals`, reading already-analyzed
+/// `known_rollouts` paths directly before scanning `rollouts_dir` for any missing IDs.
+pub(super) async fn load_rollout_items_for_proposals_with_known(
+    rollouts_dir: &Path,
+    known_rollouts: &[super::ExportedRollout],
+    proposals: &[DreamReflectionProposal],
+) -> BTreeMap<String, Vec<RolloutItem>> {
+    let cited: BTreeSet<&str> = proposals
+        .iter()
+        .flat_map(|p| p.evidence_rollouts.iter().map(String::as_str))
+        .collect();
+    if cited.is_empty() {
+        return BTreeMap::new();
+    }
+
+    let mut out = BTreeMap::new();
+    let mut visited_paths = BTreeSet::new();
+    for rollout in known_rollouts {
+        if out.len() >= cited.len() {
+            break;
+        }
+        if !cited.contains(rollout.rollout_id.as_str()) || out.contains_key(&rollout.rollout_id) {
+            continue;
+        }
+        visited_paths.insert(rollout.path.clone());
+        if let Some((id, items)) = load_unlocked_rollout_items(&rollout.path).await
+            && cited.contains(id.as_str())
+        {
+            out.insert(id, items);
+        }
+    }
+    if out.len() >= cited.len() || !rollouts_dir.is_dir() {
+        return out;
+    }
+
+    let Ok(entries) = fs::read_dir(rollouts_dir) else {
+        return out;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension().is_some_and(|ext| ext == "jsonl")
+                && !visited_paths.contains(p)
+        })
+        .collect();
+    paths.sort();
+
+    for path in paths {
+        if out.len() >= cited.len() {
+            break;
+        }
+        if let Some((id, items)) = load_unlocked_rollout_items(&path).await
+            && cited.contains(id.as_str())
+        {
+            out.insert(id, items);
+        }
+    }
+    out
+}
+
+async fn load_unlocked_rollout_items(path: &Path) -> Option<(String, Vec<RolloutItem>)> {
+    if super::is_rollout_writer_locked(path).unwrap_or(true) {
+        return None;
+    }
+    let items = RolloutRecorder::load_history(&path.to_path_buf())
+        .await
+        .ok()?;
+    let id = items
+        .iter()
+        .find_map(|item| match item {
+            RolloutItem::AgentMachineMeta(meta) if !meta.rollout_id.trim().is_empty() => {
+                Some(meta.rollout_id.trim().to_string())
+            }
+            _ => None,
+        })
+        .or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+        })?;
+    Some((id, items))
 }
 
 #[cfg(test)]
