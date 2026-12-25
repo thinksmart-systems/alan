@@ -377,7 +377,7 @@ pub struct Config {
     pub context_window_tokens: Option<u32>,
 
     /// Optional default max output tokens requested per LLM generation.
-    /// When omitted, defaults to [`DEFAULT_MAX_TOKENS`], clamped by known model ceilings.
+    /// When omitted, defaults to `DEFAULT_MAX_TOKENS`, clamped by known model ceilings.
     #[serde(default)]
     pub max_tokens: Option<i32>,
 

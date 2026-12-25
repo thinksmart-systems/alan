@@ -3,7 +3,7 @@
 //!
 //! Enables local `Alan.app` / Phase B Local VM Workstation attachments over the private
 //! same-user Unix socket (`namespace.ap.sock`) to export a bounded [`CompanionTermFs`]
-//! exclusively into `Personal` Root's `/mnt/term`, reusing M4's [`ImportedFileServer`] /
+//! exclusively into `Personal` Root's `/mnt/term`, reusing M4's [`alan_ap::ImportedFileServer`] /
 //! [`alan_ap::export_file_server`] pattern and [`alan_service_manager::OwnerCompanionManager`].
 
 use std::sync::Arc;

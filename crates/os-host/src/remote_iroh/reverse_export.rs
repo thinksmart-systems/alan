@@ -7,7 +7,7 @@
 //!
 //! The client serves a bounded local [`FileServer`] (for example, [`HostDirFs`]
 //! with explicit `ReadOnly` or `ReadWrite` access) while the remote host wraps
-//! the stream in [`ImportedFileServer`] and mounts it strictly inside that
+//! the stream in [`alan_ap::ImportedFileServer`] and mounts it strictly inside that
 //! lease's private namespace at `/mnt/term/<name>`.
 
 use std::path::Path;
