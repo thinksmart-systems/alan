@@ -195,5 +195,6 @@ pub(super) fn summary(rows: &[Row], seq: u64, evictions: u64) -> Value {
         "total_tokens": total,
         "context_utilization": context,
         "budgets": budgets,
+        "runtime_health": super::runtime_health::RuntimeHealthSnapshot::capture().to_json(),
     })
 }

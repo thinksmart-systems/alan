@@ -39,6 +39,7 @@ use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::metrics::runtime_health::{TrackedRemoteNamespace, remote_open_fids};
 use crate::{process_runner::SystemProcessRunner, process_spawn::spawn_process};
 
 use agent_guard::cancel_submitted_work;
@@ -143,6 +144,11 @@ impl RemoteAccessService {
     /// Bind the Service-Manager-spawned Process ID for `/bin/remote-access-service`.
     pub async fn set_service_pid(&self, pid: Pid) {
         self.state.lock().await.service_pid = Some(pid);
+    }
+
+    /// Current count of open fids across active attached remote namespaces.
+    pub fn remote_open_fids() -> u64 {
+        remote_open_fids()
     }
 
     /// Underlying kernel [`ProcFs`] owning Remote Entry Process lineages.
@@ -295,12 +301,10 @@ impl RemoteAccessService {
         let mut renew_ticker = tokio::time::interval(renew_interval);
         renew_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         renew_ticker.tick().await;
+        let tracked = Arc::new(TrackedRemoteNamespace::new(Arc::clone(&namespace)));
         let (result, was_revoked) = {
-            let export_fut = export_file_server(
-                Arc::clone(&namespace) as Arc<dyn FileServer>,
-                reader,
-                writer,
-            );
+            let export_fut =
+                export_file_server(Arc::clone(&tracked) as Arc<dyn FileServer>, reader, writer);
             tokio::pin!(export_fut);
             loop {
                 tokio::select! {
@@ -322,6 +326,22 @@ impl RemoteAccessService {
         ABORT_UNCOMMITTED_WRITES
             .scope(true, namespace.clunk_all())
             .await;
+        let drained_fids = tracked.release_all();
+        debug_assert_eq!(
+            tracked.open_fid_count(),
+            0,
+            "tracked remote fids leaked after clunk_all"
+        );
+        #[cfg(debug_assertions)]
+        for fid in drained_fids {
+            debug_assert_eq!(
+                namespace.stat(fid).await,
+                Err(ErrorCode::NotFound),
+                "remote fid {fid:?} still live after clunk_all"
+            );
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = drained_fids;
         if !was_revoked {
             self.mark_lease_detached_if_gen(&lease_id, Some(attachment_gen))
                 .await;

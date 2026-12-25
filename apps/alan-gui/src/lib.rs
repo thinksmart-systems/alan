@@ -22,6 +22,8 @@ pub mod control_ipc;
 mod decision;
 mod desktop;
 pub mod discovery;
+#[cfg(test)]
+mod dst_tests;
 mod frame_telemetry;
 pub mod host_runner;
 mod inspector;
