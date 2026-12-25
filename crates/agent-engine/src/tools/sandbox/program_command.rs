@@ -238,6 +238,7 @@ impl Sandbox {
         };
         command.current_dir(cwd);
         self.maybe_apply_gh_config_dir_override(&mut command, cwd, backend);
+        self.maybe_apply_macos_xdg_config_home_override(&mut command, cwd, backend);
         self.maybe_sanitize_cargo_target_dir(&mut command, cwd, backend);
         self.apply_package_script_env(&mut command);
         Ok(command)
@@ -305,6 +306,62 @@ impl Sandbox {
             select_non_denied_nonexistent_gh_config_dir(env.tmpdir, &self.spec.read_denylist)
         {
             command.env("GH_CONFIG_DIR", empty_dir);
+        }
+    }
+
+    fn maybe_apply_macos_xdg_config_home_override(
+        &self,
+        command: &mut tokio::process::Command,
+        cwd: &Path,
+        backend: SandboxBackendKind,
+    ) {
+        self.apply_macos_xdg_config_home_override_with_env(
+            command,
+            cwd,
+            backend,
+            std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+            dirs::home_dir().as_deref(),
+        );
+    }
+
+    fn apply_macos_xdg_config_home_override_with_env(
+        &self,
+        command: &mut tokio::process::Command,
+        cwd: &Path,
+        backend: SandboxBackendKind,
+        xdg_config_home: Option<&OsStr>,
+        home_dir: Option<&Path>,
+    ) {
+        if self.trust_posture.is_unsandboxed_host_account()
+            || backend != SandboxBackendKind::Seatbelt
+        {
+            return;
+        }
+        let Some(home) = home_dir else {
+            return;
+        };
+        // macOS tools such as pnpm default to ~/Library/Preferences when
+        // XDG_CONFIG_HOME is unset, tripping the ~/Library Layer 1 Secret Guard
+        // denial. Pointing XDG_CONFIG_HOME at ~/.config keeps ~/Library sealed
+        // and preserves ~/.config/gh Secret Guard denials.
+        let macos_prefs = home.join("Library").join("Preferences");
+        if !super::path_matches_read_denylist(&macos_prefs, &self.spec.read_denylist) {
+            return;
+        }
+        if let Some(configured) = xdg_config_home.filter(|val| !val.is_empty()) {
+            let configured_path = Path::new(configured);
+            let resolved = if configured_path.is_absolute() {
+                configured_path.to_path_buf()
+            } else {
+                cwd.join(configured_path)
+            };
+            if !super::path_matches_read_denylist(&resolved, &self.spec.read_denylist) {
+                return;
+            }
+        }
+        let fallback = home.join(".config");
+        if !super::path_matches_read_denylist(&fallback, &self.spec.read_denylist) {
+            command.env("XDG_CONFIG_HOME", fallback);
         }
     }
 
@@ -848,5 +905,84 @@ mod tests {
             Some(outside_target.as_os_str()),
         );
         assert_eq!(configured_env_var(&host_cmd, "CARGO_TARGET_DIR"), None);
+    }
+
+    #[test]
+    fn macos_xdg_config_home_redirects_away_from_denied_library_without_weakening_guards() {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let sandbox = sandbox_for_home(temp.path(), &home);
+        let expected_dot_config = home.join(".config").into_os_string();
+
+        // 1. Seatbelt + unset XDG_CONFIG_HOME -> redirects to ~/.config.
+        let mut cmd = tokio::process::Command::new("pnpm");
+        sandbox.apply_macos_xdg_config_home_override_with_env(
+            &mut cmd,
+            temp.path(),
+            SandboxBackendKind::Seatbelt,
+            None,
+            Some(&home),
+        );
+        assert_eq!(
+            configured_env_var(&cmd, "XDG_CONFIG_HOME"),
+            Some(Some(expected_dot_config.clone()))
+        );
+        assert_eq!(configured_gh_config_dir(&cmd), None);
+
+        // 2. Explicit XDG_CONFIG_HOME inside denied ~/Library -> redirected.
+        let mut denied_cmd = tokio::process::Command::new("pnpm");
+        let denied_xdg = home.join("Library/Preferences");
+        sandbox.apply_macos_xdg_config_home_override_with_env(
+            &mut denied_cmd,
+            temp.path(),
+            SandboxBackendKind::Seatbelt,
+            Some(denied_xdg.as_os_str()),
+            Some(&home),
+        );
+        assert_eq!(
+            configured_env_var(&denied_cmd, "XDG_CONFIG_HOME"),
+            Some(Some(expected_dot_config))
+        );
+
+        // 3. Explicit non-denied XDG_CONFIG_HOME -> preserved untouched.
+        let custom_xdg = temp.path().join("custom-xdg");
+        let mut custom_cmd = tokio::process::Command::new("pnpm");
+        sandbox.apply_macos_xdg_config_home_override_with_env(
+            &mut custom_cmd,
+            temp.path(),
+            SandboxBackendKind::Seatbelt,
+            Some(custom_xdg.as_os_str()),
+            Some(&home),
+        );
+        assert_eq!(configured_env_var(&custom_cmd, "XDG_CONFIG_HOME"), None);
+
+        // 4. Landlock, HostMountPathGuard, and HostAccountTrusted -> never injected.
+        for backend in [
+            SandboxBackendKind::Landlock,
+            SandboxBackendKind::HostMountPathGuard,
+        ] {
+            let mut non_seatbelt = tokio::process::Command::new("pnpm");
+            sandbox.apply_macos_xdg_config_home_override_with_env(
+                &mut non_seatbelt,
+                temp.path(),
+                backend,
+                None,
+                Some(&home),
+            );
+            assert_eq!(configured_env_var(&non_seatbelt, "XDG_CONFIG_HOME"), None);
+        }
+        let trusted = sandbox
+            .clone()
+            .with_trust_posture(TrustPosture::HostAccountTrusted);
+        let mut trusted_cmd = tokio::process::Command::new("pnpm");
+        trusted.apply_macos_xdg_config_home_override_with_env(
+            &mut trusted_cmd,
+            temp.path(),
+            SandboxBackendKind::Seatbelt,
+            None,
+            Some(&home),
+        );
+        assert_eq!(configured_env_var(&trusted_cmd, "XDG_CONFIG_HOME"), None);
     }
 }
