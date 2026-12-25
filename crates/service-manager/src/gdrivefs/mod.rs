@@ -541,7 +541,7 @@ impl<B: GdriveBackend + 'static> FileServer for GdriveFs<B> {
             }
             (state.node_of(fid)?, state.read_only)
         };
-        if matches!(mode, OpenMode::Write | OpenMode::ReadWrite) {
+        if mode.is_write() {
             if !node.is_writable(read_only) {
                 return Err(ErrorCode::NoAccess);
             }
@@ -549,7 +549,7 @@ impl<B: GdriveBackend + 'static> FileServer for GdriveFs<B> {
                 return Err(ErrorCode::NoAccess);
             }
         }
-        if matches!(mode, OpenMode::Read | OpenMode::ReadWrite)
+        if mode.is_read()
             && let Node::ByIdContent(ref id) | Node::FilesEntry(ref id) = node
         {
             let meta = self.read_file_meta(id).await?;
@@ -573,7 +573,7 @@ impl<B: GdriveBackend + 'static> FileServer for GdriveFs<B> {
             let state = self.state.lock().await;
             if fid != Fid::ROOT {
                 let f = state.fids.get(&fid).ok_or(ErrorCode::NotFound)?;
-                if !matches!(f.mode, Some(OpenMode::Read | OpenMode::ReadWrite)) {
+                if !f.mode.is_some_and(OpenMode::is_read) {
                     return Err(ErrorCode::NoAccess);
                 }
             }
@@ -626,7 +626,7 @@ impl<B: GdriveBackend + 'static> FileServer for GdriveFs<B> {
         let read_only = state.read_only;
         let node = state.node_of(fid)?;
         let f = state.fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
-        if !matches!(f.mode, Some(OpenMode::Write | OpenMode::ReadWrite)) {
+        if !f.mode.is_some_and(OpenMode::is_write) {
             return Err(ErrorCode::NoAccess);
         }
         if !node.is_writable(read_only) {
@@ -688,10 +688,7 @@ impl<B: GdriveBackend + 'static> FileServer for GdriveFs<B> {
             .fids
             .remove(&fid)
             .ok_or(ErrorCode::NotFound)?;
-        if f.wrote
-            && !f.write_failed
-            && matches!(f.mode, Some(OpenMode::Write | OpenMode::ReadWrite))
-        {
+        if f.wrote && !f.write_failed && f.mode.is_some_and(OpenMode::is_write) {
             self.commit_write(f.node, f.write_buf).await?;
         }
         Ok(())

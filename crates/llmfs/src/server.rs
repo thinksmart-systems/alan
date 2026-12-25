@@ -114,10 +114,10 @@ impl FileServer for LlmFs {
                 .ok_or(ErrorCode::NotFound)?
         };
 
-        if matches!(mode, OpenMode::Write | OpenMode::ReadWrite) && !is_writable(&node) {
+        if mode.is_write() && !is_writable(&node) {
             return Err(ErrorCode::NoAccess);
         }
-        if matches!(mode, OpenMode::Read | OpenMode::ReadWrite) && !is_readable(&node) {
+        if mode.is_read() && !is_readable(&node) {
             return Err(ErrorCode::NoAccess);
         }
 
@@ -188,7 +188,7 @@ impl FileServer for LlmFs {
                     .fids
                     .get(&(self.view_id, fid))
                     .ok_or(ErrorCode::NotFound)?;
-                if !matches!(f.mode, Some(OpenMode::Read | OpenMode::ReadWrite)) {
+                if !f.mode.is_some_and(OpenMode::is_read) {
                     return Err(ErrorCode::NoAccess);
                 }
                 (f.node.clone(), f.clone_gen.clone(), f.events.clone())
@@ -231,7 +231,7 @@ impl FileServer for LlmFs {
             let mut state = crate::lock_unpoisoned(&self.state);
             let fid = (self.view_id, fid);
             let f = state.fids.get(&fid).ok_or(ErrorCode::NotFound)?;
-            if !matches!(f.mode, Some(OpenMode::Write | OpenMode::ReadWrite)) {
+            if !f.mode.is_some_and(OpenMode::is_write) {
                 return Err(ErrorCode::NoAccess);
             }
             match f.node.clone() {
@@ -375,9 +375,7 @@ impl FileServer for LlmFs {
                 return Err(ErrorCode::NotFound);
             };
             match f.node {
-                Node::GenData(id)
-                    if matches!(f.mode, Some(OpenMode::Write | OpenMode::ReadWrite)) =>
-                {
+                Node::GenData(id) if f.mode.is_some_and(OpenMode::is_write) => {
                     let generation = state.gens.get(&id).cloned().ok_or(ErrorCode::BadRequest)?;
                     Some((f.write_buf, f.write_overflowed, generation))
                 }

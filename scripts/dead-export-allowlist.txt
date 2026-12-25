@@ -20,8 +20,3 @@ apps/alan-ios/src/lib.rs|alan_ios_on_voice_transcript|C-ABI callback invoked fro
 # production runtime wiring / cleanup is tracked separately.
 crates/agent-engine/src/runtime/executable_arena/orchestrator.rs|ExecutableArenaCoordinator|Exercised by linux-guest cow_branch_arena_e2e; production wiring tracked separately
 crates/os-host/src/cow_workspaces/adapters.rs|arena_coordinator|Factory for ExecutableArenaCoordinator exercised by linux-guest cow_branch_arena_e2e
-
-# Pre-existing DesktopFS in-memory test doubles scheduled to be gated behind
-# `#[cfg(any(test, feature = "test-utils"))]` in Wave 2 (`w2-lean`).
-crates/service-manager/src/desktopfs/nsh_bridge.rs|MemoryNshAgentBridge|In-memory DesktopFS test double; gating behind test-utils in Wave 2 w2-lean
-crates/service-manager/src/desktopfs/platform.rs|MemoryDesktopPlatform|In-memory DesktopFS test double; gating behind test-utils in Wave 2 w2-lean

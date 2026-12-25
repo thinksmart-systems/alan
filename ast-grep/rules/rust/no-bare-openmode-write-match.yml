@@ -5,8 +5,7 @@ message: "Avoid bare `OpenMode::Write | OpenMode::ReadWrite` matches without `Op
 note: >-
   Omitting `OpenMode::WriteExclusive` from write-mode checks can bypass write
   authority guards or reject valid exclusive writes. Prefer `OpenMode::is_write()`
-  (or include `OpenMode::WriteExclusive` in the match). Pre-existing files being
-  migrated are listed under `ignores` so no new bare matches can be added.
+  (or include `OpenMode::WriteExclusive` in the match).
 ignores:
   - "**/tests/**"
   - "**/tests.rs"
@@ -18,15 +17,6 @@ ignores:
   - "**/build.rs"
   - "**/benches/**"
   - "**/examples/**"
-  # Pre-existing sites migrating to `OpenMode::is_write()` (Wave 2 w2-types + follow-up):
-  - "crates/ap/src/reference.rs"
-  - "crates/branchfs/src/lib.rs"
-  - "crates/editfs/src/lib.rs"
-  - "crates/memfs/src/lib.rs"
-  - "crates/service-manager/src/host_mount/file_server.rs"
-  - "crates/llmfs/src/server.rs"
-  - "crates/service-manager/src/gdrivefs/mod.rs"
-  - "crates/service-manager/src/githubfs.rs"
 rule:
   all:
     - any:
