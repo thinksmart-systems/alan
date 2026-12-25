@@ -486,7 +486,8 @@ async fn live_confined_stdio_q_fileserver_reads_granted_dir_and_receives_standar
     use crate::{
         PackageCommand, PackageSnapshot, PackageSnapshotEntry, ServiceManager, ServiceManagerConfig,
     };
-    use alan_agent_engine::{AgentProcessConfig, LlmClient, MockLlmProvider, ToolRegistry};
+    use alan_agent_engine::{AgentProcessConfig, LlmClient, ToolRegistry};
+    use alan_llm::MockLlmProvider;
 
     let tmp = tempfile::tempdir().unwrap();
     let base = std::fs::canonicalize(tmp.path()).unwrap();

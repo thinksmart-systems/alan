@@ -28,10 +28,9 @@ use super::nsh_discovery::{
 };
 #[cfg(any(test, feature = "test-utils"))]
 use super::policy::normalize_app_key;
-use super::types::{
-    DesktopActionRequest, DesktopBackendError, DesktopBounds, DesktopUiElement,
-    NSH_AGENT_PROTOCOL_PREFIX,
-};
+#[cfg(any(test, feature = "test-utils"))]
+use super::types::NSH_AGENT_PROTOCOL_PREFIX;
+use super::types::{DesktopActionRequest, DesktopBackendError, DesktopBounds, DesktopUiElement};
 
 /// Maximum incoming NDJSON response size from an `nsh-agent/0.3` peer (1 MiB).
 pub const MAX_NSH_IPC_LINE_BYTES: usize = 1024 * 1024;

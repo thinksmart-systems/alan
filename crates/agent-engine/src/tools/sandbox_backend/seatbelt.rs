@@ -225,21 +225,50 @@ fn seatbelt_protected_subpath_write_denies(canonical_writables: &[PathBuf]) -> S
 /// packages, explicit fileserver data grants, and `desktopfs` discovery dirs)
 /// while keeping surrounding `~/Library` and any strictly nested Alan `Host Store`
 /// / `System Store` subtrees denied.
+///
+/// Also grants `file-read-metadata` on exact `(literal ...)` strict ancestor
+/// directories of each staged root (never `file-read-data`, never `(subpath ...)`)
+/// so callers such as SQLite `unixFullPathname()` can `lstat()` parent components
+/// during path traversal while directory listings (`readdir`) and sibling reads
+/// under denied ancestors such as `~/Library` remain kernel-denied.
 pub(crate) fn seatbelt_staged_workspace_read_allows(staged_roots: &[PathBuf]) -> String {
-    staged_roots
-        .iter()
-        .map(|root| {
-            let canonical_root_str = canonical_string(root);
-            let canonical_root = Path::new(&canonical_root_str);
-            let quoted_root = sbpl_quote(&canonical_root_str);
-            let nested_store_denies = staged_root_nested_store_exclusions(canonical_root);
-            if nested_store_denies.is_empty() {
-                format!("(allow file-read* (subpath {quoted_root}))\n")
-            } else {
-                format!("(allow file-read* (require-all (subpath {quoted_root}){nested_store_denies}))\n")
+    let mut emitted_ancestors = std::collections::BTreeSet::new();
+    let mut rules = String::new();
+    for root in staged_roots {
+        let canonical_root_str = std::fs::canonicalize(root)
+            .ok()
+            .or_else(|| canonicalize_preserving_missing_suffix(root))
+            .map(|resolved| resolved.display().to_string())
+            .unwrap_or_else(|| root.display().to_string());
+        let canonical_root = Path::new(&canonical_root_str);
+        let mut strict_ancestors = Vec::new();
+        let mut cursor = canonical_root.parent();
+        while let Some(ancestor) = cursor {
+            if ancestor.parent().is_none() || ancestor.as_os_str().is_empty() {
+                break;
             }
-        })
-        .collect()
+            strict_ancestors.push(ancestor.display().to_string());
+            cursor = ancestor.parent();
+        }
+        for ancestor in strict_ancestors.into_iter().rev() {
+            if emitted_ancestors.insert(ancestor.clone()) {
+                let quoted_ancestor = sbpl_quote(&ancestor);
+                rules.push_str(&format!(
+                    "(allow file-read-metadata (literal {quoted_ancestor}))\n"
+                ));
+            }
+        }
+        let quoted_root = sbpl_quote(&canonical_root_str);
+        let nested_store_denies = staged_root_nested_store_exclusions(canonical_root);
+        if nested_store_denies.is_empty() {
+            rules.push_str(&format!("(allow file-read* (subpath {quoted_root}))\n"));
+        } else {
+            rules.push_str(&format!(
+                "(allow file-read* (require-all (subpath {quoted_root}){nested_store_denies}))\n"
+            ));
+        }
+    }
+    rules
 }
 
 fn staged_root_nested_store_exclusions(canonical_root: &Path) -> String {
