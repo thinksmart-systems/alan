@@ -72,11 +72,15 @@ formal-check:
     quint typecheck formal/agent_transition.qnt
     quint test formal/agent_transition.qnt
     quint run --backend=typescript --invariant=safetyInv --max-samples=1000 --max-steps=50 formal/agent_transition.qnt
+    quint typecheck formal/ios_pairing_lifecycle.qnt
+    quint test formal/ios_pairing_lifecycle.qnt
+    quint run --backend=typescript --invariant=safetyInv --max-samples=1000 --max-steps=50 formal/ios_pairing_lifecycle.qnt
 
 # Symbolically check reachable lifecycle states through four transitions (Java 21).
 formal-verify:
     quint verify --backend=apalache --apalache-version=0.62.4 --invariant=safetyInv --max-steps=4 formal/mountfs_lifecycle.qnt
     quint verify --backend=apalache --apalache-version=0.62.4 --invariant=safetyInv --max-steps=4 formal/agent_transition.qnt
+    quint verify --backend=apalache --apalache-version=0.62.4 --invariant=safetyInv --max-steps=4 formal/ios_pairing_lifecycle.qnt
 
 # Run structural Rust AST checks via ast-grep
 ast-check:
