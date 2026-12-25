@@ -110,7 +110,12 @@ pub(super) fn controls(
         .gap(px(8.))
         .min_w(px(0.))
         .child(when(
-            move || matches!(current.get(), Action::Empty | Action::Send | Action::Stop),
+            move || {
+                matches!(
+                    current.get(),
+                    Action::Empty | Action::Send | Action::Stop | Action::FollowUp
+                )
+            },
             move || model_tool(store, command, None),
         ))
         .child(each(

@@ -37,15 +37,48 @@ impl Desktop {
             ink::select()
         }
     }
-    pub(crate) fn composer_height(self, draft: &str) -> Points {
-        // Keep single-line drafts quiet while preserving up to four visible lines.
-        let extra = draft.matches('\n').take(3).count() as f32;
+    pub(crate) fn composer_height_for(self, draft: &str, width: f32) -> Points {
+        // Keep single-line drafts quiet while auto-growing across soft-wrapped lines (up to 6).
+        let extra = estimate_composer_lines(draft, width).saturating_sub(1) as f32;
         px(if self.look().compact { 22. } else { 28. } + 19. * extra)
+    }
+
+    pub(crate) fn composer_height(self, draft: &str) -> Points {
+        let avail = self.board.with(|b| {
+            let tile_w = b
+                .active
+                .and_then(|id| b.tile(id))
+                .map(|t| b.width(t))
+                .unwrap_or(b.viewport);
+            (tile_w.min(776.) - 52.).max(180.)
+        });
+        self.composer_height_for(draft, avail)
     }
 
     pub(super) fn tag_height(self) -> f32 {
         if self.look().compact { 29. } else { 33. }
     }
+}
+
+pub(crate) fn estimate_composer_lines(draft: &str, width: f32) -> usize {
+    const MAX_LINES: usize = 6;
+    let cols = ((width / 7.8).floor() as usize).max(16);
+    let mut total = 0usize;
+    for segment in draft.split('\n') {
+        let line_cols: usize = segment
+            .chars()
+            .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+            .sum();
+        total += if line_cols == 0 {
+            1
+        } else {
+            line_cols.div_ceil(cols)
+        };
+        if total >= MAX_LINES {
+            return MAX_LINES;
+        }
+    }
+    total.clamp(1, MAX_LINES)
 }
 
 impl Store {
@@ -102,5 +135,17 @@ mod tests {
             assert_eq!(d.blank_text.get()[&id], "line one\nline two");
             assert!(d.composer_height("a\nb").0 > d.composer_height("a").0);
         });
+    }
+
+    #[test]
+    fn composer_height_auto_grows_on_soft_wrap_and_caps_at_six_lines() {
+        assert_eq!(estimate_composer_lines("", 600.), 1);
+        assert_eq!(estimate_composer_lines("short line", 600.), 1);
+        // ~240 ASCII chars at 320px (~41 cols) wraps across 6 lines without explicit newlines.
+        let long_para = "word ".repeat(50);
+        assert!(estimate_composer_lines(&long_para, 320.) > 1);
+        assert_eq!(estimate_composer_lines(&long_para, 320.), 6);
+        assert_eq!(estimate_composer_lines(&"a".repeat(2000), 400.), 6);
+        assert_eq!(estimate_composer_lines("a\nb\nc\nd\ne\nf\ng\nh", 600.), 6);
     }
 }

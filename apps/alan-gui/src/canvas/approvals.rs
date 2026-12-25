@@ -32,6 +32,7 @@ pub(crate) fn approval_control(store: Store, live: bool) -> View {
             .pl(px(8.))
             .pr(px(6.))
             .gap(px(2.))
+            .rounded(px(R_SM))
             .hover(|s| s.bg(ink::hover()))
             .element_ref(&anchor)
             .child(small(current).text_color(move || {
@@ -46,24 +47,58 @@ pub(crate) fn approval_control(store: Store, live: bool) -> View {
     view().child(trigger).child(when(
         move || open.get(),
         move || {
-            let mut header = column().gap(px(0.)).child(
-                view()
-                    .p(px(8.))
-                    .child(small("Default for new chats").font_weight(FontWeight::SEMIBOLD)),
-            );
-            if live {
+            let live_posture = live
+                .then(|| {
+                    store
+                        .focused()
+                        .map(|i| active_label(&i.posture, i.is_tty()))
+                })
+                .flatten();
+            let mut header = column().gap(px(0.));
+            if let Some(active_mode) = live_posture {
+                header = header
+                    .child(
+                        row()
+                            .px(px(8.))
+                            .py(px(6.))
+                            .gap(px(8.))
+                            .child(small("This chat").text_color(ink::muted))
+                            .child(view().flex_1())
+                            .child(
+                                small(active_mode)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if active_mode == "Full access" {
+                                        ink::danger()
+                                    } else {
+                                        ink::text()
+                                    }),
+                            ),
+                    )
+                    .child(hairline().my(px(2.)))
+                    .child(
+                        column()
+                            .px(px(8.))
+                            .pt(px(6.))
+                            .pb(px(4.))
+                            .gap(px(2.))
+                            .child(small("Default for new chats").font_weight(FontWeight::SEMIBOLD))
+                            .child(small(
+                                "New chats start with this mode; this chat stays unchanged.",
+                            )),
+                    );
+            } else {
                 header = header.child(
                     view()
-                        .px(px(8.))
-                        .pb(px(6.))
-                        .child(small("This chat won’t change.")),
+                        .p(px(8.))
+                        .child(small("Default for new chats").font_weight(FontWeight::SEMIBOLD)),
                 );
             }
-            let mut options_col = column().gap(px(0.));
+            let mut options_col = column().gap(px(2.));
             for mode in Posture::ALL {
                 options_col = options_col.child(
                     column()
                         .p(px(8.))
+                        .rounded(px(R_SM))
                         .cursor_pointer()
                         .hover(|s| s.bg(ink::hover()))
                         .child(
@@ -91,6 +126,7 @@ pub(crate) fn approval_control(store: Store, live: bool) -> View {
             }
             let menu = column()
                 .gap(px(0.))
+                .rounded(px(R_MD))
                 .bg(ink::card)
                 .border_1()
                 .border_color(ink::line_strong)
