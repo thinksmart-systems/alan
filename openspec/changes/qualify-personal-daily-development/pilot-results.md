@@ -212,3 +212,23 @@ covers A1 and A3a, including the connection failures. The Step 2 probe uses macO
   attribution and replay only. No external client or model quality claim.
 
 These are regression checks. Formal sampling remains at 0/50 tasks.
+
+## D2 macOS `pnpm`/Node calibration — 2026-12-25
+
+Preflight calibration on installed `alan 0.1.15-beta.20261224.356` (`c88c9fa`, macOS arm64, `seatbelt`, isolated `governed` mode, `--ephemeral --no-resume-update`, `pnpm 12.29.0`, `node v26.15.0` via `mise`). Primary repository checkouts remained untouched and zero push/deploy commands ran. Formal qualification progress remains **0/50 tasks / 0/14 days**.
+
+### Observed findings (retained verbatim)
+
+1. **Layer 1 Secret Guard excludes `~/Library/pnpm/store`**: `alan host grant save cal-pnpm-store /Users/morris/Library/pnpm/store --access read-only` failed closed with `host path falls under Layer 1 Secret Guard structural exclusion and cannot be mounted`, confirming full `~/Library` structural protection remains enforced. Host pre-bootstrap (`pnpm install --frozen-lockfile --offline`) in a disposable copy completed in `587 ms` (`139` packages reused offline).
+2. **`pnpm` 12 global config crash under macOS Seatbelt (`exit 1`)**: Against the pre-bootstrapped disposable `alan/website` copy (`302,052` input / `7,472` output / `3,067` reasoning tokens):
+   - `pnpm --version` (`12.29.0`) and `node --version` (`v26.15.0`) exited `0` (emitting non-fatal `mise WARN failed to write cache file` stderr lines against denied `~/Library/Caches/mise`).
+   - `pnpm typecheck` failed with `exit 1`: `Error: × load configuration ╰─▶ Failed to read pnpm-workspace.yaml at <unmapped-host-path>/Preferences/pnpm/config.yaml: Operation not permitted (os error 1)` because unset `XDG_CONFIG_HOME` caused `pnpm` 12 to probe denied `~/Library/Preferences/pnpm/config.yaml`.
+   - Diagnostic confirmation (not a workspace edit): redirecting `XDG_CONFIG_HOME` away from `~/Library` made `pnpm typecheck` (`tsc --noEmit`) pass cleanly (`exit 0`, zero diagnostics).
+3. **`pnpm build` environment boundaries (`exit 1`, `dist/` not produced)**:
+   - Even with `XDG_CONFIG_HOME` redirected, `vite build` failed in `@cloudflare/vite-plugin` with `Error: listen EPERM: operation not permitted 127.0.0.1` because default deny-network Seatbelt blocks loopback listeners.
+   - `website/site-data.ts:16` resolves `../CHANGELOG.md`, so `alan/website` must be mounted as a full `alan` repo worktree rather than a standalone `website/` copy.
+
+### Follow-up ownership
+
+- Shared-owner sandbox fix (redirecting unset/denied `XDG_CONFIG_HOME` to `~/.config` on macOS Seatbelt without weakening `~/Library` or `~/.config/gh` Layer 1 Secret Guard denials) is tracked separately; a fresh candidate must rerun D2 before marking `2.3` complete.
+- Operating boundaries from this calibration are frozen in [frozen-sample-plan.md](frozen-sample-plan.md).

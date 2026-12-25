@@ -14,9 +14,9 @@ Open the scoped changes in sequence. Verify the current main after each merge.
 
 ## 1. Delivery bookkeeping and pilot
 - [x] 1.1 Verify the merged canonical closure of Linux, installation, repeated development and composer; validate exact deltas, archive references and current disposition receipts. See [post-merge verification](planning-delivery.md#post-merge-verification--2026-10-23).
-- [ ] 1.2 Freeze a finite pilot plan and isolated Alan/website snapshots; verify the primary website checkout and its deployment remain unchanged.
+- [x] 1.2 Freeze a finite pilot plan and isolated Alan/website snapshots; verify the primary website checkout and its deployment remain unchanged. See [frozen-sample-plan.md](frozen-sample-plan.md) and [D2 macOS calibration](pilot-results.md#d2-macos-pnpmnode-calibration--2026-12-25).
 - [x] 1.3 Collect real-task interruption and failure evidence through a standard macOS terminal; self-check ledger accounting against every admitted task and retained output. See [the two-task preflight](pilot-results.md); formal sampling is still unstarted.
-- [ ] 1.4 Freeze numeric budgets, task mix, comparison subset and counting rules before formal qualification; verify pilot outcomes cannot be substituted for formal results.
+- [x] 1.4 Freeze numeric budgets, task mix, comparison subset and counting rules before formal qualification; verify pilot outcomes cannot be substituted for formal results. See [frozen-sample-plan.md](frozen-sample-plan.md); formal progress remains `0/50 tasks / 0/14 days`.
 
 ## 2. Capability prerequisites and observed fixes
 - [x] 2.1 Verify merged project-delegation and continuity deliveries and actual installed binary; keep full-trust evidence in its own cohort. Verified `alan 0.1.11-beta.20261125.27` (`seatbelt`, default `Governed` mode; 0 full-trust runs) across CLI discovery, `--grant` + `--no-resume-update`, `alan project bind`/`status`, `alan workflow draft`, and live interactive PTY (`/help`, `/streams`, `/summary`); see [the 2026-11-25 live beta dogfooding pilot](pilot-results.md#live-beta-dogfooding-pilot--2026-11-25-alan-0111-beta2026112527).
