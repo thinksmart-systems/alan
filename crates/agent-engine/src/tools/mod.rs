@@ -56,12 +56,12 @@ pub use sandbox::{
 };
 pub(crate) use sandbox::{parse_standalone_cd, review_command};
 pub use sandbox_backend::{
-    LinuxReificationCapability, LinuxReificationCapabilityReport, LinuxReificationStatus,
-    LinuxReifiedNamespaceBackendReadiness, SandboxBackendKind, active_backend_name,
-    active_backend_path_mode, confines_network, detect_backend, detect_projection_backend,
-    linux_reified_namespace_backend_readiness, os_backend_active,
-    preferred_linux_backend_with_reification, preferred_linux_backend_with_reification_and_runner,
-    probe_linux_reification, seatbelt_profile,
+    LandlockFsPlan, LinuxReificationCapability, LinuxReificationCapabilityReport,
+    LinuxReificationStatus, LinuxReifiedNamespaceBackendReadiness, MAX_LAYER2_SCAN_ENTRIES,
+    SandboxBackendKind, active_backend_name, active_backend_path_mode, confines_network,
+    detect_backend, detect_projection_backend, linux_reified_namespace_backend_readiness,
+    os_backend_active, plan_landlock_fs_anchored, preferred_linux_backend_with_reification,
+    preferred_linux_backend_with_reification_and_runner, probe_linux_reification, seatbelt_profile,
 };
 
 /// Even a malformed guest request must bypass native shell shortcuts and retries.

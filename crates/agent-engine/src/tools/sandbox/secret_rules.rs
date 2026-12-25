@@ -6,7 +6,12 @@
 //! case-folding in one internal module so `Sandbox`, `SandboxSpec`,
 //! `path_literals`, `path_safety`, `seatbelt`, and `landlock_rules` never drift.
 
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+
+const MAX_SYMLINK_HOPS: usize = 40;
 
 /// Return `true` when `name` matches a Layer 2 secret filename pattern:
 /// `.env`, `.env.*` (excluding `.env.example`, `.env.sample`, `.env.template`),
@@ -81,27 +86,110 @@ pub(in crate::tools) fn lexically_normalize_path(path: &Path) -> PathBuf {
     normalized
 }
 
-/// Canonicalize `path` or, when the leaf does not exist yet, canonicalize its
-/// deepest existing ancestor and re-attach the remaining relative tail.
-pub(in crate::tools) fn canonicalize_preserving_missing_suffix(path: &Path) -> Option<PathBuf> {
-    if let Ok(canonical) = dunce::canonicalize(path) {
-        return Some(canonical);
+/// Expand symlinks component-by-component (including dangling, chained, and
+/// relative symlink targets) with a bounded hop count, then canonicalize the
+/// deepest existing ancestor while preserving any missing trailing suffix.
+///
+/// Returns `None` on symlink loops or non-`NotFound` metadata errors so callers
+/// fail closed.
+pub(in crate::tools) fn resolve_path_expanding_symlinks(path: &Path) -> Option<PathBuf> {
+    let mut queue: VecDeque<Component<'_>> = path.components().collect();
+    let mut owned_queue: VecDeque<OsString> = VecDeque::new();
+    let mut current = PathBuf::new();
+
+    while let Some(comp) = queue.pop_front() {
+        match comp {
+            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
+            Component::RootDir => current.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => owned_queue.push_back(OsString::from("..")),
+            Component::Normal(part) => owned_queue.push_back(part.to_os_string()),
+        }
     }
+
+    let mut hops = 0usize;
+    while let Some(part) = owned_queue.pop_front() {
+        if part == "." {
+            continue;
+        }
+        if part == ".." {
+            if matches!(current.components().next_back(), Some(Component::Normal(_))) {
+                current.pop();
+            } else if !current.has_root() {
+                current.push("..");
+            }
+            continue;
+        }
+        let candidate = current.join(&part);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                hops += 1;
+                if hops > MAX_SYMLINK_HOPS {
+                    return None;
+                }
+                let target = std::fs::read_link(&candidate).ok()?;
+                let mut expanded = Vec::new();
+                for comp in target.components() {
+                    match comp {
+                        Component::Prefix(prefix) => {
+                            current = PathBuf::from(prefix.as_os_str());
+                        }
+                        Component::RootDir => {
+                            if current
+                                .components()
+                                .any(|c| matches!(c, Component::Prefix(_)))
+                            {
+                                current.push(comp.as_os_str());
+                            } else {
+                                current = PathBuf::from(comp.as_os_str());
+                            }
+                        }
+                        Component::CurDir => {}
+                        Component::ParentDir => expanded.push(OsString::from("..")),
+                        Component::Normal(seg) => expanded.push(seg.to_os_string()),
+                    }
+                }
+                for seg in expanded.into_iter().rev() {
+                    owned_queue.push_front(seg);
+                }
+            }
+            Ok(_) => {
+                current = candidate;
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                current = candidate;
+            }
+            Err(_) => return None,
+        }
+    }
+
     let mut suffix = Vec::new();
-    let mut current = Some(path);
-    while let Some(candidate) = current {
-        if let Ok(canonical_ancestor) = dunce::canonicalize(candidate) {
+    let mut ancestor = current.as_path();
+    loop {
+        if let Ok(canonical_ancestor) = dunce::canonicalize(ancestor) {
             let mut resolved = canonical_ancestor;
             for part in suffix.into_iter().rev() {
                 resolved.push(part);
             }
             return Some(resolved);
         }
-        let file_name = candidate.file_name()?;
+        let Some(file_name) = ancestor.file_name() else {
+            break;
+        };
         suffix.push(file_name.to_os_string());
-        current = candidate.parent();
+        match ancestor.parent() {
+            Some(parent) if parent != ancestor => ancestor = parent,
+            _ => break,
+        }
     }
-    None
+    Some(lexically_normalize_path(&current))
+}
+
+/// Canonicalize `path` (expanding symlinks, including dangling symlinks) or,
+/// when the leaf does not exist yet, canonicalize its deepest existing ancestor
+/// and re-attach the remaining relative tail.
+pub(in crate::tools) fn canonicalize_preserving_missing_suffix(path: &Path) -> Option<PathBuf> {
+    resolve_path_expanding_symlinks(path)
 }
 
 /// Return the lexically normalized form of `path` together with its resolved
@@ -232,5 +320,40 @@ mod tests {
         assert!(!is_layer2_secret_filename(".env.sample"));
         assert!(!is_layer2_secret_filename(".env.template"));
         assert!(!is_layer2_secret_filename("config.json"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_path_expanding_symlinks_follows_dangling_and_blocks_loops() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dunce::canonicalize(dir.path()).expect("canonical root");
+        let repo = root.join("repo");
+        let ssh = root.join(".ssh");
+        std::fs::create_dir_all(&repo).expect("repo");
+        std::fs::create_dir_all(&ssh).expect("ssh");
+
+        let dangling_ssh = repo.join("dangling_ssh");
+        symlink(ssh.join("new_key"), &dangling_ssh).expect("dangling ssh symlink");
+        assert_eq!(
+            resolve_path_expanding_symlinks(&dangling_ssh),
+            Some(ssh.join("new_key"))
+        );
+
+        let chain_hop = repo.join("hop");
+        let chain_start = repo.join("start");
+        symlink("../.ssh/chained_key", &chain_hop).expect("relative hop symlink");
+        symlink("hop", &chain_start).expect("chain start symlink");
+        assert_eq!(
+            resolve_path_expanding_symlinks(&chain_start),
+            Some(ssh.join("chained_key"))
+        );
+
+        let loop_a = repo.join("loop_a");
+        let loop_b = repo.join("loop_b");
+        symlink(&loop_b, &loop_a).expect("loop_a");
+        symlink(&loop_a, &loop_b).expect("loop_b");
+        assert_eq!(resolve_path_expanding_symlinks(&loop_a), None);
     }
 }

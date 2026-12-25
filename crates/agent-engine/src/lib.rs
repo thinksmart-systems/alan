@@ -59,6 +59,11 @@ pub use llm::{
     ProviderCapabilities, ReusableLlmClient, TokenUsage, ToolCall, ToolDefinition,
 };
 pub use models::{ModelCatalog, ModelCatalogProvider, ModelInfo};
+pub use policy::taint::{
+    classify_taint_gated_action, classify_taint_gated_action_with_confinement,
+    classify_taint_in_tool_payload, classify_taint_ingestion, classify_untrusted_mount_path,
+    collect_call_absolute_paths, collect_tool_payload_paths,
+};
 pub use policy::{
     GitPushDelegationScope, PolicyAction, PolicyDecision, PolicyEngine, PolicyRule,
     TaintEgressCategory, TaintGatedAction, TrustPosture, TrustPostureError,

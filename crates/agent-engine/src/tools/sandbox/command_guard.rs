@@ -9,14 +9,13 @@ use super::path_literals::{
     path_like_subtokens, token_path_role,
 };
 use super::path_safety::{existing_regular_file_has_multiple_links, protected_path_component};
-use super::secret_rules::lexically_normalize_path;
+use super::secret_rules::{lexically_normalize_path, resolve_path_expanding_symlinks};
 use super::shell_syntax::{
     ShellToken, normalize_shell_line_continuations, shell_commands, shell_tokens_with_spans,
     validate_shell_features,
 };
 use super::{PathCheckMode, Sandbox};
 use anyhow::{Result, anyhow};
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 impl Sandbox {
@@ -117,7 +116,8 @@ impl Sandbox {
     }
 
     pub(super) fn ensure_path_not_protected(&self, path: &Path, action: &str) -> Result<()> {
-        if let Some(component) = self.protected_subpath_component(path) {
+        let resolved_path = self.resolve_path_or_fail_closed(path, action)?;
+        if let Some(component) = self.protected_subpath_component_resolved(&resolved_path) {
             return Err(anyhow!(
                 "Sandbox backend {} blocks {} under protected subpath {}: {}",
                 self.backend_name(),
@@ -145,7 +145,7 @@ impl Sandbox {
         if self.trust_posture.is_unsandboxed_host_account() {
             return Ok(());
         }
-        let resolved = self.normalized_path(path);
+        let resolved = self.resolve_path_or_fail_closed(path, action)?;
         let redacted_name = [path, resolved.as_path()]
             .into_iter()
             .find_map(|candidate| {
@@ -161,7 +161,7 @@ impl Sandbox {
     }
 
     pub(super) fn ensure_path_not_read_denied(&self, path: &Path, action: &str) -> Result<()> {
-        let resolved_path = self.resolved_path_with_existing_parents(path);
+        let resolved_path = self.resolve_path_or_fail_closed(path, action)?;
         let lexical_path = lexically_normalize_path(&if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -211,8 +211,7 @@ impl Sandbox {
             })
     }
 
-    fn protected_subpath_component(&self, path: &Path) -> Option<&'static str> {
-        let resolved_path = self.resolved_path_with_existing_parents(path);
+    fn protected_subpath_component_resolved(&self, resolved_path: &Path) -> Option<&'static str> {
         for root in &self.spec.writable_roots {
             let canonical_root = self
                 .canonicalize(root)
@@ -236,51 +235,20 @@ impl Sandbox {
         None
     }
 
-    pub(super) fn normalized_path(&self, path: &Path) -> PathBuf {
+    fn resolve_path_or_fail_closed(&self, path: &Path, action: &str) -> Result<PathBuf> {
         let absolute_path = if path.is_absolute() {
             path.to_path_buf()
         } else {
             self.primary_host_root().join(path)
         };
-        if absolute_path.exists() {
-            self.canonicalize(&absolute_path)
-                .unwrap_or_else(|_| lexically_normalize_path(&absolute_path))
-        } else {
-            lexically_normalize_path(&absolute_path)
-        }
-    }
-
-    pub(super) fn resolved_path_with_existing_parents(&self, path: &Path) -> PathBuf {
-        let absolute_path = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.primary_host_root().join(path)
-        };
-        if absolute_path.exists() {
-            return self.normalized_path(&absolute_path);
-        }
-
-        let normalized = lexically_normalize_path(&absolute_path);
-        let mut current = absolute_path.as_path();
-        let mut suffix = Vec::<OsString>::new();
-        while !current.exists() {
-            let Some(name) = current.file_name() else {
-                return self.resolved_path_with_existing_parents(&normalized);
-            };
-            suffix.push(name.to_os_string());
-            let Some(parent) = current.parent() else {
-                return lexically_normalize_path(&absolute_path);
-            };
-            current = parent;
-        }
-
-        let mut resolved = self
-            .canonicalize(current)
-            .unwrap_or_else(|_| lexically_normalize_path(current));
-        for component in suffix.iter().rev() {
-            resolved.push(component);
-        }
-        resolved
+        resolve_path_expanding_symlinks(&absolute_path).ok_or_else(|| {
+            anyhow!(
+                "Sandbox backend {} blocks {} because path symlinks cannot be safely resolved: {}",
+                self.backend_name(),
+                action,
+                path.display()
+            )
+        })
     }
 
     fn validate_command_path_candidate(

@@ -347,35 +347,11 @@ impl Sandbox {
             .unwrap_or_else(|_| lexically_normalize_path(root));
         let normalized_root = lexically_normalize_path(root);
 
-        // For existing paths, use canonical path
-        if absolute_path.exists() {
-            let canonical_path = self
-                .canonicalize(absolute_path)
-                .unwrap_or_else(|_| lexically_normalize_path(absolute_path));
-            let normalized_path = lexically_normalize_path(&canonical_path);
-            return canonical_path.starts_with(&canonical_root)
-                || normalized_path.starts_with(&normalized_root);
-        }
-
-        // For new files, check that existing parent directories are within an
-        // allowed writable root.
-        let mut current = absolute_path.parent();
-        while let Some(parent) = current {
-            if parent.exists() {
-                let canonical_parent = self
-                    .canonicalize(parent)
-                    .unwrap_or_else(|_| lexically_normalize_path(parent));
-                let normalized_parent = lexically_normalize_path(&canonical_parent);
-                return canonical_parent.starts_with(&canonical_root)
-                    || normalized_parent.starts_with(&normalized_root);
-            }
-            current = parent.parent();
-        }
-
-        // If no parent exists, check if the path itself starts with the allowed root.
-        let normalized_path = lexically_normalize_path(absolute_path);
-        normalized_path.starts_with(&canonical_root)
-            || normalized_path.starts_with(&normalized_root)
+        let Some(resolved) = secret_rules::resolve_path_expanding_symlinks(absolute_path) else {
+            return false;
+        };
+        let normalized_resolved = lexically_normalize_path(&resolved);
+        resolved.starts_with(&canonical_root) || normalized_resolved.starts_with(&normalized_root)
     }
 
     /// Read a file within the host_mount

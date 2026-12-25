@@ -56,6 +56,7 @@ pub use host_projection::{
     DEFAULT_HOST_PROJECTION_MOUNT, GuardedHostProjection, HostProjectionConfig,
     ProjectionBridgeMode,
 };
+pub use mount_adapter::{WorkstationHostMountExportAdapter, WorkstationMountExport};
 #[cfg(any(test, feature = "test-utils"))]
 pub use simulated_substrate::SimulatedVmSubstrate;
 pub use substrate::{

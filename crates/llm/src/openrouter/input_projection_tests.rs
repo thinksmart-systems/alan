@@ -112,3 +112,38 @@ fn falls_back_when_typed_text_projects_to_nothing() {
 
     assert_eq!(content, "fallback");
 }
+
+#[test]
+fn openrouter_openai_reasoning_detection_strips_route_tags() {
+    for reasoning_model in [
+        "openai/gpt-5",
+        "openai/gpt-5:online",
+        "openai/gpt-5-mini:free",
+        "openai/o1",
+        "openai/o1:free",
+        "openai/o3",
+        "openai/o3:online",
+        "openai/o3-mini:nitro",
+        "openai/o4",
+        "openai/o4:beta",
+        "openai/o4-mini:online",
+    ] {
+        assert!(
+            is_openrouter_openai_reasoning_model(reasoning_model),
+            "expected `{reasoning_model}` to classify as an OpenAI reasoning model"
+        );
+    }
+
+    for non_reasoning_model in [
+        "openai/gpt-4o:free",
+        "openai/gpt-4.1:nitro",
+        "anthropic/claude-sonnet-4-5:beta",
+        "deepseek/deepseek-chat:free",
+        "o3:online",
+    ] {
+        assert!(
+            !is_openrouter_openai_reasoning_model(non_reasoning_model),
+            "expected `{non_reasoning_model}` not to classify as an OpenRouter OpenAI reasoning model"
+        );
+    }
+}
