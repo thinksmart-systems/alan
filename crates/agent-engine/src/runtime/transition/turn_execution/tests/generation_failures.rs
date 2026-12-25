@@ -687,10 +687,9 @@ async fn reasoning_exhausted_empty_completion_retries_with_lower_effort_within_b
 
 #[tokio::test]
 async fn reasoning_exhausted_empty_completion_exhausts_retries_with_truthful_diagnostic() {
-    let attempts = usize::try_from(crate::retry::DEFAULT_MAX_RETRIES).unwrap_or(0) + 1;
     let requests = Arc::new(Mutex::new(Vec::new()));
     let mut state = reasoning_exhausted_state(
-        (0..attempts).map(|_| reasoning_exhausted_reply()).collect(),
+        (0..5).map(|_| reasoning_exhausted_reply()).collect(),
         Arc::clone(&requests),
     );
     let cancel = CancellationToken::new();
@@ -713,5 +712,183 @@ async fn reasoning_exhausted_empty_completion_exhausts_retries_with_truthful_dia
             .contains("exhausted max_tokens during reasoning"),
         "unexpected error: {error}"
     );
-    assert_eq!(requests.lock().unwrap().len(), attempts);
+    let captured = requests.lock().unwrap();
+    // High -> Medium -> Low; aborts at floor effort instead of burning another Low attempt.
+    assert_eq!(captured.len(), 3);
+    assert_eq!(
+        captured
+            .iter()
+            .map(|r| r.reasoning.effort)
+            .collect::<Vec<_>>(),
+        vec![
+            Some(alan_agent_protocol::ReasoningEffort::High),
+            Some(alan_agent_protocol::ReasoningEffort::Medium),
+            Some(alan_agent_protocol::ReasoningEffort::Low),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn reasoning_exhausted_detects_openai_reasoning_tokens_and_anthropic_redacted_thinking() {
+    for exhausted in [
+        GenerationResponse {
+            content: String::new(),
+            thinking: None,
+            thinking_signature: None,
+            redacted_thinking: Vec::new(),
+            tool_calls: Vec::new(),
+            usage: Some(crate::llm::TokenUsage {
+                prompt_tokens: 50,
+                cached_prompt_tokens: None,
+                cache_creation_tokens: None,
+                completion_tokens: 4096,
+                total_tokens: 4146,
+                reasoning_tokens: Some(4096),
+                cost_usd: None,
+            }),
+            finish_reason: Some("length".to_string()),
+            provider_response_id: None,
+            provider_response_status: None,
+            warnings: Vec::new(),
+        },
+        GenerationResponse {
+            content: String::new(),
+            thinking: None,
+            thinking_signature: None,
+            redacted_thinking: vec!["redacted-thinking-payload".to_string()],
+            tool_calls: Vec::new(),
+            usage: None,
+            finish_reason: Some("max_tokens".to_string()),
+            provider_response_id: None,
+            provider_response_status: None,
+            warnings: Vec::new(),
+        },
+    ] {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut state = reasoning_exhausted_state(
+            vec![
+                exhausted,
+                super::turn_execution::scripted_reply("Recovered after step-down."),
+            ],
+            Arc::clone(&requests),
+        );
+        let cancel = CancellationToken::new();
+        let mut emit = |_event: Event| async {};
+        let result = run_turn_with_cancel(
+            &mut state,
+            TurnRunKind::NewTurn,
+            Some(vec![ContentPart::text("Solve step by step.")]),
+            &mut emit,
+            &cancel,
+            None,
+        )
+        .await;
+        assert!(result.is_ok(), "{:?}", result.err());
+        let captured = requests.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(
+            captured[0].reasoning.effort,
+            Some(alan_agent_protocol::ReasoningEffort::High)
+        );
+        assert_eq!(
+            captured[1].reasoning.effort,
+            Some(alan_agent_protocol::ReasoningEffort::Medium)
+        );
+    }
+}
+
+#[tokio::test]
+async fn reasoning_exhausted_aborts_immediately_at_floor_effort() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let mut state = reasoning_exhausted_state(
+        vec![reasoning_exhausted_reply(), reasoning_exhausted_reply()],
+        Arc::clone(&requests),
+    );
+    state.runtime_config.request_control_intent = crate::RequestControlIntent::reasoning_effort(
+        Some(alan_agent_protocol::ReasoningEffort::Low),
+    );
+    let cancel = CancellationToken::new();
+    let mut emit = |_event: Event| async {};
+
+    let err = run_turn_with_cancel(
+        &mut state,
+        TurnRunKind::NewTurn,
+        Some(vec![ContentPart::text("Already at floor.")]),
+        &mut emit,
+        &cancel,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("exhausted max_tokens during reasoning")
+    );
+    assert_eq!(requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn pool_provider_does_not_pin_primary_supported_reasoning_efforts() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let mut state = reasoning_exhausted_state(
+        vec![
+            reasoning_exhausted_reply(),
+            super::turn_execution::scripted_reply("Pool fallback recovered."),
+        ],
+        Arc::clone(&requests),
+    );
+    // Simulate a pool whose primary candidate is gemini-3-pro (only Low/High) while a fallback
+    // candidate supports Medium. Pool turns must not pin the primary candidate's effort list.
+    let primary_cfg = crate::Config {
+        llm_provider: crate::config::LlmProvider::GoogleGeminiGenerateContent,
+        google_gemini_generate_content_model: "gemini-3-pro-preview".to_string(),
+        ..Default::default()
+    };
+    let callable = crate::runtime::model_binding::CapturedCallable {
+        identity: crate::runtime::model_binding::CallableIdentity {
+            profile: "coding".to_string(),
+            provider: "pool".to_string(),
+            model: "gemini-3-pro-preview".to_string(),
+            credential_ref: None,
+            revision: "default-pool:test".to_string(),
+        },
+        root: state.agent_files().root_transport().clone(),
+        connection: "default".to_string(),
+        config: primary_cfg,
+    };
+    let binding = crate::runtime::model_binding::InputBinding {
+        callable_binding: callable.identity.clone(),
+        request_controls: crate::ResolvedRequestControls {
+            reasoning: alan_agent_protocol::ReasoningControls {
+                effort: Some(alan_agent_protocol::ReasoningEffort::High),
+            },
+            source: crate::RequestControlSource::TurnOverride,
+            diagnostics: Vec::new(),
+        },
+    };
+    *state
+        .environment
+        .active_binding
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = Some((binding, callable));
+
+    let cancel = CancellationToken::new();
+    let mut emit = |_event: Event| async {};
+    let result = run_turn_with_cancel(
+        &mut state,
+        TurnRunKind::NewTurn,
+        Some(vec![ContentPart::text("Run via pool.")]),
+        &mut emit,
+        &cancel,
+        None,
+    )
+    .await;
+    assert!(result.is_ok(), "{:?}", result.err());
+    let captured = requests.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(
+        captured[1].reasoning.effort,
+        Some(alan_agent_protocol::ReasoningEffort::Medium),
+        "pool turns must step High -> Medium instead of pinning primary Gemini 3 Pro [Low, High]"
+    );
 }

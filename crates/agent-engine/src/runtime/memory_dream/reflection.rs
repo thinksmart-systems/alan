@@ -26,10 +26,10 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
 use crate::evidence::redact_secret_tokens;
+use crate::rollout::RolloutItem;
 use crate::rollout::decision_point_eval::{
     DecisionPoint, DecisionPointKind, extract_decision_points,
 };
-use crate::rollout::{RolloutItem, RolloutRecorder};
 
 pub use super::reflection_scripts::{
     AppliedCompanionScriptOutcome, ProposedSkillScript, ReflectionDimension,
@@ -537,7 +537,7 @@ pub fn apply_reflection_proposal(
     let prior_text = prior_bytes
         .as_deref()
         .map(|b| String::from_utf8_lossy(b).into_owned());
-    let updated = render_applied_content(prior_text.as_deref(), &proposal);
+    let updated = render_applied_content(prior_text.as_deref(), &proposal)?;
     let scrubbed = redact_secret_tokens(&updated);
 
     if is_skill_target {
@@ -795,55 +795,12 @@ pub async fn load_rollout_items_for_proposals(
     rollouts_dir: &Path,
     proposals: &[DreamReflectionProposal],
 ) -> BTreeMap<String, Vec<RolloutItem>> {
-    let cited: BTreeSet<&str> = proposals
-        .iter()
-        .flat_map(|p| p.evidence_rollouts.iter().map(String::as_str))
-        .collect();
-    if cited.is_empty() || !rollouts_dir.is_dir() {
-        return BTreeMap::new();
-    }
-
-    let Ok(entries) = fs::read_dir(rollouts_dir) else {
-        return BTreeMap::new();
-    };
-    let mut paths: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().is_some_and(|ext| ext == "jsonl"))
-        .collect();
-    paths.sort();
-
-    let mut out = BTreeMap::new();
-    for path in paths {
-        if out.len() >= cited.len() {
-            break;
-        }
-        if super::is_rollout_writer_locked(&path).unwrap_or(true) {
-            continue;
-        }
-        let Ok(items) = RolloutRecorder::load_history(&path).await else {
-            continue;
-        };
-        let rollout_id = items
-            .iter()
-            .find_map(|item| match item {
-                RolloutItem::AgentMachineMeta(meta) if !meta.rollout_id.trim().is_empty() => {
-                    Some(meta.rollout_id.trim().to_string())
-                }
-                _ => None,
-            })
-            .or_else(|| {
-                path.file_stem()
-                    .and_then(|s| s.to_str())
-                    .map(str::to_string)
-            });
-        if let Some(id) = rollout_id
-            && cited.contains(id.as_str())
-        {
-            out.insert(id, items);
-        }
-    }
-    out
+    super::reflection_judge::load_rollout_items_for_proposals_with_known(
+        rollouts_dir,
+        &[],
+        proposals,
+    )
+    .await
 }
 
 fn sort_proposals_by_evidence(proposals: &mut [DreamReflectionProposal]) {

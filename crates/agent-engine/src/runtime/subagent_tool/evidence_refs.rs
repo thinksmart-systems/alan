@@ -1,7 +1,6 @@
 //! Fail-closed read-only projection of upstream child evidence and owner goals.
 
 use std::io::Read;
-use std::path::Path;
 
 use alan_agent_protocol::{SpawnGoalRef, SpawnHostMount, SpawnSpec};
 use serde::Deserialize;
@@ -19,6 +18,7 @@ struct StoredGoalDocument {
     id: String,
     revision: u64,
     grant: String,
+    grant_revision: u64,
     requirements: StoredGoalRequirements,
 }
 
@@ -46,7 +46,7 @@ pub(super) async fn apply_spawn_pointers(
     spec: &mut SpawnSpec,
 ) -> std::result::Result<(), Box<PrelaunchFailure>> {
     if let Some(goal) = goal_ref {
-        let section = resolve_owner_goal_objective(runtime.goals_dir(), goal, source_host_mounts)?;
+        let section = resolve_owner_goal_objective(runtime, goal, source_host_mounts).await?;
         spec.launch.task.push_str("\n\n");
         spec.launch.task.push_str(&section);
     }
@@ -246,101 +246,74 @@ fn format_upstream_evidence_block(matched: &MatchedUpstreamRun, raw_body: &str) 
     format!("[{}]\n{}", header.join(" "), raw_body)
 }
 
-fn resolve_owner_goal_objective(
-    goals_dir: Option<&Path>,
+fn goal_unavailable(goal_id: &str) -> Box<PrelaunchFailure> {
+    Box::new(PrelaunchFailure {
+        status: "goal_unavailable".to_string(),
+        error_kind: "goal_unavailable".to_string(),
+        message: format!("Owner goal '{goal_id}' is unavailable."),
+        delegated_result: None,
+    })
+}
+
+fn parse_saved_grant_revision(provenance: &str) -> Option<u64> {
+    provenance
+        .strip_prefix("saved-grant-rev-")?
+        .parse::<u64>()
+        .ok()
+}
+
+async fn resolve_owner_goal_objective(
+    runtime: &DelegatedSkillRuntime<'_>,
     goal_ref: &SpawnGoalRef,
     host_mounts: &[SpawnHostMount],
 ) -> std::result::Result<String, Box<PrelaunchFailure>> {
-    let Some(goals_dir) = goals_dir else {
-        return Err(Box::new(PrelaunchFailure {
-            status: "goal_unavailable".to_string(),
-            error_kind: "goal_unavailable".to_string(),
-            message: "Owner goal store is unavailable in this runtime.".to_string(),
-            delegated_result: None,
-        }));
+    let Some(goals_dir) = runtime.goals_dir() else {
+        return Err(goal_unavailable(&goal_ref.id));
     };
 
     let path = goals_dir.join(format!("{}.json", goal_ref.id));
-    let meta = std::fs::symlink_metadata(&path).map_err(|_| {
-        Box::new(PrelaunchFailure {
-            status: "goal_unavailable".to_string(),
-            error_kind: "goal_unavailable".to_string(),
-            message: format!("Owner goal '{}' was not found.", goal_ref.id),
-            delegated_result: None,
-        })
-    })?;
+    let meta = std::fs::symlink_metadata(&path).map_err(|_| goal_unavailable(&goal_ref.id))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(Box::new(PrelaunchFailure {
-            status: "goal_unavailable".to_string(),
-            error_kind: "goal_unavailable".to_string(),
-            message: format!("Owner goal '{}' is not a regular file.", goal_ref.id),
-            delegated_result: None,
-        }));
+        return Err(goal_unavailable(&goal_ref.id));
     }
 
-    let file = std::fs::File::open(&path).map_err(|_| {
-        Box::new(PrelaunchFailure {
-            status: "goal_unavailable".to_string(),
-            error_kind: "goal_unavailable".to_string(),
-            message: format!("Owner goal '{}' could not be opened.", goal_ref.id),
-            delegated_result: None,
-        })
-    })?;
+    let file = std::fs::File::open(&path).map_err(|_| goal_unavailable(&goal_ref.id))?;
     let mut raw = Vec::new();
     file.take(MAX_GOAL_FILE_BYTES + 1)
         .read_to_end(&mut raw)
-        .map_err(|_| {
-            Box::new(PrelaunchFailure {
-                status: "goal_unavailable".to_string(),
-                error_kind: "goal_unavailable".to_string(),
-                message: format!("Owner goal '{}' could not be read.", goal_ref.id),
-                delegated_result: None,
-            })
-        })?;
+        .map_err(|_| goal_unavailable(&goal_ref.id))?;
     if raw.len() as u64 > MAX_GOAL_FILE_BYTES {
-        return Err(Box::new(PrelaunchFailure {
-            status: "goal_unavailable".to_string(),
-            error_kind: "goal_unavailable".to_string(),
-            message: format!("Owner goal '{}' exceeds size limit.", goal_ref.id),
-            delegated_result: None,
-        }));
+        return Err(goal_unavailable(&goal_ref.id));
     }
 
-    let doc: StoredGoalDocument = serde_json::from_slice(&raw).map_err(|_| {
-        Box::new(PrelaunchFailure {
-            status: "goal_unavailable".to_string(),
-            error_kind: "goal_unavailable".to_string(),
-            message: format!("Owner goal '{}' is malformed.", goal_ref.id),
-            delegated_result: None,
-        })
-    })?;
+    let doc: StoredGoalDocument =
+        serde_json::from_slice(&raw).map_err(|_| goal_unavailable(&goal_ref.id))?;
 
     if doc.id != goal_ref.id {
-        return Err(Box::new(PrelaunchFailure {
-            status: "goal_identity_mismatch".to_string(),
-            error_kind: "goal_identity_mismatch".to_string(),
-            message: "Owner goal identity does not match requested goal_ref.id.".to_string(),
-            delegated_result: None,
-        }));
+        return Err(goal_unavailable(&goal_ref.id));
+    }
+    // Verify live grant authorization and saved grant revision BEFORE comparing
+    // goal revisions so unauthorized callers cannot probe doc.grant or doc.revision.
+    if !host_mounts.iter().any(|mount| mount.grant == doc.grant) {
+        return Err(goal_unavailable(&goal_ref.id));
+    }
+    let live_grant_matches = matches!(
+        runtime.host_mount_requests.grant_summary(&doc.grant).await,
+        Ok(Some(summary))
+            if summary.active
+                && summary.id == doc.grant
+                && parse_saved_grant_revision(&summary.provenance) == Some(doc.grant_revision)
+    );
+    if !live_grant_matches {
+        return Err(goal_unavailable(&goal_ref.id));
     }
     if doc.revision != goal_ref.revision {
         return Err(Box::new(PrelaunchFailure {
             status: "stale_goal".to_string(),
             error_kind: "stale_goal".to_string(),
             message: format!(
-                "Owner goal '{}' is at revision {}, not requested revision {}.",
-                goal_ref.id, doc.revision, goal_ref.revision
-            ),
-            delegated_result: None,
-        }));
-    }
-    if !host_mounts.iter().any(|mount| mount.grant == doc.grant) {
-        return Err(Box::new(PrelaunchFailure {
-            status: "goal_grant_mismatch".to_string(),
-            error_kind: "goal_grant_mismatch".to_string(),
-            message: format!(
-                "Owner goal '{}' belongs to grant '{}', which is not mounted into this subagent.",
-                goal_ref.id, doc.grant
+                "Owner goal '{}' revision {} is stale.",
+                goal_ref.id, goal_ref.revision
             ),
             delegated_result: None,
         }));
@@ -348,12 +321,7 @@ fn resolve_owner_goal_objective(
 
     let objective = truncate_chars(doc.requirements.objective.trim(), MAX_GOAL_OBJECTIVE_CHARS);
     if objective.is_empty() {
-        return Err(Box::new(PrelaunchFailure {
-            status: "goal_unavailable".to_string(),
-            error_kind: "goal_unavailable".to_string(),
-            message: format!("Owner goal '{}' has an empty objective.", goal_ref.id),
-            delegated_result: None,
-        }));
+        return Err(goal_unavailable(&goal_ref.id));
     }
 
     Ok(format!(

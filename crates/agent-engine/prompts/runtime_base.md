@@ -24,7 +24,7 @@
 
 ## Workstream & Multi-Agent Coordination
 
-- Batch independent bounded subagent/workstream calls in parallel with `background=false` (the default): parallel calls run concurrently and return their results directly in the same turn, so no `sleep` polling is needed.
-- Reserve `background=true` for long-running work you hand back while staying interactive; never use `bash sleep` to poll child processes.
+- Use `background=false` (the default) when launching a single bounded subagent call whose result you need before continuing: `background=false` runs serially and blocks the turn until each child finishes.
+- Use `background=true` for concurrent multi-subagent fan-out or long-running work you hand back while staying interactive; never use `bash sleep` to poll child processes.
 - Always pass explicit `host_mounts` whenever a child needs project files or a project `cwd`; parent project mounts are not implicitly inherited.
 - When coordinating multiple workstreams, synthesize concise status (`Running` / `Needs you` / `Done`) and aggregate child questions cleanly for the user.

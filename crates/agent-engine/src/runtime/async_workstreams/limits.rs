@@ -139,10 +139,13 @@ impl super::AsyncWorkstreamRegistry {
     pub fn record_rate_limit_backoff(&self, duration: Duration, reason: impl Into<String>) {
         let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let until = Instant::now() + clamp_backoff_duration(duration);
-        state.rate_limit_backoff = Some(RateLimitBackoffState {
-            until,
-            reason: reason.into(),
-        });
+        let reason = reason.into();
+        match &mut state.rate_limit_backoff {
+            Some(existing) if existing.until >= until => {}
+            slot => {
+                *slot = Some(RateLimitBackoffState { until, reason });
+            }
+        }
     }
 
     /// Clear any active rate-limit backoff window.
@@ -172,5 +175,50 @@ impl super::AsyncWorkstreamRegistry {
             is_writer_mode(write_mode),
             now,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_rate_limit_backoff_keeps_max_until_deadline() {
+        let registry = super::super::AsyncWorkstreamRegistry::new();
+        registry.record_rate_limit_backoff(Duration::from_secs(120), "retry_after_120");
+        registry.record_rate_limit_backoff(Duration::from_secs(10), "short_default_10");
+
+        let rejection = registry
+            .check_launch_capacity(None)
+            .expect_err("backoff must stay active");
+        match rejection {
+            LaunchCapacityRejection::RateLimitBackoff {
+                remaining_secs,
+                reason,
+            } => {
+                assert!(
+                    remaining_secs >= 100,
+                    "shorter backoff must not truncate active 120s window, got {remaining_secs}s"
+                );
+                assert_eq!(reason, "retry_after_120");
+            }
+            other => panic!("unexpected rejection: {other:?}"),
+        }
+
+        // Extending with a longer deadline advances the window.
+        registry.record_rate_limit_backoff(Duration::from_secs(240), "retry_after_240");
+        let extended = registry
+            .check_launch_capacity(None)
+            .expect_err("extended backoff must be active");
+        match extended {
+            LaunchCapacityRejection::RateLimitBackoff {
+                remaining_secs,
+                reason,
+            } => {
+                assert!(remaining_secs >= 220, "got {remaining_secs}s");
+                assert_eq!(reason, "retry_after_240");
+            }
+            other => panic!("unexpected rejection: {other:?}"),
+        }
     }
 }

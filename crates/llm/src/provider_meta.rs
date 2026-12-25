@@ -25,6 +25,10 @@ pub(crate) fn known_model_max_output_tokens(model: &str) -> Option<i32> {
         return None;
     }
     let slug = lower.rsplit('/').next().unwrap_or(&lower);
+    let slug = slug.split(':').next().unwrap_or(slug);
+    if slug.is_empty() {
+        return None;
+    }
     let normalized = slug.replace('.', "-");
     if normalized.contains("claude-opus-4-6") {
         Some(128_000)
@@ -40,7 +44,7 @@ pub(crate) fn known_model_max_output_tokens(model: &str) -> Option<i32> {
         Some(32_000)
     } else if normalized.contains("claude-3-5-") {
         Some(8_192)
-    } else if normalized.contains("claude-3-") {
+    } else if normalized.contains("claude-3-") || slug == "gpt-4o-2024-05-13" {
         Some(4_096)
     } else if slug.starts_with("gpt-4o") {
         Some(16_384)
@@ -48,7 +52,12 @@ pub(crate) fn known_model_max_output_tokens(model: &str) -> Option<i32> {
         Some(32_768)
     } else if slug == "gpt-4" || slug.starts_with("gpt-4-") || slug.starts_with("gpt-3.5") {
         Some(4_096)
-    } else if slug == "deepseek-chat" {
+    } else if slug == "deepseek-chat"
+        || slug.starts_with("deepseek-chat-v3")
+        || slug == "deepseek-v3"
+        || slug.starts_with("deepseek-v3-")
+        || slug.starts_with("deepseek-v3.")
+    {
         Some(8_192)
     } else if let Some(version) = crate::gemini_catalog::parse_gemini_version(slug) {
         if version.major < 2 || (version.major == 2 && version.minor == 0) {
@@ -143,5 +152,62 @@ mod tests {
         }
         assert!(!supports_non_reasoning_checkpoint(chat, "other"));
         assert_eq!(elective_text_token_discount("other", &text), 0);
+    }
+
+    #[test]
+    fn known_model_max_output_tokens_strips_openrouter_tags_and_covers_capped_models() {
+        assert_eq!(
+            known_model_max_output_tokens("deepseek/deepseek-chat:free"),
+            Some(8_192)
+        );
+        assert_eq!(
+            known_model_max_output_tokens("deepseek/deepseek-chat-v3-0324:free"),
+            Some(8_192)
+        );
+        assert_eq!(
+            known_model_max_output_tokens("deepseek/deepseek-chat-v3.1:nitro"),
+            Some(8_192)
+        );
+        assert_eq!(
+            known_model_max_output_tokens("deepseek/deepseek-v3:online"),
+            Some(8_192)
+        );
+        assert_eq!(
+            known_model_max_output_tokens("openai/gpt-4o-2024-05-13"),
+            Some(4_096)
+        );
+        assert_eq!(
+            known_model_max_output_tokens("openai/gpt-4o-2024-05-13:online"),
+            Some(4_096)
+        );
+        assert_eq!(
+            known_model_max_output_tokens("openai/gpt-4o:free"),
+            Some(16_384)
+        );
+        assert_eq!(
+            known_model_max_output_tokens("openai/gpt-4.1:nitro"),
+            Some(32_768)
+        );
+        assert_eq!(
+            known_model_max_output_tokens("google/gemini-2.0-flash:free"),
+            Some(8_192)
+        );
+        assert_eq!(
+            known_model_max_output_tokens("anthropic/claude-3.5-sonnet:beta"),
+            Some(8_192)
+        );
+        assert_eq!(
+            clamp_model_max_output_tokens("deepseek/deepseek-chat-v3-0324:free", 65_536),
+            8_192
+        );
+        assert_eq!(
+            clamp_model_max_output_tokens("openai/gpt-4o-2024-05-13:online", 65_536),
+            4_096
+        );
+        assert_eq!(
+            known_model_max_output_tokens("deepseek/deepseek-v4-flash:free"),
+            None
+        );
+        assert_eq!(known_model_max_output_tokens(":free"), None);
     }
 }

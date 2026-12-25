@@ -102,8 +102,32 @@ fn build_harness() -> ContractHarness {
                 "label": "project",
                 "namespace_path": "/mnt/project",
                 "access": "read_write",
-                "provenance": "test",
+                "provenance": "saved-grant-rev-1",
                 "active": true,
+                "owner_pid": 1,
+            }),
+        ),
+        (
+            "stale-grant".to_string(),
+            json!({
+                "id": "stale-grant",
+                "label": "stale-project",
+                "namespace_path": "/mnt/project",
+                "access": "read_only",
+                "provenance": "saved-grant-rev-2",
+                "active": true,
+                "owner_pid": 1,
+            }),
+        ),
+        (
+            "revoked-grant".to_string(),
+            json!({
+                "id": "revoked-grant",
+                "label": "revoked-project",
+                "namespace_path": "/mnt/project",
+                "access": "read_only",
+                "provenance": "saved-grant-rev-1",
+                "active": false,
                 "owner_pid": 1,
             }),
         ),
@@ -114,7 +138,7 @@ fn build_harness() -> ContractHarness {
                 "label": "other",
                 "namespace_path": "/mnt/project",
                 "access": "read_only",
-                "provenance": "test",
+                "provenance": "saved-grant-rev-1",
                 "active": true,
                 "owner_pid": 1,
             }),
@@ -124,20 +148,6 @@ fn build_harness() -> ContractHarness {
         "/mnt/host-mount",
         InProcessTransport::new(host_mount),
         Access::ReadWrite,
-    );
-    let grant_record = serde_json::to_vec(&json!({
-        "grant_id": "proj-grant",
-        "active": true,
-        "access": "read_write",
-        "namespace_path": "/mnt/project",
-    }))
-    .expect("serialize proj-grant record");
-    let grant_fs =
-        alan_ap::reference::MemFs::with_read_only_files([("record".to_string(), grant_record)]);
-    ns.mount(
-        "/mnt/host-mount/grants/proj-grant",
-        InProcessTransport::new(Arc::new(grant_fs)),
-        Access::ReadOnly,
     );
     let root = InProcessTransport::new(Arc::new(MountFs::new(ns)));
 
@@ -530,7 +540,7 @@ async fn goal_ref_projects_objective_only_and_rejects_stale_or_cross_grant() {
         "stale_goal"
     );
 
-    // 3. Cross-grant mount fails closed.
+    // 3. Cross-grant mount fails closed with generic goal_unavailable and leaks neither doc.grant nor doc.revision.
     let cross_captured = Arc::new(Mutex::new(Vec::new()));
     let cross_call = NormalizedToolCall {
         id: "call_goal_cross_grant".to_string(),
@@ -544,7 +554,7 @@ async fn goal_ref_projects_objective_only_and_rejects_stale_or_cross_grant() {
                 "target": "/mnt/project",
                 "access": "read_only"
             }],
-            "goal_ref": {"id": goal_id, "revision": 2}
+            "goal_ref": {"id": goal_id, "revision": 999}
         }),
     };
     {
@@ -563,9 +573,107 @@ async fn goal_ref_projects_objective_only_and_rejects_stale_or_cross_grant() {
         .expect("cross-grant handled");
     }
     assert!(cross_captured.lock().expect("lock").is_empty());
+    let cross_err = last_tool_result_json(&harness.machine);
+    assert_eq!(cross_err["error_kind"], "goal_unavailable");
+    let cross_msg = cross_err["error"].as_str().unwrap_or_default();
+    assert!(
+        !cross_msg.contains("proj-grant"),
+        "must not leak doc.grant: {cross_msg}"
+    );
+    assert!(
+        !cross_msg.contains("revision 2"),
+        "must not leak doc.revision: {cross_msg}"
+    );
+
+    // 4. Stale grant_revision (goal pinned to rev 1 while live grant is rev 2) fails closed as goal_unavailable.
+    let stale_grant_goal_id = "22222222-2222-3333-4444-555555555555";
+    let stale_grant_doc = json!({
+        "id": stale_grant_goal_id,
+        "revision": 3,
+        "grant": "stale-grant",
+        "grant_revision": 1,
+        "requirements": { "objective": "Old grant objective", "artifacts": [] },
+        "last_check": null
+    });
+    std::fs::write(
+        goals_dir.join(format!("{stale_grant_goal_id}.json")),
+        serde_json::to_vec(&stale_grant_doc).expect("serialize stale-grant goal"),
+    )
+    .expect("write stale-grant goal");
+    let stale_grant_call = NormalizedToolCall {
+        id: "call_goal_stale_grant_rev".to_string(),
+        name: "spawn_subagent".to_string(),
+        arguments: json!({
+            "role": "verifier",
+            "task": "Verify stale grant",
+            "read_only": true,
+            "host_mounts": [{
+                "grant": "stale-grant",
+                "target": "/mnt/project",
+                "access": "read_only"
+            }],
+            "goal_ref": {"id": stale_grant_goal_id, "revision": 3}
+        }),
+    };
+    {
+        let runtime = runtime_from_harness(&mut harness);
+        handle_spawn_subagent_with_spawn(
+            runtime,
+            true,
+            &stale_grant_call,
+            &stale_grant_call.arguments,
+            &cancel,
+            &cancel,
+            &mut emit,
+            capturing_spawn_fn(cross_captured.clone()),
+        )
+        .await
+        .expect("stale grant revision handled");
+    }
+    assert!(cross_captured.lock().expect("lock").is_empty());
+    let stale_grant_err = last_tool_result_json(&harness.machine);
+    assert_eq!(stale_grant_err["error_kind"], "goal_unavailable");
+    assert!(
+        !stale_grant_err["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("stale-grant")
+    );
+
+    // 5. Revoked live grant fails BEFORE goal_ref lookup (revalidate_live_host_mounts runs first).
+    let revoked_call = NormalizedToolCall {
+        id: "call_goal_revoked_grant".to_string(),
+        name: "spawn_subagent".to_string(),
+        arguments: json!({
+            "role": "verifier",
+            "task": "Verify revoked grant",
+            "read_only": true,
+            "host_mounts": [{
+                "grant": "revoked-grant",
+                "target": "/mnt/project",
+                "access": "read_only"
+            }],
+            "goal_ref": {"id": goal_id, "revision": 2}
+        }),
+    };
+    {
+        let runtime = runtime_from_harness(&mut harness);
+        handle_spawn_subagent_with_spawn(
+            runtime,
+            true,
+            &revoked_call,
+            &revoked_call.arguments,
+            &cancel,
+            &cancel,
+            &mut emit,
+            capturing_spawn_fn(cross_captured.clone()),
+        )
+        .await
+        .expect("revoked grant handled");
+    }
     assert_eq!(
         last_tool_result_json(&harness.machine)["error_kind"],
-        "goal_grant_mismatch"
+        "grant_revoked"
     );
 }
 

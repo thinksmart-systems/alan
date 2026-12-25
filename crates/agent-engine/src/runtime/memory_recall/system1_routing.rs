@@ -185,12 +185,16 @@ pub(crate) async fn resolve_turn_recall_bundle(
         return (None, None);
     };
 
-    let baseline_bundle = render_recall_bundle_for_paths(
-        memory_dir,
-        &canonical_memory_root,
-        baseline_paths.clone(),
-        &query,
-    );
+    let baseline_bundle = if memory_config.routing_mode == MemoryRoutingMode::Shadow {
+        render_recall_bundle_for_paths(
+            memory_dir,
+            &canonical_memory_root,
+            baseline_paths.clone(),
+            &query,
+        )
+    } else {
+        None
+    };
 
     let candidates = materialize_candidates(
         memory_dir,
@@ -766,12 +770,11 @@ pub(crate) fn build_sparse_generation_routing_request(
         "properties": {
             "selected": {
                 "type": "array",
-                "maxItems": MAX_RECALL_FILES,
                 "items": {
                     "type": "object",
                     "properties": {
                         "id": { "type": "string" },
-                        "score": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+                        "score": { "type": "number" }
                     },
                     "required": ["id", "score"],
                     "additionalProperties": false
@@ -785,7 +788,8 @@ pub(crate) fn build_sparse_generation_routing_request(
         .with_system_prompt(SPARSE_ROUTING_SYSTEM_PROMPT)
         .with_user_message(user_payload)
         .with_temperature(0.0)
-        .with_max_tokens(256)
+        .with_reasoning_effort(alan_llm::ReasoningEffort::Low)
+        .with_max_tokens(2048)
         .with_response_schema(schema))
 }
 
@@ -911,3 +915,7 @@ async fn try_sparse_generation_routing(
 #[cfg(test)]
 #[path = "system1_routing_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "sparse_contract_tests.rs"]
+mod sparse_contract_tests;
