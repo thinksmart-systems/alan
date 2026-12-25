@@ -154,6 +154,8 @@ fn apple_container_create_args_enforce_controlled_init_and_capability_drop() {
         "CAP_DAC_OVERRIDE",
         "CAP_DAC_READ_SEARCH",
         "CAP_SETPCAP",
+        "CAP_SETUID",
+        "CAP_SETGID",
     ] {
         assert!(
             no_proj_args
@@ -187,9 +189,13 @@ fn apple_container_create_args_enforce_controlled_init_and_capability_drop() {
             && !no_proj_init.contains("--unlink-first"),
         "must preserve populated dirs on tar restore without --unlink-first"
     );
+    assert!(
+        no_proj_init.contains("chmod 0777 \"$d\""),
+        "non-projection init must fall back to chmod 0777 if VirtioFS rejects or ignores chown"
+    );
     let drop_pos = no_proj_init
-        .find("exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs")
-        .expect("setpriv cap drop");
+        .find("exec setpriv --reuid=65534 --regid=65534 --clear-groups --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs")
+        .expect("setpriv uid/gid + cap drop");
     assert!(
         restore_pos < drop_pos,
         "rootfs metadata restore must execute before dropping capabilities"
@@ -201,6 +207,8 @@ fn apple_container_create_args_enforce_controlled_init_and_capability_drop() {
     assert!(inner_loop.contains("^CapEff:[[:space:]]*0*$"));
     assert!(inner_loop.contains("^CapBnd:[[:space:]]*0*$"));
     assert!(inner_loop.contains("^NoNewPrivs:[[:space:]]*1$"));
+    assert!(inner_loop.contains("running as uid 0"));
+    assert!(inner_loop.contains("running as gid 0"));
     assert!(inner_loop.contains("/mnt/personal"));
 
     // Linux KVM boot script exposes `/mnt/personal` in both offline and projected (`--vsock`) modes,
@@ -222,8 +230,12 @@ fn apple_container_create_args_enforce_controlled_init_and_capability_drop() {
         "projected Apple VM bind-mounts /mnt/personal onto Guest FUSE /mnt rather than a shadowed VirtioFS bind"
     );
     let with_proj_init = apple_controlled_init_with_proj_sh();
-    assert!(with_proj_init.contains("grep -q '^[^ ]* /mnt fuse' /proc/mounts"));
+    assert!(with_proj_init.contains("grep -q \"^[^ ]* /mnt fuse\" /proc/mounts"));
     assert!(with_proj_init.contains("mount --bind /personal /mnt/personal"));
+    assert!(with_proj_init.contains(
+        "setpriv --reuid=65534 --regid=65534 --clear-groups --bounding-set=-all,+sys_admin --inh-caps=-all,+sys_admin --ambient-caps=-all,+sys_admin -- /bin/sh -c"
+    ));
+    assert!(with_proj_init.contains("chmod 0777 \"$d\""));
     assert!(with_proj_init.contains("ALAN_MOUNT_HELPER_PID"));
     assert!(
         proj_args
@@ -235,8 +247,8 @@ fn apple_container_create_args_enforce_controlled_init_and_capability_drop() {
         .find("restore_rootfs /var/lib/alan-rootfs /")
         .expect("restore_rootfs invocation");
     let proj_mount_pos = with_proj_init
-        .find("exec /opt/alan/mount \"$1\"")
-        .expect("alan-guest-mount exec");
+        .find("exec setpriv --reuid=65534 --regid=65534 --clear-groups --bounding-set=-all,+sys_admin,+setpcap --inh-caps=-all,+sys_admin,+setpcap --ambient-caps=-all,+sys_admin,+setpcap -- /opt/alan/mount \"$1\"")
+        .expect("non-root setpriv + alan-guest-mount exec");
     assert!(proj_restore_pos < proj_mount_pos);
 
     // Capture script archives the complete persistent rootfs (`--one-file-system`, `-cpf - .`)
@@ -432,7 +444,7 @@ async fn apple_controlled_init_restores_overlay_before_dropping_caps_and_fails_c
     // `ALAN_PROC_STATUS_FILE` to all-zero caps + `NoNewPrivs: 1` before execing the inner loop.
     let status_file = dir.path().join("proc-status");
     let init_log = dir.path().join("init-order.log");
-    let privileged_status = "CapInh:\t0000000000000000\nCapPrm:\t000000000000010f\nCapEff:\t000000000000010f\nCapBnd:\t000000000000010f\nNoNewPrivs:\t0\n";
+    let privileged_status = "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nCapInh:\t0000000000000000\nCapPrm:\t000000000000010f\nCapEff:\t000000000000010f\nCapBnd:\t000000000000010f\nNoNewPrivs:\t0\n";
     fs::write(&status_file, privileged_status).unwrap();
 
     let mock_setpriv = mock_bin.join("setpriv");
@@ -442,7 +454,8 @@ async fn apple_controlled_init_restores_overlay_before_dropping_caps_and_fails_c
 set -eu
 printf 'setpriv-drop\n' >> "$INIT_LOG"
 if [ "${MOCK_DROP_CAPS:-1}" = "1" ]; then
-    printf 'CapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nNoNewPrivs:\t1\n' > "$ALAN_PROC_STATUS_FILE"
+    uid_val="${MOCK_UID:-65534}"
+    printf 'Uid:\t%s\t%s\t%s\t%s\nGid:\t%s\t%s\t%s\t%s\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nNoNewPrivs:\t1\n' "$uid_val" "$uid_val" "$uid_val" "$uid_val" "$uid_val" "$uid_val" "$uid_val" "$uid_val" > "$ALAN_PROC_STATUS_FILE"
 fi
 while [ "$#" -gt 0 ]; do
     if [ "$1" = "--" ]; then shift; break; fi
@@ -581,6 +594,31 @@ exec '{setpriv}' --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-ne
         err.to_string()
             .contains("workstation capability drop failed"),
         "expected fail-closed capability drop error, got {err:?}"
+    );
+
+    // Fail-closed check: even with zero caps + NoNewPrivs=1, remaining at UID 0 MUST abort boot!
+    fs::write(&status_file, privileged_status).unwrap();
+    let mut uid0_cmd = tokio::process::Command::new("/bin/sh");
+    uid0_cmd
+        .env("ALAN_GUEST_WORKDIR", &personal)
+        .env("ALAN_GUEST_MNT_PERSONAL", &personal)
+        .env("ALAN_PROC_STATUS_FILE", &status_file)
+        .env("INIT_LOG", &init_log)
+        .env("MOCK_DROP_CAPS", "1")
+        .env("MOCK_UID", "0")
+        .args(["-c", &test_init, "alan-init", &inner_loop]);
+    let uid0_err = match FramedGuestChannel::spawn(uid0_cmd).await {
+        Ok(mut ch) => {
+            ch.kill_and_wait(false).await;
+            panic!("boot must fail closed when guest remains uid 0");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        uid0_err
+            .to_string()
+            .contains("workstation privilege drop failed: running as uid 0"),
+        "expected fail-closed uid 0 error, got {uid0_err:?}"
     );
 }
 
@@ -748,4 +786,174 @@ async fn guarded_host_projection_reserves_mnt_personal_mountpoint_alongside_ro_w
     );
 
     proj.revoke_and_stop().await;
+
+    // Also exercise `ProjectionBridgeMode::HostConnect` (same-UID `peer_uid` check on outbound connect).
+    // `GuardedHostProjection::start` cleans stale socket files first, so bind after `start` (matching
+    // `apple/container --publish-socket` startup order).
+    let connect_sock = dir.path().join("connect.sock");
+    let connect_proj = GuardedHostProjection::start(
+        &HostProjectionConfig::read_only(&host_home).with_denylist(Vec::new()),
+        connect_sock.clone(),
+        ProjectionBridgeMode::HostConnect,
+    )
+    .unwrap();
+    let listener = tokio::net::UnixListener::bind(&connect_sock).unwrap();
+    let (guest_stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .expect("HostConnect bridge dialed guest listener")
+        .unwrap();
+    let (gr, gw) = guest_stream.into_split();
+    let guest_shell = Shell::new(InProcessTransport::new(Arc::new(ImportedFileServer::new(
+        BufReader::new(gr),
+        gw,
+    ))));
+    assert_eq!(
+        guest_shell
+            .cat("/mnt/workstation/repo/README.md")
+            .await
+            .unwrap(),
+        b"# Host\n"
+    );
+    connect_proj.revoke_and_stop().await;
+}
+
+#[tokio::test]
+async fn lock_free_kill_terminates_active_exec_and_loop_prefers_bash() {
+    use super::substrate_linux::{LIBKRUN_GUEST_AGENT_LOOP_SH, kill_process_group_pid_sync};
+    use std::sync::atomic::AtomicU32;
+
+    assert!(LIBKRUN_GUEST_AGENT_LOOP_SH.contains("[ -x /bin/bash ]"));
+
+    let mut cmd = tokio::process::Command::new("/bin/sh");
+    cmd.env("ALAN_GUEST_WORKDIR", "/tmp")
+        .args(["-c", LIBKRUN_GUEST_AGENT_LOOP_SH]);
+    let ch = FramedGuestChannel::spawn(cmd).await.unwrap();
+    let pid_slot = Arc::new(AtomicU32::new(ch.pid()));
+    let session = Arc::new(tokio::sync::Mutex::new(ch));
+
+    // When `/bin/bash` exists, bash syntax (`[[ ... ]]`) works in the framed loop.
+    if std::path::Path::new("/bin/bash").is_file() {
+        let out = session
+            .lock()
+            .await
+            .exec(
+                "bash-check",
+                "[[ 2 -eq 2 ]] && printf bash-ok",
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout, "bash-ok");
+    }
+
+    // Hold the per-VM async mutex across a long-running `exec`, then kill lock-free via `AtomicU32`.
+    let session_bg = Arc::clone(&session);
+    let exec_task = tokio::spawn(async move {
+        let mut guard = session_bg.lock().await;
+        guard
+            .exec("hang-vm", "sleep 30", Some(Duration::from_secs(60)))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        session.try_lock().is_err(),
+        "per-VM mutex should be held by active exec"
+    );
+
+    kill_process_group_pid_sync(&pid_slot, None);
+    let res = tokio::time::timeout(Duration::from_secs(3), exec_task)
+        .await
+        .expect("lock-free process-group kill must unblock active exec immediately")
+        .expect("exec task joined");
+    assert!(res.is_err(), "killed exec must terminate with error");
+}
+
+#[tokio::test]
+async fn apple_substrate_stop_completes_promptly_while_exec_holds_session_mutex() {
+    use super::substrate::{VmBackendKind, VmInstanceHandle, VmSubstrate};
+    use super::substrate_linux::LIBKRUN_GUEST_AGENT_LOOP_SH;
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let ws_root = dir.path().join("ws-busy-stop");
+    let rootfs = ws_root.join("disk/data/rootfs");
+    fs::create_dir_all(&rootfs).unwrap();
+    let gen_id = uuid::Uuid::new_v4();
+    fs::write(ws_root.join(".alan-apple-gen"), format!("{gen_id}\n")).unwrap();
+
+    let stop_marker = dir.path().join("container-stopped");
+    let fake_cli = dir.path().join("fake-container-busy-stop");
+    fs::write(
+        &fake_cli,
+        format!(
+            r#"#!/bin/sh
+case "$1" in
+  exec) printf 'captured-while-busy'; exit 0 ;;
+  stop) printf 'stopped' > '{}'; exit 0 ;;
+esac
+exit 1
+"#,
+            stop_marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cmd = tokio::process::Command::new("/bin/sh");
+    cmd.env("ALAN_GUEST_WORKDIR", "/tmp")
+        .args(["-c", LIBKRUN_GUEST_AGENT_LOOP_SH]);
+    let ch = FramedGuestChannel::spawn(cmd).await.unwrap();
+
+    let spec = VmLaunchSpec {
+        workstation_name: "busy-stop".to_string(),
+        workstation_root: ws_root.clone(),
+        vm_id: "alan-ws-busy-stop".to_string(),
+        runtime_dir: dir.path().join("rt"),
+        disk_image_path: ws_root.join("disk/image/private.img"),
+        personal_dir: ws_root.join("disk/data/personal"),
+        cache_dir: ws_root.join("disk/data/cache"),
+        browser_profile_dir: ws_root.join("disk/data/browser-profile"),
+        rootfs_dir: rootfs.clone(),
+        projection_ap_socket: None,
+        projection_mount_point: None,
+        cpus: 2,
+        memory_mib: 2048,
+        network_enabled: false,
+    };
+    let substrate = AppleContainerSubstrate::new();
+    let session_arc = substrate.insert_session_for_test(fake_cli, spec, ch);
+    let handle = VmInstanceHandle {
+        vm_id: "alan-ws-busy-stop".to_string(),
+        backend: VmBackendKind::AppleContainer,
+        pid: None,
+        detail: "test".to_string(),
+    };
+
+    // Start a real slow `exec` holding the per-VM session mutex, mirroring a hung 600s command.
+    let exec_task = tokio::spawn({
+        let sub = substrate.clone();
+        let h = handle.clone();
+        async move { sub.exec(&h, "sleep 30").await }
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        session_arc.try_lock().is_err(),
+        "slow exec should hold per-VM session mutex"
+    );
+
+    // `stop()` MUST complete promptly (< 6s), capture rootfs, stop container, and unblock `exec`!
+    tokio::time::timeout(Duration::from_secs(6), substrate.stop(&handle))
+        .await
+        .expect("AppleContainerSubstrate::stop must not block behind stuck exec")
+        .expect("stop succeeded");
+    assert_eq!(
+        fs::read(rootfs.join("rootfs-overlay.tar")).unwrap(),
+        b"captured-while-busy"
+    );
+    assert_eq!(fs::read_to_string(&stop_marker).unwrap(), "stopped");
+    let exec_res = tokio::time::timeout(Duration::from_secs(3), exec_task)
+        .await
+        .expect("stuck exec must unblock immediately after stop signals process group")
+        .expect("exec task joined");
+    assert!(exec_res.is_err());
 }

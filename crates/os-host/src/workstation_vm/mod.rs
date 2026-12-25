@@ -564,7 +564,10 @@ impl WorkstationVmManager {
         let paths = HostEndpointPaths::from_endpoint_dir(&endpoint_dir)?;
         request_host_stop(&paths).await?;
 
-        for _ in 0..200 {
+        // Allow sufficient budget for graceful guest quiesce, Apple container rootfs capture, and
+        // clean hypervisor shutdown without falsely timing out mid-capture.
+        let stop_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
+        while tokio::time::Instant::now() < stop_deadline {
             if !paths.has_active_host_lock()? && !layout.is_locked()? {
                 break;
             }
@@ -572,7 +575,7 @@ impl WorkstationVmManager {
         }
         ensure!(
             !layout.is_locked()?,
-            "Local VM Workstation `{name}` did not stop within ten seconds"
+            "Local VM Workstation `{name}` did not stop within ninety seconds"
         );
         self.status(name)
     }

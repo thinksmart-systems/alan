@@ -719,6 +719,8 @@ where
                     hard_links.insert(key, dst_path);
                 }
             }
+        } else if file_type.is_socket() {
+            continue;
         } else {
             return Err(CloneTreeError::Other(anyhow::anyhow!(
                 "unsupported persistent filesystem entry type at {}",
@@ -762,7 +764,7 @@ pub(crate) fn copy_sparse_file(src: &Path, dst: &Path, mode: u32) -> Result<()> 
         .custom_flags(libc::O_NOFOLLOW)
         .open(dst)?;
 
-    let copied = if meta.blocks() == 0 {
+    let copied = if total_len == 0 {
         true
     } else {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -968,13 +970,11 @@ fn ensure_not_symlink(path: &Path) -> Result<()> {
 
 pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T, label: &str) -> Result<()> {
     let encoded = serde_json::to_vec_pretty(value).with_context(|| format!("serialize {label}"))?;
-    let tmp = path.with_file_name(format!(
-        ".{}.tmp-{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("workstation"),
-        Uuid::new_v4()
-    ));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("workstation");
+    let tmp = path.with_file_name(format!(".{name}.tmp-{}", Uuid::new_v4()));
     {
         let mut file = OpenOptions::new()
             .write(true)
@@ -987,8 +987,7 @@ pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T, label: &st
         file.write_all(b"\n")?;
         file.sync_all()?;
     }
-    fs::rename(&tmp, path).with_context(|| format!("commit {label} {}", path.display()))?;
-    Ok(())
+    fs::rename(&tmp, path).with_context(|| format!("commit {label} {}", path.display()))
 }
 
 pub(crate) fn now_ms() -> u128 {

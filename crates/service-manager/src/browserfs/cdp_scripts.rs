@@ -66,15 +66,36 @@ pub(super) const SNAPSHOT_EXTRACTOR_JS: &str = r#"(() => {
   if (typeof window.__alanNextRef !== 'number' || !Number.isFinite(window.__alanNextRef) || window.__alanNextRef < 1) {
     window.__alanNextRef = 1;
   }
+  const selectedSet = new Set(nodes);
   const refRe = /^e([1-9][0-9]*)$/;
   const refCounts = new Map();
-  for (const el of nodes) {
+  const trackRef = (el, countIt) => {
     const existing = getStrAttr(el, 'data-alan-ref');
     const match = existing ? refRe.exec(existing) : null;
     if (match) {
-      refCounts.set(existing, (refCounts.get(existing) || 0) + 1);
+      if (countIt) {
+        refCounts.set(existing, (refCounts.get(existing) || 0) + 1);
+      }
       const n = Number(match[1]);
       if (n >= window.__alanNextRef) window.__alanNextRef = n + 1;
+    }
+  };
+  const allWithRef = document.querySelectorAll ? Array.from(document.querySelectorAll('[data-alan-ref]')) : [];
+  for (const el of allWithRef) {
+    trackRef(el, false);
+    if (!selectedSet.has(el)) {
+      try { if (el.removeAttribute) el.removeAttribute('data-alan-ref'); } catch (_) {}
+    }
+  }
+  const remainingWithRef = document.querySelectorAll ? Array.from(document.querySelectorAll('[data-alan-ref]')) : [];
+  const countedEls = new Set();
+  for (const el of remainingWithRef) {
+    countedEls.add(el);
+    trackRef(el, true);
+  }
+  for (const el of nodes) {
+    if (!countedEls.has(el)) {
+      trackRef(el, true);
     }
   }
   const pageUrl = (window.location && window.location.href) || '';

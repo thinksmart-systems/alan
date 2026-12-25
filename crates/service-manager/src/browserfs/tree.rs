@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 
-use alan_ap::{ErrorCode, Fid, FileKind, Offset, OpenMode, Qid, Stream, VersionTable};
+use alan_ap::{ErrorCode, Fid, FileKind, Offset, OpenMode, Qid, Stream};
 use chrono::Utc;
 use sha2::{Digest, Sha256};
 
@@ -19,6 +19,7 @@ use super::types::{
 };
 
 const MAX_PENDING_CONFIRMATIONS: usize = 64;
+const MAX_APPROVED_CONFIRMATIONS: usize = 64;
 
 pub(super) type TabKey = (BrowserBackendKind, String);
 
@@ -245,6 +246,12 @@ pub(super) struct PendingHighImpactGrant {
     pub(super) request: HighImpactYieldRequest,
 }
 
+pub(super) struct ApprovedHighImpactGrant {
+    pub(super) seq: u64,
+    pub(super) count: usize,
+    pub(super) tab_key: TabKey,
+}
+
 pub(super) struct FsState {
     pub(super) read_only: bool,
     pub(super) tabs: BTreeMap<TabKey, TabState>,
@@ -254,10 +261,11 @@ pub(super) struct FsState {
     pub(super) last_opened_tab_id: Option<TabKey>,
     pub(super) context_tainted_reads: u64,
     pub(super) pending_high_impact: BTreeMap<String, PendingHighImpactGrant>,
-    pub(super) approved_high_impact: BTreeMap<HighImpactFingerprint, usize>,
+    pub(super) approved_high_impact: BTreeMap<HighImpactFingerprint, ApprovedHighImpactGrant>,
+    next_approval_seq: u64,
     pub(super) last_ctl_result: Option<BrowserCtlReceipt>,
     pub(super) last_error: Option<String>,
-    versions: VersionTable,
+    pub(super) versions: HashMap<u64, u32>,
     pub(super) fids: HashMap<Fid, BrowserFid>,
 }
 
@@ -273,9 +281,10 @@ impl FsState {
             context_tainted_reads: 0,
             pending_high_impact: BTreeMap::new(),
             approved_high_impact: BTreeMap::new(),
+            next_approval_seq: 0,
             last_ctl_result: None,
             last_error: None,
-            versions: VersionTable::new(),
+            versions: HashMap::new(),
             fids: HashMap::new(),
         }
     }
@@ -303,17 +312,51 @@ impl FsState {
         );
     }
 
+    pub(super) fn record_approved_high_impact(
+        &mut self,
+        fingerprint: HighImpactFingerprint,
+        tab_key: TabKey,
+    ) {
+        self.next_approval_seq = self.next_approval_seq.saturating_add(1);
+        let seq = self.next_approval_seq;
+        if let Some(entry) = self.approved_high_impact.get_mut(&fingerprint) {
+            entry.count = entry.count.saturating_add(1);
+            entry.seq = seq;
+            entry.tab_key = tab_key;
+            return;
+        }
+        while self.approved_high_impact.len() >= MAX_APPROVED_CONFIRMATIONS {
+            let Some(oldest_fp) = self
+                .approved_high_impact
+                .iter()
+                .min_by_key(|(_, grant)| grant.seq)
+                .map(|(fp, _)| fp.clone())
+            else {
+                break;
+            };
+            self.approved_high_impact.remove(&oldest_fp);
+        }
+        self.approved_high_impact.insert(
+            fingerprint,
+            ApprovedHighImpactGrant {
+                seq,
+                count: 1,
+                tab_key,
+            },
+        );
+    }
+
     pub(super) fn consume_high_impact_approval(
         &mut self,
         fingerprint: &HighImpactFingerprint,
     ) -> bool {
-        let Some(count) = self.approved_high_impact.get_mut(fingerprint) else {
+        let Some(grant) = self.approved_high_impact.get_mut(fingerprint) else {
             return false;
         };
-        if *count <= 1 {
+        if grant.count <= 1 {
             self.approved_high_impact.remove(fingerprint);
         } else {
-            *count -= 1;
+            grant.count -= 1;
         }
         true
     }
@@ -322,6 +365,22 @@ impl FsState {
         self.pending_high_impact.retain(|_, grant| {
             !(grant.request.backend == backend && grant.request.tab_id == tab_id)
         });
+        self.approved_high_impact
+            .retain(|_, grant| !(grant.tab_key.0 == backend && grant.tab_key.1 == tab_id));
+    }
+
+    pub(super) fn prune_tab_versions(&mut self, backend: BrowserBackendKind, tab_id: &str) {
+        for node in [
+            Node::TabDir(backend, tab_id.to_string()),
+            Node::TabMeta(backend, tab_id.to_string()),
+            Node::TabUrl(backend, tab_id.to_string()),
+            Node::TabSnapshot(backend, tab_id.to_string()),
+            Node::TabScreenshot(backend, tab_id.to_string()),
+            Node::TabAct(backend, tab_id.to_string()),
+            Node::TabEvents(backend, tab_id.to_string()),
+        ] {
+            self.versions.remove(&node_identity(&node).1);
+        }
     }
 
     pub(super) fn node_of(&self, fid: Fid) -> Result<Node, ErrorCode> {
@@ -338,13 +397,15 @@ impl FsState {
         let (kind, path) = node_identity(node);
         Qid {
             kind,
-            version: self.versions.get(path),
+            version: self.versions.get(&path).copied().unwrap_or(0),
             path,
         }
     }
 
     pub(super) fn bump(&mut self, node: &Node) {
-        self.versions.bump(node_identity(node).1);
+        let key = node_identity(node).1;
+        let v = self.versions.entry(key).or_insert(0);
+        *v = v.wrapping_add(1);
     }
 
     pub(super) fn bump_tab(&mut self, backend: BrowserBackendKind, tab_id: &str) {
@@ -362,12 +423,42 @@ impl FsState {
         backend_tabs: Vec<BackendTabSummary>,
         active_backend: BrowserBackendKind,
         allow_eviction: bool,
-    ) {
+    ) -> Vec<String> {
+        let mut evicted_takeovers = Vec::new();
         if allow_eviction {
             let visible_ids: std::collections::BTreeSet<String> =
                 backend_tabs.iter().map(|t| t.id.clone()).collect();
+            let mut evicted_ids: std::collections::BTreeSet<String> = self
+                .tabs
+                .keys()
+                .filter(|(backend, id)| *backend == active_backend && !visible_ids.contains(id))
+                .map(|(_, id)| id.clone())
+                .collect();
+            for (backend, id) in self.active_takeovers.keys() {
+                if *backend == active_backend && !visible_ids.contains(id) {
+                    evicted_ids.insert(id.clone());
+                }
+            }
+            for grant in self.pending_high_impact.values() {
+                if grant.request.backend == active_backend
+                    && !visible_ids.contains(&grant.request.tab_id)
+                {
+                    evicted_ids.insert(grant.request.tab_id.clone());
+                }
+            }
             self.tabs
                 .retain(|(backend, id), _| *backend != active_backend || visible_ids.contains(id));
+            for id in evicted_ids {
+                let key = (active_backend, id.clone());
+                if self.active_takeovers.remove(&key).is_some() {
+                    evicted_takeovers.push(id.clone());
+                }
+                self.clear_tab_confirmations(active_backend, &id);
+                self.prune_tab_versions(active_backend, &id);
+                if self.last_opened_tab_id.as_ref() == Some(&key) {
+                    self.last_opened_tab_id = None;
+                }
+            }
         }
 
         for mut summary in backend_tabs {
@@ -401,6 +492,7 @@ impl FsState {
                 .find(|(backend, _)| *backend == active_backend)
                 .cloned();
         }
+        evicted_takeovers
     }
 
     pub(super) fn visible_tab_ids(&self, backend: BrowserBackendKind) -> Vec<String> {

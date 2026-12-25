@@ -937,9 +937,8 @@ async fn stale_tab_reconciliation_preserves_live_takeover_and_backend_enforces_l
         .unwrap();
     shell.write("/ctl", b"takeover tab-1 login").await.unwrap();
 
-    // Simulate a stale CDP tab list (captured before tab-1 existed) reconciling after takeover:
-    // epoch mismatch (`allow_eviction = false`) MUST NOT erase tab-1, AND even if a tab record is
-    // later re-inserted, `active_takeovers` restores the takeover lock!
+    // Simulate a stale CDP tab list reconciling after takeover: epoch mismatch (`allow_eviction = false`)
+    // MUST NOT erase tab-1, and re-attaching a cached entry restores the live takeover lock.
     {
         let mut state = server.state.lock().await;
         state.sync_backend_tabs(Vec::new(), BrowserBackendKind::Isolated, false);
@@ -950,8 +949,9 @@ async fn stale_tab_reconciliation_preserves_live_takeover_and_backend_enforces_l
                 .is_some_and(|t| t.takeover.is_some()),
             "stale non-evicting reconciliation must preserve tab-1 takeover"
         );
-        // Even after forced eviction + re-appearance, `active_takeovers` restores the lock.
-        state.sync_backend_tabs(Vec::new(), BrowserBackendKind::Isolated, true);
+        state
+            .tabs
+            .remove(&(BrowserBackendKind::Isolated, "tab-1".to_string()));
         state.sync_backend_tabs(
             vec![BackendTabSummary {
                 id: "tab-1".to_string(),
@@ -962,14 +962,14 @@ async fn stale_tab_reconciliation_preserves_live_takeover_and_backend_enforces_l
                 target_id: Some("tab-1".to_string()),
             }],
             BrowserBackendKind::Isolated,
-            true,
+            false,
         );
         assert!(
             state
                 .tabs
                 .get(&(BrowserBackendKind::Isolated, "tab-1".to_string()))
                 .is_some_and(|t| t.takeover.is_some()),
-            "unreleased takeover must survive tab re-sync until explicit release"
+            "unreleased takeover must survive non-evicting tab re-sync until explicit release"
         );
     }
 
