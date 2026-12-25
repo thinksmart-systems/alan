@@ -31,13 +31,9 @@ impl Access {
     /// Whether this access permits opening with `mode`. A read-only mount denies
     /// any write intent, so it can never be escalated to write.
     pub fn allows(self, mode: OpenMode) -> bool {
-        match (self, mode) {
-            (Access::ReadWrite, _) => true,
-            (Access::ReadOnly, OpenMode::Read) => true,
-            (
-                Access::ReadOnly,
-                OpenMode::Write | OpenMode::WriteExclusive | OpenMode::ReadWrite,
-            ) => false,
+        match self {
+            Access::ReadWrite => true,
+            Access::ReadOnly => !mode.is_write(),
         }
     }
 }
@@ -122,16 +118,11 @@ impl Resolved {
 
 /// Whether a request would mutate the tree (and so requires write authority).
 fn is_mutating(request: &Request) -> bool {
-    matches!(
-        request,
-        Request::Write { .. }
-            | Request::Create { .. }
-            | Request::Remove { .. }
-            | Request::Open {
-                mode: OpenMode::Write | OpenMode::WriteExclusive | OpenMode::ReadWrite,
-                ..
-            }
-    )
+    match request {
+        Request::Write { .. } | Request::Create { .. } | Request::Remove { .. } => true,
+        Request::Open { mode, .. } => mode.is_write(),
+        _ => false,
+    }
 }
 
 /// A resolution failure. The kernel keeps a single, namespace-scoped failure

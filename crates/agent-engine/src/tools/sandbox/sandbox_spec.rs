@@ -161,20 +161,7 @@ impl SandboxSpec {
     /// `.env`, `.env.*` (excluding `.env.example`, `.env.sample`, `.env.template`),
     /// `*.pem`, `*.key`, `*.p12`, or `*credentials*.json`.
     pub fn is_layer2_secret_filename(name: &str) -> bool {
-        let lower = name.to_ascii_lowercase();
-        if lower == ".env" {
-            return true;
-        }
-        if lower.starts_with(".env.") {
-            return !matches!(
-                lower.as_str(),
-                ".env.example" | ".env.sample" | ".env.template"
-            );
-        }
-        if lower.ends_with(".pem") || lower.ends_with(".key") || lower.ends_with(".p12") {
-            return true;
-        }
-        lower.ends_with(".json") && lower.contains("credentials")
+        super::secret_rules::is_layer2_secret_filename(name)
     }
 
     pub(super) fn exclude_explicit_mounts_from_read_denylist(mut self) -> Self {

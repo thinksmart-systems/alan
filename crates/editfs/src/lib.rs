@@ -391,7 +391,7 @@ impl FileServer for EditFs {
         if fid != Fid::ROOT && state.fids.get(&fid).is_some_and(|f| f.mode.is_some()) {
             return Err(ErrorCode::BadRequest);
         }
-        if matches!(mode, OpenMode::Write | OpenMode::ReadWrite) && !is_writable(&node) {
+        if mode.is_write() && !is_writable(&node) {
             return Err(ErrorCode::NoAccess);
         }
         let read_write_seed = if matches!(mode, OpenMode::ReadWrite)
@@ -416,7 +416,7 @@ impl FileServer for EditFs {
             let state = self.state.lock().await;
             if fid != Fid::ROOT {
                 let f = state.fids.get(&fid).ok_or(ErrorCode::NotFound)?;
-                if !matches!(f.mode, Some(OpenMode::Read | OpenMode::ReadWrite)) {
+                if !f.mode.is_some_and(OpenMode::is_read) {
                     return Err(ErrorCode::NoAccess);
                 }
             }
@@ -435,7 +435,7 @@ impl FileServer for EditFs {
         let mut state = self.state.lock().await;
         let node = state.node_of(fid)?;
         let f = state.fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
-        if !matches!(f.mode, Some(OpenMode::Write | OpenMode::ReadWrite)) {
+        if !f.mode.is_some_and(OpenMode::is_write) {
             return Err(ErrorCode::NoAccess);
         }
         if !is_writable(&node) {

@@ -614,7 +614,7 @@ impl FileServer for CompanionTermFs {
     async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
         self.ensure_active()?;
         if fid == Fid::ROOT {
-            if !matches!(mode, OpenMode::Read) {
+            if mode.is_write() {
                 return Err(ErrorCode::NoAccess);
             }
             return Ok(self.state.lock().await.qid(&TermNode::Root));
@@ -626,11 +626,7 @@ impl FileServer for CompanionTermFs {
             if entry.mode.is_some() {
                 return Err(ErrorCode::BadRequest);
             }
-            if matches!(
-                mode,
-                OpenMode::Write | OpenMode::WriteExclusive | OpenMode::ReadWrite
-            ) && !entry.node.is_writable()
-            {
+            if mode.is_write() && !entry.node.is_writable() {
                 return Err(ErrorCode::NoAccess);
             }
             (
@@ -670,7 +666,7 @@ impl FileServer for CompanionTermFs {
         let (node, backing_fid, cached) = {
             let state = self.state.lock().await;
             let entry = state.fids.get(&fid).ok_or(ErrorCode::NotFound)?;
-            if !matches!(entry.mode, Some(OpenMode::Read | OpenMode::ReadWrite)) {
+            if !entry.mode.is_some_and(OpenMode::is_read) {
                 return Err(ErrorCode::NoAccess);
             }
             (
@@ -718,10 +714,7 @@ impl FileServer for CompanionTermFs {
         let (node, backing_fid) = {
             let state = self.state.lock().await;
             let entry = state.fids.get(&fid).ok_or(ErrorCode::NotFound)?;
-            if !matches!(
-                entry.mode,
-                Some(OpenMode::Write | OpenMode::WriteExclusive | OpenMode::ReadWrite)
-            ) {
+            if !entry.mode.is_some_and(OpenMode::is_write) {
                 return Err(ErrorCode::NoAccess);
             }
             if !entry.node.is_writable() {
@@ -806,10 +799,7 @@ impl FileServer for CompanionTermFs {
         let active = self.ensure_active().is_ok();
         if let Some(dfid) = entry.backing_desktop_fid {
             if !active {
-                if !matches!(
-                    entry.mode,
-                    Some(OpenMode::Write | OpenMode::WriteExclusive | OpenMode::ReadWrite)
-                ) {
+                if !entry.mode.is_some_and(OpenMode::is_write) {
                     let _ = self.desktop.clunk(dfid).await;
                 }
                 // Never commit a buffered GUI actuation after revocation or idle expiry.

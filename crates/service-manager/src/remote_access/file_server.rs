@@ -14,8 +14,7 @@ use tokio::sync::{Mutex, watch};
 use super::agent_guard::{
     MAX_BUFFERED_INPUT_BYTES, SubmittedWorkSet, TrackedSurface, check_proc_write_allowed,
     check_yield_response_write_allowed, ensure_tracked_input_payload,
-    extract_machine_ctl_submission_id, is_write_intent, normalize_walk_path, target_agent_prefix,
-    tracked_surface,
+    extract_machine_ctl_submission_id, normalize_walk_path, target_agent_prefix, tracked_surface,
 };
 use super::{PeerRole, RemoteAccessService, RemoteBootstrapRequest, RemotePeerProvenance};
 
@@ -561,12 +560,12 @@ impl FileServer for RemoteBootstrapFileServer {
             RootMode::LeaseAgent {
                 inner, peer_role, ..
             } => {
-                if is_write_intent(mode) {
+                if mode.is_write() {
                     let path = self.forwarded_path_of(fid).await;
                     check_yield_response_write_allowed(inner.as_ref(), *peer_role, &path).await?;
                 }
                 let qid = inner.open(fid, mode).await?;
-                if is_write_intent(mode) {
+                if mode.is_write() {
                     let mut fids = self.fids.lock().await;
                     if let Some(state) = fids.get_mut(&fid)
                         && let Some(surface) = tracked_surface(&state.forwarded_path)
@@ -579,7 +578,7 @@ impl FileServer for RemoteBootstrapFileServer {
             RootMode::LeaseProc {
                 inner, entry_pid, ..
             } => {
-                if is_write_intent(mode) {
+                if mode.is_write() {
                     let path = self.forwarded_path_of(fid).await;
                     check_proc_write_allowed(inner.as_ref(), *entry_pid, &path).await?;
                 }

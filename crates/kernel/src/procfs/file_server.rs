@@ -243,7 +243,7 @@ impl FileServer for ProcFs {
         let fid_key = self.fid_key(fid);
         let node = state.node_of(fid_key, &self.root_node)?;
         if fid == Fid::ROOT && !matches!(node, Node::Clone) {
-            if is_write_intent(mode) {
+            if mode.is_write() {
                 return Err(ErrorCode::NoAccess);
             }
             return Ok(state.qid(&node, self.view_id, &self.spawn_context.namespace));
@@ -256,14 +256,14 @@ impl FileServer for ProcFs {
         // Dial-time access check: reject any write-intent open on read-only
         // `/proc` nodes (including `wait`, `io/events`, `status`, `exit`,
         // `parent`, `credentials`, `namespace`, `descriptors`, and directories).
-        if is_write_intent(mode) && !is_writable(&node) {
+        if mode.is_write() && !is_writable(&node) {
             return Err(ErrorCode::NoAccess);
         }
         // Clone-via-open: spawning requires write intent (you write the exec
         // spec), so a read-only open cannot allocate an uncommittable — and thus
         // leaked — pending slot.
         if matches!(node, Node::Clone) {
-            if !is_write_intent(mode) {
+            if !mode.is_write() {
                 return Err(ErrorCode::NoAccess);
             }
             let parent = self.spawn_context.parent;
@@ -345,7 +345,7 @@ impl FileServer for ProcFs {
                 .fids
                 .get(&fid_key)
                 .and_then(|f| f.mode)
-                .is_some_and(is_write_intent);
+                .is_some_and(OpenMode::is_write);
             match node {
                 // Exec-spec document for a clone fid: buffer at the given offset until
                 // clunk (commit-on-clunk; honor offsets, bound size, reject overflow).
@@ -753,13 +753,6 @@ fn is_writable(node: &Node) -> bool {
     matches!(
         node,
         Node::Clone | Node::Ctl(_) | Node::Input(_) | Node::Output(_)
-    )
-}
-
-fn is_write_intent(mode: OpenMode) -> bool {
-    matches!(
-        mode,
-        OpenMode::Write | OpenMode::WriteExclusive | OpenMode::ReadWrite
     )
 }
 

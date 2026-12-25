@@ -19,10 +19,7 @@ use alan_ap::{
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 
-use crate::{
-    AgentFs,
-    actor_view::{ResolvedTarget, is_write_intent},
-};
+use crate::{AgentFs, actor_view::ResolvedTarget};
 use namespace::{
     OutputLeaseTable, agent_children_qid, is_agent_output_proc_path,
     is_agent_overlay_reserved_name, is_proc_overlay_name, namespace_agent_qid, proc_child_names,
@@ -722,14 +719,14 @@ impl FileServer for AgentRootFs {
     async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
         match self.node(fid).await? {
             Node::Root => {
-                if is_write_intent(mode) {
+                if mode.is_write() {
                     return Err(ErrorCode::NoAccess);
                 }
                 let listing = self.root_listing().await?;
                 Ok(root_qid(&listing))
             }
             Node::AgentChildren { pid } => {
-                if is_write_intent(mode) {
+                if mode.is_write() {
                     return Err(ErrorCode::NoAccess);
                 }
                 let listing = self.agent_child_listing(&pid).await?;
@@ -754,7 +751,7 @@ impl FileServer for AgentRootFs {
                 pid,
                 names,
             } => {
-                if is_agent_output_proc_path(&names) && is_write_intent(mode) {
+                if is_agent_output_proc_path(&names) && mode.is_write() {
                     if mode != OpenMode::WriteExclusive {
                         return Err(ErrorCode::NoAccess);
                     }

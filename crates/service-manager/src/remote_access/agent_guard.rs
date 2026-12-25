@@ -73,13 +73,6 @@ pub(crate) fn target_agent_prefix(path: &[String]) -> Option<Vec<String>> {
     }
 }
 
-pub(crate) fn is_write_intent(mode: OpenMode) -> bool {
-    matches!(
-        mode,
-        OpenMode::Write | OpenMode::ReadWrite | OpenMode::WriteExclusive
-    )
-}
-
 pub(crate) fn normalize_walk_path(mut path: Vec<String>, names: &[String]) -> Vec<String> {
     for segment in names {
         match segment.as_str() {

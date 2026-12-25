@@ -10,7 +10,10 @@
 mod policy;
 mod secret_guard;
 
-pub use policy::HostDirPolicy;
+pub use policy::{
+    HostDirPolicy, PathClass, component_matches, component_starts_with, is_cargo_credentials_path,
+    lexically_normalize, path_matches_layer1_deny_entry, resolve_with_existing_parents,
+};
 pub use secret_guard::{MAX_SINGLE_USE_SECRET_READ_BYTES, is_layer2_secret_filename};
 
 use std::collections::HashMap;
@@ -294,11 +297,7 @@ impl HostDirFs {
         fid: Fid,
         mode: OpenMode,
     ) -> Result<Qid, ErrorCode> {
-        if matches!(
-            mode,
-            OpenMode::Write | OpenMode::WriteExclusive | OpenMode::ReadWrite
-        ) && !self.access.writable()
-        {
+        if mode.is_write() && !self.access.writable() {
             return Err(ErrorCode::NoAccess);
         }
         let mut state = self.live_state()?;
@@ -311,10 +310,7 @@ impl HostDirFs {
             return Err(ErrorCode::BadRequest);
         }
         self.policy.check_read(&rel)?;
-        if matches!(
-            mode,
-            OpenMode::Write | OpenMode::WriteExclusive | OpenMode::ReadWrite
-        ) {
+        if mode.is_write() {
             self.policy.check_write(&rel)?;
         }
         let mut write_seed = None;
@@ -376,7 +372,7 @@ impl HostDirFs {
             let rel = Self::rel_for_fid(&state.fids, caller_id, fid)?;
             let open = state.fids.get(&(caller_id, fid));
             if let Some(entry) = open
-                && !matches!(entry.mode, Some(OpenMode::Read | OpenMode::ReadWrite))
+                && !entry.mode.is_some_and(OpenMode::is_read)
             {
                 return Err(ErrorCode::NoAccess);
             }
@@ -433,10 +429,7 @@ impl HostDirFs {
         let mut state = self.live_state()?;
         let fids = &mut state.fids;
         let fid_state = fids.get_mut(&(caller_id, fid)).ok_or(ErrorCode::NotFound)?;
-        if !matches!(
-            fid_state.mode,
-            Some(OpenMode::Write | OpenMode::WriteExclusive | OpenMode::ReadWrite)
-        ) {
+        if !fid_state.mode.is_some_and(OpenMode::is_write) {
             return Err(ErrorCode::NoAccess);
         }
         if let Err(err) = self.policy.check_write(&fid_state.rel) {

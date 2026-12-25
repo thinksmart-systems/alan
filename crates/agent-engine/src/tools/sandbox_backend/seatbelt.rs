@@ -1,6 +1,10 @@
 //! macOS Seatbelt profile generation and path projection rules.
 
 use crate::tools::SandboxSpec;
+use crate::tools::sandbox::secret_rules::{
+    canonicalize_preserving_missing_suffix, comparable_path_variants, component_matches,
+    is_cargo_credentials_deny_path,
+};
 use std::path::{Component, Path, PathBuf};
 
 /// Explicit read-only roots override shared temporary-directory write allowances.
@@ -199,7 +203,7 @@ fn seatbelt_protected_subpath_write_denies(canonical_writables: &[PathBuf]) -> S
             matches!(
                 component,
                 Component::Normal(name)
-                    if name.to_str().is_some_and(|segment| segment.eq_ignore_ascii_case(".alan"))
+                    if name.to_str().is_some_and(|segment| component_matches(".alan", segment))
             )
         });
         let alan_branch = if writable_is_under_alan {
@@ -481,21 +485,6 @@ fn sbpl_quote(path: &str) -> String {
     format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-pub(super) fn is_cargo_credentials_deny_path(path: &Path) -> bool {
-    let mut parts = path
-        .components()
-        .rev()
-        .filter_map(|component| match component {
-            Component::Normal(part) => part.to_str(),
-            _ => None,
-        });
-    matches!(
-        (parts.next(), parts.next()),
-        (Some(file), Some(dir))
-            if file.eq_ignore_ascii_case("credentials") && dir.eq_ignore_ascii_case(".cargo")
-    )
-}
-
 /// Format an anchored, ASCII-case-folded SBPL POSIX ERE literal matching
 /// `prefix*` (e.g. `.cargo/credentials*`). SBPL `(regex ...)` is case-sensitive
 /// even on case-insensitive macOS APFS, so ASCII letters are folded as `[aA]`.
@@ -540,7 +529,9 @@ fn sbpl_regex_prefix(prefix: &str) -> String {
 /// does not exist yet) without dropping the uncanonicalized form.
 fn read_deny_target_strings(path: &Path) -> Vec<String> {
     let mut targets = vec![canonical_string(path)];
-    if let Some(resolved) = canonicalize_with_existing_parents(path) {
+    if path.is_absolute()
+        && let Some(resolved) = canonicalize_preserving_missing_suffix(path)
+    {
         let resolved_str = resolved.display().to_string();
         if !targets.contains(&resolved_str) {
             targets.push(resolved_str);
@@ -549,62 +540,12 @@ fn read_deny_target_strings(path: &Path) -> Vec<String> {
     targets
 }
 
-fn canonicalize_with_existing_parents(path: &Path) -> Option<PathBuf> {
-    if !path.is_absolute() {
-        return None;
-    }
-    if let Ok(resolved) = std::fs::canonicalize(path) {
-        return Some(resolved);
-    }
-    let mut tail = Vec::new();
-    let mut current = path;
-    while let Some(parent) = current.parent() {
-        if let Some(name) = current.file_name() {
-            tail.push(name.to_os_string());
-        }
-        if let Ok(mut canonical_parent) = std::fs::canonicalize(parent) {
-            for part in tail.into_iter().rev() {
-                canonical_parent.push(part);
-            }
-            return Some(canonical_parent);
-        }
-        current = parent;
-    }
-    None
-}
-
 /// Resolve a path to its canonical (symlink-free) string, falling back to the
 /// lexical path when it cannot be canonicalized (e.g. it does not exist yet).
 fn canonical_string(path: &Path) -> String {
     std::fs::canonicalize(path)
         .map(|resolved| resolved.display().to_string())
         .unwrap_or_else(|_| path.display().to_string())
-}
-
-fn comparable_path_variants(path: &Path) -> Vec<PathBuf> {
-    let mut variants = vec![lexically_normalize_path(path)];
-    if let Ok(canonical) = std::fs::canonicalize(path)
-        && !variants.contains(&canonical)
-    {
-        variants.push(canonical);
-    }
-    variants
-}
-
-fn lexically_normalize_path(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-            Component::RootDir => normalized.push(component.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            Component::Normal(part) => normalized.push(part),
-        }
-    }
-    normalized
 }
 
 #[cfg(test)]

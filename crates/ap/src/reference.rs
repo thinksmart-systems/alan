@@ -337,7 +337,7 @@ impl FileServer for MemFs {
         // Reading needs read authority established by a successful read-open;
         // mirror the write path so bytes are never served before the per-fid
         // access intent is set (§5.2 / three-phase model).
-        if !matches!(f.mode, Some(OpenMode::Read | OpenMode::ReadWrite)) {
+        if !f.mode.is_some_and(OpenMode::is_read) {
             return Err(ErrorCode::NoAccess);
         }
         // An opened clone fid reads back the allocated resource name.
@@ -367,10 +367,10 @@ impl FileServer for MemFs {
         let mode = f.mode;
         match state.nodes[node] {
             Node::WritableBytes(_) => {
-                if !matches!(mode, Some(OpenMode::Write | OpenMode::ReadWrite)) {
+                if !mode.is_some_and(OpenMode::is_write) {
                     return Err(ErrorCode::NoAccess);
                 }
-                if matches!(mode, Some(OpenMode::Write)) {
+                if matches!(mode, Some(OpenMode::Write | OpenMode::WriteExclusive)) {
                     let f = state.fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
                     let res = write_to_buf(&mut f.write_buf, offset, data);
                     if res.is_err() {
@@ -392,7 +392,7 @@ impl FileServer for MemFs {
                 // opened for write) must not buffer, or its malformed payload
                 // would be silently skipped at commit and defeat the
                 // commit-on-clunk error model this server demonstrates.
-                if !matches!(f.mode, Some(OpenMode::Write | OpenMode::ReadWrite)) {
+                if !f.mode.is_some_and(OpenMode::is_write) {
                     return Err(ErrorCode::NoAccess);
                 }
                 let res = write_to_buf(&mut f.write_buf, offset, data);
@@ -414,7 +414,7 @@ impl FileServer for MemFs {
             _ => 0,
         };
         let writable = matches!(state.nodes[f.node], Node::WritableBytes(_))
-            || matches!(f.mode, Some(OpenMode::Write | OpenMode::ReadWrite));
+            || f.mode.is_some_and(OpenMode::is_write);
         Ok(Stat {
             name: String::new(),
             qid,
@@ -510,12 +510,12 @@ impl FileServer for MemFs {
         // Commit-on-clunk validation: a Doc opened for write must hold a valid
         // document at commit, else a commit-time error (§5.5).
         if matches!(state.nodes[f.node], Node::Doc)
-            && matches!(f.mode, Some(OpenMode::Write | OpenMode::ReadWrite))
+            && f.mode.is_some_and(OpenMode::is_write)
             && !f.write_failed
         {
             serde_json::from_slice::<serde_json::Value>(&f.write_buf)
                 .map_err(|_| ErrorCode::BadRequest)?;
-        } else if matches!(f.mode, Some(OpenMode::Write))
+        } else if matches!(f.mode, Some(OpenMode::Write | OpenMode::WriteExclusive))
             && !f.write_failed
             && let Node::WritableBytes(bytes) = &mut state.nodes[f.node]
         {

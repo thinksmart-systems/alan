@@ -9,14 +9,7 @@ pub(crate) fn protected_path_component(path: &Path) -> Option<&'static str> {
 }
 
 pub(crate) fn protected_subpath_matches(protected: &str, candidate: &str) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        protected.eq_ignore_ascii_case(candidate)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        protected == candidate
-    }
+    super::secret_rules::component_matches(protected, candidate)
 }
 
 fn protected_component(component: Component<'_>) -> Option<&'static str> {
