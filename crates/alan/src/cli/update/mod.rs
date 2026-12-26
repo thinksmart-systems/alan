@@ -568,14 +568,14 @@ pub async fn run_with_options_and_configured_channel(
         Some(selected_channel.unwrap_or(current_channel))
     };
 
-    let mut progress = UpdateProgress::new(!args.json && !args.quiet);
+    let mut progress = UpdateProgress::new(args.json, args.quiet);
 
     let client = reqwest::Client::builder()
         .user_agent(format!("alan/{current_version}"))
         .build()
         .context("build release HTTP client")?;
 
-    progress.stage("Checking for updates...");
+    progress.stage("check", "Checking for updates...");
     let manifest = fetch_and_validate_manifest(
         &client,
         &manifest_url,
@@ -735,27 +735,27 @@ pub async fn run_with_options_and_configured_channel(
                     progress.finish_on_error();
                     return Err(err);
                 }
-                progress.stage("Verifying Alan.app bundle...");
+                progress.stage("verify", "Verifying Alan.app bundle...");
                 let staged_app = inspect_and_extract_app_zip(
                     &app_zip_path,
                     staging.path(),
                     &manifest.version,
                     plan.verify_codesign,
                 )?;
-                progress.stage(&format!(
-                    "Installing Alan.app into {}...",
-                    plan.app_dir.display()
-                ));
+                progress.stage(
+                    "install",
+                    &format!("Installing Alan.app into {}...", plan.app_dir.display()),
+                );
                 let _ = atomic_install_app_bundle(&plan.app_dir, &staged_app, args.force)?;
                 true
             } else {
                 false
             };
             let retired = if needs_cli_link {
-                progress.stage(&format!(
-                    "Linking alan CLI into {}...",
-                    install_dir.display()
-                ));
+                progress.stage(
+                    "install",
+                    &format!("Linking alan CLI into {}...", install_dir.display()),
+                );
                 link_bundled_cli(&install_dir, &bundle_cli, args.force)?
             } else {
                 Vec::new()
@@ -788,9 +788,12 @@ pub async fn run_with_options_and_configured_channel(
                     progress.finish_on_error();
                     return Err(err);
                 }
-                progress.stage("Verifying archive and extracting...");
+                progress.stage("verify", "Verifying archive and extracting...");
                 let extracted_bin = inspect_and_extract_alan(&archive_path, staging.path())?;
-                progress.stage(&format!("Installing into {}...", install_dir.display()));
+                progress.stage(
+                    "install",
+                    &format!("Installing into {}...", install_dir.display()),
+                );
                 let (sha, retired) =
                     atomic_install_binary(&install_dir, &extracted_bin, &preflight)?;
                 (Some(sha), retired, true)

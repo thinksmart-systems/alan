@@ -12,6 +12,7 @@ const REDRAW_INTERVAL: Duration = Duration::from_millis(80);
 
 pub(super) struct UpdateProgress {
     enabled: bool,
+    events: bool,
     is_tty: bool,
     ascii_bar: bool,
     started_at: Instant,
@@ -20,14 +21,13 @@ pub(super) struct UpdateProgress {
 }
 
 impl UpdateProgress {
-    pub(super) fn new(enabled: bool) -> Self {
-        Self::with_tty(enabled, std::io::stderr().is_terminal())
-    }
-
-    pub(super) fn with_tty(enabled: bool, is_tty: bool) -> Self {
+    pub(super) fn new(json: bool, quiet: bool) -> Self {
+        let events =
+            json && !quiet && std::env::var("ALAN_UPDATE_PROGRESS").as_deref() == Ok("jsonl");
         Self {
-            enabled,
-            is_tty,
+            events,
+            enabled: !quiet && (!json || events),
+            is_tty: std::io::stderr().is_terminal(),
             ascii_bar: prefers_ascii_bar(),
             started_at: Instant::now(),
             last_draw: None,
@@ -35,7 +35,17 @@ impl UpdateProgress {
         }
     }
 
-    pub(super) fn stage(&mut self, message: &str) {
+    // Opt-in companion stream. Keep stdout reserved for the final UpdateReport.
+    fn emit(&mut self, stage: &str, bytes: u64, total: Option<u64>) {
+        let record = serde_json::json!({"update_stage":stage, "bytes":bytes, "total":total});
+        let _ = writeln!(std::io::stderr().lock(), "{record}");
+        self.last_draw = Some(Instant::now());
+    }
+
+    pub(super) fn stage(&mut self, stage: &str, message: &str) {
+        if self.events {
+            return self.emit(stage, 0, None);
+        }
         if !self.enabled {
             return;
         }
@@ -51,6 +61,9 @@ impl UpdateProgress {
     pub(super) fn start_download(&mut self, asset: &str, total_bytes: Option<u64>) {
         self.started_at = Instant::now();
         self.last_draw = None;
+        if self.events {
+            return self.emit("download", 0, total_bytes);
+        }
         if !self.enabled {
             return;
         }
@@ -77,7 +90,7 @@ impl UpdateProgress {
         downloaded: u64,
         total_bytes: Option<u64>,
     ) {
-        if !self.enabled || !self.is_tty {
+        if !self.enabled || (!self.is_tty && !self.events) {
             return;
         }
         let now = Instant::now();
@@ -86,6 +99,9 @@ impl UpdateProgress {
             .is_some_and(|prev| now.saturating_duration_since(prev) < REDRAW_INTERVAL)
         {
             return;
+        }
+        if self.events {
+            return self.emit("download", downloaded, total_bytes);
         }
         let line = self.render_tty_line(
             asset,
@@ -108,6 +124,9 @@ impl UpdateProgress {
     ) {
         if !self.enabled {
             return;
+        }
+        if self.events {
+            return self.emit("download", downloaded, total_bytes);
         }
         let elapsed = self.started_at.elapsed();
         let effective_total = total_bytes.filter(|&size| size > 0).or(Some(downloaded));

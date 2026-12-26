@@ -430,6 +430,7 @@ async fn alan_update_installs_and_updates_app_bundle_alongside_cli() {
         .await
         .unwrap();
     assert!(out_no_app.status.success(), "{out_no_app:?}");
+    assert!(!String::from_utf8_lossy(&out_no_app.stderr).contains("update_stage"));
     let json_no_app: serde_json::Value = serde_json::from_slice(&out_no_app.stdout).unwrap();
     assert_eq!(json_no_app["updated"], true);
     assert!(json_no_app.get("app_updated").is_none());
@@ -618,6 +619,7 @@ async fn alan_update_single_bundle_upgrade_catch_up_and_foreign_symlink_guards()
     std::fs::create_dir_all(&app_dir).unwrap();
 
     let out_upgrade = tokio::process::Command::new(exe)
+        .env("ALAN_UPDATE_PROGRESS", "jsonl")
         .args([
             "update",
             "--json",
@@ -636,6 +638,25 @@ async fn alan_update_single_bundle_upgrade_catch_up_and_foreign_symlink_guards()
         "stderr={}",
         String::from_utf8_lossy(&out_upgrade.stderr)
     );
+    let events: Vec<serde_json::Value> = String::from_utf8_lossy(&out_upgrade.stderr)
+        .lines()
+        .filter_map(|s| serde_json::from_str(s).ok())
+        .collect();
+    assert_eq!(events[0]["update_stage"], "check");
+    let downloads: Vec<_> = events
+        .iter()
+        .filter(|e| e["update_stage"] == "download")
+        .collect();
+    assert_eq!(downloads[0]["bytes"], 0);
+    let last = downloads.last().unwrap();
+    assert_eq!(last["bytes"], last["total"]);
+    assert!(last["bytes"].as_u64().unwrap() > 0);
+    let verify = events
+        .iter()
+        .position(|e| e["update_stage"] == "verify")
+        .unwrap();
+    assert_eq!(events[verify + 1]["update_stage"], "install");
+    assert_eq!(events.last().unwrap()["update_stage"], "install");
     let json_upgrade: serde_json::Value = serde_json::from_slice(&out_upgrade.stdout).unwrap();
     assert_eq!(json_upgrade["updated"], true);
     assert_eq!(json_upgrade["cli_updated"], true);
