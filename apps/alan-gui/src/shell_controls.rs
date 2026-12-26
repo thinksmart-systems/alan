@@ -67,11 +67,10 @@ pub(crate) fn handle_escape(store: Store) {
     }
 }
 
-pub(crate) fn respond_current_yield_choice(
-    store: Store,
-    want_reject: bool,
-    fallback: &'static str,
-) {
+fn respond_current_yield_choice(store: Store, want_reject: bool, fallback: &'static str) {
+    if !want_reject && store.composer_typing_guarded() {
+        return;
+    }
     if let Some((_, _, att)) = store.current_yield() {
         let choice = att
             .request
@@ -103,7 +102,13 @@ pub(crate) fn register_yield_and_topbar_controls(store: Store) {
             "Yield Inspect",
             move || untracked(|| store.yield_inspect_open.try_get()).unwrap_or(false),
             move |open| {
-                store.yield_inspect_open.set(open);
+                if open {
+                    if let Some((_, _, att)) = store.current_yield() {
+                        store.review_yield(&att);
+                    }
+                } else {
+                    store.yield_inspect_open.set(false);
+                }
                 Ok(())
             },
         )
@@ -587,4 +592,32 @@ mod escape_tests {
             assert!(!store.desktop.contains(&Target::Settings));
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn typing_guard_blocks_approval_but_allows_deny() {
+    let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    h.with_agent(move |_| {
+        let mut i = crate::agent_bridge::tests::mock_live_instance("vm", "/agent/1", "/agent/1");
+        i.snap
+            .requests
+            .push(crate::model::PendingRequest::from_files(
+                "r1",
+                "confirmation",
+                "Continue?",
+                "{}",
+            ));
+        store.instances.set(vec![i]);
+        let mut rx = store.record_intents();
+        store.mark_composer_typing();
+        respond_current_yield_choice(store, false, "approve");
+        assert!(rx.try_recv().is_err());
+        respond_current_yield_choice(store, true, "reject");
+        let reply = rx.try_recv();
+        assert!(
+            matches!(reply, Ok(crate::worker::Intent::Respond { bytes, .. })
+            if bytes == br#"{"choice":"reject"}"#)
+        );
+    });
 }

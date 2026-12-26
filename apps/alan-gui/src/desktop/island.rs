@@ -161,20 +161,12 @@ pub(crate) fn host_label_for_instance(store: Store, boot_id: &str) -> Option<Str
     })
 }
 
-/// Exact Mode A floating Yield Strip visibility rule.
-///
-/// Suppressed whenever Mode B (`drawer_open`) is open; otherwise visible when at
-/// least one background Yield is pending and either `inspect_open` is active or
-/// a pending Yield identity has not been dismissed.
-pub(crate) fn yield_strip_visible(
-    pending_ids: &[String],
-    dismissed_ids: &[String],
-    inspect_open: bool,
-    drawer_open: bool,
-) -> bool {
-    !drawer_open
-        && !pending_ids.is_empty()
-        && (inspect_open || pending_ids.iter().any(|id| !dismissed_ids.contains(id)))
+/// The floating preview only considers undismissed requests from background windows.
+pub(crate) fn notification<'a>(
+    pending: &'a [crate::state::Attention],
+    dismissed: &[String],
+) -> Option<&'a crate::state::Attention> {
+    pending.iter().find(|a| !dismissed.contains(&a.identity()))
 }
 
 /// Compact `[1/N]` Yield cycling readout.
@@ -413,20 +405,27 @@ mod tests {
 
     #[test]
     fn yield_strip_visibility_and_formatting_match_contract() {
-        let p1 = vec!["boot-a:/agent/1/req/1".to_string()];
-        let p2 = vec![
-            "boot-a:/agent/1/req/1".to_string(),
-            "boot-b:/agent/2/req/2".to_string(),
-        ];
-
-        assert!(!yield_strip_visible(&[], &[], false, false));
-        assert!(yield_strip_visible(&p1, &[], false, false));
-        assert!(!yield_strip_visible(&p1, &p1, false, false));
-        assert!(yield_strip_visible(&p2, &p1, false, false));
-        assert!(yield_strip_visible(&p1, &p1, true, false));
-        assert!(!yield_strip_visible(&p1, &[], false, true));
-        assert!(!yield_strip_visible(&p1, &[], true, true));
-
+        let mut inst =
+            crate::agent_bridge::tests::mock_live_instance("other", "/agent/3", "/agent/3");
+        inst.snap.requests = ["a", "b"]
+            .into_iter()
+            .map(|id| {
+                crate::model::PendingRequest::from_files(id, "confirmation", "Continue?", "{}")
+            })
+            .collect();
+        let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        h.with_agent(move |_| {
+            store.instances.set(vec![inst]);
+            let items = store.background_attention();
+            assert_eq!(items.len(), 2);
+            let mut hidden = Vec::new();
+            for item in &items {
+                assert_eq!(notification(&items, &hidden), Some(item));
+                hidden.push(item.identity());
+            }
+            assert!(notification(&items, &hidden).is_none());
+            assert_eq!(store.attention().len(), 2);
+        });
         assert_eq!(format_yield_counter(0, 3), "1/3");
         assert_eq!(format_yield_counter(2, 3), "3/3");
         assert_eq!(
@@ -437,6 +436,51 @@ mod tests {
             format_yield_heading("alan", "/agent/7", "Approve shell command", true),
             "alan · /agent/7"
         );
+    }
+
+    #[test]
+    fn reviewing_a_background_item_does_not_roll_over_to_an_unreviewed_request() {
+        let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            let _ = crate::agent_bridge::install_agent_bridge(store);
+            let mut inst =
+                crate::agent_bridge::tests::mock_live_instance("other", "/agent/3", "/agent/3");
+            inst.snap.observed = Some(std::time::Instant::now());
+            inst.snap.requests_complete = true;
+            inst.snap.requests = ["a", "b"]
+                .into_iter()
+                .map(|id| {
+                    crate::model::PendingRequest::from_files(id, "confirmation", "Continue?", "{}")
+                })
+                .collect();
+            store.instances.set(vec![inst]);
+            (island_overlay(store), store)
+        });
+        h.with_agent(move |_| {
+            let request = store.background_attention().remove(0);
+            store.review_yield(&request);
+        });
+        h.with_agent(move |_| {
+            assert!(store.desktop.agents_monitor.get());
+            assert!(store.yield_inspect_open.get());
+            let selected = store.current_yield().unwrap().2;
+            store
+                .instances
+                .update(|v| v[0].snap.requests.retain(|r| r.id != selected.request.id));
+            let mut intents = store.record_intents();
+            assert!(!store.respond(&selected, "approve"));
+            assert!(intents.try_recv().is_err());
+            store.review_yield(&selected);
+        });
+        h.with_agent(move |_| {
+            assert!(store.desktop.agents_monitor.get());
+            assert!(!store.yield_inspect_open.get());
+            assert_eq!(store.attention().len(), 1);
+            let last = store.attention().remove(0);
+            store.review_yield(&last);
+            assert!(store.respond(&last, "reject"));
+            assert!(!store.desktop.agents_monitor.get());
+        });
     }
 
     #[test]

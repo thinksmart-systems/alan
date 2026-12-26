@@ -1,18 +1,10 @@
-//! Shared inline Yield triage controls and Mode A Compact Floating Yield Strip.
-//!
-//! Anchored directly beneath the centered Dynamic Island (`top(px(4.))`,
-//! horizontally centered with `PointerEvents::BoxNone` pass-through) so users
-//! can inspect, cycle, approve, deny, or answer cross-Host / cross-Namespace
-//! Yields in place without switching scope or overlapping the first workspace tile.
-
+//! Review starts with a specific request. The notification never submits a choice.
 use super::{format_yield_counter, format_yield_heading, host_label_for_instance};
 use crate::{
     agent_bridge::ids,
     components::*,
     decision,
-    model::RequestKind,
-    platform_chrome::PlatformChrome,
-    shell_controls::respond_current_yield_choice,
+    desktop::hint,
     state::{Attention, Store},
 };
 use nsh_core::TransformKind;
@@ -21,291 +13,158 @@ use nsh_ui_sdk::{ButtonParts, DisclosureParts, StatusParts, use_part};
 
 const STRIP_MAX_W: f32 = 420.;
 const STRIP_MIN_W: f32 = 280.;
-const STRIP_MARGIN: f32 = 24.;
-
-fn strip_width(window_width: f32) -> f32 {
-    (window_width - STRIP_MARGIN).clamp(STRIP_MIN_W, STRIP_MAX_W)
+fn strip_width(width: f32) -> f32 {
+    (width - 24.).clamp(STRIP_MIN_W, STRIP_MAX_W)
 }
 
-pub(super) enum YieldTriageVariant {
-    FloatingStrip {
-        dismissed: Signal<Vec<String>>,
-        pending: Memo<Vec<String>>,
-    },
-    DrawerPinned,
-}
-
-/// Bind compositor-only enter/exit motion (`opacity`, and `translateY` + `scale`
-/// when Reduce Motion is off) onto an anchored Island panel.
-pub(super) fn bind_panel_motion(mut panel: View, progress: &AnimatedValue) -> View {
-    panel = panel.bind_opacity(progress);
-    if !reduce_motion() {
-        let ty = progress.interpolate(&[0.0, 1.0], &[-10.0, 0.0]);
-        let sc = progress.interpolate(&[0.0, 1.0], &[0.95, 1.0]);
-        panel = panel
-            .bind_transform(TransformKind::TranslateY, &ty)
-            .bind_transform(TransformKind::Scale, &sc);
-    }
-    panel
-}
-
-/// Shared inline Yield triage controls preserving every `nsh-ui-sdk` binding
-/// (`YIELD_CURRENT`, `YIELD_PREV`, `YIELD_NEXT`, `YIELD_APPROVE`, `YIELD_DENY`,
-/// `YIELD_INSPECT_OPEN`, `YIELD_INSPECT_DETAIL`, `YIELD_JUMP`, and
-/// `YIELD_ANSWER_DRAFT` via `decision::answers`).
-pub(super) fn render_yield_triage(store: Store, variant: YieldTriageVariant) -> View {
-    let yield_current_parts = use_part::<StatusParts>(ids::YIELD_CURRENT);
-    let yield_prev_parts = use_part::<ButtonParts>(ids::YIELD_PREV);
-    let yield_next_parts = use_part::<ButtonParts>(ids::YIELD_NEXT);
-    let yield_approve_parts = use_part::<ButtonParts>(ids::YIELD_APPROVE);
-    let yield_deny_parts = use_part::<ButtonParts>(ids::YIELD_DENY);
-    let yield_inspect_parts = use_part::<DisclosureParts>(ids::YIELD_INSPECT_OPEN);
-    let yield_jump_parts = use_part::<ButtonParts>(ids::YIELD_JUMP);
-
-    let in_drawer = matches!(variant, YieldTriageVariant::DrawerPinned);
-    let bound_btn =
-        |parts: &Option<ButtonParts>, label: &'static str, tone: Tone, fallback: fn(Store)| {
-            if let Some(p) = parts {
-                p.bind_trigger_with_presence(button_sized_view(label, tone, BtnSize::Xs))
-            } else {
-                button_sized(label, tone, BtnSize::Xs, move || fallback(store))
-            }
-        };
-    let prev_btn = bound_btn(&yield_prev_parts, "‹", Tone::Quiet, |s| s.prev_yield());
-    let next_btn = bound_btn(&yield_next_parts, "›", Tone::Quiet, |s| s.next_yield());
-    let inspect_label = move || {
-        if store.yield_inspect_open.get() {
-            "Hide"
-        } else {
-            "Inspect"
-        }
+fn request_source(store: Store, att: &Attention) -> String {
+    let name = store.instances.with(|list| {
+        list.iter()
+            .find(|i| i.key() == att.key)
+            .and_then(|i| i.snap.processes.iter().find(|p| p.agent_path == att.agent))
+            .map(|p| p.title.trim())
+            .filter(|s| {
+                !s.is_empty()
+                    && !matches!(*s, "Root" | "root" | "Agent" | "Subagent" | "Process")
+                    && *s != att.instance_label
+            })
+            .map(|title| crate::state::preview(title, 32))
+    });
+    let location = match host_label_for_instance(store, &att.key) {
+        Some(host) => format!("{host} · {}", att.instance_label),
+        None => att.instance_label.clone(),
     };
-    let inspect_btn = if let Some(d) = &yield_inspect_parts {
+    match name {
+        Some(title) => format!("{title} · {location}"),
+        None => format!("{location} · {}", att.agent),
+    }
+}
+
+pub(super) fn render_yield_triage(store: Store) -> View {
+    let inspect = use_part::<DisclosureParts>(ids::YIELD_INSPECT_OPEN);
+    let back = if let Some(d) = &inspect {
         d.bind_trigger(
-            button_sized_view(inspect_label, Tone::Plain, BtnSize::Xs),
-            "Inspect Yield",
+            button_sized_view("Back", Tone::Quiet, BtnSize::Xs),
+            "Back to agents",
         )
     } else {
-        button_sized(inspect_label, Tone::Plain, BtnSize::Xs, move || {
-            store.yield_inspect_open.update(|v| *v = !*v);
+        button_sized("Back", Tone::Quiet, BtnSize::Xs, move || {
+            store.yield_inspect_open.set(false)
         })
     };
-    let jump_btn = bound_btn(&yield_jump_parts, "Jump ↗", Tone::Plain, |s| {
-        if let Some((_, _, att)) = s.current_yield() {
-            s.jump_to_yield(&att);
+    let nav = |id: &'static str, label: &'static str, action: fn(&Store)| {
+        if let Some(p) = use_part::<ButtonParts>(id) {
+            p.bind_trigger_with_presence(button_sized_view(label, Tone::Quiet, BtnSize::Xs))
+        } else {
+            button_sized(label, Tone::Quiet, BtnSize::Xs, move || action(&store))
+        }
+    };
+    let prev = nav(ids::YIELD_PREV, "‹", Store::prev_yield);
+    let next = nav(ids::YIELD_NEXT, "›", Store::next_yield);
+    let jump = nav(ids::YIELD_JUMP, "Jump ↗", |s| {
+        if let Some((_, _, a)) = s.current_yield() {
+            s.jump_to_yield(&a)
         }
     });
-
-    let current_host = computed(move || {
-        store
-            .current_yield()
-            .and_then(|(_, _, att)| host_label_for_instance(store, &att.key))
-    });
-
-    let mut heading = row()
-        .gap(px(7.))
-        .h(px(26.))
-        .child(status_dot(7., ink::wait))
-        .child(when(
-            move || current_host.with(Option::is_some),
-            move || {
-                tag_toned(
-                    move || current_host.get().unwrap_or_default(),
-                    ink::accent,
-                    ink::accent_wash,
-                )
-            },
-        ))
-        .child(
-            text(move || {
-                store
-                    .current_yield()
-                    .map(|(_, _, att)| {
-                        format_yield_heading(
-                            &att.instance_label,
-                            &att.agent,
-                            &att.request.title,
-                            store.yield_inspect_open.get(),
-                        )
-                    })
-                    .unwrap_or_default()
-            })
-            .text_size(px(ts::BODY))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(ink::text)
-            .flex_1()
-            .truncate()
-            .min_w(px(0.0)),
-        )
+    let header = row()
+        .h(px(35.))
+        .px(px(6.))
+        .gap(px(4.))
+        .child(back)
+        .child(view().flex_1())
         .child(when(
             move || store.attention().len() > 1,
             move || {
                 row()
-                    .gap(px(2.0))
-                    .child(prev_btn.clone())
+                    .gap(px(2.))
+                    .child(prev.clone())
                     .child(
-                        text(move || {
+                        caption(move || {
                             store
                                 .current_yield()
-                                .map(|(idx, len, _)| format_yield_counter(idx, len))
+                                .map(|(i, n, _)| format_yield_counter(i, n))
                                 .unwrap_or_default()
                         })
-                        .font_family(MONO)
-                        .tabular_nums()
-                        .text_size(px(ts::CAPTION))
-                        .text_color(ink::muted),
+                        .tabular_nums(),
                     )
-                    .child(next_btn.clone())
-            },
-        ));
-
-    if let YieldTriageVariant::FloatingStrip { dismissed, pending } = variant {
-        heading = heading.child(
-            row()
-                .w(px(24.))
-                .h(px(24.))
-                .justify_center()
-                .rounded(px(R_SM))
-                .accessible(true)
-                .role(AccessibilityRole::Button)
-                .label("Dismiss notification")
-                .cursor_pointer()
-                .hover(|s| s.bg(ink::hover()))
-                .on_press(move || {
-                    dismissed.set(pending.get_untracked());
-                    store.yield_inspect_open.set(false);
-                })
-                .child(symbol_sized(
-                    include_str!("../../../assets/iconmcp/close.path"),
-                    13.,
-                    ink::muted,
-                )),
-        );
-    }
-
-    let mut actions = row()
-        .gap(px(5.))
-        .child(when(
-            move || {
-                !store.yield_inspect_open.get()
-                    && store
-                        .current_yield()
-                        .is_some_and(|(_, _, a)| a.request.kind == RequestKind::Confirmation)
-            },
-            move || {
-                let decision_btn = |parts: &Option<ButtonParts>,
-                                    label: &'static str,
-                                    tone: Tone,
-                                    want_reject: bool,
-                                    fallback: &'static str| {
-                    if let Some(p) = parts {
-                        p.bind_trigger(button_sized_view(label, tone, BtnSize::Xs))
-                    } else {
-                        button_sized(label, tone, BtnSize::Xs, move || {
-                            respond_current_yield_choice(store, want_reject, fallback);
-                        })
-                    }
-                };
-                row()
-                    .gap(px(4.0))
-                    .child(decision_btn(
-                        &yield_approve_parts,
-                        "Approve",
-                        Tone::Primary,
-                        false,
-                        "approve",
-                    ))
-                    .child(decision_btn(
-                        &yield_deny_parts,
-                        "Deny",
-                        Tone::Danger,
-                        true,
-                        "reject",
-                    ))
+                    .child(next.clone())
             },
         ))
-        .child(view().flex_1())
-        .child(inspect_btn)
-        .child(jump_btn);
-
-    if !in_drawer {
-        actions = actions.child(kbd(PlatformChrome::current().mod_key("J")));
-    }
-
-    let mut bar = column()
-        .px(px(12.))
-        .pt(px(if in_drawer { 8. } else { 9. }))
-        .pb(px(10.))
-        .gap(px(6.))
-        .child(heading)
-        .child(actions);
-    if let Some(st) = &yield_current_parts {
-        bar = st.bind_status(bar);
-    }
-
-    let inspect_max_h = if in_drawer { 180. } else { 360. };
-    let inspect_panel = when(
-        move || store.yield_inspect_open.get(),
+        .child(jump);
+    let header = if let Some(p) = use_part::<StatusParts>(ids::YIELD_CURRENT) {
+        p.bind_status(header)
+    } else {
+        header
+    };
+    let detail = scroll().max_h(px(310.)).child(each(
         move || {
-            let list = scroll().max_h(px(inspect_max_h)).child(each(
-                move || {
-                    store
-                        .current_yield()
-                        .map(|(_, _, att)| vec![att])
-                        .unwrap_or_default()
-                },
-                |att: &Attention| att.identity(),
-                move |item: ReadSignal<Attention>, _| {
-                    let att = item.get();
-                    let mut box_col =
-                        column().px(px(12.0)).py(px(10.0)).gap(px(8.0)).child(
-                            body(att.request.title.clone()).font_weight(FontWeight::SEMIBOLD),
-                        );
-                    if let Some(detail) = &att.request.detail {
-                        box_col = box_col.child(small(detail.clone()));
-                    }
-                    if let Some(reason) = &att.request.reason {
-                        box_col = box_col.child(caption(format!("Why: {reason}")));
-                    }
-                    if let Some(cap) = &att.request.capability {
-                        box_col = box_col.child(mono(format!("Capability: {cap}")));
-                    }
-                    column()
-                        .child(hairline())
-                        .child(box_col.child(decision::answers(store, &att)))
-                },
-            ));
-            let detail_view = if let Some(st) = use_part::<StatusParts>(ids::YIELD_INSPECT_DETAIL) {
-                st.bind_status(list)
-            } else {
-                list
-            };
-            let container = view().bg(ink::card).child(detail_view);
-            if let Some(d) = &yield_inspect_parts {
-                d.bind_content(container)
-            } else {
-                container
-            }
+            store
+                .current_yield()
+                .map(|(_, _, a)| a)
+                .into_iter()
+                .collect::<Vec<_>>()
         },
-    );
-
-    column().gap(px(0.)).child(bar).child(inspect_panel)
+        |a: &Attention| a.clone(),
+        move |item, _| {
+            let att = item.get();
+            let mut source = request_source(store, &att);
+            if !source.ends_with(&att.agent) {
+                source = format!("{source} · {}", att.agent);
+            }
+            let mut content = column()
+                .px(px(13.))
+                .py(px(12.))
+                .gap(px(7.))
+                .child(small(source))
+                .child(body(att.request.title.clone()).font_weight(FontWeight::MEDIUM));
+            if let Some(q) = &att.request.question
+                && q.prompt != att.request.title
+                && Some(&q.prompt) != att.request.detail.as_ref()
+            {
+                content = content.child(small(q.prompt.clone()));
+            }
+            if let Some(detail) = &att.request.detail {
+                content = content.child(small(detail.clone()));
+            }
+            if let Some(reason) = &att.request.reason {
+                content = content.child(caption(format!("Why: {reason}")));
+            }
+            if let Some(cap) = &att.request.capability {
+                content = content.child(mono(format!("Capability: {cap}")));
+            }
+            content.child(decision::answers(store, &att))
+        },
+    ));
+    let detail = if let Some(p) = use_part::<StatusParts>(ids::YIELD_INSPECT_DETAIL) {
+        p.bind_status(detail)
+    } else {
+        detail
+    };
+    let content = view().child(detail);
+    let content = if let Some(d) = inspect {
+        d.bind_content(content)
+    } else {
+        content
+    };
+    column()
+        .gap(px(0.))
+        .child(header)
+        .child(divider_h())
+        .child(content)
 }
 
-/// Mode A: Compact floating Yield Strip anchored directly beneath the centered
-/// Dynamic Island, with smooth compositor enter & exit motion.
 pub(super) fn render_compact_yield_strip(
     store: Store,
     dismissed: Signal<Vec<String>>,
-    pending: Memo<Vec<String>>,
+    current: Memo<Option<Attention>>,
     progress: AnimatedValue,
     interactive: Memo<bool>,
 ) -> View {
     let strip = card()
         .w(move || px(strip_width(store.window_width.get())))
-        .rounded(px(11.))
+        .rounded(px(13.))
         .overflow_hidden()
-        .border_color(ink::line_strong)
+        .border_color(ink::line)
         .shadow(floating())
         .pointer_events(move || {
             if interactive.get() {
@@ -314,11 +173,100 @@ pub(super) fn render_compact_yield_strip(
                 PointerEvents::None
             }
         })
-        .child(render_yield_triage(
-            store,
-            YieldTriageVariant::FloatingStrip { dismissed, pending },
+        .child(each(
+            move || current.get().into_iter().collect::<Vec<_>>(),
+            |a: &Attention| a.clone(),
+            move |item, _| {
+                let a = item.get();
+                let title = a.request.title.clone();
+                let origin = request_source(store, &a);
+                let tip = format_yield_heading(&origin, &a.agent, &title, false);
+                let identity = a.identity();
+                // One peek per burst. Clearing the preview never changes the requests
+                // or their count. A request arriving later gets its own preview.
+                let batch_ids: Vec<_> = untracked(|| store.background_attention())
+                    .iter()
+                    .map(Attention::identity)
+                    .collect();
+                let hovered = signal(false);
+                let focused = signal(false);
+                let anchor = element_ref();
+                anchor.on_focus_in(move || focused.set(true));
+                anchor.on_focus_out(move || focused.set(false));
+                effect(move || {
+                    if hovered.get() || focused.get() || !interactive.get() {
+                        return;
+                    }
+                    let ids = batch_ids.clone();
+                    drop(set_timeout(std::time::Duration::from_secs(6), move || {
+                        if !hovered.get_untracked()
+                            && !focused.get_untracked()
+                            && interactive.get_untracked()
+                        {
+                            dismissed.update(|hidden| {
+                                for id in ids {
+                                    if !hidden.contains(&id) {
+                                        hidden.push(id);
+                                    }
+                                }
+                            });
+                        }
+                    }));
+                });
+                row()
+                    .element_ref(&anchor)
+                    .on_mouse_enter(move |_: &nsh_core::element::MouseEvent| hovered.set(true))
+                    .on_mouse_leave(move |_: &nsh_core::element::MouseEvent| hovered.set(false))
+                    .pl(px(14.))
+                    .pr(px(6.))
+                    .py(px(7.))
+                    .gap(px(9.))
+                    .child(status_dot(6., ink::wait))
+                    .child(
+                        column()
+                            .gap(px(1.))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .tooltip(hint(tip))
+                            .child(
+                                small(origin)
+                                    .text_color(ink::text)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate(),
+                            )
+                            .child(caption(title).truncate()),
+                    )
+                    .child(button_sized(
+                        "Review",
+                        Tone::Plain,
+                        BtnSize::Xs,
+                        move || {
+                            if store.background_attention().contains(&a) {
+                                store.review_yield(&a);
+                                dismissed.update(|hidden| hidden.push(a.identity()));
+                            }
+                        },
+                    ))
+                    .child(
+                        row()
+                            .w(px(24.))
+                            .h(px(24.))
+                            .rounded(px(R_SM))
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(ink::hover()))
+                            .accessible(true)
+                            .role(AccessibilityRole::Button)
+                            .label("Dismiss notification")
+                            .on_press(move || dismissed.update(|ids| ids.push(identity.clone())))
+                            .child(symbol_sized(
+                                include_str!("../../../assets/iconmcp/close.path"),
+                                12.,
+                                ink::muted,
+                            )),
+                    )
+            },
         ));
-
     view()
         .absolute()
         .top(px(4.))
@@ -329,6 +277,19 @@ pub(super) fn render_compact_yield_strip(
         .items_center()
         .pointer_events(PointerEvents::BoxNone)
         .child(bind_panel_motion(strip, &progress))
+}
+/// Bind compositor-only enter/exit motion (`opacity`, and `translateY` + `scale`
+/// when Reduce Motion is off) onto an anchored Island panel.
+pub(super) fn bind_panel_motion(mut panel: View, progress: &AnimatedValue) -> View {
+    panel = panel.bind_opacity(progress);
+    if !reduce_motion() {
+        let ty = progress.interpolate(&[0.0, 1.0], &[-4.0, 0.0]);
+        let sc = progress.interpolate(&[0.0, 1.0], &[0.985, 1.0]);
+        panel = panel
+            .bind_transform(TransformKind::TranslateY, &ty)
+            .bind_transform(TransformKind::Scale, &sc);
+    }
+    panel
 }
 
 #[cfg(test)]

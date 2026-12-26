@@ -276,7 +276,7 @@ pub(crate) fn deny_with_steering(
     reject_choice: &str,
     note: &str,
 ) {
-    store.respond(attention, reject_choice);
+    let responded = store.respond(attention, reject_choice);
     let trimmed = note.trim();
     if trimmed.is_empty() {
         return;
@@ -310,6 +310,13 @@ pub(crate) fn deny_with_steering(
     });
     if let Err(msg) = target_live {
         store.toast.set(Some((msg.into(), false)));
+        return;
+    }
+    if !responded {
+        store.toast.set(Some((
+            "The request changed. Steering note was not sent.".into(),
+            false,
+        )));
         return;
     }
     store.send(crate::worker::Intent::SubmitScoped {
@@ -492,7 +499,7 @@ pub(crate) fn answers(store: Store, attention: &Attention) -> View {
         for (wire, label) in request.quick_answers() {
             let attention = attention.clone();
             choices = choices.child(button(label, Tone::Plain, move || {
-                store.respond(&attention, &wire)
+                store.respond(&attention, &wire);
             }));
         }
         let submit = attention.clone();
@@ -504,7 +511,7 @@ pub(crate) fn answers(store: Store, attention: &Attention) -> View {
                 .value(move || store.answer_draft.get())
                 .on_submit(move |v: &str| {
                     if !v.trim().is_empty() {
-                        store.respond(&submit, v)
+                        store.respond(&submit, v);
                     }
                 });
             if let Some(p) = answer_parts {
@@ -529,7 +536,7 @@ pub(crate) fn answers(store: Store, attention: &Attention) -> View {
             .child(button("Answer", Tone::Primary, move || {
                 let answer = store.answer_draft.get_untracked();
                 if !answer.trim().is_empty() {
-                    store.respond(&send, &answer)
+                    store.respond(&send, &answer);
                 }
             }));
     }
@@ -626,6 +633,9 @@ mod tests {
                 source: "/agent/8/requests/r4".into(),
                 request: PendingRequest::from_files("r4", "confirmation", "Run rm -rf", "{}"),
             };
+            store
+                .instances
+                .update(|list| list[0].snap.requests.push(root_att.request.clone()));
             deny_with_steering(store, &root_att, "reject", "  Use git clean -n instead  ");
 
             assert!(matches!(
@@ -657,6 +667,14 @@ mod tests {
                 source: "/agent/12/requests/r5".into(),
                 request: PendingRequest::from_files("r5", "confirmation", "Edit file", "{}"),
             };
+            store.instances.update(|list| {
+                list[0].snap.peers.push(crate::client::Peer {
+                    path: child_att.agent.clone(),
+                    requests: vec![child_att.request.clone()],
+                    requests_complete: true,
+                    ..Default::default()
+                })
+            });
             deny_with_steering(store, &child_att, "reject", "Keep the diff smaller");
 
             assert!(matches!(
@@ -674,6 +692,10 @@ mod tests {
             ));
             assert_eq!(store.draft.get_untracked(), "unsent user draft");
 
+            store.instances.update(|list| list[0].snap.peers.clear());
+            deny_with_steering(store, &child_att, "reject", "Do not send this stale note");
+            assert!(rx.try_recv().is_err());
+
             // (c) Offline boot falls back to a toast without touching composer draft or submitting.
             let offline_att = Attention {
                 key: "boot-offline".into(),
@@ -684,7 +706,6 @@ mod tests {
             };
             deny_with_steering(store, &offline_att, "reject", "Hold off");
 
-            assert!(matches!(rx.try_recv(), Ok(Intent::Respond { .. })));
             assert!(rx.try_recv().is_err());
             assert_eq!(store.draft.get_untracked(), "unsent user draft");
             assert!(
