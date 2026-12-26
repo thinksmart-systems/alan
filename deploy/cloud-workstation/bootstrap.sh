@@ -46,7 +46,10 @@ if [[ "$DATA_DIR" != /* ]] || [[ "$DATA_DIR" == *$'\n'* ]] || [[ "$DATA_DIR" == 
   exit 1
 fi
 DATA_DIR="${DATA_DIR%/}"
-DATA_DIR="${DATA_DIR:-/var/lib/alan}"
+if [[ -z "$DATA_DIR" ]]; then
+  echo "Invalid --data-dir '/': must be a non-root absolute path." >&2
+  exit 1
+fi
 
 ARCH="$(uname -m)"
 case "$ARCH" in
@@ -98,8 +101,10 @@ if [[ ! -f "$ENV_FILE" ]]; then
     if [[ -n "$CHROMIUM_BIN" ]]; then
       echo "ALAN_BROWSERFS_CHROMIUM_BIN=$CHROMIUM_BIN"
     fi
-    echo "# Optional custom self-hosted iroh-relay URL (also configurable via Host Store):"
-    echo "# ALAN_RELAY_URL=https://relay.example.com"
+    echo "# To use a self-hosted iroh-relay, set relay_urls in:"
+    echo "#   ${DATA_DIR}/data/Alan/Host Store/remote/config.json"
+    echo "#   (e.g. {\"relay_urls\": [\"https://relay.example.com\"]})"
+    echo "# or pass --relay https://relay.example.com via a systemd drop-in override."
   } >"$ENV_FILE"
   chown root:alan "$ENV_FILE"
   chmod 0640 "$ENV_FILE"
