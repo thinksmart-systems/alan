@@ -8,9 +8,9 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
 
 use super::events::PackageEventKind;
-use super::materializer::{fingerprint, materialize_in_memory};
+use super::materializer::{MaterializationManifest, fingerprint, materialize_in_memory};
 use super::remote::{
-    RemoteFetchLimits, origin_of_url, parse_package_ref, read_owned_json_file,
+    ParsedPackageRef, RemoteFetchLimits, origin_of_url, parse_package_ref, read_owned_json_file,
     write_owned_json_atomic,
 };
 use super::sync::record_from_materialization;
@@ -267,13 +267,19 @@ impl PackageService {
                     &RemoteFetchLimits::default(),
                 )?;
                 let revision = fingerprint(&snapshot)?;
-                let (_files, materialization) = materialize_in_memory(&snapshot)?;
+                let (_files, mut materialization) = materialize_in_memory(&snapshot)?;
                 ensure!(
                     materialization.tree_fingerprint == entry.tree_sha256,
                     "q.lock tree_sha256 tamper detected for `{}` (locked={}, fetched={})",
                     entry.id,
                     entry.tree_sha256,
                     materialization.tree_fingerprint
+                );
+                ensure!(
+                    revision == entry.revision,
+                    "q.lock revision mismatch for `{}` (locked={}, fetched={revision})",
+                    entry.id,
+                    entry.revision
                 );
                 if let Some(att) = target.attestation.as_ref()
                     && let Some(att_url) = att.url.as_deref()
@@ -292,38 +298,66 @@ impl PackageService {
                         );
                     }
                 }
-                fetched_to_commit.push((entry.clone(), parsed, snapshot, revision, signer_key_id));
+                materialization.source_kind = "tap".to_string();
+                fetched_to_commit.push((
+                    entry.clone(),
+                    parsed,
+                    snapshot,
+                    revision,
+                    materialization,
+                    signer_key_id,
+                ));
             }
         }
 
         let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
         let _tx = self.refresh()?;
-        let mut installed_records = Vec::with_capacity(fetched_to_commit.len());
         let now = Utc::now();
-        for (entry, parsed, snapshot, revision, signer_key_id) in fetched_to_commit {
-            let mat = self.store.materialize(&entry.id, &revision, &snapshot)?;
+        let current = self.cached_catalog();
+        let mut prospective = current.clone();
+        let mut planned = Vec::with_capacity(fetched_to_commit.len());
+        for (entry, parsed, snapshot, revision, materialization, signer_key_id) in fetched_to_commit
+        {
+            ensure!(
+                !current.packages.contains_key(&entry.id),
+                "package `{}` changed concurrently during sync_locked; retry",
+                entry.id
+            );
+            let record = locked_record(
+                &entry,
+                &parsed,
+                revision,
+                materialization,
+                &signer_key_id,
+                now,
+            );
+            prospective
+                .packages
+                .insert(record.id.clone(), record.clone());
+            planned.push((entry, parsed, snapshot, record, signer_key_id));
+        }
+        // Validate the complete prospective catalog before publishing ANY record, so a rejected
+        // lock never mutates the installed catalog, `q.lock`, or the event stream.
+        verify_lockfile_matches_catalog(&target_lock, &prospective)?;
+
+        let mut installed_records = Vec::with_capacity(planned.len());
+        for (entry, parsed, snapshot, planned_record, signer_key_id) in planned {
+            let mat = self
+                .store
+                .materialize(&entry.id, &planned_record.revision, &snapshot)?;
             ensure!(
                 mat.tree_fingerprint == entry.tree_sha256,
                 "materialized tree_sha256 mismatch for `{}`",
                 entry.id
             );
-            let mut record = record_from_materialization(
-                entry.id.clone(),
-                revision,
-                PackageKind::Installed,
-                0,
-                now,
-                now,
+            let record = locked_record(
+                &entry,
+                &parsed,
+                planned_record.revision,
                 mat,
+                &signer_key_id,
+                now,
             );
-            record.source_kind = "tap".to_string();
-            record.tap = Some(parsed.tap);
-            record.package_ref = Some(parsed.display_ref);
-            record.source_url = entry.source_url;
-            record.commit = entry.commit;
-            record.signer_key_id = Some(signer_key_id);
-            record.attestation = entry.attestation;
-            record.locked_at = entry.locked_at.or(Some(now));
             self.publish_record(record.clone())?;
             self.events.emit_detailed(
                 PackageEventKind::Installed,
@@ -353,4 +387,33 @@ impl PackageService {
         res.catalog = Some(final_catalog);
         Ok(res)
     }
+}
+
+/// Builds the durable [`PackageRecord`] committed for one verified `q.lock` entry.
+fn locked_record(
+    entry: &PackageLockEntry,
+    parsed: &ParsedPackageRef,
+    revision: String,
+    materialization: MaterializationManifest,
+    signer_key_id: &str,
+    now: chrono::DateTime<Utc>,
+) -> PackageRecord {
+    let mut record = record_from_materialization(
+        entry.id.clone(),
+        revision,
+        PackageKind::Installed,
+        0,
+        now,
+        now,
+        materialization,
+    );
+    record.source_kind = "tap".to_string();
+    record.tap = Some(parsed.tap.clone());
+    record.package_ref = Some(parsed.display_ref.clone());
+    record.source_url = entry.source_url.clone();
+    record.commit = entry.commit.clone();
+    record.signer_key_id = Some(signer_key_id.to_string());
+    record.attestation = entry.attestation.clone();
+    record.locked_at = entry.locked_at.or(Some(now));
+    record
 }

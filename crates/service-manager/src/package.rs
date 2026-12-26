@@ -395,14 +395,19 @@ impl PackageService {
         Ok(out)
     }
 
-    /// Resolves an installed `llm_drivers` preset by `"pkg:<package-id>"`, `<provider-id>`, or protocol.
+    /// Resolves an installed `llm_drivers` preset by `"pkg:<package-id>"`,
+    /// `"pkg:<package-id>/<provider-id>"`, `<provider-id>`, or protocol.
     pub fn resolve_provider_package(
         &self,
         selector: &str,
     ) -> Result<(PackageRecord, ProviderPackageExport)> {
         let trimmed = selector.trim();
         let catalog = self.catalog()?;
-        if let Some(package_id) = trimmed.strip_prefix("pkg:") {
+        if let Some(reference) = trimmed.strip_prefix("pkg:") {
+            let (package_id, selected_driver) = match reference.split_once('/') {
+                Some((package_id, provider_id)) => (package_id, Some(provider_id)),
+                None => (reference, None),
+            };
             validate_package_id(package_id)?;
             let record = catalog
                 .packages
@@ -414,9 +419,21 @@ impl PackageService {
                 !record.facets.llm_drivers.is_empty(),
                 "package `{package_id}` does not declare any `llm_drivers` facet"
             );
+            if let Some(provider_id) = selected_driver {
+                let driver = record
+                    .facets
+                    .llm_drivers
+                    .iter()
+                    .find(|driver| driver.provider_id == provider_id)
+                    .cloned()
+                    .with_context(|| {
+                        format!("package `{package_id}` does not export llm_driver `{provider_id}`")
+                    })?;
+                return Ok((record, driver));
+            }
             ensure!(
                 record.facets.llm_drivers.len() == 1,
-                "package `{package_id}` exports multiple `llm_drivers`; select by explicit provider_id"
+                "package `{package_id}` exports multiple `llm_drivers`; select one with `pkg:{package_id}/<provider-id>`"
             );
             let driver = record.facets.llm_drivers[0].clone();
             return Ok((record, driver));

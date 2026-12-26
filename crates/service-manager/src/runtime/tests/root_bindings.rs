@@ -179,6 +179,18 @@ async fn skills_only_and_active_fileserver_root_bindings_enforce_lifecycle_and_m
             .await
             .is_ok()
     );
+    // The rebuilt Root Agent namespace keeps the advertised read-only `/man/<pkg>` manuals.
+    let manual = root_shell
+        .cat("/man/demo-plugin/demo-guide/SKILL.md")
+        .await
+        .expect("Root Agent must read /man/demo-plugin manuals");
+    assert!(String::from_utf8_lossy(&manual).contains("Follow demo."));
+    assert_eq!(
+        root_shell
+            .write("/man/demo-plugin/demo-guide/SKILL.md", b"tamper")
+            .await,
+        Err(ErrorCode::NoAccess)
+    );
     assert_eq!(
         root_shell.cat("/mnt/demo_srv/status").await,
         Err(ErrorCode::NotFound)
@@ -227,6 +239,13 @@ async fn skills_only_and_active_fileserver_root_bindings_enforce_lifecycle_and_m
             .ls("/lib/pkg/demo-plugin/skills/demo-guide")
             .await
             .is_ok()
+    );
+    assert!(
+        root_shell
+            .cat("/man/demo-plugin/demo-guide/SKILL.md")
+            .await
+            .is_ok(),
+        "Active Root Agent must read /man/demo-plugin manuals"
     );
     let status_json: serde_json::Value =
         serde_json::from_slice(&root_shell.cat("/mnt/demo_srv/status").await.unwrap()).unwrap();

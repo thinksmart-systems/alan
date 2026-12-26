@@ -114,6 +114,9 @@ pub(crate) fn namespace_with_package_references(
             Access::ReadOnly,
         );
     }
+    for (path, handle) in &launch_context.package_manual_mounts {
+        base.mount(path, handle.clone(), Access::ReadOnly);
+    }
     for (name, manifest_bytes) in &launch_context.packaged_tool_manifests {
         base.mount(
             &format!("/bin/{name}"),
@@ -378,9 +381,11 @@ fn project_package_sync_inner(
         .mount(&namespace_root, handle.clone(), Access::ReadOnly);
     if record.facets.has_manuals() {
         let man_handle = InProcessTransport::new(lease.manuals_file_server()?);
+        let man_path = format!("/man/{package_id}");
         launch_context
             .namespace
-            .mount(&format!("/man/{package_id}"), man_handle, Access::ReadOnly);
+            .mount(&man_path, man_handle.clone(), Access::ReadOnly);
+        launch_context.add_package_manual_mount(man_path, man_handle);
     }
     let kind = match record.kind {
         crate::PackageKind::Preinstalled => ProcessPackageKind::Preinstalled,

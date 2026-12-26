@@ -212,6 +212,95 @@ fn qlock_tamper_fails_verify_and_sync_locked_rejects_tampered_mirror() {
     );
 }
 
+#[test]
+fn sync_locked_rejects_revision_or_provenance_mismatch_before_publishing_anything() {
+    let fixture = Arc::new(MockRemoteFixture::default());
+    let tap = SignedTapHarness::new("https://taps.atomic.example/atomic", 110);
+    let snap = simple_v2_manual_snapshot("pinned", "1.0.0", "Exact content.");
+    let target = make_target(&tap.base_url, "pinned", "1.0.0", &snap, None);
+    fixture.put_snapshot(&target.artifact_url, snap);
+    tap.publish(
+        &fixture,
+        1,
+        Utc::now() + Duration::hours(12),
+        BTreeMap::from([("pinned".to_string(), target)]),
+    );
+
+    // Produce a genuine lock from a source machine.
+    let source = PackageService::ephemeral()
+        .unwrap()
+        .with_remote_fetcher(fixture.clone());
+    source
+        .execute(PackageCommand::TapAdd {
+            request_id: "src-tap".to_string(),
+            alias: "atomic".to_string(),
+            url: tap.base_url.clone(),
+            confirm_fingerprint: Some(tap.root_fp.clone()),
+        })
+        .unwrap();
+    let installed = source
+        .execute(PackageCommand::InstallRemote {
+            request_id: "src-inst".to_string(),
+            package_ref: "atomic/pinned".to_string(),
+            expected_tree_sha256: None,
+        })
+        .unwrap();
+    assert!(installed.success, "{}", installed.message);
+    let genuine = source.lock_doc().unwrap();
+    assert_eq!(genuine.packages.len(), 1);
+
+    // Fresh disk-backed mirror.
+    let dir = tempfile::tempdir().unwrap();
+    let store_root = dir.path().join("packages");
+    let mirror = PackageService::open(store_root.clone())
+        .unwrap()
+        .with_remote_fetcher(fixture);
+    mirror
+        .execute(PackageCommand::TapAdd {
+            request_id: "mirror-tap".to_string(),
+            alias: "atomic".to_string(),
+            url: tap.base_url,
+            confirm_fingerprint: Some(tap.root_fp),
+        })
+        .unwrap();
+    let lock_path = store_root.join("q.lock");
+    let lock_before = fs::read(&lock_path).ok();
+    let events_before = mirror.events.len();
+
+    // (a) Correct digest + commit but a forged `revision`; (b) correct revision but provenance
+    // (`signer_key_id`) that the final catalog can never match.
+    let mut forged_revision = genuine.clone();
+    forged_revision.packages[0].revision = "f".repeat(64);
+    let mut forged_signer = genuine;
+    forged_signer.packages[0].signer_key_id = None;
+    for (label, lock) in [("revision", forged_revision), ("signer", forged_signer)] {
+        let res = mirror
+            .execute(PackageCommand::SyncLocked {
+                request_id: format!("sync-forged-{label}"),
+                lock_doc: Some(lock),
+            })
+            .unwrap();
+        assert!(!res.success, "forged {label} lock must be rejected");
+        assert!(
+            mirror.catalog().unwrap().packages.is_empty(),
+            "forged {label} lock must not mutate the catalog"
+        );
+        assert_eq!(
+            fs::read(&lock_path).ok(),
+            lock_before,
+            "forged {label} lock must not rewrite durable q.lock"
+        );
+        assert_eq!(
+            mirror.events.len(),
+            events_before,
+            "forged {label} lock must not emit Installed events"
+        );
+    }
+    drop(mirror);
+    let reopened = PackageService::open(store_root).unwrap();
+    assert!(reopened.catalog().unwrap().packages.is_empty());
+}
+
 #[tokio::test]
 async fn upgrade_permission_diff_commits_patch_and_holds_expanding_upgrade_until_approved() {
     let fixture = Arc::new(MockRemoteFixture::default());

@@ -125,11 +125,29 @@ pub fn provider_package_source(package_id: &str) -> String {
     format!("{PROVIDER_PACKAGE_SOURCE_PREFIX}{package_id}")
 }
 
-/// Extracts the Quartermaster package ID when `source` references a provider package (`pkg:<id>`).
+/// Returns the durable `ConnectionProfile.source` marker binding a profile to one exact
+/// `llm_drivers` export (`pkg:<package-id>/<provider-id>`) inside a composable package.
+pub fn provider_package_driver_source(package_id: &str, provider_id: &str) -> String {
+    format!("{PROVIDER_PACKAGE_SOURCE_PREFIX}{package_id}/{provider_id}")
+}
+
+/// Parses `pkg:<package-id>` or `pkg:<package-id>/<provider-id>` into the package ID and the
+/// optionally selected `llm_drivers` provider ID.
+pub fn parse_provider_package_source(source: &str) -> Option<(&str, Option<&str>)> {
+    let rest = source.strip_prefix(PROVIDER_PACKAGE_SOURCE_PREFIX)?;
+    match rest.split_once('/') {
+        Some((package_id, provider_id)) => {
+            (!package_id.is_empty() && !provider_id.is_empty() && !provider_id.contains('/'))
+                .then_some((package_id, Some(provider_id)))
+        }
+        None => (!rest.is_empty()).then_some((rest, None)),
+    }
+}
+
+/// Extracts the Quartermaster package ID when `source` references a provider package
+/// (`pkg:<id>` or `pkg:<id>/<provider-id>`).
 pub fn package_id_from_profile_source(source: &str) -> Option<&str> {
-    source
-        .strip_prefix(PROVIDER_PACKAGE_SOURCE_PREFIX)
-        .filter(|id| !id.is_empty())
+    parse_provider_package_source(source).map(|(package_id, _)| package_id)
 }
 
 /// Maps an extension package protocol name onto Alan's built-in `crates/llm` protocol adapter.
@@ -156,7 +174,7 @@ pub fn validate_provider_package_for_profile(
     packages: Option<&PackageService>,
     profile: &ConnectionProfile,
 ) -> Result<Option<ProviderPackageExport>> {
-    let Some(package_id) = package_id_from_profile_source(&profile.source) else {
+    let Some((package_id, selected_driver)) = parse_provider_package_source(&profile.source) else {
         return Ok(None);
     };
     let packages = packages.with_context(|| {
@@ -169,14 +187,31 @@ pub fn validate_provider_package_for_profile(
         record.state == PackageState::Installed && !record.facets.llm_drivers.is_empty(),
         "package `{package_id}` is not an active llm_drivers package"
     );
-    let export = record
-        .facets
-        .llm_drivers
-        .iter()
-        .find(|driver| protocol_to_llm_provider(&driver.protocol).ok() == Some(profile.provider))
-        .or_else(|| record.facets.llm_drivers.first())
-        .cloned()
-        .with_context(|| format!("package `{package_id}` lacks an llm_driver adapter export"))?;
+    let export = match selected_driver {
+        // Exact selection: never fall back to another driver sharing the same protocol.
+        Some(provider_id) => record
+            .facets
+            .llm_drivers
+            .iter()
+            .find(|driver| driver.provider_id == provider_id)
+            .cloned()
+            .with_context(|| {
+                format!("package `{package_id}` does not export llm_driver `{provider_id}`")
+            })?,
+        // Legacy `pkg:<id>` sources keep their original protocol-matching resolution.
+        None => record
+            .facets
+            .llm_drivers
+            .iter()
+            .find(|driver| {
+                protocol_to_llm_provider(&driver.protocol).ok() == Some(profile.provider)
+            })
+            .or_else(|| record.facets.llm_drivers.first())
+            .cloned()
+            .with_context(|| {
+                format!("package `{package_id}` lacks an llm_driver adapter export")
+            })?,
+    };
     alan_llmfs::validate_base_url(&export.default_base_url)?;
     let expected_provider = protocol_to_llm_provider(&export.protocol)?;
     ensure!(
@@ -407,5 +442,124 @@ mod tests {
             hydrated_settings.get("model").map(String::as_str),
             Some("claude-sonnet-4-6")
         );
+    }
+
+    fn composable_two_driver_snapshot() -> PackageSnapshot {
+        PackageSnapshot {
+            source_name: "acme-llm".to_string(),
+            entries: vec![PackageSnapshotEntry {
+                path: "alan-package.toml".to_string(),
+                bytes: br#"
+schema_version = 2
+version = "1.0.0"
+description = "Two same-protocol llm_drivers presets"
+
+[[llm_drivers]]
+provider_id = "acme_fast"
+protocol = "anthropic_messages"
+display_name = "Acme Fast"
+default_base_url = "https://fast.acme.example/v1"
+default_model = "acme-fast-1"
+models = ["acme-fast-1", "acme-fast-mini"]
+auth_mode = "header_api_key"
+api_key_header = "x-api-key"
+
+[[llm_drivers]]
+provider_id = "acme_smart"
+protocol = "anthropic_messages"
+display_name = "Acme Smart"
+default_base_url = "https://smart.acme.example/v1"
+default_model = "acme-smart-1"
+models = ["acme-smart-1", "acme-smart-max"]
+auth_mode = "header_api_key"
+api_key_header = "x-api-key"
+"#
+                .to_vec(),
+                executable: false,
+            }],
+        }
+    }
+
+    fn profile_with_source(source: String) -> ConnectionProfile {
+        ConnectionProfile {
+            provider: LlmProvider::AnthropicMessages,
+            label: None,
+            credential_id: Some("acme-cred".to_string()),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            source,
+            settings: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn selected_same_protocol_llm_driver_keeps_its_own_models_and_defaults() {
+        let packages = PackageService::ephemeral().unwrap();
+        let install = packages
+            .execute(PackageCommand::Install {
+                request_id: "install-acme".to_string(),
+                package_id: "acme-llm".to_string(),
+                snapshot: composable_two_driver_snapshot(),
+            })
+            .unwrap();
+        assert!(install.success, "{}", install.message);
+
+        // Source markers round-trip both legacy and exact-driver forms.
+        let smart_source = provider_package_driver_source("acme-llm", "acme_smart");
+        assert_eq!(smart_source, "pkg:acme-llm/acme_smart");
+        assert_eq!(
+            parse_provider_package_source(&smart_source),
+            Some(("acme-llm", Some("acme_smart")))
+        );
+        assert_eq!(
+            parse_provider_package_source("pkg:acme-llm"),
+            Some(("acme-llm", None))
+        );
+        assert_eq!(
+            package_id_from_profile_source(&smart_source),
+            Some("acme-llm")
+        );
+        assert_eq!(parse_provider_package_source("pkg:acme-llm/"), None);
+
+        // Selecting the second preset (by exact source or bare provider id) resolves exactly it.
+        for selector in ["pkg:acme-llm/acme_smart", "acme_smart"] {
+            let (provider, selected) =
+                resolve_provider_selection(selector, Some(&packages)).unwrap();
+            assert_eq!(provider, LlmProvider::AnthropicMessages);
+            let (pkg_id, export) = selected.unwrap();
+            assert_eq!(pkg_id, "acme-llm");
+            assert_eq!(export.provider_id, "acme_smart", "selector `{selector}`");
+        }
+        // A bare multi-driver package reference is ambiguous and fails closed.
+        assert!(resolve_provider_selection("pkg:acme-llm", Some(&packages)).is_err());
+
+        // A profile bound to the second preset publishes ITS models, not the first preset's.
+        let smart_profile = profile_with_source(smart_source);
+        let export = validate_provider_package_for_profile(Some(&packages), &smart_profile)
+            .unwrap()
+            .unwrap();
+        assert_eq!(export.provider_id, "acme_smart");
+        assert_eq!(export.models, vec!["acme-smart-1", "acme-smart-max"]);
+
+        // Omitted settings hydrate from the selected preset.
+        let mut connections = ConnectionsFile::default();
+        connections
+            .profiles
+            .insert("acme".to_string(), smart_profile);
+        let hydrated =
+            hydrate_connections_with_package_defaults(Some(&packages), &connections, "acme");
+        let settings = &hydrated.profiles["acme"].settings;
+        assert_eq!(
+            settings.get("base_url").map(String::as_str),
+            Some("https://smart.acme.example/v1")
+        );
+        assert_eq!(
+            settings.get("model").map(String::as_str),
+            Some("acme-smart-1")
+        );
+
+        // A removed/unknown selected driver fails closed instead of falling back.
+        let ghost = profile_with_source(provider_package_driver_source("acme-llm", "ghost"));
+        assert!(validate_provider_package_for_profile(Some(&packages), &ghost).is_err());
     }
 }
