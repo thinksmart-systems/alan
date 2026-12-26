@@ -8,7 +8,6 @@ use crate::{
 };
 use nsh_core::{
     element::input,
-    file_dialog::OpenDialog,
     keymap::{OverFocused, When},
     prelude::*,
 };
@@ -132,16 +131,16 @@ impl Store {
         }
         let store = *self;
         crate::state::spawn_detached(async move {
-            let mut dialog = OpenDialog::folders();
             let (title, label) = match action {
                 ProjectAction::Draft(_) => ("Choose a project for this draft", "Review"),
                 ProjectAction::Select => ("Open project in Alan", "Select"),
                 ProjectAction::NewInstance => ("Start an independent Alan instance", "Start"),
             };
-            dialog.title = Some(title.into());
-            dialog.button_label = Some(label.into());
-            if let Ok(Some(mut paths)) = pick_paths(dialog).await
-                && let Some(dir) = paths.pop()
+            if let Ok(Some(dir)) = file_dialog()
+                .title(title)
+                .button_label(label)
+                .open_folder()
+                .await
             {
                 if let ProjectAction::Draft(_) = action {
                     let access = format!(

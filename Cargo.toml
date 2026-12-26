@@ -28,7 +28,7 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.1.14"
+version = "0.1.15"
 edition = "2024"
 authors = ["Morris Liu"]
 license = "Apache-2.0"
@@ -73,7 +73,6 @@ tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 
 # SSE streaming
 eventsource-stream = "0.2"
-futures-core = "0.3"
 
 # UUID
 uuid = { version = "1.23", features = ["v4", "serde"] }
@@ -139,13 +138,10 @@ alan-agent-protocol = { path = "crates/agent-protocol" }
 alan-llm = { path = "crates/llm", default-features = false }
 alan-agent-engine = { path = "crates/agent-engine", default-features = false }
 alan-knowledge = { path = "crates/knowledge" }
-alan-memfs = { path = "crates/memfs" }
 alan-hostfs = { path = "crates/hostfs" }
 alan-routefs = { path = "crates/routefs" }
 alan-service-manager = { path = "crates/service-manager" }
 alan-os-host = { path = "crates/os-host" }
-alan-editfs = { path = "crates/editfs" }
-alan-branchfs = { path = "crates/branchfs" }
 alan-swebench-tooling = { path = "crates/agent-engine/skills/swebench/tooling" }
 alan-tools = { path = "crates/tools" }
 alan-terminal-ui = { path = "crates/tui" }

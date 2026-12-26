@@ -156,7 +156,7 @@ impl Tree {
             McpResourceBody::Base64(blob) => STANDARD.decode(blob).map_err(|_| ErrorCode::Io)?,
         };
         self.resident
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |size| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |size| {
                 size.checked_add(bytes.len())
                     .filter(|n| *n <= 16 * 1024 * 1024)
             })

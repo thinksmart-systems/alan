@@ -83,7 +83,7 @@ jobs:
 
       - if: needs.changes.outputs.rust == 'true'
         name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.0
+        uses: dtolnay/rust-toolchain@1.101.0
         with:
           components: clippy, rustfmt
 
@@ -145,27 +145,38 @@ jobs:
           ./scripts/check-rust-source-size.sh
 
   rust-quality-macos:
-    env: *check-env
     name: Rust Quality (macos-latest)
     needs: [changes]
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.gui == 'true' || needs.changes.outputs.ios == 'true'
     runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
-      - if: needs.changes.outputs.rust == 'true'
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
 
-      - if: needs.changes.outputs.rust == 'true'
-        name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.0
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.101.0
         with:
           components: clippy, rustfmt
 
-      - if: needs.changes.outputs.rust == 'true'
-        name: Cache Cargo dependencies
+      - name: Install cargo-nextest and cargo-machete
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest, cargo-machete
+
+      - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
+          env-vars: MACOSX_DEPLOYMENT_TARGET
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            .
+            apps/alan-gui
+            apps/alan-ios
 
       - if: needs.changes.outputs.rust == 'true'
         name: Run macOS Rust quality checks
@@ -175,44 +186,23 @@ jobs:
           ALAN_RUST_QUALITY_SKIP_DOC: "1"
         run: ./scripts/check-rust-quality.sh
 
-      - if: needs.changes.outputs.rust != 'true'
-        name: Skip macOS Rust quality on non-Rust PR
-        run: echo "No Rust/script changes; skipping macOS Rust quality."
+      - if: needs.changes.outputs.rust == 'true'
+        name: Run macOS workspace tests
+        run: cargo nextest run --locked --workspace --all-targets --no-fail-fast
 
-  alan-gui-macos:
-    name: Alan GUI Check (macos-latest)
-    needs: [changes]
-    if: needs.changes.outputs.gui == 'true'
-    runs-on: macos-latest
-    # Match the other native NSH checks without changing the release toolchain.
-    env:
-      RUSTUP_TOOLCHAIN: "1.99.1"
-      MACOSX_DEPLOYMENT_TARGET: "14.0"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_INCREMENTAL: "0"
-    steps:
-      - uses: actions/checkout@v7
+      - if: needs.changes.outputs.rust == 'true'
+        name: Run macOS mount-table lock discipline tests
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/tokio-unstable
+          RUSTFLAGS: --cfg tokio_unstable
+        run: cargo test --locked -p alan-kernel --lib mountfs::lock_discipline_tests -- --nocapture
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@d7828c2ed39c218db364800868e9ed9d0a58324c # 1.99.1
-        with:
-          components: clippy, rustfmt
+      - if: needs.changes.outputs.rust == 'true'
+        name: Verify explicit migration with real process consumers (macOS)
+        run: cargo test --locked -p alan --test installation_migration_process_test -- --ignored --test-threads=1
 
-      - name: Install cargo-machete
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-machete
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          env-vars: MACOSX_DEPLOYMENT_TARGET
-          cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          workspaces: apps/alan-gui
-
-      - name: Format, boundary, unused deps, clippy and test apps/alan-gui
+      - if: needs.changes.outputs.gui == 'true'
+        name: Format, boundary, unused deps, clippy and test apps/alan-gui
         run: |
           cargo fmt --manifest-path apps/alan-gui/Cargo.toml --all -- --check
           cargo machete apps/alan-gui
@@ -220,13 +210,22 @@ jobs:
           cargo clippy --manifest-path apps/alan-gui/Cargo.toml --locked --all-targets -- -D warnings
           cargo test --manifest-path apps/alan-gui/Cargo.toml --locked
 
+      - if: needs.changes.outputs.ios == 'true'
+        name: Format, unused deps, clippy, test, Obj-C syntax and OTA script checks for apps/alan-ios
+        run: |
+          cargo fmt --manifest-path apps/alan-ios/Cargo.toml --all -- --check
+          cargo machete apps/alan-ios
+          cargo clippy --manifest-path apps/alan-ios/Cargo.toml --locked --all-targets -- -D warnings
+          cargo test --manifest-path apps/alan-ios/Cargo.toml --locked
+          xcrun --sdk iphoneos clang -target arm64-apple-ios17.0 -fsyntax-only -fobjc-arc -Wall -Wextra -Werror -x objective-c apps/alan-ios/src/ios_qr_scanner.m
+          bash apps/alan-ios/scripts/test-ota-tailscale.sh
+
   alan-gui-linux:
     name: Alan GUI Check (ubuntu-latest)
     needs: [changes]
     if: needs.changes.outputs.gui == 'true'
     runs-on: ubuntu-latest
     env:
-      RUSTUP_TOOLCHAIN: "1.99.1"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
@@ -240,7 +239,7 @@ jobs:
           pkg-config --atleast-version=4.14 gtk4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@d7828c2ed39c218db364800868e9ed9d0a58324c # 1.99.1
+        uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
           components: clippy, rustfmt
 
@@ -263,47 +262,6 @@ jobs:
           ./scripts/check-rust-architecture.sh --gui-only
           cargo clippy --manifest-path apps/alan-gui/Cargo.toml --locked --all-targets -- -D warnings
           cargo test --manifest-path apps/alan-gui/Cargo.toml --locked
-
-  alan-ios:
-    name: Alan iOS Check (macos-latest)
-    needs: [changes]
-    if: needs.changes.outputs.ios == 'true'
-    runs-on: macos-latest
-    env:
-      RUSTUP_TOOLCHAIN: "1.99.1"
-      MACOSX_DEPLOYMENT_TARGET: "14.0"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_INCREMENTAL: "0"
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@d7828c2ed39c218db364800868e9ed9d0a58324c # 1.99.1
-        with:
-          components: clippy, rustfmt
-
-      - name: Install cargo-machete
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-machete
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          env-vars: MACOSX_DEPLOYMENT_TARGET
-          cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          workspaces: apps/alan-ios
-
-      - name: Format, unused deps, clippy, test, Obj-C syntax and OTA script checks for apps/alan-ios
-        run: |
-          cargo fmt --manifest-path apps/alan-ios/Cargo.toml --all -- --check
-          cargo machete apps/alan-ios
-          cargo clippy --manifest-path apps/alan-ios/Cargo.toml --locked --all-targets -- -D warnings
-          cargo test --manifest-path apps/alan-ios/Cargo.toml --locked
-          xcrun --sdk iphoneos clang -target arm64-apple-ios17.0 -fsyntax-only -fobjc-arc -Wall -Wextra -Werror -x objective-c apps/alan-ios/src/ios_qr_scanner.m
-          bash apps/alan-ios/scripts/test-ota-tailscale.sh
 
   apns-wake-bridge:
     name: APNs Wake Bridge Check
@@ -387,20 +345,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(needs.changes.outputs.rust == 'true' && '["ubuntu-latest","macos-latest"]' || '["ubuntu-latest"]') }}
+        os: [ubuntu-latest]
     steps:
       - if: needs.changes.outputs.rust == 'true'
         uses: actions/checkout@v7
 
       - if: needs.changes.outputs.rust == 'true'
         name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.0
+        uses: dtolnay/rust-toolchain@1.101.0
 
       - if: needs.changes.outputs.rust == 'true'
         name: Install cargo-nextest and fast linker
         uses: taiki-e/install-action@v2
         with:
-          tool: ${{ runner.os == 'Linux' && 'nextest, mold' || 'nextest' }}
+          tool: nextest, mold
 
       - if: needs.changes.outputs.rust == 'true'
         name: Cache Cargo dependencies
@@ -412,17 +370,17 @@ jobs:
       - if: needs.changes.outputs.rust == 'true'
         name: Run tests
         env:
-          RUSTFLAGS: ${{ runner.os == 'Linux' && '-C link-arg=-fuse-ld=mold' || '' }}
+          RUSTFLAGS: -C link-arg=-fuse-ld=mold
         run: cargo nextest run --locked --workspace --all-targets --no-fail-fast
 
       - if: needs.changes.outputs.rust == 'true'
         name: Run mount-table lock discipline tests
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/tokio-unstable
-          RUSTFLAGS: ${{ runner.os == 'Linux' && '--cfg tokio_unstable -C link-arg=-fuse-ld=mold' || '--cfg tokio_unstable' }}
+          RUSTFLAGS: --cfg tokio_unstable -C link-arg=-fuse-ld=mold
         run: cargo test --locked -p alan-kernel --lib mountfs::lock_discipline_tests -- --nocapture
 
-      - if: needs.changes.outputs.rust == 'true' && runner.os == 'Linux'
+      - if: needs.changes.outputs.rust == 'true'
         name: Install migration process probe tools
         run: |
           if ! command -v lsof >/dev/null 2>&1; then
@@ -432,7 +390,7 @@ jobs:
       - if: needs.changes.outputs.rust == 'true'
         name: Verify explicit migration with real process consumers
         env:
-          RUSTFLAGS: ${{ runner.os == 'Linux' && '-C link-arg=-fuse-ld=mold' || '' }}
+          RUSTFLAGS: -C link-arg=-fuse-ld=mold
         run: cargo test --locked -p alan --test installation_migration_process_test -- --ignored --test-threads=1
 
       - if: needs.changes.outputs.rust != 'true'
@@ -449,7 +407,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.0
+        uses: dtolnay/rust-toolchain@1.101.0
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -480,7 +438,7 @@ jobs:
           fetch-depth: 0  # Include the pinned release commit for the baseline.
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.0
+        uses: dtolnay/rust-toolchain@1.101.0
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -501,7 +459,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.0
+        uses: dtolnay/rust-toolchain@1.101.0
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
@@ -539,7 +497,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.0
+        uses: dtolnay/rust-toolchain@1.101.0
         with:
           targets: ${{ matrix.target }}
 
@@ -571,7 +529,7 @@ jobs:
   required-quality:
     name: Repository Quality Gate
     if: always()
-    needs: [changes, quality, test, harness-autonomy, self-eval, alan-gui-macos, alan-gui-linux, alan-ios, apns-wake-bridge, formal-check, openspec, build]
+    needs: [changes, quality, rust-quality-macos, test, harness-autonomy, self-eval, alan-gui-linux, apns-wake-bridge, formal-check, openspec, build]
     runs-on: ubuntu-slim
     steps:
       - name: Require verification and the applicable release builds
@@ -583,12 +541,11 @@ jobs:
               if active then job.result == "success" else job.result == "skipped" end;
             .changes.result == "success" and
             gate(.changes.outputs.rust == "true" or .changes.outputs.gui == "true" or .changes.outputs.ios == "true" or .changes.outputs.apns == "true"; .quality) and
+            gate(.changes.outputs.rust == "true" or .changes.outputs.gui == "true" or .changes.outputs.ios == "true"; ."rust-quality-macos") and
             .test.result == "success" and
             gate(.changes.outputs.rust == "true"; ."harness-autonomy") and
             gate(.changes.outputs.rust == "true"; ."self-eval") and
-            gate(.changes.outputs.gui == "true"; ."alan-gui-macos") and
             gate(.changes.outputs.gui == "true"; ."alan-gui-linux") and
-            gate(.changes.outputs.ios == "true"; ."alan-ios") and
             gate(.changes.outputs.apns == "true"; ."apns-wake-bridge") and
             gate(.changes.outputs.formal == "true"; ."formal-check") and
             gate(.changes.outputs.openspec == "true" or .changes.outputs.rust == "true"; .openspec) and

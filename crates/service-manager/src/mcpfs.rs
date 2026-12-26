@@ -137,7 +137,7 @@ impl McpFileServer {
         self.snapshot.send_replace(None);
         let version = self
             .generation
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
             .map_err(|_| ErrorCode::Io)?;
         let tree = Arc::new(Tree::new(catalog, version, self.calls).map_err(|_| ErrorCode::Io)?);
         self.snapshot.send_replace(Some(tree.clone()));
