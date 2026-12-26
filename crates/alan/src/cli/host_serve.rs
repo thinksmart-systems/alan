@@ -66,6 +66,9 @@ pub struct HostServeArgs {
     /// Custom self-hosted `iroh-relay` URLs when `--remote` is enabled (repeatable).
     #[arg(long = "relay", value_name = "URL", requires = "remote")]
     pub relays: Vec<String>,
+    /// Ignore stdin EOF and stay alive until SIGINT/SIGTERM/SIGHUP (for systemd/supervisors).
+    #[arg(long = "no-stdin-eof")]
+    pub no_stdin_eof: bool,
     #[command(flatten)]
     pub trust: super::trust::BareTrustArgs,
 }
@@ -474,6 +477,15 @@ async fn auto_mount_cwd(
     }
 }
 
+async fn wait_for_stdin_eof(eof_rx: Option<tokio::sync::oneshot::Receiver<()>>) {
+    match eof_rx {
+        Some(rx) => {
+            let _ = rx.await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
 fn spawn_stdin_eof_signal() -> tokio::sync::oneshot::Receiver<()> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     // Detached OS thread so blocked stdin reads never stall Tokio runtime shutdown.
@@ -594,7 +606,7 @@ pub async fn run(args: HostServeArgs) -> Result<()> {
         None
     };
 
-    let eof_rx = spawn_stdin_eof_signal();
+    let eof_rx = (!args.no_stdin_eof).then(spawn_stdin_eof_signal);
     let mut stdout = tokio::io::stdout();
     serve_host_with_config(
         config,
@@ -606,9 +618,7 @@ pub async fn run(args: HostServeArgs) -> Result<()> {
         reify_ro,
         remote_options,
         &mut stdout,
-        async move {
-            let _ = eof_rx.await;
-        },
+        wait_for_stdin_eof(eof_rx),
     )
     .await
 }
@@ -871,6 +881,29 @@ mod tests {
             resolve_serve_runtime_dir_with_env(false, None, None, None).unwrap();
         assert!(!canon_remove);
         assert_eq!(canon_paths.root, canonical.root);
+    }
+
+    #[test]
+    fn host_serve_parses_no_stdin_eof_flag() {
+        use crate::cli::dispatch::{Cli, Commands, HostAction};
+        use clap::Parser;
+
+        let default_cli = Cli::try_parse_from(["alan", "host", "serve"]).unwrap();
+        assert!(matches!(
+            default_cli.command,
+            Some(Commands::Host {
+                action: HostAction::Serve(ref args)
+            }) if !args.no_stdin_eof
+        ));
+
+        let supervised_cli =
+            Cli::try_parse_from(["alan", "host", "serve", "--remote", "--no-stdin-eof"]).unwrap();
+        assert!(matches!(
+            supervised_cli.command,
+            Some(Commands::Host {
+                action: HostAction::Serve(ref args)
+            }) if args.remote && args.no_stdin_eof
+        ));
     }
 
     #[tokio::test]

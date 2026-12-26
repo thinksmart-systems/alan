@@ -1,0 +1,17 @@
+# Co-located stateless iroh-relay (supports x86_64 and arm64) with native Let's Encrypt TLS.
+# Forwards ciphertext only; enforces EndpointId allowlist and per-client rate limits from iroh-relay.toml.
+#
+# Usage:
+#   cp iroh-relay.toml.example iroh-relay.toml   # set hostname, contact, and allowlist NodeIds
+#   mkdir -p /var/lib/alan/iroh-relay/certs
+#   podman compose up -d                         # or: docker compose up -d
+
+services:
+  iroh-relay:
+    image: docker.io/n0computer/iroh-relay:latest
+    restart: unless-stopped
+    network_mode: host
+    command: ["--config-path", "/etc/iroh-relay/config.toml"]
+    volumes:
+      - ./iroh-relay.toml:/etc/iroh-relay/config.toml:ro
+      - /var/lib/alan/iroh-relay/certs:/var/lib/iroh-relay/certs

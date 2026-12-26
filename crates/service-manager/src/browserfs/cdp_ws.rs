@@ -583,12 +583,30 @@ fn percent_encode_component(raw: &str) -> String {
 /// when explicitly configured by the operator.
 pub const BROWSER_FORWARDED_ENV_VARS: &[&str] = &[
     "ALAN_BROWSERFS_CDP_URL",
+    "ALAN_BROWSERFS_HEADLESS",
     "ALAN_BROWSERFS_PRIMARY_BRIDGE_ENABLED",
     "ALAN_BROWSERFS_PRIMARY_BRIDGE_URL",
     "ALAN_BROWSERFS_PRIMARY_BRIDGE_DOMAINS",
     "ALAN_BROWSERFS_PRIMARY_BRIDGE_TABS",
     "ALAN_BROWSERFS_PRIMARY_BRIDGE_ALLOW_MUTATIONS",
 ];
+
+/// Determine whether a Linux host without an active display server should default the confined
+/// `browser-fileserver` to headless mode when the operator has not explicitly set
+/// `ALAN_BROWSERFS_HEADLESS`.
+pub(crate) fn resolve_default_headless_env(
+    is_linux: bool,
+    explicit_headless: Option<&str>,
+    display: Option<&str>,
+    wayland_display: Option<&str>,
+) -> Option<&'static str> {
+    if explicit_headless.is_some_and(|v| !v.trim().is_empty()) {
+        return None;
+    }
+    let has_display = display.is_some_and(|v| !v.trim().is_empty())
+        || wayland_display.is_some_and(|v| !v.trim().is_empty());
+    (is_linux && !has_display).then_some("1")
+}
 
 /// Resolve, create on the Host, and re-validate isolated browser storage dirs before confinement
 /// so Linux Landlock and macOS Seatbelt both receive existing canonicalized RW roots on first run.
@@ -706,6 +724,19 @@ pub(crate) fn configure_browser_fileserver_grant(
         {
             runtime_env.insert((*var).to_string(), val);
         }
+    }
+    if let Some(default_headless) = resolve_default_headless_env(
+        cfg!(target_os = "linux"),
+        runtime_env
+            .get("ALAN_BROWSERFS_HEADLESS")
+            .map(String::as_str),
+        std::env::var("DISPLAY").ok().as_deref(),
+        std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
+    ) {
+        runtime_env.insert(
+            "ALAN_BROWSERFS_HEADLESS".into(),
+            default_headless.to_string(),
+        );
     }
 }
 

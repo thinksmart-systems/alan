@@ -597,3 +597,90 @@ async fn project_summaries_do_not_follow_equal_namespace_paths_between_boots() {
     assert_eq!(read(&a).await.as_deref(), Some("Alpha only"));
     assert_eq!(read(&b).await.as_deref(), Some("Beta only"));
 }
+
+#[tokio::test]
+async fn host_serve_no_stdin_eof_survives_null_stdin_and_exits_cleanly_on_sigterm() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let home = temp.path();
+
+    // 1. Default `alan host serve` (without --no-stdin-eof) exits promptly when stdin is /dev/null.
+    let default_instance = tempfile::tempdir_in(home).unwrap();
+    let mut default_child = ForegroundChild(
+        isolated_host_command(home, home)
+            .env("ALAN_INSTANCE_RUNTIME_DIR", default_instance.path())
+            .args([
+                "host",
+                "serve",
+                "--ephemeral",
+                "--no-auto-mount",
+                "--no-resume-update",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let default_status = wait_for_child_exit(&mut default_child.0)
+        .await
+        .expect("default host serve should exit promptly on /dev/null stdin");
+    assert!(
+        default_status.success(),
+        "default host serve exited unsuccessfully: {default_status}"
+    );
+
+    // 2. Supervisor-managed `--no-stdin-eof` stays alive across /dev/null stdin and shuts down on SIGTERM.
+    let supervised_instance = tempfile::tempdir_in(home).unwrap();
+    let paths = HostEndpointPaths::from_runtime_dir(supervised_instance.path()).unwrap();
+    let mut supervised_child = ForegroundChild(
+        isolated_host_command(home, home)
+            .env("ALAN_INSTANCE_RUNTIME_DIR", supervised_instance.path())
+            .args([
+                "host",
+                "serve",
+                "--ephemeral",
+                "--no-auto-mount",
+                "--no-resume-update",
+                "--no-stdin-eof",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    assert!(
+        wait_for_host_ready(&paths).await,
+        "host serve --no-stdin-eof did not reach ready state"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert!(
+        supervised_child.0.try_wait().unwrap().is_none(),
+        "host serve --no-stdin-eof exited unexpectedly on /dev/null stdin"
+    );
+
+    let attachment = LocalAttachment::new(paths.clone()).connect().await.unwrap();
+    let shell = alan_shell::Shell::new(attachment.root);
+    let entries = shell.ls("/agent/root").await.unwrap();
+    assert!(entries.iter().any(|entry| entry == "machine"));
+    drop(shell);
+
+    let pid = supervised_child.0.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success(),
+        "failed sending SIGTERM to supervised host serve"
+    );
+    let exit_status = wait_for_child_exit(&mut supervised_child.0)
+        .await
+        .expect("host serve --no-stdin-eof should exit cleanly on SIGTERM");
+    assert!(
+        exit_status.success(),
+        "host serve --no-stdin-eof failed on SIGTERM: {exit_status}"
+    );
+    assert!(!paths.socket.exists());
+    assert!(!paths.status.exists());
+}

@@ -1,0 +1,31 @@
+[Unit]
+Description=Alan Cloud Linux Workstation Host (alan9 remote aP)
+Documentation=https://github.com/thinksmart-systems/alan
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=alan
+Group=alan
+WorkingDirectory=/var/lib/alan/workspace
+Environment=HOME=/var/lib/alan
+Environment=XDG_DATA_HOME=/var/lib/alan/data
+Environment=XDG_RUNTIME_DIR=/run/alan-workstation
+Environment=ALAN_BROWSERFS_HEADLESS=1
+EnvironmentFile=-/etc/alan-workstation/env
+RuntimeDirectory=alan-workstation
+RuntimeDirectoryMode=0700
+StateDirectory=alan
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/alan host serve --remote --no-stdin-eof --no-auto-mount
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
