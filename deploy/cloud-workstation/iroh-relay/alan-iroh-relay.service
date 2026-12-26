@@ -1,0 +1,20 @@
+[Unit]
+Description=Alan Private Iroh Relay
+Documentation=https://github.com/thinksmart-systems/alan
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=5
+ExecStartPre=-/usr/bin/podman rm -f alan-iroh-relay
+ExecStart=/usr/bin/podman run --rm --name alan-iroh-relay --network=host \
+  -v /etc/alan-workstation/iroh-relay.toml:/etc/iroh-relay/config.toml:ro \
+  -v /var/lib/alan/iroh-relay/certs:/var/lib/iroh-relay/certs \
+  docker.io/n0computer/iroh-relay:latest \
+  --config-path /etc/iroh-relay/config.toml
+ExecStop=/usr/bin/podman stop -t 10 alan-iroh-relay
+
+[Install]
+WantedBy=multi-user.target
