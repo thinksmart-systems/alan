@@ -441,6 +441,8 @@ pub async fn run_with_service(service: &Arc<PackageService>, args: QArgs) -> Res
     }
 
     let is_list = matches!(args.action, QAction::List { .. });
+    let mut sync_json = false;
+    let mut synced_package_id = None;
     let (host_source_dir, q_args) = match args.action {
         QAction::List { json: false } => (None, vec!["list".to_string()]),
         QAction::Uninstall { package_id } => {
@@ -451,14 +453,16 @@ pub async fn run_with_service(service: &Arc<PackageService>, args: QArgs) -> Res
             name,
             locked: false,
             lock_file,
-            json: _,
+            json,
             path,
         } => {
             ensure!(lock_file.is_none(), "`--lock-file` requires `--locked`");
+            sync_json = json;
             match path {
                 Some(path) => {
                     let canonical = canonical_package_source_dir(&path)?;
                     let package_id = resolve_effective_package_id(name, &canonical)?;
+                    synced_package_id = Some(package_id.clone());
                     let q_args = vec![
                         "sync".to_string(),
                         "--name".to_string(),
@@ -499,6 +503,26 @@ pub async fn run_with_service(service: &Arc<PackageService>, args: QArgs) -> Res
     let mut text = String::from_utf8_lossy(&result.output).to_string();
     if result.exit_code != 0 {
         bail!("{}", text.trim_end());
+    }
+    if sync_json {
+        let payload = if let Some(package_id) = synced_package_id {
+            let record = service.resolve(&package_id)?;
+            serde_json::json!({
+                "action": "sync",
+                "locked": false,
+                "message": text.trim_end(),
+                "package": record,
+            })
+        } else {
+            let catalog = service.catalog()?;
+            serde_json::json!({
+                "action": "sync",
+                "locked": false,
+                "message": text.trim_end(),
+                "catalog": catalog,
+            })
+        };
+        return Ok(format!("{}\n", crate::cli::encode_cli_json(&payload)?));
     }
     if is_list {
         text = annotate_list_with_root_bindings(service, &text)?;

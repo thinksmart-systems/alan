@@ -330,6 +330,11 @@ async fn stage_package_always_yields_with_reject_default_and_never_commits_witho
     );
     assert_eq!(payload["details"]["is_upgrade"], false);
     assert_eq!(payload["details"]["risk_flags"], json!(["unpinned_runner"]));
+    let install_prompt = payload["details"]["prompt"].as_str().unwrap();
+    assert!(
+        install_prompt.contains("zero-authority Catalog state"),
+        "{install_prompt}"
+    );
 
     // Rejecting discards the staged artifact and never approves it.
     let mut tape_writer = None;
@@ -573,4 +578,68 @@ async fn child_agent_without_authority_excludes_package_control_tools() {
     .await
     .unwrap();
     assert!(matches!(outcome, VirtualToolOutcome::NotVirtual));
+}
+
+#[tokio::test]
+async fn stage_package_upgrade_confirmation_discloses_retained_binding_instead_of_catalog_only() {
+    let authority = MockPackageControlAuthority::sample();
+    {
+        let mut next = authority.next_staged_info.lock().unwrap();
+        let info = next.as_mut().unwrap();
+        info.is_upgrade = true;
+        info.version = Some("2.0.0".to_string());
+        info.capability_diff = Some(json!({
+            "added_network_domains": ["forecast.weather.example"],
+            "requires_reapproval": true,
+        }));
+    }
+    let mut state = create_state(Some(authority));
+    let cancel = CancellationToken::new();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let events_sink = Arc::clone(&events);
+    let mut emit = move |event: Event| {
+        events_sink.lock().unwrap().push(event);
+        async {}
+    };
+
+    let args = json!({
+        "package_ref": "community/weather-mcp",
+        "reason": "Upgrade active weather MCP to v2.0.0"
+    });
+    let tc = NormalizedToolCall {
+        id: "call_stage_upgrade".to_string(),
+        name: "stage_package".to_string(),
+        arguments: args.clone(),
+    };
+    let outcome =
+        dispatch_virtual_tool_call(&mut state, &tc, &args, &cancel, &cancel, false, &mut emit)
+            .await
+            .unwrap();
+    assert!(matches!(outcome, VirtualToolOutcome::PauseTurn));
+
+    let payload = events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|event| match event {
+            Event::Yield {
+                kind: YieldKind::Confirmation,
+                payload,
+                ..
+            } => Some(payload.clone()),
+            _ => None,
+        })
+        .expect("expected Confirmation Yield for staged upgrade");
+    assert_eq!(payload["details"]["is_upgrade"], true);
+    let summary = payload["summary"].as_str().unwrap();
+    assert!(summary.contains("Approve staged upgrade"), "{summary}");
+    let prompt = payload["details"]["prompt"].as_str().unwrap();
+    assert!(
+        prompt.contains("preserving the package's existing Root binding"),
+        "{prompt}"
+    );
+    assert!(
+        !prompt.contains("zero-authority Catalog state"),
+        "upgrade confirmation must not claim zero-authority Catalog state: {prompt}"
+    );
 }

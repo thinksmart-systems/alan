@@ -141,6 +141,46 @@ parameters = { type = "object" }
     .unwrap();
     assert!(synced.starts_with("upgraded cli-probe-pack"), "{synced}");
 
+    // Unlocked `alan q sync --json` emits structured JSON both with and without `<path>`.
+    std::fs::write(
+        pkg_dir.path().join("bin/probe.sh"),
+        "#!/bin/sh\necho '{\"v\":3}'\n",
+    )
+    .unwrap();
+    let synced_path_json = run_q(
+        &service,
+        QAction::Sync {
+            name: Some("cli-probe-pack".to_string()),
+            locked: false,
+            lock_file: None,
+            json: true,
+            path: Some(pkg_dir.path().to_path_buf()),
+        },
+    )
+    .await
+    .unwrap();
+    let parsed_path: Value = serde_json::from_str(&synced_path_json).unwrap();
+    assert_eq!(parsed_path["action"], "sync");
+    assert_eq!(parsed_path["locked"], false);
+    assert_eq!(parsed_path["package"]["id"], "cli-probe-pack");
+
+    let synced_catalog_json = run_q(
+        &service,
+        QAction::Sync {
+            name: None,
+            locked: false,
+            lock_file: None,
+            json: true,
+            path: None,
+        },
+    )
+    .await
+    .unwrap();
+    let parsed_catalog: Value = serde_json::from_str(&synced_catalog_json).unwrap();
+    assert_eq!(parsed_catalog["action"], "sync");
+    assert_eq!(parsed_catalog["locked"], false);
+    assert!(parsed_catalog["catalog"]["packages"]["cli-probe-pack"].is_object());
+
     let uninstalled = run_q(
         &service,
         QAction::Uninstall {

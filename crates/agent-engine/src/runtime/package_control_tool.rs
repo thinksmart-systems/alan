@@ -388,8 +388,13 @@ where
     } else {
         format!(" Risk flags: {}.", staged.risk_flags.join(", "))
     };
+    let approval_effect = if staged.is_upgrade {
+        "Approving commits the upgraded revision into the Package Store while preserving the package's existing Root binding (an Active or Manuals binding stays enabled for the upgraded revision on next launch)"
+    } else {
+        "Approving commits into the Package Store in zero-authority Catalog state"
+    };
     let prompt = format!(
-        "Stage verified package `{ref_label}`{version_suffix} ({action_label}, tree_sha256: `{short_digest}...`). Reason: {}. Approving commits into the Package Store in zero-authority Catalog state; rejecting discards the staged artifact.{risk_note}",
+        "Stage verified package `{ref_label}`{version_suffix} ({action_label}, tree_sha256: `{short_digest}...`). Reason: {}. {approval_effect}; rejecting discards the staged artifact.{risk_note}",
         req.reason,
     );
 
