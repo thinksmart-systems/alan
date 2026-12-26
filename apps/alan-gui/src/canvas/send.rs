@@ -13,29 +13,18 @@ pub(crate) fn send_control(
         .rounded(px(8.))
         .justify_center()
         .flex_shrink_0()
-        .bg(move || if empty() { ink::well() } else { ink::action() })
-        .bg_linear_to_b()
-        .gradient_from(move || {
+        .bg(ink::well)
+        .cursor(move || {
             if empty() {
-                ink::well()
+                Cursor::Default
             } else {
-                crate::tactile::primary_grad_from()
+                Cursor::Pointer
             }
         })
-        .gradient_to(move || {
-            if empty() {
-                ink::well()
-            } else {
-                crate::tactile::primary_grad_to()
-            }
-        })
-        .cursor_pointer()
-        .hover(|s| s.opacity(0.9))
+        .group_named("key")
+        .focus_visible(|s| s.ring(px(2.)).ring_color(ink::accent).ring_offset(px(2.)))
         .tooltip(hint(tip))
-        .child(when(
-            move || !empty(),
-            || crate::tactile::overlay(8., crate::tactile::primary_btn),
-        ))
+        .child(when(move || !empty(), || tactile::key_face(8., true)))
         .child(send_arrow(move || {
             if empty() { ink::muted() } else { hex(0xffffff) }
         }))
@@ -138,6 +127,8 @@ pub(super) fn controls(
                         .bg(ink::accent_wash)
                         .justify_center()
                         .hover(|s| s.bg(ink::select()))
+                        .active(|s| s.bg(ink::accent_border()))
+                        .focus_visible(|s| s.ring(px(2.)).ring_color(ink::accent))
                         .cursor_pointer()
                         .tooltip(hint("Stop  Esc"))
                         .child(stop_mark()),
@@ -193,7 +184,8 @@ fn split_send(
         .justify_center()
         .cursor_pointer()
         .hover(|s| s.bg(hexa(0xffffff1f)))
-        .active(|s| s.bg(hexa(0x00000020)))
+        .focus_visible(|s| s.ring_inset().ring(px(2.)).ring_color(hex(0xffffff)))
+        .active(|s| s.bg(tactile::primary_grad_to).shadow(tactile::pressed()))
         .tooltip(hint(move || {
             let chrome = crate::platform_chrome::PlatformChrome::current();
             if !can_steer {
@@ -219,7 +211,8 @@ fn split_send(
                 }
             })
             .hover(|s| s.bg(hexa(0xffffff25)))
-            .active(|s| s.bg(hexa(0x00000020)))
+            .focus_visible(|s| s.ring_inset().ring(px(2.)).ring_color(hex(0xffffff)))
+            .active(|s| s.bg(tactile::primary_grad_to).shadow(tactile::pressed()))
             .tooltip(hint("More actions"))
             .child(symbol(
                 include_str!("../../assets/iconmcp/chevron-down.path"),

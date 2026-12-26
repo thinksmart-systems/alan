@@ -106,10 +106,10 @@ pub mod ink {
         pick(0x1f2328, 0xe7edf3)
     }
     pub fn muted() -> Hsla {
-        pick(0x646a73, 0x8b919c)
+        pick(0x565f6c, 0xa3acba)
     }
     pub fn faint() -> Hsla {
-        pick(0x878d96, 0x666b75)
+        pick(0x6c737f, 0x929aa7)
     }
     /// The single accent: primary action, current selection, "act here".
     pub fn accent() -> Hsla {
@@ -397,7 +397,7 @@ fn button_view_inner(
         BtnSize::Sm => (28.0, 12.0, ts::BODY),
         BtnSize::Md => (32.0, 14.0, ts::BODY),
     };
-    let mut b = view()
+    let b = view()
         .flex()
         .flex_row()
         .items_center()
@@ -411,16 +411,16 @@ fn button_view_inner(
         .border_color(border)
         .bg(bg)
         .cursor_pointer();
+    let mut b = crate::tactile::style_button(b, tone);
     if let Some(icon) = leading_icon {
         b = b.child(symbol_sized(icon, 14., fg));
     }
-    let b = b.child(
+    b.child(
         text(caption)
             .text_size(px(font))
             .font_weight(FontWeight::MEDIUM)
             .text_color(fg),
-    );
-    crate::tactile::style_button(b, tone)
+    )
 }
 
 pub fn button_sized(
@@ -449,10 +449,8 @@ pub fn segment_view(
     label: impl IntoReactive<SharedString>,
     active: impl Fn() -> bool + 'static,
 ) -> View {
-    let active = std::rc::Rc::new(active);
-    let active_bg = active.clone();
-    let active_border = active.clone();
-    let active_shadow = active.clone();
+    let selected = computed(active);
+    let face = move |idle: fn() -> Hsla| if selected.get() { ink::card() } else { idle() };
     view()
         .relative()
         .h(px(24.0))
@@ -464,29 +462,31 @@ pub fn segment_view(
         .justify_center()
         .cursor_pointer()
         .border_1()
+        .focus_visible(|s| s.ring(px(2.)).ring_color(ink::accent))
+        .hover(move |s| s.bg(move || face(ink::hover)))
         .border_color(move || {
-            if active_border() {
+            if selected.get() {
                 hexa(if is_dark() { 0xffffff14 } else { 0x0000000f })
             } else {
                 ink::clear()
             }
         })
-        .bg(move || {
-            if active_bg() {
-                ink::card()
-            } else {
-                ink::clear()
-            }
-        })
+        .bg(move || face(ink::clear))
         .child(when(
-            move || active_shadow(),
+            move || selected.get(),
             || crate::tactile::overlay(R_SM, crate::tactile::thumb),
         ))
         .child(
             text(label)
                 .text_size(px(ts::SMALL))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(move || if active() { ink::text() } else { ink::muted() }),
+                .text_color(move || {
+                    if selected.get() {
+                        ink::text()
+                    } else {
+                        ink::muted()
+                    }
+                }),
         )
 }
 
@@ -568,16 +568,6 @@ pub fn status_dot(size: f32, color: impl Fn() -> Hsla + 'static) -> View {
         .bg(color)
 }
 
-/// Status dot plus the shared status word.
-pub fn status(state: impl Fn() -> String + 'static) -> View {
-    let state = std::rc::Rc::new(state);
-    let dot_state = state.clone();
-    row()
-        .gap(px(6.0))
-        .child(status_dot(6.0, move || status_led(&dot_state())))
-        .child(small(move || status_word(&state()).to_string()))
-}
-
 /// Keyboard shortcut keycap.
 pub fn kbd(value: impl IntoReactive<SharedString>) -> View {
     view()
@@ -607,7 +597,8 @@ pub fn composer_frame() -> View {
         .rounded(px(14.))
         .border_1()
         .border_color(ink::line)
-        .bg(ink::card)
+        .focus_within(|s| s.border_color(ink::accent_border))
+        .bg(|| hex(if is_dark() { 0x15181f } else { 0xfbfcfe }))
         .child(crate::tactile::overlay(14., crate::tactile::composer))
 }
 
@@ -685,6 +676,16 @@ pub fn model_tool(
         })
     };
     let source = move || selection().map(|s| s.labels().1).unwrap_or_default();
+    let meta = move || {
+        let mut info = source();
+        if let Some(e) = selection().and_then(|s| s.effort) {
+            if !info.is_empty() {
+                info.push_str(" · ");
+            }
+            info.push_str(e.as_str());
+        }
+        info
+    };
     let has_override = move || store.desktop.tile_model(draft).is_some();
     row()
         .gap(px(0.))
@@ -702,7 +703,7 @@ pub fn model_tool(
             move || {
                 let trigger = row()
                     .min_w(px(0.))
-                    .max_w(px(284.))
+                    .max_w(px(if draft.is_some() { 284. } else { 186. }))
                     .gap(px(6.))
                     .h(px(28.))
                     .rounded(px(R_SM))
@@ -710,7 +711,7 @@ pub fn model_tool(
                     .hover(|s| s.bg(ink::hover()))
                     .cursor_pointer()
                     .tooltip(crate::desktop::hint(move || {
-                        let src = source();
+                        let src = meta();
                         if src.is_empty() {
                             format!("{} · This chat only", label())
                         } else {
@@ -725,17 +726,8 @@ pub fn model_tool(
                             label()
                         })
                     }))
-                    .child(body(label).min_w(px(0.)).truncate())
-                    .child(small(move || {
-                        let mut meta = source();
-                        if let Some(e) = selection().and_then(|s| s.effort) {
-                            if !meta.is_empty() {
-                                meta.push_str(" · ");
-                            }
-                            meta.push_str(e.as_str());
-                        }
-                        meta
-                    }))
+                    .child(small(label).text_color(ink::text).min_w(px(0.)).truncate())
+                    .child(when(move || draft.is_some(), move || small(meta)))
                     .child(when(has_override, || {
                         view()
                             .w(px(5.))

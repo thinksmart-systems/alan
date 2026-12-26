@@ -1,14 +1,3 @@
-//! Unified Docked Activity Shelf (Zone 0) fused directly above the live Composer.
-//!
-//! Renders at `0px` with zero chrome when all slots are idle. When active, stacks
-//! sections in strict priority order separated by `1px` hairlines:
-//! 1. Needs You (pending approval / question cards)
-//! 2. Delegation (external agent control handoff)
-//! 3. Plan (collapsible progress strip)
-//! 4. Changed files (`/mnt/branch` diff summary, persistent across turns)
-//! 5. Queue & parked drafts (interactive queue + missed-steer recovery)
-//! 6. Morning Brief (collapsed single-line expandable capsule)
-
 use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,16 +6,6 @@ pub(super) struct BranchDiffSummary {
     pub files: usize,
     pub added: usize,
     pub removed: usize,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ShelfSlot {
-    NeedsYou,
-    Delegation,
-    Plan,
-    Diff,
-    Queue,
-    MorningBrief,
 }
 
 pub(super) fn plan_summary(steps: &[PlanStep]) -> (usize, usize, Option<String>) {
@@ -78,42 +57,8 @@ pub(super) fn branch_diff_summary(i: &Instance) -> Option<BranchDiffSummary> {
     })
 }
 
-pub(super) fn active_slots(
-    needs_you: bool,
-    delegation: bool,
-    plan: bool,
-    diff: bool,
-    queue_or_parked: bool,
-    morning_brief: bool,
-) -> Vec<ShelfSlot> {
-    let mut slots = Vec::with_capacity(6);
-    if needs_you {
-        slots.push(ShelfSlot::NeedsYou);
-    }
-    if delegation {
-        slots.push(ShelfSlot::Delegation);
-    }
-    if plan {
-        slots.push(ShelfSlot::Plan);
-    }
-    if diff {
-        slots.push(ShelfSlot::Diff);
-    }
-    if queue_or_parked {
-        slots.push(ShelfSlot::Queue);
-    }
-    if morning_brief {
-        slots.push(ShelfSlot::MorningBrief);
-    }
-    slots
-}
-
-fn shelf_divider(show: impl Fn() -> bool + 'static) -> impl IntoElement {
-    when(show, divider_h)
-}
-
 fn plan_section(steps: Memo<Vec<PlanStep>>) -> View {
-    let expanded = signal(false);
+    let expanded = signal(true);
     column()
         .gap(px(0.))
         .child(
@@ -188,50 +133,6 @@ fn plan_section(steps: Memo<Vec<PlanStep>>) -> View {
                     )))
             },
         ))
-}
-
-fn diff_section(store: Store, diff: Memo<Option<BranchDiffSummary>>) -> impl IntoElement {
-    when(
-        move || diff.with(Option::is_some),
-        move || {
-            let chrome = crate::platform_chrome::PlatformChrome::current();
-            let shortcut = chrome.mod_key("D");
-            row()
-                .h(px(30.))
-                .px(px(10.))
-                .gap(px(6.))
-                .child(symbol_sized(
-                    include_str!("../../assets/iconmcp/file-code.path"),
-                    13.,
-                    ink::muted,
-                ))
-                .child(mono_small("/mnt/branch").text_color(ink::text))
-                .child(small(move || {
-                    diff.with(|opt| {
-                        let Some(d) = opt else {
-                            return String::new();
-                        };
-                        let noun = if d.files == 1 { "file" } else { "files" };
-                        if d.added > 0 || d.removed > 0 {
-                            format!("·  {} {noun} changed  +{} -{}", d.files, d.added, d.removed)
-                        } else {
-                            format!("·  {} {noun} changed", d.files)
-                        }
-                    })
-                }))
-                .child(view().flex_1())
-                .child(button_sized(
-                    format!("View diff  {shortcut}"),
-                    Tone::Quiet,
-                    BtnSize::Xs,
-                    move || {
-                        if let Some(d) = diff.get_untracked() {
-                            store.open_tile(crate::desktop::Target::Diff(d.boot_key), false);
-                        }
-                    },
-                ))
-        },
-    )
 }
 
 fn parked_drafts_row(store: Store) -> impl IntoElement {
@@ -343,139 +244,549 @@ fn morning_brief_capsule(store: Store) -> View {
         ))
 }
 
+use crate::desktop::agents_monitor::{AgentEntry, MonitorFilter, project_agents};
+use crate::desktop::hint;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Panel {
+    Decision,
+    Agents,
+    Plan,
+    More,
+}
+
 fn inline_attention_key(item: &(usize, usize, crate::state::Attention)) -> String {
     item.2.identity()
 }
 
-/// Renders the Unified Docked Activity Shelf fused above `composer_frame`.
-/// Returns empty (`0px`, zero chrome) when all 6 slots are idle.
-pub(super) fn render(store: Store) -> impl IntoElement {
-    effect(move || {
-        store.refresh_memory_brief(store.active_memory_domain());
-    });
+fn display_title(entry: &AgentEntry) -> &str {
+    match entry.title.trim() {
+        "" | "Root" | "root" | "Agent" | "Process" | "Subagent" => {
+            if entry.path_badge == "root" {
+                &entry.instance_label
+            } else {
+                &entry.path_badge
+            }
+        }
+        title => title,
+    }
+}
 
-    let plan_steps = computed(move || {
+fn local_agents(inst: &Instance) -> Vec<AgentEntry> {
+    let focused = inst.agent_path();
+    let root = inst.snap.root_agent.is_empty() || focused == inst.snap.root_agent;
+    project_agents(std::slice::from_ref(inst))
+        .into_iter()
+        .filter(|entry| root || entry.agent_path == focused)
+        .collect()
+}
+
+fn agents_panel(store: Store, agents: Memo<Vec<AgentEntry>>, open: Signal<Option<Panel>>) -> View {
+    column().p(px(5.)).child(each(
+        move || agents.get(),
+        AgentEntry::row_key,
+        move |item, _| {
+            let e = item.get();
+            let name = display_title(&e).to_owned();
+            let status = e.state.label();
+            let seed = e.agent_path.clone();
+            row()
+                .gap(px(8.))
+                .px(px(9.))
+                .py(px(7.))
+                .rounded(px(R_SM))
+                .hover(|s| s.bg(ink::hover()))
+                .cursor_pointer()
+                .accessible(true)
+                .role(AccessibilityRole::Button)
+                .label(format!("Open {name} · {status}"))
+                .tooltip(hint(format!("{} · {}", e.instance_label, e.agent_path)))
+                .on_press(move || {
+                    open.set(None);
+                    store.reveal_process(&e.instance_key, &e.agent_path);
+                })
+                .child(avatar::agent_avatar(
+                    seed,
+                    move || status.to_ascii_lowercase(),
+                    14.,
+                ))
+                .child(
+                    small(name)
+                        .text_color(ink::text)
+                        .font_weight(FontWeight::MEDIUM)
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate(),
+                )
+                .child(caption(status))
+                .child(symbol_sized(
+                    include_str!("../../assets/iconmcp/arrow-up-right.path"),
+                    12.,
+                    ink::muted,
+                ))
+        },
+    ))
+}
+
+fn trigger(
+    store: Store,
+    open: Signal<Option<Panel>>,
+    panel: Panel,
+    label: impl Fn() -> String + Copy + 'static,
+) -> View {
+    row()
+        .h(px(27.))
+        .px(px(6.))
+        .gap(px(5.))
+        .rounded(px(7.))
+        .min_w(px(0.))
+        .cursor_pointer()
+        .accessible(true)
+        .role(AccessibilityRole::Button)
+        .label(label)
+        .bg(move || {
+            if open.get() == Some(panel) {
+                ink::card()
+            } else {
+                ink::clear()
+            }
+        })
+        .hover(|s| s.bg(ink::hover()))
+        .tooltip(hint(label))
+        .on_press(move || {
+            if open.get_untracked() == Some(panel) {
+                open.set(None);
+                return;
+            }
+            if panel == Panel::Decision {
+                let Some((_, _, att)) = store.current_inline_attention() else {
+                    return;
+                };
+                store.select_yield(&att);
+            }
+            open.set(Some(panel));
+        })
+}
+
+/// A single local strip. Only the selected panel is mounted, above the strip.
+pub(super) fn render(store: Store) -> impl IntoElement {
+    effect(move || store.refresh_memory_brief(store.active_memory_domain()));
+    let steps = computed(move || {
         store
             .with_focused(|i| i.snap.plan.clone())
             .unwrap_or_default()
     });
     let diff = computed(move || store.with_focused(branch_diff_summary).flatten());
-
-    let has_needs_you = move || store.current_inline_attention().is_some();
-    let has_delegation = move || crate::desktop::delegation::control_item(store).is_some();
-    let has_plan = move || !plan_steps.with(Vec::is_empty);
+    let agents = computed(move || store.with_focused(local_agents).unwrap_or_default());
+    let running = computed(move || {
+        agents.with(|entries| {
+            let mut names = entries
+                .iter()
+                .filter(|e| MonitorFilter::Running.matches(e))
+                .map(display_title);
+            names
+                .next()
+                .map(|name| (name.to_owned(), 1 + names.count()))
+        })
+    });
+    let decision = computed(move || {
+        store.current_inline_attention().map(|(_, n, a)| {
+            let name = crate::decision::child_workstream_name(store, &a)
+                .1
+                .unwrap_or_else(|| "Needs you".into());
+            (name, n, a.request.title)
+        })
+    });
+    let has_decision = move || decision.with(Option::is_some);
+    let has_agents = move || running.with(Option::is_some);
+    let has_plan = move || !steps.with(Vec::is_empty);
     let has_diff = move || diff.with(Option::is_some);
-    let has_queue_or_parked =
-        move || crate::submissions::has_shelf_queue(store) || store.parked_count() > 0;
-    let has_brief = move || {
-        let domain = store.active_memory_domain();
-        store.due_memory_brief(&domain).is_some()
-    };
-
-    let any_active = move || {
-        !active_slots(
-            has_needs_you(),
-            has_delegation(),
-            has_plan(),
-            has_diff(),
-            has_queue_or_parked(),
-            has_brief(),
-        )
-        .is_empty()
-    };
-
-    when(any_active, move || {
-        column()
-            .mx(px(8.))
-            .gap(px(0.))
-            .rounded_t(px(12.))
-            .border_1()
-            .border_b(px(0.))
-            .border_color(ink::line)
-            .bg(ink::sidebar)
-            .overflow_hidden()
-            // 1. Needs You — single paged inline decision flat inside the shelf
-            .child(when(has_needs_you, move || {
-                column().child(each(
-                    move || {
-                        store
-                            .current_inline_attention()
-                            .into_iter()
-                            .collect::<Vec<_>>()
-                    },
-                    inline_attention_key,
-                    move |item, _| {
-                        let (_, _, att) = item.get_untracked();
-                        crate::decision::render_inline(store, att, move || {
-                            let (idx, total, _) = item.get();
-                            Some((idx, total))
+    let delegation = move || crate::desktop::delegation::control_item(store).is_some();
+    let queue = move || crate::submissions::has_shelf_queue(store);
+    let brief = move || store.has_due_memory_brief(&store.active_memory_domain());
+    let extra = computed(move || {
+        if delegation() {
+            Some("Control")
+        } else if store.parked_count() > 0 {
+            Some(if store.missed_steer_preview().is_some() {
+                "Missed steer"
+            } else {
+                "Drafts"
+            })
+        } else if queue() {
+            Some("Queue")
+        } else if brief() {
+            Some("Brief")
+        } else {
+            None
+        }
+    });
+    let more = move || extra.get().is_some();
+    let open = signal(None::<Panel>);
+    if let Some(stack) = use_layer_stack() {
+        stack.register_layer_with_getter(
+            "composer.activity",
+            move || open.get_untracked().is_some(),
+            true,
+            move |_| {
+                let _ = open.try_set(None);
+            },
+        );
+    }
+    let target = computed(move || store.with_focused(|i| (i.key().to_owned(), i.agent_path())));
+    effect(move || {
+        target.get();
+        open.set(None);
+    });
+    effect(move || {
+        let visible = match open.get() {
+            Some(Panel::Decision) => store.current_inline_attention().is_some_and(|(_, _, a)| {
+                store
+                    .yield_selection
+                    .with(|id| id.as_ref() == Some(&a.identity()))
+            }),
+            Some(Panel::Agents) => has_agents(),
+            Some(Panel::Plan) => has_plan(),
+            Some(Panel::More) => more(),
+            None => return,
+        };
+        if !visible || store.desktop.agents_monitor.get() {
+            open.set(None);
+        }
+    });
+    let anchor = element_ref();
+    let compact = signal(false);
+    when(
+        move || has_decision() || has_agents() || has_plan() || has_diff() || more(),
+        move || {
+            // The inset sides meet the Composer on its 14 pt corner arcs.
+            // Extend the paint behind both curves without moving the controls.
+            const UNDERLAP: f32 = 6.;
+            row()
+                .mx(px(5.))
+                .h(px(36. + UNDERLAP))
+                .pb(px(UNDERLAP))
+                .mb(px(-UNDERLAP))
+                .px(px(6.))
+                .gap(px(3.))
+                .rounded_t(px(13.))
+                .border_1()
+                .border_b(px(0.))
+                .border_color(ink::line)
+                .bg(ink::sidebar)
+                .element_ref(&anchor)
+                .on_layout(move |b: &Bounds<Points>| {
+                    let n = b.size.width.0 < 500.;
+                    if compact.get_untracked() != n {
+                        compact.set(n)
+                    }
+                })
+                .child(when(has_decision, move || {
+                    trigger(store, open, Panel::Decision, move || {
+                        decision.with(|d| {
+                            d.as_ref()
+                                .map(|(name, n, q)| format!("{name} · {q} ({n} pending)"))
+                                .unwrap_or_default()
                         })
+                    })
+                    .child(status_dot(6., ink::wait))
+                    .child(
+                        small(move || {
+                            decision.with(|d| {
+                                d.as_ref()
+                                    .map(|(name, n, _)| {
+                                        let name =
+                                            preview(name, if compact.get() { 10 } else { 20 });
+                                        if *n > 1 {
+                                            format!("{name} · {n}")
+                                        } else {
+                                            name
+                                        }
+                                    })
+                                    .unwrap_or_default()
+                            })
+                        })
+                        .text_color(ink::text)
+                        .font_weight(FontWeight::MEDIUM)
+                        .truncate(),
+                    )
+                    .child(dropdown_chevron(true))
+                }))
+                .child(when(has_agents, move || {
+                    trigger(store, open, Panel::Agents, move || {
+                        running.with(|a| {
+                            format!(
+                                "Show local agents · {} running",
+                                a.as_ref().map_or(0, |(_, n)| *n)
+                            )
+                        })
+                    })
+                    .child(symbol_sized(
+                        include_str!("../../assets/iconmcp/activity.path"),
+                        13.,
+                        ink::accent,
+                    ))
+                    .child(
+                        small(move || {
+                            running.with(|a| {
+                                let Some((title, count)) = a else {
+                                    return String::new();
+                                };
+                                if compact.get() {
+                                    return count.to_string();
+                                }
+                                let name = preview(title, 16);
+                                if *count > 1 {
+                                    format!("{name}  +{}", count - 1)
+                                } else {
+                                    name
+                                }
+                            })
+                        })
+                        .truncate(),
+                    )
+                }))
+                .child(view().flex_1())
+                .child(when(more, move || {
+                    trigger(store, open, Panel::More, move || {
+                        extra.get().unwrap_or_default().to_owned()
+                    })
+                    .child(symbol_sized(
+                        include_str!("../../assets/iconmcp/layers.path"),
+                        13.,
+                        ink::muted,
+                    ))
+                    .child(when(
+                        move || !compact.get(),
+                        move || small(move || extra.get().unwrap_or_default()),
+                    ))
+                }))
+                .child(when(has_plan, move || {
+                    trigger(store, open, Panel::Plan, move || {
+                        steps.with(|s| plan_summary(s).2.unwrap_or_else(|| "Plan complete".into()))
+                    })
+                    .child(symbol_sized(
+                        include_str!("../../assets/iconmcp/clipboard.path"),
+                        13.,
+                        ink::muted,
+                    ))
+                    .child(
+                        small(move || {
+                            steps.with(|s| {
+                                let (d, n, _) = plan_summary(s);
+                                format!("{d}/{n}")
+                            })
+                        })
+                        .tabular_nums(),
+                    )
+                }))
+                .child(when(has_diff, move || {
+                    row()
+                        .h(px(27.))
+                        .px(px(6.))
+                        .gap(px(5.))
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .accessible(true)
+                        .role(AccessibilityRole::Button)
+                        .label("View changes")
+                        .hover(|s| s.bg(ink::hover()))
+                        .tooltip(hint(move || {
+                            diff.with(|d| {
+                                d.as_ref()
+                                    .map(|d| {
+                                        format!(
+                                            "View changes · +{} −{}  {}",
+                                            d.added,
+                                            d.removed,
+                                            crate::platform_chrome::PlatformChrome::current()
+                                                .mod_key("D")
+                                        )
+                                    })
+                                    .unwrap_or_default()
+                            })
+                        }))
+                        .on_press(move || {
+                            if let Some(d) = diff.get_untracked() {
+                                store.open_tile(crate::desktop::Target::Diff(d.boot_key), false)
+                            }
+                        })
+                        .child(symbol_sized(
+                            include_str!("../../assets/iconmcp/file-code.path"),
+                            13.,
+                            ink::muted,
+                        ))
+                        .child(
+                            small(move || {
+                                diff.with(|d| {
+                                    d.as_ref()
+                                        .map(|d| {
+                                            if compact.get() {
+                                                d.files.to_string()
+                                            } else {
+                                                format!(
+                                                    "{} {}",
+                                                    d.files,
+                                                    if d.files == 1 { "file" } else { "files" }
+                                                )
+                                            }
+                                        })
+                                        .unwrap_or_default()
+                                })
+                            })
+                            .tabular_nums(),
+                        )
+                }))
+                .child(each(
+                    move || open.get().into_iter().collect::<Vec<_>>(),
+                    |p: &Panel| *p,
+                    move |item, _| {
+                        let panel = item.get();
+                        let content = match panel {
+                            Panel::Decision => column().child(each(
+                                move || {
+                                    store
+                                        .current_inline_attention()
+                                        .into_iter()
+                                        .collect::<Vec<_>>()
+                                },
+                                inline_attention_key,
+                                move |item, _| {
+                                    let (_, _, att) = item.get_untracked();
+                                    crate::decision::render_inline(store, att, move || {
+                                        let (idx, total, _) = item.get();
+                                        Some((idx, total))
+                                    })
+                                },
+                            )),
+                            Panel::Agents => agents_panel(store, agents, open),
+                            Panel::Plan => plan_section(steps),
+                            Panel::More => column()
+                                .py(px(5.))
+                                .child(when(delegation, move || {
+                                    crate::desktop::delegation::control_row(store)
+                                }))
+                                .child(when(queue, move || {
+                                    crate::submissions::queue_shelf_section(store)
+                                }))
+                                .child(parked_drafts_row(store))
+                                .child(when(brief, move || morning_brief_capsule(store))),
+                        };
+                        nsh_core::element::overlay()
+                            .anchor(&anchor)
+                            .placement(nsh_core::overlay::Placement::Top)
+                            .align(if matches!(panel, Panel::Decision | Panel::Agents) {
+                                nsh_core::overlay::Align::Start
+                            } else {
+                                nsh_core::overlay::Align::End
+                            })
+                            .offset(px(6.))
+                            .margin(px(8.))
+                            .on_press_outside(move |_: &Point<Points>| open.set(None))
+                            .on_cancel(move || open.set(None))
+                            .child(
+                                card()
+                                    .w(move || {
+                                        px((store.window_width.get() - 32.).clamp(
+                                            280.,
+                                            if panel == Panel::Decision { 436. } else { 350. },
+                                        ))
+                                    })
+                                    .rounded(px(13.))
+                                    .shadow(floating())
+                                    .child(scroll().max_h(px(290.)).child(content)),
+                            )
                     },
                 ))
-            }))
-            // 2. Delegation
-            .child(shelf_divider(move || has_delegation() && has_needs_you()))
-            .child(when(has_delegation, move || {
-                crate::desktop::delegation::control_row(store)
-            }))
-            // 3. Plan
-            .child(shelf_divider(move || {
-                has_plan() && (has_needs_you() || has_delegation())
-            }))
-            .child(when(has_plan, move || plan_section(plan_steps)))
-            // 4. Changed Files / `/mnt/branch` Diff
-            .child(shelf_divider(move || {
-                has_diff() && (has_needs_you() || has_delegation() || has_plan())
-            }))
-            .child(diff_section(store, diff))
-            // 5. Queue & Parked Drafts
-            .child(shelf_divider(move || {
-                has_queue_or_parked()
-                    && (has_needs_you() || has_delegation() || has_plan() || has_diff())
-            }))
-            .child(when(
-                move || crate::submissions::has_shelf_queue(store),
-                move || crate::submissions::queue_shelf_section(store),
-            ))
-            .child(shelf_divider(move || {
-                crate::submissions::has_shelf_queue(store) && store.parked_count() > 0
-            }))
-            .child(parked_drafts_row(store))
-            // 6. Morning Brief capsule
-            .child(shelf_divider(move || {
-                has_brief()
-                    && (has_needs_you()
-                        || has_delegation()
-                        || has_plan()
-                        || has_diff()
-                        || has_queue_or_parked())
-            }))
-            .child(when(has_brief, move || morning_brief_capsule(store)))
-    })
+        },
+    )
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn shelf_is_empty_when_idle_and_orders_slots_by_strict_priority() {
-        assert!(active_slots(false, false, false, false, false, false).is_empty());
-        assert_eq!(
-            active_slots(true, true, true, true, true, true),
-            vec![
-                ShelfSlot::NeedsYou,
-                ShelfSlot::Delegation,
-                ShelfSlot::Plan,
-                ShelfSlot::Diff,
-                ShelfSlot::Queue,
-                ShelfSlot::MorningBrief,
-            ]
-        );
-        assert_eq!(
-            active_slots(false, false, true, true, false, true),
-            vec![ShelfSlot::Plan, ShelfSlot::Diff, ShelfSlot::MorningBrief]
-        );
+    fn multi_agent_shelf_keeps_one_row_and_collapses_when_idle() {
+        use crate::{
+            agent_bridge::tests::mock_live_instance,
+            client::Peer,
+            model::{PendingRequest, ProcessNode},
+        };
+        let (mut harness, (store, anchor)) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            let anchor = element_ref();
+            let content = column()
+                .w(px(410.))
+                .element_ref(&anchor)
+                .child(render(store));
+            (
+                column().child(content).child(view().flex_1()),
+                (store, anchor),
+            )
+        });
+        let node = harness.with_agent(move |_| anchor.node().unwrap());
+        let height =
+            |h: &nsh_ui_sdk::AgentCoreHarness| h.core().measure(node).unwrap().frame.size.height.0;
+        assert_eq!(height(&harness), 0.);
+        for count in [3, 8] {
+            harness.with_agent(move |_| {
+                let mut inst = mock_live_instance("local", "/agent/1", "/agent/1");
+                inst.snap.observed = Some(std::time::Instant::now());
+                inst.snap.peers_observed = inst.snap.observed;
+                inst.snap.requests = vec![PendingRequest::from_files(
+                    "r1",
+                    "question",
+                    "Which units?",
+                    "{}",
+                )];
+                inst.snap.plan = vec![PlanStep {
+                    status: "in_progress".into(),
+                    content: "Check axes".into(),
+                }];
+                for pid in 2..=count {
+                    let path = format!("/agent/{pid}");
+                    inst.snap.processes.push(ProcessNode {
+                        pid,
+                        parent_pid: Some(1),
+                        agent_path: path.clone(),
+                        title: format!("Reviewer {pid}"),
+                        status: "running".into(),
+                    });
+                    inst.snap.peers.push(Peer {
+                        path,
+                        activity: Activity::Running,
+                        requests: vec![],
+                        requests_complete: true,
+                        messages: vec![],
+                        queue: Default::default(),
+                        delegation: None,
+                    });
+                }
+                let roster = local_agents(&inst);
+                assert_eq!(roster.len(), count as usize);
+                assert_eq!(
+                    roster
+                        .iter()
+                        .filter(|e| MonitorFilter::Running.matches(e))
+                        .count(),
+                    (count - 1) as usize
+                );
+                let mut child = inst.clone();
+                child.agent = Some("/agent/2".into());
+                assert!(
+                    local_agents(&child)
+                        .iter()
+                        .all(|entry| entry.agent_path == "/agent/2")
+                );
+                store.instances.set(vec![inst]);
+                store.focus.set(Some("local".into()));
+            });
+            harness.flush_tasks();
+            assert_eq!(height(&harness), 36.);
+        }
+        harness.with_agent(move |_| store.instances.set(Vec::new()));
+        harness.flush_tasks();
+        assert_eq!(height(&harness), 0.);
     }
 
     #[test]

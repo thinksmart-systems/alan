@@ -132,12 +132,12 @@ pub(crate) fn overlay(radius: f32, shadows: impl Fn() -> Vec<BoxShadow> + 'stati
 
 /// Top stop of the 4-6% vertical micro-gradient for primary buttons.
 pub fn primary_grad_from() -> Hsla {
-    hex(if is_dark() { 0x2258c4 } else { 0x0d42c9 })
+    hex(if is_dark() { 0x285dca } else { 0x1646c5 })
 }
 
 /// Bottom stop of the 4-6% vertical micro-gradient for primary buttons.
 pub fn primary_grad_to() -> Hsla {
-    hex(if is_dark() { 0x1644a3 } else { 0x002892 })
+    hex(if is_dark() { 0x1b4fb6 } else { 0x0435ad })
 }
 
 /// Top stop of the 4-6% vertical micro-gradient for secondary buttons.
@@ -150,50 +150,77 @@ pub fn secondary_grad_to() -> Hsla {
     hex(if is_dark() { 0x1c2028 } else { 0xf4f5f8 })
 }
 
-/// Applies restrained L1/L2 micro-gradient and tactile keycap depth to buttons
-/// while keeping `Tone::Quiet` completely flat.
+/// Paint only the face of the key. Its hit target and adjacent controls stay put.
+pub(crate) fn key_face(radius: f32, primary: bool) -> View {
+    view()
+        .absolute()
+        .inset_0()
+        .pointer_events(PointerEvents::None)
+        .child(dynamic(move || {
+            let (from, to, shadows) = if primary {
+                (primary_grad_from(), primary_grad_to(), primary_btn())
+            } else {
+                (secondary_grad_from(), secondary_grad_to(), secondary_btn())
+            };
+            view()
+                .w_full()
+                .h_full()
+                .rounded(px(radius))
+                .bg_linear_to_b()
+                .gradient_from(from)
+                .gradient_to(to)
+                .shadow(shadows)
+                .group_hover_named("key", |s| {
+                    s.bg_gradient_none()
+                        .bg(if primary { from } else { ink::well() })
+                })
+                .group_active_named("key", |s| {
+                    s.bg_gradient_none()
+                        .bg(if primary { to } else { ink::well() })
+                        .shadow(pressed())
+                })
+                .pointer_events(PointerEvents::None)
+        }))
+}
+
+pub(crate) fn pressed() -> [BoxShadow; 2] {
+    [
+        inset_layer(
+            0.,
+            1.,
+            2.,
+            0.,
+            if is_dark() { 0x00000066 } else { 0x08173638 },
+        ),
+        inset_layer(0., -1., 0., 0., 0xffffff19),
+    ]
+}
+
 pub(crate) fn style_button(b: View, tone: Tone) -> View {
+    let b = b.focus_visible(|s| s.ring(px(2.)).ring_color(ink::accent).ring_offset(px(2.)));
     match tone {
         Tone::Quiet => b
             .hover(|s| s.bg(ink::hover()).text_color(ink::text()))
             .active(|s| s.bg(ink::select())),
-        Tone::Primary => b
+        Tone::Primary | Tone::Plain | Tone::Danger => b
             .relative()
-            .bg_linear_to_b()
-            .gradient_from(primary_grad_from)
-            .gradient_to(primary_grad_to)
-            .child(overlay(R_SM, primary_btn))
-            .hover(|s| s.opacity(0.92))
-            .active(|s| s.opacity(0.84)),
-        Tone::Plain | Tone::Danger => b
-            .relative()
-            .bg_linear_to_b()
-            .gradient_from(secondary_grad_from)
-            .gradient_to(secondary_grad_to)
-            .child(overlay(R_SM, secondary_btn))
-            .hover(|s| s.bg_gradient_none().bg(ink::well()))
-            .active(|s| s.bg_gradient_none().bg(ink::select())),
+            .group_named("key")
+            .child(key_face(R_SM, matches!(tone, Tone::Primary))),
     }
 }
 
-/// L1 · Primary action button: crisp top highlight, bottom thickness,
-/// contact shadow, and soft Klein ambient lift.
+/// The thin lower edge and short contact shadow disappear on press.
 pub fn primary_btn() -> Vec<BoxShadow> {
-    if is_dark() {
-        vec![
-            inset_layer(0.0, 1.0, 0.0, 0.0, 0xffffff24),
-            inset_layer(0.0, -1.0, 0.0, 0.0, 0x00000066),
-            drop_layer(0.0, 1.0, 2.0, 0.0, 0x00000066),
-            drop_layer(0.0, 2.0, 6.0, -1.0, 0x194caf38),
-        ]
+    let (rim, edge, contact) = if is_dark() {
+        (0xffffff24, 0x00000052, 0x00000055)
     } else {
-        vec![
-            inset_layer(0.0, 1.0, 0.0, 0.0, 0xffffff52),
-            inset_layer(0.0, -1.5, 0.0, 0.0, 0x00000047),
-            drop_layer(0.0, 1.0, 2.0, 0.0, 0x001e6e38),
-            drop_layer(0.0, 4.0, 10.0, -2.0, 0x002fa738),
-        ]
-    }
+        (0xffffff36, 0x00124945, 0x001e6e2b)
+    };
+    vec![
+        inset_layer(0., 1., 0., 0., rim),
+        inset_layer(0., -1., 0., 0., edge),
+        drop_layer(0., 1., 2., 0., contact),
+    ]
 }
 
 /// L2 · Secondary button: crisp top highlight, hairline bottom thickness,
@@ -250,23 +277,24 @@ pub fn floating() -> Vec<BoxShadow> {
     if is_dark() {
         vec![
             inset_layer(0.0, 1.0, 0.0, 0.0, 0xffffff0f),
-            drop_layer(0.0, 6.0, 18.0, -3.0, 0x00000080),
+            drop_layer(0.0, 3.0, 9.0, -2.0, 0x0000005c),
         ]
     } else {
-        vec![drop_layer(0.0, 4.0, 12.0, -3.0, 0x00000019)]
+        vec![drop_layer(0.0, 3.0, 8.0, -2.0, 0x0b16211f)]
     }
 }
 
-/// Composer frame elevation: lifted light contact shadow, subtle dark top rim.
+/// The writing surface is set into the window, with no exterior halo.
 pub fn composer() -> Vec<BoxShadow> {
-    if is_dark() {
-        vec![
-            inset_layer(0.0, 1.0, 0.0, 0.0, 0xffffff0d),
-            drop_layer(0.0, 1.0, 3.0, 0.0, 0x00000073),
-        ]
+    let (top, bottom) = if is_dark() {
+        (0x00000042, 0xffffff10)
     } else {
-        vec![drop_layer(0.0, 1.0, 3.0, 0.0, 0x0f172a0d)]
-    }
+        (0x17295214, 0xffffffcc)
+    };
+    vec![
+        inset_layer(0., 1., 2., 0., top),
+        inset_layer(0., -1., 0., 0., bottom),
+    ]
 }
 
 /// Workspace trough perimeter inset shadow tailored for Light, Dark, and Klein.
@@ -300,20 +328,17 @@ mod tests {
     use crate::components::set_dark;
 
     #[test]
-    fn tactile_tokens_cover_light_and_dark_elevation_tiers() {
-        set_dark(false);
-        assert_eq!(primary_btn().len(), 4);
-        assert_eq!(secondary_btn().len(), 3);
-        assert_eq!(thumb().len(), 2);
-        assert_eq!(well().len(), 2);
-        assert_eq!(floating().len(), 1);
-        assert!(well()[0].inset);
-
-        set_dark(true);
-        assert_eq!(primary_btn().len(), 4);
-        assert_eq!(floating().len(), 2);
-        assert!(floating()[0].inset);
-        assert!(composer()[0].inset);
+    fn pressing_a_key_removes_lift_and_the_writing_surface_stays_recessed() {
+        for dark in [false, true] {
+            set_dark(dark);
+            for raised in [primary_btn(), secondary_btn(), thumb()] {
+                assert!(raised.iter().any(|s| !s.inset && s.offset_y.0 > 0.));
+            }
+            assert!(pressed().iter().all(|s| s.inset));
+            assert!(composer().iter().all(|s| s.inset));
+            assert!(well()[0].inset);
+            assert!(floating().iter().any(|s| !s.inset));
+        }
         set_dark(false);
     }
 }
