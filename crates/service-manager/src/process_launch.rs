@@ -2,6 +2,7 @@ use std::{any::Any, collections::BTreeMap, sync::Arc};
 
 use alan_agent_engine::tools::{Tool, ToolSecretResolver};
 use alan_agent_engine::{ProcessDescriptor, ProcessPackageReference};
+use alan_ap::InProcessTransport;
 use alan_kernel::{Credentials, LiveNamespace, Namespace};
 use anyhow::Result;
 
@@ -17,6 +18,8 @@ pub struct ProcessLaunchContext {
     pub packaged_tools: Vec<Arc<dyn Tool>>,
     pub(crate) mcp_mounts: BTreeMap<String, crate::mcpfs::binding::Bridge>,
     pub(crate) packaged_tool_manifests: Vec<(String, Vec<u8>)>,
+    /// Read-only `/man/<pkg>` manual mounts re-applied whenever an Agent namespace is rebuilt.
+    pub(crate) package_manual_mounts: Vec<(String, InProcessTransport)>,
     pub(crate) package_script_projections: Vec<crate::PackageScriptProjection>,
     pub(crate) tool_secret_resolver: Option<Arc<dyn ToolSecretResolver>>,
     pub credentials: Credentials,
@@ -55,6 +58,7 @@ impl ProcessLaunchContext {
             packaged_tools: Vec::new(),
             mcp_mounts: Default::default(),
             packaged_tool_manifests: Vec::new(),
+            package_manual_mounts: Vec::new(),
             package_script_projections: Vec::new(),
             tool_secret_resolver: None,
             credentials,
@@ -73,6 +77,7 @@ impl ProcessLaunchContext {
             packaged_tools: Vec::new(),
             mcp_mounts: Default::default(),
             packaged_tool_manifests: Vec::new(),
+            package_manual_mounts: Vec::new(),
             package_script_projections: Vec::new(),
             tool_secret_resolver: None,
             credentials: Credentials::user("root-agent"),
@@ -105,6 +110,13 @@ impl ProcessLaunchContext {
 
     pub(crate) fn add_packaged_tool_manifest(&mut self, name: String, manifest_bytes: Vec<u8>) {
         self.packaged_tool_manifests.push((name, manifest_bytes));
+    }
+
+    /// Records a read-only `/man/<pkg>` manual mount so namespace reconstruction preserves it.
+    pub(crate) fn add_package_manual_mount(&mut self, path: String, handle: InProcessTransport) {
+        self.package_manual_mounts
+            .retain(|(existing, _)| existing != &path);
+        self.package_manual_mounts.push((path, handle));
     }
 
     pub(crate) fn add_package_script_projections(

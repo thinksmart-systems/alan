@@ -874,6 +874,16 @@ where
                             emit,
                         )
                         .await;
+                    } else if pending.checkpoint_type
+                        == crate::approval::PACKAGE_STAGE_CHECKPOINT_TYPE
+                        && idx + 1 < tool_calls.len()
+                    {
+                        super::package_control_tool::record_skipped_trailing_tool_calls(
+                            &mut state.machine,
+                            &tool_calls[idx + 1..],
+                            emit,
+                        )
+                        .await;
                     }
                 }
                 return Ok(ToolBatchOrchestratorOutcome::PauseTurn);
@@ -929,8 +939,10 @@ fn submission_runtime(state: &mut RuntimeLoopState) -> SubmissionRuntime<'_> {
     let agent_files = state.environment.agent_files();
     let host_mount_requests = state.environment.host_mount_requests();
     let service_activation = state.environment.service_activation().cloned();
+    let package_control = state.environment.package_control().cloned();
     SubmissionRuntime::new(&mut state.machine, agent_files, host_mount_requests)
         .with_service_activation(service_activation)
+        .with_package_control(package_control)
         .with_smart_auto_extensions(smart)
 }
 

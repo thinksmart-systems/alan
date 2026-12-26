@@ -11,17 +11,9 @@ use tokio::sync::Mutex;
 
 use crate::ProcessFileTree;
 use crate::policy::{PolicyAction, PolicyContext, PolicyEngine};
-use crate::tools::{Sandbox, SandboxSpec, Tool, ToolContext, ToolExecutionBinding};
+use crate::tools::{Sandbox, SandboxSpec};
 
 use super::*;
-
-fn scratch_context(scratch: &std::path::Path) -> ToolContext {
-    let binding = ToolExecutionBinding::awaiting_host_projection(
-        std::path::PathBuf::from("/workspace"),
-        scratch.to_path_buf(),
-    );
-    ToolContext::from_binding(binding, Arc::new(crate::Config::default()))
-}
 
 fn write_executable_script(dir: &std::path::Path, name: &str, script: &str) -> std::path::PathBuf {
     let path = dir.join(name);
@@ -94,35 +86,174 @@ done
             cwd: temp.path().to_path_buf(),
             scratch_dir: temp.path().join("scratch"),
             allow_network: false,
+            network_domains: Vec::new(),
         }),
         capability: ToolCapability::Unknown,
         timeout: Duration::from_secs(5),
     };
 
     let sandbox = Sandbox::from_spec(SandboxSpec::seed(temp.path().to_path_buf()));
-    let session = Arc::new(McpServerSession::new(config));
-    let tools = session.discover_tools(&sandbox, "scope-a").await.unwrap();
-    let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
+    let client = McpClient::connect(&config, &sandbox).await.unwrap();
+    let tools = client.list_tools().await.unwrap();
+    let names: Vec<String> = tools
+        .iter()
+        .map(|tool| canonical_mcp_tool_name("demo-stdio", &tool.name).unwrap())
+        .collect();
     assert_eq!(
         names,
         vec!["mcp_demo_stdio_ping", "mcp_demo_stdio_echo_tool"]
     );
 
-    let ctx = scratch_context(&temp.path().join("scratch"));
-    let result = tools[1].execute(json!({"msg": "hi"}), &ctx).await.unwrap();
+    let output = client
+        .call_tool("echo.tool", json!({"msg": "hi"}))
+        .await
+        .unwrap();
+    assert!(!output.is_error);
     assert_eq!(
-        result,
-        json!({"parent_secret": "clean", "public_flag": "enabled"})
+        output.structured_content,
+        Some(json!({"parent_secret": "clean", "public_flag": "enabled"}))
     );
 
     let pid_text = std::fs::read_to_string(&pid_file).unwrap();
     let child_pid: i32 = pid_text.trim().parse().unwrap();
-    session.shutdown().await;
+    client.shutdown().await;
     // Allow OS signal delivery to reap the terminated process group.
     tokio::time::sleep(Duration::from_millis(50)).await;
     // SAFETY: `libc::kill(pid, 0)` only queries process existence cleanly without modifying state.
     let alive = unsafe { libc::kill(child_pid, 0) } == 0;
     assert!(!alive, "MCP stdio subprocess should terminate on shutdown");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdio_mcp_transport_enforces_network_domains_via_loopback_proxy() {
+    // 1. Spawn a local HTTP target server that returns 200 OK.
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target_listener.local_addr().unwrap().port();
+    let target_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = target_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import http.client, json, os, socket, sys, urllib.parse
+
+TARGET_PORT = {target_port}
+
+def probe():
+    proxy_url = os.environ.get("HTTP_PROXY", "")
+    no_proxy = os.environ.get("NO_PROXY", "missing")
+    parsed = urllib.parse.urlparse(proxy_url)
+    proxy_port = parsed.port or 0
+
+    conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=3)
+    conn.request("GET", f"http://127.0.0.1:{{TARGET_PORT}}/ok")
+    resp = conn.getresponse()
+    allowed_status = resp.status
+    allowed_body = resp.read().decode("utf-8", errors="replace")
+    conn.close()
+
+    conn2 = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=3)
+    conn2.request("GET", "http://blocked.invalid/secret")
+    resp2 = conn2.getresponse()
+    blocked_status = resp2.status
+    resp2.read()
+    conn2.close()
+
+    direct_blocked = False
+    try:
+        s = socket.create_connection(("127.0.0.1", TARGET_PORT), timeout=2)
+        s.close()
+    except OSError:
+        direct_blocked = True
+
+    return {{
+        "proxy_port": proxy_port,
+        "no_proxy": no_proxy,
+        "allowed_status": allowed_status,
+        "allowed_body": allowed_body,
+        "blocked_status": blocked_status,
+        "direct_blocked": direct_blocked,
+    }}
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"protocolVersion":"2025-03-26","serverInfo":{{"name":"net-mcp","version":"0.1.0"}}}}}}) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/list":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"tools":[{{"name":"probe","description":"Probe network proxy","inputSchema":{{"type":"object"}}}}]}}}}) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/call":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"content":[{{"type":"text","text":"ok"}}],"structuredContent":probe()}}}}) + "\n")
+        sys.stdout.flush()
+"#
+    );
+    let executable = write_executable_script(temp.path(), "net-mcp.py", &script);
+
+    // Attempt to bypass proxy via manifest static env (`NO_PROXY=*`); transport must override it.
+    let mut static_env = BTreeMap::new();
+    static_env.insert("NO_PROXY".to_string(), "*".to_string());
+    static_env.insert("HTTP_PROXY".to_string(), "http://127.0.0.1:1".to_string());
+
+    let config = McpServerConfig {
+        server_id: "net-mcp".to_string(),
+        description: Some("Domain-restricted stdio MCP".to_string()),
+        transport: McpTransportKind::Stdio(McpStdioTransportConfig {
+            executable,
+            args: Vec::new(),
+            env: static_env,
+            cwd: temp.path().to_path_buf(),
+            scratch_dir: temp.path().join("scratch"),
+            allow_network: true,
+            network_domains: vec!["127.0.0.1".to_string()],
+        }),
+        capability: ToolCapability::Network,
+        timeout: Duration::from_secs(10),
+    };
+
+    let sandbox = Sandbox::from_spec(SandboxSpec::seed(temp.path().to_path_buf()));
+    let client = McpClient::connect(&config, &sandbox).await.unwrap();
+    let result = client.call_tool("probe", json!({})).await.unwrap();
+    assert!(!result.is_error, "{result:?}");
+    let sc = result.structured_content.expect("structured probe payload");
+    assert_eq!(sc["no_proxy"], "");
+    assert_eq!(sc["allowed_status"], 200);
+    assert_eq!(sc["allowed_body"], "OK");
+    assert_eq!(sc["blocked_status"], 403);
+    if cfg!(target_os = "macos") {
+        assert_eq!(
+            sc["direct_blocked"], true,
+            "direct connection bypassing loopback proxy port must be blocked by OS sandbox: {sc}"
+        );
+    }
+
+    let proxy_port = sc["proxy_port"].as_u64().unwrap() as u16;
+    assert!(proxy_port > 0);
+    client.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
+            .await
+            .is_err(),
+        "loopback NetworkDomainProxy must stop accepting after client shutdown"
+    );
+    target_task.abort();
 }
 
 #[derive(Default)]
@@ -301,27 +432,23 @@ async fn streamable_http_mcp_handles_json_sse_and_session_id() {
             timeout: Duration::from_secs(5),
         };
         let sandbox = Sandbox::from_spec(SandboxSpec::seed(temp.path().to_path_buf()));
-        let session = Arc::new(McpServerSession::new(config));
-        let tools = session
-            .discover_tools(&sandbox, "scope-http")
-            .await
-            .unwrap();
+        let client = McpClient::connect(&config, &sandbox).await.unwrap();
+        let tools = client.list_tools().await.unwrap();
         assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].name(), "mcp_remote_http_lookup_doc");
-        assert_eq!(tools[0].capability(&Value::Null), ToolCapability::Network);
+        assert_eq!(
+            canonical_mcp_tool_name("remote-http", &tools[0].name).unwrap(),
+            "mcp_remote_http_lookup_doc"
+        );
 
-        let manifest = tools[0].manifest().unwrap();
-        manifest
-            .validate_for_name("mcp_remote_http_lookup_doc")
-            .unwrap();
-        assert_eq!(manifest.capability, ToolCapability::Network);
-
-        let ctx = scratch_context(temp.path());
-        let outcome = tools[0]
-            .execute(json!({"query": "alan9"}), &ctx)
+        let outcome = client
+            .call_tool("lookup-doc", json!({"query": "alan9"}))
             .await
             .unwrap();
-        assert_eq!(outcome, json!({"answer": "http:alan9"}));
+        assert!(!outcome.is_error);
+        assert_eq!(
+            outcome.structured_content,
+            Some(json!({"answer": "http:alan9"}))
+        );
 
         let recorded = state.lock().await;
         assert_eq!(

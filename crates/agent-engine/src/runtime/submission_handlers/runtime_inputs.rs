@@ -3,6 +3,7 @@ use std::sync::Arc;
 use crate::{
     agent_machine::{AgentMachine, PendingHostMountRequest},
     runtime::{
+        package_control::PackageControlAuthority,
         service_activation::ServiceActivationAuthority,
         transition::{HostMountTerminalResult, NamespaceAgentFiles, NamespaceHostMountRequests},
         turn_support::{
@@ -20,6 +21,7 @@ pub(crate) struct SubmissionRuntime<'a> {
     pub(super) agent_files: NamespaceAgentFiles,
     pub(super) host_mount_requests: NamespaceHostMountRequests,
     pub(super) service_activation: Option<Arc<dyn ServiceActivationAuthority>>,
+    pub(in crate::runtime) package_control: Option<Arc<dyn PackageControlAuthority>>,
     pub(super) smart_auto_extensions: bool,
 }
 
@@ -34,6 +36,7 @@ impl<'a> SubmissionRuntime<'a> {
             agent_files,
             host_mount_requests,
             service_activation: None,
+            package_control: None,
             smart_auto_extensions: false,
         }
     }
@@ -43,6 +46,14 @@ impl<'a> SubmissionRuntime<'a> {
         service_activation: Option<Arc<dyn ServiceActivationAuthority>>,
     ) -> Self {
         self.service_activation = service_activation;
+        self
+    }
+
+    pub(crate) fn with_package_control(
+        mut self,
+        package_control: Option<Arc<dyn PackageControlAuthority>>,
+    ) -> Self {
+        self.package_control = package_control;
         self
     }
 

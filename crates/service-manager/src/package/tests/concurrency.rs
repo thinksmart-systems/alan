@@ -413,3 +413,248 @@ fn preinstalled_retirement_preserves_live_leases_and_operator_packages() {
         PackageKind::Installed
     );
 }
+
+#[test]
+fn concurrent_duplicate_local_uninstall_executes_once_and_preserves_success_result() {
+    use std::thread;
+    let service = PackageService::ephemeral().unwrap();
+    let installed = service
+        .execute(PackageCommand::Install {
+            request_id: "setup-install".into(),
+            package_id: "target-pkg".into(),
+            snapshot: native_snapshot("target", "body"),
+        })
+        .unwrap();
+    assert!(installed.success, "{}", installed.message);
+
+    // Hold `operation` so Thread 1 reserves `dup-uninstall` in `in_flight_requests` and blocks
+    // right before running `remove_package`.
+    let op_guard = service.operation.lock().unwrap();
+    let svc_t1 = service.clone();
+    let t1 = thread::spawn(move || {
+        svc_t1.execute(PackageCommand::Uninstall {
+            request_id: "dup-uninstall".into(),
+            package_id: "target-pkg".into(),
+        })
+    });
+
+    while !service
+        .state
+        .lock()
+        .unwrap()
+        .in_flight_requests
+        .contains("dup-uninstall")
+    {
+        thread::yield_now();
+    }
+
+    // Concurrent redeliveries via BOTH global `/ctl` and per-package `/installed/<pkg>/ctl`
+    // must fail immediately without queueing behind `operation` or overwriting the first outcome.
+    let dup_global = service
+        .execute(PackageCommand::Uninstall {
+            request_id: "dup-uninstall".into(),
+            package_id: "target-pkg".into(),
+        })
+        .unwrap_err();
+    assert!(
+        dup_global
+            .to_string()
+            .contains("duplicate package request id"),
+        "{dup_global:#}"
+    );
+    let dup_item = service
+        .execute_item_command(
+            "target-pkg",
+            PackageItemCommand::Uninstall {
+                request_id: Some("dup-uninstall".into()),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        dup_item
+            .to_string()
+            .contains("duplicate package request id"),
+        "{dup_item:#}"
+    );
+
+    drop(op_guard);
+    let first = t1.join().unwrap().unwrap();
+    assert!(first.success, "{}", first.message);
+    assert_eq!(first.action, "uninstall");
+
+    let recorded = service
+        .results_snapshot()
+        .remove("dup-uninstall")
+        .expect("result recorded");
+    assert!(recorded.success);
+    assert_eq!(recorded.action, "uninstall");
+    assert!(service.state.lock().unwrap().in_flight_requests.is_empty());
+
+    // Post-completion redelivery must still be rejected and preserve the original success result.
+    let dup_after = service
+        .execute(PackageCommand::Uninstall {
+            request_id: "dup-uninstall".into(),
+            package_id: "target-pkg".into(),
+        })
+        .unwrap_err();
+    assert!(
+        dup_after
+            .to_string()
+            .contains("duplicate package request id"),
+        "{dup_after:#}"
+    );
+    assert!(service.results_snapshot()["dup-uninstall"].success);
+}
+
+#[test]
+fn concurrent_duplicate_remote_stage_executes_once_and_cleans_up_on_panic() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Mutex as StdMutex, mpsc};
+    use std::thread;
+
+    use chrono::{Duration, Utc};
+
+    use super::phase2_tuf_and_taps::{MockRemoteFixture, SignedTapHarness};
+    use crate::package::materializer::materialize_in_memory;
+    use crate::package::remote::{RemoteFetchLimits, RemoteFetcher, StagedRequester};
+    use crate::package::tuf::TapTargetEntry;
+
+    #[derive(Debug)]
+    struct BlockingFetcher {
+        inner: Arc<MockRemoteFixture>,
+        snapshot_calls: AtomicUsize,
+        panic_on_snapshot: AtomicBool,
+        started_tx: StdMutex<Option<mpsc::Sender<()>>>,
+        release_rx: StdMutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl RemoteFetcher for BlockingFetcher {
+        fn fetch_bytes(
+            &self,
+            url: &str,
+            allowed_origin: &str,
+            limits: &RemoteFetchLimits,
+        ) -> anyhow::Result<Vec<u8>> {
+            self.inner.fetch_bytes(url, allowed_origin, limits)
+        }
+
+        fn fetch_package_snapshot(
+            &self,
+            url: &str,
+            allowed_origin: &str,
+            commit: Option<&str>,
+            limits: &RemoteFetchLimits,
+        ) -> anyhow::Result<PackageSnapshot> {
+            self.snapshot_calls.fetch_add(1, Ordering::SeqCst);
+            if self.panic_on_snapshot.load(Ordering::SeqCst) {
+                panic!("simulated fetcher panic");
+            }
+            if let Some(tx) = self.started_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            self.inner
+                .fetch_package_snapshot(url, allowed_origin, commit, limits)
+        }
+    }
+
+    let tap = SignedTapHarness::new("https://tap.conc.example", 41);
+    let inner = Arc::new(MockRemoteFixture::default());
+    let snap = native_snapshot("helper", "Remote clean skill body.");
+    let (_, mat) = materialize_in_memory(&snap).unwrap();
+    let target = TapTargetEntry {
+        id: "helper".to_string(),
+        version: "1.0.0".to_string(),
+        description: Some("Helper skill".to_string()),
+        facets: vec!["manuals".to_string()],
+        network_domains: Vec::new(),
+        artifact_url: "https://tap.conc.example/artifacts/helper-1.0.0".to_string(),
+        commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+        tree_sha256: mat.tree_fingerprint,
+        attestation: None,
+    };
+    inner.put_snapshot(&target.artifact_url, snap);
+    tap.publish(
+        &inner,
+        1,
+        Utc::now() + Duration::hours(12),
+        BTreeMap::from([("helper".to_string(), target)]),
+    );
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let fetcher = Arc::new(BlockingFetcher {
+        inner,
+        snapshot_calls: AtomicUsize::new(0),
+        panic_on_snapshot: AtomicBool::new(false),
+        started_tx: StdMutex::new(Some(started_tx)),
+        release_rx: StdMutex::new(Some(release_rx)),
+    });
+    let service = PackageService::ephemeral()
+        .unwrap()
+        .with_remote_fetcher(fetcher.clone());
+    let added = service
+        .execute(PackageCommand::TapAdd {
+            request_id: "add-conc-tap".into(),
+            alias: "conc".into(),
+            url: tap.base_url,
+            confirm_fingerprint: Some(tap.root_fp),
+        })
+        .unwrap();
+    assert!(added.success, "{}", added.message);
+
+    let svc_t1 = service.clone();
+    let t1 = thread::spawn(move || {
+        svc_t1.execute(PackageCommand::StageRemote {
+            request_id: "dup-stage".into(),
+            package_ref: "conc/helper".into(),
+            requested_by: StagedRequester::Agent,
+        })
+    });
+
+    // Wait until Thread 1 is blocked inside remote snapshot fetch (outside `self.operation`).
+    started_rx.recv().unwrap();
+
+    // Concurrent redelivery with the same request_id must fail immediately without fetching.
+    let dup = service
+        .execute(PackageCommand::StageRemote {
+            request_id: "dup-stage".into(),
+            package_ref: "conc/helper".into(),
+            requested_by: StagedRequester::Agent,
+        })
+        .unwrap_err();
+    assert!(
+        dup.to_string().contains("duplicate package request id"),
+        "{dup:#}"
+    );
+
+    // Unrelated local commands remain unblocked while remote fetch runs outside `self.operation`.
+    let listed = service
+        .execute(PackageCommand::List {
+            request_id: "list-while-fetching".into(),
+        })
+        .unwrap();
+    assert!(listed.success);
+
+    release_tx.send(()).unwrap();
+    let first = t1.join().unwrap().unwrap();
+    assert!(first.success, "{}", first.message);
+    assert_eq!(fetcher.snapshot_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(service.list_staged_reviews().unwrap().len(), 1);
+    assert!(service.results_snapshot()["dup-stage"].success);
+    assert!(service.state.lock().unwrap().in_flight_requests.is_empty());
+
+    // Drop guard cleanup: a panic during fetch must release the in-flight reservation cleanly.
+    fetcher.panic_on_snapshot.store(true, Ordering::SeqCst);
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = service.execute(PackageCommand::StageRemote {
+            request_id: "panic-stage".into(),
+            package_ref: "conc/helper".into(),
+            requested_by: StagedRequester::Agent,
+        });
+    }));
+    assert!(panic_res.is_err());
+    assert!(service.state.lock().unwrap().in_flight_requests.is_empty());
+}

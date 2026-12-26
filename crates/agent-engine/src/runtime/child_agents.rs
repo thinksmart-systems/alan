@@ -550,6 +550,12 @@ fn build_child_namespace_plan(
     }
     for mount in parent_mounts
         .iter()
+        .filter(|mount| mount.path.starts_with("/man/"))
+    {
+        selected.insert(mount.path.clone(), ProcessNamespaceAccess::ReadOnly);
+    }
+    for mount in parent_mounts
+        .iter()
         .filter(|mount| mount.path.starts_with("/lib/pkg/"))
     {
         selected.insert(mount.path.clone(), mount.access);

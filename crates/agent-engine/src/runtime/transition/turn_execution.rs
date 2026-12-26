@@ -65,6 +65,7 @@ async fn turn_tool_definitions(
     include_runtime_delegated_tool: bool,
     include_subagent_spawn: bool,
     include_service_activation: bool,
+    include_package_control: bool,
     tool_execution: &NamespaceToolExecution,
 ) -> anyhow::Result<Vec<crate::llm::ToolDefinition>> {
     let tool_packages = tool_execution.discover_packages().await?;
@@ -76,6 +77,7 @@ async fn turn_tool_definitions(
         include_runtime_delegated_tool,
         include_subagent_spawn,
         include_service_activation,
+        include_package_control,
     ));
     Ok(tools)
 }
@@ -255,10 +257,12 @@ where
     let include_subagent_tool =
         include_runtime_delegated_tool && state.runtime_config.ad_hoc_subagent_spawn_enabled;
     let include_service_activation = state.environment.service_activation().is_some();
+    let include_package_control = state.environment.package_control().is_some();
     let tools = turn_tool_definitions(
         include_runtime_delegated_tool,
         include_subagent_tool,
         include_service_activation,
+        include_package_control,
         &tool_execution,
     )
     .await?;

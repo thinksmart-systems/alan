@@ -468,13 +468,7 @@ fn tile(store: Store, id: Id) -> View {
         if let Target::Agent(boot, _) = target(store, id) {
             content = content.child(crate::session_restore::render_restore_notice(store, boot));
         }
-        let launch = move || store.desktop.launch_preview(store, id);
-        let switching = move || {
-            owns_canvas(store, id)
-                && store
-                    .focused()
-                    .is_some_and(|i| i.link == Link::Live && !i.snap_current())
-        };
+        let connecting = move || super::launch::connecting(store, id);
         let issue = move || {
             store
                 .focused()
@@ -497,12 +491,7 @@ fn tile(store: Store, id: Id) -> View {
                 },
             ))
             .child(when(
-                move || {
-                    owns_canvas(store, id)
-                        && !switching()
-                        && issue().is_none()
-                        && launch().is_none()
-                },
+                move || owns_canvas(store, id) && !connecting() && issue().is_none(),
                 move || canvas::render(store),
             ))
             .child(when(
@@ -524,17 +513,7 @@ fn tile(store: Store, id: Id) -> View {
                         }))
                 },
             ))
-            .child(when(
-                move || switching() || launch().is_some(),
-                move || {
-                    canvas::reading(
-                        column()
-                            .p(px(20.))
-                            .child(body(move || launch().unwrap_or_default()))
-                            .child(small("Connecting to Alan…")),
-                    )
-                },
-            ))
+            .child(when(connecting, move || super::launch::render(store, id)))
             .child(when(
                 move || !owns_canvas(store, id),
                 move || {
@@ -793,6 +772,19 @@ pub(crate) fn render(store: Store) -> View {
                 .w(move || px(viewport.get().unwrap_or_default().1))
                 .border(px(1.5))
                 .rounded(px(9.))
+                .bg(move || match viewport.get() {
+                    Some((_, w)) if w < map.get() - 0.5 => {
+                        let held = drag.get().is_some();
+                        if d.look().klein {
+                            hexa(if held { 0xffffff2b } else { 0xffffff11 })
+                        } else if held {
+                            ink::accent_wash()
+                        } else {
+                            ink::hover()
+                        }
+                    }
+                    _ => ink::clear(),
+                })
                 .border_color(
                     move || match (viewport.get().is_some(), d.look().klein, is_dark()) {
                         (false, _, _) => ink::clear(),

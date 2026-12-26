@@ -13,8 +13,8 @@ use alan_kernel::{Access, LiveNamespace, MountFs, Namespace, SrvFs};
 use alan_llm::MockLlmProvider;
 use alan_service_manager::{
     CLI_IMPORT_MOUNT_PATH, FileserverLaunchGrant, FileserverManager, PackageCommand,
-    PackageExportKind, PackageService, PackageState, ProcessLaunchContext, ServiceManager,
-    ServiceManagerConfig, run_q_command_with_package_service,
+    PackageService, PackageState, ProcessLaunchContext, ServiceManager, ServiceManagerConfig,
+    run_q_command_with_package_service,
 };
 use alan_shell::Shell;
 use tokio::net::TcpListener;
@@ -290,7 +290,7 @@ async fn q_install_persists_catalog_without_spawning_mounting_or_granting_creden
     );
 
     let record = service.resolve("extfs-pack").unwrap();
-    assert_eq!(record.export_kind, PackageExportKind::Fileserver);
+    assert!(record.facets.has_ap_services());
     assert_eq!(record.reference_count, 0);
     assert!(
         !sentinel.exists(),
@@ -302,8 +302,8 @@ async fn q_install_persists_catalog_without_spawning_mounting_or_granting_creden
         .unwrap();
     let list_text = String::from_utf8(list.output).unwrap();
     assert!(list_text.contains("extfs-pack"), "{list_text}");
-    assert!(list_text.contains("export=fileserver"), "{list_text}");
-    assert!(list_text.contains("fileserver=extfs(stdio)"), "{list_text}");
+    assert!(list_text.contains("facets=fileserver"), "{list_text}");
+    assert!(list_text.contains("services=extfs(ap)"), "{list_text}");
 
     // Booting ServiceManager against this store must NOT auto-start, publish /srv/extfs, or mount /mnt/extfs.
     let mut cfg = ServiceManagerConfig::ephemeral(

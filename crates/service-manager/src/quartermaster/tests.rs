@@ -283,14 +283,15 @@ async fn q_installs_and_lists_a_multi_skill_distribution_through_proc() {
     let record = service.resolve("dogfood-pack").unwrap();
     assert_eq!(
         record
-            .exports
+            .facets
+            .manuals
             .iter()
             .map(|export| export.skill_id.as_str())
             .collect::<Vec<_>>(),
         vec!["research", "web"]
     );
     assert_eq!(
-        record.exports[1].dependencies[0].identity_key(),
+        record.facets.manuals[1].dependencies[0].identity_key(),
         "runtime_capability:web-search"
     );
     let lease = service.acquire("dogfood-pack").unwrap();
@@ -314,7 +315,7 @@ async fn q_installs_and_lists_a_multi_skill_distribution_through_proc() {
         .unwrap();
     let listing = String::from_utf8(listed.output).unwrap();
     assert!(listing.contains("dogfood-pack"), "{listing}");
-    assert!(listing.contains("skills=research,web"), "{listing}");
+    assert!(listing.contains("manuals=research,web"), "{listing}");
     assert!(
         listing.contains("unavailable=runtime_capability:web-search"),
         "{listing}"
@@ -558,6 +559,6 @@ parameters = { type = "object", properties = { who = { type = "string" } } }
         .unwrap();
     assert_eq!(catalog_sync.exit_code, 0);
     let listing = String::from_utf8(catalog_sync.output).unwrap();
-    assert!(listing.contains("export=tool"), "{listing}");
-    assert!(listing.contains("tools=hello_tool"), "{listing}");
+    assert!(listing.contains("facets=commands"), "{listing}");
+    assert!(listing.contains("commands=hello_tool"), "{listing}");
 }

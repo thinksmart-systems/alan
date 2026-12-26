@@ -670,10 +670,14 @@ impl AgentRuntimeService {
         if launch.is_primary_root
             && let Some(deps) = self.service_activation.get()
         {
-            environment = environment.with_service_activation_authority(deps.for_root(
-                launch.namespace.clone(),
-                launch.template.process.trust_posture,
-            ));
+            environment = environment
+                .with_service_activation_authority(deps.for_root(
+                    launch.namespace.clone(),
+                    launch.template.process.trust_posture,
+                ))
+                .with_package_control_authority(crate::runtime::package_control::for_root(
+                    Arc::clone(&deps.packages),
+                ));
         }
         if let Some(port) = self.workspace_isolation_port.get() {
             environment = environment.with_workspace_isolation_port(port.clone());

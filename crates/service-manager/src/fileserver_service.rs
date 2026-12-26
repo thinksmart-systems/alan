@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use alan_agent_engine::TrustPosture;
-use alan_agent_engine::tools::{ReifiedMountAccess, Sandbox, SandboxHostMount, SandboxSpec};
+use alan_agent_engine::tools::{
+    ReifiedMountAccess, Sandbox, SandboxHostMount, SandboxSpec, ToolSecretResolver,
+};
 use alan_ap::{Fid, FileServer, ImportedFileServer, InProcessTransport, WireTransportClient};
 use alan_kernel::{Access, LiveNamespace, Namespace, SrvFs};
 use anyhow::{Context, Result, bail, ensure};
@@ -20,10 +22,15 @@ use tokio::task::JoinHandle;
 
 use crate::package::validate_package_id;
 use crate::runtime::embed_mounts::RESERVED_MNT_ROOTS;
+#[cfg(test)]
+use crate::service_credentials::BAD_RUNTIME_ENV as BAD_ENV;
+use crate::service_credentials::{
+    resolve_github_fileserver_token_with_timeout, resolve_service_credentials, scrub_secret_values,
+    validate_runtime_env,
+};
 use crate::temporary_store::TemporaryStore;
 use crate::{
-    FileserverPackageExport, FileserverTransportSpec, PackageExportKind, PackageReferenceLease,
-    PackageService,
+    FileserverPackageExport, FileserverTransportSpec, PackageReferenceLease, PackageService,
 };
 
 mod proxy;
@@ -153,6 +160,7 @@ impl Drop for StartingReservation {
 pub struct FileserverManager {
     packages: Arc<PackageService>,
     srvfs: Arc<SrvFs>,
+    secret_resolver: Option<Arc<dyn ToolSecretResolver>>,
     instances: Arc<StdMutex<BTreeMap<String, ServiceSlot>>>,
     next_launch_id: AtomicU64,
 }
@@ -163,9 +171,16 @@ impl FileserverManager {
         Self {
             packages,
             srvfs,
+            secret_resolver: None,
             instances: Arc::new(StdMutex::new(BTreeMap::new())),
             next_launch_id: AtomicU64::new(1),
         }
+    }
+
+    /// Attach an optional Host-owned secret resolver for `required_secrets` / `required_adc`.
+    pub fn with_secret_resolver(mut self, resolver: Option<Arc<dyn ToolSecretResolver>>) -> Self {
+        self.secret_resolver = resolver;
+        self
     }
 
     /// Underlying Quartermaster package registry used to resolve `fileserver` packages.
@@ -179,22 +194,29 @@ impl FileserverManager {
         let lease = self.packages.acquire(&grant.package_id)?;
         let record = lease.record().clone();
         let pkg = &grant.package_id;
+        let ap_services: Vec<_> = record.facets.ap_services().collect();
         ensure!(
-            record.export_kind == PackageExportKind::Fileserver,
-            "package `{pkg}` is `{}` rather than `fileserver`",
-            record.export_kind.as_str()
+            !ap_services.is_empty(),
+            "package `{pkg}` does not export an `ap` fileserver service"
         );
-        let export = record
-            .fileserver_export
-            .clone()
-            .with_context(|| format!("package `{pkg}` lacks a fileserver export"))?;
-        let sid = export.service_id.clone();
-        if let Some(expected) = grant.expected_service_id.as_deref() {
+        let selected = if let Some(expected) = grant.expected_service_id.as_deref() {
+            ap_services
+                .into_iter()
+                .find(|svc| svc.id == expected)
+                .with_context(|| {
+                    format!("package `{pkg}` does not export `ap` service `{expected}`")
+                })?
+        } else {
             ensure!(
-                sid == expected,
-                "package `{pkg}` exports `{sid}` rather than `{expected}`"
+                ap_services.len() == 1,
+                "package `{pkg}` exports multiple `ap` services; specify `expected_service_id`"
             );
-        }
+            ap_services[0]
+        };
+        let export = selected
+            .as_fileserver_export()
+            .with_context(|| format!("package `{pkg}` lacks a valid fileserver export"))?;
+        let sid = export.service_id.clone();
         ensure!(
             !RESERVED_MNT_ROOTS.contains(&sid.as_str()),
             "service `{sid}` is reserved"
@@ -221,7 +243,9 @@ impl FileserverManager {
             "/srv/{sid} is already occupied"
         );
 
-        let running = RunningFileserver::launch(lease, export, &grant).await?;
+        let running =
+            RunningFileserver::launch(lease, export, &grant, self.secret_resolver.as_deref())
+                .await?;
         let (meta, child) = running.snapshot_parts();
         let status = complete_status(meta, &child).await;
         let still_reserved = {
@@ -538,6 +562,7 @@ struct RunningFileserver {
     _lease: Arc<PackageReferenceLease>,
     _runtime_dir: TemporaryStore,
     _socket_dir: Option<tempfile::TempDir>,
+    _network_proxy: Option<alan_agent_engine::runtime::tool_packages::NetworkDomainProxy>,
 }
 
 impl RunningFileserver {
@@ -545,11 +570,19 @@ impl RunningFileserver {
         lease: Arc<PackageReferenceLease>,
         export: FileserverPackageExport,
         grant: &FileserverLaunchGrant,
+        secret_resolver: Option<&dyn ToolSecretResolver>,
     ) -> Result<Self> {
         validate_runtime_env(&grant.runtime_env)?;
         let content_root = lease.disk_content_root()?;
         let runtime_dir = TemporaryStore::new("fileserver")?;
         let runtime_path = fs_canonical_or_owned(runtime_dir.path());
+        let resolved_creds = resolve_service_credentials(
+            &export.service_id,
+            &export.required_secrets,
+            export.required_adc.as_ref(),
+            secret_resolver,
+            &runtime_path,
+        )?;
         let allow_network = export.allow_network && grant.allow_network;
         let timeout = Duration::from_secs(export.timeout_secs.max(1) as u64);
 
@@ -591,6 +624,22 @@ impl RunningFileserver {
         let host_confirm_key = (export.service_id == "browser"
             && grant.package_id == "browser-fileserver")
             .then(crate::browserfs::generate_browser_confirm_key);
+        let needs_local_unix = socket_path.is_some() || grant.allow_local_unix_sockets;
+        ensure!(
+            !(needs_local_unix && allow_network && !export.network_domains.is_empty()),
+            "fileserver `{}` cannot combine local Unix sockets with domain-restricted networking",
+            export.service_id
+        );
+        let network_proxy = if allow_network && !export.network_domains.is_empty() {
+            Some(
+                alan_agent_engine::runtime::tool_packages::NetworkDomainProxy::start(
+                    export.network_domains.clone(),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         let mut command = prepare_confined_command(
             grant,
             &export,
@@ -599,7 +648,17 @@ impl RunningFileserver {
             &runtime_path,
             socket_path.as_deref(),
             injected_gh_token.as_deref(),
+            network_proxy.as_ref().map(|proxy| proxy.port()),
         )?;
+        for (env_name, env_value) in &resolved_creds.env_pairs {
+            command.env(env_name, env_value);
+        }
+        if let Some(proxy) = network_proxy.as_ref() {
+            alan_agent_engine::runtime::tool_packages::apply_loopback_proxy_env(
+                &mut command,
+                proxy.port(),
+            );
+        }
         if let Some(key) = host_confirm_key.as_ref() {
             command.env(
                 crate::browserfs::BROWSER_HOST_CONFIRM_KEY_ENV,
@@ -667,7 +726,10 @@ impl RunningFileserver {
             Err(elapsed) => Err(anyhow::anyhow!("timed out: {elapsed}")),
         } {
             guard.shutdown().await;
-            let stderr = read_stderr_lines(&stderr_lines).await;
+            let stderr = scrub_secret_values(
+                &read_stderr_lines(&stderr_lines).await,
+                &resolved_creds.scrub_needles,
+            );
             return Err(err.context(format!("fileserver `{sid}` startup failed ({stderr})")));
         }
 
@@ -693,6 +755,7 @@ impl RunningFileserver {
             _lease: lease,
             _runtime_dir: runtime_dir,
             _socket_dir: socket_dir,
+            _network_proxy: network_proxy,
         })
     }
 
@@ -731,52 +794,10 @@ fn create_private_socket_dir() -> Result<tempfile::TempDir> {
     Ok(dir)
 }
 
-async fn resolve_github_fileserver_token_with_timeout(
-    export: &FileserverPackageExport,
-    grant: &FileserverLaunchGrant,
-    timeout: Duration,
-) -> Option<String> {
-    if !grant.allow_host_gh_token
-        || export.service_id != "github"
-        || !export.allow_network
-        || !grant.allow_network
-        || ["GH_TOKEN", "GITHUB_TOKEN"]
-            .into_iter()
-            .any(|k| grant.runtime_env.get(k).is_some_and(|v| !v.is_empty()))
-    {
-        return None;
-    }
-
-    let gh_bin = grant
-        .runtime_env
-        .get("ALAN_GITHUBFS_GH_BIN")
-        .map(String::as_str)
-        .filter(|val| !val.is_empty())
-        .unwrap_or("gh");
-    let mut cmd = Command::new(gh_bin);
-    cmd.args(["auth", "token"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    for key in ["GH_HOST", "GH_CONFIG_DIR"] {
-        if let Some(val) = grant.runtime_env.get(key).filter(|val| !val.is_empty()) {
-            cmd.env(key, val);
-        }
-    }
-
-    let output = tokio::time::timeout(timeout, cmd.output())
-        .await
-        .ok()?
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8(output.stdout).ok()?;
-    let token = stdout.trim();
-    (!token.is_empty() && !token.contains(['\0', '\n', '\r'])).then(|| token.to_string())
-}
-
+#[allow(
+    clippy::too_many_arguments,
+    reason = "cohesive confined fileserver launch command builder"
+)]
 fn prepare_confined_command(
     grant: &FileserverLaunchGrant,
     export: &FileserverPackageExport,
@@ -785,6 +806,7 @@ fn prepare_confined_command(
     runtime_dir: &Path,
     socket_path: Option<&Path>,
     injected_gh_token: Option<&str>,
+    proxy_port: Option<u16>,
 ) -> Result<Command> {
     let allow_network = export.allow_network && grant.allow_network;
     let (args, manifest_env) = match &export.transport {
@@ -805,7 +827,9 @@ fn prepare_confined_command(
     let sandbox = Sandbox::from_spec(spec.clone())
         .with_trust_posture(grant.trust_posture)
         .with_staged_workspace_roots(staged_roots);
-    let mut command = if needs_local_unix && !allow_network {
+    let mut command = if let Some(port) = proxy_port {
+        sandbox.build_confined_program_command_with_proxy(executable, args, runtime_dir, port)?
+    } else if needs_local_unix && !allow_network {
         sandbox.build_confined_unix_socket_program_command(executable, args, runtime_dir)?
     } else {
         sandbox.build_confined_program_command(executable, args, runtime_dir, allow_network)?
@@ -838,29 +862,6 @@ fn prepare_confined_command(
     #[cfg(unix)]
     command.process_group(0);
     Ok(command)
-}
-
-const BAD_ENV: &[&str] = &[
-    "ALAN_BROWSERFS_HOST_CONFIRM_KEY",
-    "ALAN_FILESERVER_ID",
-    "ALAN_FILESERVER_SOCKET",
-    "HOME",
-    "TMPDIR",
-    "PATH",
-];
-
-fn validate_runtime_env(env: &BTreeMap<String, String>) -> Result<()> {
-    for (key, value) in env {
-        let ok =
-            !key.trim().is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        ensure!(ok, "invalid runtime env `{key}`");
-        ensure!(!value.contains('\0'), "runtime env `{key}` has null bytes");
-        ensure!(
-            !BAD_ENV.contains(&key.as_str()),
-            "runtime env must not override `{key}`"
-        );
-    }
-    Ok(())
 }
 
 async fn connect_unix_until_ready(

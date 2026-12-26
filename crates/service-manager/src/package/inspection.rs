@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 
 use super::fs_safety::{ensure_owned_directory, ensure_owned_file};
 use super::materializer::verify_materialized_revision;
-use super::{PackageCatalog, store, validate_package_id};
+use super::{PackageCatalog, lockfile, remote, store, validate_package_id};
 
 /// Validate a stopped Package Store without opening its recovering service.
 ///
@@ -22,7 +22,9 @@ pub fn validate_package_store_for_migration(root: &Path) -> Result<PackageCatalo
         let name = entry.file_name();
         let path = entry.path();
         match name.to_str() {
-            Some("catalog.json") => ensure_owned_file(&path, "package catalog is not a file")?,
+            Some("catalog.json" | "q.lock" | "taps.json" | "staged.json") => {
+                ensure_owned_file(&path, "package store metadata is not a file")?
+            }
             Some("store.lock") => {
                 ensure_owned_file(&path, "package store lock is not a file")?;
                 let file = File::open(&path)?;
@@ -84,6 +86,11 @@ pub fn validate_package_store_for_migration(root: &Path) -> Result<PackageCatalo
         }
     }
     store::verify_catalog(root, &catalog)?;
+    if let Some(lock_doc) = lockfile::load_lockfile(root)? {
+        lockfile::verify_lockfile_matches_catalog(&lock_doc, &catalog)?;
+    }
+    let _ = remote::load_taps_store(root)?;
+    let _ = remote::load_staged_store(root)?;
     let leases = root.join("leases");
     if leases.exists() {
         for entry in fs::read_dir(leases)? {

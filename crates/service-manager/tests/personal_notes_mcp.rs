@@ -4,14 +4,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use alan_agent_engine::runtime::mcp::{
-    McpClient, McpServerConfig, McpServerSession, McpStdioTransportConfig, McpTransportKind,
+    McpClient, McpServerConfig, McpStdioTransportConfig, McpTransportKind,
 };
-use alan_agent_engine::tools::{Sandbox, SandboxSpec, Tool, ToolCapability, ToolRegistry};
+use alan_agent_engine::tools::{Sandbox, SandboxSpec, ToolCapability, ToolRegistry};
 use alan_agent_engine::{AgentProcessConfig, LlmClient};
 use alan_llm::MockLlmProvider;
 use alan_service_manager::{
-    CLI_IMPORT_MOUNT_PATH, McpTransportSpec, PackageExportKind, PackageService,
-    ProcessLaunchContext, ServiceManager, ServiceManagerConfig, run_q_command_with_package_service,
+    CLI_IMPORT_MOUNT_PATH, McpTransportSpec, PackageService, ProcessLaunchContext, ServiceManager,
+    ServiceManagerConfig, run_q_command_with_package_service,
 };
 use serde_json::json;
 
@@ -47,9 +47,14 @@ async fn q_install_personal_notes_mcp_has_zero_ambient_authority_and_works_via_s
     );
 
     let record = service.resolve("personal-notes-mcp").unwrap();
-    assert_eq!(record.export_kind, PackageExportKind::Mcp);
-    assert_eq!(record.mcp_exports.len(), 1);
-    let mcp = &record.mcp_exports[0];
+    assert!(record.facets.has_mcp_services());
+    let mcp = record
+        .facets
+        .mcp_services()
+        .next()
+        .unwrap()
+        .as_mcp_export()
+        .unwrap();
     assert_eq!(mcp.server_id, "personal-notes");
     assert_eq!(mcp.capability, ToolCapability::Read);
     let McpTransportSpec::Stdio {
@@ -128,6 +133,7 @@ async fn q_install_personal_notes_mcp_has_zero_ambient_authority_and_works_via_s
                 cwd: scratch.path().to_path_buf(),
                 scratch_dir: scratch.path().to_path_buf(),
                 allow_network: false,
+                network_domains: Vec::new(),
             }),
             capability: mcp.capability,
             timeout: Duration::from_secs(10),
@@ -178,6 +184,7 @@ async fn q_install_personal_notes_mcp_has_zero_ambient_authority_and_works_via_s
             cwd: scratch.path().to_path_buf(),
             scratch_dir: scratch.path().to_path_buf(),
             allow_network: false,
+            network_domains: Vec::new(),
         }),
         capability: mcp.capability,
         timeout: Duration::from_secs(10),
@@ -240,24 +247,26 @@ async fn q_install_personal_notes_mcp_has_zero_ambient_authority_and_works_via_s
 
     client.shutdown().await;
 
-    // 4. Verify `McpServerSession` projects canonical `mcp_personal_notes_*` tools cleanly.
-    let session = Arc::new(McpServerSession::new(server_config));
-    let projected = session
-        .discover_tools(&sandbox, "notes-scope")
-        .await
-        .unwrap();
-    let projected_names: Vec<&str> = projected.iter().map(|t| t.name()).collect();
-    assert_eq!(
-        projected_names,
-        vec![
-            "mcp_personal_notes_list_notes",
-            "mcp_personal_notes_search_notes",
-            "mcp_personal_notes_read_note",
-        ]
+    // 4. Verify mandatory `mcp2fs` projection exposes discovery files with zero prompt injection.
+    let mcpfs = Arc::new(alan_service_manager::mcpfs::McpFileServer::new(
+        server_config,
+        sandbox,
+        Arc::new(|| true),
+    ));
+    let mcp_shell = alan_shell::Shell::new(alan_ap::InProcessTransport::new(mcpfs));
+    let mut tool_names = mcp_shell.ls("/tools").await.unwrap();
+    tool_names.sort();
+    assert_eq!(tool_names, vec!["list_notes", "read_note", "search_notes"]);
+    let schema: serde_json::Value = serde_json::from_slice(
+        &mcp_shell
+            .cat("/tools/list_notes/schema.json")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(schema["type"], "object");
+    assert!(
+        mcp_shell.write("/call", b"{}").await.is_err(),
+        "discovery-only mcp2fs must fail closed on call writes"
     );
-    for tool in &projected {
-        assert_eq!(tool.capability(&json!({})), ToolCapability::Read);
-        tool.manifest().unwrap();
-    }
-    session.shutdown().await;
 }

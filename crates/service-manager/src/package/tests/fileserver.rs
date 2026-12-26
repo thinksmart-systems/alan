@@ -136,8 +136,14 @@ env = { GITHUB_API_VERSION = "2022-11-28" }
     assert_eq!(catalog.packages.len(), 5);
 
     let fs_rec = service.resolve("github-fileserver").unwrap();
-    assert_eq!(fs_rec.export_kind, PackageExportKind::Fileserver);
-    let export = fs_rec.fileserver_export.clone().unwrap();
+    assert!(fs_rec.facets.has_ap_services());
+    let export = fs_rec
+        .facets
+        .ap_services()
+        .next()
+        .unwrap()
+        .as_fileserver_export()
+        .unwrap();
     assert_eq!(export.service_id, "github");
     assert_eq!(export.entrypoint, "fileservers/github/bin");
     assert_eq!(export.descriptor_path, "fileservers/github/server.json");
@@ -539,9 +545,16 @@ socket_name = "mem.sock"
         .unwrap();
     assert!(installed.success, "{}", installed.message);
     let record = service.resolve("mem-fs").unwrap();
-    assert_eq!(record.export_kind, PackageExportKind::Fileserver);
+    assert!(record.facets.has_ap_services());
     assert_eq!(
-        record.fileserver_export.as_ref().unwrap().transport,
+        record
+            .facets
+            .ap_services()
+            .next()
+            .unwrap()
+            .as_fileserver_export()
+            .unwrap()
+            .transport,
         FileserverTransportSpec::UnixSocket {
             socket_name: "mem.sock".to_string()
         }
@@ -560,10 +573,10 @@ fn bundled_self_iteration_packages_validate_and_install_cleanly() {
     let packages_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("packages");
     let service = PackageService::ephemeral().unwrap();
 
-    for (pkg_id, expected_kind) in [
-        ("github-fileserver", PackageExportKind::Fileserver),
-        ("alan-self-iterate", PackageExportKind::Skill),
-        ("alan-release-prep", PackageExportKind::Skill),
+    for (pkg_id, expects_fileserver) in [
+        ("github-fileserver", true),
+        ("alan-self-iterate", false),
+        ("alan-release-prep", false),
     ] {
         let pkg_dir = packages_root.join(pkg_id);
         assert!(pkg_dir.is_dir(), "missing {}", pkg_dir.display());
@@ -577,9 +590,15 @@ fn bundled_self_iteration_packages_validate_and_install_cleanly() {
             .unwrap();
         assert!(res.success, "{pkg_id}: {}", res.message);
         let record = res.package.unwrap();
-        assert_eq!(record.export_kind, expected_kind);
-        if expected_kind == PackageExportKind::Fileserver {
-            let export = record.fileserver_export.as_ref().unwrap();
+        assert_eq!(record.facets.has_ap_services(), expects_fileserver);
+        if expects_fileserver {
+            let export = record
+                .facets
+                .ap_services()
+                .next()
+                .unwrap()
+                .as_fileserver_export()
+                .unwrap();
             assert_eq!(export.service_id, "github");
             assert_eq!(export.entrypoint, "fileservers/github/bin");
             assert!(export.allow_network);
@@ -599,16 +618,17 @@ fn bundled_self_iteration_packages_validate_and_install_cleanly() {
                 );
             }
         } else {
-            assert_eq!(record.exports.len(), 1);
-            assert_eq!(record.exports[0].skill_id, pkg_id);
+            assert_eq!(record.facets.manuals.len(), 1);
+            assert_eq!(record.facets.manuals[0].skill_id, pkg_id);
         }
     }
 
-    // `github-fileserver` bundles read-only Companion Skills beneath `skills/` while
+    // `github-fileserver` bundles read-only manuals beneath `skills/` while
     // ignoring `README.md`.
     let gh_record = service.resolve("github-fileserver").unwrap();
     let companion_ids: Vec<&str> = gh_record
-        .exports
+        .facets
+        .manuals
         .iter()
         .map(|export| export.skill_id.as_str())
         .collect();
@@ -657,9 +677,9 @@ parameters = { type = "object" }
         .unwrap();
     assert!(res.success, "{}", res.message);
     let rec = res.package.unwrap();
-    assert_eq!(rec.export_kind, PackageExportKind::Tool);
-    assert_eq!(rec.exports.len(), 1);
-    assert_eq!(rec.exports[0].skill_id, "probe-guide");
+    assert!(rec.facets.has_commands());
+    assert_eq!(rec.facets.manuals.len(), 1);
+    assert_eq!(rec.facets.manuals[0].skill_id, "probe-guide");
 
     // 2. Malformed Companion Skill fails installation atomically.
     let bad_tool = fs_snapshot_with_manifest(
@@ -688,17 +708,17 @@ parameters = { type = "object" }
     assert!(!bad_res.success);
     assert!(service.resolve("bad-tool").is_err());
 
-    // 3. Binding Root persistence (`SkillsOnly` -> `Active` -> reopen -> `uninstall` cleanup).
+    // 3. Binding Root persistence (`Manuals` -> `Active` -> reopen -> `uninstall` cleanup).
     let bound = service
-        .bind_for_root("probe-with-skills", RootBindingMode::SkillsOnly, None)
+        .bind_for_root("probe-with-skills", RootBindingMode::Manuals, None)
         .unwrap();
-    assert_eq!(bound.mode, RootBindingMode::SkillsOnly);
+    assert_eq!(bound.mode, RootBindingMode::Manuals);
     drop(service);
 
     let loaded_from_store = PackageService::load_root_bindings_from_store(&store_root).unwrap();
     assert_eq!(loaded_from_store.len(), 1);
     assert_eq!(loaded_from_store[0].package_id, "probe-with-skills");
-    assert_eq!(loaded_from_store[0].mode, RootBindingMode::SkillsOnly);
+    assert_eq!(loaded_from_store[0].mode, RootBindingMode::Manuals);
 
     let reopened = PackageService::open(store_root).unwrap();
     assert_eq!(
@@ -707,7 +727,7 @@ parameters = { type = "object" }
             .unwrap()
             .unwrap()
             .mode,
-        RootBindingMode::SkillsOnly
+        RootBindingMode::Manuals
     );
 
     // Colliding Companion Skill ID with an already bound Root package fails closed.
@@ -740,7 +760,7 @@ type = "stdio"
         })
         .unwrap();
     let collision_err = reopened
-        .bind_for_root("colliding-pack", RootBindingMode::SkillsOnly, None)
+        .bind_for_root("colliding-pack", RootBindingMode::Manuals, None)
         .unwrap_err();
     assert!(
         collision_err.to_string().contains("collides"),
@@ -773,7 +793,7 @@ type = "stdio"
         .bind_for_root(
             "local-only-fs",
             RootBindingMode::Active,
-            Some(RootFileserverActivation {
+            Some(RootActivationOptions {
                 access: FileserverMountAccess::ReadWrite,
                 allow_network: true,
                 ..Default::default()

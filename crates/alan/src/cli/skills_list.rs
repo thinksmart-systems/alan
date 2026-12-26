@@ -87,7 +87,8 @@ pub(crate) fn collect_listed_packages(
         let catalog = service.catalog()?;
         for (id, record) in catalog.packages {
             let skills = record
-                .exports
+                .facets
+                .manuals
                 .iter()
                 .map(|export| export.skill_id.clone())
                 .collect::<Vec<_>>();

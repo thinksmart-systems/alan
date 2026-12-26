@@ -671,6 +671,8 @@ for line in sys.stdin:
         entrypoint: "bin/server.py".into(),
         allow_network: true,
         network_domains: Vec::new(),
+        required_secrets: Vec::new(),
+        required_adc: None,
         timeout_secs: 5,
         max_message_bytes: 65536,
         descriptor_path: "fileservers/github/server.json".into(),
@@ -693,4 +695,141 @@ for line in sys.stdin:
     )
     .await;
     assert_eq!(timed_out, None);
+}
+
+#[tokio::test]
+async fn stdio_ap_fileserver_enforces_network_domains_via_loopback_proxy() {
+    use crate::{PackageCommand, PackageSnapshot, PackageSnapshotEntry};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let echo_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys, urllib.error, urllib.request
+def probe(url):
+    try:
+        with urllib.request.urlopen(url, timeout=5) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception:
+        return 0
+PAYLOAD = json.dumps({{
+    "allowed": probe("http://127.0.0.1:{port}/ok"),
+    "blocked": probe("http://blocked.example.com/"),
+    "proxy": os.environ.get("HTTP_PROXY", ""),
+}}).encode()
+def qid(kind, path):
+    return {{"kind": kind, "version": 1, "path": path}}
+fids = {{0: "root"}}
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    frame = json.loads(line)
+    req = frame["request"]
+    op = req.get("op")
+    if op == "stat":
+        is_probe = fids.get(req["fid"]) == "probe"
+        resp = {{"status":"ok","tag":frame["tag"],"response":{{"op":"stat","stat":{{"name":"probe" if is_probe else "","qid":qid("file" if is_probe else "dir", 2 if is_probe else 1),"length":len(PAYLOAD) if is_probe else 0,"executable":False,"writable":False}}}}}}
+    elif op == "walk":
+        names = req.get("names", [])
+        base = fids.get(req["fid"], "root")
+        if names == ["probe"] and base == "root":
+            fids[req["newfid"]] = "probe"
+            resp = {{"status":"ok","tag":frame["tag"],"response":{{"op":"walk","qid":qid("file", 2)}}}}
+        elif not names:
+            fids[req["newfid"]] = base
+            is_probe = base == "probe"
+            resp = {{"status":"ok","tag":frame["tag"],"response":{{"op":"walk","qid":qid("file" if is_probe else "dir", 2 if is_probe else 1)}}}}
+        else:
+            resp = {{"status":"error","tag":frame["tag"],"code":"not_found"}}
+    elif op == "open":
+        is_probe = fids.get(req["fid"]) == "probe"
+        resp = {{"status":"ok","tag":frame["tag"],"response":{{"op":"open","qid":qid("file" if is_probe else "dir", 2 if is_probe else 1)}}}}
+    elif op == "read":
+        off, cnt = req["offset"], req["count"]
+        chunk = PAYLOAD[off:off+cnt] if fids.get(req["fid"]) == "probe" else b""
+        resp = {{"status":"ok","tag":frame["tag"],"response":{{"op":"read","data":list(chunk)}}}}
+    elif op == "clunk":
+        fids.pop(req["fid"], None)
+        resp = {{"status":"ok","tag":frame["tag"],"response":{{"op":"clunk"}}}}
+    else:
+        resp = {{"status":"error","tag":frame["tag"],"code":"unsupported"}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#
+    );
+
+    let pkg_service = PackageService::ephemeral().unwrap();
+    let installed = pkg_service
+        .execute(PackageCommand::Install {
+            request_id: "inst-ap-dom".into(),
+            package_id: "ap-dom".into(),
+            snapshot: PackageSnapshot {
+                source_name: "ap-dom".into(),
+                entries: vec![
+                    PackageSnapshotEntry {
+                        path: "alan-package.toml".into(),
+                        bytes: br#"schema_version = 2
+
+[[services]]
+id = "apdom"
+protocol = "ap"
+allow_network = true
+network_domains = ["127.0.0.1"]
+
+[services.transport]
+type = "stdio"
+command = "bin/server.py"
+"#
+                        .to_vec(),
+                        executable: false,
+                    },
+                    PackageSnapshotEntry {
+                        path: "bin/server.py".into(),
+                        bytes: script.into_bytes(),
+                        executable: true,
+                    },
+                ],
+            },
+        })
+        .unwrap();
+    assert!(installed.success, "{}", installed.message);
+
+    let srvfs = Arc::new(SrvFs::new());
+    let mgr = FileserverManager::new(pkg_service, srvfs.clone());
+    mgr.start(FileserverLaunchGrant::new("ap-dom").with_allow_network(true))
+        .await
+        .unwrap();
+    let (transport, _) = srvfs.lookup("apdom").await.unwrap();
+    let shell = alan_shell::Shell::new(transport);
+    let body: serde_json::Value =
+        serde_json::from_slice(&shell.cat("/probe").await.unwrap()).unwrap();
+    assert_eq!(body["allowed"], serde_json::json!(200), "{body}");
+    assert_eq!(body["blocked"], serde_json::json!(403), "{body}");
+    assert!(
+        body["proxy"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("http://127.0.0.1:"),
+        "{body}"
+    );
+    mgr.stop("apdom").await.unwrap();
+    echo_task.abort();
 }

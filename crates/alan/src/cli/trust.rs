@@ -5,8 +5,7 @@ use alan_agent_engine::TrustPosture;
 use alan_agent_engine::runtime::EvaluationSurface;
 use alan_os_host::HostBootConfig;
 use alan_service_manager::{
-    FileserverMountAccess, RootBindingMode, RootFileserverActivation, RootPackageBinding,
-    validate_package_id,
+    FileserverMountAccess, RootBindingMode, RootPackageBinding, validate_package_id,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
@@ -32,10 +31,10 @@ pub struct BareTrustArgs {
     /// Explicitly activate saved System Store Host Mount grants by id.
     #[arg(long = "grant", value_name = "GRANT_ID", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub grants: Vec<String>,
-    /// Explicitly activate an installed Quartermaster package (`skill`, `tool`, `mcp`, `provider`) for this invocation.
+    /// Explicitly activate an installed Quartermaster package for this invocation.
     #[arg(long = "package", value_name = "PACKAGE_ID", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub packages: Vec<String>,
-    /// Explicitly activate an installed `fileserver` package for this invocation (`<id>[:ro|rw][:net]`).
+    /// Explicitly activate an installed service-providing package for this invocation (`<id>[:ro|rw][:net]`).
     #[arg(long = "fileserver", value_name = "PACKAGE_ID[:ro|rw][:net]", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub fileservers: Vec<String>,
 }
@@ -93,11 +92,12 @@ pub fn parse_fileserver_cli_spec(raw: &str) -> Result<RootPackageBinding> {
     Ok(RootPackageBinding {
         package_id: package_id.to_string(),
         mode: RootBindingMode::Active,
-        fileserver: Some(RootFileserverActivation {
-            access: access.unwrap_or(FileserverMountAccess::ReadOnly),
-            allow_network,
-            ..Default::default()
-        }),
+        access: access.unwrap_or(FileserverMountAccess::ReadOnly),
+        allow_network,
+        host_grant_ids: Vec::new(),
+        allowed_mounts: Vec::new(),
+        grant_dirs: Vec::new(),
+        allow_local_unix_sockets: false,
         updated_at: chrono::Utc::now(),
     })
 }
@@ -191,7 +191,12 @@ pub fn resolve_bare_trust_options(
         explicit_packages.push(RootPackageBinding {
             package_id: id.to_string(),
             mode: RootBindingMode::Active,
-            fileserver: None,
+            access: FileserverMountAccess::ReadOnly,
+            allow_network: false,
+            host_grant_ids: Vec::new(),
+            allowed_mounts: Vec::new(),
+            grant_dirs: Vec::new(),
+            allow_local_unix_sockets: false,
             updated_at: now,
         });
     }
@@ -265,18 +270,12 @@ mod tests {
         let default_fs = parse_fileserver_cli_spec("github-fileserver").unwrap();
         assert_eq!(default_fs.package_id, "github-fileserver");
         assert_eq!(default_fs.mode, RootBindingMode::Active);
-        assert_eq!(
-            default_fs.fileserver.as_ref().unwrap().access,
-            FileserverMountAccess::ReadOnly
-        );
-        assert!(!default_fs.fileserver.as_ref().unwrap().allow_network);
+        assert_eq!(default_fs.access, FileserverMountAccess::ReadOnly);
+        assert!(!default_fs.allow_network);
 
         let rw_net = parse_fileserver_cli_spec("github-fileserver:rw:net").unwrap();
-        assert_eq!(
-            rw_net.fileserver.as_ref().unwrap().access,
-            FileserverMountAccess::ReadWrite
-        );
-        assert!(rw_net.fileserver.as_ref().unwrap().allow_network);
+        assert_eq!(rw_net.access, FileserverMountAccess::ReadWrite);
+        assert!(rw_net.allow_network);
         assert_eq!(
             format_fileserver_cli_spec("github-fileserver", FileserverMountAccess::ReadWrite, true),
             "github-fileserver:rw:net"

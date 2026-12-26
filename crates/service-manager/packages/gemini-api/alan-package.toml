@@ -1,9 +1,11 @@
-schema_version = 1
-kind = "tool"
+schema_version = 2
 version = "0.1.0"
 description = "Thin governed Quartermaster tool wrapper for gemini-api-cli with Host Store GEMINI_API_KEY injection and domain-allowlisted egress."
 
-[tool]
+[manuals]
+paths = ["skills/gemini-api"]
+
+[[commands]]
 name = "gemini_api"
 description = "Run non-interactive gemini-api-cli subcommands (generate, image, tts, music, video, analyze, transcribe, agent, files, models, whoami) with argv forwarding."
 entrypoint = "bin/gemini-api"
@@ -13,6 +15,6 @@ allow_network = true
 network_domains = ["generativelanguage.googleapis.com"]
 arguments = "argv"
 
-[[tool.required_secrets]]
+[[commands.required_secrets]]
 env = "GEMINI_API_KEY"
 credential_id = "gemini-api-key"

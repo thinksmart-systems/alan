@@ -1,5 +1,30 @@
 //! Hold the submitted text on its original tile until the first transcript arrives.
 use super::{Desktop, Id, Store, Target, surface};
+use crate::{
+    canvas,
+    components::{body, column, small},
+    state::Link,
+};
+use nsh_core::prelude::*;
+
+pub(super) fn connecting(store: Store, id: Id) -> bool {
+    surface::owns_canvas(store, id)
+        && (store
+            .focused()
+            .is_some_and(|i| i.link == Link::Live && !i.snap_current())
+            || store.desktop.launch_preview(store, id).is_some())
+}
+
+pub(super) fn render(store: Store, id: Id) -> View {
+    canvas::reading(
+        column()
+            .p(px(20.))
+            .child(body(move || {
+                store.desktop.launch_preview(store, id).unwrap_or_default()
+            }))
+            .child(small("Connecting to Alan…")),
+    )
+}
 
 impl Desktop {
     pub(super) fn launch_preview(&self, store: Store, id: Id) -> Option<String> {
@@ -7,7 +32,7 @@ impl Desktop {
             return None;
         }
         store.with_focused(|i| {
-            if matches!(i.link, crate::state::Link::Lost(_))
+            if matches!(i.link, Link::Lost(_))
                 || (i.snap_current()
                     && (i.snap.child_issue.is_some() || !i.snap.messages.is_empty()))
             {
@@ -43,7 +68,6 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nsh_core::prelude::*;
 
     #[test]
     fn scoped_launch_keeps_one_tile_until_tape_takes_over() {

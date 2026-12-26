@@ -166,11 +166,8 @@ fn preinstalled_github_fileserver_snapshot_matches_source_and_seeds_catalog_only
 
     let record = service.resolve(GITHUB_FILESERVER_PACKAGE_ID).unwrap();
     assert_eq!(record.kind, PackageKind::Preinstalled);
-    assert_eq!(record.export_kind, PackageExportKind::Fileserver);
-    assert_eq!(
-        record.fileserver_export.as_ref().unwrap().service_id,
-        "github"
-    );
+    assert!(record.facets.has_ap_services());
+    assert_eq!(record.facets.ap_services().next().unwrap().id, "github");
     assert!(
         service
             .root_binding(GITHUB_FILESERVER_PACKAGE_ID)
@@ -188,14 +185,14 @@ fn preinstalled_github_fileserver_snapshot_matches_source_and_seeds_catalog_only
     let catalog = listed.catalog.unwrap();
     let entry = catalog.packages.get(GITHUB_FILESERVER_PACKAGE_ID).unwrap();
     assert_eq!(entry.kind, PackageKind::Preinstalled);
-    assert_eq!(entry.export_kind, PackageExportKind::Fileserver);
+    assert!(entry.facets.has_ap_services());
 
     // Enabling after preinstalled seeding works without a local source checkout.
     let binding = service
         .bind_for_root(
             GITHUB_FILESERVER_PACKAGE_ID,
             RootBindingMode::Active,
-            Some(crate::RootFileserverActivation {
+            Some(crate::RootActivationOptions {
                 access: FileserverMountAccess::ReadWrite,
                 allow_network: true,
                 ..Default::default()
@@ -203,7 +200,7 @@ fn preinstalled_github_fileserver_snapshot_matches_source_and_seeds_catalog_only
         )
         .unwrap();
     assert_eq!(binding.mode, RootBindingMode::Active);
-    assert!(binding.fileserver.as_ref().unwrap().allow_network);
+    assert!(binding.allow_network);
 }
 
 #[test]
@@ -330,6 +327,7 @@ fn prepare_fileserver_launch_grant_wires_explicit_grant_dirs_and_local_sockets_f
         access: FileserverMountAccess::ReadWrite,
         allow_network: false,
         host_grant_ids: Vec::new(),
+        allowed_mounts: Vec::new(),
         grant_dirs: vec![
             FileserverGrantDir {
                 path: slowpage_dir.clone(),
@@ -624,6 +622,7 @@ type = "stdio"
                 access: FileserverMountAccess::ReadOnly,
                 allow_network: false,
                 host_grant_ids: Vec::new(),
+                allowed_mounts: Vec::new(),
                 grant_dirs: vec![
                     FileserverGrantDir {
                         path: ro_dir.clone(),

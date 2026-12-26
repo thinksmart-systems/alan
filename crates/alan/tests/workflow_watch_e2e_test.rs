@@ -145,7 +145,13 @@ async fn workflow_watch_once_dry_run_composes_githubfs_routefs_and_stops_cleanly
             action: QAction::Install {
                 name: None,
                 catalog_only: false,
-                path: repo_packages.join("github-fileserver"),
+                allow_network: false,
+                expected_tree_sha256: None,
+                json: false,
+                source: repo_packages
+                    .join("github-fileserver")
+                    .to_string_lossy()
+                    .into_owned(),
             },
         },
     )

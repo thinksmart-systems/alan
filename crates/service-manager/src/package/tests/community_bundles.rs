@@ -98,10 +98,11 @@ Use Read, Edit, Bash, and WebSearch to verify every claim against `playbooks/arc
     );
 
     let record = service.resolve("pstack").unwrap();
-    assert_eq!(record.export_kind, PackageExportKind::Skill);
+    assert!(record.facets.has_manuals() && !record.facets.has_runtime_capabilities());
     assert_eq!(
         record
-            .exports
+            .facets
+            .manuals
             .iter()
             .map(|export| export.skill_id.as_str())
             .collect::<Vec<_>>(),
@@ -110,10 +111,10 @@ Use Read, Edit, Bash, and WebSearch to verify every claim against `playbooks/arc
 
     // Unknown frontmatter keys grant zero runtime authority; `WebSearch` remains gated while
     // `Read`/`Edit`/`Bash`/`Subagent` do not create false-positive unavailable dependencies.
-    assert!(record.exports[0].dependencies.is_empty());
-    assert!(record.exports[1].dependencies.is_empty());
+    assert!(record.facets.manuals[0].dependencies.is_empty());
+    assert!(record.facets.manuals[1].dependencies.is_empty());
     assert_eq!(
-        record.exports[2]
+        record.facets.manuals[2]
             .dependencies
             .iter()
             .map(SkillTypedDependency::identity_key)
@@ -261,15 +262,16 @@ async fn skills_only_projection_grants_zero_authority_and_composes_pstack_with_a
         .unwrap();
         assert_eq!(res.exit_code, 0, "{}", String::from_utf8_lossy(&res.output));
         service
-            .bind_for_root(pkg_id, crate::RootBindingMode::SkillsOnly, None)
+            .bind_for_root(pkg_id, crate::RootBindingMode::Manuals, None)
             .unwrap();
     }
 
     let arena_rec = service.resolve("alan-arena").unwrap();
-    assert_eq!(arena_rec.export_kind, PackageExportKind::Skill);
+    assert!(arena_rec.facets.has_manuals() && !arena_rec.facets.has_runtime_capabilities());
     assert_eq!(
         arena_rec
-            .exports
+            .facets
+            .manuals
             .iter()
             .map(|e| e.skill_id.as_str())
             .collect::<Vec<_>>(),
@@ -278,18 +280,17 @@ async fn skills_only_projection_grants_zero_authority_and_composes_pstack_with_a
 
     assert_eq!(
         service.root_binding("pstack").unwrap().unwrap().mode,
-        crate::RootBindingMode::SkillsOnly
+        crate::RootBindingMode::Manuals
     );
     assert_eq!(
         service.root_binding("alan-arena").unwrap().unwrap().mode,
-        crate::RootBindingMode::SkillsOnly
+        crate::RootBindingMode::Manuals
     );
 
     let pstack_rec = service.resolve("pstack").unwrap();
-    assert!(pstack_rec.tool_exports.is_empty());
-    assert!(pstack_rec.mcp_exports.is_empty());
-    assert!(pstack_rec.provider_export.is_none());
-    assert!(pstack_rec.fileserver_export.is_none());
+    assert!(pstack_rec.facets.commands.is_empty());
+    assert!(pstack_rec.facets.services.is_empty());
+    assert!(pstack_rec.facets.llm_drivers.is_empty());
 
     let mut namespace = Namespace::new();
     for pkg_id in ["pstack", "alan-arena"] {
@@ -370,7 +371,8 @@ async fn ambient_host_skill_directories_and_remote_urls_are_rejected() {
     let record = service.resolve("mounted-bundle").unwrap();
     assert_eq!(
         record
-            .exports
+            .facets
+            .manuals
             .iter()
             .map(|e| e.skill_id.as_str())
             .collect::<Vec<_>>(),

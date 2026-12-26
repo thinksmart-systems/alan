@@ -13,7 +13,9 @@ use alan_os_host::{
     OpenSessionRequest, ReifiedMountHandle, RootAgentClient, SavedProjectGrantStore,
     SessionMountSpec,
 };
-use alan_service_manager::{RootBindingMode, RootPackageBinding, validate_package_id};
+use alan_service_manager::{
+    FileserverMountAccess, RootBindingMode, RootPackageBinding, validate_package_id,
+};
 use alan_shell::Shell;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -191,7 +193,12 @@ async fn tool_start(registry: &McpRegistry, args: Value) -> Result<Value> {
         explicit_packages.push(RootPackageBinding {
             package_id: id.to_string(),
             mode: RootBindingMode::Active,
-            fileserver: None,
+            access: FileserverMountAccess::ReadOnly,
+            allow_network: false,
+            host_grant_ids: Vec::new(),
+            allowed_mounts: Vec::new(),
+            grant_dirs: Vec::new(),
+            allow_local_unix_sockets: false,
             updated_at: now,
         });
     }

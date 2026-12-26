@@ -15,8 +15,8 @@ use alan_service_manager::browserfs::{
     BrowserBackendKind, BrowserStatusSnapshot, BrowserTabEvent, BrowserTabMeta, TakeoverReason,
 };
 use alan_service_manager::{
-    FileserverLaunchGrant, FileserverManager, PackageExportKind, PackageService,
-    ProcessLaunchContext, ServiceManager, ServiceManagerConfig,
+    FileserverLaunchGrant, FileserverManager, PackageService, ProcessLaunchContext, ServiceManager,
+    ServiceManagerConfig,
 };
 use alan_shell::Shell;
 use base64::Engine;
@@ -271,7 +271,13 @@ async fn q_install_browser_fileserver_confined_start_isolated_takeover_and_scope
             action: QAction::Install {
                 name: None,
                 catalog_only: false,
-                path: repo_packages.join("browser-fileserver"),
+                allow_network: false,
+                expected_tree_sha256: None,
+                json: false,
+                source: repo_packages
+                    .join("browser-fileserver")
+                    .to_string_lossy()
+                    .into_owned(),
             },
         },
     )
@@ -290,10 +296,8 @@ async fn q_install_browser_fileserver_confined_start_isolated_takeover_and_scope
     )
     .await
     .unwrap();
-    assert!(
-        inspect_out.contains("export_kind: fileserver"),
-        "{inspect_out}"
-    );
+    assert!(inspect_out.contains("facets: "), "{inspect_out}");
+    assert!(inspect_out.contains("fileserver"), "{inspect_out}");
     assert!(inspect_out.contains("service_id: browser"), "{inspect_out}");
     assert!(
         inspect_out.contains("srv_handle: /srv/browser"),
@@ -305,7 +309,7 @@ async fn q_install_browser_fileserver_confined_start_isolated_takeover_and_scope
     );
 
     let record = packages.resolve("browser-fileserver").unwrap();
-    assert_eq!(record.export_kind, PackageExportKind::Fileserver);
+    assert!(record.facets.has_ap_services());
 
     // 2. Zero ambient authority at install time: booting ServiceManager does NOT start /srv/browser.
     let mut sm_cfg = ServiceManagerConfig::ephemeral(
@@ -665,7 +669,13 @@ async fn host_command_plane_and_cli_confirm_browser_yield_and_release_takeover_e
             action: QAction::Install {
                 name: None,
                 catalog_only: false,
-                path: repo_packages.join("browser-fileserver"),
+                allow_network: false,
+                expected_tree_sha256: None,
+                json: false,
+                source: repo_packages
+                    .join("browser-fileserver")
+                    .to_string_lossy()
+                    .into_owned(),
             },
         },
     )

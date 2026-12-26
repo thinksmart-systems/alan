@@ -12,7 +12,9 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufR
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::{Mutex, oneshot};
 
-use crate::runtime::tool_packages::configure_sanitized_subprocess;
+use crate::runtime::tool_packages::{
+    NetworkDomainProxy, apply_loopback_proxy_env, configure_sanitized_subprocess,
+};
 use crate::tools::Sandbox;
 
 use super::protocol::{JsonRpcNotification, JsonRpcRequest, JsonRpcResponse};
@@ -84,6 +86,7 @@ pub(crate) struct StdioMcpTransport {
     guard: Arc<ProcessGuard>,
     reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     stderr_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    network_proxy: Mutex<Option<NetworkDomainProxy>>,
 }
 
 impl StdioMcpTransport {
@@ -98,19 +101,34 @@ impl StdioMcpTransport {
                 config.scratch_dir.display()
             )
         })?;
-        let mut command = sandbox
-            .build_confined_program_command(
+        let network_proxy = if config.allow_network && !config.network_domains.is_empty() {
+            Some(NetworkDomainProxy::start(config.network_domains.clone()).await?)
+        } else {
+            None
+        };
+        let mut command = match network_proxy.as_ref() {
+            Some(proxy) => sandbox.build_confined_program_command_with_proxy(
+                &config.executable,
+                &config.args,
+                &config.cwd,
+                proxy.port(),
+            ),
+            None => sandbox.build_confined_program_command(
                 &config.executable,
                 &config.args,
                 &config.cwd,
                 config.allow_network,
-            )
-            .with_context(|| format!("failed to confine MCP stdio server `{server_id}`"))?;
+            ),
+        }
+        .with_context(|| format!("failed to confine MCP stdio server `{server_id}`"))?;
         configure_sanitized_subprocess(&mut command, &config.scratch_dir, server_id);
         command.stdin(std::process::Stdio::piped());
         command.env("ALAN_MCP_SERVER", server_id);
         for (key, value) in &config.env {
             command.env(key, value);
+        }
+        if let Some(proxy) = network_proxy.as_ref() {
+            apply_loopback_proxy_env(&mut command, proxy.port());
         }
 
         let mut child = command.spawn().with_context(|| {
@@ -160,6 +178,7 @@ impl StdioMcpTransport {
             }),
             reader_task: Mutex::new(Some(reader_task)),
             stderr_task: Mutex::new(Some(stderr_task)),
+            network_proxy: Mutex::new(network_proxy),
         })
     }
 
@@ -253,6 +272,7 @@ impl McpTransport for StdioMcpTransport {
         if let Some(handle) = self.stderr_task.lock().await.take() {
             handle.abort();
         }
+        let _ = self.network_proxy.lock().await.take();
         let mut pending = self.pending.lock().await;
         for (_, waiter) in pending.drain() {
             let _ = waiter.send(Err(anyhow!(

@@ -1,10 +1,13 @@
-schema_version = 1
-kind = "fileserver"
+schema_version = 2
 version = "0.1.0"
 description = "Reference GitHub aP file-server package exposing issues, pulls, control verbs, and NDJSON events."
 
-[fileserver]
+[manuals]
+paths = ["skills/github-setup", "skills/release-prep", "skills/self-iterate"]
+
+[[services]]
 id = "github"
+protocol = "ap"
 description = "Mounts GitHub repos at /mnt/github: read repos/<owner>/<repo>/{issues,pulls} on demand with read_only + network; write ctl or issues/new with read_write."
 entrypoint = "bin/githubfs"
 allow_network = true
@@ -12,7 +15,7 @@ network_domains = ["api.github.com", "github.com"]
 timeout_secs = 30
 max_message_bytes = 1048576
 
-[fileserver.transport]
+[services.transport]
 type = "stdio"
 command = "bin/githubfs"
 args = []

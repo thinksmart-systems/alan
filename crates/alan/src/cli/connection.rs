@@ -3,6 +3,8 @@ use alan_auth::opencode::{OpenCodeAuthConfig, OpenCodeAuthManager};
 use alan_auth::{BrowserLoginOptions, ChatgptAuthConfig, ChatgptAuthManager};
 
 mod test_connectivity;
+#[cfg(test)]
+mod tests;
 use super::login_providers::{login_managed_opencode, managed_opencode_preset};
 use alan_os_host::{HostStorePaths, SecretStore, SystemStorePaths, apply_profile_to_config};
 use alan_service_manager::{
@@ -451,6 +453,30 @@ pub async fn run_connection_show(profile_id: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
+fn resolve_connection_add_params(
+    provider_raw: &str,
+    profile_id: Option<String>,
+    setting_pairs: &[String],
+    packages: Option<&PackageService>,
+) -> Result<(LlmProvider, String, BTreeMap<String, String>, String)> {
+    let (provider, installed_pkg) =
+        provider_packages::resolve_provider_selection(provider_raw, packages)?;
+    let profile_id = suggested_profile_id(provider, profile_id)?;
+    let parsed_overrides = parse_setting_pairs(setting_pairs)?;
+    let settings = provider_packages::normalize_settings_with_provider_package(
+        provider,
+        installed_pkg.as_ref().map(|(_, export)| export),
+        &parsed_overrides,
+    )?;
+    let source = installed_pkg
+        .as_ref()
+        .map(|(pkg_id, export)| {
+            provider_packages::provider_package_driver_source(pkg_id, &export.provider_id)
+        })
+        .unwrap_or_else(|| "managed".to_string());
+    Ok((provider, profile_id, settings, source))
+}
+
 pub async fn run_connection_add(
     provider_raw: &str,
     profile_id: Option<String>,
@@ -463,19 +489,12 @@ pub async fn run_connection_add(
         .ok()
         .and_then(|system| system.packages().ok())
         .and_then(|root| PackageService::open(root).ok());
-    let (provider, installed_pkg) =
-        provider_packages::resolve_provider_selection(provider_raw, packages.as_deref())?;
-    let profile_id = suggested_profile_id(provider, profile_id)?;
-    let parsed_overrides = parse_setting_pairs(setting_pairs)?;
-    let settings = provider_packages::normalize_settings_with_provider_package(
-        provider,
-        installed_pkg.as_ref().map(|(_, export)| export),
-        &parsed_overrides,
+    let (provider, profile_id, settings, source) = resolve_connection_add_params(
+        provider_raw,
+        profile_id,
+        setting_pairs,
+        packages.as_deref(),
     )?;
-    let source = installed_pkg
-        .as_ref()
-        .map(|(pkg_id, _)| provider_packages::provider_package_source(pkg_id))
-        .unwrap_or_else(|| "managed".to_string());
     add_connection_profile(
         provider,
         profile_id,
@@ -887,107 +906,4 @@ pub async fn run_connection_remove(profile_id: &str) -> Result<()> {
         }
     );
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn provider_and_default_profile_ids_are_normalized() {
-        assert_eq!(
-            parse_provider_id("openai").unwrap(),
-            LlmProvider::OpenAiResponses
-        );
-        assert_eq!(
-            suggested_profile_id(LlmProvider::OpenAiResponses, None).unwrap(),
-            "openai-main"
-        );
-        assert_eq!(
-            parse_provider_id("openrouter").unwrap(),
-            LlmProvider::OpenRouter
-        );
-        assert_eq!(
-            suggested_profile_id(LlmProvider::OpenRouter, None).unwrap(),
-            "openrouter-main"
-        );
-    }
-
-    #[test]
-    fn first_party_catalog_has_only_official_providers_and_demotes_anthropic() {
-        let builtins: Vec<LlmProvider> = first_party_provider_catalog()
-            .iter()
-            .map(|d| d.provider_id)
-            .collect();
-        assert_eq!(
-            builtins,
-            vec![
-                LlmProvider::OpenAiResponses,
-                LlmProvider::Chatgpt,
-                LlmProvider::GoogleGeminiGenerateContent,
-                LlmProvider::OpenRouter,
-            ]
-        );
-        assert!(!ConnectionsFile::profile_descriptor(LlmProvider::AnthropicMessages).first_party);
-    }
-
-    #[test]
-    fn connection_metadata_uses_the_service_file_surface() {
-        let source = include_str!("connection.rs");
-        assert!(source.contains("/mnt/connections/metadata"));
-        assert!(source.contains("/mnt/connections/ctl"));
-        assert!(source.contains("request_native"));
-        assert!(source.contains("/mnt/connections/native-responses"));
-        assert!(source.contains("host-credential-store:"));
-        assert!(source.contains("host-managed-auth:"));
-        assert!(!source.contains(&["ConnectionsFile::load", "_from_path"].concat()));
-        assert!(!source.contains(&["connections.save", "_to_path"].concat()));
-    }
-
-    #[tokio::test]
-    async fn extension_provider_requires_installed_package_before_selection() {
-        let packages = PackageService::ephemeral().unwrap();
-        // Built-in wire protocols need no Quartermaster package.
-        let (builtin, pkg) =
-            provider_packages::resolve_provider_selection("anthropic_messages", Some(&packages))
-                .unwrap();
-        assert_eq!(builtin, LlmProvider::AnthropicMessages);
-        assert!(pkg.is_none());
-        assert!(
-            provider_packages::resolve_provider_selection(
-                "pkg:anthropic-provider",
-                Some(&packages)
-            )
-            .is_err()
-        );
-
-        let pkg_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../service-manager/packages/anthropic-provider");
-        let installed = alan_service_manager::run_q_command_with_package_service(
-            &packages,
-            Some(&pkg_dir),
-            &[
-                "install".to_string(),
-                "--name".to_string(),
-                "anthropic-provider".to_string(),
-                alan_service_manager::CLI_IMPORT_MOUNT_PATH.to_string(),
-            ],
-        )
-        .await
-        .unwrap();
-        assert_eq!(installed.exit_code, 0);
-
-        let (provider, pkg) = provider_packages::resolve_provider_selection(
-            "pkg:anthropic-provider",
-            Some(&packages),
-        )
-        .unwrap();
-        assert_eq!(provider, LlmProvider::AnthropicMessages);
-        assert_eq!(pkg.unwrap().0, "anthropic-provider");
-
-        let (by_proto, _) =
-            provider_packages::resolve_provider_selection("anthropic_messages", Some(&packages))
-                .unwrap();
-        assert_eq!(by_proto, LlmProvider::AnthropicMessages);
-    }
 }

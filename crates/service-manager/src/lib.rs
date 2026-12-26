@@ -32,6 +32,7 @@ mod process_spawn;
 mod quartermaster;
 pub mod remote_access;
 mod runtime;
+mod service_credentials;
 mod supervised_handle;
 mod temporary_store;
 
@@ -43,9 +44,10 @@ pub use boot_unit::{
 };
 pub use catalog::{
     CatalogBootUnitEntry, CatalogFileserverEntry, CatalogFileserversDocument,
-    CatalogInstalledPackageEntry, CatalogReposDocument, CatalogRepositoryEntry, CatalogService,
-    CatalogServicesDocument, CatalogSummary, CatalogWorkstationStatus, CatalogWorkstreamEntry,
-    CatalogWorkstreamsDocument, MOUNT_PATH as CATALOG_MOUNT_PATH, ResolvedWorkstationTarget,
+    CatalogInstalledPackageEntry, CatalogPackageCapabilityEntry, CatalogPackagesDocument,
+    CatalogReposDocument, CatalogRepositoryEntry, CatalogService, CatalogServicesDocument,
+    CatalogSummary, CatalogWorkstationStatus, CatalogWorkstreamEntry, CatalogWorkstreamsDocument,
+    MOUNT_PATH as CATALOG_MOUNT_PATH, ResolvedWorkstationTarget,
 };
 pub use companion_term::{
     ActiveCompanionMountHandle, COMPANION_TERM_MOUNT_PATH, CompanionActivityRefresher,
@@ -87,14 +89,25 @@ pub use host_mount::{
 };
 pub use local_entry::LocalEntryService;
 pub use package::{
-    FileserverGrantDir, FileserverMountAccess, FileserverPackageExport, FileserverTransportSpec,
-    McpPackageExport, McpTransportSpec, PackageCatalog, PackageCommand, PackageCommandResult,
-    PackageExport, PackageExportKind, PackageKind, PackageRecord, PackageReferenceLease,
-    PackageService, PackageSnapshot, PackageSnapshotEntry, PackageState, PackageSyncEntry,
-    ProviderAuthMode, ProviderPackageExport, RootBindingMode, RootFileserverActivation,
-    RootPackageBinding, ToolPackageExport, validate_fileserver_grant_dir,
-    validate_fileserver_grant_dir_for_env, validate_package_id,
-    validate_package_store_for_migration,
+    CapabilityDiff, CredentialProbe, DEFAULT_REMOTE_ARTIFACT_MAX_BYTES, DEFAULT_REMOTE_MAX_FILES,
+    DEFAULT_REMOTE_METADATA_MAX_BYTES, DEFAULT_REMOTE_TIMEOUT_SECS, FileserverGrantDir,
+    FileserverMountAccess, FileserverPackageExport, FileserverTransportSpec, ManualFileDiff,
+    McpPackageExport, McpTransportSpec, OFFICIAL_TAP_ALIAS, OFFICIAL_TAP_DEFAULT_URL,
+    PackageCapabilityBill, PackageCatalog, PackageCommand, PackageCommandResult, PackageEvent,
+    PackageEventKind, PackageExport, PackageFacets, PackageFs, PackageItemCommand, PackageKind,
+    PackageLockDoc, PackageLockEntry, PackageManifestDoc, PackageProvenance, PackageRecord,
+    PackageReferenceLease, PackageRiskFlag, PackageService, PackageSnapshot, PackageSnapshotEntry,
+    PackageState, PackageStatusDoc, PackageSyncEntry, ParsedPackageRef, ProviderAuthMode,
+    ProviderPackageExport, RemoteFetchLimits, RemoteFetcher, RequiredSecretBill,
+    RequiredSecretKind, RootActivationOptions, RootBindingMode, RootFileserverActivation,
+    RootPackageBinding, RunnerPinningNote, SecretReadiness, ServicePackageExport, ServiceProtocol,
+    ServiceTransportSpec, StagedPackageReview, StagedRequester, StagedReviewKind,
+    TapAttestationRef, TapIndexDoc, TapMetaDoc, TapSearchHit, TapStatusDoc, TapTargetEntry,
+    TapTargetSummary, ToolPackageExport, canonical_mcp_id, compute_capability_diff,
+    compute_package_tree_sha256, diff_manual_trees, parse_package_ref, requested_access_for_facets,
+    snapshots_from_mcp_json, snapshots_from_mcp_json_with_pins, tuf, validate_fileserver_grant_dir,
+    validate_fileserver_grant_dir_for_env, validate_manual_text_hygiene, validate_package_id,
+    validate_package_store_for_migration, validate_tap_alias,
 };
 pub use process_launch::ProcessLaunchContext;
 pub use quartermaster::{

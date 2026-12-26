@@ -9,12 +9,13 @@ use async_trait::async_trait;
 use tokio::sync::Mutex;
 
 use super::{
-    CatalogFileserversDocument, CatalogReposDocument, CatalogService, CatalogServicesDocument,
-    CatalogWorkstreamsDocument, SCHEMA_VERSION,
+    CatalogFileserversDocument, CatalogPackagesDocument, CatalogReposDocument, CatalogService,
+    CatalogServicesDocument, CatalogWorkstreamsDocument, SCHEMA_VERSION,
 };
 
 const ROOT_ENTRIES: &[&str] = &[
     "fileservers.json",
+    "packages.json",
     "repos",
     "repos.json",
     "services.json",
@@ -26,6 +27,7 @@ const ROOT_ENTRIES: &[&str] = &[
 enum Node {
     Root,
     SummaryJson,
+    PackagesJson,
     ReposJson,
     ReposDir,
     RepoEntry(String),
@@ -43,6 +45,7 @@ impl Node {
         match self {
             Self::Root => "",
             Self::SummaryJson => "summary.json",
+            Self::PackagesJson => "packages.json",
             Self::ReposJson => "repos.json",
             Self::ReposDir => "repos",
             Self::RepoEntry(id) => id.as_str(),
@@ -88,6 +91,7 @@ impl CatalogFs {
         match current {
             Node::Root => match name {
                 "summary.json" => Ok(Node::SummaryJson),
+                "packages.json" => Ok(Node::PackagesJson),
                 "repos.json" => Ok(Node::ReposJson),
                 "repos" => Ok(Node::ReposDir),
                 "fileservers.json" => Ok(Node::FileserversJson),
@@ -121,6 +125,13 @@ impl CatalogFs {
             Node::SummaryJson => {
                 let summary = self.service.snapshot().await;
                 encode_json_line(&summary)
+            }
+            Node::PackagesJson => {
+                let packages = self.service.packages().await;
+                encode_json_line(&CatalogPackagesDocument {
+                    schema_version: SCHEMA_VERSION,
+                    packages,
+                })
             }
             Node::ReposJson => {
                 let (workstation_read_root, repositories) = self.service.repositories().await;

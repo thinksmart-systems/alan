@@ -802,10 +802,22 @@ fn landlock_available() -> bool {
     false
 }
 
+/// Network restriction applied by Linux Landlock ABI v4+ (`AccessNet`).
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LandlockNetworkPolicy {
+    /// Deny all TCP bind and connect operations.
+    DenyAll,
+    /// Deny all TCP bind/connect except outbound TCP connect to one Host-owned loopback proxy port.
+    LoopbackProxyPort(u16),
+    /// Leave Landlock TCP network access unhandled (outbound network permitted).
+    AllowAll,
+}
+
 /// Apply a Landlock ruleset to the current (child) process: enforce Layer 1
 /// `read_denylist` exclusions and Layer 2 filename-pattern redaction across
 /// writable roots, restrict writes to writable roots and temp directories, and
-/// deny all outbound/listening TCP network access (Landlock ABI v4, best-effort).
+/// enforce the requested TCP network restriction (Landlock ABI v4, best-effort).
 ///
 /// Intended to run in a `pre_exec` hook so it confines the spawned shell, not
 /// the host Process. Returns an `io::Error` (fail-closed) when enforcement fails.
@@ -817,17 +829,22 @@ pub(crate) fn apply_landlock(
 ) -> std::io::Result<()> {
     let plan =
         landlock_rules::plan_landlock_fs(writable_roots, writable_roots, read_denylist, &[])?;
-    apply_landlock_plan(&plan, allow_network)
+    let network_policy = if allow_network {
+        LandlockNetworkPolicy::AllowAll
+    } else {
+        LandlockNetworkPolicy::DenyAll
+    };
+    apply_landlock_plan(&plan, network_policy)
 }
 
 /// Apply a precomputed [`landlock_rules::LandlockFsPlan`] inside a `pre_exec` hook.
 #[cfg(target_os = "linux")]
 pub(crate) fn apply_landlock_plan(
     plan: &landlock_rules::LandlockFsPlan,
-    allow_network: bool,
+    network_policy: LandlockNetworkPolicy,
 ) -> std::io::Result<()> {
     use landlock::{
-        ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, Ruleset, RulesetAttr,
+        ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, NetPort, Ruleset, RulesetAttr,
         RulesetCreatedAttr, path_beneath_rules,
     };
 
@@ -848,13 +865,21 @@ pub(crate) fn apply_landlock_plan(
         .set_compatibility(CompatLevel::BestEffort)
         .handle_access(AccessFs::from_all(fs_abi))
         .map_err(to_io)?;
-    if !allow_network {
-        // Handle (and, by adding no net rules, deny) all TCP bind/connect.
+    if matches!(
+        network_policy,
+        LandlockNetworkPolicy::DenyAll | LandlockNetworkPolicy::LoopbackProxyPort(_)
+    ) {
+        // Handle all TCP bind/connect rights; only explicitly added NetPort rules are permitted.
         ruleset = ruleset
             .handle_access(AccessNet::from_all(net_abi))
             .map_err(to_io)?;
     }
     let mut created = ruleset.create().map_err(to_io)?;
+    if let LandlockNetworkPolicy::LoopbackProxyPort(proxy_port) = network_policy {
+        created = created
+            .add_rule(NetPort::new(proxy_port, AccessNet::ConnectTcp))
+            .map_err(to_io)?;
+    }
     if !plan.read_full.is_empty() {
         created = created
             .add_rules(path_beneath_rules(

@@ -259,19 +259,6 @@ fn inline_attention_key(item: &(usize, usize, crate::state::Attention)) -> Strin
     item.2.identity()
 }
 
-fn display_title(entry: &AgentEntry) -> &str {
-    match entry.title.trim() {
-        "" | "Root" | "root" | "Agent" | "Process" | "Subagent" => {
-            if entry.path_badge == "root" {
-                &entry.instance_label
-            } else {
-                &entry.path_badge
-            }
-        }
-        title => title,
-    }
-}
-
 fn local_agents(inst: &Instance) -> Vec<AgentEntry> {
     let focused = inst.agent_path();
     let root = inst.snap.root_agent.is_empty() || focused == inst.snap.root_agent;
@@ -287,7 +274,7 @@ fn agents_panel(store: Store, agents: Memo<Vec<AgentEntry>>, open: Signal<Option
         AgentEntry::row_key,
         move |item, _| {
             let e = item.get();
-            let name = display_title(&e).to_owned();
+            let name = e.display_title().to_owned();
             let status = e.state.label();
             let seed = e.agent_path.clone();
             row()
@@ -383,7 +370,7 @@ pub(super) fn render(store: Store) -> impl IntoElement {
             let mut names = entries
                 .iter()
                 .filter(|e| MonitorFilter::Running.matches(e))
-                .map(display_title);
+                .map(AgentEntry::display_title);
             names
                 .next()
                 .map(|name| (name.to_owned(), 1 + names.count()))
@@ -450,7 +437,7 @@ pub(super) fn render(store: Store) -> impl IntoElement {
             Some(Panel::More) => more(),
             None => return,
         };
-        if !visible || store.desktop.agents_monitor.get() {
+        if !visible || store.desktop.agents_monitor.get() || store.desktop.scope_open.get() {
             open.set(None);
         }
     });

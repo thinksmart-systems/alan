@@ -53,8 +53,8 @@ fn embedded_packages_match_directory_snapshots_and_seeded_revisions() {
             left.materialized_fingerprint,
             right.materialized_fingerprint
         );
-        assert_eq!(left.exports, right.exports);
-        assert!(!left.exports.is_empty());
+        assert_eq!(left.facets, right.facets);
+        assert!(!left.facets.manuals.is_empty());
     }
 }
 
