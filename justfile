@@ -115,7 +115,7 @@ ast-check:
     set -euo pipefail
     if command -v ast-grep >/dev/null 2>&1; then
         AST_GREP=ast-grep
-    elif command -v sg >/dev/null 2>&1; then
+    elif command -v sg >/dev/null 2>&1 && sg --version 2>/dev/null | grep -qi "ast-grep"; then
         AST_GREP=sg
     else
         printf 'error: ast-grep is not installed (install via: brew install ast-grep or cargo install ast-grep)\n' >&2

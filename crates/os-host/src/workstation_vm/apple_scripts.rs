@@ -148,6 +148,42 @@ pub(crate) const APPLE_RESTORE_ROOTFS_FN_SH: &str = r#"restore_rootfs() {
 }
 "#;
 
+/// Shared POSIX shell helper defining `migrate_writable_volume <vol> <uid> <gid>`.
+///
+/// Pre-upgrade Apple Workstation volumes contain root-owned (`0:0`) directories and files with
+/// ordinary `0755`/`0644` permissions that become unwritable after dropping to unprivileged
+/// `APPLE_GUEST_UID`/`APPLE_GUEST_GID`. Before privilege drop, this helper:
+/// 1. Recursively transfers ownership with `chown -h` (never following symlinks, staying within
+///    one filesystem via `-xdev`) for every entry not already owned by `<uid>:<gid>`.
+/// 2. Verifies effective writability as `<uid>:<gid>` and checks whether any non-symlink
+///    directory or regular file still has a different owner (e.g., VirtioFS mounts where guest
+///    `chown` is ignored or mapped to the host UID). Only in that fallback case does it relax
+///    permissions recursively on non-symlink directories (`a+rwx` / `a+rx`) and regular files
+///    (`a+rw` / `a+r`), preserving symlink targets untouched and keeping read-only files read-only.
+pub(crate) const APPLE_MIGRATE_VOLUMES_FN_SH: &str = r#"migrate_writable_volume() {
+    vol="$1"
+    uid="$2"
+    gid="$3"
+    [ -d "$vol" ] || return 0
+    [ ! -L "$vol" ] || return 0
+    chown -h "$uid:$gid" "$vol" 2>/dev/null || true
+    find "$vol" -xdev \( ! -user "$uid" -o ! -group "$gid" \) -exec chown -h "$uid:$gid" {} + 2>/dev/null || true
+    need_chmod=0
+    if ! setpriv --reuid="$uid" --regid="$gid" --clear-groups -- test -w "$vol" 2>/dev/null; then
+        need_chmod=1
+    elif [ -n "$(find "$vol" -xdev \( -type d -o -type f \) \( ! -user "$uid" -o ! -group "$gid" \) -print 2>/dev/null | head -n 1)" ]; then
+        need_chmod=1
+    fi
+    if [ "$need_chmod" -eq 1 ]; then
+        chmod a+rwx "$vol" 2>/dev/null || true
+        find "$vol" -xdev -type d -perm -0200 ! -perm -0002 -exec chmod a+rwx {} + 2>/dev/null || true
+        find "$vol" -xdev -type d ! -perm -0005 -exec chmod a+rx {} + 2>/dev/null || true
+        find "$vol" -xdev -type f -perm -0200 ! -perm -0002 -exec chmod a+rw {} + 2>/dev/null || true
+        find "$vol" -xdev -type f ! -perm -0004 -exec chmod a+r {} + 2>/dev/null || true
+    fi
+}
+"#;
+
 /// Controlled PID 1 initialization phase run before dropping UID 0 and capabilities (without Host projection).
 pub(crate) fn apple_controlled_init_no_proj_sh() -> String {
     format!(
@@ -155,12 +191,10 @@ pub(crate) fn apple_controlled_init_no_proj_sh() -> String {
          PATH=/usr/sbin:/usr/bin:/sbin:/bin\n\
          export PATH\n\
          {APPLE_RESTORE_ROOTFS_FN_SH}\
+         {APPLE_MIGRATE_VOLUMES_FN_SH}\
          restore_rootfs /var/lib/alan-rootfs /\n\
          for d in /personal /var/lib/alan-cache /var/lib/alan-browser-profile; do\n\
-             if [ -d \"$d\" ]; then\n\
-                 chown {uid}:{gid} \"$d\" 2>/dev/null || chmod 0777 \"$d\" 2>/dev/null || true\n\
-                 setpriv --reuid={uid} --regid={gid} --clear-groups -- test -w \"$d\" 2>/dev/null || chmod 0777 \"$d\" 2>/dev/null || true\n\
-             fi\n\
+             migrate_writable_volume \"$d\" {uid} {gid}\n\
          done\n\
          chmod 1777 /tmp 2>/dev/null || true\n\
          HOME=/personal\n\
@@ -183,14 +217,12 @@ pub(crate) fn apple_controlled_init_with_proj_sh() -> String {
          PATH=/usr/sbin:/usr/bin:/sbin:/bin\n\
          export PATH\n\
          {APPLE_RESTORE_ROOTFS_FN_SH}\
+         {APPLE_MIGRATE_VOLUMES_FN_SH}\
          restore_rootfs /var/lib/alan-rootfs /\n\
          mkdir -p /run/alan /mnt /agent/self\n\
          chown {uid}:{gid} /run/alan /mnt /agent/self 2>/dev/null || true\n\
          for d in /personal /var/lib/alan-cache /var/lib/alan-browser-profile; do\n\
-             if [ -d \"$d\" ]; then\n\
-                 chown {uid}:{gid} \"$d\" 2>/dev/null || chmod 0777 \"$d\" 2>/dev/null || true\n\
-                 setpriv --reuid={uid} --regid={gid} --clear-groups -- test -w \"$d\" 2>/dev/null || chmod 0777 \"$d\" 2>/dev/null || true\n\
-             fi\n\
+             migrate_writable_volume \"$d\" {uid} {gid}\n\
          done\n\
          chmod 0666 /dev/fuse 2>/dev/null || true\n\
          chmod 1777 /tmp 2>/dev/null || true\n\
@@ -349,4 +381,151 @@ pub(crate) fn build_apple_create_args(
     ]);
 
     Ok(args)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::process::Command;
+
+    use super::*;
+
+    #[test]
+    fn migrate_writable_volume_recursively_migrates_populated_pre_upgrade_volume_and_protects_symlinks()
+     {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let outside = dir.path().join("outside-secret");
+        fs::write(&outside, "root-secret\n").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Populate a pre-upgrade volume tree with 0755/0700 nested dirs, 0644/0600 writable files,
+        // an executable script, a read-only 0400 file, and a symlink escaping outside the volume.
+        let vol = dir.path().join("personal");
+        let project = vol.join("project");
+        let priv_dir = vol.join("browser-profile/Default");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&priv_dir).unwrap();
+        let readme = project.join("README.md");
+        let cookies = priv_dir.join("Cookies");
+        let script = project.join("run.sh");
+        let ro_obj = project.join("git-obj");
+        fs::write(&readme, "existing project\n").unwrap();
+        fs::write(&cookies, "profile-data\n").unwrap();
+        fs::write(&script, "#!/bin/sh\necho ok\n").unwrap();
+        fs::write(&ro_obj, "immutable-object\n").unwrap();
+        std::os::unix::fs::symlink(&outside, vol.join("escape-link")).unwrap();
+
+        fs::set_permissions(&vol, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&project, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&priv_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&readme, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&cookies, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&ro_obj, fs::Permissions::from_mode(0o400)).unwrap();
+
+        // Mock `chown` + `setpriv` to exercise BOTH:
+        // (1) Chown-capable volume: verifies `chown -h` is invoked recursively on top-level +
+        //     nested dirs/files/symlink without dereferencing symlink targets.
+        // (2) Fixed-UID VirtioFS fallback (chown rejected): verifies recursive non-symlink chmod
+        //     makes nested 0755/0700 dirs and 0644/0600/0755 files writable while preserving
+        //     read-only 0400->0444 semantics and NEVER touching the symlink target outside.
+        let mock_bin = dir.path().join("mock-bin");
+        fs::create_dir_all(&mock_bin).unwrap();
+        let chown_log = dir.path().join("chown.log");
+        let mock_chown = mock_bin.join("chown");
+        fs::write(
+            &mock_chown,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 1\n",
+                chown_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&mock_chown, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mock_setpriv = mock_bin.join("setpriv");
+        // Simulate unprivileged guest `test -w` returning false when chown could not transfer UID.
+        fs::write(&mock_setpriv, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&mock_setpriv, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let run_script = format!(
+            "set -eu\nPATH='{mock}:/usr/sbin:/usr/bin:/sbin:/bin'\nexport PATH\n{migrate_fn}\nmigrate_writable_volume '{vol}' {uid} {gid}\n",
+            mock = mock_bin.display(),
+            migrate_fn = APPLE_MIGRATE_VOLUMES_FN_SH,
+            vol = vol.display(),
+            uid = APPLE_GUEST_UID,
+            gid = APPLE_GUEST_GID,
+        );
+        let status = Command::new("/bin/sh")
+            .args(["-c", &run_script])
+            .status()
+            .unwrap();
+        assert!(status.success(), "migrate_writable_volume failed");
+
+        // 1. Non-dereferencing `chown -h` attempted on volume and nested pre-upgrade entries.
+        let logged = fs::read_to_string(&chown_log).unwrap();
+        assert!(logged.contains("-h 65534:65534"), "chown log: {logged}");
+        assert!(logged.contains("README.md"), "must migrate nested files");
+        assert!(
+            logged.contains("Cookies"),
+            "must migrate nested profile files"
+        );
+
+        // 2. Fallback chmod made top-level + nested dirs/files writable for unprivileged UID,
+        //    preserved executable bit, made read-only file readable without making it writable,
+        //    and left symlink target outside volume strictly untouched at 0600.
+        assert_eq!(fs::metadata(&vol).unwrap().mode() & 0o777, 0o777);
+        assert_eq!(fs::metadata(&project).unwrap().mode() & 0o777, 0o777);
+        assert_eq!(fs::metadata(&priv_dir).unwrap().mode() & 0o777, 0o777);
+        assert_eq!(fs::metadata(&readme).unwrap().mode() & 0o777, 0o666);
+        assert_eq!(fs::metadata(&cookies).unwrap().mode() & 0o777, 0o666);
+        assert_eq!(fs::metadata(&script).unwrap().mode() & 0o777, 0o777);
+        assert_eq!(fs::metadata(&ro_obj).unwrap().mode() & 0o777, 0o444);
+        assert_eq!(
+            fs::metadata(&outside).unwrap().mode() & 0o777,
+            0o600,
+            "symlink target outside volume must NEVER be modified"
+        );
+
+        // 3. When files already match target UID/GID (simulating successful chown), modes stay intact!
+        let vol2 = dir.path().join("already-owned");
+        fs::create_dir_all(vol2.join("sub")).unwrap();
+        let kept_file = vol2.join("sub/data.txt");
+        fs::write(&kept_file, "owned\n").unwrap();
+        fs::set_permissions(&vol2, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&kept_file, fs::Permissions::from_mode(0o644)).unwrap();
+        let cur_uid = fs::metadata(&vol2).unwrap().uid();
+        let cur_gid = fs::metadata(&vol2).unwrap().gid();
+        fs::write(&mock_setpriv, "#!/bin/sh\nexit 0\n").unwrap();
+        let run_script2 = format!(
+            "set -eu\nPATH='{mock}:/usr/sbin:/usr/bin:/sbin:/bin'\nexport PATH\n{migrate_fn}\nmigrate_writable_volume '{vol}' {uid} {gid}\n",
+            mock = mock_bin.display(),
+            migrate_fn = APPLE_MIGRATE_VOLUMES_FN_SH,
+            vol = vol2.display(),
+            uid = cur_uid,
+            gid = cur_gid,
+        );
+        let status2 = Command::new("/bin/sh")
+            .args(["-c", &run_script2])
+            .status()
+            .unwrap();
+        assert!(status2.success());
+        assert_eq!(
+            fs::metadata(&kept_file).unwrap().mode() & 0o777,
+            0o644,
+            "owned volume must preserve 0644 modes without widening to 0666"
+        );
+    }
+
+    #[test]
+    fn both_controlled_init_variants_invoke_recursive_volume_migration() {
+        for script in [
+            apple_controlled_init_no_proj_sh(),
+            apple_controlled_init_with_proj_sh(),
+        ] {
+            assert!(script.contains("migrate_writable_volume()"));
+            assert!(script.contains("migrate_writable_volume \"$d\" 65534 65534"));
+        }
+    }
 }
