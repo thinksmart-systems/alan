@@ -36,6 +36,10 @@ and also allow `tcp:80,tcp:443,udp:3478,udp:7842` on tag `alan-workstation`.
 
 ### 2. Provision a persistent data disk and VM
 
+> **OS / glibc requirement:** Official Linux GitHub Release binaries are built on
+> Ubuntu 24.04 and require `glibc >= 2.39`. Use Debian 13 (`debian-13` /
+> `debian-13-arm64`, glibc 2.41 with native `.deb` Chromium) or Ubuntu 24.04+.
+
 **Option A — Singapore ARM64 (`t2a-standard-2`: 2 dedicated ARM64 vCPU / 8 GiB, ~$56/mo compute):**
 
 ```bash
@@ -46,7 +50,7 @@ gcloud compute disks create alan-workstation-data \
 gcloud compute instances create alan-workstation-sg \
   --zone="$ZONE" \
   --machine-type=t2a-standard-2 \
-  --image-family=debian-12-arm64 --image-project=debian-cloud \
+  --image-family=debian-13-arm64 --image-project=debian-cloud \
   --boot-disk-size=20GB --boot-disk-type=pd-balanced \
   --disk=name=alan-workstation-data,device-name=alan-data,mode=rw \
   --tags=alan-workstation \
@@ -63,7 +67,7 @@ gcloud compute disks create alan-workstation-data \
 gcloud compute instances create alan-workstation-tw \
   --zone="$ZONE" \
   --machine-type=e2-standard-2 \
-  --image-family=debian-12 --image-project=debian-cloud \
+  --image-family=debian-13 --image-project=debian-cloud \
   --boot-disk-size=20GB --boot-disk-type=pd-balanced \
   --disk=name=alan-workstation-data,device-name=alan-data,mode=rw \
   --tags=alan-workstation \
