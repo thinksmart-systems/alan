@@ -285,6 +285,26 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn retire_launch_preview(&self, boot: &str, agent: &str) {
+        let matches = |t: &super::layout::Tile| {
+            t.launch_preview.is_some()
+                && matches!(&t.target, Target::Agent(k, a) if k == boot && a == agent)
+        };
+        if self
+            .desktop
+            .board
+            .with_untracked(|b| b.tiles.iter().any(matches))
+        {
+            self.desktop.board.update(|b| {
+                for tile in &mut b.tiles {
+                    if matches(tile) {
+                        tile.launch_preview = None;
+                    }
+                }
+            });
+        }
+    }
+
     // Retain the tile, its position and the user's current focus while the Host starts.
     pub(crate) fn finish_blank(
         &self,
@@ -301,6 +321,7 @@ impl Store {
                 if let Some(k) = boot {
                     let path = agent_path.unwrap_or("/agent/root");
                     let target = Target::Agent(k.into(), path.into());
+                    t.launch_preview = d.blank_text.with_untracked(|m| m.get(&id).cloned());
                     t.target = target.clone();
                     active = b.active == Some(id) && !b.overview;
                     bound_target = Some(target);

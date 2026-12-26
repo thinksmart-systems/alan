@@ -281,12 +281,14 @@ impl Store {
                         )
                     };
                     if let Some(host) = owned_host {
-                        store.attach_canonical_owned(host, focus);
+                        // Attach without ever projecting the intermediate Root tile.
+                        // Only the scoped target below may take focus.
+                        store.attach_canonical_owned(host, false);
                     } else if !store.instances.with_untracked(|list| {
                         list.iter()
                             .any(|i| i.key() == boot_id && !matches!(i.link, Link::Lost(_)))
                     }) {
-                        store.attach(candidate);
+                        store.attach_instance(candidate, false);
                     }
                     let is_unbound_scratchpad = draft.is_some_and(|(_, temporary)| temporary);
                     if mode == LaunchMode::Ephemeral {

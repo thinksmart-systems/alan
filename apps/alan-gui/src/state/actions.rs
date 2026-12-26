@@ -289,6 +289,10 @@ impl Store {
             .map(|p| p.project_key);
         let focus = self.focus.get_untracked();
         let selected = self.selected_project.get_untracked();
+        // Publish the requested process before changing the focused host. A
+        // desktop observer must never open a tile for the previous selection.
+        let mut next_epoch = None;
+        self.edit(key, |i| next_epoch = i.select_agent(agent.clone()));
         if should_sync_instance_for_focus(
             focus.as_deref(),
             selected.as_deref(),
@@ -299,8 +303,6 @@ impl Store {
         } else {
             self.settings_open.set(false);
         }
-        let mut next_epoch = None;
-        self.edit(key, |i| next_epoch = i.select_agent(agent.clone()));
         self.reveal_bound_agent();
         if let Some(epoch) = next_epoch {
             self.clear_live_for(key, Some(0));
@@ -775,7 +777,7 @@ impl Store {
                         i.key() == receipt.boot && i.agent_path() == receipt.agent
                     })
                     .unwrap_or(false)
-                    && (!ok || self.toast.get_untracked().is_none())
+                    && !ok
                 {
                     self.toast.set(Some((receipt.label(), ok)));
                 }
@@ -790,6 +792,7 @@ impl Store {
                 });
             }
             Update::InputWritten { key, write } => {
+                self.retire_launch_preview(&key, &write.agent);
                 let uncertain = write.uncertain;
                 let id = write.id.clone();
                 self.edit(&key, |i| {
@@ -813,6 +816,7 @@ impl Store {
                 mounts,
                 message,
             } => {
+                self.retire_launch_preview(&key, &agent);
                 self.recover_prompt(key, agent, body, mounts);
                 self.toast.set(Some((message, false)));
             }

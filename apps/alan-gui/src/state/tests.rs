@@ -108,7 +108,7 @@ fn late_child_completion_cannot_settle_or_notify_another_boot() {
         assert!(store.child_results("old", "/agent/9").is_empty());
         assert_eq!(
             store.child_results("old", "/agent/7"),
-            ["/agent/7 · input cancelled · mine"]
+            ["Message cancelled"]
         );
         // The original child can exit before the user returns.
         store.edit("old", |i| {
@@ -127,13 +127,7 @@ fn late_child_completion_cannot_settle_or_notify_another_boot() {
         store.edit("old", |i| {
             i.select_agent("/agent/7".into());
         });
-        assert_eq!(
-            store.child_results("old", "/agent/7"),
-            [
-                "/agent/7 · input failed · late",
-                "/agent/7 · input cancelled · mine"
-            ]
-        );
+        assert_eq!(store.child_results("old", "/agent/7"), ["Message failed"]);
         store.focus.set(Some("new".into()));
         assert_eq!(store.focused().unwrap().writes.len(), 3);
         let remaining = store.instances.get()[0].writes.clone();
@@ -142,7 +136,25 @@ fn late_child_completion_cannot_settle_or_notify_another_boot() {
         assert_eq!(remaining[1].agent, "/agent/9");
         settle("new");
         let (message, ok) = store.toast.get().unwrap();
-        assert!(!ok && message.contains("cancelled") && message.contains("mine"));
+        assert!(!ok);
+        assert_eq!(message, "Message cancelled");
+        assert!(
+            store
+                .receipts
+                .get()
+                .iter()
+                .any(|r| r.boot == "new" && r.agent == "/agent/7" && r.id == "mine")
+        );
+        store.toast.set(None);
+        store.apply(Update::InputEnded {
+            key: "new".into(),
+            agent: "/agent/7".into(),
+            id: "next".into(),
+            status: UiInputStatus::Completed,
+            missed_steer: None,
+        });
+        assert!(store.toast.get().is_none());
+        assert!(store.child_results("new", "/agent/7").is_empty());
     });
 }
 

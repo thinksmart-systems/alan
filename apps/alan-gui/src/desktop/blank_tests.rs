@@ -344,3 +344,60 @@ fn finish_blank_migrates_prompt_history_and_drops_draft_chip_scope() {
         );
     });
 }
+
+#[test]
+fn scoped_launch_keeps_one_tile_and_preview_until_worker_receipt() {
+    let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        crate::desktop::install(store);
+        (view(), store)
+    });
+    let id = h.with_agent(move |_| {
+        store.new_unbound_view();
+        let d = store.desktop;
+        let id = d.board.get().active.unwrap();
+        d.blank_text.update(|m| {
+            m.insert(id, "read project rules".into());
+        });
+        d.board
+            .update(|b| b.tiles.iter_mut().find(|t| t.id == id).unwrap().starting = true);
+        id
+    });
+    h.with_agent(move |_| {
+        let mock = crate::agent_bridge::tests::mock_live_instance("boot", "/agent/9", "/agent/1");
+        let (_, focus) = store
+            .finish_blank(id, Some("boot"), Some("/agent/9"))
+            .unwrap();
+        assert!(focus);
+        store.attach_instance(mock.candidate, false);
+        store.focus_agent("boot", "/agent/9".into());
+    });
+    h.with_agent(move |_| {
+        let d = store.desktop;
+        assert_eq!(d.board.get().visible().count(), 1);
+        assert_eq!(d.board.get().active, Some(id));
+        assert_eq!(
+            d.launch_preview(store, id).as_deref(),
+            Some("read project rules")
+        );
+        store.retire_launch_preview("other", "/agent/9");
+        assert!(d.launch_preview(store, id).is_some());
+        let mut write =
+            crate::submissions::InputWrite::from_result("/agent/9", "job".into(), Ok(())).unwrap();
+        write.preview = "read project rules".into();
+        store.apply_batch(vec![crate::worker::Update::InputWritten {
+            key: "boot".into(),
+            write,
+        }]);
+        assert_eq!(
+            d.launch_preview(store, id).as_deref(),
+            Some("read project rules")
+        );
+        store
+            .instances
+            .update(|list| list[0].snap.agent = "/agent/9".into());
+        assert!(d.launch_preview(store, id).is_none());
+        store.open_agent("boot".into(), "/agent/9".into(), true);
+        assert_eq!(d.board.get().visible().count(), 2);
+    });
+}

@@ -149,6 +149,39 @@ fn current(store: Store) -> Target {
 }
 
 impl Desktop {
+    fn launch_preview(&self, store: Store, id: Id) -> Option<String> {
+        if !surface::owns_canvas(store, id) {
+            return None;
+        }
+        store.with_focused(|i| {
+            if matches!(i.link, crate::state::Link::Lost(_))
+                || (i.snap_current()
+                    && (i.snap.child_issue.is_some() || !i.snap.messages.is_empty()))
+            {
+                return None;
+            }
+            let draft = self.board.with(|b| b.tile(id)?.launch_preview.clone());
+            // A write acknowledgement can arrive before the first snapshot.
+            // Keep its text visible until the transcript can show that write.
+            if draft.is_some() || i.snap_current() {
+                return draft;
+            }
+            let agent = i.agent_path();
+            i.writes
+                .iter()
+                .find(|w| w.agent == agent && w.creation.is_none() && !w.preview.is_empty())
+                .map(|w| w.preview.clone())
+        })?
+    }
+
+    // Keep terminal evidence available for a one-off child whose Tape is gone.
+    fn results_for(&self, store: Store, id: Id) -> Vec<String> {
+        match self.board.with(|b| b.tile(id).map(|t| t.target.clone())) {
+            Some(Target::Agent(boot, agent)) => store.child_results(&boot, &agent),
+            _ => Vec::new(),
+        }
+    }
+
     pub(crate) fn contains(&self, target: &Target) -> bool {
         self.board
             .with(|b| b.tiles.iter().any(|t| &t.target == target))
@@ -250,7 +283,7 @@ pub(crate) fn install(store: Store) {
         untracked(|| {
             if let Target::Agent(boot, path) = &next
                 && let Some(i) = store.focused()
-                && (i.agent.is_none() || i.snap.root_agent.is_empty() || i.snap.root_agent == *path)
+                && (i.agent.is_none() || i.snap.root_agent == *path)
             {
                 if i.managed
                     && let Some(project) = store.matched_project_for_instance(boot)

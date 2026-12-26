@@ -340,9 +340,9 @@ fn build_entry(inst: &Instance, agent_path: &str, proc_title: &str) -> AgentEntr
         delegation,
         fresh,
     );
-    let queue_paused = queue.is_some_and(|q| q.paused || q.deferred);
+    let queue_paused = queue.is_some_and(|q| q.paused);
     let paused_queue_count = queue
-        .filter(|q| q.paused || q.deferred)
+        .filter(|q| q.paused)
         .map_or(0, |q| q.pending_submission_ids.len());
     let latest_preview = build_preview(requests, delegation, actions, messages, proc_title);
 
@@ -392,9 +392,7 @@ fn classify_state(
     if matches!(delegation, Some(("handback", _))) {
         return AgentState::Held;
     }
-    if activity == Activity::Paused
-        || queue.is_some_and(|q| q.paused || q.deferred || !q.pending_submission_ids.is_empty())
-    {
+    if activity == Activity::Paused || queue.is_some_and(|q| q.paused) {
         return AgentState::Paused;
     }
     if activity == Activity::Idle && requests_complete {
@@ -416,12 +414,7 @@ fn build_preview(
     if matches!(delegation, Some(("grant", _))) {
         return "External agent requests control".into();
     }
-    if let Some(action) = actions
-        .iter()
-        .rev()
-        .find(|a| a.in_current_turn)
-        .or_else(|| actions.last())
-    {
+    if let Some(action) = actions.iter().rev().find(|a| a.in_current_turn) {
         let label = if action.title.trim().is_empty() {
             action.name.as_str()
         } else {
