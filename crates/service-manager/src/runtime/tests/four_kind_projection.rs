@@ -540,6 +540,61 @@ print(json.dumps({
 }
 
 #[cfg(unix)]
+fn static_ap_status_script(payload_setup: &str) -> String {
+    format!(
+        r#"#!/usr/bin/env python3
+import json, os, stat, sys
+{payload_setup}
+fids = {{0: "root"}}
+def st(node):
+    if node == "root":
+        return {{"name": "", "qid": {{"kind": "dir", "version": 0, "path": 1}}, "length": 6, "executable": False, "writable": False}}
+    if node == "status":
+        return {{"name": "status", "qid": {{"kind": "file", "version": 0, "path": 2}}, "length": len(PAYLOAD), "executable": False, "writable": False}}
+    return None
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    frame = json.loads(line)
+    req = frame["request"]
+    op = req["op"]
+    if op == "stat":
+        s = st(fids.get(req["fid"]))
+        resp = {{"status": "ok", "tag": frame["tag"], "response": {{"op": "stat", "stat": s}}}} if s else {{"status": "error", "tag": frame["tag"], "code": "not_found"}}
+    elif op == "walk":
+        base = fids.get(req["fid"])
+        names = req["names"]
+        if base is None:
+            resp = {{"status": "error", "tag": frame["tag"], "code": "not_found"}}
+        elif not names:
+            fids[req["newfid"]] = base
+            resp = {{"status": "ok", "tag": frame["tag"], "response": {{"op": "walk", "qid": st(base)["qid"]}}}}
+        elif base == "root" and names == ["status"]:
+            fids[req["newfid"]] = "status"
+            resp = {{"status": "ok", "tag": frame["tag"], "response": {{"op": "walk", "qid": st("status")["qid"]}}}}
+        else:
+            resp = {{"status": "error", "tag": frame["tag"], "code": "not_found"}}
+    elif op == "open":
+        s = st(fids.get(req["fid"]))
+        resp = {{"status": "ok", "tag": frame["tag"], "response": {{"op": "open", "qid": s["qid"]}}}} if s else {{"status": "error", "tag": frame["tag"], "code": "not_found"}}
+    elif op == "read":
+        node = fids.get(req["fid"])
+        off, cnt = req["offset"], req["count"]
+        raw = b"status" if node == "root" else (PAYLOAD if node == "status" else None)
+        resp = {{"status": "ok", "tag": frame["tag"], "response": {{"op": "read", "data": list(raw[off:off+cnt])}}}} if raw is not None else {{"status": "error", "tag": frame["tag"], "code": "not_found"}}
+    elif op == "clunk":
+        if req["fid"] != 0:
+            fids.pop(req["fid"], None)
+        resp = {{"status": "ok", "tag": frame["tag"], "response": {{"op": "clunk"}}}}
+    else:
+        resp = {{"status": "error", "tag": frame["tag"], "code": "unsupported"}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#
+    )
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn v2_stdio_ap_and_mcp_services_resolve_required_secrets_and_adc_fail_closed() {
     use crate::{
@@ -562,9 +617,8 @@ async fn v2_stdio_ap_and_mcp_services_resolve_required_secrets_and_adc_fail_clos
         }
     }
 
-    let ap_script = r#"#!/usr/bin/env python3
-import json, os, stat, sys
-
+    let ap_script = static_ap_status_script(
+        r#"
 token = os.environ.get("DEMO_AP_SECRET", "")
 adc_path = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "")
 adc_mode = oct(stat.S_IMODE(os.stat(adc_path).st_mode)) if adc_path else ""
@@ -576,54 +630,8 @@ PAYLOAD = json.dumps({
     "adc_mode": adc_mode,
     "adc_path": adc_path,
 }).encode("utf-8")
-
-fids = {0: "root"}
-def st(node):
-    if node == "root":
-        return {"name": "", "qid": {"kind": "dir", "version": 0, "path": 1}, "length": 6, "executable": False, "writable": False}
-    if node == "status":
-        return {"name": "status", "qid": {"kind": "file", "version": 0, "path": 2}, "length": len(PAYLOAD), "executable": False, "writable": False}
-    return None
-
-for line in sys.stdin:
-    if not line.strip():
-        continue
-    frame = json.loads(line)
-    req = frame["request"]
-    op = req["op"]
-    if op == "stat":
-        s = st(fids.get(req["fid"]))
-        resp = {"status": "ok", "tag": frame["tag"], "response": {"op": "stat", "stat": s}} if s else {"status": "error", "tag": frame["tag"], "code": "not_found"}
-    elif op == "walk":
-        base = fids.get(req["fid"])
-        names = req["names"]
-        if base is None:
-            resp = {"status": "error", "tag": frame["tag"], "code": "not_found"}
-        elif not names:
-            fids[req["newfid"]] = base
-            resp = {"status": "ok", "tag": frame["tag"], "response": {"op": "walk", "qid": st(base)["qid"]}}
-        elif base == "root" and names == ["status"]:
-            fids[req["newfid"]] = "status"
-            resp = {"status": "ok", "tag": frame["tag"], "response": {"op": "walk", "qid": st("status")["qid"]}}
-        else:
-            resp = {"status": "error", "tag": frame["tag"], "code": "not_found"}
-    elif op == "open":
-        s = st(fids.get(req["fid"]))
-        resp = {"status": "ok", "tag": frame["tag"], "response": {"op": "open", "qid": s["qid"]}} if s else {"status": "error", "tag": frame["tag"], "code": "not_found"}
-    elif op == "read":
-        node = fids.get(req["fid"])
-        off, cnt = req["offset"], req["count"]
-        raw = b"status" if node == "root" else (PAYLOAD if node == "status" else None)
-        resp = {"status": "ok", "tag": frame["tag"], "response": {"op": "read", "data": list(raw[off:off+cnt])}} if raw is not None else {"status": "error", "tag": frame["tag"], "code": "not_found"}
-    elif op == "clunk":
-        if req["fid"] != 0:
-            fids.pop(req["fid"], None)
-        resp = {"status": "ok", "tag": frame["tag"], "response": {"op": "clunk"}}
-    else:
-        resp = {"status": "error", "tag": frame["tag"], "code": "unsupported"}
-    sys.stdout.write(json.dumps(resp) + "\n")
-    sys.stdout.flush()
-"#;
+"#,
+    );
 
     let mcp_script = r#"#!/usr/bin/env python3
 import json, os, stat, sys
@@ -875,4 +883,109 @@ credential_id = "demo-mcp-adc"
         !ap_adc_path.exists(),
         "ephemeral ADC file must be cleaned up on fileserver shutdown"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn composable_service_and_network_command_activates_offline_when_binding_denies_network() {
+    use crate::{
+        FileserverMountAccess, PackageCommand, PackageSnapshot, PackageSnapshotEntry,
+        RootBindingMode, RootPackageBinding, ServiceManager, ServiceManagerConfig,
+    };
+    use alan_agent_engine::{AgentProcessConfig, LlmClient, ToolRegistry};
+    use alan_llm::MockLlmProvider;
+
+    let ap_script = static_ap_status_script(r#"PAYLOAD = b'{"ok":true}'"#);
+
+    let temp = tempfile::tempdir().unwrap();
+    let pkg_store = temp.path().join("packages");
+    let packages = PackageService::open(pkg_store.clone()).unwrap();
+    let snap = PackageSnapshot {
+        source_name: "combo-offline".to_string(),
+        entries: vec![
+            PackageSnapshotEntry {
+                path: "alan-package.toml".to_string(),
+                bytes: br#"
+schema_version = 2
+version = "1.0.0"
+description = "Service plus network-capable command"
+
+[[commands]]
+name = "combo_net_cmd"
+description = "Network-capable command"
+entrypoint = "bin/cmd.sh"
+capability = "network"
+allow_network = true
+network_domains = ["api.example.com"]
+
+[[services]]
+id = "combo_srv"
+protocol = "ap"
+entrypoint = "bin/srv.py"
+allow_network = false
+
+[services.transport]
+type = "stdio"
+"#
+                .to_vec(),
+                executable: false,
+            },
+            PackageSnapshotEntry {
+                path: "bin/cmd.sh".to_string(),
+                bytes: b"#!/bin/sh\necho '{\"ok\":true}'\n".to_vec(),
+                executable: true,
+            },
+            PackageSnapshotEntry {
+                path: "bin/srv.py".to_string(),
+                bytes: ap_script.as_bytes().to_vec(),
+                executable: true,
+            },
+        ],
+    };
+    let installed = packages
+        .execute(PackageCommand::Install {
+            request_id: "inst-combo".to_string(),
+            package_id: "combo-offline".to_string(),
+            snapshot: snap,
+        })
+        .unwrap();
+    assert!(installed.success, "{}", installed.message);
+
+    // Enable with default `allow_network: false`: command projects offline (`network_domains: []`)
+    // and the companion `combo_srv` service still starts and mounts at `/mnt/combo_srv`.
+    let mut cfg = ServiceManagerConfig::ephemeral(
+        AgentProcessConfig::default(),
+        ProcessLaunchContext::root(),
+        LlmClient::new(MockLlmProvider::new()),
+        ToolRegistry::new(),
+    )
+    .with_explicit_root_package_bindings(vec![RootPackageBinding {
+        package_id: "combo-offline".to_string(),
+        mode: RootBindingMode::Active,
+        access: FileserverMountAccess::ReadOnly,
+        allow_network: false,
+        host_grant_ids: Vec::new(),
+        allowed_mounts: Vec::new(),
+        grant_dirs: Vec::new(),
+        allow_local_unix_sockets: false,
+        updated_at: chrono::Utc::now(),
+    }]);
+    cfg.package_store = Some(pkg_store);
+
+    let manager = ServiceManager::boot(cfg).await.unwrap();
+    let root_shell = alan_shell::Shell::new(manager.root_namespace.clone());
+    let status: serde_json::Value =
+        serde_json::from_slice(&root_shell.cat("/mnt/combo_srv/status").await.unwrap()).unwrap();
+    assert_eq!(status["ok"], serde_json::json!(true));
+    let cmd_manifest: alan_agent_engine::runtime::tool_packages::ToolPackageManifest =
+        serde_json::from_slice(
+            &root_shell
+                .cat("/lib/exec/combo_net_cmd/manifest")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(cmd_manifest.name, "combo_net_cmd");
+    assert!(cmd_manifest.network_domains.is_empty());
+    manager.shutdown().await.unwrap();
 }

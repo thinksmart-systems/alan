@@ -424,6 +424,12 @@ fn project_packaged_tool(
     binding_allow_network: bool,
 ) -> Result<()> {
     let executable = lease.content_file_path(&tool_export.entrypoint)?;
+    let effective_network = tool_export.allow_network && binding_allow_network;
+    let effective_network_domains = if effective_network {
+        tool_export.network_domains.clone()
+    } else {
+        Vec::new()
+    };
     let manifest = ToolPackageManifest {
         version: ToolPackageManifest::schema_version(),
         name: tool_export.name.clone(),
@@ -436,11 +442,10 @@ fn project_packaged_tool(
             arguments: tool_export.arguments.clone(),
             result: "stdout_json".to_string(),
         },
-        network_domains: tool_export.network_domains.clone(),
+        network_domains: effective_network_domains,
         required_secrets: tool_export.required_secrets.clone(),
         required_adc: tool_export.required_adc.clone(),
     };
-    let effective_network = tool_export.allow_network && binding_allow_network;
     let tool = Arc::new(
         PackagedTool::new(manifest.clone(), executable, effective_network)?
             .with_optional_secret_resolver(launch_context.tool_secret_resolver.clone()),
