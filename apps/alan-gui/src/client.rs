@@ -171,7 +171,7 @@ impl Session {
         let (llm_summary, pool_statuses, llm_events) = self.llm_routing().await;
         let (mut messages, tape_inputs) = crate::model::tape_with_ids(&tape, MAX_MESSAGES);
         let tape_frames = parse_tape_frames(&tape, MAX_MESSAGES);
-        let mut actions = self.actions(agent, &mut completed, &mut messages).await;
+        let (mut actions, action_count) = self.actions(agent, &mut completed, &mut messages).await;
         tag_current_turn_actions(&mut actions, &tape, &events);
         let (requests, requests_complete) = self.pending_requests(agent).await;
         let plan = parse_plan(&sh.cat(&ui("plan")).await.unwrap_or_default());
@@ -223,6 +223,7 @@ impl Session {
             tape_inputs,
             tape_hash: crate::model::content_hash(&tape),
             actions,
+            action_count,
             requests,
             plan,
             next_model,
@@ -861,6 +862,7 @@ pub struct Snapshot {
     pub tape_hash: u64,
     pub tape_inputs: Vec<String>,
     pub actions: Vec<ActionReceipt>,
+    pub action_count: usize,
     pub requests: Vec<PendingRequest>,
     pub plan: Vec<PlanStep>,
     pub model_catalog: Option<std::sync::Arc<alan_agent_protocol::UiModelCatalog>>,

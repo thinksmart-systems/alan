@@ -425,7 +425,7 @@ fn stage_conversation(store: Store) -> View {
         let live_len = store.focused_live_len();
         let cur = store.with_focused(|i| {
             (
-                i.key().to_string(),
+                format!("{}|{}", i.key(), i.agent_path()),
                 i.snap.messages.len(),
                 live_len,
                 i.snap.actions.len(),
@@ -926,6 +926,13 @@ fn transcript(store: Store) -> View {
             |(scope, idx, m): &(String, usize, Message)| (scope.clone(), *idx, content_hash(m)),
             move |m, _| message_row(m.get().2, Some(store)),
         ))
+        .child(when(
+            move || store.focused_has_live(),
+            move || message::reply(move || store.focused_live(), true),
+        ))
+        .child(kept_work::receipts(store))
+        .child(actions(store))
+        .child(message::turn_status_line(store))
         .child(each(
             move || pending_messages.get(),
             |(id, label, _): &(String, &'static str, String)| (id.clone(), *label),
@@ -934,13 +941,6 @@ fn transcript(store: Store) -> View {
                 message::outgoing(text, Some(label))
             },
         ))
-        .child(when(
-            move || store.focused_has_live(),
-            move || message::reply(move || store.focused_live(), true),
-        ))
-        .child(kept_work::receipts(store))
-        .child(actions(store))
-        .child(message::turn_status_line(store))
 }
 
 mod kept_work;

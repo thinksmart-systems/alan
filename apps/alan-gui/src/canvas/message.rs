@@ -78,8 +78,11 @@ pub(super) fn turn_status_line(store: Store) -> View {
                     return Some((identity, phase, mood, None, None));
                 }
                 let snap = &i.snap;
-                let running_actions: Vec<&ActionReceipt> =
-                    snap.actions.iter().filter(|a| a.running()).collect();
+                let running_actions: Vec<&ActionReceipt> = snap
+                    .actions
+                    .iter()
+                    .filter(|a| a.running_in_current_turn())
+                    .collect();
                 let running_peers = snap
                     .peers
                     .iter()
@@ -105,7 +108,11 @@ pub(super) fn turn_status_line(store: Store) -> View {
                         } else if has_live {
                             Some("Responding…".into())
                         } else {
-                            None
+                            snap.actions
+                                .iter()
+                                .rev()
+                                .find(|a| a.in_current_turn)
+                                .map(|a| format!("Last · {} · {}", preview(&a.title, 40), a.status))
                         }
                     }
                     AgentPhase::Waiting => {
@@ -467,6 +474,16 @@ fn usage_tooltip(u: &crate::model::Usage) -> String {
             compact_tokens(u.context_tokens),
             compact_tokens(u.context_window),
             ratio * 100.0
+        ));
+    }
+    if let Some(cached) = u.session_cached_input_tokens {
+        let hit = cached.min(u.session_input_tokens);
+        lines.push(format!(
+            "Session input {} · cached {} · uncached {} · output {}",
+            compact_tokens(u.session_input_tokens),
+            compact_tokens(hit),
+            compact_tokens(u.session_input_tokens - hit),
+            compact_tokens(u.session_output_tokens)
         ));
     }
     let details = secondary_metrics(u, false);

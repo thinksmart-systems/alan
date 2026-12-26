@@ -433,6 +433,16 @@ pub fn render(store: Store) -> View {
         })
     });
 
+    // Action files and machine/tape are separate streams. Never manufacture
+    // tape frame indexes or rollback targets from action receipts.
+    let receipts = computed(move || {
+        if store.tape_filter.get() == TapeFilter::Checkpoints {
+            return Default::default();
+        }
+        store
+            .with_focused(|i| (i.snap.action_count, i.snap.actions.clone()))
+            .unwrap_or_default()
+    });
     let body_col = column()
         .gap(px(10.0))
         .py(px(16.0))
@@ -451,7 +461,9 @@ pub fn render(store: Store) -> View {
         .child(preview_banner)
         .child(divider_h())
         .child(when(
-            move || frames.with(Vec::is_empty),
+            move || {
+                frames.with(Vec::is_empty) && receipts.with(|(n, rows)| *n == 0 && rows.is_empty())
+            },
             move || {
                 view().py(px(24.0)).child(small(move || {
                     if !store.has_focused() {
@@ -460,6 +472,42 @@ pub fn render(store: Store) -> View {
                         "No matching tape frames recorded yet."
                     }
                 }))
+            },
+        ))
+        .child(when(
+            move || receipts.with(|(n, rows)| *n > 0 || !rows.is_empty()),
+            move || {
+                column()
+                    .gap(px(5.))
+                    .child(section(move || {
+                        receipts.with(|(total, rows)| {
+                            if *total > rows.len() {
+                                format!("Recent actions · showing {} of {total}", rows.len())
+                            } else {
+                                format!("Actions · {}", rows.len())
+                            }
+                        })
+                    }))
+                    .child(each(
+                        move || receipts.get().1,
+                        content_hash,
+                        move |item, _| {
+                            let a = item.get();
+                            let scope = a
+                                .input_number
+                                .map_or_else(|| "Unassigned".into(), |n| format!("Input {n}"));
+                            row()
+                                .gap(px(8.))
+                                .child(caption(scope))
+                                .child(small(a.title.clone()).flex_1().min_w(px(0.)))
+                                .child(caption(a.status.clone()).text_color(if a.failed() {
+                                    ink::danger
+                                } else {
+                                    ink::muted
+                                }))
+                        },
+                    ))
+                    .child(divider_h())
             },
         ))
         .child(column().gap(px(0.0)).child(each(
