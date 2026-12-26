@@ -4,226 +4,242 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BASELINE="$ROOT/scripts/rust-dependency-baseline.txt"
 BASELINE_REL="scripts/rust-dependency-baseline.txt"
-failed=0
-base_baseline="$(mktemp)"
-trap 'rm -f "$base_baseline"' EXIT
-
 export LC_ALL=C
-
-git_command=(git)
-if [[ -n "${ALAN_QUALITY_GIT_DIR:-}" ]]; then
-    git_command+=(--git-dir="$ALAN_QUALITY_GIT_DIR")
-fi
-base_ref="${ALAN_QUALITY_BASE_REF:-HEAD}"
-if [[ "$base_ref" == "0000000000000000000000000000000000000000" ]]; then
-    base_ref="HEAD"
-fi
-
-validate_dependency_baseline() {
-    local baseline="$1"
-    awk -F '|' '
-        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
-        NF != 2 {
-            printf "error: dependency baseline line %d must contain exactly one | separator\n", NR > "/dev/stderr"
-            failed = 1
-            next
-        }
-        $1 !~ /^(alan|alan-[a-z0-9-]+)$/ {
-            printf "error: dependency baseline line %d has invalid package %s\n", NR, $1 > "/dev/stderr"
-            failed = 1
-        }
-        previous_package != "" && $1 <= previous_package {
-            printf "error: dependency baseline packages must be unique and sorted: %s\n", $1 > "/dev/stderr"
-            failed = 1
-        }
-        {
-            previous_package = $1
-            if ($2 ~ /^ / || $2 ~ / $/ || $2 ~ /  /) {
-                printf "error: dependency baseline for %s has invalid spacing\n", $1 > "/dev/stderr"
-                failed = 1
-            }
-            count = split($2, dependencies, " ")
-            previous_dependency = ""
-            for (i = 1; i <= count; i++) {
-                dependency = dependencies[i]
-                if (dependency == "") {
-                    continue
-                }
-                if (dependency == "alan") {
-                    printf "error: %s cannot accept the root alan composition crate as a dependency\n", $1 > "/dev/stderr"
-                    failed = 1
-                } else if (dependency !~ /^alan-[a-z0-9-]+$/) {
-                    printf "error: dependency baseline for %s has invalid dependency %s\n", $1, dependency > "/dev/stderr"
-                    failed = 1
-                }
-                if (previous_dependency != "" && dependency <= previous_dependency) {
-                    printf "error: dependencies for %s must be unique and sorted: %s\n", $1, dependency > "/dev/stderr"
-                    failed = 1
-                }
-                previous_dependency = dependency
-            }
-        }
-        END { exit failed }
-    ' "$baseline"
-}
-
-direct_alan_dependencies() {
-    cargo tree -p "$1" --locked --all-features --depth 1 --edges normal --prefix none \
-        --no-dedupe \
-        --target all \
-        | awk 'NR > 1 && ($1 == "alan" || $1 ~ /^alan-/) { print $1 }' \
-        | sort -u \
-        | paste -sd ' ' -
-}
-
-direct_dependencies() {
-    cargo tree -p "$1" --locked --all-features --depth 1 --edges normal --prefix none \
-        --no-dedupe \
-        --target all \
-        | awk 'NR > 1 { print $1 }' \
-        | sort -u
-}
-
-check_dependencies() {
-    local package="$1"
-    local expected="$2"
-    local actual
-    actual="$(direct_alan_dependencies "$package")"
-    if [[ "$actual" != "$expected" ]]; then
-        printf 'error: %s normal Alan dependencies\n  expected: %s\n  actual:   %s\n' \
-            "$package" "${expected:-<none>}" "${actual:-<none>}" >&2
-        failed=1
-    fi
-}
-
-check_alan_gui_dependencies() {
-    if [[ ! -f "$ROOT/apps/alan-gui/Cargo.toml" ]]; then
-        return
-    fi
-    local gui_actual
-    gui_actual="$(
-        cargo tree --manifest-path "$ROOT/apps/alan-gui/Cargo.toml" \
-            --locked --all-features --depth 1 --edges normal --prefix none \
-            --no-dedupe \
-            --target all \
-            | awk 'NR > 1 && ($1 == "alan" || $1 ~ /^alan-/) { print $1 }' \
-            | sort -u \
-            | paste -sd ' ' -
-    )"
-    local gui_expected="alan-agent-protocol alan-ap alan-shell"
-    if [[ "$gui_actual" != "$gui_expected" ]]; then
-        printf 'error: alan-gui normal Alan dependencies\n  expected: %s\n  actual:   %s\n' \
-            "$gui_expected" "${gui_actual:-<none>}" >&2
-        failed=1
-    fi
-}
 
 cd "$ROOT"
 
-if [[ "${1:-}" == "--gui-only" ]]; then
-    check_alan_gui_dependencies
-    if [[ "$failed" -ne 0 ]]; then
-        exit 1
-    fi
-    printf 'Rust architecture dependency gate passed (alan-gui).\n'
-    exit 0
-fi
+exec python3 - "$ROOT" "$BASELINE" "$BASELINE_REL" "${1:-}" <<'PY'
+import json
+import os
+import re
+import subprocess
+import sys
 
-validate_dependency_baseline "$BASELINE"
+root, baseline_path, baseline_rel, mode = sys.argv[1:5]
+failed = False
 
-if ! "${git_command[@]}" cat-file -e "$base_ref^{commit}" 2>/dev/null; then
-    printf 'error: Rust dependency ratchet base is not a commit: %s\n' "$base_ref" >&2
-    exit 1
-fi
+PKG_RE = re.compile(r"^(alan|alan-[a-z0-9-]+)$")
+DEP_RE = re.compile(r"^alan-[a-z0-9-]+$")
+FORBIDDEN_KERNEL_DEPS = (
+    "alan-agent-engine",
+    "alan-agent-protocol",
+    "alan-llm",
+    "alan-tools",
+    "reqwest",
+    "ratatui",
+    "crossterm",
+)
+FORBIDDEN_KERNEL_SRC_RE = re.compile(
+    r"alan_agent_engine|alan_agent_protocol|agent_capability|ViewModel|renderer_host"
+)
 
-if "${git_command[@]}" cat-file -e "$base_ref:$BASELINE_REL" 2>/dev/null; then
-    "${git_command[@]}" show "$base_ref:$BASELINE_REL" >"$base_baseline"
-    validate_dependency_baseline "$base_baseline"
-    awk -F '|' '
-        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
-        NR == FNR {
-            count = split($2, dependencies, " ")
-            for (i = 1; i <= count; i++) {
-                if (dependencies[i] != "") {
-                    previous[$1 SUBSEP dependencies[i]] = 1
-                }
-            }
-            next
-        }
-        {
-            count = split($2, dependencies, " ")
-            for (i = 1; i <= count; i++) {
-                dependency = dependencies[i]
-                # The root CLI composes the terminal renderer, and the OS Host
-                # composes existing Core Tools for the Root Agent. OS Host reads
-                # UiInputStatus from the protocol alphabet for the embed stream,
-                # and binds CowWorkspaceManager to BranchWorkspacePort (/mnt/branch).
-                # Keep every other new Alan-crate edge forbidden by this ratchet.
-                if (dependency != "" && !($1 == "alan" && dependency == "alan-terminal-ui") && !($1 == "alan-os-host" && dependency == "alan-tools") && !($1 == "alan-os-host" && dependency == "alan-agent-protocol") && !($1 == "alan-os-host" && dependency == "alan-branchfs") && !(($1 == "alan-app-sdk" || $1 == "alan-guest-mount") && dependency == "alan-ap") && !(($1 SUBSEP dependency) in previous)) {
-                    printf "error: Rust dependency allowance expanded: %s -> %s\n", $1, dependency > "/dev/stderr"
-                    failed = 1
-                }
-            }
-        }
-        END { exit failed }
-    ' "$base_baseline" "$BASELINE"
-else
-    printf 'Rust dependency ratchet baseline established relative to %s.\n' "$base_ref"
-fi
 
-dependency_expectations=()
-while IFS= read -r expectation; do
-    if [[ -z "$expectation" || "$expectation" == \#* ]]; then
-        continue
-    fi
-    dependency_expectations+=("$expectation")
-done < "$BASELINE"
+def err(msg: str) -> None:
+    global failed
+    sys.stderr.write(msg + "\n")
+    failed = True
 
-expected_packages="$({
-    for expectation in "${dependency_expectations[@]}"; do
-        printf '%s\n' "${expectation%%|*}"
-    done
-} | sort -u)"
-workspace_packages="$(
-    cargo tree --workspace --locked --all-features --depth 0 --prefix none \
-        | awk 'NF { print $1 }' \
-        | sort -u
-)"
-if [[ "$workspace_packages" != "$expected_packages" ]]; then
-    printf 'error: Rust architecture inventory does not cover the complete workspace\n' >&2
-    printf '  expected inventory:\n%s\n' "$expected_packages" >&2
-    printf '  actual workspace:\n%s\n' "$workspace_packages" >&2
-    failed=1
-fi
 
-for expectation in "${dependency_expectations[@]}"; do
-    check_dependencies "${expectation%%|*}" "${expectation#*|}"
-done
+def cargo_metadata(manifest: str | None = None) -> dict:
+    base = ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]
+    if manifest is not None:
+        base.extend(["--manifest-path", manifest])
+    # Try --offline first for maximum speed; fall back if offline index is missing.
+    for extra in (["--offline"], []):
+        proc = subprocess.run(base + extra, cwd=root, capture_output=True, text=True)
+        if proc.returncode == 0:
+            return json.loads(proc.stdout)
+        last_err = proc.stderr.strip()
+    sys.stderr.write(f"error: cargo metadata failed: {last_err}\n")
+    sys.exit(1)
 
-kernel_dependencies="$(direct_dependencies alan-kernel)"
-for forbidden in alan-agent-engine alan-agent-protocol alan-llm alan-tools reqwest ratatui crossterm; do
-    if printf '%s\n' "$kernel_dependencies" | rg --fixed-strings --line-regexp --quiet "$forbidden"; then
-        printf 'error: alan-kernel must not depend on %s\n' "$forbidden" >&2
-        failed=1
-    fi
-done
 
-if rg -n \
-    -e 'alan_agent_engine' \
-    -e 'alan_agent_protocol' \
-    -e 'agent_capability' \
-    -e 'ViewModel' \
-    -e 'renderer_host' \
-    crates/kernel/src >&2
-then
-    printf 'error: alan-kernel source references a forbidden runtime or renderer concept\n' >&2
-    failed=1
-fi
+def direct_normal_deps(pkg: dict) -> list[str]:
+    names = {
+        dep["name"]
+        for dep in pkg.get("dependencies", [])
+        if dep.get("kind") is None
+    }
+    return sorted(names)
 
-check_alan_gui_dependencies
 
-if [[ "$failed" -ne 0 ]]; then
-    exit 1
-fi
+def direct_alan_deps(pkg: dict) -> str:
+    return " ".join(
+        name for name in direct_normal_deps(pkg) if name == "alan" or name.startswith("alan-")
+    )
 
-printf 'Rust architecture dependency gate passed.\n'
+
+def check_alan_gui_dependencies() -> None:
+    gui_manifest = os.path.join(root, "apps", "alan-gui", "Cargo.toml")
+    if not os.path.isfile(gui_manifest):
+        return
+    meta = cargo_metadata(gui_manifest)
+    pkg = next((p for p in meta["packages"] if p["name"] == "alan-gui"), None)
+    gui_actual = direct_alan_deps(pkg) if pkg is not None else ""
+    gui_expected = "alan-agent-protocol alan-ap alan-shell"
+    if gui_actual != gui_expected:
+        err(
+            "error: alan-gui normal Alan dependencies\n"
+            f"  expected: {gui_expected or '<none>'}\n"
+            f"  actual:   {gui_actual or '<none>'}"
+        )
+
+
+def parse_and_validate_baseline(text: str) -> list[tuple[str, list[str]]]:
+    entries: list[tuple[str, list[str]]] = []
+    local_failed = False
+    prev_pkg = ""
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        parts = raw.split("|")
+        if len(parts) != 2:
+            sys.stderr.write(
+                f"error: dependency baseline line {lineno} must contain exactly one | separator\n"
+            )
+            local_failed = True
+            continue
+        pkg, deps_raw = parts
+        if not PKG_RE.match(pkg):
+            sys.stderr.write(
+                f"error: dependency baseline line {lineno} has invalid package {pkg}\n"
+            )
+            local_failed = True
+        if prev_pkg and pkg <= prev_pkg:
+            sys.stderr.write(
+                f"error: dependency baseline packages must be unique and sorted: {pkg}\n"
+            )
+            local_failed = True
+        prev_pkg = pkg
+        if deps_raw.startswith(" ") or deps_raw.endswith(" ") or "  " in deps_raw:
+            sys.stderr.write(
+                f"error: dependency baseline for {pkg} has invalid spacing\n"
+            )
+            local_failed = True
+        deps = [d for d in deps_raw.split(" ") if d]
+        prev_dep = ""
+        for dep in deps:
+            if dep == "alan":
+                sys.stderr.write(
+                    f"error: {pkg} cannot accept the root alan composition crate as a dependency\n"
+                )
+                local_failed = True
+            elif not DEP_RE.match(dep):
+                sys.stderr.write(
+                    f"error: dependency baseline for {pkg} has invalid dependency {dep}\n"
+                )
+                local_failed = True
+            if prev_dep and dep <= prev_dep:
+                sys.stderr.write(
+                    f"error: dependencies for {pkg} must be unique and sorted: {dep}\n"
+                )
+                local_failed = True
+            prev_dep = dep
+        entries.append((pkg, deps))
+    if local_failed:
+        sys.exit(1)
+    return entries
+
+
+if mode == "--gui-only":
+    check_alan_gui_dependencies()
+    if failed:
+        sys.exit(1)
+    print("Rust architecture dependency gate passed (alan-gui).")
+    sys.exit(0)
+
+with open(baseline_path, encoding="utf-8") as fh:
+    current_entries = parse_and_validate_baseline(fh.read())
+
+git_cmd = ["git"]
+git_dir = os.environ.get("ALAN_QUALITY_GIT_DIR", "")
+if git_dir:
+    git_cmd.append(f"--git-dir={git_dir}")
+base_ref = os.environ.get("ALAN_QUALITY_BASE_REF", "") or "HEAD"
+if base_ref == "0000000000000000000000000000000000000000":
+    base_ref = "HEAD"
+
+if subprocess.run(git_cmd + ["cat-file", "-e", f"{base_ref}^{{commit}}"], cwd=root, capture_output=True).returncode != 0:
+    sys.stderr.write(f"error: Rust dependency ratchet base is not a commit: {base_ref}\n")
+    sys.exit(1)
+
+if subprocess.run(git_cmd + ["cat-file", "-e", f"{base_ref}:{baseline_rel}"], cwd=root, capture_output=True).returncode == 0:
+    base_text = subprocess.check_output(git_cmd + ["show", f"{base_ref}:{baseline_rel}"], cwd=root, text=True)
+    prev_entries = parse_and_validate_baseline(base_text)
+    previous = {(pkg, dep) for pkg, deps in prev_entries for dep in deps}
+    ratchet_failed = False
+    for pkg, deps in current_entries:
+        for dep in deps:
+            allowed_exception = (
+                (pkg == "alan" and dep == "alan-terminal-ui")
+                or (pkg == "alan-os-host" and dep in ("alan-tools", "alan-agent-protocol", "alan-branchfs"))
+                or (pkg in ("alan-app-sdk", "alan-guest-mount") and dep == "alan-ap")
+            )
+            if not allowed_exception and (pkg, dep) not in previous:
+                sys.stderr.write(f"error: Rust dependency allowance expanded: {pkg} -> {dep}\n")
+                ratchet_failed = True
+    if ratchet_failed:
+        sys.exit(1)
+else:
+    print(f"Rust dependency ratchet baseline established relative to {base_ref}.")
+
+meta = cargo_metadata()
+workspace_ids = set(meta.get("workspace_members", []))
+ws_packages = {
+    pkg["name"]: pkg
+    for pkg in meta["packages"]
+    if pkg["id"] in workspace_ids
+}
+
+expected_packages = sorted({pkg for pkg, _ in current_entries})
+actual_packages = sorted(ws_packages.keys())
+if actual_packages != expected_packages:
+    err(
+        "error: Rust architecture inventory does not cover the complete workspace\n"
+        "  expected inventory:\n" + "\n".join(expected_packages) + "\n"
+        "  actual workspace:\n" + "\n".join(actual_packages)
+    )
+
+for pkg_name, expected_deps in current_entries:
+    expected_str = " ".join(expected_deps)
+    pkg = ws_packages.get(pkg_name)
+    actual_str = direct_alan_deps(pkg) if pkg is not None else ""
+    if actual_str != expected_str:
+        err(
+            f"error: {pkg_name} normal Alan dependencies\n"
+            f"  expected: {expected_str or '<none>'}\n"
+            f"  actual:   {actual_str or '<none>'}"
+        )
+
+kernel_pkg = ws_packages.get("alan-kernel")
+if kernel_pkg is not None:
+    kernel_deps = set(direct_normal_deps(kernel_pkg))
+    for forbidden in FORBIDDEN_KERNEL_DEPS:
+        if forbidden in kernel_deps:
+            err(f"error: alan-kernel must not depend on {forbidden}")
+
+kernel_src = os.path.join(root, "crates", "kernel", "src")
+if os.path.isdir(kernel_src):
+    hits = []
+    for dirpath, _, filenames in os.walk(kernel_src):
+        for fname in sorted(filenames):
+            fpath = os.path.join(dirpath, fname)
+            rel = os.path.relpath(fpath, root).replace(os.sep, "/")
+            try:
+                with open(fpath, encoding="utf-8", errors="ignore") as fh:
+                    for lineno, line in enumerate(fh, start=1):
+                        if FORBIDDEN_KERNEL_SRC_RE.search(line):
+                            hits.append(f"{rel}:{lineno}:{line.rstrip()}")
+            except OSError:
+                continue
+    if hits:
+        sys.stderr.write("\n".join(hits) + "\n")
+        err("error: alan-kernel source references a forbidden runtime or renderer concept")
+
+check_alan_gui_dependencies()
+
+if failed:
+    sys.exit(1)
+
+print("Rust architecture dependency gate passed.")
+PY

@@ -19,10 +19,29 @@ if [[ "$base_ref" == "0000000000000000000000000000000000000000" ]]; then
 fi
 
 cd "$ROOT"
-while IFS= read -r file; do
-    lines="$(wc -l < "$file" | tr -d ' ')"
-    printf '%s %s\n' "$file" "$lines"
-done < <(rg --files crates apps/alan-gui -g '*.rs' | sort) > "$inventory"
+python3 - "$ROOT" > "$inventory" <<'PY'
+import os, sys
+
+root = sys.argv[1]
+results = []
+for top in ("crates", "apps/alan-gui"):
+    base = os.path.join(root, top)
+    if not os.path.isdir(base):
+        continue
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = [d for d in dirnames if d not in (".git", "target", "node_modules")]
+        for name in filenames:
+            if name.endswith(".rs"):
+                full = os.path.join(dirpath, name)
+                rel = os.path.relpath(full, root).replace(os.sep, "/")
+                with open(full, "rb") as fh:
+                    lines = fh.read().count(b"\n")
+                results.append((rel, lines))
+
+results.sort(key=lambda item: item[0].encode("utf-8"))
+for rel, lines in results:
+    sys.stdout.write(f"{rel} {lines}\n")
+PY
 
 awk -v max="$MAX_LINES" '
     NR == FNR {

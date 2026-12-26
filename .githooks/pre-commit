@@ -24,11 +24,28 @@ if ! git diff --quiet || [[ -n "$untracked" ]]; then
     ALAN_QUALITY_GIT_DIR="$(git rev-parse --absolute-git-dir)"
 fi
 
-(
-    cd "$quality_root"
-    cargo fmt --all -- --check
-    "$quality_root/scripts/check-rust-source-size.sh"
-    "$quality_root/scripts/check-rust-architecture.sh"
-    "$quality_root/scripts/check-host-source-boundaries.sh"
-    bash "$quality_root/scripts/check-openspec-current-surfaces.sh"
-)
+python3 - "$quality_root" <<'PY'
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import subprocess, sys
+
+qroot = sys.argv[1]
+checks = [
+    ("fmt", ["cargo", "fmt", "--all", "--", "--check"]),
+    ("source-size", [f"{qroot}/scripts/check-rust-source-size.sh"]),
+    ("arch", [f"{qroot}/scripts/check-rust-architecture.sh"]),
+    ("host-boundaries", [f"{qroot}/scripts/check-host-source-boundaries.sh"]),
+    ("openspec-surface", ["bash", f"{qroot}/scripts/check-openspec-current-surfaces.sh"]),
+]
+failures = []
+with ThreadPoolExecutor(max_workers=len(checks)) as pool:
+    futs = {pool.submit(subprocess.run, cmd, cwd=qroot, capture_output=True, text=True): name for name, cmd in checks}
+    for fut in as_completed(futs):
+        name = futs[fut]
+        res = fut.result()
+        if res.returncode != 0:
+            failures.append((name, res.returncode, res.stdout, res.stderr))
+if failures:
+    for name, rc, out, err in sorted(failures):
+        sys.stderr.write(f"\n=== pre-commit FAILED: {name} (exit {rc}) ===\n{out}{err}")
+    sys.exit(1)
+PY

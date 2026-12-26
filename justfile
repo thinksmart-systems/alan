@@ -54,9 +54,39 @@ guard-host-source-boundaries:
 guard-openspec-current-surfaces:
     bash scripts/check-openspec-current-surfaces.sh
 
-# Fast (<10s) static inner-loop gate for coding agents
-fast-check: ast-check source-size arch guard-host-source-boundaries dead-exports guard-openspec-current-surfaces
-    @echo "✅ Fast static checks passed"
+# Fast (<3s) parallel static inner-loop gate for coding agents
+fast-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    python3 - <<'PY'
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    import subprocess, sys
+    checks = [
+        ("ast-check", ["just", "ast-check"]),
+        ("source-size", ["./scripts/check-rust-source-size.sh"]),
+        ("arch", ["./scripts/check-rust-architecture.sh"]),
+        ("host-boundaries", ["./scripts/check-host-source-boundaries.sh"]),
+        ("dead-exports", ["python3", "scripts/check-dead-exports.py"]),
+        ("openspec-surface", ["bash", "scripts/check-openspec-current-surfaces.sh"]),
+    ]
+    failures = []
+    with ThreadPoolExecutor(max_workers=len(checks)) as pool:
+        futs = {pool.submit(subprocess.run, cmd, capture_output=True, text=True): name for name, cmd in checks}
+        for fut in as_completed(futs):
+            name = futs[fut]
+            res = fut.result()
+            if res.returncode != 0:
+                failures.append((name, res.returncode, res.stdout, res.stderr))
+    if failures:
+        for name, rc, out, err in sorted(failures):
+            sys.stderr.write(f"\n=== FAILED: {name} (exit {rc}) ===\n{out}{err}")
+        sys.exit(1)
+    print("✅ Fast static checks passed (6 parallel gates)")
+    PY
+
+# Change-aware fast verification loop (static fast-check + affected crates clippy & nextest)
+verify-fast base="origin/main":
+    python3 scripts/verify-changed.py --base {{base}}
 
 # Run OpenSpec guard fixtures, current-surface checks, and strict validation
 openspec-check:
@@ -78,7 +108,7 @@ deny:
     cargo deny --manifest-path apps/alan-gui/Cargo.toml check
     cargo deny --manifest-path apps/alan-ios/Cargo.toml --config scripts/alan-ios-deny.toml check
 
-# Run Quint formal specification typecheck, trace tests, and bounded invariant simulation
+# Run Quint formal specification typecheck, trace tests, and bounded invariant simulation (parallel)
 formal-check:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -86,20 +116,42 @@ formal-check:
         printf 'error: quint is not installed (install via: npm install -g @informalsystems/quint@0.35.0)\n' >&2
         exit 1
     fi
-    quint typecheck formal/mountfs_lifecycle.qnt
-    quint run --backend=typescript --invariant=safetyInv --max-samples=1000 --max-steps=50 formal/mountfs_lifecycle.qnt
-    quint typecheck formal/agent_transition.qnt
-    quint test --backend=typescript formal/agent_transition.qnt
-    quint run --backend=typescript --invariant=safetyInv --max-samples=1000 --max-steps=50 formal/agent_transition.qnt
-    quint typecheck formal/ios_pairing_lifecycle.qnt
-    quint test --backend=typescript formal/ios_pairing_lifecycle.qnt
-    quint run --backend=typescript --invariant=safetyInv --max-samples=1000 --max-steps=50 formal/ios_pairing_lifecycle.qnt
-    quint typecheck formal/remote_delegation.qnt
-    quint test --backend=typescript formal/remote_delegation.qnt
-    quint run --backend=typescript --invariant=safetyInv --max-samples=1000 --max-steps=50 formal/remote_delegation.qnt
-    quint typecheck formal/taint_and_takeover.qnt
-    quint test --backend=typescript formal/taint_and_takeover.qnt
-    quint run --backend=typescript --invariant=safetyInv --max-samples=1000 --max-steps=50 formal/taint_and_takeover.qnt
+    python3 - <<'PY'
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    import subprocess, sys
+
+    specs = [
+        ("formal/mountfs_lifecycle.qnt", False),
+        ("formal/agent_transition.qnt", True),
+        ("formal/ios_pairing_lifecycle.qnt", True),
+        ("formal/remote_delegation.qnt", True),
+        ("formal/taint_and_takeover.qnt", True),
+    ]
+
+    def run_spec(item):
+        spec, has_tests = item
+        cmds = [["quint", "typecheck", spec]]
+        if has_tests:
+            cmds.append(["quint", "test", "--backend=typescript", spec])
+        cmds.append(["quint", "run", "--backend=typescript", "--invariant=safetyInv", "--max-samples=1000", "--max-steps=50", spec])
+        for cmd in cmds:
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            if proc.returncode != 0:
+                return spec, proc.returncode, proc.stdout, proc.stderr
+        return spec, 0, "", ""
+
+    failures = []
+    with ThreadPoolExecutor(max_workers=len(specs)) as pool:
+        for fut in as_completed([pool.submit(run_spec, s) for s in specs]):
+            spec, rc, out, err = fut.result()
+            if rc != 0:
+                failures.append((spec, rc, out, err))
+    if failures:
+        for spec, rc, out, err in sorted(failures):
+            sys.stderr.write(f"\n=== FAILED: {spec} (exit {rc}) ===\n{out}{err}")
+        sys.exit(1)
+    print("✅ All 5 Quint specs passed in parallel")
+    PY
 
 # Symbolically check reachable lifecycle states through four transitions (Java 21).
 formal-verify:
@@ -244,8 +296,8 @@ harness-compaction:
 harness-compaction-ci:
     bash scripts/harness/run_compaction_suite.sh --ci-blocking
 
-# Coding agent verification loop (run after code changes)
-verify: quality test smoke
+# Coding agent verification loop (run after code changes; smoke_test runs inside `just test`)
+verify: quality test
     @echo "✅ Core flows verified"
 
 # Full local verification
