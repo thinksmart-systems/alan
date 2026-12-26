@@ -122,6 +122,20 @@ pub(crate) struct AgentEntry {
 }
 
 impl AgentEntry {
+    /// Use the workspace for an unnamed root. Unnamed children still need distinct labels.
+    pub(crate) fn display_title(&self) -> &str {
+        match self.title.trim() {
+            "" | "Root" | "root" | "Agent" | "Process" | "Subagent" => {
+                if self.path_badge == "root" {
+                    &self.instance_label
+                } else {
+                    &self.path_badge
+                }
+            }
+            title => title,
+        }
+    }
+
     pub(crate) fn row_key(&self) -> String {
         let content_sig = crate::model::content_hash(&(
             &self.preview,

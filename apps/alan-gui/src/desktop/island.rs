@@ -1,6 +1,6 @@
 //! Centered `Alan` Dynamic Island and unified anchored Island Drawer.
 //!
-//! Unifies the dead-center `Alan` wordmark + graphic-first live-status capsule
+//! Unifies the dead-center `Alan` wordmark + live status controls
 //! in the 40pt System Bar with the anchored floating Yield Strip (Mode A) and
 //! minimalist Needs You + Live Agents Drawer (Mode B). All status counts are
 //! projected globally across every live instance and are never filtered by the
@@ -71,12 +71,6 @@ impl IslandVisualState {
             Self::Active { running, .. } | Self::NeedsYou { running, .. } => running > 0,
             Self::Quiet => false,
         }
-    }
-
-    /// True when the Island renders as an expanded semantic capsule rather than
-    /// the quiet `Alan` wordmark alone.
-    pub(crate) fn is_expanded(self) -> bool {
-        !matches!(self, Self::Quiet)
     }
 }
 
@@ -218,7 +212,6 @@ mod tests {
         let empty = MonitorSummary::default();
         let quiet = classify_island_state(empty);
         assert_eq!(quiet, IslandVisualState::Quiet);
-        assert!(!quiet.is_expanded());
         assert_eq!(quiet.needs_you_count(), 0);
         assert_eq!(quiet.right_wing_count(), 0);
         assert!(!quiet.is_running_dot());
@@ -250,7 +243,6 @@ mod tests {
                 held_or_paused: 0,
             }
         );
-        assert!(running_state.is_expanded());
         assert_eq!(running_state.needs_you_count(), 0);
         assert_eq!(running_state.right_wing_count(), 2);
         assert!(running_state.is_running_dot());
@@ -272,7 +264,6 @@ mod tests {
                 held_or_paused: 1,
             }
         );
-        assert!(paused_state.is_expanded());
         assert_eq!(paused_state.needs_you_count(), 0);
         assert_eq!(paused_state.right_wing_count(), 1);
         assert!(!paused_state.is_running_dot());
@@ -449,6 +440,40 @@ mod tests {
     }
 
     #[test]
+    fn switching_wings_changes_filter_without_closing_or_changing_scope() {
+        use crate::desktop::agents_monitor::MonitorFilter::{NeedsYou, Running};
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            (
+                column()
+                    .child(bar_island(store))
+                    .child(island_overlay(store)),
+                store,
+            )
+        });
+        use crate::desktop::scope::{HostScope, NamespaceScope};
+        let local = || NamespaceScope::Host(HostScope::LocalNative);
+        harness.with_agent(move |_| {
+            store.desktop.scope.set(local());
+            store.toggle_monitor_filter(NeedsYou);
+        });
+        harness.with_agent(move |_| {
+            assert!(store.desktop.agents_monitor.get());
+            assert_eq!(store.desktop.monitor_filter.get(), NeedsYou);
+            store.yield_inspect_open.set(true);
+            store.toggle_monitor_filter(Running);
+            assert!(!store.yield_inspect_open.get());
+        });
+        harness.with_agent(move |_| {
+            assert!(store.desktop.agents_monitor.get());
+            assert_eq!(store.desktop.monitor_filter.get(), Running);
+            assert_eq!(store.desktop.scope.get(), local());
+            store.toggle_monitor_filter(Running);
+            assert!(!store.desktop.agents_monitor.get());
+        });
+    }
+
+    #[test]
     fn island_views_mount_cleanly_with_host_badge_signals() {
         let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
             let store = Store::new();
@@ -487,9 +512,9 @@ mod tests {
 
             // Toggle expanded Island drawer open and closed cleanly.
             assert!(!store.desktop.agents_monitor.get_untracked());
-            store.toggle_agents_monitor();
+            store.toggle_monitor_filter(crate::desktop::agents_monitor::MonitorFilter::All);
             assert!(store.desktop.agents_monitor.get_untracked());
-            store.toggle_agents_monitor();
+            store.toggle_monitor_filter(crate::desktop::agents_monitor::MonitorFilter::All);
             assert!(!store.desktop.agents_monitor.get_untracked());
         });
     }

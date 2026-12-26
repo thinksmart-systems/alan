@@ -79,7 +79,7 @@ Submitting a prompt from the Composer SHALL immediately render the user's messag
 - **AND** the Dock tracks the actual widths of tiles in the active Namespace scope and the tile returns to its preferred width when space permits
 
 ### Requirement: Desktop surfaces SHALL distinguish the shared workspace, windows and controls
-All `apps/alan-gui` surfaces SHALL use a single inset desktop with separate flat windows, rounded controls and a centered `Alan` Dynamic Island capsule, keep internal runtime jargon out of primary chrome, prefill and focus Composer when clicking Starter Prompts, and update theme colors reactively without remounting the view tree.
+All `apps/alan-gui` surfaces SHALL use a single inset desktop with separate flat windows, rounded controls and a centered `Alan` Dynamic Island, keep internal runtime jargon out of primary chrome, prefill and focus Composer when clicking Starter Prompts, and update theme colors reactively without remounting the view tree.
 
 #### Scenario: Starter Prompt prefills without blind submission
 - **WHEN** the user clicks a Starter Prompt on the Project Launchpad
@@ -183,7 +183,7 @@ The Composer SHALL present one primary action and keep interruption accessible. 
 - **AND** General keyboard shortcuts can swap the two send shortcuts without changing the buttons or idle submission
 
 ### Requirement: Top-left Namespace Switcher SHALL filter workspaces non-destructively across local and remote Hosts
-`Alan.app` SHALL place a compact Namespace Switcher capsule at the top-left of the 40 pt System Bar defaulting to `All Namespaces` (`All` on narrow widths) and opening a two-level Host-to-Namespace popover (`This Mac · Host-Native`, `Local VM · default`, and `Alan Anywhere` peers) that absorbs the `Local VM` top-bar pill and filters workspace tiles and the Dock non-destructively without stopping Agents or losing drafts.
+`Alan.app` SHALL place a compact Namespace Switcher at the top-left of the 40 pt System Bar defaulting to `All Namespaces` (`All` on narrow widths) and opening a two-level Host-to-Namespace popover (`This Mac · Host-Native`, `Local VM · default`, and `Alan Anywhere` peers) that absorbs the `Local VM` top-bar pill and filters workspace tiles and the Dock non-destructively without stopping Agents or losing drafts.
 
 #### Scenario: Filter workspace non-destructively by Host and Namespace
 - **WHEN** the user selects a specific Host or Namespace (such as `Local VM` or a paired remote peer's project domain) in the top-left Namespace Switcher
@@ -193,7 +193,7 @@ The Composer SHALL present one primary action and keep interruption accessible. 
 
 #### Scenario: Manage Local VM and Alan Anywhere peers inline from the switcher
 - **WHEN** the user opens the Namespace Switcher popover
-- **THEN** each Host groups only `Personal` and active/open project domains (never a second full project sidebar), and the capsule compacts `All Namespaces` to `All` on narrow widths
+- **THEN** each Host groups only `Personal` and active/open project domains (never a second full project sidebar), and the switcher compacts `All Namespaces` to `All` on narrow widths
 - **AND** `Local VM · default` displays its truthful lifecycle state (`Running`, `Stopped`, or `Unavailable`) with inline `Boot` or stop/open controls without a separate right-side `Local VM` top-bar pill
 - **AND** paired `Alan Anywhere` peers display truthful connection indicators (`Direct`, `Relay`, `Reconnecting`, or `Offline`) with inline `Attach` or `Disconnect` controls and active namespaces when attached
 - **AND** the popover footer links directly to device pairing and workstation settings
@@ -212,16 +212,18 @@ The Composer SHALL present one primary action and keep interruption accessible. 
 - **WHEN** zero Agents are running or paused and zero Yields are pending
 - **THEN** the centered Dynamic Island renders only the pure flat `Alan` wordmark without capsule border, fill, or hardware notch styling, and the retired top-left `Agents Monitor` button, top-left floating `yield_notification` card, and disconnected centered `Agents Monitor` modal are absent
 - **WHEN** one or more Agents run or pause in any Host or Namespace (even one currently hidden by the Namespace Switcher)
-- **THEN** a right wing expands smoothly via spring transition (reduced under macOS Reduce Motion, with zero timers when idle) displaying a compact vector activity or pause glyph and tabular numeral with no verbose text labels or chevrons on the bar capsule, while full descriptive copy remains in the tooltip and accessibility label
+- **THEN** a right wing expands smoothly via spring transition (reduced under macOS Reduce Motion, with zero timers when idle) displaying a compact vector activity or pause glyph and tabular numeral with no verbose text labels or chevrons on the bar, while full descriptive copy remains in the tooltip and accessibility label
 - **WHEN** any attached Agent in any Host or Namespace emits a blocking Yield
-- **THEN** a left amber wing expands smoothly with an attention glyph and global pending count inside a neutral hairline capsule regardless of the active Namespace filter
+- **THEN** a left amber wing expands smoothly with an attention glyph and global pending count directly on the System Bar regardless of the active Namespace filter
+- **AND** the wordmark and counts have no enclosing border or fill. Hover and selection affect only the individual control
 - **AND** across Quiet, Running/Paused, Needs You, Needs You + Running, and every animation frame, the `Alan` wordmark stays locked at `0 pt` horizontal drift from the window midpoint
 
 #### Scenario: Split click targets separate Alan menu from unified Island Drawer
 - **WHEN** the user clicks the `Alan` wordmark inside the Dynamic Island
 - **THEN** the Alan system menu opens and any open Island Drawer closes
-- **WHEN** the user clicks either Dynamic Island status wing
-- **THEN** the unified floating Island Drawer toggles directly beneath the Dynamic Island with smooth enter and exit transitions (honoring macOS Reduce Motion) and the Alan system menu closes
+- **WHEN** the user clicks the pending count, the activity bars, or the pause glyph
+- **THEN** the floating drawer opens beneath Alan with Needs you, Running, or All selected respectively, closing the Alan menu and respecting Reduce Motion
+- **AND** clicking another status changes filters in place, while clicking the selected status closes the drawer. Neither changes the Namespace or active conversation
 - **AND** clicking the transparent click-outside dismissal layer (without dimming the desktop behind a dark modal scrim) or pressing `Esc` dismisses the Island Drawer via LIFO overlay ordering without interrupting running Agents
 
 #### Scenario: Unified Island Drawer triages Yields in place and lists Agents in flat rows
