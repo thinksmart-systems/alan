@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Self-hosted Cloud Linux Workstation bootstrap script (Debian 12 / Ubuntu 24.04, x86_64 & aarch64).
+# Self-hosted Cloud Linux Workstation bootstrap script (Debian 13+ / Ubuntu 24.04+, glibc >= 2.39, x86_64 & aarch64).
 # Usage:
 #   sudo ./bootstrap.sh [--version <latest|beta|vX.Y.Z>] [--local-bin /path/to/alan] [--data-dir /var/lib/alan]
 
