@@ -165,7 +165,7 @@ impl LlmProvider for Probe {
             }
             let left = self
                 .remaining
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .map_err(|_| anyhow::anyhow!("call budget exhausted"))?;
             eprintln!("request {} remaining {}", self.arm, left - 1);
             tokio::time::timeout(std::time::Duration::from_secs(60), provider.generate(req))

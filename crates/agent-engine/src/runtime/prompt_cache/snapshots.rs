@@ -336,13 +336,13 @@ impl CachedSkillsRegistry {
                             &format_skill_availability_issues(&availability_issues),
                         )
                     });
-                unavailable_skill_messages.insert(skill.id.clone(), message.clone());
+                unavailable_skill_messages.insert(skill.id, message);
                 continue;
             }
             if skill.allow_implicit_invocation {
                 listed_skills.push(skill.clone());
             }
-            mentionable_skill_ids.insert(skill.id.clone());
+            mentionable_skill_ids.insert(skill.id);
         }
 
         let delegated_invocation_available =

@@ -690,7 +690,11 @@ struct UsageLine {
 }
 
 fn ratio(used: u64, limit: u64) -> Option<f32> {
-    (limit > 0).then(|| used as f32 / limit as f32)
+    if limit > 0 {
+        Some(used as f32 / limit as f32)
+    } else {
+        None
+    }
 }
 
 fn limit_value(used: u64, max: u64) -> String {
