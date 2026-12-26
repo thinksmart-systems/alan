@@ -153,6 +153,20 @@ pub(super) fn render_yield_triage(store: Store) -> View {
         .child(content)
 }
 
+fn on_preview_idle(
+    hovered: Signal<bool>,
+    focused: Signal<bool>,
+    interactive: Memo<bool>,
+    dismiss: impl Fn() + Clone + 'static,
+) {
+    effect(move || {
+        if !hovered.get() && !focused.get() && interactive.get() {
+            let deadline = set_timeout(std::time::Duration::from_secs(6), dismiss.clone());
+            cleanup(move || deadline.cancel());
+        }
+    });
+}
+
 pub(super) fn render_compact_yield_strip(
     store: Store,
     dismissed: Signal<Vec<String>>,
@@ -193,25 +207,14 @@ pub(super) fn render_compact_yield_strip(
                 let anchor = element_ref();
                 anchor.on_focus_in(move || focused.set(true));
                 anchor.on_focus_out(move || focused.set(false));
-                effect(move || {
-                    if hovered.get() || focused.get() || !interactive.get() {
-                        return;
-                    }
-                    let ids = batch_ids.clone();
-                    drop(set_timeout(std::time::Duration::from_secs(6), move || {
-                        if !hovered.get_untracked()
-                            && !focused.get_untracked()
-                            && interactive.get_untracked()
-                        {
-                            dismissed.update(|hidden| {
-                                for id in ids {
-                                    if !hidden.contains(&id) {
-                                        hidden.push(id);
-                                    }
-                                }
-                            });
+                on_preview_idle(hovered, focused, interactive, move || {
+                    dismissed.update(|hidden| {
+                        for id in &batch_ids {
+                            if !hidden.contains(id) {
+                                hidden.push(id.clone());
+                            }
                         }
-                    }));
+                    });
                 });
                 row()
                     .element_ref(&anchor)
@@ -294,7 +297,7 @@ pub(super) fn bind_panel_motion(mut panel: View, progress: &AnimatedValue) -> Vi
 
 #[cfg(test)]
 mod tests {
-    use super::strip_width;
+    use super::*;
 
     #[test]
     fn strip_width_clamps_cleanly_on_narrow_and_wide_windows() {
@@ -302,5 +305,38 @@ mod tests {
         assert_eq!(strip_width(444.), 420.);
         assert_eq!(strip_width(400.), 376.);
         assert_eq!(strip_width(240.), 280.);
+    }
+
+    #[test]
+    fn preview_requires_six_uninterrupted_idle_seconds() {
+        use std::time::{Duration, SystemTime};
+        let clock = nsh_core::time::Clock::manual(SystemTime::UNIX_EPOCH);
+        let _entered = clock.enter();
+        let (mut h, (hover, focus, hidden)) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let (hover, focus, hidden) = (signal(false), signal(false), signal(false));
+            on_preview_idle(hover, focus, computed(|| true), move || hidden.set(true));
+            (view(), (hover, focus, hidden))
+        });
+        h.flush_tasks();
+        let start = clock.now();
+        for (second, input, active) in [
+            (2, hover, true),
+            (5, hover, false),
+            (7, focus, true),
+            (10, focus, false),
+        ] {
+            clock.advance_to(start + Duration::from_secs(second));
+            h.flush_tasks();
+            h.with_agent(move |_| {
+                assert!(!hidden.get());
+                input.set(active);
+            });
+            h.flush_tasks();
+        }
+        for second in [15, 16] {
+            clock.advance_to(start + Duration::from_secs(second));
+            h.flush_tasks();
+            h.with_agent(move |_| assert_eq!(hidden.get(), second == 16));
+        }
     }
 }
