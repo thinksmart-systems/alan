@@ -1,10 +1,12 @@
 //! A blank view carries a reference only. Drafts belong to the tile until the
 //! user explicitly chooses an operation. Neither a PID nor grants are copied.
-use super::{Id, Store, Target, current, instance, layout::Environment};
+use super::scope::{HostScope, NamespaceScope};
+use super::{Id, Store, Target, instance, layout::Environment};
 use crate::{
     components::*,
     host_runner::LaunchMode,
     state::{Link, ProjectAction},
+    workstation::WorkstationPlacement,
 };
 use nsh_core::{
     element::input,
@@ -16,19 +18,25 @@ use serde_json::{Value, json};
 pub(super) fn identity(id: Id, env: &Environment) -> Value {
     let environment = match env {
         Environment::Boot(k) => json!({"boot_id":k}),
-        Environment::Project(k) => json!({"project_key":k}),
-        Environment::Home => Value::Null,
+        Environment::Project(k, Some(WorkstationPlacement::LocalVm)) => {
+            json!({"project_key":k,"placement":"local_vm"})
+        }
+        Environment::Project(k, _) => json!({"project_key":k}),
+        Environment::Home(Some(WorkstationPlacement::LocalVm)) => {
+            json!({"placement":"local_vm"})
+        }
+        Environment::Home(_) => Value::Null,
     };
     json!({"kind":"blank","tile_id":id,"environment":environment})
 }
 
 pub(super) fn label(store: Store, env: &Environment) -> String {
     match env {
-        Environment::Home => "Alan".into(),
+        Environment::Home(_) => "Alan".into(),
         Environment::Boot(k) => instance(store, k)
             .map(|i| i.label())
             .unwrap_or_else(|| "Offline".into()),
-        Environment::Project(k) => store.projects.with(|list| {
+        Environment::Project(k, _) => store.projects.with(|list| {
             list.iter()
                 .find(|p| &p.project_key == k)
                 .map(|p| p.display_name())
@@ -49,51 +57,31 @@ impl Store {
         })
     }
 
-    pub(crate) fn new_unbound_view(&self) {
-        self.open_tile(Target::Blank(Environment::Home), true);
-    }
-
-    pub(super) fn new_environment(&self) -> Environment {
-        let source = self
-            .desktop
-            .board
-            .with_untracked(|b| b.active.and_then(|id| b.tile(id)).map(|t| t.target.clone()))
-            .unwrap_or_else(|| current(*self));
-        match source {
-            Target::Agent(k, agent) => {
-                if let Some(project_key) = self.project_key_for_scoped_agent(&k, &agent) {
-                    Environment::Project(project_key)
-                } else if instance(*self, &k).is_some_and(|i| i.is_scratchpad())
-                    || self.is_ephemeral_scoped_agent(&k, &agent)
-                {
-                    Environment::Home
-                } else {
-                    Environment::Boot(k)
-                }
-            }
-            Target::Namespace(k) | Target::Diff(k) => {
-                let scoped_key = instance(*self, &k)
-                    .and_then(|i| self.project_key_for_scoped_agent(&k, &i.agent_path()));
-                if let Some(project_key) = scoped_key {
-                    Environment::Project(project_key)
-                } else if instance(*self, &k).is_some_and(|i| {
-                    i.is_scratchpad() || self.is_ephemeral_scoped_agent(&k, &i.agent_path())
-                }) {
-                    Environment::Home
-                } else {
-                    Environment::Boot(k)
-                }
-            }
-            Target::Project(k) => Environment::Project(k),
-            Target::Blank(e) => e,
-            Target::Home | Target::Settings | Target::Welcome | Target::RestoringSlot(_) => {
-                Environment::Home
-            }
+    fn scope_placement(&self) -> Option<WorkstationPlacement> {
+        match self.desktop.scope.get_untracked() {
+            NamespaceScope::Host(h) | NamespaceScope::Domain { host: h, .. } => match h {
+                HostScope::LocalNative => Some(WorkstationPlacement::LocalHostNative),
+                HostScope::LocalVm => Some(WorkstationPlacement::LocalVm),
+                HostScope::RemotePeer { .. } => None,
+            },
+            NamespaceScope::All => None,
         }
     }
 
+    pub(crate) fn new_unbound_view(&self) {
+        let pin = self.scope_placement();
+        self.open_tile(Target::Blank(Environment::Home(pin)), true);
+    }
+
+    pub(super) fn new_environment(&self) -> Result<Environment, String> {
+        super::scope::new_environment_for_scope(*self, &self.desktop.scope.get_untracked())
+    }
+
     pub(crate) fn new_view(&self) {
-        self.open_tile(Target::Blank(self.new_environment()), true);
+        match self.new_environment() {
+            Ok(env) => self.open_tile(Target::Blank(env), true),
+            Err(msg) => self.toast.set(Some((msg, false))),
+        }
     }
 
     pub(crate) fn leave_blank(&self) {
@@ -110,7 +98,7 @@ impl Store {
     pub(crate) fn recover_blank(&self, body: String) {
         let d = self.desktop;
         d.board.update(|b| {
-            let id = b.open(Target::Blank(Environment::Home), true);
+            let id = b.open(Target::Blank(Environment::Home(None)), true);
             d.blank_text.update(|m| {
                 m.insert(id, body);
             });
@@ -157,24 +145,46 @@ impl Store {
         });
     }
 
+    fn retained_draft_placement(&self, id: Id) -> Option<WorkstationPlacement> {
+        let current_env = self.desktop.board.with_untracked(|b| {
+            b.tile(id).and_then(|t| match &t.target {
+                Target::Blank(env) => Some(env.clone()),
+                _ => None,
+            })
+        });
+        current_env
+            .as_ref()
+            .and_then(|env| self.draft_placement(env))
+            .or_else(|| self.scope_placement())
+    }
+
     pub(crate) fn set_draft_project(&self, id: Id, key: String) {
-        self.set_draft_env(id, Environment::Project(key));
+        let pin = self.retained_draft_placement(id);
+        self.set_draft_env(id, Environment::Project(key, pin));
     }
 
     pub(crate) fn set_draft_home(&self, id: Id) {
-        self.set_draft_env(id, Environment::Home);
+        let pin = self.retained_draft_placement(id);
+        self.set_draft_env(id, Environment::Home(pin));
     }
 
     fn set_draft_env(&self, id: Id, env: Environment) {
+        let target = Target::Blank(env);
+        let mut changed = false;
         self.desktop.board.update(|b| {
             if let Some(tile) = b
                 .tiles
                 .iter_mut()
                 .find(|t| t.id == id && !t.starting && matches!(t.target, Target::Blank(_)))
             {
-                tile.target = Target::Blank(env);
+                tile.target = target.clone();
+                changed = true;
             }
-        })
+        });
+        if changed {
+            self.ensure_target_in_scope(&target);
+            self.desktop.reveal.update(|n| *n += 1);
+        }
     }
 
     fn take_draft_mounts(&self) -> Vec<crate::model::MountChip> {
@@ -184,7 +194,23 @@ impl Store {
         }
         mounts
     }
-    fn ask_from_view(&self, id: Id) -> Result<(), String> {
+    pub(super) fn draft_placement(&self, env: &Environment) -> Option<WorkstationPlacement> {
+        match env {
+            Environment::Home(pin) | Environment::Project(_, pin) => *pin,
+            Environment::Boot(key) => {
+                let is_vm = self.workstation.with_untracked(|w| {
+                    w.status.as_ref().and_then(|s| s.boot_id.as_deref()) == Some(key.as_str())
+                });
+                Some(if is_vm {
+                    WorkstationPlacement::LocalVm
+                } else {
+                    WorkstationPlacement::LocalHostNative
+                })
+            }
+        }
+    }
+
+    pub(super) fn ask_from_view(&self, id: Id) -> Result<(), String> {
         if self.quitting.get_untracked() {
             return Err("Alan is stopping".into());
         }
@@ -218,9 +244,10 @@ impl Store {
             return Err("Enter a question or command".into());
         }
         crate::model::parse_submission_intent(&body)?;
+        let placement_override = self.draft_placement(&env);
         let project = match env {
-            Environment::Home => None,
-            Environment::Project(k) => Some(
+            Environment::Home(_) => None,
+            Environment::Project(k, _) => Some(
                 self.projects
                     .with_untracked(|list| {
                         list.iter()
@@ -273,13 +300,14 @@ impl Store {
             m.insert(id, sent);
         });
         let mounts = self.take_draft_mounts();
-        self.spawn_project_host(
+        self.spawn_project_host_with_placement(
             dir,
             mode,
             self.default_posture.get_untracked(),
             mounts,
             Some((id, temporary)),
             None,
+            placement_override,
         );
         Ok(())
     }
@@ -362,7 +390,14 @@ fn draft_project_selector(
         .hover(|s| s.bg(ink::hover()))
         .cursor_pointer()
         .tooltip(super::hint(move || match env() {
-            Environment::Home => "Temporary workspace · click to choose project".into(),
+            Environment::Home(Some(crate::workstation::WorkstationPlacement::LocalVm)) => {
+                "Temporary workspace · Local VM · click to choose project".into()
+            }
+            Environment::Home(_) => "Temporary workspace · click to choose project".into(),
+            e
+            @ Environment::Project(_, Some(crate::workstation::WorkstationPlacement::LocalVm)) => {
+                format!("{} · Local VM · Project access (RW)", label(store, &e))
+            }
             e => format!("{} · Project access (RW)", label(store, &e)),
         }))
         .on_press(move || {
@@ -377,14 +412,14 @@ fn draft_project_selector(
         ))
         .child(
             body(move || match env() {
-                Environment::Home => "Temporary".into(),
+                Environment::Home(_) => "Temporary".into(),
                 e => label(store, &e),
             })
             .min_w(px(0.))
             .truncate(),
         )
         .child(when(
-            move || env() != Environment::Home,
+            move || !matches!(env(), Environment::Home(_)),
             || caption("RW").text_color(ink::wait),
         ))
         .child(dropdown_chevron(true));
@@ -393,7 +428,7 @@ fn draft_project_selector(
         move || opened.get(),
         move || {
             let cur_env = env();
-            let is_temp = cur_env == Environment::Home;
+            let is_temp = matches!(cur_env, Environment::Home(_));
             let projects = store.projects.get();
             let mut menu = column()
                 .w(px(264.))
@@ -432,7 +467,7 @@ fn draft_project_selector(
                 menu = menu.child(hairline().my(px(3.)));
                 for p in projects {
                     let pkey = p.project_key.clone();
-                    let active_p = cur_env == Environment::Project(pkey.clone());
+                    let active_p = matches!(&cur_env, Environment::Project(k, _) if k == &pkey);
                     let name = p.display_name();
                     menu = menu.child(
                         row()
@@ -542,16 +577,16 @@ pub(super) fn render(store: Store, id: Id) -> View {
     let env = move || {
         d.board.with(|b| match b.tile(id).map(|t| &t.target) {
             Some(Target::Blank(e)) => e.clone(),
-            _ => Environment::Home,
+            _ => Environment::Home(None),
         })
     };
     let brief_domain = move || match env() {
-        Environment::Project(k) => format!("project:{k}"),
+        Environment::Project(k, _) => format!("project:{k}"),
         Environment::Boot(k) => store
             .matched_project_for_instance(&k)
             .map(|p| format!("project:{}", p.project_key))
             .unwrap_or_else(|| "default".to_string()),
-        Environment::Home => "default".to_string(),
+        Environment::Home(_) => "default".to_string(),
     };
     let model_settings = move || store.open_tile(Target::Welcome, false);
     let connect = move || {
@@ -564,6 +599,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
             || store.confirm_quit.get_untracked()
             || store.confirm_action.with_untracked(Option::is_some)
             || d.delegation.get_untracked()
+            || d.scope_open.get_untracked()
             || d.agents_monitor.get_untracked()
             || store.mount_picker_open.get_untracked()
             || store.open_prompt.with_untracked(Option::is_some)
@@ -585,7 +621,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
             }
         }
     };
-    let width = move || d.board.with(|b| b.tile(id).map_or(0., |t| b.width(t) - 2.));
+    let width = move || (store.scoped_width(id) - 2.).max(0.);
     let height = signal(640f32);
     let title_size = move || (width() * 0.035).clamp(23., ts::HERO);
     const PROMPT: &str = "Describe a task, or type ! for a command…";

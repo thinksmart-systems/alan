@@ -1,16 +1,15 @@
 use crate::agent_bridge::{base_state, ids};
-use crate::components::*;
 use crate::model::{Activity, RequestKind, is_reject};
-use crate::state::{Store, preview};
-use crate::{components, decision, state, tape_view};
+use crate::state::Store;
+use crate::{components, state, tape_view};
 use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 use nsh_ui_sdk::nsh_ui_agent::{ActionOutcome, OffPageDescriptor};
 use nsh_ui_sdk::{
-    ButtonParts, ButtonPartsConfig, DialogPartsConfig, DisclosureParts, DisclosurePartsConfig,
-    InputPartsConfig, LayerDismissReason, StatusParts, StatusPartsConfig, TabsPartsConfig,
-    use_button_parts, use_dialog_parts, use_disclosure_parts, use_input_parts, use_layer_stack,
-    use_part, use_revealed_scope_unit, use_status_parts, use_tabs_parts,
+    ButtonPartsConfig, DialogPartsConfig, DisclosurePartsConfig, InputPartsConfig,
+    LayerDismissReason, StatusPartsConfig, TabsPartsConfig, use_button_parts, use_dialog_parts,
+    use_disclosure_parts, use_input_parts, use_layer_stack, use_revealed_scope_unit,
+    use_status_parts, use_tabs_parts,
 };
 use serde_json::{Value, json};
 
@@ -44,6 +43,10 @@ pub(crate) fn handle_escape(store: Store) {
         store.desktop.delegation.set(false);
         return;
     }
+    if store.desktop.scope_open.get_untracked() {
+        store.desktop.scope_open.set(false);
+        return;
+    }
     if store.desktop.agents_monitor.get_untracked() {
         store.desktop.agents_monitor.set(false);
         return;
@@ -64,7 +67,11 @@ pub(crate) fn handle_escape(store: Store) {
     }
 }
 
-fn respond_current_yield_choice(store: Store, want_reject: bool, fallback: &'static str) {
+pub(crate) fn respond_current_yield_choice(
+    store: Store,
+    want_reject: bool,
+    fallback: &'static str,
+) {
     if let Some((_, _, att)) = store.current_yield() {
         let choice = att
             .request
@@ -505,262 +512,6 @@ pub(crate) fn shortcuts(store: Store) {
         },
         move |_| handle_escape(store),
     );
-}
-
-/// A non-modal continuation of the Agents control. Dismissal hides only the
-/// current set of requests. New requests and explicit Inspect reopen the card.
-pub(crate) fn yield_notification(store: Store) -> View {
-    let dismissed = signal(Vec::<String>::new());
-    let pending = computed(move || {
-        store
-            .background_attention()
-            .iter()
-            .map(state::Attention::identity)
-            .collect::<Vec<_>>()
-    });
-    let yield_current_parts = use_part::<StatusParts>(ids::YIELD_CURRENT);
-    let yield_prev_parts = use_part::<ButtonParts>(ids::YIELD_PREV);
-    let yield_next_parts = use_part::<ButtonParts>(ids::YIELD_NEXT);
-    let yield_approve_parts = use_part::<ButtonParts>(ids::YIELD_APPROVE);
-    let yield_deny_parts = use_part::<ButtonParts>(ids::YIELD_DENY);
-    let yield_inspect_parts = use_part::<DisclosureParts>(ids::YIELD_INSPECT_OPEN);
-    let yield_jump_parts = use_part::<ButtonParts>(ids::YIELD_JUMP);
-
-    let notification = when(
-        move || {
-            pending.with(|ids| {
-                !ids.is_empty()
-                    && (store.yield_inspect_open.get()
-                        || dismissed.with(|hidden| ids.iter().any(|id| !hidden.contains(id))))
-            })
-        },
-        move || {
-            let bound_btn = |parts: &Option<ButtonParts>,
-                             label: &'static str,
-                             tone: Tone,
-                             fallback: fn(Store)| {
-                if let Some(p) = parts {
-                    p.bind_trigger_with_presence(button_sized_view(label, tone, BtnSize::Xs))
-                } else {
-                    button_sized(label, tone, BtnSize::Xs, move || fallback(store))
-                }
-            };
-            let prev_btn = bound_btn(&yield_prev_parts, "‹", Tone::Quiet, |s| s.prev_yield());
-            let next_btn = bound_btn(&yield_next_parts, "›", Tone::Quiet, |s| s.next_yield());
-            let inspect_label = move || {
-                if store.yield_inspect_open.get() {
-                    "Hide"
-                } else {
-                    "Inspect"
-                }
-            };
-            let inspect_btn = if let Some(d) = &yield_inspect_parts {
-                d.bind_trigger(
-                    button_sized_view(inspect_label, Tone::Plain, BtnSize::Xs),
-                    "Inspect Yield",
-                )
-            } else {
-                button_sized(inspect_label, Tone::Plain, BtnSize::Xs, move || {
-                    store.yield_inspect_open.update(|v| *v = !*v);
-                })
-            };
-            let jump_btn = bound_btn(&yield_jump_parts, "Jump ↗", Tone::Plain, |s| {
-                if let Some((_, _, att)) = s.current_yield() {
-                    s.jump_to_yield(&att);
-                }
-            });
-
-            let heading = row()
-                .gap(px(7.))
-                .h(px(28.))
-                .child(components::status_dot(7., ink::wait))
-                .child(
-                    text(move || {
-                        store
-                            .current_yield()
-                            .map(|(_, _, att)| {
-                                if store.yield_inspect_open.get() {
-                                    format!("{} · {}", att.instance_label, att.agent)
-                                } else {
-                                    format!(
-                                        "{} · {}",
-                                        att.instance_label,
-                                        preview(&att.request.title, 64)
-                                    )
-                                }
-                            })
-                            .unwrap_or_default()
-                    })
-                    .text_size(px(components::ts::BODY))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(ink::text)
-                    .flex_1()
-                    .truncate()
-                    .min_w(px(0.0)),
-                )
-                .child(when(move || store.attention().len() > 1, {
-                    move || {
-                        row()
-                            .gap(px(2.0))
-                            .child(prev_btn.clone())
-                            .child(
-                                text(move || {
-                                    store
-                                        .current_yield()
-                                        .map(|(idx, len, _)| format!("{} of {}", idx + 1, len))
-                                        .unwrap_or_default()
-                                })
-                                .font_family(MONO)
-                                .tabular_nums()
-                                .text_size(px(components::ts::CAPTION))
-                                .text_color(ink::muted),
-                            )
-                            .child(next_btn.clone())
-                    }
-                }))
-                .child(
-                    row()
-                        .w(px(26.))
-                        .h(px(26.))
-                        .justify_center()
-                        .rounded(px(R_SM))
-                        .accessible(true)
-                        .role(AccessibilityRole::Button)
-                        .label("Dismiss notification")
-                        .cursor_pointer()
-                        .hover(|s| s.bg(ink::hover()))
-                        .on_press(move || {
-                            dismissed.set(pending.get_untracked());
-                            store.yield_inspect_open.set(false);
-                        })
-                        .child(symbol(
-                            include_str!("../assets/iconmcp/close.path"),
-                            ink::muted,
-                        )),
-                );
-            let actions = row()
-                .gap(px(5.))
-                .child(when(
-                    move || {
-                        !store.yield_inspect_open.get()
-                            && store.current_yield().is_some_and(|(_, _, a)| {
-                                a.request.kind == RequestKind::Confirmation
-                            })
-                    },
-                    {
-                        let yield_approve_parts = yield_approve_parts.clone();
-                        let yield_deny_parts = yield_deny_parts.clone();
-                        move || {
-                            let decision_btn =
-                                |parts: &Option<ButtonParts>,
-                                 label: &'static str,
-                                 tone: Tone,
-                                 want_reject: bool,
-                                 fallback: &'static str| {
-                                    if let Some(p) = parts {
-                                        p.bind_trigger(button_sized_view(label, tone, BtnSize::Xs))
-                                    } else {
-                                        button_sized(label, tone, BtnSize::Xs, move || {
-                                            respond_current_yield_choice(
-                                                store,
-                                                want_reject,
-                                                fallback,
-                                            );
-                                        })
-                                    }
-                                };
-                            row()
-                                .gap(px(4.0))
-                                .child(decision_btn(
-                                    &yield_approve_parts,
-                                    "Approve",
-                                    Tone::Primary,
-                                    false,
-                                    "approve",
-                                ))
-                                .child(decision_btn(
-                                    &yield_deny_parts,
-                                    "Deny",
-                                    Tone::Danger,
-                                    true,
-                                    "reject",
-                                ))
-                        }
-                    },
-                ))
-                .child(view().flex_1())
-                .child(inspect_btn)
-                .child(jump_btn)
-                .child(kbd(
-                    crate::platform_chrome::PlatformChrome::current().mod_key("J")
-                ));
-            let mut bar = column()
-                .px(px(10.))
-                .pt(px(6.))
-                .pb(px(10.))
-                .gap(px(6.))
-                .child(heading)
-                .child(actions);
-            if let Some(st) = &yield_current_parts {
-                bar = st.bind_status(bar);
-            }
-
-            let inspect_panel = when(move || store.yield_inspect_open.get(), {
-                let yield_inspect_parts = yield_inspect_parts.clone();
-                move || {
-                    let list = scroll().max_h(px(396.)).child(each(
-                        move || {
-                            store
-                                .current_yield()
-                                .map(|(_, _, att)| vec![att])
-                                .unwrap_or_default()
-                        },
-                        |att: &state::Attention| att.identity(),
-                        {
-                            move |item: ReadSignal<state::Attention>, _| {
-                                let att = item.get();
-                                let mut box_col =
-                                    column().px(px(14.0)).py(px(10.0)).gap(px(8.0)).child(
-                                        body(att.request.title.clone())
-                                            .font_weight(FontWeight::SEMIBOLD),
-                                    );
-                                if let Some(detail) = att.request.detail.clone() {
-                                    box_col = box_col.child(small(detail));
-                                }
-                                if let Some(reason) = att.request.reason.clone() {
-                                    box_col = box_col.child(caption(format!("Why: {reason}")));
-                                }
-                                if let Some(cap) = att.request.capability.clone() {
-                                    box_col = box_col.child(mono(format!("Capability: {cap}")));
-                                }
-                                column()
-                                    .child(hairline())
-                                    .child(box_col.child(decision::answers(store, &att)))
-                            }
-                        },
-                    ));
-                    if let Some(d) = &yield_inspect_parts {
-                        d.bind_content(list)
-                    } else {
-                        list
-                    }
-                }
-            });
-
-            card()
-                .w(px(376.))
-                .rounded(px(11.))
-                .border_color(ink::line_strong)
-                .shadow(floating())
-                .child(bar)
-                .child(inspect_panel)
-        },
-    );
-    view()
-        .absolute()
-        .left(crate::desktop::monitor_left)
-        .top(px(0.))
-        .child(notification)
 }
 
 #[cfg(test)]

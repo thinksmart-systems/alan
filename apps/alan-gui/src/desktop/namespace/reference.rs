@@ -1,10 +1,13 @@
 use super::*;
 use crate::desktop::agents_monitor::{AgentEntry, project_agents};
 
-pub(in crate::desktop) fn destinations(store: Store, list: View) -> View {
-    let Some(Target::Namespace(key)) = store.active_target() else {
-        return list;
-    };
+pub(super) fn destinations_for_key(
+    store: Store,
+    key: String,
+    list: View,
+    close: Option<Signal<bool>>,
+    max_height: f32,
+) -> View {
     let Some(path) = store.desktop.pages.with_untracked(|pages| {
         let p = pages.get(&key)?;
         Some(p.path.clone())
@@ -43,85 +46,100 @@ pub(in crate::desktop) fn destinations(store: Store, list: View) -> View {
             .gap(px(8.))
             .px(px(10.))
             .h(px(34.))
+            .rounded(px(R_SM))
             .cursor_pointer()
             .hover(|s| s.bg(ink::accent_wash()))
     };
+    let scroll_max_h = (max_height - 96.0).clamp(80.0, 238.0);
     let context_key = key.clone();
-    list.w(px(336.))
-        .left(px(164.))
-        .child(
-            column()
-                .px(px(10.))
-                .py(px(7.))
-                .gap(px(4.))
-                .child(group_label("Add reference to draft"))
-                .child(
-                    mono_small(move || {
-                        store.desktop.pages.with(|m| {
-                            m.get(&context_key)
-                                .map(|p| {
-                                    let reference = p.reference();
-                                    reference.rsplit('/').next().unwrap_or_default().to_owned()
-                                })
-                                .unwrap_or_default()
-                        })
-                    })
-                    .truncate(),
-                ),
-        )
-        .child(divider_h())
-        .child(when(
-            move || choices.with(Vec::is_empty),
-            move || {
-                row().px(px(10.)).h(px(32.)).child(small(move || {
-                    if allowed.with(Option::is_none) {
-                        "Checking access…"
-                    } else {
-                        "No open chat has access to this file"
-                    }
-                }))
-            },
-        ))
-        .child(
-            scroll()
-                .max_h(px(238.))
-                .child(column().gap(px(0.)).child(each(
-                    move || choices.get(),
-                    |e: &AgentEntry| e.row_key(),
-                    move |e, _| {
-                        let e = e.get();
-                        let target = Target::Agent(e.instance_key.clone(), e.agent_path);
-                        let selected = original.as_ref() == Some(&target);
-                        let name = if e.path_badge == "root" {
-                            crate::desktop::surface::topic(store, &target)
-                        } else {
-                            e.title
-                        };
-                        row_item()
-                            .on_press(move || {
-                                store.add_reference(&e.instance_key, Some(target.clone()))
+    list.child(
+        column()
+            .px(px(10.))
+            .py(px(7.))
+            .gap(px(4.))
+            .child(group_label("Add reference to draft"))
+            .child(
+                mono_small(move || {
+                    store.desktop.pages.with(|m| {
+                        m.get(&context_key)
+                            .map(|p| {
+                                let reference = p.reference();
+                                reference.rsplit('/').next().unwrap_or_default().to_owned()
                             })
-                            .child(
-                                small(if selected { "✓" } else { "" })
-                                    .w(px(12.))
-                                    .text_color(ink::accent),
-                            )
-                            .child(body(name).truncate().min_w(px(0.)))
-                            .child(mono_small(e.path_badge).text_color(ink::muted))
-                            .child(view().flex_1())
-                            .child(small(e.state.label()).text_color(ink::muted))
-                    },
-                ))),
-        )
-        .child(divider_h())
-        .child(
-            row_item()
-                .on_press(move || store.add_reference(&key, None))
-                .child(body("+").w(px(12.)).text_color(ink::accent))
-                .child(body("New conversation").text_color(ink::accent))
-                .child(view().flex_1())
-                .child(small("Reference only").text_color(ink::muted)),
-        )
+                            .unwrap_or_default()
+                    })
+                })
+                .truncate(),
+            ),
+    )
+    .child(divider_h())
+    .child(when(
+        move || choices.with(Vec::is_empty),
+        move || {
+            row().px(px(10.)).h(px(32.)).child(small(move || {
+                if allowed.with(Option::is_none) {
+                    "Checking access…"
+                } else {
+                    "No open chat has access to this file"
+                }
+            }))
+        },
+    ))
+    .child(
+        scroll()
+            .max_h(px(scroll_max_h))
+            .child(column().gap(px(0.)).child(each(
+                move || choices.get(),
+                |e: &AgentEntry| e.row_key(),
+                move |e, _| {
+                    let e = e.get();
+                    let target = Target::Agent(e.instance_key.clone(), e.agent_path);
+                    let selected = original.as_ref() == Some(&target);
+                    let name = if e.path_badge == "root" {
+                        crate::desktop::surface::topic(store, &target)
+                    } else {
+                        e.title
+                    };
+                    let item_label = format!("Add reference to {name}");
+                    row_item()
+                        .accessible(true)
+                        .role(AccessibilityRole::Button)
+                        .label(item_label)
+                        .on_press(move || {
+                            if let Some(sig) = close {
+                                let _ = sig.try_set(false);
+                            }
+                            store.add_reference(&e.instance_key, Some(target.clone()))
+                        })
+                        .child(
+                            small(if selected { "✓" } else { "" })
+                                .w(px(12.))
+                                .text_color(ink::accent),
+                        )
+                        .child(body(name).truncate().min_w(px(0.)))
+                        .child(mono_small(e.path_badge).text_color(ink::muted))
+                        .child(view().flex_1())
+                        .child(small(e.state.label()).text_color(ink::muted))
+                },
+            ))),
+    )
+    .child(divider_h())
+    .child(
+        row_item()
+            .accessible(true)
+            .role(AccessibilityRole::Button)
+            .label("New conversation")
+            .on_press(move || {
+                if let Some(sig) = close {
+                    let _ = sig.try_set(false);
+                }
+                store.add_reference(&key, None)
+            })
+            .child(body("+").w(px(12.)).text_color(ink::accent))
+            .child(body("New conversation").text_color(ink::accent))
+            .child(view().flex_1())
+            .child(small("Reference only").text_color(ink::muted)),
+    )
 }
 
 impl Store {
@@ -189,7 +207,12 @@ impl Store {
         }
         let Some(target) = target else {
             self.new_view();
-            if let Some(id) = self.desktop.board.with_untracked(|b| b.active) {
+            if let Some(id) = self.desktop.board.with_untracked(|b| {
+                b.active.filter(|id| {
+                    b.tile(*id)
+                        .is_some_and(|t| matches!(t.target, Target::Blank(_)))
+                })
+            }) {
                 let scope = crate::canvas::draft_scope_key(id);
                 self.composer_chips.update(|c| {
                     c.add_reference(&scope, reference, preview);

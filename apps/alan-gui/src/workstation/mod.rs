@@ -31,7 +31,7 @@ pub const DEFAULT_VM_CPUS: u8 = 2;
 pub const DEFAULT_VM_MEMORY_MIB: u32 = 2048;
 
 /// User-selected Workstation placement mode (`ADR-0073` Task 3.1).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkstationPlacement {
     /// Zero-overhead local native Host (`alan host serve`) with Secret Guard + Sandboxed Workstreams.
@@ -97,7 +97,7 @@ impl AgentChoice for WorkstationPlacement {
 }
 
 /// Mirror of `alan_os_host::workstation_vm::WorkstationLifecycleState`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkstationLifecycleState {
     #[default]
@@ -122,7 +122,7 @@ impl WorkstationLifecycleState {
 }
 
 /// Mirror of `alan_os_host::workstation_vm::VmBackendKind`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VmBackendKind {
     AppleContainer,
@@ -153,7 +153,7 @@ impl VmBackendKind {
 }
 
 /// Mirror of `alan_os_host::workstation_vm::DiskCloneBacking`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiskCloneBacking {
     ApfsClonefile,

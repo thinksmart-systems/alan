@@ -38,11 +38,13 @@ pub(crate) fn menu(store: Store, name: &'static str) -> View {
             .child(update_popover(store).absolute().top(px(6.)).right(px(14.)));
     }
     let env = store.new_environment();
-    let bound = env != Environment::Home;
-    let project = match &env {
-        Environment::Boot(k) => instance(store, k).and_then(|i| i.project_name),
-        Environment::Project(_) => Some(super::blank::label(store, &env)),
-        Environment::Home => None,
+    let bound = env
+        .as_ref()
+        .is_ok_and(|e| !matches!(e, Environment::Home(_)));
+    let project = match env.as_ref().ok() {
+        Some(Environment::Boot(k)) => instance(store, k).and_then(|i| i.project_name),
+        Some(e @ Environment::Project(..)) => Some(super::blank::label(store, e)),
+        Some(Environment::Home(_)) | None => None,
     };
     let new_title = project.map_or_else(|| "New chat".into(), |name| format!("New chat in {name}"));
     let file = matches!(store.active_target(),Some(Target::Namespace(k)) if d.pages.with(|m|m.get(&k).is_some_and(namespace::Page::can_reference)));
@@ -54,15 +56,10 @@ pub(crate) fn menu(store: Store, name: &'static str) -> View {
         .border_1()
         .border_color(ink::line_strong)
         .shadow(floating());
-    let list = list.rounded(px(R_MD)).left(move || {
-        px(if name == "Ask" {
-            monitor_left().0
-        } else {
-            ((store.window_width.get() - 252.) / 2.).max(0.)
-        })
-    });
+    let list = list
+        .rounded(px(R_MD))
+        .left(move || px(((store.window_width.get() - 252.) / 2.).max(0.)));
     let list = match name {
-        "Ask" => namespace::reference::destinations(store, list),
         "Window" => list
             .child(item("Previous window", chrome.alt_key("["), |s| s.step(-1)))
             .child(item("Next window", chrome.alt_key("]"), |s| s.step(1)))
@@ -104,7 +101,7 @@ pub(crate) fn menu(store: Store, name: &'static str) -> View {
             .child(item("Agents Monitor", String::new(), |s| {
                 s.open_agents_monitor()
             }))
-            .child(item("Namespace", chrome.shift_mod_key("B"), |s| {
+            .child(item("Files", chrome.shift_mod_key("B"), |s| {
                 s.browse_active("/")
             }))
             .child(item("Session history", String::new(), |s| {
@@ -167,149 +164,6 @@ pub(crate) fn menu(store: Store, name: &'static str) -> View {
         .child(list.absolute())
 }
 
-pub(super) fn selection(store: Store) -> View {
-    let file = move || match store.active_target() {
-        Some(Target::Namespace(key)) => store.desktop.pages.with(|m| {
-            m.get(&key)
-                .filter(|p| p.can_reference())
-                .map(namespace::Page::selected_lines)
-        }),
-        _ => None,
-    };
-    view().child(when(
-        move || file().is_some(),
-        move || {
-            on_key("mod+enter", move |_| store.ask_alan());
-            row().child(when(
-                move || file().flatten().is_some(),
-                move || {
-                    row()
-                        .gap(px(1.))
-                        .child(view().w(px(1.)).h(px(16.)).bg(hexa(0xffffff55)))
-                        .child(
-                            row()
-                                .h(px(30.))
-                                .px(px(7.))
-                                .gap(px(8.))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(store.desktop.frame_hover()))
-                                .tooltip(hint(PlatformChrome::current().hint_with_shortcut(
-                                    "Add reference to the original draft",
-                                    PlatformChrome::current().mod_return(),
-                                )))
-                                .on_press(move || store.ask_alan())
-                                .child(
-                                    styled("Ask Alan", ts::BODY, 18., move || {
-                                        store.desktop.on_frame()
-                                    })
-                                    .font_weight(FontWeight::MEDIUM),
-                                )
-                                .child(
-                                    styled(
-                                        move || file().flatten().unwrap_or_default(),
-                                        ts::SMALL,
-                                        18.,
-                                        move || store.desktop.on_frame(),
-                                    )
-                                    .tabular_nums(),
-                                ),
-                        )
-                        .child(
-                            row()
-                                .h(px(30.))
-                                .px(px(5.))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(store.desktop.frame_hover()))
-                                .on_press(move || {
-                                    store
-                                        .desktop
-                                        .menu
-                                        .update(|m| *m = (*m != Some("Ask")).then_some("Ask"))
-                                })
-                                .child(symbol(
-                                    include_str!("../../assets/iconmcp/chevron-down.path"),
-                                    move || store.desktop.on_frame(),
-                                )),
-                        )
-                },
-            ))
-        },
-    ))
-}
-
-fn monitor_label(s: super::agents_monitor::MonitorSummary) -> String {
-    let needs = if s.needs_you == 1 {
-        "needs you"
-    } else {
-        "need you"
-    };
-    match (s.needs_you, s.running) {
-        (0, 0) if s.total == 0 => "Agents".into(),
-        (0, 0) if s.held_or_paused > 0 => format!("{} paused", s.held_or_paused),
-        (0, 0) => format!("{} live", s.total),
-        (0, r) => format!("{r} running"),
-        (n, 0) => format!("{n} {needs}"),
-        (n, r) => format!("{n} {needs}  ·  {r} running"),
-    }
-}
-
-pub(super) fn agents_monitor_capsule(store: Store) -> View {
-    let summary = computed(move || {
-        store
-            .instances
-            .with(|list| super::agents_monitor::summarize(list))
-    });
-    let d = store.desktop;
-    row()
-        .cursor_pointer()
-        .h(px(28.))
-        .px(px(7.))
-        .gap(px(6.))
-        .rounded(px(7.))
-        .bg(move || {
-            if d.agents_monitor.get() {
-                d.frame_hover()
-            } else {
-                ink::clear()
-            }
-        })
-        .hover(move |s| s.bg(d.frame_hover()))
-        .accessible(true)
-        .role(AccessibilityRole::Button)
-        .label(move || summary.get().tooltip_text())
-        .tooltip(hint(move || summary.get().tooltip_text()))
-        .on_press(move || store.toggle_agents_monitor())
-        .child(symbol(
-            include_str!("../../assets/iconmcp/activity.path"),
-            move || {
-                if summary.get().needs_you > 0 {
-                    if d.look().klein {
-                        hex(0xffdb91)
-                    } else {
-                        ink::wait()
-                    }
-                } else if d.look().klein {
-                    d.on_frame()
-                } else {
-                    ink::accent()
-                }
-            },
-        ))
-        .child(
-            styled(
-                move || monitor_label(summary.get()),
-                ts::BODY,
-                19.,
-                move || d.on_frame(),
-            )
-            .tabular_nums(),
-        )
-        .child(symbol(
-            include_str!("../../assets/iconmcp/chevron-down.path"),
-            move || d.on_frame(),
-        ))
-}
-
 pub(crate) fn monitor_left() -> Points {
     let left = nsh_core::element::desktop::title_bar().left.0;
     px(PlatformChrome::current().bar_leading_padding(left))
@@ -333,96 +187,84 @@ pub(crate) fn bar(store: Store) -> View {
             clock.set(now());
         }
     }));
-    row()
-        .relative()
-        .h(px(chrome.bar_height))
+    let settings_btn = row()
+        .w(px(29.))
+        .h(px(28.))
         .flex_shrink_0()
-        .pl(monitor_left)
-        .pr(bar_right)
-        .gap(px(8.))
-        .bg(move || d.frame())
-        .child(agents_monitor_capsule(store))
-        .child(selection(store))
-        .child(view().flex_1().h_full().window_drag(true))
-        .child(crate::browser::viewport::render_top_bar_pills(store))
-        .child(crate::settings::workstation::render_top_bar_pill(store))
-        .child(crate::settings::companion::render_top_bar_pill(store))
-        .child(update_pill(store))
-        .child(
-            row()
-                .w(px(29.))
-                .h(px(28.))
-                .justify_center()
-                .rounded(px(7.))
-                .cursor_pointer()
-                .accessible(true)
-                .role(AccessibilityRole::Button)
-                .label("Settings")
-                .tooltip(hint(
-                    chrome.hint_with_shortcut("Settings", &chrome.mod_key(",")),
-                ))
-                .hover(move |s| s.bg(d.frame_hover()))
-                .on_press(move || store.open_settings())
-                .child(symbol(
-                    include_str!("../../assets/iconmcp/settings.path"),
-                    move || d.on_frame(),
-                )),
-        )
-        .child(when(
-            move || store.window_width.get() > 620.,
-            move || {
+        .justify_center()
+        .rounded(px(7.))
+        .cursor_pointer()
+        .accessible(true)
+        .role(AccessibilityRole::Button)
+        .label("Settings")
+        .tooltip(hint(
+            chrome.hint_with_shortcut("Settings", &chrome.mod_key(",")),
+        ))
+        .hover(move |s| s.bg(d.frame_hover()))
+        .on_press(move || store.open_settings())
+        .child(symbol(
+            include_str!("../../assets/iconmcp/settings.path"),
+            move || d.on_frame(),
+        ));
+    let clock_view = when(
+        move || store.window_width.get() > 620.,
+        move || {
+            view().flex_shrink_0().child(
                 text(move || clock.get())
                     .text_size(px(ts::BODY))
                     .tabular_nums()
-                    .text_color(move || d.on_frame())
-            },
-        ))
+                    .text_color(move || d.on_frame()),
+            )
+        },
+    );
+    row()
+        .relative()
+        .h(px(chrome.bar_height))
+        .w_full()
+        .flex_shrink_0()
+        .gap(px(8.))
+        .bg(move || d.frame())
         .child(
             row()
-                .absolute()
-                .left(move || px((store.window_width.get() - 57.) / 2.))
-                .top(px(5.))
-                .h(px(30.))
-                .w(px(57.))
-                .accessible(true)
-                .role(AccessibilityRole::Button)
-                .label("Alan menu")
-                .justify_center()
-                .rounded(px(7.))
-                .cursor_pointer()
-                .hover(move |s| s.bg(d.frame_hover()))
-                .on_press(move || {
-                    d.menu
-                        .update(|m| *m = (*m != Some("Alan")).then_some("Alan"))
-                })
+                .flex_1()
+                .min_w(px(0.))
+                .h_full()
+                .gap(px(0.))
                 .child(
-                    canvas(move || {
-                        Painter::new()
-                            .fill_color(d.on_frame())
-                            .fill_svg(include_str!("alan.path"))
-                    })
-                    .w(px(43.))
-                    .h(px(22.)),
+                    view()
+                        .w(monitor_left)
+                        .flex_shrink_0()
+                        .h_full()
+                        .window_drag(true),
+                )
+                .child(super::scope::switcher_capsule(store, d.scope, d.scope_open))
+                .child(view().flex_1().min_w(px(0.)).h_full().window_drag(true)),
+        )
+        .child(super::island::bar_island(store))
+        .child(
+            row()
+                .flex_1()
+                .min_w(px(0.))
+                .h_full()
+                .gap(px(0.))
+                .child(view().flex_1().min_w(px(0.)).h_full().window_drag(true))
+                .child(
+                    row()
+                        .h_full()
+                        .flex_shrink_0()
+                        .gap(px(8.))
+                        .child(crate::browser::viewport::render_top_bar_pills(store))
+                        .child(crate::settings::companion::render_top_bar_pill(store))
+                        .child(update_pill(store))
+                        .child(settings_btn)
+                        .child(clock_view),
+                )
+                .child(
+                    view()
+                        .w(bar_right)
+                        .flex_shrink_0()
+                        .h_full()
+                        .window_drag(true),
                 ),
         )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{super::agents_monitor::MonitorSummary, monitor_label};
-
-    #[test]
-    fn monitor_keeps_running_count_while_a_decision_is_pending() {
-        let mut s = MonitorSummary {
-            total: 3,
-            needs_you: 1,
-            external: 1,
-            running: 2,
-            ..Default::default()
-        };
-        assert_eq!(monitor_label(s), "1 needs you  ·  2 running");
-        s.needs_you = 0;
-        assert_eq!(monitor_label(s), "2 running");
-        assert_eq!(monitor_label(MonitorSummary::default()), "Agents");
-    }
 }

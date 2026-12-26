@@ -52,7 +52,7 @@ mod workstream_form;
 pub(crate) use shell_controls::handle_escape;
 pub(crate) use shell_controls::{
     register_confirm_action_control, register_confirm_quit_control, register_open_prompt_control,
-    register_yield_and_topbar_controls, shortcuts, yield_notification,
+    register_yield_and_topbar_controls, shortcuts,
 };
 
 use agent_bridge::ids;
@@ -418,7 +418,12 @@ fn workbench_root(store: Store) -> View {
                 .flex_1()
                 .min_h(px(0.0))
                 .child(desktop::render(store))
-                .child(yield_notification(store))
+                .child(desktop::island::island_overlay(store))
+                .child(desktop::scope::switcher_popover(
+                    store,
+                    store.desktop.scope,
+                    store.desktop.scope_open,
+                ))
                 .child(each(
                     move || store.desktop.menu.get().into_iter().collect::<Vec<_>>(),
                     |name| *name,
@@ -429,11 +434,6 @@ fn workbench_root(store: Store) -> View {
             store,
             move || store.desktop.delegation.get(),
             desktop::delegation::render,
-        ))
-        .child(overlay(
-            store,
-            move || store.desktop.agents_monitor.get(),
-            desktop::agents_monitor::render,
         ))
         .child(overlay(
             store,

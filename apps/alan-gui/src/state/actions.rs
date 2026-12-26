@@ -589,6 +589,8 @@ impl Store {
     pub fn jump_to_yield(&self, attention: &Attention) {
         batch(|| {
             self.select_yield(attention);
+            self.desktop.agents_monitor.set(false);
+            self.desktop.scope_open.set(false);
             self.settings_open.set(false);
             self.mount_picker_open.set(false);
             self.close_palette();

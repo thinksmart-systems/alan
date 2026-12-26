@@ -1,0 +1,652 @@
+//! Minimalist anchored Island Drawer (Mode B) and overlay coordinator switching
+//! between Mode A (Compact Floating Yield Strip) and Mode B (Expanded Needs You
+//! + Live Agents Drawer) with smooth spring enter and ease-out exit motion.
+
+use super::{
+    host_label_for_instance,
+    yield_strip::{
+        YieldTriageVariant, bind_panel_motion, render_compact_yield_strip, render_yield_triage,
+    },
+    yield_strip_visible,
+};
+use crate::{
+    components::*,
+    desktop::{
+        agents_monitor::{
+            AgentEntry, AgentSource, AgentState, MonitorFilter, MonitorSummary, apply_delegation,
+            filter_agents, project_agents,
+        },
+        hint,
+    },
+    state::{Attention, Store, preview},
+    tactile,
+};
+use nsh_core::prelude::*;
+
+type ColorFn = fn() -> Hsla;
+
+const DRAWER_MAX_W: f32 = 440.;
+const DRAWER_MIN_W: f32 = 300.;
+const DRAWER_MARGIN: f32 = 24.;
+const DRAWER_ENTER_MS: f32 = 220.;
+const DRAWER_EXIT_MS: f32 = 140.;
+const REDUCED_EXIT_MS: f32 = 110.;
+
+const CORE_FILTERS: [MonitorFilter; 3] = [
+    MonitorFilter::All,
+    MonitorFilter::NeedsYou,
+    MonitorFilter::Running,
+];
+
+fn drawer_width(window_width: f32) -> f32 {
+    (window_width - DRAWER_MARGIN).clamp(DRAWER_MIN_W, DRAWER_MAX_W)
+}
+
+fn filter_tab_label(filter: MonitorFilter, count: usize) -> String {
+    let name = match filter {
+        MonitorFilter::All => "All",
+        MonitorFilter::NeedsYou => "Needs you",
+        MonitorFilter::External => "External",
+        MonitorFilter::Running => "Running",
+    };
+    if count > 0 {
+        format!("{name} {count}")
+    } else {
+        name.to_string()
+    }
+}
+
+fn status_dot_color(state: AgentState) -> ColorFn {
+    match state {
+        AgentState::NeedsYou | AgentState::WaitingPermission => ink::wait,
+        AgentState::Running | AgentState::ExternalActive => ink::run,
+        AgentState::Held | AgentState::Paused => ink::accent,
+        AgentState::Idle | AgentState::Unknown => ink::muted,
+    }
+}
+
+/// Concise second-line activity copy that omits `"No recent activity"` boilerplate.
+fn format_agent_activity_line(entry: &AgentEntry) -> String {
+    let trimmed = entry.preview.trim();
+    let has_real_preview = !trimmed.is_empty() && trimmed != "No recent activity";
+
+    let mut line = if has_real_preview {
+        trimmed.to_string()
+    } else if entry.source == AgentSource::Managed || entry.state == AgentState::ExternalActive {
+        entry.state.label().to_string()
+    } else {
+        format!("{} · {}", entry.state.label(), entry.source.label())
+    };
+
+    if entry.paused_queue_count > 0 {
+        line.push_str(&format!(" · {} queued", entry.paused_queue_count));
+    } else if entry.queue_paused && !matches!(entry.state, AgentState::Paused) {
+        line.push_str(" · paused");
+    }
+    line
+}
+
+fn review_entry(store: Store, key: &str, agent: &str, request_id: Option<&str>) {
+    let found = store.attention().into_iter().find(|att| {
+        att.key == key && att.agent == agent && request_id.is_none_or(|id| att.request.id == id)
+    });
+    store.desktop.agents_monitor.set(false);
+    if let Some(att) = found {
+        store.jump_to_yield(&att);
+    } else {
+        store.reveal_process(key, agent);
+    }
+}
+
+fn filter_pill(
+    tab: MonitorFilter,
+    summary: Memo<MonitorSummary>,
+    active_filter: Signal<MonitorFilter>,
+) -> View {
+    row()
+        .h(px(22.))
+        .px(px(7.))
+        .rounded(px(R_SM))
+        .cursor_pointer()
+        .border_1()
+        .border_color(move || {
+            if active_filter.get() == tab {
+                ink::line()
+            } else {
+                ink::clear()
+            }
+        })
+        .bg(move || {
+            if active_filter.get() == tab {
+                ink::card()
+            } else {
+                ink::clear()
+            }
+        })
+        .hover(|s| s.bg(ink::hover()))
+        .accessible(true)
+        .role(AccessibilityRole::Button)
+        .label(move || filter_tab_label(tab, summary.get().count_for(tab)))
+        .on_press(move || active_filter.set(tab))
+        .child(
+            styled(
+                move || filter_tab_label(tab, summary.get().count_for(tab)),
+                ts::CAPTION,
+                15.,
+                move || {
+                    if active_filter.get() == tab {
+                        ink::text()
+                    } else {
+                        ink::muted()
+                    }
+                },
+            )
+            .font_weight(FontWeight::MEDIUM)
+            .tabular_nums(),
+        )
+}
+
+fn render_agent_row(
+    store: Store,
+    entry: AgentEntry,
+    host_label: Option<String>,
+    first: bool,
+) -> View {
+    let dot_color = status_dot_color(entry.state);
+    let activity_line = format_agent_activity_line(&entry);
+    let has_pending = entry.pending_requests > 0;
+
+    // Single primary contextual action when actionable; clicking the row opens the Agent.
+    let primary_action: Option<View> = if has_pending {
+        let rk = entry.instance_key.clone();
+        let rp = entry.agent_path.clone();
+        let rr = entry.first_request_id;
+        Some(button_sized(
+            "Review",
+            Tone::Primary,
+            BtnSize::Xs,
+            move || {
+                review_entry(store, &rk, &rp, rr.as_deref());
+            },
+        ))
+    } else if let Some((verb, rev)) = entry.delegation
+        && let Some((btn_label, tone)) = match verb {
+            "grant" => Some(("Allow", Tone::Primary)),
+            "takeover" => Some(("Take Over", Tone::Plain)),
+            "handback" => Some(("Hand Back", Tone::Plain)),
+            _ => None,
+        }
+    {
+        let dk = entry.instance_key.clone();
+        let dp = entry.agent_path.clone();
+        Some(button_sized(btn_label, tone, BtnSize::Xs, move || {
+            apply_delegation(store, &dk, &dp, verb, rev);
+        }))
+    } else {
+        None
+    };
+
+    let open_key = entry.instance_key;
+    let open_path = entry.agent_path;
+    let row_a11y_label = format!("Open {} {}", entry.instance_label, entry.path_badge);
+
+    let mut line_one = row()
+        .gap(px(6.))
+        .min_w(px(0.))
+        .child(
+            body(entry.instance_label)
+                .font_weight(FontWeight::SEMIBOLD)
+                .truncate(),
+        )
+        .child(mono_small(entry.path_badge).text_color(ink::faint));
+
+    if let Some(host) = host_label {
+        line_one = line_one.child(tag_toned(host, ink::accent, ink::accent_wash));
+    }
+
+    if !entry.title.is_empty() && !entry.title.eq_ignore_ascii_case("root") {
+        line_one = line_one.child(caption(preview(&entry.title, 22)).truncate());
+    } else if entry.source == AgentSource::External {
+        line_one = line_one.child(caption("External"));
+    }
+
+    let line_two = small(activity_line)
+        .text_color(if has_pending {
+            ink::wait()
+        } else {
+            ink::muted()
+        })
+        .truncate();
+
+    let clickable_body = row()
+        .flex_1()
+        .min_w(px(0.))
+        .gap(px(10.))
+        .items_center()
+        .cursor_pointer()
+        .accessible(true)
+        .role(AccessibilityRole::Button)
+        .label(row_a11y_label)
+        .on_press(move || {
+            store.desktop.agents_monitor.set(false);
+            store.reveal_process(&open_key, &open_path);
+        })
+        .child(status_dot(7., dot_color))
+        .child(
+            column()
+                .gap(px(2.))
+                .flex_1()
+                .min_w(px(0.))
+                .child(line_one)
+                .child(line_two),
+        );
+
+    let mut content = row()
+        .w_full()
+        .px(px(12.))
+        .py(px(9.))
+        .gap(px(10.))
+        .items_center()
+        .hover(|s| s.bg(ink::hover()))
+        .child(clickable_body);
+
+    if let Some(action_btn) = primary_action {
+        content = content.child(action_btn);
+    }
+
+    if first {
+        content
+    } else {
+        column().gap(px(0.)).child(divider_h()).child(content)
+    }
+}
+
+fn render_expanded_drawer(store: Store, progress: AnimatedValue, interactive: Memo<bool>) -> View {
+    let active_filter = signal(MonitorFilter::All);
+    let close = move || store.desktop.agents_monitor.set(false);
+
+    let all_entries = computed(move || store.instances.with(|list| project_agents(list)));
+    let summary = computed(move || MonitorSummary::from_entries(&all_entries.get()));
+
+    effect(move || {
+        if summary.get().external == 0 && active_filter.get_untracked() == MonitorFilter::External {
+            active_filter.set(MonitorFilter::All);
+        }
+    });
+
+    let visible = computed(move || {
+        filter_agents(&all_entries.get(), active_filter.get())
+            .into_iter()
+            .enumerate()
+            .map(|(idx, entry)| {
+                let host_label = host_label_for_instance(store, &entry.instance_key);
+                (entry, host_label, idx == 0)
+            })
+            .collect::<Vec<_>>()
+    });
+
+    let mut header = row()
+        .h(px(34.))
+        .px(px(10.))
+        .gap(px(4.))
+        .items_center()
+        .bg(move || super::super::surface::tag_color(true));
+    for tab in CORE_FILTERS {
+        header = header.child(filter_pill(tab, summary, active_filter));
+    }
+    header = header
+        .child(when(
+            move || summary.get().external > 0,
+            move || filter_pill(MonitorFilter::External, summary, active_filter),
+        ))
+        .child(view().flex_1())
+        .child(
+            row()
+                .w(px(24.))
+                .h(px(24.))
+                .justify_center()
+                .rounded(px(R_SM))
+                .cursor_pointer()
+                .hover(|s| s.bg(ink::hover()))
+                .accessible(true)
+                .role(AccessibilityRole::Button)
+                .label("Scan hosts")
+                .tooltip(hint("Scan hosts"))
+                .on_press(move || store.scan())
+                .child(symbol_sized(
+                    include_str!("../../../assets/iconmcp/refresh.path"),
+                    13.,
+                    ink::muted,
+                )),
+        );
+
+    let pinned_needs_you = when(
+        move || !store.attention().is_empty(),
+        move || {
+            column()
+                .gap(px(0.))
+                .bg(ink::warn_wash)
+                .child(render_yield_triage(store, YieldTriageVariant::DrawerPinned))
+                .child(divider_h())
+        },
+    );
+
+    let empty_all = move || {
+        column()
+            .items_center()
+            .justify_center()
+            .p(px(22.))
+            .gap(px(8.))
+            .child(body("No live Agents").font_weight(FontWeight::MEDIUM))
+            .child(
+                caption("Local, VM, remote, and external Alan Agents appear here automatically.")
+                    .text_color(ink::muted),
+            )
+            .child(
+                row()
+                    .pt(px(4.))
+                    .gap(px(8.))
+                    .child(button_sized(
+                        "Open Project",
+                        Tone::Primary,
+                        BtnSize::Xs,
+                        move || {
+                            close();
+                            store.pick_project();
+                        },
+                    ))
+                    .child(button_sized(
+                        "Scan Hosts",
+                        Tone::Plain,
+                        BtnSize::Xs,
+                        move || {
+                            store.scan();
+                        },
+                    )),
+            )
+    };
+
+    let empty_filtered = move || {
+        column()
+            .items_center()
+            .justify_center()
+            .p(px(20.))
+            .gap(px(8.))
+            .child(small(move || {
+                format!("No Agents in \"{}\"", active_filter.get().label())
+            }))
+            .child(button_sized(
+                "Show All",
+                Tone::Plain,
+                BtnSize::Xs,
+                move || active_filter.set(MonitorFilter::All),
+            ))
+    };
+
+    let list_body = scroll().max_h(px(340.)).child(
+        column()
+            .gap(px(0.))
+            .child(when(move || all_entries.with(Vec::is_empty), empty_all))
+            .child(when(
+                move || !all_entries.with(Vec::is_empty) && visible.with(Vec::is_empty),
+                empty_filtered,
+            ))
+            .child(each(
+                move || visible.get(),
+                |(entry, host_label, first)| {
+                    let lead = if *first { '0' } else { '1' };
+                    match host_label {
+                        Some(host) => format!("{lead}:{}:h:{host}", entry.row_key()),
+                        None => format!("{lead}:{}", entry.row_key()),
+                    }
+                },
+                move |item, _| {
+                    let (entry, host_label, first) = item.get();
+                    render_agent_row(store, entry, host_label, first)
+                },
+            )),
+    );
+
+    let panel = column()
+        .w(move || px(drawer_width(store.window_width.get())))
+        .gap(px(0.))
+        .rounded(px(11.))
+        .overflow_hidden()
+        .border_1()
+        .border_color(ink::line_strong)
+        .shadow(floating())
+        .bg(ink::card)
+        .pointer_events(move || {
+            if interactive.get() {
+                PointerEvents::Auto
+            } else {
+                PointerEvents::None
+            }
+        })
+        .child(header)
+        .child(divider_h())
+        .child(pinned_needs_you)
+        .child(list_body);
+
+    // Transparent click-outside dismissal layer (no heavy grey desktop flash).
+    let dismiss_layer = view()
+        .absolute()
+        .inset_0()
+        .pointer_events(move || {
+            if interactive.get() {
+                PointerEvents::Auto
+            } else {
+                PointerEvents::None
+            }
+        })
+        .on_press(close);
+
+    view()
+        .absolute()
+        .inset_0()
+        .flex()
+        .flex_col()
+        .items_center()
+        .pt(px(4.))
+        .pointer_events(PointerEvents::BoxNone)
+        .child(dismiss_layer)
+        .child(bind_panel_motion(panel, &progress))
+}
+
+fn drive_enter(progress: &AnimatedValue) {
+    if reduce_motion() {
+        drop(progress.timing(1.0, tactile::REDUCED_FADE_MS, Easing::EaseOut));
+    } else {
+        drop(progress.spring(1.0, tactile::spring(DRAWER_ENTER_MS)));
+    }
+}
+
+fn drive_exit(
+    progress: &AnimatedValue,
+    mounted: Signal<bool>,
+    gen_store: Stored<u64>,
+    want_open: Memo<bool>,
+) {
+    let mut target_gen = 0u64;
+    gen_store.with(|g| {
+        *g = g.wrapping_add(1);
+        target_gen = *g;
+    });
+    let exit_ms = if reduce_motion() {
+        REDUCED_EXIT_MS
+    } else {
+        DRAWER_EXIT_MS
+    };
+    drop(progress.timing(0.0, exit_ms, Easing::EaseOut));
+    drop(set_timeout(
+        std::time::Duration::from_millis(exit_ms as u64),
+        move || {
+            if gen_store.with(|g| *g == target_gen) && !want_open.try_get().unwrap_or(false) {
+                let _ = mounted.try_set(false);
+            }
+        },
+    ));
+}
+
+/// Anchored Island overlay rendered directly beneath the centered Dynamic Island.
+///
+/// Mutually exclusive between Mode A (Compact Floating Yield Strip when the
+/// expanded drawer is closed and an undismissed background Yield is pending)
+/// and Mode B (Expanded Minimalist Island Drawer when `agents_monitor` is open).
+pub(crate) fn island_overlay(store: Store) -> View {
+    let d = store.desktop;
+    let dismissed = signal(Vec::<String>::new());
+    let pending = computed(move || {
+        store
+            .background_attention()
+            .iter()
+            .map(Attention::identity)
+            .collect::<Vec<_>>()
+    });
+
+    let want_drawer = computed(move || d.agents_monitor.get());
+    let mounted_drawer = signal(want_drawer.get_untracked());
+    let drawer_progress = animated_value(if want_drawer.get_untracked() {
+        1.0
+    } else {
+        0.0
+    });
+    let drawer_gen = stored(0u64);
+    let drawer_prev = stored(want_drawer.get_untracked());
+
+    effect(move || {
+        let open = want_drawer.get();
+        let prev = drawer_prev.with(|p| *p);
+        if open == prev {
+            return;
+        }
+        drawer_prev.replace(open);
+        if open {
+            drawer_gen.with(|g| *g = g.wrapping_add(1));
+            mounted_drawer.set(true);
+            drive_enter(&drawer_progress);
+        } else {
+            drive_exit(&drawer_progress, mounted_drawer, drawer_gen, want_drawer);
+        }
+    });
+
+    let want_strip = computed(move || {
+        pending.with(|ids| {
+            dismissed.with(|hidden| {
+                yield_strip_visible(
+                    ids,
+                    hidden,
+                    store.yield_inspect_open.get(),
+                    d.agents_monitor.get(),
+                )
+            })
+        })
+    });
+    let mounted_strip = signal(want_strip.get_untracked());
+    let strip_progress = animated_value(if want_strip.get_untracked() { 1.0 } else { 0.0 });
+    let strip_gen = stored(0u64);
+    let strip_prev = stored(want_strip.get_untracked());
+
+    effect(move || {
+        let open = want_strip.get();
+        let drawer_opening = want_drawer.get();
+        let prev = strip_prev.with(|p| *p);
+        if open == prev {
+            return;
+        }
+        strip_prev.replace(open);
+        if open {
+            strip_gen.with(|g| *g = g.wrapping_add(1));
+            mounted_strip.set(true);
+            drive_enter(&strip_progress);
+        } else if drawer_opening {
+            // Immediate handoff into Mode B so YIELD_* parts never mount twice.
+            strip_gen.with(|g| *g = g.wrapping_add(1));
+            strip_progress.set(0.0);
+            mounted_strip.set(false);
+        } else {
+            drive_exit(&strip_progress, mounted_strip, strip_gen, want_strip);
+        }
+    });
+
+    let mode_a = when(
+        move || mounted_strip.get(),
+        move || render_compact_yield_strip(store, dismissed, pending, strip_progress, want_strip),
+    );
+    let mode_b = when(
+        move || mounted_drawer.get(),
+        move || render_expanded_drawer(store, drawer_progress, want_drawer),
+    );
+
+    view()
+        .absolute()
+        .inset_0()
+        .pointer_events(PointerEvents::BoxNone)
+        .child(mode_b)
+        .child(mode_a)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{drawer_width, filter_tab_label, format_agent_activity_line};
+    use crate::desktop::agents_monitor::{AgentEntry, AgentSource, AgentState, MonitorFilter};
+
+    fn sample_entry(source: AgentSource, state: AgentState, preview: &str) -> AgentEntry {
+        AgentEntry {
+            instance_key: "boot-1".into(),
+            instance_label: "alan".into(),
+            short_id: "boot-1".into(),
+            agent_path: "/agent/1".into(),
+            path_badge: "root".into(),
+            title: "Root".into(),
+            source,
+            state,
+            delegation: None,
+            pending_requests: 0,
+            first_request_id: None,
+            paused_queue_count: 0,
+            queue_paused: false,
+            preview: preview.into(),
+        }
+    }
+
+    #[test]
+    fn drawer_width_clamps_cleanly_on_narrow_and_wide_windows() {
+        assert_eq!(drawer_width(1280.), 440.);
+        assert_eq!(drawer_width(464.), 440.);
+        assert_eq!(drawer_width(420.), 396.);
+        assert_eq!(drawer_width(280.), 300.);
+    }
+
+    #[test]
+    fn activity_line_omits_no_recent_activity_boilerplate_and_formats_concisely() {
+        let idle_term = sample_entry(
+            AgentSource::Terminal,
+            AgentState::Idle,
+            "No recent activity",
+        );
+        assert_eq!(format_agent_activity_line(&idle_term), "Idle · Terminal");
+
+        let idle_managed =
+            sample_entry(AgentSource::Managed, AgentState::Idle, "No recent activity");
+        assert_eq!(format_agent_activity_line(&idle_managed), "Idle");
+
+        let mut active = sample_entry(AgentSource::Managed, AgentState::Running, "Running tests");
+        active.paused_queue_count = 2;
+        assert_eq!(
+            format_agent_activity_line(&active),
+            "Running tests · 2 queued"
+        );
+
+        let ext = sample_entry(
+            AgentSource::External,
+            AgentState::ExternalActive,
+            "No recent activity",
+        );
+        assert_eq!(format_agent_activity_line(&ext), "External active");
+
+        assert_eq!(filter_tab_label(MonitorFilter::All, 0), "All");
+        assert_eq!(filter_tab_label(MonitorFilter::NeedsYou, 2), "Needs you 2");
+        assert_eq!(filter_tab_label(MonitorFilter::Running, 3), "Running 3");
+    }
+}

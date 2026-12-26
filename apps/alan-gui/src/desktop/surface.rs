@@ -59,19 +59,17 @@ fn action(label: impl IntoReactive<SharedString>, f: impl Fn() + 'static) -> Vie
         .child(body(label))
 }
 fn project(store: Store, target: &Target) -> String {
-    if let Target::Blank(env) = target {
-        super::blank::label(store, env)
-    } else if let Some(key) = target.boot() {
-        instance(store, key).map(|i| i.label()).unwrap_or_default()
-    } else if let Target::Project(key) = target {
-        store.projects.with(|p| {
+    match target {
+        Target::Blank(env) => super::blank::label(store, env),
+        Target::Project(key) => store.projects.with(|p| {
             p.iter()
                 .find(|p| &p.project_key == key)
-                .map(|p| p.display_name())
-                .unwrap_or_default()
-        })
-    } else {
-        "Alan".into()
+                .map_or_else(String::new, |p| p.display_name())
+        }),
+        t => t.boot().map_or_else(
+            || "Alan".into(),
+            |k| instance(store, k).map_or_else(String::new, |i| i.label()),
+        ),
     }
 }
 fn tag_project(store: Store, id: Id) -> String {
@@ -128,7 +126,7 @@ pub(super) fn topic(store: Store, t: &Target) -> String {
             .find(|m| matches!(m.role, Role::User | Role::Command))
             .map(|m| preview(&m.text, 52).replace('\n', " "))
             .unwrap_or_else(|| "Alan Agent".into()),
-        Target::Namespace(_) => "Namespace".into(),
+        Target::Namespace(_) => "Files".into(),
         Target::Diff(_) => "Diff".into(),
         Target::Project(_) => "Project".into(),
         Target::Blank(_) => "Draft".into(),
@@ -171,6 +169,7 @@ pub(super) fn owns_canvas(store: Store, id: Id) -> bool {
         return true;
     }
     let t = target(store, id);
+    let m = super::scope::ScopeMatcher::for_store(store);
     matches!(t, Target::Agent(..) | Target::Project(_))
         && store.desktop.owner.with(|o| *o == t)
         && store.desktop.board.with(|b| {
@@ -179,7 +178,7 @@ pub(super) fn owns_canvas(store: Store, id: Id) -> bool {
                 .and_then(|aid| b.tile(aid))
                 .is_some_and(|at| at.target == t);
             !active_same
-                && b.visible()
+                && b.visible_where(|tile| m.matches(&tile.target))
                     .find(|tile| tile.target == t)
                     .is_some_and(|first| first.id == id)
         })
@@ -233,7 +232,10 @@ fn tag(store: Store, id: Id) -> View {
                 .on_press(move || store.activate(id))
                 .on_pan_end(move |ev: &PanEvent| {
                     if !ev.cancelled {
-                        d.board.update(|b| b.move_by(id, ev.translation.x.0));
+                        let m = super::scope::ScopeMatcher::for_store_untracked(store);
+                        d.board.update(|b| {
+                            b.move_by_where(id, ev.translation.x.0, |t| m.matches(&t.target))
+                        });
                         store.activate(id);
                     }
                 })
@@ -254,6 +256,22 @@ fn tag(store: Store, id: Id) -> View {
                     },
                 )),
         )
+        .child(when(
+            move || {
+                matches!(d.scope.get(), super::scope::NamespaceScope::All)
+                    && super::scope::host_badge_for_target(store, &target(store, id)).is_some()
+            },
+            move || {
+                tag_toned(
+                    move || {
+                        super::scope::host_badge_for_target(store, &target(store, id))
+                            .unwrap_or_default()
+                    },
+                    ink::accent,
+                    ink::accent_wash,
+                )
+            },
+        ))
         .child(
             view()
                 .mr(px(3.))
@@ -272,7 +290,7 @@ fn tag(store: Store, id: Id) -> View {
                             .rsplit('/')
                             .next()
                             .filter(|n| !n.is_empty() && *n != "catalog")
-                            .unwrap_or("Namespace")
+                            .unwrap_or("Files")
                             .to_owned(),
                         Target::Blank(_) => "Alan Agent".to_string(),
                         Target::Diff(_) => format!("Diff  ·  {}", tag_project(store, id)),
@@ -333,7 +351,7 @@ fn tag(store: Store, id: Id) -> View {
     let bar = group(1).gap(px(1.)).pl(px(7.)).pr(px(4.));
     let trailing = bar
         .child(when(
-            move || d.board.with(|b| b.visible().nth(1).is_some()),
+            move || store.scoped_has_multiple(),
             move || {
                 tag_button(
                     chrome.hint_with_shortcut("Toggle full width", &chrome.shift_mod_key("F")),
@@ -383,11 +401,7 @@ fn tag(store: Store, id: Id) -> View {
         .child(leading)
         .child(view().flex_1())
         .child(trailing.opacity(move || {
-            if active(store, id) || d.look().always_show_controls || hover.get() {
-                1.0f32
-            } else {
-                0.0f32
-            }
+            f32::from(active(store, id) || d.look().always_show_controls || hover.get())
         }))
 }
 fn tag_tab(
@@ -426,9 +440,8 @@ fn tile(store: Store, id: Id) -> View {
         content = content.child(super::welcome::render(store, id));
     } else if target(store, id) == Target::Settings {
         content = content.child(
-            view()
-                .flex()
-                .flex_row()
+            row()
+                .gap(px(0.))
                 .flex_1()
                 .min_w(px(0.))
                 .min_h(px(0.))
@@ -443,9 +456,8 @@ fn tile(store: Store, id: Id) -> View {
                     },
                 ))
                 .child(
-                    view()
-                        .flex()
-                        .flex_col()
+                    column()
+                        .gap(px(0.))
                         .flex_1()
                         .min_w(px(0.))
                         .min_h(px(0.))
@@ -554,7 +566,7 @@ fn tile(store: Store, id: Id) -> View {
         .gap(px(0.))
         .flex_shrink_0()
         .h_full()
-        .w(move || px(d.board.with(|b| b.tile(id).map_or(0., |t| b.width(t)))))
+        .w(move || px(store.scoped_width(id)))
         .overflow_hidden()
         .border_1()
         .border_color(ink::line)
@@ -579,7 +591,10 @@ fn tile(store: Store, id: Id) -> View {
                 .hover(|s| s.bg(ink::accent()))
                 .on_pan_end(move |ev: &PanEvent| {
                     if !ev.cancelled {
-                        d.board.update(|b| b.resize(id, ev.translation.x.0));
+                        let m = super::scope::ScopeMatcher::for_store_untracked(store);
+                        d.board.update(|b| {
+                            b.resize_where(id, ev.translation.x.0, |t| m.matches(&t.target))
+                        });
                         d.reveal.update(|n| *n += 1);
                     }
                 }),
@@ -592,24 +607,37 @@ pub(crate) fn render(store: Store) -> View {
     let x = signal(0f32);
     let map = signal(1f32);
     let jump = move |value: f32| {
+        let extent = store.scoped_extent(false);
         let offset = d
             .board
-            .with_untracked(|b| value.clamp(0., b.extent() - b.viewport));
+            .with_untracked(|b| value.clamp(0., extent - b.viewport));
         x.set(offset);
         belt.scroll_to(point(px(offset), px(0.)), false);
     };
     effect(move || {
         d.reveal.get();
-        let next = d
-            .board
-            .with_untracked(|b| b.active.map_or(0., |id| b.reveal(id, x.get_untracked())));
+        d.scope.get();
+        let m = super::scope::ScopeMatcher::for_store_untracked(store);
+        let next = d.board.with_untracked(|b| {
+            b.active.map_or(0., |id| {
+                b.reveal_where(id, x.get_untracked(), |t| m.matches(&t.target))
+            })
+        });
         jump(next);
     });
-    let available = move || d.board.with(|b| !b.overview && b.active.is_some());
+    let available = move || {
+        let m = super::scope::ScopeMatcher::for_store(store);
+        d.board.with(|b| {
+            !b.overview
+                && (m.is_filtered() || b.active.is_some())
+                && b.visible_where(|t| m.matches(&t.target)).next().is_some()
+        })
+    };
     let gap = move || px(d.board.with(|b| b.gap()));
     let list = move || {
+        let m = super::scope::ScopeMatcher::for_store(store);
         d.board.with(|b| {
-            b.visible()
+            b.visible_where(|t| m.matches(&t.target))
                 .map(|t| (t.id, matches!(t.target, Target::Blank(_)), t.starting))
                 .collect::<Vec<_>>()
         })
@@ -617,8 +645,7 @@ pub(crate) fn render(store: Store) -> View {
     let scrolled_left = computed(move || available() && x.get() > 1.0);
     let scrolled_right = computed(move || {
         available()
-            && d.board
-                .with(|b| (b.extent() - b.viewport).max(0.0) - x.get() > 1.0)
+            && (store.scoped_extent(true) - d.board.with(|b| b.viewport)).max(0.0) - x.get() > 1.0
     });
     let ws_radius = move || TILE_RADIUS + d.board.with(|b| b.gap());
     let workspace = column()
@@ -655,29 +682,35 @@ pub(crate) fn render(store: Store) -> View {
                 )
         }))
         .child(when(
-            move || d.board.with(|b| !b.overview && b.active.is_none()),
+            move || !d.board.with(|b| b.overview) && !available(),
             move || {
-                view()
-                    .flex()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .p(px(24.))
-                    .child(
-                        column()
-                            .items_center()
-                            .gap(px(18.))
-                            .child(super::blank::rabbit().w(px(136.)).h(px(136.)))
-                            .child(
-                                row()
-                                    .child(button("New chat", Tone::Primary, move || {
-                                        store.new_view()
-                                    }))
-                                    .child(button("Quick Open", Tone::Plain, move || {
-                                        store.quick("")
-                                    })),
-                            ),
-                    )
+                when(
+                    move || !matches!(d.scope.get(), super::scope::NamespaceScope::All),
+                    move || super::scope::empty_scope_banner(store, d.scope),
+                )
+                .otherwise(move || {
+                    view()
+                        .flex()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .p(px(24.))
+                        .child(
+                            column()
+                                .items_center()
+                                .gap(px(18.))
+                                .child(super::blank::rabbit().w(px(136.)).h(px(136.)))
+                                .child(
+                                    row()
+                                        .child(button("New chat", Tone::Primary, move || {
+                                            store.new_view()
+                                        }))
+                                        .child(button("Quick Open", Tone::Plain, move || {
+                                            store.quick("")
+                                        })),
+                                ),
+                        )
+                })
             },
         ))
         .child(scroll_edge_overlay(scrolled_left, d, 12., ws_radius))
@@ -686,7 +719,17 @@ pub(crate) fn render(store: Store) -> View {
             crate::tactile::workspace_inset(d.look().klein)
         }));
     let drag = signal(None::<(f32, f32)>);
-    let viewport = computed(move || d.board.with(|b| b.dock_viewport(x.get(), map.get())));
+    let scrub = move |start: f32, dx: f32| {
+        jump(start + dx / map.get_untracked() * store.scoped_extent(false));
+    };
+    let viewport = computed(move || {
+        let m = super::scope::ScopeMatcher::for_store(store);
+        d.board.with(|b| {
+            b.dock_viewport_where(x.get(), map.get(), m.is_filtered(), |t| {
+                m.matches(&t.target)
+            })
+        })
+    });
     let axis = row()
         .relative()
         .gap(px(0.))
@@ -716,11 +759,7 @@ pub(crate) fn render(store: Store) -> View {
             if let Some((_, start)) = drag.get_untracked()
                 && !ev.cancelled
             {
-                jump(
-                    start
-                        + ev.translation.x.0 / map.get_untracked()
-                            * d.board.with_untracked(|b| b.extent()),
-                );
+                scrub(start, ev.translation.x.0);
             }
             drag.set(None);
         })
@@ -728,11 +767,7 @@ pub(crate) fn render(store: Store) -> View {
             if let Some((origin, start)) = drag.get_untracked()
                 && ev.pressed_button.is_some()
             {
-                jump(
-                    start
-                        + (ev.page_position.x.0 - origin) / map.get_untracked()
-                            * d.board.with_untracked(|b| b.extent()),
-                );
+                scrub(start, ev.page_position.x.0 - origin);
             }
         })
         .child(each(
@@ -749,53 +784,54 @@ pub(crate) fn render(store: Store) -> View {
                 .w(move || px(viewport.get().unwrap_or_default().1))
                 .border(px(1.5))
                 .rounded(px(9.))
-                .border_color(move || {
-                    if viewport.get().is_none() {
-                        ink::clear()
-                    } else if d.look().klein {
-                        hex(0xffffff)
-                    } else if is_dark() {
-                        hex(0x91b1ff)
-                    } else {
-                        hex(0x4067c4)
-                    }
-                })
+                .border_color(
+                    move || match (viewport.get().is_some(), d.look().klein, is_dark()) {
+                        (false, _, _) => ink::clear(),
+                        (true, true, _) => hex(0xffffff),
+                        (true, false, true) => hex(0x91b1ff),
+                        (true, false, false) => hex(0x4067c4),
+                    },
+                )
                 .pointer_events(PointerEvents::None),
         );
+    let chrome = crate::platform_chrome::PlatformChrome::current();
+    let dock_btn = move |label: &'static str, key: &str, icon: &'static str, press: fn(Store)| {
+        row()
+            .w(px(34.))
+            .h(px(32.))
+            .rounded(px(7.))
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(d.frame_hover()))
+            .accessible(true)
+            .role(AccessibilityRole::Button)
+            .label(label)
+            .tooltip(hint(chrome.hint_with_shortcut(label, &chrome.mod_key(key))))
+            .on_press(move || press(store))
+            .child(symbol(icon, move || d.on_frame()))
+    };
     let dock = row()
         .h(px(40.))
         .flex_shrink_0()
         .px(px(4.))
         .gap(px(4.))
         .child(
-            row()
-                .w(px(34.))
-                .h(px(32.))
-                .rounded(px(7.))
-                .justify_center()
-                .cursor_pointer()
-                .hover(move |s| s.bg(d.frame_hover()))
-                .accessible(true)
-                .role(AccessibilityRole::Button)
-                .label("Quick Open")
-                .tooltip(hint({
-                    let chrome = crate::platform_chrome::PlatformChrome::current();
-                    chrome.hint_with_shortcut("Quick Open", &chrome.mod_key("K"))
-                }))
-                .on_press(move || store.quick(""))
-                .agent_presence_target(ids::PALETTE_OPEN)
-                .child(symbol(
-                    include_str!("../../assets/iconmcp/search.path"),
-                    move || d.on_frame(),
-                )),
+            dock_btn(
+                "Quick Open",
+                "K",
+                include_str!("../../assets/iconmcp/search.path"),
+                |s| s.quick(""),
+            )
+            .agent_presence_target(ids::PALETTE_OPEN),
         )
         .child(axis)
         .child(each(
             move || {
+                let m = super::scope::ScopeMatcher::for_store(store);
                 d.board.with(|b| {
                     b.tiles
                         .iter()
-                        .filter(|t| t.hidden)
+                        .filter(|t| t.hidden && m.matches(&t.target))
                         .map(|t| t.id)
                         .collect::<Vec<_>>()
                 })
@@ -803,27 +839,12 @@ pub(crate) fn render(store: Store) -> View {
             |id: &Id| *id,
             move |v, _| mini(store, v.get(), map, true),
         ))
-        .child(
-            row()
-                .w(px(34.))
-                .h(px(32.))
-                .rounded(px(7.))
-                .justify_center()
-                .cursor_pointer()
-                .accessible(true)
-                .role(AccessibilityRole::Button)
-                .label("Show or restore desktop")
-                .tooltip(hint({
-                    let chrome = crate::platform_chrome::PlatformChrome::current();
-                    chrome.hint_with_shortcut("Show or restore desktop", &chrome.mod_key("0"))
-                }))
-                .on_press(move || store.toggle_desktop())
-                .hover(move |s| s.bg(d.frame_hover()))
-                .child(symbol(
-                    include_str!("../../assets/iconmcp/monitor.path"),
-                    move || d.on_frame(),
-                )),
-        );
+        .child(dock_btn(
+            "Show or restore desktop",
+            "0",
+            include_str!("../../assets/iconmcp/monitor.path"),
+            |s| s.toggle_desktop(),
+        ));
     column()
         .flex_1()
         .min_w(px(0.))
@@ -853,21 +874,16 @@ pub(crate) fn render(store: Store) -> View {
 
 // The thumbnail contains only geometry. Its text lives in the native hover overlay.
 fn mini(store: Store, id: Id, map: Signal<f32>, hidden: bool) -> View {
-    let d = store.desktop;
     let ns = matches!(target(store, id), Target::Namespace(_));
     let blank = matches!(target(store, id), Target::Blank(_));
-    let selected = move || active(store, id) && d.board.with(|b| b.visible().count() > 1);
+    let selected = move || active(store, id) && store.scoped_has_multiple();
     let mut panel = column()
         .rounded(px(5.))
         .h(px(22.))
         .gap(px(0.))
         .bg(move || {
             if selected() {
-                if is_dark() {
-                    hex(0x253551)
-                } else {
-                    hex(0xdce6fd)
-                }
+                hex(if is_dark() { 0x253551 } else { 0xdce6fd })
             } else {
                 ink::sidebar()
             }
@@ -917,28 +933,17 @@ fn mini(store: Store, id: Id, map: Signal<f32>, hidden: bool) -> View {
                         })),
                 );
             }
-            if ns {
-                sketch.child(
-                    view()
-                        .absolute()
-                        .bottom(px(1.))
-                        .w_full()
-                        .h(px(4.))
-                        .bg(ink::accent_border()),
-                )
+            let bar = view().absolute().bottom(px(1.));
+            sketch.child(if ns {
+                bar.w_full().h(px(4.)).bg(ink::accent_border())
             } else {
-                sketch.child(
-                    view()
-                        .absolute()
-                        .right(px(14.))
-                        .bottom(px(1.))
-                        .w(relative(0.35))
-                        .max_w(px(96.))
-                        .h(px(7.))
-                        .border_1()
-                        .border_color(ink::line),
-                )
-            }
+                bar.right(px(14.))
+                    .w(relative(0.35))
+                    .max_w(px(96.))
+                    .h(px(7.))
+                    .border_1()
+                    .border_color(ink::line)
+            })
         })
         .child(
             view()
@@ -972,13 +977,8 @@ fn mini(store: Store, id: Id, map: Signal<f32>, hidden: bool) -> View {
         panel = panel
             .absolute()
             .top(px(4.))
-            .left(move || px(d.board.with(|b| map.get() * b.start(id) / b.extent())))
-            .w(move || {
-                px(d.board.with(|b| {
-                    b.tile(id)
-                        .map_or(0., |t| map.get() * b.width(t) / b.extent())
-                }))
-            });
+            .left(move || px(store.scoped_dock_rect(id, map.get()).0))
+            .w(move || px(store.scoped_dock_rect(id, map.get()).1));
     }
     panel
 }
