@@ -204,10 +204,13 @@ jobs:
             exit 1
           fi
 
+          BASE_VERSION="${RELEASE_VERSION%%+*}"
+          BASE_VERSION="${BASE_VERSION%%-*}"
           export ALAN_TARGET="$RELEASE_TARGET"
           export ALAN_RELEASE_VERSION="$RELEASE_VERSION"
-          export ALAN_BUILD_VERSION="$RELEASE_VERSION"
-          export ALAN_BUILD_CHANNEL="$RELEASE_CHANNEL"
+          export ALAN_RELEASE_CHANNEL="$RELEASE_CHANNEL"
+          export ALAN_BUILD_VERSION="$BASE_VERSION"
+          export ALAN_BUILD_CHANNEL="stable"
           export ALAN_BUILD_COMMIT="$RELEASE_COMMIT"
           export ALAN_RELEASE_OUT_DIR="$PWD/dist"
           export ALAN_SIGN_IDENTITY="$identity"
@@ -229,7 +232,8 @@ jobs:
             mv "$work/alan" "$work/alan-cli"
             chmod 755 "$work/alan-cli"
             ALAN_TARGET="$RELEASE_TARGET" \
-            ALAN_APP_VERSION="$RELEASE_VERSION" \
+            ALAN_APP_VERSION="$BASE_VERSION" \
+            ALAN_APP_BUNDLE_VERSION="${GITHUB_RUN_NUMBER:-$BASE_VERSION}" \
             ALAN_SKIP_CLI_BUILD=1 \
             ALAN_CLI_BIN="$work/alan-cli" \
             ALAN_OUT_DIR="$work/app-out" \
@@ -250,8 +254,7 @@ jobs:
         env:
           ALAN_TARGET: ${{ matrix.target }}
           ALAN_RELEASE_VERSION: ${{ inputs.version }}
-          ALAN_BUILD_VERSION: ${{ inputs.version }}
-          ALAN_BUILD_CHANNEL: ${{ inputs.channel }}
+          ALAN_RELEASE_CHANNEL: ${{ inputs.channel }}
           ALAN_BUILD_COMMIT: ${{ inputs.commit_sha }}
           ALAN_RELEASE_OUT_DIR: ${{ github.workspace }}/dist
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
@@ -260,6 +263,10 @@ jobs:
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
         run: |
           set -euo pipefail
+          BASE_VERSION="${ALAN_RELEASE_VERSION%%+*}"
+          BASE_VERSION="${BASE_VERSION%%-*}"
+          export ALAN_BUILD_VERSION="$BASE_VERSION"
+          export ALAN_BUILD_CHANNEL="stable"
           ./scripts/assemble-cli-release.sh
           ./scripts/assemble-cli-release.sh --variant host
           if [ "${ALAN_TARGET}" = "aarch64-apple-darwin" ]; then
@@ -268,7 +275,8 @@ jobs:
             mv "$app_tmp/alan" "$app_tmp/alan-cli"
             chmod 755 "$app_tmp/alan-cli"
             ALAN_TARGET="$ALAN_TARGET" \
-            ALAN_APP_VERSION="$ALAN_RELEASE_VERSION" \
+            ALAN_APP_VERSION="$BASE_VERSION" \
+            ALAN_APP_BUNDLE_VERSION="${GITHUB_RUN_NUMBER:-$BASE_VERSION}" \
             ALAN_SKIP_CLI_BUILD=1 \
             ALAN_CLI_BIN="$app_tmp/alan-cli" \
             ALAN_OUT_DIR="$app_tmp/app-out" \
@@ -302,13 +310,25 @@ jobs:
           if data.get("status") != "Accepted":
               sys.exit(1)
           PY
+          host_proof="dist/signing-proof-host-${RELEASE_TARGET}.txt"
+          host_notary="dist/notary-host-${RELEASE_TARGET}.json"
+          test -f "$host_proof"
+          test -f "$host_notary"
+          grep -F -q "signed=true" "$host_proof"
+          grep -F -q "notarized=true" "$host_proof"
+          python3 - "$host_notary" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          data = json.loads(raw[raw.find("{"):])
+          print("host notary id=" + str(data.get("id")))
+          print("host notary status=" + str(data.get("status")))
+          if data.get("status") != "Accepted":
+              sys.exit(1)
+          PY
           if [ "$RELEASE_TARGET" = "aarch64-apple-darwin" ]; then
-            host_proof="dist/signing-proof-host-${RELEASE_TARGET}.txt"
-            host_notary="dist/notary-host-${RELEASE_TARGET}.json"
-            test -f "$host_proof"
-            test -f "$host_notary"
-            grep -F -q "signed=true" "$host_proof"
-            grep -F -q "notarized=true" "$host_proof"
             app_notary="dist/notary-app-${RELEASE_TARGET}.json"
             app_proof="dist/signing-proof-app-${RELEASE_TARGET}.txt"
             app_zip="dist/Alan-${RELEASE_VERSION}-${RELEASE_TARGET}.zip"
@@ -342,9 +362,12 @@ jobs:
         env:
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_CHANNEL: ${{ inputs.channel }}
+          RELEASE_COMMIT: ${{ inputs.commit_sha }}
           RELEASE_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
+          BASE_VERSION="${RELEASE_VERSION%%+*}"
+          BASE_VERSION="${BASE_VERSION%%-*}"
           for asset in "alan-${RELEASE_VERSION}-${RELEASE_TARGET}.tar.gz" "alan-host-${RELEASE_VERSION}-${RELEASE_TARGET}.tar.gz"; do
             test -f "dist/${asset}"
             test -f "dist/${asset}.sha256"
@@ -361,18 +384,29 @@ jobs:
               echo "forbidden legacy executable found in archive" >&2
               exit 1
             fi
+            smoke_dir="$(mktemp -d)"
+            tar -xzf "dist/${asset}" -C "$smoke_dir" ./alan ./manifest.json
+            python3 - "$smoke_dir/manifest.json" "$smoke_dir/alan" "$RELEASE_VERSION" "$RELEASE_CHANNEL" "$RELEASE_TARGET" <<'PY'
+          import hashlib, json, pathlib, sys
+          manifest_path, bin_path, exp_ver, exp_chan, exp_target = sys.argv[1:]
+          doc = json.loads(pathlib.Path(manifest_path).read_text(encoding="utf-8"))
+          assert doc.get("version") == exp_ver, f"manifest version {doc.get('version')!r} != {exp_ver!r}"
+          assert doc.get("channel") == exp_chan, f"manifest channel {doc.get('channel')!r} != {exp_chan!r}"
+          assert doc.get("target") == exp_target, f"manifest target {doc.get('target')!r} != {exp_target!r}"
+          actual_sha = hashlib.sha256(pathlib.Path(bin_path).read_bytes()).hexdigest()
+          assert doc.get("binary_sha256") == actual_sha, f"manifest binary_sha256 {doc.get('binary_sha256')!r} != {actual_sha!r}"
+          PY
             if [ "${RELEASE_TARGET}" = "x86_64-unknown-linux-gnu" ] || [ "${RELEASE_TARGET}" = "aarch64-apple-darwin" ]; then
-              smoke_dir="$(mktemp -d)"
-              tar -xzf "dist/${asset}" -C "$smoke_dir" ./alan
-              "$smoke_dir/alan" --version
+              long_ver="$("$smoke_dir/alan" --version)"
+              echo "$long_ver"
               short_ver="$("$smoke_dir/alan" -V)"
-              test "$short_ver" = "alan $RELEASE_VERSION"
-              "$smoke_dir/alan" host serve --help >/dev/null
-              if [ "$RELEASE_CHANNEL" = "beta" ]; then
-                "$smoke_dir/alan" --version | grep -F -q "beta"
+              test "$short_ver" = "alan $BASE_VERSION"
+              if [ -n "${RELEASE_COMMIT:-}" ]; then
+                printf '%s\n' "$long_ver" | grep -F -q "$RELEASE_COMMIT"
               fi
-              rm -rf "$smoke_dir"
+              "$smoke_dir/alan" host serve --help >/dev/null
             fi
+            rm -rf "$smoke_dir"
           done
           if [ "${RELEASE_TARGET}" = "aarch64-apple-darwin" ]; then
             app_zip="Alan-${RELEASE_VERSION}-${RELEASE_TARGET}.zip"
@@ -384,6 +418,15 @@ jobs:
             printf '%s\n' "$app_listing" | grep -F -q "Alan.app/Contents/MacOS/Alan"
             printf '%s\n' "$app_listing" | grep -F -q "Alan.app/Contents/Resources/bin/alan"
             printf '%s\n' "$app_listing" | grep -F -q "Alan.app/Contents/Info.plist"
+            python3 - "dist/${app_zip}" "$BASE_VERSION" <<'PY'
+          import plistlib, sys, zipfile
+          zip_path, expected_base = sys.argv[1:]
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              plist = plistlib.loads(zf.read("Alan.app/Contents/Info.plist"))
+          assert plist.get("CFBundleShortVersionString") == expected_base, (
+              f"Alan.app Info.plist CFBundleShortVersionString={plist.get('CFBundleShortVersionString')!r} != {expected_base!r}"
+          )
+          PY
           fi
 
       - name: Upload target release artifacts
@@ -416,6 +459,7 @@ jobs:
           TAG: ${{ inputs.tag }}
           CHANNEL: ${{ inputs.channel }}
           COMMIT_SHA: ${{ inputs.commit_sha }}
+          TARGET_SHA: ${{ inputs.target_sha || github.sha }}
           REPO: ${{ github.repository }}
           SHOULD_SIGN_MACOS: ${{ inputs.should_sign_macos }}
         run: |
@@ -426,6 +470,9 @@ jobs:
           fi
           if [ -n "${COMMIT_SHA:-}" ]; then
             extra_flags+=(--commit "$COMMIT_SHA")
+          fi
+          if [ -n "${TARGET_SHA:-}" ]; then
+            extra_flags+=(--target-sha "$TARGET_SHA")
           fi
           python3 scripts/generate-release-manifest.py \
             --assets-dir release-assets \

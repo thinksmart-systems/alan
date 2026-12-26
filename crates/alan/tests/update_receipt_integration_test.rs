@@ -1,0 +1,484 @@
+#![allow(clippy::expect_used, reason = "integration test helpers")]
+#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+#[derive(Clone)]
+struct MockResponse {
+    status: u16,
+    content_type: &'static str,
+    body: Vec<u8>,
+}
+
+struct MockHttpServer {
+    addr: std::net::SocketAddr,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl MockHttpServer {
+    async fn start(routes: HashMap<String, MockResponse>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let routes = Arc::new(routes);
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut socket, _)) = accepted else { break };
+                        let routes = Arc::clone(&routes);
+                        tokio::spawn(async move {
+                            let mut buf = Vec::with_capacity(2048);
+                            let mut chunk = [0u8; 1024];
+                            loop {
+                                match socket.read(&mut chunk).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => {
+                                        buf.extend_from_slice(&chunk[..n]);
+                                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let req = String::from_utf8_lossy(&buf);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|line| line.split_whitespace().nth(1))
+                                .unwrap_or("/")
+                                .to_string();
+                            let resp = routes.get(&path).cloned().unwrap_or(MockResponse {
+                                status: 404,
+                                content_type: "text/plain",
+                                body: b"not found".to_vec(),
+                            });
+                            let reason = if resp.status == 200 { "OK" } else { "Not Found" };
+                            let header = format!(
+                                "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                resp.status,
+                                resp.content_type,
+                                resp.body.len()
+                            );
+                            let _ = socket.write_all(header.as_bytes()).await;
+                            let _ = socket.write_all(&resp.body).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Self {
+            addr,
+            shutdown: Some(tx),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
+}
+
+impl Drop for MockHttpServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn current_target() -> &'static str {
+    alan::cli::update::semver::target_triple_for(std::env::consts::OS, std::env::consts::ARCH)
+        .unwrap()
+}
+
+fn updater_dir_for_home(home: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/Alan/System Store/services/updater")
+    } else {
+        home.join("data/Alan/System Store/services/updater")
+    }
+}
+
+fn build_tar_gz(alan_bytes: &[u8]) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let stage = dir.path().join("stage");
+    std::fs::create_dir_all(&stage).unwrap();
+    let alan_path = stage.join("alan");
+    std::fs::write(&alan_path, alan_bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&alan_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(stage.join("manifest.json"), br#"{"product":"alan-cli"}"#).unwrap();
+    let archive = dir.path().join("release.tar.gz");
+    let out = Command::new("tar")
+        .args(["-czf"])
+        .arg(&archive)
+        .args(["-C"])
+        .arg(&stage)
+        .arg(".")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    std::fs::read(&archive).unwrap()
+}
+
+fn build_app_zip(plist_version: &str) -> Vec<u8> {
+    let temp = tempfile::tempdir().unwrap();
+    let stage = temp.path().join("src");
+    let app = stage.join("Alan.app");
+    std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+    std::fs::create_dir_all(app.join("Contents/Resources/bin")).unwrap();
+    std::fs::write(app.join("Contents/MacOS/Alan"), b"#!/bin/sh\necho gui\n").unwrap();
+    std::fs::write(
+        app.join("Contents/Resources/bin/alan"),
+        b"#!/bin/sh\necho cli\n",
+    )
+    .unwrap();
+    let plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n  <key>CFBundleIdentifier</key>\n  <string>systems.thinksmart.alan</string>\n  <key>CFBundleShortVersionString</key>\n  <string>{plist_version}</string>\n</dict></plist>\n"
+    );
+    std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+    let zip_path = temp.path().join("Alan.zip");
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(
+            r#"
+import os, sys, zipfile
+stage_dir, zip_out = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(zip_out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for root, _, files in os.walk(stage_dir):
+        for fn in files:
+            full = os.path.join(root, fn)
+            rel = os.path.relpath(full, stage_dir)
+            info = zipfile.ZipInfo(rel)
+            info.external_attr = (0o100755 << 16) if fn.lower() == "alan" else (0o100644 << 16)
+            with open(full, "rb") as f:
+                zf.writestr(info, f.read())
+"#,
+        )
+        .arg(&stage)
+        .arg(&zip_path)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    std::fs::read(&zip_path).unwrap()
+}
+
+fn run_alan_update(home: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_alan"))
+        .env("HOME", home)
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env_remove("ALAN_INSTALL_CHANNEL")
+        .env_remove("ALAN_CHANNEL")
+        .env_remove("ALAN_MANIFEST_URL")
+        .env_remove("ALAN_RELEASE_MANIFEST_URL")
+        .env_remove("ALAN_RELEASE_BASE_URL")
+        .arg("update")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_beta_receipt_enables_switch_to_older_stable_and_persists_new_receipt() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let install_dir = temp.path().join("bin");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&install_dir).unwrap();
+
+    let exe_bytes = std::fs::read(env!("CARGO_BIN_EXE_alan")).unwrap();
+    let exe_sha = sha256_hex(&exe_bytes);
+    let base_ver = env!("ALAN_VERSION")
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("0.1.0");
+    let beta_ver = format!("{base_ver}-beta.20261226.400");
+
+    // Seed a legacy install-receipt.json WITHOUT `commit` (only `binary_sha256`).
+    let updater_dir = updater_dir_for_home(&home);
+    std::fs::create_dir_all(&updater_dir).unwrap();
+    std::fs::write(
+        updater_dir.join("install-receipt.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "version": beta_ver,
+            "channel": "beta",
+            "tag": "beta",
+            "binary_sha256": exe_sha,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // `alan update channel --json` recovers beta provenance from legacy receipt via sha256(current_exe).
+    let show = run_alan_update(&home, &["channel", "--json"]);
+    assert!(
+        show.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let show_json: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(show_json["channel"], "beta");
+    assert_eq!(show_json["binary_channel"], "beta");
+    assert_eq!(show_json["binary_version"], beta_ver);
+    assert_eq!(show_json["switch_pending"], false);
+
+    // Switching configured channel to stable marks switch_pending=true.
+    let set_stable = run_alan_update(&home, &["channel", "stable", "--json"]);
+    assert!(set_stable.status.success());
+    let set_json: serde_json::Value = serde_json::from_slice(&set_stable.stdout).unwrap();
+    assert_eq!(set_json["channel"], "stable");
+    assert_eq!(set_json["binary_channel"], "beta");
+    assert_eq!(set_json["switch_pending"], true);
+
+    // Prepare owned CLI and mock server serving an OLDER stable release (0.0.1 < current base).
+    let old_cli = b"#!/bin/sh\necho current\n";
+    std::fs::write(install_dir.join("alan"), old_cli).unwrap();
+    std::fs::write(
+        install_dir.join(".alan-cli-manifest"),
+        format!("alan|{}\n", sha256_hex(old_cli)),
+    )
+    .unwrap();
+
+    let stable_bin = b"#!/bin/sh\necho stable-0.0.1\n";
+    let stable_archive = build_tar_gz(stable_bin);
+    let stable_sha = sha256_hex(&stable_archive);
+    let target = current_target();
+    let asset = format!("alan-0.0.1-{target}.tar.gz");
+    let payload_server = MockHttpServer::start(HashMap::from([(
+        format!("/{asset}"),
+        MockResponse {
+            status: 200,
+            content_type: "application/gzip",
+            body: stable_archive.clone(),
+        },
+    )]))
+    .await;
+    let manifest_body = serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "product": "alan",
+        "channel": "stable",
+        "version": "0.0.1",
+        "tag": "v0.0.1",
+        "commit": "1111111",
+        "targets": {
+            target: {
+                "asset": asset,
+                "url": payload_server.url(&format!("/{asset}")),
+                "sha256": stable_sha,
+                "size": stable_archive.len(),
+                "signed": false,
+                "notarized": false,
+            }
+        }
+    }))
+    .unwrap();
+    let manifest_server = MockHttpServer::start(HashMap::from([(
+        "/latest.json".to_string(),
+        MockResponse {
+            status: 200,
+            content_type: "application/json",
+            body: manifest_body,
+        },
+    )]))
+    .await;
+
+    // `--check` reports channel_switch rather than refusing downgrade to 0.0.1.
+    let install_dir_str = install_dir.to_str().unwrap().to_string();
+    let manifest_url = manifest_server.url("/latest.json");
+    let home_clone = home.clone();
+    let check_out = tokio::task::spawn_blocking(move || {
+        run_alan_update(
+            &home_clone,
+            &[
+                "--check",
+                "--json",
+                "--no-app",
+                "--install-dir",
+                &install_dir_str,
+                "--manifest-url",
+                &manifest_url,
+            ],
+        )
+    })
+    .await
+    .unwrap();
+    assert!(
+        check_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+    let check_json: serde_json::Value = serde_json::from_slice(&check_out.stdout).unwrap();
+    assert_eq!(check_json["status"], "channel_switch");
+    assert_eq!(check_json["channel"], "stable");
+    assert_eq!(check_json["previous_channel"], "beta");
+    assert_eq!(check_json["target_version"], "0.0.1");
+
+    // Applying the switch installs 0.0.1 and updates install-receipt.json atomically.
+    let install_dir_str = install_dir.to_str().unwrap().to_string();
+    let manifest_url = manifest_server.url("/latest.json");
+    let home_clone = home.clone();
+    let apply_out = tokio::task::spawn_blocking(move || {
+        run_alan_update(
+            &home_clone,
+            &[
+                "--json",
+                "--no-app",
+                "--install-dir",
+                &install_dir_str,
+                "--manifest-url",
+                &manifest_url,
+            ],
+        )
+    })
+    .await
+    .unwrap();
+    assert!(
+        apply_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&apply_out.stderr)
+    );
+    let updated_receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(updater_dir.join("install-receipt.json")).unwrap())
+            .unwrap();
+    assert_eq!(updated_receipt["version"], "0.0.1");
+    assert_eq!(updated_receipt["channel"], "stable");
+    assert_eq!(updated_receipt["tag"], "v0.0.1");
+    assert_eq!(updated_receipt["commit"], "1111111");
+    assert_eq!(updated_receipt["binary_sha256"], sha256_hex(stable_bin));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channel_neutral_beta_app_bundle_installs_and_records_receipt() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let install_dir = temp.path().join("bin");
+    let app_dir = temp.path().join("Apps");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&install_dir).unwrap();
+    std::fs::create_dir_all(&app_dir).unwrap();
+
+    let beta_ver = "99.0.0-beta.20261226.400";
+    // Info.plist uses channel-neutral base SemVer "99.0.0", NOT "99.0.0-beta...".
+    let app_zip = build_app_zip("99.0.0");
+    let target = current_target();
+    let app_asset = format!("Alan-{beta_ver}-{target}.zip");
+    let cli_asset = format!("alan-{beta_ver}-{target}.tar.gz");
+
+    let payload_server = MockHttpServer::start(HashMap::from([(
+        format!("/{app_asset}"),
+        MockResponse {
+            status: 200,
+            content_type: "application/zip",
+            body: app_zip.clone(),
+        },
+    )]))
+    .await;
+    let manifest_body = serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "product": "alan",
+        "channel": "beta",
+        "version": beta_ver,
+        "tag": "beta",
+        "commit": "abcdef1",
+        "targets": {
+            target: {
+                "asset": cli_asset,
+                "url": payload_server.url(&format!("/{cli_asset}")),
+                "sha256": "a".repeat(64),
+                "size": 100,
+                "signed": false,
+                "notarized": false,
+            }
+        },
+        "apps": {
+            target: {
+                "asset": app_asset,
+                "url": payload_server.url(&format!("/{app_asset}")),
+                "sha256": sha256_hex(&app_zip),
+                "size": app_zip.len(),
+                "signed": false,
+                "notarized": false,
+            }
+        }
+    }))
+    .unwrap();
+    let manifest_server = MockHttpServer::start(HashMap::from([(
+        "/beta.json".to_string(),
+        MockResponse {
+            status: 200,
+            content_type: "application/json",
+            body: manifest_body,
+        },
+    )]))
+    .await;
+
+    let install_dir_str = install_dir.to_str().unwrap().to_string();
+    let app_dir_str = app_dir.to_str().unwrap().to_string();
+    let manifest_url = manifest_server.url("/beta.json");
+    let home_clone = home.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        run_alan_update(
+            &home_clone,
+            &[
+                "--channel",
+                "beta",
+                "--json",
+                "--install-dir",
+                &install_dir_str,
+                "--app-dir",
+                &app_dir_str,
+                "--manifest-url",
+                &manifest_url,
+            ],
+        )
+    })
+    .await
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["updated"], true);
+    assert_eq!(report["app_updated"], true);
+    assert!(app_dir.join("Alan.app/Contents/MacOS/Alan").exists());
+
+    let receipt_path = updater_dir_for_home(&home).join("install-receipt.json");
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
+    assert_eq!(receipt["version"], beta_ver);
+    assert_eq!(receipt["channel"], "beta");
+    assert_eq!(receipt["commit"], "abcdef1");
+    assert_eq!(
+        receipt["app_bundle_path"],
+        std::fs::canonicalize(app_dir.join("Alan.app"))
+            .unwrap()
+            .display()
+            .to_string()
+    );
+}

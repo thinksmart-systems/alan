@@ -828,4 +828,72 @@ PATH="$POSIX_TOOLS" HOME="$FRESH_HOME" "$INSTALLER" \
     || fail "POSIX awk parser failed to create Alan CLI symlink"
 
 [[ ! -e "$TRAP_FILE" ]] || fail "app installer invoked a third-party runtime"
-printf 'Remote installer checks passed (19 scenarios).\n'
+
+# 17. Install receipt persistence (beta, Alan.app, pure-POSIX, dry-run & symlink safety)
+RECEIPT_HOME="$TEST_ROOT/receipt-home"
+RECEIPT_BIN="$TEST_ROOT/receipt-bin"
+mkdir -p "$RECEIPT_HOME"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    RECEIPT_FILE="$RECEIPT_HOME/Library/Application Support/Alan/System Store/services/updater/install-receipt.json"
+else
+    RECEIPT_FILE="$RECEIPT_HOME/.local/share/Alan/System Store/services/updater/install-receipt.json"
+fi
+
+# --dry-run must NOT write install-receipt.json
+HOME="$RECEIPT_HOME" XDG_DATA_HOME="" "$INSTALLER" \
+    --channel beta \
+    --manifest-url "$BASE_URL/beta.json" \
+    --install-dir "$RECEIPT_BIN" \
+    --dry-run >/dev/null
+[[ ! -e "$RECEIPT_FILE" ]] || fail "--dry-run unexpectedly created install-receipt.json"
+
+# Pure-POSIX beta install persists install-receipt.json without python/jq/node
+PATH="$POSIX_TOOLS" HOME="$RECEIPT_HOME" XDG_DATA_HOME="" "$INSTALLER" \
+    --channel beta \
+    --manifest-url "$BASE_URL/beta-minified.json" \
+    --install-dir "$RECEIPT_BIN" \
+    --no-modify-path >/dev/null
+[[ ! -e "$TRAP_FILE" ]] || fail "beta receipt write invoked a third-party runtime"
+[[ -f "$RECEIPT_FILE" && ! -L "$RECEIPT_FILE" ]] || fail "install.sh did not write install-receipt.json"
+python3 - "$RECEIPT_FILE" "$BETA_VERSION" "$(sha256 "$RECEIPT_BIN/alan")" "$RECEIPT_BIN/alan" <<'PY'
+import json, pathlib, sys
+receipt_path, expected_ver, expected_bin_sha, expected_cli = sys.argv[1:]
+doc = json.loads(pathlib.Path(receipt_path).read_text(encoding="utf-8"))
+assert doc["schema_version"] == 1, doc
+assert doc["version"] == expected_ver, doc
+assert doc["channel"] == "beta", doc
+assert doc["tag"] == "beta", doc
+assert doc["commit"] == "6c1dfd7", doc
+assert doc["binary_sha256"] == expected_bin_sha, doc
+assert doc["cli_path"] == expected_cli, doc
+PY
+
+# Alan.app install persists app_bundle_path + bundled CLI binary_sha256
+RECEIPT_APP_DIR="$TEST_ROOT/receipt-app-dir"
+HOME="$RECEIPT_HOME" XDG_DATA_HOME="" "$INSTALLER" \
+    --manifest-url "$BASE_URL/latest-with-app.json" \
+    --install-dir "$RECEIPT_BIN" \
+    --app-dir "$RECEIPT_APP_DIR" \
+    --no-modify-path >/dev/null
+python3 - "$RECEIPT_FILE" "$(cd "$RECEIPT_APP_DIR" && pwd -P)/Alan.app" "$(sha256 "$RECEIPT_APP_DIR/Alan.app/Contents/Resources/bin/alan")" <<'PY'
+import json, pathlib, sys
+receipt_path, expected_app, expected_bin_sha = sys.argv[1:]
+doc = json.loads(pathlib.Path(receipt_path).read_text(encoding="utf-8"))
+assert doc["version"] == "0.2.0", doc
+assert doc["channel"] == "stable", doc
+assert doc["app_bundle_path"] == expected_app, doc
+assert doc["binary_sha256"] == expected_bin_sha, doc
+PY
+
+# Symlink at install-receipt.json must never be followed or clobbered
+SYM_VICTIM="$TEST_ROOT/receipt-victim.json"
+printf 'preserve-me\n' >"$SYM_VICTIM"
+rm -f "$RECEIPT_FILE"
+ln -s "$SYM_VICTIM" "$RECEIPT_FILE"
+HOME="$RECEIPT_HOME" XDG_DATA_HOME="" "$INSTALLER" \
+    --manifest-url "$BASE_URL/latest.json" \
+    --install-dir "$RECEIPT_BIN" \
+    --no-modify-path >/dev/null
+[[ "$(cat "$SYM_VICTIM")" == "preserve-me" ]] || fail "install.sh followed install-receipt.json symlink"
+
+printf 'Remote installer checks passed (20 scenarios).\n'

@@ -1,8 +1,9 @@
 //! Non-blocking 24-hour passive update check cached under Alan's System Store.
 
-use super::semver::{current_target_triple, display_tag, is_newer_version, parse_semver};
+use super::receipt::{evaluate_update_decision, read_matching_receipt_in};
+use super::semver::{current_target_triple, display_tag, parse_semver};
 use super::{
-    ReleaseChannel, ReleaseManifest, current_binary_channel, default_channel,
+    ReleaseChannel, ReleaseManifest, current_binary_channel, current_build_commit, default_channel,
     default_manifest_url_for_channel, validate_manifest_metadata,
 };
 use alan_os_host::SystemStorePaths;
@@ -30,6 +31,9 @@ pub struct LastCheckCache {
     pub latest_version: String,
     /// Release tag associated with `latest_version` (e.g. `v0.1.1` or `beta`).
     pub tag: String,
+    /// Optional Git commit SHA associated with `latest_version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
     /// Optional web URL for the release notes page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_url: Option<String>,
@@ -117,10 +121,40 @@ pub fn evaluate_cache_for_notice_for_channel(
 }
 
 /// Evaluate `last-check.json` against both the running binary channel and the selected target channel.
+#[allow(
+    dead_code,
+    reason = "called via lib crate by update_channel_integration_test and unit tests"
+)]
 pub fn evaluate_cache_for_notice_with_target(
     cache_path: &Path,
     current_version: &str,
     current_channel: ReleaseChannel,
+    target_channel: ReleaseChannel,
+    now: DateTime<Utc>,
+) -> (Option<String>, bool) {
+    evaluate_cache_for_notice_with_provenance(
+        cache_path,
+        current_version,
+        "",
+        current_channel,
+        None,
+        None,
+        target_channel,
+        now,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure cache evaluator accepts explicit build and receipt provenance for deterministic testing"
+)]
+pub(crate) fn evaluate_cache_for_notice_with_provenance(
+    cache_path: &Path,
+    current_version: &str,
+    current_commit: &str,
+    current_channel: ReleaseChannel,
+    configured_channel: Option<ReleaseChannel>,
+    matching_receipt: Option<(&str, ReleaseChannel)>,
     target_channel: ReleaseChannel,
     now: DateTime<Utc>,
 ) -> (Option<String>, bool) {
@@ -148,7 +182,22 @@ pub fn evaluate_cache_for_notice_with_target(
     let needs_refresh =
         age >= Duration::hours(PASSIVE_CHECK_TTL_HOURS) || age < Duration::minutes(-5);
 
-    let notice = if target_channel != current_channel {
+    let Ok(decision) = evaluate_update_decision(
+        current_version,
+        current_commit,
+        current_channel,
+        configured_channel.or(Some(target_channel)),
+        matching_receipt,
+        &cache.latest_version,
+        target_channel,
+        cache.commit.as_deref(),
+        false,
+        None,
+    ) else {
+        return (None, true);
+    };
+
+    let notice = if decision.is_channel_switch {
         parse_semver(&cache.latest_version).ok().map(|parsed| {
             let display = display_tag(&parsed.to_string());
             format!(
@@ -156,24 +205,20 @@ pub fn evaluate_cache_for_notice_with_target(
                 target_channel.as_str()
             )
         })
-    } else {
-        match (
-            parse_semver(&cache.latest_version),
-            is_newer_version(current_version, &cache.latest_version),
-        ) {
-            (Ok(parsed), Ok(true)) => {
-                let display = display_tag(&parsed.to_string());
-                Some(match target_channel {
-                    ReleaseChannel::Stable => {
-                        format!("Update available: {display} — run 'alan update'")
-                    }
-                    ReleaseChannel::Beta => {
-                        format!("Beta update available: {display} — run 'alan update'")
-                    }
-                })
+    } else if decision.is_newer {
+        parse_semver(&cache.latest_version).ok().map(|parsed| {
+            let display = display_tag(&parsed.to_string());
+            match target_channel {
+                ReleaseChannel::Stable => {
+                    format!("Update available: {display} — run 'alan update'")
+                }
+                ReleaseChannel::Beta => {
+                    format!("Beta update available: {display} — run 'alan update'")
+                }
             }
-            _ => None,
-        }
+        })
+    } else {
+        None
     };
 
     (notice, needs_refresh)
@@ -196,12 +241,22 @@ pub fn prepare_passive_tui_update_notice(
 
     let cache_path = passive_check_cache_path(store).ok()?;
     let current_version = env!("ALAN_VERSION");
+    let current_commit = current_build_commit();
     let binary_channel = current_binary_channel();
-    let target_channel = super::channel::read_configured_channel(store).unwrap_or(binary_channel);
-    let (notice, needs_refresh) = evaluate_cache_for_notice_with_target(
+    let configured_channel = super::channel::read_configured_channel(store);
+    let matching_receipt = read_matching_receipt_in(store, current_version, current_commit);
+    let target_channel = configured_channel
+        .or_else(|| matching_receipt.as_ref().map(|(_, ch)| *ch))
+        .unwrap_or(binary_channel);
+    let (notice, needs_refresh) = evaluate_cache_for_notice_with_provenance(
         &cache_path,
         current_version,
+        current_commit,
         binary_channel,
+        configured_channel,
+        matching_receipt
+            .as_ref()
+            .map(|(r, ch)| (r.version.as_str(), *ch)),
         target_channel,
         Utc::now(),
     );
@@ -278,6 +333,7 @@ pub async fn refresh_passive_cache_for_channel(
         channel: manifest_channel.as_str().to_string(),
         latest_version: manifest.version,
         tag: manifest.tag,
+        commit: manifest.commit.or(manifest.target_sha),
         release_url: manifest.release_url,
     };
     write_cache_atomic(cache_path, &cache)?;

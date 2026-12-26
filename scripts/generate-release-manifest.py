@@ -28,8 +28,11 @@ SUPPORTED_CHANNELS = ("stable", "beta")
 DEFAULT_REPO = "thinksmart-systems/alan"
 DEFAULT_INSTALLER_URL = "https://alanworks.app/install.sh"
 SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})(?:[ \t]+\*?(.+))?$")
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 RFC3339_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
+STRICT_SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+PRERELEASE_SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-([0-9A-Za-z.-]+)$")
 FORBIDDEN_ARCHIVE_NAMES = {"alan-dev", "alan-os-host", "alan-os-host-dev"}
 
 
@@ -98,8 +101,20 @@ def verify_sha256_sidecar(sidecar: Path, asset_name: str, actual_digest: str) ->
         )
 
 
-def verify_archive_contents(archive_path: Path, version: str, target: str) -> None:
+def base_semver(version: str) -> str:
+    return version.split("+", 1)[0].split("-", 1)[0]
+
+
+def verify_archive_contents(
+    archive_path: Path,
+    version: str,
+    target: str,
+    *,
+    expected_channel: str | None = None,
+    expected_promoted_from: str | None = None,
+) -> None:
     has_alan_binary = False
+    actual_binary_sha256: str | None = None
     manifest_bytes: bytes | None = None
     try:
         with tarfile.open(archive_path, "r:gz") as tar:
@@ -122,6 +137,16 @@ def verify_archive_contents(archive_path: Path, version: str, target: str) -> No
                         raise ManifestError(
                             f"Archive {archive_path} entry {raw_name!r} must be a non-empty regular file"
                         )
+                    extracted_bin = tar.extractfile(member)
+                    if extracted_bin is None:
+                        raise ManifestError(f"Unable to read {raw_name!r} from {archive_path}")
+                    digest = hashlib.sha256()
+                    while True:
+                        chunk = extracted_bin.read(65536)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                    actual_binary_sha256 = digest.hexdigest()
                     has_alan_binary = True
                 elif normalized == "manifest.json":
                     if not member.isreg():
@@ -135,7 +160,7 @@ def verify_archive_contents(archive_path: Path, version: str, target: str) -> No
     except (tarfile.TarError, OSError) as exc:
         raise ManifestError(f"Invalid release archive {archive_path}: {exc}") from exc
 
-    if not has_alan_binary:
+    if not has_alan_binary or actual_binary_sha256 is None:
         raise ManifestError(f"Archive {archive_path} is missing ./alan")
     if manifest_bytes is None:
         raise ManifestError(f"Archive {archive_path} is missing ./manifest.json")
@@ -157,6 +182,31 @@ def verify_archive_contents(archive_path: Path, version: str, target: str) -> No
         raise ManifestError(
             f"Archive {archive_path} manifest.json version {manifest_data.get('version')!r} != {version!r}"
         )
+    recorded_channel = manifest_data.get("channel")
+    if expected_channel is not None and recorded_channel is not None and recorded_channel != expected_channel:
+        raise ManifestError(
+            f"Archive {archive_path} manifest.json channel {recorded_channel!r} != {expected_channel!r}"
+        )
+    recorded_bin_sha = manifest_data.get("binary_sha256")
+    if recorded_bin_sha is not None:
+        if not isinstance(recorded_bin_sha, str) or not HEX64_RE.match(recorded_bin_sha.lower()):
+            raise ManifestError(
+                f"Archive {archive_path} manifest.json has invalid binary_sha256: {recorded_bin_sha!r}"
+            )
+        if recorded_bin_sha.lower() != actual_binary_sha256:
+            raise ManifestError(
+                f"Archive {archive_path} manifest.json binary_sha256 {recorded_bin_sha.lower()} != actual {actual_binary_sha256}"
+            )
+    if expected_promoted_from is not None:
+        if recorded_channel != "stable":
+            raise ManifestError(
+                f"Promoted archive {archive_path} manifest.json channel must be 'stable', got {recorded_channel!r}"
+            )
+        if manifest_data.get("promoted_from") != expected_promoted_from:
+            raise ManifestError(
+                f"Promoted archive {archive_path} manifest.json promoted_from "
+                f"{manifest_data.get('promoted_from')!r} != {expected_promoted_from!r}"
+            )
 
 
 def is_allowed_macosx_metadata(norm: str) -> bool:
@@ -166,7 +216,12 @@ def is_allowed_macosx_metadata(norm: str) -> bool:
     )
 
 
-def verify_app_archive_contents(zip_path: Path, expected_version: str) -> None:
+def verify_app_archive_contents(
+    zip_path: Path,
+    expected_version: str,
+    *,
+    channel: str = "stable",
+) -> None:
     required_files = {
         "Alan.app/Contents/MacOS/Alan": False,
         "Alan.app/Contents/Resources/bin/alan": False,
@@ -174,6 +229,7 @@ def verify_app_archive_contents(zip_path: Path, expected_version: str) -> None:
         "Alan.app/Contents/Resources/AppIcon.icns": False,
     }
     plist_bytes: bytes | None = None
+    app_json_bytes: bytes | None = None
     entry_count = 0
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
@@ -238,6 +294,8 @@ def verify_app_archive_contents(zip_path: Path, expected_version: str) -> None:
                     required_files[norm] = True
                     if norm == "Alan.app/Contents/Info.plist":
                         plist_bytes = zf.read(info)
+                elif norm == "Alan.app/Contents/Resources/nsh/app.json":
+                    app_json_bytes = zf.read(info)
     except (zipfile.BadZipFile, OSError) as exc:
         raise ManifestError(f"Invalid app archive {zip_path}: {exc}") from exc
 
@@ -260,10 +318,27 @@ def verify_app_archive_contents(zip_path: Path, expected_version: str) -> None:
         raise ManifestError(
             f"App archive {zip_path} CFBundleIdentifier={plist_data.get('CFBundleIdentifier')!r}, expected 'systems.thinksmart.alan'"
         )
-    if plist_data.get("CFBundleShortVersionString") != expected_version:
+    short_version = plist_data.get("CFBundleShortVersionString")
+    allowed_short_versions = (
+        {base_semver(expected_version), expected_version}
+        if channel == "beta"
+        else {expected_version}
+    )
+    if short_version not in allowed_short_versions:
         raise ManifestError(
-            f"App archive {zip_path} CFBundleShortVersionString={plist_data.get('CFBundleShortVersionString')!r} != {expected_version!r}"
+            f"App archive {zip_path} CFBundleShortVersionString={short_version!r} not in {sorted(allowed_short_versions)!r}"
         )
+    if app_json_bytes is not None:
+        try:
+            app_json_data = json.loads(app_json_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ManifestError(f"Invalid nsh/app.json in {zip_path}: {exc}") from exc
+        if not isinstance(app_json_data, dict):
+            raise ManifestError(f"nsh/app.json in {zip_path} must be a JSON object")
+        if app_json_data.get("version") != short_version:
+            raise ManifestError(
+                f"App archive {zip_path} nsh/app.json version={app_json_data.get('version')!r} != Info.plist {short_version!r}"
+            )
 def parse_notary_json(notary_path: Path) -> bool:
     raw = notary_path.read_text(encoding="utf-8", errors="replace")
     start = raw.find("{")
@@ -395,6 +470,43 @@ def validate_commit(commit: str | None) -> str | None:
     return clean_commit
 
 
+def validate_target_sha(target_sha: str | None, commit: str | None) -> str | None:
+    if target_sha is None:
+        return None
+    clean_sha = target_sha.strip().lower()
+    if not clean_sha:
+        return None
+    if not HEX40_RE.match(clean_sha):
+        raise ManifestError(f"target_sha must be a 40-char hex Git commit SHA: {target_sha!r}")
+    if commit is not None and not clean_sha.startswith(commit.lower()):
+        raise ManifestError(f"target_sha {clean_sha!r} does not start with commit {commit!r}")
+    return clean_sha
+
+
+def validate_promoted_from(
+    promoted_from: str | None,
+    *,
+    version: str,
+    channel: str,
+) -> str | None:
+    if promoted_from is None:
+        return None
+    clean_from = promoted_from.strip()
+    if not clean_from:
+        return None
+    if channel != "stable":
+        raise ManifestError(f"promoted_from is only valid for stable releases, not channel {channel!r}")
+    if not PRERELEASE_SEMVER_RE.match(clean_from):
+        raise ManifestError(
+            f"promoted_from must be a prerelease SemVer string (e.g. 0.1.15-beta.20261226.42): {clean_from!r}"
+        )
+    if base_semver(clean_from) != base_semver(version):
+        raise ManifestError(
+            f"promoted_from {clean_from!r} base version does not match stable version {version!r}"
+        )
+    return clean_from
+
+
 def validate_published_at(published_at: str | None) -> str:
     if published_at is None:
         return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -415,6 +527,8 @@ def build_release_manifest(
     tag: str | None = None,
     channel: str = "stable",
     commit: str | None = None,
+    target_sha: str | None = None,
+    promoted_from: str | None = None,
     repo: str = DEFAULT_REPO,
     published_at: str | None = None,
     installer_url: str = DEFAULT_INSTALLER_URL,
@@ -434,6 +548,12 @@ def build_release_manifest(
 
     clean_version, resolved_tag = validate_version_and_tag(version, tag, channel)
     clean_commit = validate_commit(commit)
+    clean_target_sha = validate_target_sha(target_sha, clean_commit)
+    clean_promoted_from = validate_promoted_from(
+        promoted_from,
+        version=clean_version,
+        channel=channel,
+    )
     resolved_published_at = validate_published_at(published_at)
 
     target_list = list(targets)
@@ -495,7 +615,13 @@ def build_release_manifest(
             verify_sha256_sidecar(sidecar, asset_name, sha256)
 
         if verify_archives:
-            verify_archive_contents(asset_path, clean_version, target)
+            verify_archive_contents(
+                asset_path,
+                clean_version,
+                target,
+                expected_channel=channel,
+                expected_promoted_from=clean_promoted_from,
+            )
 
         signed, notarized = detect_signing_status(
             assets_dir,
@@ -540,7 +666,13 @@ def build_release_manifest(
             if host_sidecar is not None:
                 verify_sha256_sidecar(host_sidecar, host_asset_name, host_sha256)
             if verify_archives:
-                verify_archive_contents(host_path, clean_version, target)
+                verify_archive_contents(
+                    host_path,
+                    clean_version,
+                    target,
+                    expected_channel=channel,
+                    expected_promoted_from=clean_promoted_from,
+                )
             host_signed, host_notarized = detect_signing_status(
                 assets_dir,
                 target,
@@ -586,7 +718,7 @@ def build_release_manifest(
                 if app_sidecar is not None:
                     verify_sha256_sidecar(app_sidecar, app_asset_name, app_sha256)
                 if verify_archives:
-                    verify_app_archive_contents(app_path, clean_version)
+                    verify_app_archive_contents(app_path, clean_version, channel=channel)
                 app_signed, app_notarized = detect_signing_status(
                     assets_dir,
                     target,
@@ -626,6 +758,10 @@ def build_release_manifest(
     }
     if clean_commit is not None:
         manifest["commit"] = clean_commit
+    if clean_target_sha is not None:
+        manifest["target_sha"] = clean_target_sha
+    if clean_promoted_from is not None:
+        manifest["promoted_from"] = clean_promoted_from
     manifest["targets"] = target_records
     if host_bundle_records:
         manifest["host_bundles"] = host_bundle_records
@@ -656,6 +792,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Release channel ('stable' or 'beta', default: stable)",
     )
     parser.add_argument("--commit", help="Optional short Git commit SHA for the release")
+    parser.add_argument("--target-sha", help="Optional full 40-char Git commit SHA for the release")
+    parser.add_argument(
+        "--promoted-from",
+        help="Optional source beta version when promoting a beta build to stable",
+    )
     parser.add_argument("--repo", default=DEFAULT_REPO, help=f"GitHub owner/repo (default: {DEFAULT_REPO})")
     parser.add_argument("--published-at", help="RFC3339 UTC timestamp (default: current UTC time)")
     parser.add_argument(
@@ -730,6 +871,8 @@ def main(argv: list[str] | None = None) -> int:
         tag=args.tag,
         channel=args.channel,
         commit=args.commit,
+        target_sha=args.target_sha,
+        promoted_from=args.promoted_from,
         repo=args.repo,
         published_at=args.published_at,
         installer_url=args.installer_url,

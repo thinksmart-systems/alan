@@ -18,10 +18,20 @@ ALAN_OUT_DIR="${ALAN_OUT_DIR:-$GUI_DIR/dist}"
 ALAN_REQUIRE_NOTARIZE="${ALAN_REQUIRE_NOTARIZE:-0}"
 ALAN_APP_SIGN_PROOF_OUT="${ALAN_APP_SIGN_PROOF_OUT:-}"
 
-VERSION="${ALAN_APP_VERSION:-$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1],"rb"))["package"]["version"])' "$GUI_DIR/Cargo.toml")}"
-BUNDLE_VERSION="${VERSION%%-*}"
-if [ -z "$BUNDLE_VERSION" ]; then
-  BUNDLE_VERSION="$VERSION"
+RAW_VERSION="${ALAN_APP_VERSION:-$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1],"rb"))["package"]["version"])' "$GUI_DIR/Cargo.toml")}"
+# Keep Alan.app bundle metadata channel-neutral (base SemVer X.Y.Z and monotonic
+# numeric CFBundleVersion) so notarized+stapled beta builds can be promoted
+# byte-for-byte to Stable without re-signing or re-notarizing.
+VERSION="${RAW_VERSION%%+*}"
+VERSION="${VERSION%%-*}"
+if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+  echo "error: invalid Alan.app base version '$VERSION' (from '$RAW_VERSION'; expected X.Y.Z)" >&2
+  exit 1
+fi
+BUNDLE_VERSION="${ALAN_APP_BUNDLE_VERSION:-${GITHUB_RUN_NUMBER:-$VERSION}}"
+if [[ ! "$BUNDLE_VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+  echo "error: invalid CFBundleVersion '$BUNDLE_VERSION' (expected 1-3 dot-separated integers)" >&2
+  exit 1
 fi
 
 case "$ALAN_BUILD_PROFILE" in
@@ -110,11 +120,13 @@ cat >"$APP_BUNDLE/Contents/Info.plist" <<EOF
 EOF
 /usr/bin/plutil -lint "$APP_BUNDLE/Contents/Info.plist" >/dev/null
 
-python3 - "$GUI_DIR/nsh.json" "$APP_BUNDLE/Contents/Resources/nsh/app.json" "$VERSION" <<'PY'
+python3 - "$GUI_DIR/nsh.json" "$APP_BUNDLE/Contents/Resources/nsh/app.json" "$VERSION" "$BUNDLE_VERSION" <<'PY'
 import json, pathlib, sys
-src, dst, version = sys.argv[1:]
+src, dst, version, bundle_version = sys.argv[1:]
 doc = json.loads(pathlib.Path(src).read_text(encoding="utf-8"))
 doc["version"] = version
+if bundle_version.isdigit() and int(bundle_version) > 0:
+    doc["build"] = int(bundle_version)
 pathlib.Path(dst).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
 PY
 
@@ -207,6 +219,7 @@ if [ -n "$ALAN_APP_SIGN_PROOF_OUT" ]; then
     printf 'app=Alan.app\n'
     printf 'bundle_id=systems.thinksmart.alan\n'
     printf 'version=%s\n' "$VERSION"
+    printf 'bundle_version=%s\n' "$BUNDLE_VERSION"
     printf 'target=%s\n' "$ALAN_TARGET"
     printf 'identity=%s\n' "${SIGN_IDENTITY:--}"
     printf 'signed=%s\n' "$is_signed"
@@ -237,4 +250,4 @@ if [ -n "${ALAN_PACKAGE_ZIP_OUT:-}" ]; then
   echo "Packaged zip: $ALAN_PACKAGE_ZIP_OUT"
 fi
 
-echo "Assembled $APP_BUNDLE (version=$VERSION)"
+echo "Assembled $APP_BUNDLE (version=$VERSION, bundle_version=$BUNDLE_VERSION)"

@@ -31,6 +31,64 @@ pub(super) struct AppUpdatePlan {
     pub verify_codesign: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct AppVersionContext<'a> {
+    pub manifest_channel: Option<super::ReleaseChannel>,
+    pub receipt_version: Option<&'a str>,
+    pub receipt_app_bundle_path: Option<&'a str>,
+    pub receipt_binary_sha256: Option<&'a str>,
+    pub same_commit_build: bool,
+    pub cli_is_newer: bool,
+}
+
+/// Return `true` when `Info.plist`'s `CFBundleShortVersionString` matches `expected_version`
+/// directly, or matches its base SemVer `X.Y.Z` for channel-neutral prerelease (`beta`) bundles.
+pub(super) fn app_bundle_version_matches(actual: &str, expected: &str) -> bool {
+    if actual == expected {
+        return true;
+    }
+    if let Ok(expected_sv) = super::parse_semver(expected)
+        && !expected_sv.pre.is_empty()
+    {
+        let base = format!(
+            "{}.{}.{}",
+            expected_sv.major, expected_sv.minor, expected_sv.patch
+        );
+        return actual == base;
+    }
+    false
+}
+
+fn app_bundle_matches_receipt(
+    app_path: &Path,
+    installed_version: &str,
+    enclosing_app: Option<&Path>,
+    ctx: AppVersionContext<'_>,
+) -> bool {
+    let Some(receipt_ver) = ctx.receipt_version else {
+        return false;
+    };
+    if !app_bundle_version_matches(installed_version, receipt_ver) {
+        return false;
+    }
+    if enclosing_app == Some(app_path) {
+        return true;
+    }
+    if let Some(receipt_path) = ctx.receipt_app_bundle_path {
+        let canonical_receipt = canonicalize_with_existing_ancestor(Path::new(receipt_path)).ok();
+        let canonical_app = canonicalize_with_existing_ancestor(app_path).ok();
+        if canonical_receipt.is_some() && canonical_receipt == canonical_app {
+            if let Some(expected_sha) = ctx.receipt_binary_sha256 {
+                return super::archive::sha256_file(&app_path.join("Contents/Resources/bin/alan"))
+                    .ok()
+                    .is_some_and(|actual| actual.eq_ignore_ascii_case(expected_sha));
+            }
+            return true;
+        }
+    }
+    false
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "resolves full Alan.app update plan from explicit flags, env, enclosing bundle, and manifest"
@@ -48,6 +106,7 @@ pub(super) fn resolve_app_update_plan(
     home_dir: Option<&Path>,
     force: bool,
     is_channel_switch: bool,
+    version_ctx: AppVersionContext<'_>,
 ) -> Result<Option<AppUpdatePlan>> {
     if enclosing_app.is_some() && no_app {
         bail!(
@@ -87,27 +146,55 @@ pub(super) fn resolve_app_update_plan(
     }
     let app_path = app_dir.join("Alan.app");
     let installed = read_installed_app_info(&app_path, force)?;
-    let current_version = installed.as_ref().map(|info| info.version.clone());
-    let needs_install = match current_version
-        .as_deref()
-        .and_then(|v| super::parse_semver(v).ok())
-    {
-        Some(installed_ver) if target_ver < installed_ver => {
-            if is_channel_switch || (explicit_version && force) {
+    let receipt_matches_app = installed.as_ref().is_some_and(|info| {
+        app_bundle_matches_receipt(&app_path, &info.version, enclosing_app, version_ctx)
+    });
+    let current_version = match (&installed, receipt_matches_app, version_ctx.receipt_version) {
+        (Some(_), true, Some(rv)) => Some(rv.to_string()),
+        (Some(info), _, _) => Some(info.version.clone()),
+        (None, _, _) => None,
+    };
+    let app_matches_running_build =
+        installed.is_some() && (enclosing_app == Some(app_path.as_path()) || receipt_matches_app);
+    let has_bundled_cli = app_path.join("Contents/Resources/bin/alan").is_file();
+    let needs_install = if installed.is_none() || !has_bundled_cli || force {
+        true
+    } else if version_ctx.same_commit_build && app_matches_running_build {
+        false
+    } else {
+        match current_version
+            .as_deref()
+            .and_then(|v| super::parse_semver(v).ok())
+        {
+            Some(installed_ver)
+                if version_ctx.manifest_channel == Some(super::ReleaseChannel::Beta)
+                    && !target_ver.pre.is_empty()
+                    && installed_ver.pre.is_empty()
+                    && (target_ver.major, target_ver.minor, target_ver.patch)
+                        == (
+                            installed_ver.major,
+                            installed_ver.minor,
+                            installed_ver.patch,
+                        )
+                    && (version_ctx.cli_is_newer || is_channel_switch) =>
+            {
                 true
-            } else if explicit_app || explicit_version || enclosing_app.is_some() {
-                let cur_str = current_version.as_deref().unwrap_or("unknown");
-                bail!(
-                    "refusing to downgrade `Alan.app` from `{cur_str}` to `{manifest_version}` (pass both `--version {manifest_version}` and `--force` to allow downgrade)"
-                );
-            } else {
-                false
             }
+            Some(installed_ver) if target_ver < installed_ver => {
+                if is_channel_switch || (explicit_version && force) {
+                    true
+                } else if explicit_app || explicit_version || enclosing_app.is_some() {
+                    let cur_str = current_version.as_deref().unwrap_or("unknown");
+                    bail!(
+                        "refusing to downgrade `Alan.app` from `{cur_str}` to `{manifest_version}` (pass both `--version {manifest_version}` and `--force` to allow downgrade)"
+                    );
+                } else {
+                    false
+                }
+            }
+            Some(installed_ver) if target_ver == installed_ver => is_channel_switch,
+            Some(_) | None => true,
         }
-        Some(installed_ver) if target_ver == installed_ver => {
-            force || is_channel_switch || !app_path.join("Contents/Resources/bin/alan").is_file()
-        }
-        Some(_) | None => true,
     };
     let asset = if artifact.asset.trim().is_empty() {
         format!("Alan-{manifest_version}-{target_triple}.zip")
@@ -517,7 +604,9 @@ pub fn inspect_and_extract_app_zip(
             .unwrap_or("<missing>")
     );
     ensure!(
-        props.get("CFBundleShortVersionString").map(String::as_str) == Some(expected_version),
+        props
+            .get("CFBundleShortVersionString")
+            .is_some_and(|actual| app_bundle_version_matches(actual, expected_version)),
         "extracted Alan.app version `{}` does not match manifest version `{expected_version}`",
         props
             .get("CFBundleShortVersionString")
@@ -668,328 +757,5 @@ pub fn atomic_install_app_bundle(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn create_bundle(root: &Path, bundle_id: &str, version: &str) -> PathBuf {
-        let app = root.join("Alan.app");
-        let macos = app.join("Contents").join("MacOS");
-        let bin = app.join("Contents").join("Resources").join("bin");
-        std::fs::create_dir_all(&macos).unwrap();
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(macos.join("Alan"), b"#!/bin/sh\necho gui\n").unwrap();
-        std::fs::write(bin.join("alan"), b"#!/bin/sh\necho cli\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(macos.join("Alan"), std::fs::Permissions::from_mode(0o755))
-                .unwrap();
-            std::fs::set_permissions(bin.join("alan"), std::fs::Permissions::from_mode(0o755))
-                .unwrap();
-        }
-        let plist = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n  <key>CFBundleIdentifier</key>\n  <string>{bundle_id}</string>\n  <key>CFBundleShortVersionString</key>\n  <string>{version}</string>\n</dict></plist>\n"
-        );
-        std::fs::write(app.join("Contents").join("Info.plist"), plist).unwrap();
-        app
-    }
-
-    #[test]
-    fn detects_enclosing_app_bundle_for_bundled_cli() {
-        let temp = tempfile::tempdir().unwrap();
-        let app = create_bundle(temp.path(), ALAN_BUNDLE_ID, "0.2.0");
-        let canonical_app = std::fs::canonicalize(&app).unwrap();
-        let bundled = app.join("Contents/Resources/bin/alan");
-        assert_eq!(
-            detect_enclosing_app_bundle(Some(&bundled)),
-            Some(canonical_app.clone())
-        );
-
-        #[cfg(unix)]
-        {
-            let local_bin = temp.path().join("local-bin");
-            std::fs::create_dir_all(&local_bin).unwrap();
-            let linked = local_bin.join("alan");
-            std::os::unix::fs::symlink(&bundled, &linked).unwrap();
-            assert_eq!(
-                detect_enclosing_app_bundle(Some(&linked)),
-                Some(canonical_app)
-            );
-        }
-
-        let standalone = temp.path().join(".local/bin/alan");
-        assert_eq!(detect_enclosing_app_bundle(Some(&standalone)), None);
-    }
-
-    #[test]
-    fn resolves_app_install_dir_by_precedence() {
-        let temp = tempfile::tempdir().unwrap();
-        let explicit = temp.path().join("explicit-apps");
-        let env_dir = temp.path().join("env-apps");
-        let home = temp.path().join("home");
-        let enclosing = temp.path().join("Custom/Alan.app");
-        std::fs::create_dir_all(&explicit).unwrap();
-        std::fs::create_dir_all(&env_dir).unwrap();
-        std::fs::create_dir_all(&home).unwrap();
-
-        assert_eq!(
-            resolve_app_install_dir(
-                Some(&explicit),
-                Some(env_dir.to_str().unwrap()),
-                Some(&enclosing),
-                Some(&home)
-            )
-            .unwrap(),
-            std::fs::canonicalize(&explicit).unwrap()
-        );
-        assert_eq!(
-            resolve_app_install_dir(
-                None,
-                Some(env_dir.to_str().unwrap()),
-                Some(&enclosing),
-                Some(&home)
-            )
-            .unwrap(),
-            std::fs::canonicalize(&env_dir).unwrap()
-        );
-        assert_eq!(
-            resolve_app_install_dir(None, None, Some(&enclosing), Some(&home)).unwrap(),
-            canonicalize_with_existing_ancestor(&temp.path().join("Custom")).unwrap()
-        );
-    }
-
-    #[test]
-    fn validates_zip_listings_and_bundle_ownership_cleanly() {
-        let valid = "Alan.app/\nAlan.app/Contents/Info.plist\nAlan.app/Contents/MacOS/Alan\nAlan.app/Contents/Resources/bin/alan\n";
-        assert!(validate_app_zip_listing(valid).is_ok());
-
-        let valid_macosx = "__MACOSX/\n__MACOSX/._Alan.app\n__MACOSX/Alan.app/Contents/._Info.plist\nAlan.app/\nAlan.app/Contents/Info.plist\nAlan.app/Contents/MacOS/Alan\nAlan.app/Contents/Resources/bin/alan\n";
-        assert!(validate_app_zip_listing(valid_macosx).is_ok());
-
-        for bad in [
-            "",
-            "/Alan.app/Contents/Info.plist",
-            "Alan.app/../../escape",
-            "Evil.app/Contents/Info.plist\nAlan.app/Contents/MacOS/Alan\nAlan.app/Contents/Resources/bin/alan\nAlan.app/Contents/Info.plist",
-            "__MACOSX/Other.app/._Info.plist\nAlan.app/Contents/Info.plist\nAlan.app/Contents/MacOS/Alan\nAlan.app/Contents/Resources/bin/alan",
-            "Alan.app/Contents/Info.plist\nAlan.app/Contents/MacOS/Alan",
-        ] {
-            assert!(
-                validate_app_zip_listing(bad).is_err(),
-                "expected err for `{bad}`"
-            );
-        }
-
-        let temp = tempfile::tempdir().unwrap();
-        let app_dir = temp.path().join("Apps");
-        std::fs::create_dir_all(&app_dir).unwrap();
-        let foreign = create_bundle(&app_dir, "com.example.other", "1.0.0");
-        assert!(read_installed_app_info(&foreign, false).is_err());
-        assert!(read_installed_app_info(&foreign, true).unwrap().is_none());
-
-        let staged_root = temp.path().join("stage");
-        let staged = create_bundle(&staged_root, ALAN_BUNDLE_ID, "0.3.0");
-        let installed = atomic_install_app_bundle(&app_dir, &staged, true).unwrap();
-        assert_eq!(
-            read_installed_app_info(&installed, false)
-                .unwrap()
-                .unwrap()
-                .version,
-            "0.3.0"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rejects_escaping_symlinks_inside_bundle() {
-        let temp = tempfile::tempdir().unwrap();
-        let app = create_bundle(temp.path(), ALAN_BUNDLE_ID, "0.2.0");
-        std::os::unix::fs::symlink("../../../outside", app.join("Contents/MacOS/escape")).unwrap();
-        assert!(verify_no_escaping_symlinks(&app, &app).is_err());
-    }
-
-    #[test]
-    fn enclosing_bundle_requires_app_artifact_or_explicit_install_dir() {
-        let temp = tempfile::tempdir().unwrap();
-        let enclosing = temp.path().join("Alan.app");
-        let err = resolve_app_update_plan(
-            None,
-            "0.2.0",
-            "aarch64-apple-darwin",
-            false,
-            false,
-            false,
-            None,
-            None,
-            Some(&enclosing),
-            Some(temp.path()),
-            false,
-            false,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("--install-dir"));
-
-        assert!(
-            resolve_app_update_plan(
-                None,
-                "0.2.0",
-                "aarch64-apple-darwin",
-                false,
-                false,
-                false,
-                None,
-                None,
-                None,
-                Some(temp.path()),
-                false,
-                false,
-            )
-            .unwrap()
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn guards_against_automatic_app_downgrade() {
-        let temp = tempfile::tempdir().unwrap();
-        let app_dir = temp.path().join("Apps");
-        std::fs::create_dir_all(&app_dir).unwrap();
-        create_bundle(&app_dir, ALAN_BUNDLE_ID, "0.3.0");
-
-        let artifact = super::super::TargetArtifact {
-            asset: "Alan-0.2.0-aarch64-apple-darwin.zip".to_string(),
-            url: "https://example.invalid/Alan.zip".to_string(),
-            sha256: "a".repeat(64),
-            size: 123,
-            signed: false,
-            notarized: false,
-            app: None,
-        };
-
-        // Ordinary standalone update leaves newer installed Alan.app untouched.
-        let plan = resolve_app_update_plan(
-            Some(&artifact),
-            "0.2.0",
-            "aarch64-apple-darwin",
-            false,
-            false,
-            false,
-            Some(&app_dir),
-            None,
-            None,
-            Some(temp.path()),
-            false,
-            false,
-        )
-        .unwrap()
-        .unwrap();
-        assert!(!plan.needs_install);
-
-        // Explicit --app, explicit --version without --force, or enclosing bundle refuses downgrade.
-        for (explicit_app, explicit_version, enclosing) in [
-            (true, false, None),
-            (false, true, None),
-            (false, false, Some(app_dir.join("Alan.app"))),
-        ] {
-            let err = resolve_app_update_plan(
-                Some(&artifact),
-                "0.2.0",
-                "aarch64-apple-darwin",
-                explicit_app,
-                false,
-                explicit_version,
-                Some(&app_dir),
-                None,
-                enclosing.as_deref(),
-                Some(temp.path()),
-                false,
-                false,
-            )
-            .unwrap_err()
-            .to_string();
-            assert!(err.contains("refusing to downgrade"), "err was: {err}");
-        }
-
-        // Explicit --version + --force or channel switch permits installing older version.
-        for (explicit_version, force, is_channel_switch) in
-            [(true, true, false), (false, false, true)]
-        {
-            let allowed = resolve_app_update_plan(
-                Some(&artifact),
-                "0.2.0",
-                "aarch64-apple-darwin",
-                false,
-                false,
-                explicit_version,
-                Some(&app_dir),
-                None,
-                None,
-                Some(temp.path()),
-                force,
-                is_channel_switch,
-            )
-            .unwrap()
-            .unwrap();
-            assert!(allowed.needs_install);
-        }
-    }
-
-    #[test]
-    fn enclosing_bundle_rejects_conflicting_app_dir() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir_a = temp.path().join("AppsA");
-        let dir_b = temp.path().join("AppsB");
-        std::fs::create_dir_all(&dir_a).unwrap();
-        std::fs::create_dir_all(&dir_b).unwrap();
-        let enclosing = create_bundle(&dir_a, ALAN_BUNDLE_ID, "0.2.0");
-        let artifact = super::super::TargetArtifact {
-            asset: "Alan-0.3.0-aarch64-apple-darwin.zip".to_string(),
-            url: "https://example.invalid/Alan.zip".to_string(),
-            sha256: "a".repeat(64),
-            size: 123,
-            signed: false,
-            notarized: false,
-            app: None,
-        };
-        for (exp, env_v) in [(Some(dir_b.as_path()), None), (None, dir_b.to_str())] {
-            let err = resolve_app_update_plan(
-                Some(&artifact),
-                "0.3.0",
-                "aarch64-apple-darwin",
-                false,
-                false,
-                false,
-                exp,
-                env_v,
-                Some(&enclosing),
-                Some(temp.path()),
-                false,
-                false,
-            )
-            .unwrap_err()
-            .to_string();
-            assert!(
-                err.contains("--app-dir") && err.contains("--install-dir"),
-                "{err}"
-            );
-        }
-        let ok = resolve_app_update_plan(
-            Some(&artifact),
-            "0.3.0",
-            "aarch64-apple-darwin",
-            false,
-            false,
-            false,
-            Some(&dir_a),
-            None,
-            Some(&enclosing),
-            Some(temp.path()),
-            false,
-            false,
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(ok.app_dir, std::fs::canonicalize(&dir_a).unwrap());
-    }
-}
+#[path = "app_bundle_tests.rs"]
+mod tests;
