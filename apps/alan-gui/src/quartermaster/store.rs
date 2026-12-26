@@ -11,9 +11,48 @@ use crate::worker::Intent;
 
 use super::ap_client::{preview_mcp_json_local, set_host_secret_via_stdin};
 use super::types::{
-    BindingMode, FacetFilter, InstallSourceTab, MountAccess, QuartermasterIntent, QuartermasterOp,
-    QuartermasterUpdate,
+    BindingMode, FacetFilter, InstallSourceTab, InstalledPackageView, MountAccess,
+    QuartermasterIntent, QuartermasterOp, QuartermasterUpdate,
 };
+
+/// Snapshot of a package's root binding observed when first attached to the current Host boot.
+/// Root package bindings are applied at Host boot (`apply_root_package_bindings`), so edits
+/// update saved configuration pending a Host restart rather than hot-reloading live services.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectiveBindingSnapshot {
+    pub mode: BindingMode,
+    pub access: MountAccess,
+    pub allow_network: bool,
+    pub revision: String,
+}
+
+impl EffectiveBindingSnapshot {
+    pub fn from_pkg(pkg: &InstalledPackageView) -> Self {
+        Self {
+            mode: pkg.binding.mode,
+            access: pkg.binding.access,
+            allow_network: pkg.binding.allow_network,
+            revision: pkg.manifest.revision.clone(),
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        let net = if self.allow_network {
+            "Network allowed"
+        } else {
+            "Confined"
+        };
+        let acc = match self.access {
+            MountAccess::ReadOnly => "ReadOnly",
+            MountAccess::ReadWrite => "ReadWrite",
+        };
+        match self.mode {
+            BindingMode::Active => format!("Active · {acc} · {net}"),
+            BindingMode::Manuals => "Manuals (RO /man)".into(),
+            BindingMode::Catalog => "Catalog (disabled)".into(),
+        }
+    }
+}
 
 impl Store {
     /// Returns true if `boot_key` names a currently live attached Host in `self.instances`.
@@ -173,6 +212,8 @@ impl Store {
             qm.error = None;
             if switched {
                 qm.packages.clear();
+                qm.boot_snapshot_captured = false;
+                qm.effective_at_boot.clear();
                 qm.selected_id = None;
                 qm.selected_manual = None;
                 qm.manual_content = None;
@@ -481,6 +522,16 @@ impl Store {
                     qm.loading = false;
                     qm.mutating = false;
                     qm.error = None;
+                    if !qm.boot_snapshot_captured {
+                        qm.effective_at_boot.clear();
+                        for pkg in &packages {
+                            qm.effective_at_boot.insert(
+                                pkg.id.clone(),
+                                super::types::EffectiveBindingSnapshot::from_pkg(pkg),
+                            );
+                        }
+                        qm.boot_snapshot_captured = true;
+                    }
                     let selected_still_exists = qm
                         .selected_id
                         .as_deref()
@@ -613,5 +664,100 @@ impl Store {
                 self.apply_quartermaster_phase2_update(phase2);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod boot_binding_tests {
+    use super::*;
+    use crate::quartermaster::types::{PackageBindingDoc, PackageManifestDoc};
+
+    fn mk_active_pkg(
+        id: &str,
+        mode: BindingMode,
+        access: MountAccess,
+        allow_network: bool,
+    ) -> InstalledPackageView {
+        InstalledPackageView {
+            id: id.into(),
+            manifest: PackageManifestDoc {
+                id: id.into(),
+                revision: "rev-1".into(),
+                ..Default::default()
+            },
+            binding: PackageBindingDoc {
+                package_id: id.into(),
+                mode,
+                access,
+                allow_network,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn saved_binding_edits_preserve_boot_effective_grants_until_fresh_host_boot() {
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            crate::desktop::install(store);
+            (super::super::inspector::render_inspector(store), store)
+        });
+
+        harness.with_agent(move |_| {
+            let boot1 =
+                crate::agent_bridge::tests::mock_live_instance("boot-1", "/agent/1", "/agent/1");
+            let boot2 =
+                crate::agent_bridge::tests::mock_live_instance("boot-2", "/agent/2", "/agent/2");
+            store.instances.set(vec![boot1, boot2]);
+            store.select_instance("boot-1");
+            store.refresh_quartermaster();
+
+            // 1. Initial load on boot-1 captures boot-effective snapshot (`Active · ReadWrite · Network allowed`).
+            let initial =
+                mk_active_pkg("github", BindingMode::Active, MountAccess::ReadWrite, true);
+            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
+                key: "boot-1".into(),
+                packages: vec![initial.clone()],
+            });
+            assert!(
+                store
+                    .quartermaster
+                    .with_untracked(|qm| qm.pending_restart_diff(&initial).is_none()),
+                "unchanged boot-time grants should not show pending restart"
+            );
+
+            // 2. Saving a narrower binding (`Active · ReadOnly · Confined`) on the same running Host
+            //    must keep boot-effective grants visible and flag Restart Host to apply.
+            let restricted =
+                mk_active_pkg("github", BindingMode::Active, MountAccess::ReadOnly, false);
+            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
+                key: "boot-1".into(),
+                packages: vec![restricted.clone()],
+            });
+            let (eff, saved) = store
+                .quartermaster
+                .with_untracked(|qm| qm.pending_restart_diff(&restricted))
+                .expect("saved grant edit on running Host must report pending restart diff");
+            assert_eq!(
+                eff.as_ref().map(|e| e.summary()),
+                Some("Active · ReadWrite · Network allowed".into())
+            );
+            assert_eq!(saved.summary(), "Active · ReadOnly · Confined");
+
+            // 3. Rebinding to a fresh Host boot (`boot-2`) resets `effective_at_boot` and clears drift.
+            store.refresh_quartermaster_for_boot("boot-2".into());
+            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
+                key: "boot-2".into(),
+                packages: vec![restricted.clone()],
+            });
+            assert!(
+                store
+                    .quartermaster
+                    .with_untracked(|qm| qm.pending_restart_diff(&restricted).is_none()),
+                "fresh Host boot applies saved grants and clears pending restart banner"
+            );
+        });
+        harness.flush_tasks();
     }
 }

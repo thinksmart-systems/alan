@@ -483,7 +483,10 @@ pub(crate) async fn handle_intent(
                     let _ = updates.send(Update::Quartermaster(QuartermasterUpdate::OpResult {
                         key,
                         ok: true,
-                        message: format!("Updated `{package_id}` binding to {}", mode.label()),
+                        message: format!(
+                            "Saved `{package_id}` configuration ({}) — restart Host to apply runtime changes.",
+                            mode.label()
+                        ),
                         installed_ids: Vec::new(),
                         refresh: true,
                     }));

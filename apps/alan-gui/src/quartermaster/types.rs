@@ -800,11 +800,15 @@ impl StagePreviewItem {
     }
 }
 
+pub use super::store::EffectiveBindingSnapshot;
+
 /// UI state owned by the `Quartermaster` (`/mnt/package`) Desktop Tile.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QuartermasterState {
     pub bound_boot: Option<String>,
     pub packages: Vec<InstalledPackageView>,
+    pub boot_snapshot_captured: bool,
+    pub effective_at_boot: std::collections::BTreeMap<String, EffectiveBindingSnapshot>,
     pub loading: bool,
     pub mutating: bool,
     pub error: Option<String>,
@@ -856,6 +860,28 @@ impl QuartermasterState {
                 )
             })
             .unwrap_or_default()
+    }
+
+    /// Returns `Some((effective_at_boot, saved))` when `pkg`'s saved binding or revision differs
+    /// from the Host's boot-time snapshot and requires a Host restart to take effect.
+    pub fn pending_restart_diff(
+        &self,
+        pkg: &InstalledPackageView,
+    ) -> Option<(Option<EffectiveBindingSnapshot>, EffectiveBindingSnapshot)> {
+        if !self.boot_snapshot_captured {
+            return None;
+        }
+        let saved = EffectiveBindingSnapshot::from_pkg(pkg);
+        match self.effective_at_boot.get(&pkg.id) {
+            Some(eff) if eff == &saved => None,
+            Some(eff) => Some((Some(eff.clone()), saved)),
+            None if saved.mode != BindingMode::Catalog => Some((None, saved)),
+            None => None,
+        }
+    }
+
+    pub fn has_pending_restart(&self, pkg: &InstalledPackageView) -> bool {
+        self.pending_restart_diff(pkg).is_some()
     }
 }
 

@@ -122,6 +122,8 @@ pub(super) fn render_list(store: Store) -> View {
                         pkg.id.clone(),
                         pkg.manifest.revision.clone(),
                         pkg.effective_binding_mode(),
+                        pkg.binding.access,
+                        pkg.binding.allow_network,
                         pkg.has_unpinned_runner(),
                         pkg.missing_secret_count(),
                         pkg.status.upgrade_held,
@@ -146,6 +148,13 @@ pub(super) fn render_list(store: Store) -> View {
                     }
                     if pkg.status.upgrade_held {
                         badges = badges.child(tag_toned("Upgrade held", ink::wait, ink::warn_wash));
+                    }
+                    if store
+                        .quartermaster
+                        .with_untracked(|qm| qm.has_pending_restart(&pkg))
+                    {
+                        badges =
+                            badges.child(tag_toned("Restart to apply", ink::wait, ink::warn_wash));
                     }
                     let missing = pkg.missing_secret_count();
                     if missing > 0 {

@@ -192,9 +192,43 @@ fn overview_section(store: Store, pkg: &InstalledPackageView) -> View {
 
 fn grants_section(store: Store, pkg: &InstalledPackageView) -> View {
     let mut col = column().gap(px(10.0)).child(section_bar(
-        "Grants & Runtime",
+        "Saved Configuration (Applied on Host Boot)",
         Some(format!("/mnt/package/installed/{}/ctl", pkg.id)),
     ));
+
+    if let Some((effective_opt, saved)) =
+        store.quartermaster.with(|qm| qm.pending_restart_diff(pkg))
+    {
+        let eff_text = effective_opt
+            .map(|e| e.summary())
+            .unwrap_or_else(|| "Not active at boot".into());
+        col = col.child(
+            column()
+                .p(px(10.0))
+                .gap(px(4.0))
+                .rounded(px(R_MD))
+                .border_1()
+                .border_color(ink::wait)
+                .bg(ink::warn_wash)
+                .child(
+                    row()
+                        .gap(px(6.0))
+                        .items_center()
+                        .child(tag_toned("Restart Host to apply", ink::wait, ink::card))
+                        .child(
+                            small("Live services keep boot-time grants until this Host restarts.")
+                                .text_color(ink::text),
+                        ),
+                )
+                .child(caption(format!(
+                    "Effective (current Host boot): {eff_text}"
+                )))
+                .child(caption(format!(
+                    "Saved (next Host boot): {}",
+                    saved.summary()
+                ))),
+        );
+    }
 
     let preinstalled = pkg.is_preinstalled();
     let cur_mode = pkg.binding.mode;
@@ -222,11 +256,11 @@ fn grants_section(store: Store, pkg: &InstalledPackageView) -> View {
                     .flex_1()
                     .min_w(px(160.0))
                     .gap(px(2.0))
-                    .child(body("Activation level").font_weight(FontWeight::MEDIUM))
+                    .child(body("Saved activation level").font_weight(FontWeight::MEDIUM))
                     .child(small(if preinstalled {
-                        "Built-in package (cannot be uninstalled) · Catalog = zero authority · Manuals = RO /man · Active = runtime enabled."
+                        "Built-in package (cannot be uninstalled) · Saved configuration applied on Host boot: Catalog = zero authority · Manuals = RO /man · Active = runtime enabled."
                     } else {
-                        "Catalog = zero authority · Manuals = RO /man only · Active = runtime enabled."
+                        "Saved configuration applied on Host boot: Catalog = zero authority · Manuals = RO /man only · Active = runtime enabled."
                     })),
             )
             .child(mode_bar),
