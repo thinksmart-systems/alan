@@ -387,6 +387,7 @@ impl HostBootConfig {
                 boot_manifest: None,
                 remote_access_enabled: false,
                 workstation_read_root: None,
+                local_memory_fs: None,
             },
             ephemeral_rollout: false,
             no_resume_update: false,
@@ -412,6 +413,13 @@ impl HostBootConfig {
             access,
         );
         self
+    }
+
+    /// Mount every existing Memory domain under `stores_root` read-only onto Local Entry
+    /// (`/mnt/mem/<domain.label()>`) without expanding Agent Process namespaces.
+    pub fn with_local_memory_stores(mut self, stores_root: &Path) -> Result<Self> {
+        self.service_manager.local_memory_fs = build_multi_domain_memory_fs(stores_root)?;
+        Ok(self)
     }
 
     /// Install a Local VM Workstation's Tool override (root + factory) and Host Mount adapter.
@@ -795,7 +803,37 @@ fn bind_product_memory(store: &SystemStorePaths, manager: &mut ServiceManagerCon
         &mut manager.launch_context,
         &mut manager.process,
         &domain,
-    )
+    )?;
+    if manager.local_memory_fs.is_none() {
+        manager.local_memory_fs = build_multi_domain_memory_fs(&store.memory_stores()?)?;
+    }
+    Ok(())
+}
+
+fn build_multi_domain_memory_fs(
+    stores_root: &Path,
+) -> Result<Option<Arc<dyn alan_ap::FileServer>>> {
+    let domains = alan_agent_engine::list_existing_memory_domains(stores_root)?;
+    if domains.is_empty() {
+        return Ok(None);
+    }
+    let mut ns = Namespace::new();
+    for domain in domains {
+        let dir = alan_agent_engine::resolve_domain_store_dir(stores_root, &domain)?;
+        let fs = alan_hostfs::HostDirFs::new(&dir, alan_hostfs::HostDirAccess::ReadOnly)
+            .with_context(|| {
+                format!(
+                    "failed to open read-only Memory Store backing for domain `{}`",
+                    domain.label()
+                )
+            })?;
+        ns.mount(
+            &format!("/{}", domain.label()),
+            InProcessTransport::new(Arc::new(fs)),
+            Access::ReadOnly,
+        );
+    }
+    Ok(Some(Arc::new(alan_kernel::MountFs::new(ns))))
 }
 
 fn bind_memory(

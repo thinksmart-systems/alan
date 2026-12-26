@@ -62,6 +62,10 @@ pub struct ServiceManagerConfig {
     /// Optional opaque read-only Workstation Read Root export projected exclusively onto
     /// `Personal` Root (`/mnt/workstation`) on canonical Workstation Host boots.
     pub workstation_read_root: Option<Arc<dyn crate::HostMountExport>>,
+    /// Optional read-only multi-domain Memory Store projection mounted exclusively onto
+    /// Local Entry (`/mnt/mem`) so local operators can browse all System Store memory domains
+    /// without expanding Agent Process namespaces beyond their single `/memory` mount.
+    pub local_memory_fs: Option<Arc<dyn alan_ap::FileServer>>,
 }
 
 pub trait LlmClientFactory: std::fmt::Debug + Send + Sync {
@@ -152,6 +156,7 @@ impl ServiceManagerConfig {
             boot_manifest: None,
             remote_access_enabled: false,
             workstation_read_root: None,
+            local_memory_fs: None,
         }
     }
 
@@ -249,6 +254,12 @@ impl ServiceManagerConfig {
     /// Supply an opaque read-only Workstation Read Root export to project onto `Personal` Root.
     pub fn with_workstation_read_root(mut self, export: Arc<dyn crate::HostMountExport>) -> Self {
         self.workstation_read_root = Some(export);
+        self
+    }
+
+    /// Supply a read-only multi-domain Memory projection for Local Entry (`/mnt/mem`).
+    pub fn with_local_memory_fs(mut self, server: Arc<dyn alan_ap::FileServer>) -> Self {
+        self.local_memory_fs = Some(server);
         self
     }
 }

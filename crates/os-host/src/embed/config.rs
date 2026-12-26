@@ -410,6 +410,7 @@ impl EmbeddedConfig {
             boot_manifest: None,
             remote_access_enabled: false,
             workstation_read_root: None,
+            local_memory_fs: None,
         };
         Ok((sm_config, self.host_mounts_enabled))
     }

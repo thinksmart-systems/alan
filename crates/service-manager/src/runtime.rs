@@ -278,6 +278,7 @@ impl ServiceManager {
             generation_capabilities,
             workspace_isolation_port: config.workspace_isolation_port,
             workstation_read_root: config.workstation_read_root,
+            local_memory_fs: config.local_memory_fs,
         })
         .await?;
         let root_pid = Arc::new(AtomicU64::new(assembled.root.pid().as_u64()));
@@ -530,6 +531,7 @@ struct AssembleInputs {
     generation_capabilities: alan_llm::ProviderCapabilities,
     workspace_isolation_port: Option<Arc<dyn alan_agent_engine::WorkspaceIsolationPort>>,
     workstation_read_root: Option<Arc<dyn crate::HostMountExport>>,
+    local_memory_fs: Option<Arc<dyn alan_ap::FileServer>>,
 }
 
 async fn assemble_environment(inputs: AssembleInputs) -> Result<SupervisorEnvironment> {
@@ -559,6 +561,7 @@ async fn assemble_environment(inputs: AssembleInputs) -> Result<SupervisorEnviro
         generation_capabilities,
         workspace_isolation_port,
         workstation_read_root,
+        local_memory_fs,
     } = inputs;
     let llmfs = Arc::new(alan_llmfs::LlmFs::new());
     connection_service.attach_package_service(package_service.clone());
@@ -820,6 +823,13 @@ async fn assemble_environment(inputs: AssembleInputs) -> Result<SupervisorEnviro
         agent_runtime.metrics.client(),
         alan_kernel::Access::ReadOnly,
     );
+    if let Some(mem_fs) = local_memory_fs {
+        local_entry.mount_service(
+            "/mnt/mem",
+            alan_ap::InProcessTransport::new(mem_fs),
+            alan_kernel::Access::ReadOnly,
+        );
+    }
     if !ephemeral_rollout
         && !process.ephemeral_context
         && let Some(context) = &process.project_startup_context

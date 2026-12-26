@@ -751,3 +751,162 @@ fn failed_install_with_notice_prioritizes_error_over_available_status() {
     st.last_error = None;
     assert_eq!(st.popover_phase(), UpdatePopoverPhase::Available);
 }
+
+#[test]
+fn quartermaster_and_memory_drafts_open_forms_and_mutations_block_idle() {
+    use crate::quartermaster::QuartermasterSection;
+    use crate::quartermaster::phase2_types::{StagedPackageReviewDto, TapMetaDoc};
+    use crate::quartermaster::types::StagePreviewItem;
+
+    let (mut harness, store) = AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        assert!(is_globally_idle(store));
+
+        // Every Quartermaster & Memory input draft blocks auto-restart until cleared.
+        type DraftCase = (&'static str, fn(&Store), fn(&Store));
+        let draft_cases: [DraftCase; 9] = [
+            (
+                "install_dir_draft",
+                |s| {
+                    s.quartermaster
+                        .update(|qm| qm.install_dir_draft = "/tmp/pkg".into())
+                },
+                |s| s.quartermaster.update(|qm| qm.install_dir_draft.clear()),
+            ),
+            (
+                "install_name_draft",
+                |s| {
+                    s.quartermaster
+                        .update(|qm| qm.install_name_draft = "my-pkg".into())
+                },
+                |s| s.quartermaster.update(|qm| qm.install_name_draft.clear()),
+            ),
+            (
+                "secret_draft",
+                |s| {
+                    s.quartermaster
+                        .update(|qm| qm.secret_draft = "sk-test".into())
+                },
+                |s| s.quartermaster.update(|qm| qm.secret_draft.clear()),
+            ),
+            (
+                "search_query",
+                |s| {
+                    s.quartermaster
+                        .update(|qm| qm.search_query = "github".into())
+                },
+                |s| s.quartermaster.update(|qm| qm.search_query.clear()),
+            ),
+            (
+                "stage_preview",
+                |s| {
+                    s.quartermaster.update(|qm| {
+                        qm.stage_preview.push(StagePreviewItem {
+                            package_id: "demo".into(),
+                            ..Default::default()
+                        });
+                    })
+                },
+                |s| s.quartermaster.update(|qm| qm.stage_preview.clear()),
+            ),
+            (
+                "discover_query",
+                |s| {
+                    s.quartermaster
+                        .update(|qm| qm.phase2.discover_query = "linear".into())
+                },
+                |s| {
+                    s.quartermaster
+                        .update(|qm| qm.phase2.discover_query.clear())
+                },
+            ),
+            (
+                "tap_alias_draft",
+                |s| {
+                    s.quartermaster
+                        .update(|qm| qm.phase2.tap_alias_draft = "team".into())
+                },
+                |s| {
+                    s.quartermaster
+                        .update(|qm| qm.phase2.tap_alias_draft.clear())
+                },
+            ),
+            (
+                "tap_url_draft",
+                |s| {
+                    s.quartermaster.update(|qm| {
+                        qm.phase2.tap_url_draft = "https://example.org/tap.git".into();
+                    })
+                },
+                |s| s.quartermaster.update(|qm| qm.phase2.tap_url_draft.clear()),
+            ),
+            (
+                "memory_query",
+                |s| s.memory.update(|m| m.query = "architecture".into()),
+                |s| s.memory.update(|m| m.query.clear()),
+            ),
+        ];
+        for (label, set_fn, clear_fn) in draft_cases {
+            set_fn(&store);
+            assert!(
+                idle_blockers(store)
+                    .iter()
+                    .any(|b| b.contains("unsent draft")),
+                "{label} must block idle restart as unsent draft"
+            );
+            clear_fn(&store);
+            assert!(
+                is_globally_idle(store),
+                "clearing {label} should restore idle"
+            );
+        }
+
+        // Open Quartermaster forms/prompts block idle restart.
+        store.quartermaster.update(|qm| qm.install_open = true);
+        assert!(idle_blockers(store).iter().any(|b| b.contains("open form")));
+        store.quartermaster.update(|qm| qm.install_open = false);
+
+        store
+            .quartermaster
+            .update(|qm| qm.secret_target_id = Some("github-token".into()));
+        assert!(idle_blockers(store).iter().any(|b| b.contains("open form")));
+        store.quartermaster.update(|qm| qm.secret_target_id = None);
+
+        store.quartermaster.update(|qm| {
+            qm.phase2.pending_tofu = Some(TapMetaDoc {
+                alias: "community".into(),
+                pending_tofu: true,
+                ..Default::default()
+            });
+        });
+        assert!(idle_blockers(store).iter().any(|b| b.contains("open form")));
+        store
+            .quartermaster
+            .update(|qm| qm.phase2.pending_tofu = None);
+
+        store.quartermaster_open.set(true);
+        store.quartermaster.update(|qm| {
+            qm.phase2.section = QuartermasterSection::Reviews;
+            qm.phase2.staged_reviews.push(StagedPackageReviewDto {
+                staged_id: "stg-1".into(),
+                package_id: "linear".into(),
+                ..Default::default()
+            });
+        });
+        assert!(idle_blockers(store).iter().any(|b| b.contains("open form")));
+        store.quartermaster_open.set(false);
+        store
+            .quartermaster
+            .update(|qm| qm.phase2.staged_reviews.clear());
+
+        // In-flight Quartermaster mutation blocks idle restart.
+        store.quartermaster.update(|qm| qm.mutating = true);
+        assert!(
+            idle_blockers(store)
+                .iter()
+                .any(|b| b.contains("Quartermaster operation"))
+        );
+        store.quartermaster.update(|qm| qm.mutating = false);
+        assert!(is_globally_idle(store));
+    });
+}

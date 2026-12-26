@@ -802,3 +802,154 @@ fn delayed_cross_host_manual_and_async_updates_are_discarded_after_host_switch()
         });
     });
 }
+
+#[tokio::test]
+async fn multi_domain_mnt_mem_enumerates_filters_searches_and_counts_revisions_across_all_domains()
+{
+    let key_personal = revision_target_key("USER.md");
+    let key_proj = revision_target_key("notes/arch.md");
+    let fs = Arc::new(MemFs::writable());
+    create_tree(
+        &fs,
+        &[
+            (0, 1, "mnt", FileKind::Dir),
+            (1, 2, "mem", FileKind::Dir),
+            (2, 10, "default", FileKind::Dir),
+            (10, 11, "MEMORY.md", FileKind::File),
+            (2, 20, "personal", FileKind::Dir),
+            (20, 21, "USER.md", FileKind::File),
+            (20, 22, ".revisions", FileKind::Dir),
+            (22, 23, &key_personal, FileKind::Dir),
+            (23, 24, "history.json", FileKind::File),
+            (2, 30, "continuity", FileKind::Dir),
+            (30, 31, "handoff.md", FileKind::File),
+            (2, 40, "project:alpha", FileKind::Dir),
+            (40, 41, "notes", FileKind::Dir),
+            (41, 42, "arch.md", FileKind::File),
+            (40, 43, ".revisions", FileKind::Dir),
+            (43, 44, &key_proj, FileKind::Dir),
+            (44, 45, "history.json", FileKind::File),
+            (2, 46, "app:slack", FileKind::Dir),
+            (46, 47, "channel.md", FileKind::File),
+            // Single-domain `/memory` also exists on the Host; populated `/mnt/mem` must take precedence.
+            (0, 50, "memory", FileKind::Dir),
+            (50, 51, "MEMORY.md", FileKind::File),
+        ],
+    )
+    .await;
+
+    let shell = Shell::new(InProcessTransport::new(fs));
+    shell
+        .write("/mnt/mem/default/MEMORY.md", b"# Default release notes")
+        .await
+        .expect("write default");
+    shell
+        .write("/mnt/mem/personal/USER.md", b"# Personal coffee preference")
+        .await
+        .expect("write personal");
+    shell
+        .write(
+            &format!("/mnt/mem/personal/.revisions/{key_personal}/history.json"),
+            br#"{"entries":[{"revision_id":"r1"},{"revision_id":"r2"}]}"#,
+        )
+        .await
+        .expect("write personal history");
+    shell
+        .write(
+            "/mnt/mem/continuity/handoff.md",
+            b"# Continuity release handoff",
+        )
+        .await
+        .expect("write continuity");
+    shell
+        .write(
+            "/mnt/mem/project:alpha/notes/arch.md",
+            b"# Alpha release architecture",
+        )
+        .await
+        .expect("write project:alpha");
+    shell
+        .write(
+            &format!("/mnt/mem/project:alpha/.revisions/{key_proj}/history.json"),
+            br#"{"entries":[{"revision_id":"p1"}]}"#,
+        )
+        .await
+        .expect("write project history");
+    shell
+        .write("/mnt/mem/app:slack/channel.md", b"# Slack release updates")
+        .await
+        .expect("write app:slack");
+
+    let root = resolve_memory_root(&shell).await.expect("resolve /mnt/mem");
+    assert_eq!(root, "/mnt/mem");
+
+    let (domains, entries) = list_memory_entries(&shell, &root, "default")
+        .await
+        .expect("list /mnt/mem");
+    assert_eq!(
+        domains,
+        vec![
+            "app:slack",
+            "continuity",
+            "default",
+            "personal",
+            "project:alpha"
+        ]
+    );
+    assert_eq!(entries.len(), 5);
+
+    // `all` searches across default, continuity, project:alpha, and app:slack.
+    let all_hits = search_memory(&shell, &root, "all", "default", "release", &entries).await;
+    let hit_domains: Vec<&str> = all_hits.iter().map(|h| h.domain.as_str()).collect();
+    assert!(hit_domains.contains(&"default"));
+    assert!(hit_domains.contains(&"continuity"));
+    assert!(hit_domains.contains(&"project:alpha"));
+    assert!(hit_domains.contains(&"app:slack"));
+
+    // Domain filter isolates strictly to `personal` or `project:alpha`.
+    let personal_hits =
+        search_memory(&shell, &root, "personal", "default", "coffee", &entries).await;
+    assert_eq!(personal_hits.len(), 1);
+    assert_eq!(personal_hits[0].domain, "personal");
+    assert_eq!(personal_hits[0].ap_path, "/mnt/mem/personal/USER.md");
+
+    let personal_doc = read_memory_document(
+        &shell,
+        &root,
+        "personal",
+        "USER.md",
+        Some("/mnt/mem/personal/USER.md"),
+    )
+    .await
+    .expect("read personal USER.md");
+    assert_eq!(personal_doc.revisions, 2);
+
+    let proj_doc = read_memory_document(
+        &shell,
+        &root,
+        "project:alpha",
+        "notes/arch.md",
+        Some("/mnt/mem/project:alpha/notes/arch.md"),
+    )
+    .await
+    .expect("read project:alpha arch.md");
+    assert_eq!(proj_doc.revisions, 1);
+
+    // An empty placeholder `/mnt/mem` falls back cleanly to single-domain `/memory`.
+    let fallback_fs = Arc::new(MemFs::writable());
+    create_tree(
+        &fallback_fs,
+        &[
+            (0, 1, "mnt", FileKind::Dir),
+            (1, 2, "mem", FileKind::Dir),
+            (0, 3, "memory", FileKind::Dir),
+            (3, 4, "USER.md", FileKind::File),
+        ],
+    )
+    .await;
+    let fallback_shell = Shell::new(InProcessTransport::new(fallback_fs));
+    assert_eq!(
+        resolve_memory_root(&fallback_shell).await.as_deref(),
+        Some("/memory")
+    );
+}

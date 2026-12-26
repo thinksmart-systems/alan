@@ -146,18 +146,26 @@ pub async fn read_revision_count(shell: &Shell, domain_root: &str, relative_path
         .unwrap_or(0)
 }
 
-/// Discover the mounted memory root (`/mnt/mem` preferred, `/memory` fallback).
+/// Discover the mounted memory root (`/mnt/mem` multi-domain projection preferred when populated;
+/// falls back to single-domain `/memory` when `/mnt/mem` is absent or an empty placeholder).
 pub async fn resolve_memory_root(shell: &Shell) -> Option<String> {
-    for candidate in [MEMORY_MOUNT_PATH, MEMORY_FALLBACK_MOUNT_PATH] {
-        if shell.ls(candidate).await.is_ok() {
-            return Some(candidate.to_string());
+    let mut empty_mnt_mem = false;
+    if let Ok(entries) = shell.ls(MEMORY_MOUNT_PATH).await {
+        if entries.iter().any(|e| !e.trim().is_empty()) {
+            return Some(MEMORY_MOUNT_PATH.to_string());
         }
+        empty_mnt_mem = true;
     }
-    None
+    if shell.ls(MEMORY_FALLBACK_MOUNT_PATH).await.is_ok() {
+        return Some(MEMORY_FALLBACK_MOUNT_PATH.to_string());
+    }
+    empty_mnt_mem.then(|| MEMORY_MOUNT_PATH.to_string())
 }
 
 fn is_known_domain_dir(name: &str) -> bool {
-    matches!(name, "default" | "personal" | "continuity") || name.starts_with("project:")
+    matches!(name, "default" | "personal" | "continuity")
+        || name.starts_with("project:")
+        || name.starts_with("app:")
 }
 
 fn is_virtual_memfs_dir(name: &str) -> bool {
@@ -284,9 +292,24 @@ pub async fn search_memory(
     }
     let sanitized_segment = trimmed.replace('/', " ");
 
-    // 1. Try domain-scoped or root `alan-memfs` `/recall/<query>` endpoints over `aP`.
+    // 1. Try domain-scoped and root `alan-memfs` `/recall/<query>` endpoints over `aP`.
     let mut probe_roots: Vec<(Option<String>, String)> = Vec::new();
-    if domain != "all" {
+    let multi_domain_all = domain == "all";
+    if multi_domain_all {
+        let mut seen_domains = BTreeSet::new();
+        for entry in entries {
+            if seen_domains.insert(entry.domain.clone()) {
+                probe_roots.push((
+                    Some(entry.domain.clone()),
+                    format!(
+                        "{}/{}/recall/{sanitized_segment}",
+                        root.trim_end_matches('/'),
+                        entry.domain
+                    ),
+                ));
+            }
+        }
+    } else {
         probe_roots.push((
             Some(domain.to_string()),
             format!(
@@ -339,7 +362,7 @@ pub async fn search_memory(
                 );
             }
         }
-        if !by_key.is_empty() {
+        if !multi_domain_all && !by_key.is_empty() {
             break;
         }
     }
