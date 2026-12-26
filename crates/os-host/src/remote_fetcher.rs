@@ -206,15 +206,24 @@ impl ConfinedRemoteFetcher {
         };
         let timeout = Duration::from_secs(limits.timeout_secs);
         let staging = create_isolated_staging_dir()?;
-        let repo_dir = staging.path().join("repo");
-        fs::create_dir_all(&repo_dir).context("create isolated git staging directory")?;
+        let git_dir = staging.path().join("gitdir");
+        let worktree_dir = staging.path().join("worktree");
+        fs::create_dir_all(&git_dir).context("create isolated gitdir staging directory")?;
+        fs::create_dir_all(&worktree_dir).context("create isolated worktree staging directory")?;
 
         let proxy = OriginPinnedProxy::start(origin, limits.max_bytes, timeout)?;
         let proxy_url = format!("http://127.0.0.1:{}", proxy.port());
-        let repo_str = repo_dir.to_string_lossy().into_owned();
+        let git_dir_str = git_dir.to_string_lossy().into_owned();
+        let worktree_str = worktree_dir.to_string_lossy().into_owned();
 
-        // Step 1: Initialize empty repo inside confined staging directory.
-        let init_args = hardened_git_args(&repo_str, &proxy_url, &["init", "--quiet"]);
+        // Step 1: Initialize an empty detached gitdir (with empty `--template=`, zero hooks, and no
+        // `.git/` directory so OS sandbox `.git/hooks` / `.git/config` write protections stay intact).
+        let init_args = hardened_git_args(
+            &git_dir_str,
+            &worktree_str,
+            &proxy_url,
+            &["init", "--quiet", "--template="],
+        );
         let init_out = self.run_confined_subprocess(
             &self.git_bin,
             &init_args,
@@ -231,7 +240,8 @@ impl ConfinedRemoteFetcher {
         // Step 2: Fetch from pinned origin over origin-bound proxy with hooks/submodules/file protocol disabled.
         let fetched = if let Some(commit) = pinned_commit.as_deref() {
             let shallow_args = hardened_git_args(
-                &repo_str,
+                &git_dir_str,
+                &worktree_str,
                 &proxy_url,
                 &[
                     "fetch",
@@ -254,7 +264,8 @@ impl ConfinedRemoteFetcher {
                 shallow_out
             } else {
                 let fallback_args = hardened_git_args(
-                    &repo_str,
+                    &git_dir_str,
+                    &worktree_str,
                     &proxy_url,
                     &[
                         "fetch",
@@ -274,7 +285,8 @@ impl ConfinedRemoteFetcher {
             }
         } else {
             let fetch_args = hardened_git_args(
-                &repo_str,
+                &git_dir_str,
+                &worktree_str,
                 &proxy_url,
                 &[
                     "fetch",
@@ -304,7 +316,8 @@ impl ConfinedRemoteFetcher {
         // Step 3: Detached checkout with hooks/fsmonitor/symlinks/submodules disabled.
         let checkout_target = pinned_commit.as_deref().unwrap_or("FETCH_HEAD");
         let checkout_args = hardened_git_args(
-            &repo_str,
+            &git_dir_str,
+            &worktree_str,
             &proxy_url,
             &["checkout", "--detach", "--quiet", checkout_target],
         );
@@ -323,8 +336,12 @@ impl ConfinedRemoteFetcher {
 
         // Step 4: Verify checked-out HEAD matches pinned commit exactly.
         if let Some(expected) = pinned_commit.as_deref() {
-            let rev_args =
-                hardened_git_args(&repo_str, &proxy_url, &["rev-parse", "--verify", "HEAD"]);
+            let rev_args = hardened_git_args(
+                &git_dir_str,
+                &worktree_str,
+                &proxy_url,
+                &["rev-parse", "--verify", "HEAD"],
+            );
             let rev_out = self.run_confined_subprocess(
                 &self.git_bin,
                 &rev_args,
@@ -346,13 +363,13 @@ impl ConfinedRemoteFetcher {
             );
         }
 
-        // Step 5: Strip `.git/` metadata completely and collect immutable regular files without executing anything.
-        let dot_git = repo_dir.join(".git");
+        // Step 5: Strip any `.git` metadata defensively and collect immutable regular files without executing anything.
+        let dot_git = worktree_dir.join(".git");
         if dot_git.exists() {
             fs::remove_dir_all(&dot_git).context("strip .git directory from fetched snapshot")?;
         }
         let source_name = derive_source_name(parsed_url);
-        collect_snapshot_from_dir(&repo_dir, source_name, limits)
+        collect_snapshot_from_dir(&worktree_dir, source_name, limits)
     }
 
     fn build_sandbox(&self, staging_root: &Path) -> Sandbox {
@@ -445,10 +462,15 @@ fn sanitize_fetcher_env(cmd: &mut Command, empty_home: &Path, staging_tmp: &Path
         .env("SSH_ASKPASS", "/usr/bin/false");
 }
 
-fn hardened_git_args(repo_dir: &str, proxy_url: &str, subcommand: &[&str]) -> Vec<String> {
+fn hardened_git_args(
+    git_dir: &str,
+    worktree_dir: &str,
+    proxy_url: &str,
+    subcommand: &[&str],
+) -> Vec<String> {
     let mut args = vec![
-        "-C".to_string(),
-        repo_dir.to_string(),
+        format!("--git-dir={git_dir}"),
+        format!("--work-tree={worktree_dir}"),
         "-c".to_string(),
         "init.defaultBranch=main".to_string(),
         "-c".to_string(),
