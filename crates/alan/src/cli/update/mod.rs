@@ -696,12 +696,16 @@ async fn run_with_full_options(
         is_channel_switch,
         AppVersionContext {
             manifest_channel: Some(manifest_channel),
-            receipt_version: matching_receipt.map(|(r, _)| r.version.as_str()),
-            receipt_app_bundle_path: matching_receipt
-                .and_then(|(r, _)| r.app_bundle_path.as_deref()),
-            receipt_binary_sha256: matching_receipt.and_then(|(r, _)| r.binary_sha256.as_deref()),
-            same_commit_build: decision.same_commit_build,
-            cli_is_newer: is_newer,
+            manifest_commit: manifest
+                .commit
+                .as_deref()
+                .or(manifest.target_sha.as_deref()),
+            selected_channel,
+            explicit_channel_arg,
+            enclosing_commit: (!current_commit.trim().is_empty()).then_some(current_commit),
+            enclosing_receipt: matching_receipt
+                .map(|(r, ch)| (r.version.as_str(), *ch, r.commit.as_deref())),
+            system_store,
         },
     )?;
 
@@ -709,11 +713,9 @@ async fn run_with_full_options(
     let cli_needs_update = !is_same || is_channel_switch || args.force || switching_to_standalone;
     let app_needs_install = app_plan.as_ref().is_some_and(|p| p.needs_install);
     let any_update_available = is_newer || app_needs_install || switching_to_standalone;
-    let use_bundled_app_cli = app_plan.as_ref().is_some_and(|plan| {
-        plan.needs_install
-            || plan.current_version.as_deref() == Some(manifest.version.as_str())
-            || decision.same_commit_build
-    });
+    let use_bundled_app_cli = app_plan
+        .as_ref()
+        .is_some_and(|plan| plan.needs_install || plan.matches_candidate);
 
     if args.check {
         let status = if is_newer || switching_to_standalone || (is_same && app_needs_install) {
@@ -756,15 +758,28 @@ async fn run_with_full_options(
         if decision.same_commit_build
             && let Some(store) = system_store
         {
+            let matched_app = app_plan.as_ref().filter(|p| p.matches_candidate);
             receipt::persist_receipt_best_effort(
                 store,
                 &manifest,
                 manifest_channel,
                 &archive_sha256,
                 existing_sha.as_deref(),
-                app_plan.as_ref().map(|p| p.app_path.as_path()),
+                matched_app.map(|p| p.app_path.as_path()),
                 &installed_binary,
             );
+            if let Some(plan) = matched_app {
+                let bundled_sha =
+                    sha256_file(&plan.app_path.join("Contents/Resources/bin/alan")).ok();
+                receipt::persist_app_receipt_best_effort(
+                    store,
+                    &manifest,
+                    manifest_channel,
+                    &plan.sha256,
+                    bundled_sha.as_deref(),
+                    &plan.app_path,
+                );
+            }
         }
         return Ok(channel::build_update_report(
             "up_to_date",
@@ -908,6 +923,16 @@ async fn run_with_full_options(
                 .flatten(),
             &installed_binary,
         );
+        if use_bundled_app_cli && let Some(plan) = app_plan.as_ref() {
+            receipt::persist_app_receipt_best_effort(
+                store,
+                &manifest,
+                manifest_channel,
+                &plan.sha256,
+                final_binary_sha.as_deref(),
+                &plan.app_path,
+            );
+        }
     }
     Ok(channel::build_update_report(
         "updated",

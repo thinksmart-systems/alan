@@ -875,14 +875,15 @@ HOME="$RECEIPT_HOME" XDG_DATA_HOME="" "$INSTALLER" \
     --install-dir "$RECEIPT_BIN" \
     --app-dir "$RECEIPT_APP_DIR" \
     --no-modify-path >/dev/null
-python3 - "$RECEIPT_FILE" "$(cd "$RECEIPT_APP_DIR" && pwd -P)/Alan.app" "$(sha256 "$RECEIPT_APP_DIR/Alan.app/Contents/Resources/bin/alan")" <<'PY'
+python3 - "$RECEIPT_FILE" "$(dirname "$RECEIPT_FILE")/app-install-receipt.json" "$(cd "$RECEIPT_APP_DIR" && pwd -P)/Alan.app" "$(sha256 "$RECEIPT_APP_DIR/Alan.app/Contents/Resources/bin/alan")" <<'PY'
 import json, pathlib, sys
-receipt_path, expected_app, expected_bin_sha = sys.argv[1:]
-doc = json.loads(pathlib.Path(receipt_path).read_text(encoding="utf-8"))
-assert doc["version"] == "0.2.0", doc
-assert doc["channel"] == "stable", doc
-assert doc["app_bundle_path"] == expected_app, doc
-assert doc["binary_sha256"] == expected_bin_sha, doc
+receipt_path, app_receipt_path, expected_app, expected_bin_sha = sys.argv[1:]
+for path in (receipt_path, app_receipt_path):
+    doc = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    assert doc["version"] == "0.2.0", (path, doc)
+    assert doc["channel"] == "stable", (path, doc)
+    assert doc["app_bundle_path"] == expected_app, (path, doc)
+    assert doc["binary_sha256"] == expected_bin_sha, (path, doc)
 PY
 
 # Symlink at install-receipt.json must never be followed or clobbered

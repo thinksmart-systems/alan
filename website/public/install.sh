@@ -1296,6 +1296,16 @@ write_install_receipt() {
     } >"$_wr_tmp" 2>/dev/null || { rm -f "$_wr_tmp" 2>/dev/null || true; return 0; }
     mv -f "$_wr_tmp" "$_wr_receipt" 2>/dev/null || { rm -f "$_wr_tmp" 2>/dev/null || true; return 0; }
 
+    if [ -n "$INSTALLED_APP_PATH" ]; then
+        _wr_app_receipt="$_wr_dir/app-install-receipt.json"
+        if [ ! -L "$_wr_app_receipt" ] && [ ! -d "$_wr_app_receipt" ]; then
+            _wr_app_tmp="$_wr_dir/.app-install-receipt.json.tmp.$$"
+            cp "$_wr_receipt" "$_wr_app_tmp" 2>/dev/null \
+                && mv -f "$_wr_app_tmp" "$_wr_app_receipt" 2>/dev/null \
+                || rm -f "$_wr_app_tmp" 2>/dev/null || true
+        fi
+    fi
+
     if [ -f "$_wr_dir/last-check.json" ] && [ ! -L "$_wr_dir/last-check.json" ]; then
         rm -f "$_wr_dir/last-check.json" 2>/dev/null || true
     fi

@@ -2,7 +2,13 @@
 
 use super::*;
 
-fn create_bundle(root: &Path, bundle_id: &str, version: &str) -> PathBuf {
+fn create_bundle_with_meta(
+    root: &Path,
+    bundle_id: &str,
+    version: &str,
+    bundle_version: Option<&str>,
+    build_commit: Option<&str>,
+) -> PathBuf {
     let app = root.join("Alan.app");
     let macos = app.join("Contents").join("MacOS");
     let bin = app.join("Contents").join("Resources").join("bin");
@@ -17,11 +23,21 @@ fn create_bundle(root: &Path, bundle_id: &str, version: &str) -> PathBuf {
             .unwrap();
         std::fs::set_permissions(bin.join("alan"), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    let bv_entry = bundle_version
+        .map(|v| format!("  <key>CFBundleVersion</key>\n  <string>{v}</string>\n"))
+        .unwrap_or_default();
+    let commit_entry = build_commit
+        .map(|c| format!("  <key>AlanBuildCommit</key>\n  <string>{c}</string>\n"))
+        .unwrap_or_default();
     let plist = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n  <key>CFBundleIdentifier</key>\n  <string>{bundle_id}</string>\n  <key>CFBundleShortVersionString</key>\n  <string>{version}</string>\n</dict></plist>\n"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n  <key>CFBundleIdentifier</key>\n  <string>{bundle_id}</string>\n  <key>CFBundleShortVersionString</key>\n  <string>{version}</string>\n{bv_entry}{commit_entry}</dict></plist>\n"
     );
     std::fs::write(app.join("Contents").join("Info.plist"), plist).unwrap();
     app
+}
+
+fn create_bundle(root: &Path, bundle_id: &str, version: &str) -> PathBuf {
+    create_bundle_with_meta(root, bundle_id, version, None, None)
 }
 
 #[test]
@@ -352,11 +368,34 @@ fn channel_neutral_app_bundle_version_matching_and_beta_updates_work() {
     let temp = tempfile::tempdir().unwrap();
     let app_dir = temp.path().join("Apps");
     std::fs::create_dir_all(&app_dir).unwrap();
-    let app = create_bundle(&app_dir, ALAN_BUNDLE_ID, "0.1.15");
+    let app = create_bundle_with_meta(
+        &app_dir,
+        ALAN_BUNDLE_ID,
+        "0.1.15",
+        Some("400"),
+        Some("1111111"),
+    );
     let canonical_app = std::fs::canonicalize(&app).unwrap();
     let bundled_cli_sha =
         super::super::archive::sha256_file(&canonical_app.join("Contents/Resources/bin/alan"))
             .unwrap();
+    let store = alan_os_host::SystemStorePaths::from_data_dir(&temp.path().join("store")).unwrap();
+    super::super::receipt::write_app_install_receipt(
+        &store,
+        &super::super::receipt::InstallReceipt {
+            schema_version: 1,
+            version: "0.1.15-beta.20261226.400".to_string(),
+            channel: "beta".to_string(),
+            tag: Some("beta".to_string()),
+            commit: Some("1111111".to_string()),
+            archive_sha256: Some("a".repeat(64)),
+            binary_sha256: Some(bundled_cli_sha),
+            app_bundle_path: Some(canonical_app.display().to_string()),
+            cli_path: None,
+            installed_at_rfc3339: None,
+        },
+    )
+    .unwrap();
 
     let beta_artifact = super::super::TargetArtifact {
         asset: "Alan-0.1.15-beta.20261226.401-aarch64-apple-darwin.zip".to_string(),
@@ -368,7 +407,7 @@ fn channel_neutral_app_bundle_version_matching_and_beta_updates_work() {
         app: None,
     };
 
-    // 1. Channel-neutral Alan.app (Info.plist=0.1.15) with beta receipt updates to newer beta cleanly.
+    // 1. Channel-neutral Alan.app (Info.plist=0.1.15) with app receipt updates to newer beta cleanly.
     let plan = resolve_app_update_plan(
         Some(&beta_artifact),
         "0.1.15-beta.20261226.401",
@@ -384,22 +423,24 @@ fn channel_neutral_app_bundle_version_matching_and_beta_updates_work() {
         false,
         AppVersionContext {
             manifest_channel: Some(super::super::ReleaseChannel::Beta),
-            receipt_version: Some("0.1.15-beta.20261226.400"),
-            receipt_app_bundle_path: Some(canonical_app.to_str().unwrap()),
-            receipt_binary_sha256: Some(&bundled_cli_sha),
-            same_commit_build: false,
-            cli_is_newer: true,
+            manifest_commit: Some("2222222"),
+            selected_channel: Some(super::super::ReleaseChannel::Beta),
+            explicit_channel_arg: None,
+            enclosing_commit: Some("1111111"),
+            enclosing_receipt: None,
+            system_store: Some(&store),
         },
     )
     .unwrap()
     .unwrap();
     assert!(plan.needs_install);
+    assert!(!plan.matches_candidate);
     assert_eq!(
         plan.current_version.as_deref(),
         Some("0.1.15-beta.20261226.400")
     );
 
-    // 2. Channel-neutral Alan.app WITHOUT receipt still updates to newer beta (no false downgrade error).
+    // 2. Channel-neutral Alan.app WITHOUT any receipt still updates to newer beta (no false downgrade error).
     let plan_no_receipt = resolve_app_update_plan(
         Some(&beta_artifact),
         "0.1.15-beta.20261226.401",
@@ -415,11 +456,12 @@ fn channel_neutral_app_bundle_version_matching_and_beta_updates_work() {
         false,
         AppVersionContext {
             manifest_channel: Some(super::super::ReleaseChannel::Beta),
-            receipt_version: None,
-            receipt_app_bundle_path: None,
-            receipt_binary_sha256: None,
-            same_commit_build: false,
-            cli_is_newer: true,
+            manifest_commit: Some("2222222"),
+            selected_channel: Some(super::super::ReleaseChannel::Beta),
+            explicit_channel_arg: None,
+            enclosing_commit: Some("1111111"),
+            enclosing_receipt: None,
+            system_store: None,
         },
     )
     .unwrap()
@@ -451,14 +493,332 @@ fn channel_neutral_app_bundle_version_matching_and_beta_updates_work() {
         false,
         AppVersionContext {
             manifest_channel: Some(super::super::ReleaseChannel::Stable),
-            receipt_version: Some("0.1.15-beta.20261226.400"),
-            receipt_app_bundle_path: Some(canonical_app.to_str().unwrap()),
-            receipt_binary_sha256: Some(&bundled_cli_sha),
-            same_commit_build: true,
-            cli_is_newer: false,
+            manifest_commit: Some("1111111"),
+            selected_channel: Some(super::super::ReleaseChannel::Stable),
+            explicit_channel_arg: Some(super::super::ReleaseChannel::Stable),
+            enclosing_commit: Some("1111111"),
+            enclosing_receipt: None,
+            system_store: Some(&store),
         },
     )
     .unwrap()
     .unwrap();
     assert!(!promoted.needs_install);
+    assert!(promoted.matches_candidate);
+}
+
+#[test]
+fn force_alone_preserves_app_downgrade_guard() {
+    let temp = tempfile::tempdir().unwrap();
+    let app_dir = temp.path().join("Apps");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let app = create_bundle_with_meta(
+        &app_dir,
+        ALAN_BUNDLE_ID,
+        "0.1.16",
+        Some("500"),
+        Some("aaaaaaa"),
+    );
+
+    let older_artifact = super::super::TargetArtifact {
+        asset: "Alan-0.1.15-aarch64-apple-darwin.zip".to_string(),
+        url: "https://example.invalid/Alan-0.1.15.zip".to_string(),
+        sha256: "a".repeat(64),
+        size: 123,
+        signed: false,
+        notarized: false,
+        app: None,
+    };
+
+    // Standalone CLI update with `--force` (no `--version`, no channel switch) must NOT
+    // downgrade a newer installed Alan.app.
+    let passive_force = resolve_app_update_plan(
+        Some(&older_artifact),
+        "0.1.15",
+        "aarch64-apple-darwin",
+        false,
+        false,
+        false,
+        Some(&app_dir),
+        None,
+        None,
+        Some(temp.path()),
+        true,
+        false,
+        AppVersionContext {
+            manifest_channel: Some(super::super::ReleaseChannel::Stable),
+            manifest_commit: Some("bbbbbbb"),
+            selected_channel: Some(super::super::ReleaseChannel::Stable),
+            ..AppVersionContext::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!passive_force.needs_install);
+    assert!(!passive_force.matches_candidate);
+
+    // Explicit `--app --force` (or enclosing bundle with `--force`) without `--version` must
+    // still refuse to downgrade the newer Alan.app.
+    for (explicit_app, enclosing) in [(true, None), (false, Some(app.as_path()))] {
+        let err = resolve_app_update_plan(
+            Some(&older_artifact),
+            "0.1.15",
+            "aarch64-apple-darwin",
+            explicit_app,
+            false,
+            false,
+            Some(&app_dir),
+            None,
+            enclosing,
+            Some(temp.path()),
+            true,
+            false,
+            AppVersionContext {
+                manifest_channel: Some(super::super::ReleaseChannel::Stable),
+                manifest_commit: Some("bbbbbbb"),
+                selected_channel: Some(super::super::ReleaseChannel::Stable),
+                ..AppVersionContext::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("refusing to downgrade"), "err was: {err}");
+    }
+
+    // Combining `--version` + `--force` permits the explicit downgrade.
+    let explicit_downgrade = resolve_app_update_plan(
+        Some(&older_artifact),
+        "0.1.15",
+        "aarch64-apple-darwin",
+        true,
+        false,
+        true,
+        Some(&app_dir),
+        None,
+        None,
+        Some(temp.path()),
+        true,
+        false,
+        AppVersionContext {
+            manifest_channel: Some(super::super::ReleaseChannel::Stable),
+            manifest_commit: Some("bbbbbbb"),
+            ..AppVersionContext::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(explicit_downgrade.needs_install);
+
+    // Same-version or same-commit `--force` still reinstalls cleanly.
+    let same_artifact = super::super::TargetArtifact {
+        asset: "Alan-0.1.16-aarch64-apple-darwin.zip".to_string(),
+        url: "https://example.invalid/Alan-0.1.16.zip".to_string(),
+        sha256: "b".repeat(64),
+        size: 123,
+        signed: false,
+        notarized: false,
+        app: None,
+    };
+    let same_force = resolve_app_update_plan(
+        Some(&same_artifact),
+        "0.1.16",
+        "aarch64-apple-darwin",
+        true,
+        false,
+        false,
+        Some(&app_dir),
+        None,
+        None,
+        Some(temp.path()),
+        true,
+        false,
+        AppVersionContext {
+            manifest_channel: Some(super::super::ReleaseChannel::Stable),
+            manifest_commit: Some("aaaaaaa"),
+            selected_channel: Some(super::super::ReleaseChannel::Stable),
+            ..AppVersionContext::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(same_force.needs_install);
+    assert!(same_force.matches_candidate);
+}
+
+#[test]
+fn channel_neutral_app_updates_independently_of_standalone_cli() {
+    let temp = tempfile::tempdir().unwrap();
+    let app_dir = temp.path().join("Apps");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let app = create_bundle_with_meta(
+        &app_dir,
+        ALAN_BUNDLE_ID,
+        "0.1.15",
+        Some("400"),
+        Some("1111111"),
+    );
+    let canonical_app = std::fs::canonicalize(&app).unwrap();
+    let bundled_cli_sha =
+        super::super::archive::sha256_file(&canonical_app.join("Contents/Resources/bin/alan"))
+            .unwrap();
+    let store = alan_os_host::SystemStorePaths::from_data_dir(&temp.path().join("store")).unwrap();
+
+    // Simulate `--no-app` updating the standalone CLI to beta .401 (overwriting install-receipt.json
+    // with app_bundle_path = None), while app-install-receipt.json retains beta .400.
+    super::super::receipt::write_app_install_receipt(
+        &store,
+        &super::super::receipt::InstallReceipt {
+            schema_version: 1,
+            version: "0.1.15-beta.20261226.400".to_string(),
+            channel: "beta".to_string(),
+            tag: Some("beta".to_string()),
+            commit: Some("1111111".to_string()),
+            archive_sha256: Some("a".repeat(64)),
+            binary_sha256: Some(bundled_cli_sha),
+            app_bundle_path: Some(canonical_app.display().to_string()),
+            cli_path: None,
+            installed_at_rfc3339: None,
+        },
+    )
+    .unwrap();
+    super::super::receipt::write_install_receipt(
+        &store,
+        &super::super::receipt::InstallReceipt {
+            schema_version: 1,
+            version: "0.1.15-beta.20261226.401".to_string(),
+            channel: "beta".to_string(),
+            tag: Some("beta".to_string()),
+            commit: Some("2222222".to_string()),
+            archive_sha256: Some("b".repeat(64)),
+            binary_sha256: Some("c".repeat(64)),
+            app_bundle_path: None,
+            cli_path: Some("/tmp/bin/alan".to_string()),
+            installed_at_rfc3339: None,
+        },
+    )
+    .unwrap();
+
+    let beta_401 = super::super::TargetArtifact {
+        asset: "Alan-0.1.15-beta.20261226.401-aarch64-apple-darwin.zip".to_string(),
+        url: "https://example.invalid/Alan-beta-401.zip".to_string(),
+        sha256: "d".repeat(64),
+        size: 123,
+        signed: false,
+        notarized: false,
+        app: None,
+    };
+
+    // Standalone CLI is already on commit 2222222 (is_channel_switch = false, enclosing = None),
+    // yet `--app --channel beta` resolves app provenance independently and upgrades Alan.app.
+    let via_app_receipt = resolve_app_update_plan(
+        Some(&beta_401),
+        "0.1.15-beta.20261226.401",
+        "aarch64-apple-darwin",
+        true,
+        false,
+        false,
+        Some(&app_dir),
+        None,
+        None,
+        Some(temp.path()),
+        false,
+        false,
+        AppVersionContext {
+            manifest_channel: Some(super::super::ReleaseChannel::Beta),
+            manifest_commit: Some("2222222"),
+            selected_channel: Some(super::super::ReleaseChannel::Beta),
+            explicit_channel_arg: Some(super::super::ReleaseChannel::Beta),
+            enclosing_commit: None,
+            enclosing_receipt: None,
+            system_store: Some(&store),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(via_app_receipt.needs_install);
+    assert_eq!(
+        via_app_receipt.current_version.as_deref(),
+        Some("0.1.15-beta.20261226.400")
+    );
+
+    // Even with NO receipts at all, Info.plist (CFBundleVersion=400, AlanBuildCommit=1111111)
+    // upgrades to .401, treats .400 as up-to-date, and refuses .399 as a downgrade.
+    let no_receipt_upgrade = resolve_app_update_plan(
+        Some(&beta_401),
+        "0.1.15-beta.20261226.401",
+        "aarch64-apple-darwin",
+        true,
+        false,
+        false,
+        Some(&app_dir),
+        None,
+        None,
+        Some(temp.path()),
+        false,
+        false,
+        AppVersionContext {
+            manifest_channel: Some(super::super::ReleaseChannel::Beta),
+            manifest_commit: Some("2222222"),
+            selected_channel: Some(super::super::ReleaseChannel::Beta),
+            explicit_channel_arg: Some(super::super::ReleaseChannel::Beta),
+            ..AppVersionContext::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(no_receipt_upgrade.needs_install);
+
+    let no_receipt_same = resolve_app_update_plan(
+        Some(&beta_401),
+        "0.1.15-beta.20261226.400",
+        "aarch64-apple-darwin",
+        true,
+        false,
+        false,
+        Some(&app_dir),
+        None,
+        None,
+        Some(temp.path()),
+        false,
+        false,
+        AppVersionContext {
+            manifest_channel: Some(super::super::ReleaseChannel::Beta),
+            manifest_commit: Some("1111111"),
+            selected_channel: Some(super::super::ReleaseChannel::Beta),
+            explicit_channel_arg: Some(super::super::ReleaseChannel::Beta),
+            ..AppVersionContext::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!no_receipt_same.needs_install);
+    assert!(no_receipt_same.matches_candidate);
+
+    let no_receipt_downgrade = resolve_app_update_plan(
+        Some(&beta_401),
+        "0.1.15-beta.20261226.399",
+        "aarch64-apple-darwin",
+        true,
+        false,
+        false,
+        Some(&app_dir),
+        None,
+        None,
+        Some(temp.path()),
+        false,
+        false,
+        AppVersionContext {
+            manifest_channel: Some(super::super::ReleaseChannel::Beta),
+            manifest_commit: Some("0000000"),
+            selected_channel: Some(super::super::ReleaseChannel::Beta),
+            explicit_channel_arg: Some(super::super::ReleaseChannel::Beta),
+            ..AppVersionContext::default()
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        no_receipt_downgrade.contains("refusing to downgrade"),
+        "err was: {no_receipt_downgrade}"
+    );
 }

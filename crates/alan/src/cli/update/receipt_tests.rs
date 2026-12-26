@@ -250,3 +250,63 @@ fn evaluate_update_decision_handles_channel_neutral_beta_promote_and_rollback_ma
     );
     assert!(!refresh);
 }
+
+#[test]
+fn app_install_receipt_survives_standalone_cli_updates_and_validates_bundle() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = SystemStorePaths::from_data_dir(&temp.path().join("store")).unwrap();
+    let app = temp.path().join("Apps").join("Alan.app");
+    let bundled_cli = app.join("Contents/Resources/bin/alan");
+    std::fs::create_dir_all(bundled_cli.parent().unwrap()).unwrap();
+    std::fs::write(&bundled_cli, b"bundled-cli-v1").unwrap();
+    let canonical_app = std::fs::canonicalize(&app).unwrap();
+    let bundled_sha = sha256_file(&bundled_cli).unwrap();
+
+    let app_rec = InstallReceipt {
+        schema_version: 1,
+        version: "0.1.15-beta.20261226.400".to_string(),
+        channel: "beta".to_string(),
+        tag: Some("beta".to_string()),
+        commit: Some("1111111".to_string()),
+        archive_sha256: Some("a".repeat(64)),
+        binary_sha256: Some(bundled_sha),
+        app_bundle_path: Some(canonical_app.display().to_string()),
+        cli_path: None,
+        installed_at_rfc3339: None,
+    };
+    write_app_install_receipt(&store, &app_rec).unwrap();
+
+    // Overwriting install-receipt.json for a `--no-app` CLI update leaves app-install-receipt.json intact.
+    write_install_receipt(
+        &store,
+        &InstallReceipt {
+            schema_version: 1,
+            version: "0.1.15-beta.20261226.401".to_string(),
+            channel: "beta".to_string(),
+            tag: Some("beta".to_string()),
+            commit: Some("2222222".to_string()),
+            archive_sha256: Some("b".repeat(64)),
+            binary_sha256: Some("c".repeat(64)),
+            app_bundle_path: None,
+            cli_path: Some("/tmp/bin/alan".to_string()),
+            installed_at_rfc3339: None,
+        },
+    )
+    .unwrap();
+
+    let (loaded, ch) =
+        read_matching_app_receipt_in(&store, &canonical_app, "0.1.15", Some("1111111")).unwrap();
+    assert_eq!(loaded.version, "0.1.15-beta.20261226.400");
+    assert_eq!(ch, ReleaseChannel::Beta);
+
+    // Mismatched AlanBuildCommit rejects the stale receipt.
+    assert!(
+        read_matching_app_receipt_in(&store, &canonical_app, "0.1.15", Some("9999999")).is_none()
+    );
+
+    // Replacing Contents/Resources/bin/alan invalidates the hash binding.
+    std::fs::write(&bundled_cli, b"manually-replaced-cli").unwrap();
+    assert!(
+        read_matching_app_receipt_in(&store, &canonical_app, "0.1.15", Some("1111111")).is_none()
+    );
+}

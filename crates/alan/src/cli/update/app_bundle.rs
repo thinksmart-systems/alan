@@ -16,6 +16,8 @@ const APP_LOCK_DIR_NAME: &str = ".alan-app-install.lock";
 pub struct InstalledAppInfo {
     pub path: PathBuf,
     pub version: String,
+    pub bundle_version: Option<String>,
+    pub build_commit: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -28,17 +30,26 @@ pub(super) struct AppUpdatePlan {
     pub app_path: PathBuf,
     pub current_version: Option<String>,
     pub needs_install: bool,
+    pub matches_candidate: bool,
     pub verify_codesign: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct AppVersionContext<'a> {
     pub manifest_channel: Option<super::ReleaseChannel>,
-    pub receipt_version: Option<&'a str>,
-    pub receipt_app_bundle_path: Option<&'a str>,
-    pub receipt_binary_sha256: Option<&'a str>,
-    pub same_commit_build: bool,
-    pub cli_is_newer: bool,
+    pub manifest_commit: Option<&'a str>,
+    pub selected_channel: Option<super::ReleaseChannel>,
+    pub explicit_channel_arg: Option<super::ReleaseChannel>,
+    pub enclosing_commit: Option<&'a str>,
+    pub enclosing_receipt: Option<(&'a str, super::ReleaseChannel, Option<&'a str>)>,
+    pub system_store: Option<&'a alan_os_host::SystemStorePaths>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChannelNeutralBetaRelation {
+    Upgrade,
+    SameBuild,
+    Downgrade,
 }
 
 /// Return `true` when `Info.plist`'s `CFBundleShortVersionString` matches `expected_version`
@@ -59,34 +70,64 @@ pub(super) fn app_bundle_version_matches(actual: &str, expected: &str) -> bool {
     false
 }
 
-fn app_bundle_matches_receipt(
-    app_path: &Path,
-    installed_version: &str,
-    enclosing_app: Option<&Path>,
-    ctx: AppVersionContext<'_>,
-) -> bool {
-    let Some(receipt_ver) = ctx.receipt_version else {
-        return false;
-    };
-    if !app_bundle_version_matches(installed_version, receipt_ver) {
-        return false;
-    }
-    if enclosing_app == Some(app_path) {
-        return true;
-    }
-    if let Some(receipt_path) = ctx.receipt_app_bundle_path {
-        let canonical_receipt = canonicalize_with_existing_ancestor(Path::new(receipt_path)).ok();
-        let canonical_app = canonicalize_with_existing_ancestor(app_path).ok();
-        if canonical_receipt.is_some() && canonical_receipt == canonical_app {
-            if let Some(expected_sha) = ctx.receipt_binary_sha256 {
-                return super::archive::sha256_file(&app_path.join("Contents/Resources/bin/alan"))
-                    .ok()
-                    .is_some_and(|actual| actual.eq_ignore_ascii_case(expected_sha));
-            }
-            return true;
+fn parse_beta_run_number(ver: &super::semver::SemVer) -> Option<u64> {
+    use super::semver::PreReleaseId;
+    // Matches `beta.<YYYYMMDD>.<run_number>` produced by `release-beta.yml`.
+    match ver.pre.as_slice() {
+        [
+            PreReleaseId::AlphaNumeric(tag),
+            PreReleaseId::Numeric(yyyymmdd),
+            PreReleaseId::Numeric(run),
+        ] if tag == "beta" && (10_000_000..=99_999_999).contains(yyyymmdd) && *run > 0 => {
+            Some(*run)
         }
+        _ => None,
     }
-    false
+}
+
+fn classify_channel_neutral_beta_app(
+    installed: &InstalledAppInfo,
+    app_commit: Option<&str>,
+    manifest_commit: Option<&str>,
+    target_ver: &super::semver::SemVer,
+    selected_channel: Option<super::ReleaseChannel>,
+    app_is_channel_switch: bool,
+) -> ChannelNeutralBetaRelation {
+    if app_is_channel_switch {
+        return ChannelNeutralBetaRelation::Upgrade;
+    }
+    let bundle_build = installed
+        .bundle_version
+        .as_deref()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0);
+    let candidate_build = parse_beta_run_number(target_ver);
+    if let (Some(inst_n), Some(cand_n)) = (bundle_build, candidate_build) {
+        if inst_n > cand_n {
+            return ChannelNeutralBetaRelation::Downgrade;
+        }
+        if inst_n < cand_n {
+            return ChannelNeutralBetaRelation::Upgrade;
+        }
+        return match (app_commit, manifest_commit) {
+            (Some(ac), Some(mc)) if !super::receipt::commits_match(ac, mc) => {
+                ChannelNeutralBetaRelation::Upgrade
+            }
+            _ => ChannelNeutralBetaRelation::SameBuild,
+        };
+    }
+    if let (Some(ac), Some(mc)) = (app_commit, manifest_commit) {
+        return if super::receipt::commits_match(ac, mc) {
+            ChannelNeutralBetaRelation::SameBuild
+        } else {
+            ChannelNeutralBetaRelation::Upgrade
+        };
+    }
+    if selected_channel == Some(super::ReleaseChannel::Beta) {
+        ChannelNeutralBetaRelation::Upgrade
+    } else {
+        ChannelNeutralBetaRelation::Downgrade
+    }
 }
 
 #[expect(
@@ -146,55 +187,135 @@ pub(super) fn resolve_app_update_plan(
     }
     let app_path = app_dir.join("Alan.app");
     let installed = read_installed_app_info(&app_path, force)?;
-    let receipt_matches_app = installed.as_ref().is_some_and(|info| {
-        app_bundle_matches_receipt(&app_path, &info.version, enclosing_app, version_ctx)
-    });
-    let current_version = match (&installed, receipt_matches_app, version_ctx.receipt_version) {
-        (Some(_), true, Some(rv)) => Some(rv.to_string()),
-        (Some(info), _, _) => Some(info.version.clone()),
-        (None, _, _) => None,
-    };
-    let app_matches_running_build =
-        installed.is_some() && (enclosing_app == Some(app_path.as_path()) || receipt_matches_app);
     let has_bundled_cli = app_path.join("Contents/Resources/bin/alan").is_file();
-    let needs_install = if installed.is_none() || !has_bundled_cli || force {
-        true
-    } else if version_ctx.same_commit_build && app_matches_running_build {
-        false
-    } else {
-        match current_version
-            .as_deref()
-            .and_then(|v| super::parse_semver(v).ok())
-        {
-            Some(installed_ver)
-                if version_ctx.manifest_channel == Some(super::ReleaseChannel::Beta)
-                    && !target_ver.pre.is_empty()
-                    && installed_ver.pre.is_empty()
-                    && (target_ver.major, target_ver.minor, target_ver.patch)
-                        == (
-                            installed_ver.major,
-                            installed_ver.minor,
-                            installed_ver.patch,
-                        )
-                    && (version_ctx.cli_is_newer || is_channel_switch) =>
+
+    let (current_version, needs_install, matches_candidate) = if let Some(info) =
+        installed.as_ref().filter(|_| has_bundled_cli)
+    {
+        let store_receipt = version_ctx.system_store.and_then(|store| {
+            super::receipt::read_matching_app_receipt_in(
+                store,
+                &app_path,
+                &info.version,
+                info.build_commit.as_deref(),
+            )
+        });
+        let is_enclosing = enclosing_app.is_some_and(|e| {
+            e == app_path.as_path()
+                || canonicalize_with_existing_ancestor(e).ok().as_deref()
+                    == Some(app_path.as_path())
+        });
+        let (app_receipt_ver, app_receipt_ch, app_receipt_commit) =
+            if let Some((rec, ch)) = store_receipt.as_ref() {
+                (Some(rec.version.as_str()), Some(*ch), rec.commit.as_deref())
+            } else if is_enclosing
+                && let Some((rv, rch, rc)) = version_ctx.enclosing_receipt
+                && app_bundle_version_matches(&info.version, rv)
             {
-                true
+                (Some(rv), Some(rch), rc)
+            } else {
+                (None, None, None)
+            };
+
+        let current_version = app_receipt_ver.unwrap_or(&info.version).to_string();
+        let info_sv = super::parse_semver(&info.version).ok();
+        let app_channel = app_receipt_ch.or_else(|| {
+            info_sv
+                .as_ref()
+                .is_some_and(|sv| !sv.pre.is_empty())
+                .then_some(super::ReleaseChannel::Beta)
+        });
+        let app_commit = info
+            .build_commit
+            .as_deref()
+            .or(app_receipt_commit)
+            .or_else(|| {
+                is_enclosing
+                    .then_some(version_ctx.enclosing_commit)
+                    .flatten()
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let manifest_commit = version_ctx
+            .manifest_commit
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let same_base_semver = info_sv.as_ref().is_some_and(|sv| {
+            (sv.major, sv.minor, sv.patch) == (target_ver.major, target_ver.minor, target_ver.patch)
+        });
+        let app_same_commit = !explicit_version
+            && same_base_semver
+            && info_sv.as_ref().is_some_and(|sv| sv.pre.is_empty())
+            && app_commit.is_some()
+            && manifest_commit.is_some()
+            && app_commit
+                .zip(manifest_commit)
+                .is_some_and(|(ac, mc)| super::receipt::commits_match(ac, mc));
+        let app_is_channel_switch = match (app_channel, version_ctx.manifest_channel) {
+            (Some(inst_ch), Some(cand_ch)) => {
+                version_ctx.selected_channel == Some(cand_ch)
+                    && inst_ch != cand_ch
+                    && !(explicit_version && version_ctx.explicit_channel_arg.is_none())
             }
-            Some(installed_ver) if target_ver < installed_ver => {
-                if is_channel_switch || (explicit_version && force) {
-                    true
-                } else if explicit_app || explicit_version || enclosing_app.is_some() {
-                    let cur_str = current_version.as_deref().unwrap_or("unknown");
-                    bail!(
-                        "refusing to downgrade `Alan.app` from `{cur_str}` to `{manifest_version}` (pass both `--version {manifest_version}` and `--force` to allow downgrade)"
-                    );
-                } else {
-                    false
+            _ => is_channel_switch,
+        };
+
+        let (needs, matched) = if app_same_commit {
+            (force, true)
+        } else {
+            match super::parse_semver(&current_version).ok() {
+                Some(installed_ver)
+                    if !explicit_version
+                        && version_ctx.manifest_channel == Some(super::ReleaseChannel::Beta)
+                        && !target_ver.pre.is_empty()
+                        && installed_ver.pre.is_empty()
+                        && (target_ver.major, target_ver.minor, target_ver.patch)
+                            == (
+                                installed_ver.major,
+                                installed_ver.minor,
+                                installed_ver.patch,
+                            ) =>
+                {
+                    match classify_channel_neutral_beta_app(
+                        info,
+                        app_commit,
+                        manifest_commit,
+                        &target_ver,
+                        version_ctx.selected_channel,
+                        app_is_channel_switch,
+                    ) {
+                        ChannelNeutralBetaRelation::Upgrade => (true, false),
+                        ChannelNeutralBetaRelation::SameBuild => (force, true),
+                        ChannelNeutralBetaRelation::Downgrade => {
+                            if explicit_app || is_enclosing {
+                                bail!(
+                                    "refusing to downgrade `Alan.app` from `{current_version}` to `{manifest_version}` (pass both `--version {manifest_version}` and `--force` to allow downgrade)"
+                                );
+                            }
+                            (false, false)
+                        }
+                    }
                 }
+                Some(installed_ver) if target_ver < installed_ver => {
+                    if app_is_channel_switch || (explicit_version && force) {
+                        (true, false)
+                    } else if explicit_app || explicit_version || is_enclosing {
+                        bail!(
+                            "refusing to downgrade `Alan.app` from `{current_version}` to `{manifest_version}` (pass both `--version {manifest_version}` and `--force` to allow downgrade)"
+                        );
+                    } else {
+                        (false, false)
+                    }
+                }
+                Some(installed_ver) if target_ver == installed_ver => {
+                    (force || app_is_channel_switch, true)
+                }
+                Some(_) | None => (true, false),
             }
-            Some(installed_ver) if target_ver == installed_ver => is_channel_switch,
-            Some(_) | None => true,
-        }
+        };
+        (Some(current_version), needs, matched)
+    } else {
+        (installed.map(|info| info.version), true, false)
     };
     let asset = if artifact.asset.trim().is_empty() {
         format!("Alan-{manifest_version}-{target_triple}.zip")
@@ -211,6 +332,7 @@ pub(super) fn resolve_app_update_plan(
         app_path,
         current_version,
         needs_install,
+        matches_candidate,
         verify_codesign: artifact.signed || artifact.notarized,
     }))
 }
@@ -441,9 +563,19 @@ pub fn read_installed_app_info(app_path: &Path, force: bool) -> Result<Option<In
         .cloned()
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| "unknown".to_string());
+    let bundle_version = props
+        .get("CFBundleVersion")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let build_commit = props
+        .get("AlanBuildCommit")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
     Ok(Some(InstalledAppInfo {
         path: app_path.to_path_buf(),
         version,
+        bundle_version,
+        build_commit,
     }))
 }
 

@@ -2,15 +2,18 @@
 //! and commit-aware update decision logic for channel-neutral builds.
 
 use super::ReleaseChannel;
+use super::app_bundle::app_bundle_version_matches;
 use super::archive::{is_valid_sha256_hex, sha256_file};
+use super::ownership::canonicalize_with_existing_ancestor;
 use super::semver::parse_semver;
 use alan_os_host::SystemStorePaths;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 const RECEIPT_FILE_NAME: &str = "install-receipt.json";
+const APP_RECEIPT_FILE_NAME: &str = "app-install-receipt.json";
 const MAX_RECEIPT_BYTES: u64 = 64 * 1024;
 
 const fn default_receipt_schema_version() -> u64 {
@@ -57,6 +60,11 @@ pub(crate) fn install_receipt_path(store: &SystemStorePaths) -> Result<PathBuf> 
     Ok(store.service("updater")?.join(RECEIPT_FILE_NAME))
 }
 
+/// Resolve `<system_store>/services/updater/app-install-receipt.json`.
+pub(crate) fn app_install_receipt_path(store: &SystemStorePaths) -> Result<PathBuf> {
+    Ok(store.service("updater")?.join(APP_RECEIPT_FILE_NAME))
+}
+
 /// Return `true` when `a` and `b` are valid hex Git SHAs (7..=40 chars) that match exactly or by prefix.
 pub(crate) fn commits_match(a: &str, b: &str) -> bool {
     let a = a.trim();
@@ -86,18 +94,17 @@ fn cached_current_exe_sha256() -> Option<String> {
         .clone()
 }
 
-/// Atomically persist `install-receipt.json` under System Store and invalidate any stale passive cache.
-pub(crate) fn write_install_receipt(
-    store: &SystemStorePaths,
+fn write_receipt_file(
+    receipt_path: &Path,
     receipt: &InstallReceipt,
+    clear_passive_cache: bool,
 ) -> Result<()> {
-    let receipt_path = install_receipt_path(store)?;
     let parent = receipt_path
         .parent()
         .context("install receipt path has no parent directory")?;
     std::fs::create_dir_all(parent)
         .with_context(|| format!("create updater state directory `{}`", parent.display()))?;
-    if let Ok(meta) = std::fs::symlink_metadata(&receipt_path) {
+    if let Ok(meta) = std::fs::symlink_metadata(receipt_path) {
         ensure!(
             meta.is_file() && !meta.file_type().is_symlink(),
             "refusing to overwrite non-regular install receipt `{}`",
@@ -112,7 +119,7 @@ pub(crate) fn write_install_receipt(
     if let Ok(file) = std::fs::File::open(&tmp_path) {
         let _ = file.sync_all();
     }
-    if let Err(err) = std::fs::rename(&tmp_path, &receipt_path) {
+    if let Err(err) = std::fs::rename(&tmp_path, receipt_path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err).with_context(|| {
             format!(
@@ -122,14 +129,120 @@ pub(crate) fn write_install_receipt(
         });
     }
 
-    let cache_path = parent.join("last-check.json");
-    if let Ok(meta) = std::fs::symlink_metadata(&cache_path)
-        && meta.is_file()
-        && !meta.file_type().is_symlink()
-    {
-        let _ = std::fs::remove_file(&cache_path);
+    if clear_passive_cache {
+        let cache_path = parent.join("last-check.json");
+        if let Ok(meta) = std::fs::symlink_metadata(&cache_path)
+            && meta.is_file()
+            && !meta.file_type().is_symlink()
+        {
+            let _ = std::fs::remove_file(&cache_path);
+        }
     }
     Ok(())
+}
+
+/// Atomically persist `install-receipt.json` under System Store and invalidate any stale passive cache.
+pub(crate) fn write_install_receipt(
+    store: &SystemStorePaths,
+    receipt: &InstallReceipt,
+) -> Result<()> {
+    let receipt_path = install_receipt_path(store)?;
+    write_receipt_file(&receipt_path, receipt, true)
+}
+
+/// Atomically persist `app-install-receipt.json` independently of standalone CLI updates.
+pub(crate) fn write_app_install_receipt(
+    store: &SystemStorePaths,
+    receipt: &InstallReceipt,
+) -> Result<()> {
+    let receipt_path = app_install_receipt_path(store)?;
+    write_receipt_file(&receipt_path, receipt, false)
+}
+
+fn read_receipt_file(path: &Path) -> Option<(InstallReceipt, ReleaseChannel)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_RECEIPT_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let parsed = serde_json::from_slice::<InstallReceipt>(&bytes).ok()?;
+    if parsed.schema_version != 1 {
+        return None;
+    }
+    let channel = ReleaseChannel::parse(&parsed.channel).ok()?;
+    let _ = parse_semver(&parsed.version).ok()?;
+    Some((parsed, channel))
+}
+
+/// Read persisted provenance for an installed `Alan.app` bundle independently of standalone CLI
+/// receipts, checking `app-install-receipt.json` first and falling back to `install-receipt.json`.
+pub(crate) fn read_matching_app_receipt_in(
+    store: &SystemStorePaths,
+    app_path: &Path,
+    installed_version: &str,
+    installed_commit: Option<&str>,
+) -> Option<(InstallReceipt, ReleaseChannel)> {
+    let canonical_app = canonicalize_with_existing_ancestor(app_path).ok()?;
+    let bundled_cli = app_path.join("Contents/Resources/bin/alan");
+    let mut cached_bundled_sha: Option<Option<String>> = None;
+
+    for path in [
+        app_install_receipt_path(store).ok(),
+        install_receipt_path(store).ok(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let Some((parsed, channel)) = read_receipt_file(&path) else {
+            continue;
+        };
+        if !app_bundle_version_matches(installed_version, &parsed.version) {
+            continue;
+        }
+        let Some(receipt_app_path) = parsed.app_bundle_path.as_deref() else {
+            continue;
+        };
+        let Ok(canonical_receipt) =
+            canonicalize_with_existing_ancestor(Path::new(receipt_app_path))
+        else {
+            continue;
+        };
+        if canonical_receipt != canonical_app {
+            continue;
+        }
+
+        let norm_installed_commit = installed_commit.map(str::trim).filter(|s| !s.is_empty());
+        let norm_receipt_commit = parsed
+            .commit
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut bound = false;
+        if let (Some(inst_c), Some(rec_c)) = (norm_installed_commit, norm_receipt_commit) {
+            if !commits_match(rec_c, inst_c) {
+                continue;
+            }
+            bound = true;
+        }
+        if let Some(expected_sha) = parsed
+            .binary_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| is_valid_sha256_hex(s))
+        {
+            let actual = cached_bundled_sha
+                .get_or_insert_with(|| sha256_file(&bundled_cli).ok())
+                .as_deref();
+            if !actual.is_some_and(|a| a.eq_ignore_ascii_case(expected_sha)) {
+                continue;
+            }
+            bound = true;
+        }
+        if bound {
+            return Some((parsed, channel));
+        }
+    }
+    None
 }
 
 /// Read `install-receipt.json` when it cryptographically or commit-wise matches the running binary.
@@ -323,6 +436,34 @@ pub(crate) fn persist_receipt_best_effort(
         installed_at_rfc3339: Some(chrono::Utc::now().to_rfc3339()),
     };
     let _ = write_install_receipt(store, &rec);
+}
+
+/// Best-effort persistence of `app-install-receipt.json` whenever `Alan.app` is installed or
+/// confirmed on a same-commit promotion, leaving it untouched during `--no-app` CLI updates.
+pub(crate) fn persist_app_receipt_best_effort(
+    store: &SystemStorePaths,
+    manifest: &super::ReleaseManifest,
+    channel: ReleaseChannel,
+    app_archive_sha256: &str,
+    bundled_cli_sha256: Option<&str>,
+    app_bundle_path: &Path,
+) {
+    let rec = InstallReceipt {
+        schema_version: 1,
+        version: manifest.version.clone(),
+        channel: channel.as_str().to_string(),
+        tag: Some(manifest.tag.clone()),
+        commit: manifest
+            .commit
+            .clone()
+            .or_else(|| manifest.target_sha.clone()),
+        archive_sha256: Some(app_archive_sha256.to_string()),
+        binary_sha256: bundled_cli_sha256.map(ToString::to_string),
+        app_bundle_path: Some(app_bundle_path.display().to_string()),
+        cli_path: None,
+        installed_at_rfc3339: Some(chrono::Utc::now().to_rfc3339()),
+    };
+    let _ = write_app_install_receipt(store, &rec);
 }
 
 #[cfg(test)]

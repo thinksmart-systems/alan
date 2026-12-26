@@ -481,4 +481,249 @@ async fn channel_neutral_beta_app_bundle_installs_and_records_receipt() {
             .display()
             .to_string()
     );
+    let app_receipt_path = updater_dir_for_home(&home).join("app-install-receipt.json");
+    let app_receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&app_receipt_path).unwrap()).unwrap();
+    assert_eq!(app_receipt["version"], beta_ver);
+    assert_eq!(app_receipt["channel"], "beta");
+    assert_eq!(app_receipt["commit"], "abcdef1");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standalone_force_preserves_newer_app_and_no_app_then_app_updates_beta_bundle() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let install_dir = temp.path().join("bin");
+    let app_dir = temp.path().join("Apps");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&install_dir).unwrap();
+    std::fs::create_dir_all(&app_dir).unwrap();
+
+    let target = current_target();
+    let current_ver = env!("ALAN_VERSION");
+    let cli_tar = build_tar_gz(b"#!/bin/sh\necho refreshed-standalone-cli\n");
+    let cli_asset = format!("alan-{current_ver}-{target}.tar.gz");
+    let newer_app_dir = app_dir.join("Alan.app");
+    std::fs::create_dir_all(newer_app_dir.join("Contents/MacOS")).unwrap();
+    std::fs::create_dir_all(newer_app_dir.join("Contents/Resources/bin")).unwrap();
+    std::fs::write(
+        newer_app_dir.join("Contents/MacOS/Alan"),
+        b"#!/bin/sh\necho newer-app\n",
+    )
+    .unwrap();
+    std::fs::write(
+        newer_app_dir.join("Contents/Resources/bin/alan"),
+        b"#!/bin/sh\necho newer-bundled-cli\n",
+    )
+    .unwrap();
+    std::fs::write(
+        newer_app_dir.join("Contents/Info.plist"),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n  <key>CFBundleIdentifier</key>\n  <string>systems.thinksmart.alan</string>\n  <key>CFBundleShortVersionString</key>\n  <string>99.9.0</string>\n</dict></plist>\n",
+    )
+    .unwrap();
+
+    let beta_ver = format!("{current_ver}-beta.20261226.401");
+    let beta_app_zip = build_app_zip(current_ver);
+    let beta_app_asset = format!("Alan-{beta_ver}-{target}.zip");
+    let beta_cli_asset = format!("alan-{beta_ver}-{target}.tar.gz");
+
+    let payload_server = MockHttpServer::start(HashMap::from([
+        (
+            format!("/{cli_asset}"),
+            MockResponse {
+                status: 200,
+                content_type: "application/gzip",
+                body: cli_tar.clone(),
+            },
+        ),
+        (
+            format!("/{beta_app_asset}"),
+            MockResponse {
+                status: 200,
+                content_type: "application/zip",
+                body: beta_app_zip.clone(),
+            },
+        ),
+    ]))
+    .await;
+
+    let stable_manifest = serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "product": "alan",
+        "channel": "stable",
+        "version": current_ver,
+        "tag": format!("v{current_ver}"),
+        "commit": "1111111",
+        "targets": {
+            target: {
+                "asset": cli_asset,
+                "url": payload_server.url(&format!("/{cli_asset}")),
+                "sha256": sha256_hex(&cli_tar),
+                "size": cli_tar.len(),
+                "signed": false,
+                "notarized": false,
+            }
+        },
+        "apps": {
+            target: {
+                "asset": format!("Alan-{current_ver}-{target}.zip"),
+                "url": payload_server.url("/unused-older-app.zip"),
+                "sha256": "e".repeat(64),
+                "size": 100,
+                "signed": false,
+                "notarized": false,
+            }
+        }
+    }))
+    .unwrap();
+    let beta_manifest = serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "product": "alan",
+        "channel": "beta",
+        "version": beta_ver,
+        "tag": "beta",
+        "commit": "2222222",
+        "targets": {
+            target: {
+                "asset": beta_cli_asset,
+                "url": payload_server.url(&format!("/{cli_asset}")),
+                "sha256": sha256_hex(&cli_tar),
+                "size": cli_tar.len(),
+                "signed": false,
+                "notarized": false,
+            }
+        },
+        "apps": {
+            target: {
+                "asset": beta_app_asset,
+                "url": payload_server.url(&format!("/{beta_app_asset}")),
+                "sha256": sha256_hex(&beta_app_zip),
+                "size": beta_app_zip.len(),
+                "signed": false,
+                "notarized": false,
+            }
+        }
+    }))
+    .unwrap();
+
+    let manifest_server = MockHttpServer::start(HashMap::from([
+        (
+            "/stable.json".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "application/json",
+                body: stable_manifest,
+            },
+        ),
+        (
+            "/beta.json".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "application/json",
+                body: beta_manifest,
+            },
+        ),
+    ]))
+    .await;
+
+    // 1. Standalone `--force` (without `--version`) leaves newer Alan.app (99.9.0) untouched.
+    let install_dir_str = install_dir.to_str().unwrap().to_string();
+    let app_dir_str = app_dir.to_str().unwrap().to_string();
+    let stable_url = manifest_server.url("/stable.json");
+    let home_1 = home.clone();
+    let out_force = tokio::task::spawn_blocking(move || {
+        run_alan_update(
+            &home_1,
+            &[
+                "--force",
+                "--json",
+                "--install-dir",
+                &install_dir_str,
+                "--app-dir",
+                &app_dir_str,
+                "--manifest-url",
+                &stable_url,
+            ],
+        )
+    })
+    .await
+    .unwrap();
+    assert!(
+        out_force.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_force.stderr)
+    );
+    let force_report: serde_json::Value = serde_json::from_slice(&out_force.stdout).unwrap();
+    assert_eq!(force_report["app_updated"], false);
+    assert!(
+        std::fs::read_to_string(newer_app_dir.join("Contents/Info.plist"))
+            .unwrap()
+            .contains("99.9.0")
+    );
+
+    // 2. Replace Alan.app with an older channel-neutral beta bundle (Info.plist=current_ver,
+    // CFBundleVersion=400, AlanBuildCommit=1111111) while standalone CLI receipt already matches
+    // beta .401 (simulating a prior `--no-app` CLI update). Running `--app --channel beta` must
+    // still upgrade Alan.app independently of standalone CLI freshness.
+    std::fs::write(
+        newer_app_dir.join("Contents/Info.plist"),
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n  <key>CFBundleIdentifier</key>\n  <string>systems.thinksmart.alan</string>\n  <key>CFBundleShortVersionString</key>\n  <string>{current_ver}</string>\n  <key>CFBundleVersion</key>\n  <string>400</string>\n  <key>AlanBuildCommit</key>\n  <string>1111111</string>\n</dict></plist>\n"
+        ),
+    )
+    .unwrap();
+    let updater_dir = updater_dir_for_home(&home);
+    std::fs::create_dir_all(&updater_dir).unwrap();
+    let exe_sha = sha256_hex(&std::fs::read(env!("CARGO_BIN_EXE_alan")).unwrap());
+    std::fs::write(
+        updater_dir.join("install-receipt.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "version": beta_ver,
+            "channel": "beta",
+            "tag": "beta",
+            "binary_sha256": exe_sha,
+            "cli_path": install_dir.join("alan").display().to_string(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let install_dir_str = install_dir.to_str().unwrap().to_string();
+    let app_dir_str = app_dir.to_str().unwrap().to_string();
+    let beta_url = manifest_server.url("/beta.json");
+    let home_2 = home.clone();
+    let out_app = tokio::task::spawn_blocking(move || {
+        run_alan_update(
+            &home_2,
+            &[
+                "--app",
+                "--channel",
+                "beta",
+                "--json",
+                "--install-dir",
+                &install_dir_str,
+                "--app-dir",
+                &app_dir_str,
+                "--manifest-url",
+                &beta_url,
+            ],
+        )
+    })
+    .await
+    .unwrap();
+    assert!(
+        out_app.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_app.stderr)
+    );
+    let app_report: serde_json::Value = serde_json::from_slice(&out_app.stdout).unwrap();
+    assert_eq!(app_report["updated"], true);
+    assert_eq!(app_report["app_updated"], true);
+    let app_receipt: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(updater_dir.join("app-install-receipt.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(app_receipt["version"], beta_ver);
+    assert_eq!(app_receipt["commit"], "2222222");
 }
