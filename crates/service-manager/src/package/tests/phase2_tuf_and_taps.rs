@@ -734,3 +734,114 @@ fn attestation_digest_mismatch_fails_closed() {
     assert!(prov.attestation.is_some());
     assert!(prov.signer_key_id.is_some());
 }
+
+#[test]
+fn concurrent_package_services_preserve_tap_add_tofu_sync_and_remove_across_processes() {
+    let fixture = Arc::new(MockRemoteFixture::default());
+    let tap_a = SignedTapHarness::new("https://tap-a.example/registry", 81);
+    let tap_b = SignedTapHarness::new("https://tap-b.example/registry", 82);
+
+    let snap_a1 = simple_v2_manual_snapshot("alpha", "1.0.0", "v1");
+    let target_a1 = make_target(&tap_a.base_url, "alpha", "1.0.0", &snap_a1, None);
+    fixture.put_snapshot(&target_a1.artifact_url, snap_a1);
+    tap_a.publish(
+        &fixture,
+        1,
+        Utc::now() + Duration::hours(12),
+        BTreeMap::from([("alpha".to_string(), target_a1)]),
+    );
+
+    let snap_b1 = simple_v2_manual_snapshot("beta", "1.0.0", "v1");
+    let target_b1 = make_target(&tap_b.base_url, "beta", "1.0.0", &snap_b1, None);
+    fixture.put_snapshot(&target_b1.artifact_url, snap_b1);
+    tap_b.publish(
+        &fixture,
+        1,
+        Utc::now() + Duration::hours(12),
+        BTreeMap::from([("beta".to_string(), target_b1)]),
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let store_root = temp.path().join("system/services/packages");
+    let svc_a = PackageService::open(store_root.clone())
+        .unwrap()
+        .with_remote_fetcher(fixture.clone());
+    let svc_b = PackageService::open(store_root.clone())
+        .unwrap()
+        .with_remote_fetcher(fixture.clone());
+
+    // 1. svc_a registers tap-a; svc_b (holding a stale cache) registers tap-b awaiting TOFU.
+    let add_a = svc_a
+        .execute(PackageCommand::TapAdd {
+            request_id: "add-a".to_string(),
+            alias: "tap-a".to_string(),
+            url: tap_a.base_url.clone(),
+            confirm_fingerprint: Some(tap_a.root_fp.clone()),
+        })
+        .unwrap();
+    assert!(add_a.success, "{}", add_a.message);
+
+    let add_b = svc_b
+        .execute(PackageCommand::TapAdd {
+            request_id: "add-b".to_string(),
+            alias: "tap-b".to_string(),
+            url: tap_b.base_url.clone(),
+            confirm_fingerprint: None,
+        })
+        .unwrap();
+    assert!(add_b.success, "{}", add_b.message);
+
+    // Neither instance lost the other's Tap.
+    assert!(svc_a.tap_meta("tap-a").is_ok());
+    assert!(svc_a.tap_meta("tap-b").is_ok());
+    assert!(svc_b.tap_meta("tap-a").is_ok());
+    assert!(svc_b.tap_meta("tap-b").is_ok());
+
+    // 2. svc_a approves TOFU for tap-b (originally added by svc_b) without clobbering tap-a.
+    let approve_b = svc_a
+        .execute(PackageCommand::ApproveTapTofu {
+            request_id: "approve-b".to_string(),
+            alias: "tap-b".to_string(),
+            expected_fingerprint: tap_b.root_fp,
+        })
+        .unwrap();
+    assert!(approve_b.success, "{}", approve_b.message);
+    assert!(svc_b.tap_meta("tap-b").unwrap().trusted);
+    assert!(svc_b.tap_meta("tap-a").unwrap().trusted);
+
+    // 3. tap-a advances to v2; svc_b syncs tap-a, preserving tap-b and updating svc_a's view.
+    let snap_a2 = simple_v2_manual_snapshot("alpha", "2.0.0", "v2");
+    let target_a2 = make_target(&tap_a.base_url, "alpha", "2.0.0", &snap_a2, None);
+    fixture.put_snapshot(&target_a2.artifact_url, snap_a2);
+    tap_a.publish(
+        &fixture,
+        2,
+        Utc::now() + Duration::hours(12),
+        BTreeMap::from([("alpha".to_string(), target_a2)]),
+    );
+    let sync_a = svc_b
+        .execute(PackageCommand::TapSync {
+            request_id: "sync-a".to_string(),
+            alias: Some("tap-a".to_string()),
+        })
+        .unwrap();
+    assert!(sync_a.success, "{}", sync_a.message);
+    assert_eq!(svc_a.tap_meta("tap-a").unwrap().targets_version, 2);
+    assert!(svc_a.tap_meta("tap-b").unwrap().trusted);
+
+    // 4. svc_a removes tap-b without clobbering svc_b's synced tap-a v2.
+    let rm_b = svc_a
+        .execute(PackageCommand::TapRemove {
+            request_id: "rm-b".to_string(),
+            alias: "tap-b".to_string(),
+        })
+        .unwrap();
+    assert!(rm_b.success, "{}", rm_b.message);
+    assert!(svc_b.tap_meta("tap-b").is_err());
+    assert_eq!(svc_b.tap_meta("tap-a").unwrap().targets_version, 2);
+
+    // 5. Fresh reopen confirms durable taps.json matches final merged state.
+    let reopened = PackageService::open(store_root).unwrap();
+    assert!(reopened.tap_meta("tap-b").is_err());
+    assert_eq!(reopened.tap_meta("tap-a").unwrap().targets_version, 2);
+}

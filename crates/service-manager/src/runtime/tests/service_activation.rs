@@ -588,3 +588,141 @@ async fn activate_fileserver_persist_for_root_preserves_existing_grants_and_moun
 
     manager.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn request_service_activates_and_upgrades_selected_service_from_multi_service_v2_package() {
+    let temp = tempfile::tempdir().unwrap();
+    let pkg_store = temp.path().join("packages");
+    let packages = PackageService::open(pkg_store.clone()).unwrap();
+    let snap = PackageSnapshot::from_entries(
+        "dual-services",
+        vec![
+            PackageSnapshotEntry {
+                path: "alan-package.toml".to_string(),
+                bytes: br#"
+schema_version = 2
+version = "1.0.0"
+description = "Composable v2 package with two aP services"
+
+[[services]]
+id = "alpha_srv"
+protocol = "ap"
+entrypoint = "bin/alpha.py"
+allow_network = false
+description = "Primary aP service"
+
+[services.transport]
+type = "stdio"
+
+[[services]]
+id = "beta_srv"
+protocol = "ap"
+entrypoint = "bin/beta.py"
+allow_network = false
+description = "Secondary aP service"
+
+[services.transport]
+type = "stdio"
+"#
+                .to_vec(),
+                executable: false,
+            },
+            PackageSnapshotEntry {
+                path: "bin/alpha.py".to_string(),
+                bytes: MOCK_GITHUB_STDIO_FILESERVER.as_bytes().to_vec(),
+                executable: true,
+            },
+            PackageSnapshotEntry {
+                path: "bin/beta.py".to_string(),
+                bytes: MOCK_GITHUB_STDIO_FILESERVER.as_bytes().to_vec(),
+                executable: true,
+            },
+        ],
+    )
+    .unwrap();
+    let installed = packages
+        .execute(PackageCommand::Install {
+            request_id: "inst-dual".to_string(),
+            package_id: "dual-services".to_string(),
+            snapshot: snap,
+        })
+        .unwrap();
+    assert!(installed.success, "{}", installed.message);
+
+    let mock = MockLlmProvider::new().with_responses(vec![text_response("ready")]);
+    let mut cfg = ServiceManagerConfig::ephemeral(
+        AgentProcessConfig::default(),
+        ProcessLaunchContext::root(),
+        LlmClient::new(mock),
+        ToolRegistry::new(),
+    );
+    cfg.package_store = Some(pkg_store);
+    cfg.process.agent_config.core_config.memory.enabled = false;
+    cfg.process.agent_config.core_config.streaming_mode = alan_agent_engine::StreamingMode::Off;
+
+    let manager = ServiceManager::boot(cfg).await.unwrap();
+    let deps = crate::runtime::service_activation::ServiceActivationDeps {
+        packages: Arc::clone(&manager.package),
+        fileserver_manager: Arc::clone(&manager.fileserver_manager),
+        srvfs: Arc::clone(&manager.srvfs),
+        system_namespace: manager.system_namespace.clone(),
+        local_entry: Arc::clone(&manager.local_entry),
+    };
+    let port = deps.for_root(
+        manager.system_namespace.clone(),
+        alan_agent_engine::TrustPosture::default(),
+    );
+
+    // 1. Fresh activation selects `alpha_srv` and forwards `expected_service_id` so multi-service
+    //    `FileserverManager::start` succeeds.
+    let ro = port
+        .activate_fileserver(
+            &alan_agent_engine::runtime::service_activation::ServiceActivationRequest {
+                package_id: "dual-services".to_string(),
+                access:
+                    alan_agent_engine::runtime::service_activation::ServiceMountAccess::ReadOnly,
+                allow_network: false,
+                reason: "Inspect alpha service read-only".to_string(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ro.service_id, "alpha_srv");
+    assert_eq!(ro.mount_path, "/mnt/alpha_srv");
+
+    let root_shell = alan_shell::Shell::new(alan_ap::InProcessTransport::new(
+        manager.local_entry().namespace_for_local_client(),
+    ));
+    assert!(root_shell.cat("/mnt/alpha_srv/status").await.is_ok());
+    assert_eq!(
+        root_shell.write("/mnt/alpha_srv/ctl", b"ping").await,
+        Err(ErrorCode::NoAccess)
+    );
+
+    // 2. Upgrading the running multi-service grant RO -> RW also forwards `expected_service_id`.
+    let rw = port
+        .activate_fileserver(
+            &alan_agent_engine::runtime::service_activation::ServiceActivationRequest {
+                package_id: "dual-services".to_string(),
+                access:
+                    alan_agent_engine::runtime::service_activation::ServiceMountAccess::ReadWrite,
+                allow_network: false,
+                reason: "Write to alpha service".to_string(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rw.service_id, "alpha_srv");
+    assert_eq!(
+        rw.access,
+        alan_agent_engine::runtime::service_activation::ServiceMountAccess::ReadWrite
+    );
+    let rw_shell = alan_shell::Shell::new(alan_ap::InProcessTransport::new(
+        manager.local_entry().namespace_for_local_client(),
+    ));
+    assert!(rw_shell.write("/mnt/alpha_srv/ctl", b"ping").await.is_ok());
+
+    manager.shutdown().await.unwrap();
+}

@@ -456,12 +456,11 @@ impl PackageService {
             self.state.lock().unwrap_or_else(|e| e.into_inner()).catalog = catalog;
         }
         if let Some(root) = self.store.disk_root() {
-            if let Ok(taps) = remote::load_taps_store(root) {
-                self.state.lock().unwrap_or_else(|e| e.into_inner()).taps = taps;
-            }
-            if let Ok(staged) = remote::load_staged_store(root) {
-                self.state.lock().unwrap_or_else(|e| e.into_inner()).staged = staged;
-            }
+            let taps = remote::load_taps_store(root)?;
+            let staged = remote::load_staged_store(root)?;
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.taps = taps;
+            state.staged = staged;
         }
         Ok(transaction)
     }

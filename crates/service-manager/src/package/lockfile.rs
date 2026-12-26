@@ -267,7 +267,7 @@ impl PackageService {
                     &RemoteFetchLimits::default(),
                 )?;
                 let revision = fingerprint(&snapshot)?;
-                let (_files, mut materialization) = materialize_in_memory(&snapshot)?;
+                let (_files, materialization) = materialize_in_memory(&snapshot)?;
                 ensure!(
                     materialization.tree_fingerprint == entry.tree_sha256,
                     "q.lock tree_sha256 tamper detected for `{}` (locked={}, fetched={})",
@@ -292,15 +292,7 @@ impl PackageService {
                         );
                     }
                 }
-                materialization.source_kind = "tap".to_string();
-                fetched_to_commit.push((
-                    entry.clone(),
-                    parsed,
-                    snapshot,
-                    revision,
-                    materialization,
-                    signer_key_id,
-                ));
+                fetched_to_commit.push((entry.clone(), parsed, snapshot, revision, signer_key_id));
             }
         }
 
@@ -308,7 +300,7 @@ impl PackageService {
         let _tx = self.refresh()?;
         let mut installed_records = Vec::with_capacity(fetched_to_commit.len());
         let now = Utc::now();
-        for (entry, parsed, snapshot, revision, mat_in_mem, signer_key_id) in fetched_to_commit {
+        for (entry, parsed, snapshot, revision, signer_key_id) in fetched_to_commit {
             let mat = self.store.materialize(&entry.id, &revision, &snapshot)?;
             ensure!(
                 mat.tree_fingerprint == entry.tree_sha256,
@@ -322,7 +314,7 @@ impl PackageService {
                 0,
                 now,
                 now,
-                mat_in_mem,
+                mat,
             );
             record.source_kind = "tap".to_string();
             record.tap = Some(parsed.tap);
@@ -331,9 +323,6 @@ impl PackageService {
             record.commit = entry.commit;
             record.signer_key_id = Some(signer_key_id);
             record.attestation = entry.attestation;
-            if record.manifest_version.is_none() {
-                record.manifest_version = entry.version;
-            }
             record.locked_at = entry.locked_at.or(Some(now));
             self.publish_record(record.clone())?;
             self.events.emit_detailed(

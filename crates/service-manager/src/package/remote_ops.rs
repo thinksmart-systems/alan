@@ -50,6 +50,7 @@ impl PackageService {
         root_json: Vec<u8>,
     ) -> Result<()> {
         let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let _tx = self.refresh()?;
         let record = StoredTapRecord::from_official_root(url.into(), root_json)?;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.taps.insert(OFFICIAL_TAP_ALIAS.to_string(), record);
@@ -61,12 +62,16 @@ impl PackageService {
 
     /// Lists metadata for all registered Taps (`alan-official` + third-party Taps).
     pub fn list_taps(&self) -> Result<Vec<TapMetaDoc>> {
+        let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let _tx = self.refresh()?;
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Ok(state.taps.values().map(StoredTapRecord::meta_doc).collect())
     }
 
     /// Returns `/mnt/package/taps/<alias>/meta.json`.
     pub fn tap_meta(&self, alias: &str) -> Result<TapMetaDoc> {
+        let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let _tx = self.refresh()?;
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .taps
@@ -77,6 +82,8 @@ impl PackageService {
 
     /// Returns `/mnt/package/taps/<alias>/index.json` (empty while pending TOFU).
     pub fn tap_index(&self, alias: &str) -> Result<TapIndexDoc> {
+        let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let _tx = self.refresh()?;
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .taps
@@ -87,6 +94,8 @@ impl PackageService {
 
     /// Returns `/mnt/package/taps/<alias>/status`.
     pub fn tap_status(&self, alias: &str) -> Result<TapStatusDoc> {
+        let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let _tx = self.refresh()?;
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .taps
@@ -98,6 +107,8 @@ impl PackageService {
     /// Searches verified targets across all trusted Taps (or one specific Tap).
     pub fn search_taps(&self, query: &str, tap_filter: Option<&str>) -> Result<Vec<TapSearchHit>> {
         let needle = query.trim().to_ascii_lowercase();
+        let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let _tx = self.refresh()?;
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut hits = Vec::new();
         for tap in state.taps.values() {
@@ -161,6 +172,8 @@ impl PackageService {
     }
 
     pub(super) fn tap_names_snapshot(&self) -> Vec<String> {
+        let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.refresh();
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.taps.keys().cloned().collect()
     }
@@ -239,6 +252,8 @@ impl PackageService {
         );
         validate_remote_url(&url, "tap")?;
         {
+            let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+            let _tx = self.refresh()?;
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = state.taps.get(&alias)
                 && existing.trusted
@@ -274,6 +289,7 @@ impl PackageService {
         };
 
         let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let _tx = self.refresh()?;
         let mut record = StoredTapRecord::from_root_meta(
             alias.clone(),
             url,
@@ -289,6 +305,11 @@ impl PackageService {
         let meta = record.meta_doc();
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = state.taps.get(&alias)
+                && existing.trusted
+            {
+                bail!("tap `{alias}` is already registered; remove it first to replace");
+            }
             state.taps.insert(alias.clone(), record);
             if let Some(root) = self.store.disk_root() {
                 persist_taps_store(root, &state.taps)?;
@@ -344,6 +365,7 @@ impl PackageService {
     ) -> Result<PackageCommandResult> {
         validate_tap_alias(&alias)?;
         let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let _tx = self.refresh()?;
         let meta = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let record = state
@@ -396,6 +418,8 @@ impl PackageService {
         alias: Option<String>,
     ) -> Result<PackageCommandResult> {
         let targets_to_sync: Vec<StoredTapRecord> = {
+            let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+            let _tx = self.refresh()?;
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref a) = alias {
                 validate_tap_alias(a)?;
@@ -429,24 +453,43 @@ impl PackageService {
                 now,
             )
             .with_context(|| format!("verify signed TUF metadata for tap `{}`", rec.alias))?;
-            verified_updates.push((rec.alias.clone(), verified));
+            verified_updates.push((rec.alias.clone(), rec.url.clone(), verified));
         }
 
         let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let _tx = self.refresh()?;
         let mut last_meta = None;
+        let mut applied_events = Vec::with_capacity(verified_updates.len());
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            for (tap_alias, verified) in &verified_updates {
-                if let Some(rec) = state.taps.get_mut(tap_alias) {
-                    apply_verified_bundle(rec, verified, now);
-                    last_meta = Some(rec.meta_doc());
+            for (tap_alias, synced_url, verified) in &verified_updates {
+                let Some(rec) = state.taps.get_mut(tap_alias) else {
+                    if alias.is_some() {
+                        bail!("tap `{tap_alias}` was removed before sync could commit");
+                    }
+                    continue;
+                };
+                if !rec.trusted || rec.url != *synced_url {
+                    if alias.is_some() {
+                        bail!("tap `{tap_alias}` changed concurrently before sync could commit");
+                    }
+                    continue;
                 }
+                let is_monotonic = verified.root.version >= rec.root_version
+                    && verified.timestamp.version >= rec.timestamp_version
+                    && verified.snapshot.version >= rec.snapshot_version
+                    && verified.targets.version >= rec.targets_version;
+                if is_monotonic {
+                    apply_verified_bundle(rec, verified, now);
+                }
+                last_meta = Some(rec.meta_doc());
+                applied_events.push((tap_alias.clone(), rec.targets_version));
             }
             if let Some(root) = self.store.disk_root() {
                 persist_taps_store(root, &state.taps)?;
             }
         }
-        for (tap_alias, verified) in &verified_updates {
+        for (tap_alias, targets_version) in &applied_events {
             self.events.emit_detailed(
                 PackageEventKind::TapSynced,
                 tap_alias,
@@ -454,7 +497,7 @@ impl PackageService {
                 None,
                 None,
                 Some(tap_alias.clone()),
-                Some(format!("synced targets v{}", verified.targets.version)),
+                Some(format!("synced targets v{targets_version}")),
             );
         }
 
@@ -462,9 +505,9 @@ impl PackageService {
             request_id,
             true,
             "tap_sync",
-            format!("synced {} tap(s)", verified_updates.len()),
+            format!("synced {} tap(s)", applied_events.len()),
         );
-        if verified_updates.len() == 1 {
+        if applied_events.len() == 1 {
             res.tap_meta = last_meta;
         }
         Ok(res)
@@ -481,6 +524,7 @@ impl PackageService {
             "official tap `{OFFICIAL_TAP_ALIAS}` cannot be removed"
         );
         let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let _tx = self.refresh()?;
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             ensure!(

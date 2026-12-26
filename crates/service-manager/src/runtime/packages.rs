@@ -612,14 +612,16 @@ pub fn prepare_fileserver_launch_grant(
     let allow_host_gh_token =
         package_id == "github-fileserver" && service_id == "github" && allow_network;
 
-    Ok(FileserverLaunchGrant::new(package_id)
+    let mut grant = FileserverLaunchGrant::new(package_id)
         .with_mount_access(access.into_kernel_access())
         .with_allow_network(allow_network)
         .with_allow_local_unix_sockets(allow_local_unix_sockets)
         .with_allow_host_gh_token(allow_host_gh_token)
         .with_trust_posture(trust_posture)
         .with_host_mounts(host_mounts)
-        .with_runtime_env(runtime_env))
+        .with_runtime_env(runtime_env);
+    grant.expected_service_id = Some(service_id.to_string());
+    Ok(grant)
 }
 
 #[allow(
@@ -742,7 +744,7 @@ async fn apply_single_root_binding(
                 for ap_service in record.facets.ap_services() {
                     let mut activation = binding.activation_options();
                     activation.allow_network = binding.allow_network && ap_service.allow_network;
-                    let mut grant = prepare_fileserver_launch_grant(
+                    let grant = prepare_fileserver_launch_grant(
                         &binding.package_id,
                         &ap_service.id,
                         &activation,
@@ -750,7 +752,6 @@ async fn apply_single_root_binding(
                         None,
                         None,
                     )?;
-                    grant.expected_service_id = Some(ap_service.id.clone());
                     let status = fileserver_manager.start(grant).await?;
                     started_services.push(status.service_id.clone());
                     fileserver_manager

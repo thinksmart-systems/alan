@@ -633,3 +633,137 @@ fn stage_time_pinning_rewrites_mcp_json_specs_while_preserving_unpinned_runner_r
             .contains(&PackageRiskFlag::UnpinnedRunner)
     }));
 }
+
+#[test]
+fn manifestless_remote_skill_install_stage_and_sync_locked_survive_resolve_acquire_and_reopen() {
+    let fixture = Arc::new(MockRemoteFixture::default());
+    let tap = SignedTapHarness::new("https://skills.example/tap", 71);
+
+    let make_bare_skill = |name: &str, body: &str| {
+        PackageSnapshot::from_entries(
+            name,
+            vec![PackageSnapshotEntry {
+                path: "SKILL.md".to_string(),
+                bytes: format!("---\nname: {name}\ndescription: Bare remote skill\n---\n{body}\n")
+                    .into_bytes(),
+                executable: false,
+            }],
+        )
+        .unwrap()
+    };
+
+    let direct_snap = make_bare_skill("bare-direct", "Direct bare manual");
+    let staged_snap = make_bare_skill("bare-staged", "Staged bare manual");
+    let direct_target = make_target(&tap.base_url, "bare-direct", "1.2.3", &direct_snap, None);
+    let staged_target = make_target(&tap.base_url, "bare-staged", "2.0.0", &staged_snap, None);
+    fixture.put_snapshot(&direct_target.artifact_url, direct_snap);
+    fixture.put_snapshot(&staged_target.artifact_url, staged_snap);
+    tap.publish(
+        &fixture,
+        1,
+        Utc::now() + Duration::hours(12),
+        BTreeMap::from([
+            ("bare-direct".to_string(), direct_target),
+            ("bare-staged".to_string(), staged_target),
+        ]),
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let store_root = temp.path().join("system/services/packages");
+    let service = PackageService::open(store_root.clone())
+        .unwrap()
+        .with_remote_fetcher(fixture.clone());
+    let add = service
+        .execute(PackageCommand::TapAdd {
+            request_id: "add-bare-tap".to_string(),
+            alias: "skills".to_string(),
+            url: tap.base_url.clone(),
+            confirm_fingerprint: Some(tap.root_fp.clone()),
+        })
+        .unwrap();
+    assert!(add.success, "{}", add.message);
+
+    // 1. Direct `InstallRemote` of a manifestless bare SKILL.md preserves `manifest_version = None`
+    //    matching disk `manifest.json` so `resolve`, `acquire`, `Verify`, and reopen all succeed.
+    let installed = service
+        .execute(PackageCommand::InstallRemote {
+            request_id: "inst-bare-direct".to_string(),
+            package_ref: "skills/bare-direct".to_string(),
+            expected_tree_sha256: None,
+        })
+        .unwrap();
+    assert!(installed.success, "{}", installed.message);
+    assert_eq!(installed.package.as_ref().unwrap().manifest_version, None);
+    assert!(service.resolve("skills-bare-direct").is_ok());
+    let lease = service.acquire("skills-bare-direct").unwrap();
+    drop(lease);
+
+    // 2. `StageRemote` -> `ApproveStaged` of a manifestless bare SKILL.md also stays consistent
+    //    with disk `manifest.json` (while showing the signed Tap version in `StagedPackageReview`).
+    let staged = service
+        .execute(PackageCommand::StageRemote {
+            request_id: "stage-bare-staged".to_string(),
+            package_ref: "skills/bare-staged".to_string(),
+            requested_by: StagedRequester::Agent,
+        })
+        .unwrap();
+    assert!(staged.success, "{}", staged.message);
+    let review = staged.staged_review.unwrap();
+    assert_eq!(review.version.as_deref(), Some("2.0.0"));
+    let approved = service
+        .execute(PackageCommand::ApproveStaged {
+            request_id: "approve-bare-staged".to_string(),
+            staged_id: review.staged_id,
+            expected_tree_sha256: Some(review.tree_sha256),
+        })
+        .unwrap();
+    assert!(approved.success, "{}", approved.message);
+    assert_eq!(approved.package.as_ref().unwrap().manifest_version, None);
+    assert!(service.resolve("skills-bare-staged").is_ok());
+    let lease2 = service.acquire("skills-bare-staged").unwrap();
+    drop(lease2);
+
+    let verified = service
+        .execute(PackageCommand::Verify {
+            request_id: "verify-bare".to_string(),
+        })
+        .unwrap();
+    assert!(verified.success, "{}", verified.message);
+    let lock_doc = service.lock_doc().unwrap();
+    drop(service);
+
+    // 3. Reopening the Package Store validates catalog against materialized `manifest.json`.
+    let reopened = PackageService::open(store_root).unwrap();
+    assert!(reopened.resolve("skills-bare-direct").is_ok());
+    assert!(reopened.resolve("skills-bare-staged").is_ok());
+    drop(reopened);
+
+    // 4. `SyncLocked` into a fresh store also keeps manifestless versions consistent on disk.
+    let mirror_root = temp.path().join("mirror/services/packages");
+    let mirror = PackageService::open(mirror_root.clone())
+        .unwrap()
+        .with_remote_fetcher(fixture);
+    let add_mirror = mirror
+        .execute(PackageCommand::TapAdd {
+            request_id: "add-mirror-tap".to_string(),
+            alias: "skills".to_string(),
+            url: tap.base_url,
+            confirm_fingerprint: Some(tap.root_fp),
+        })
+        .unwrap();
+    assert!(add_mirror.success, "{}", add_mirror.message);
+    let synced = mirror
+        .execute(PackageCommand::SyncLocked {
+            request_id: "sync-bare".to_string(),
+            lock_doc: Some(lock_doc),
+        })
+        .unwrap();
+    assert!(synced.success, "{}", synced.message);
+    assert!(mirror.resolve("skills-bare-direct").is_ok());
+    assert!(mirror.resolve("skills-bare-staged").is_ok());
+    drop(mirror);
+
+    let mirror_reopened = PackageService::open(mirror_root).unwrap();
+    assert!(mirror_reopened.resolve("skills-bare-direct").is_ok());
+    assert!(mirror_reopened.resolve("skills-bare-staged").is_ok());
+}

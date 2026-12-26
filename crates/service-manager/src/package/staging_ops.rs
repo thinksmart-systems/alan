@@ -37,12 +37,16 @@ struct VerifiedRemoteCandidate {
 impl PackageService {
     /// Lists all pending human-review staged installs and held upgrades.
     pub fn list_staged_reviews(&self) -> Result<Vec<StagedPackageReview>> {
+        let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let _tx = self.refresh()?;
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Ok(state.staged.values().map(|e| e.review.clone()).collect())
     }
 
     /// Returns one pending [`StagedPackageReview`] by `staged_id`.
     pub fn staged_review(&self, staged_id: &str) -> Result<StagedPackageReview> {
+        let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let _tx = self.refresh()?;
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .staged
@@ -53,6 +57,8 @@ impl PackageService {
 
     /// Returns the currently held upgrade review for `package_id`, if any.
     pub fn pending_upgrade_for(&self, package_id: &str) -> Option<StagedPackageReview> {
+        let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.refresh();
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .staged
@@ -65,6 +71,8 @@ impl PackageService {
     }
 
     pub(super) fn staged_ids_snapshot(&self) -> Vec<String> {
+        let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.refresh();
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.staged.keys().cloned().collect()
     }
@@ -72,11 +80,15 @@ impl PackageService {
     fn fetch_and_verify_remote_candidate_unlocked(
         &self,
         package_ref: &str,
-        is_upgrade: bool,
+        expected_upgrade: Option<bool>,
     ) -> Result<VerifiedRemoteCandidate> {
         let parsed = parse_package_ref(package_ref)?;
         let (target, signer_key_id) = {
+            let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+            let _tx = self.refresh()?;
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let is_upgrade = expected_upgrade
+                .unwrap_or_else(|| state.catalog.packages.contains_key(&parsed.installed_id));
             let tap = state.taps.get(&parsed.tap).with_context(|| {
                 format!(
                     "tap `{}` is not registered (unqualified package names resolve only in `{OFFICIAL_TAP_ALIAS}`)",
@@ -144,9 +156,6 @@ impl PackageService {
             materialization.tree_fingerprint
         );
         materialization.source_kind = "tap".to_string();
-        if materialization.manifest_version.is_none() {
-            materialization.manifest_version = Some(target.version.clone());
-        }
         let manual_texts = extract_manual_texts_from_content(&materialization.facets, &files);
         let pinning_notes = analyze_runner_pinning(&materialization.facets, &files);
 
@@ -170,13 +179,7 @@ impl PackageService {
         package_ref: String,
         requested_by: StagedRequester,
     ) -> Result<PackageCommandResult> {
-        let parsed = parse_package_ref(&package_ref)?;
-        let is_upgrade = self
-            .cached_catalog()
-            .packages
-            .contains_key(&parsed.installed_id);
-        let candidate =
-            self.fetch_and_verify_remote_candidate_unlocked(&package_ref, is_upgrade)?;
+        let candidate = self.fetch_and_verify_remote_candidate_unlocked(&package_ref, None)?;
 
         let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
         let _tx = self.refresh()?;
@@ -187,7 +190,13 @@ impl PackageService {
             .cloned();
 
         let now = Utc::now();
-        let preview_record = record_from_verified_candidate(&candidate, 0, now, now);
+        let preview_record = record_from_remote_materialization(
+            &candidate,
+            candidate.materialization.clone(),
+            0,
+            now,
+            now,
+        );
         let manifest_doc = preview_record.manifest_doc();
         let capability_bill = manifest_doc.capability_bill.clone();
 
@@ -208,7 +217,10 @@ impl PackageService {
             package_id: candidate.parsed.installed_id.clone(),
             package_ref: Some(candidate.parsed.display_ref.clone()),
             tap: Some(candidate.parsed.tap.clone()),
-            version: preview_record.manifest_version.clone(),
+            version: preview_record
+                .manifest_version
+                .clone()
+                .or_else(|| Some(candidate.target.version.clone())),
             source_url: Some(candidate.target.artifact_url.clone()),
             commit: Some(candidate.target.commit.clone()),
             revision: candidate.revision.clone(),
@@ -269,7 +281,8 @@ impl PackageService {
         package_ref: String,
         expected_tree_sha256: Option<String>,
     ) -> Result<PackageCommandResult> {
-        let candidate = self.fetch_and_verify_remote_candidate_unlocked(&package_ref, false)?;
+        let candidate =
+            self.fetch_and_verify_remote_candidate_unlocked(&package_ref, Some(false))?;
         if let Some(ref expected) = expected_tree_sha256 {
             ensure!(
                 candidate.materialization.tree_fingerprint == expected.trim(),
@@ -300,7 +313,7 @@ impl PackageService {
             "materialized tree_sha256 drifted from signed target digest"
         );
         let now = Utc::now();
-        let record = record_from_verified_candidate(&candidate, 0, now, now);
+        let record = record_from_remote_materialization(&candidate, mat, 0, now, now);
         self.publish_record(record.clone())?;
         self.gc_package_revisions_after_commit(&record.id, "install remote package");
         self.events.emit_detailed(
@@ -336,7 +349,8 @@ impl PackageService {
         request_id: String,
         package_ref: String,
     ) -> Result<PackageCommandResult> {
-        let candidate = self.fetch_and_verify_remote_candidate_unlocked(&package_ref, true)?;
+        let candidate =
+            self.fetch_and_verify_remote_candidate_unlocked(&package_ref, Some(true))?;
         let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
         let _tx = self.refresh()?;
         let existing = self
@@ -363,14 +377,17 @@ impl PackageService {
         }
 
         let now = Utc::now();
-        let new_record = record_from_verified_candidate(
+        let preview_record = record_from_remote_materialization(
             &candidate,
+            candidate.materialization.clone(),
             existing.reference_count,
             existing.created_at,
             now,
         );
         let old_bill = existing.facets.capability_bill(&existing.risk_flags);
-        let new_bill = new_record.facets.capability_bill(&new_record.risk_flags);
+        let new_bill = preview_record
+            .facets
+            .capability_bill(&preview_record.risk_flags);
         let diff = compute_capability_diff(&old_bill, &new_bill);
         let old_manuals = self.read_package_manual_texts_locked(&existing)?;
         let manual_diffs = diff_manual_trees(&old_manuals, &candidate.manual_texts);
@@ -378,7 +395,7 @@ impl PackageService {
         if diff.expands_authority {
             return self.hold_expanding_upgrade_locked(
                 request_id,
-                new_record,
+                preview_record,
                 candidate.snapshot,
                 diff,
                 manual_diffs,
@@ -387,12 +404,21 @@ impl PackageService {
             );
         }
 
-        let mat =
-            self.store
-                .materialize(&new_record.id, &new_record.revision, &candidate.snapshot)?;
+        let mat = self.store.materialize(
+            &preview_record.id,
+            &preview_record.revision,
+            &candidate.snapshot,
+        )?;
         ensure!(
             mat.tree_fingerprint == candidate.target.tree_sha256,
             "materialized tree_sha256 drifted from signed target digest"
+        );
+        let new_record = record_from_remote_materialization(
+            &candidate,
+            mat,
+            existing.reference_count,
+            existing.created_at,
+            now,
         );
         self.publish_record(new_record.clone())?;
         self.clear_pending_upgrades_for_locked(&new_record.id)?;
@@ -560,9 +586,6 @@ impl PackageService {
         record.commit = entry.review.commit.clone();
         record.signer_key_id = entry.review.signer_key_id.clone();
         record.attestation = entry.review.attestation.clone();
-        if record.manifest_version.is_none() {
-            record.manifest_version = entry.review.version.clone();
-        }
         record.locked_at = Some(now);
 
         self.publish_record(record.clone())?;
@@ -734,8 +757,9 @@ fn ensure_no_tap_shadowing(
     Ok(())
 }
 
-fn record_from_verified_candidate(
+fn record_from_remote_materialization(
     candidate: &VerifiedRemoteCandidate,
+    materialization: MaterializationManifest,
     reference_count: u64,
     created_at: chrono::DateTime<Utc>,
     updated_at: chrono::DateTime<Utc>,
@@ -747,7 +771,7 @@ fn record_from_verified_candidate(
         reference_count,
         created_at,
         updated_at,
-        candidate.materialization.clone(),
+        materialization,
     );
     record.source_kind = "tap".to_string();
     record.tap = Some(candidate.parsed.tap.clone());
