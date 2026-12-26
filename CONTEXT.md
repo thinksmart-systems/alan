@@ -43,19 +43,23 @@ implicitly. Its mountable control surface is published at `/srv/package`.
 **Quartermaster / `q`** — The product name and `/bin/q` command for package
 management. `q` is an ordinary Process over the Package Service file surface;
 it is not a Host command plane or a second package authority.
-Accepted direction (ADR-0061, not yet shipped): `q` v1 is the one extension hub
-for `skill`, `mcp`, `tool` and `provider` package kinds. Installing a package grants
-no authority, credential or mount.
+Current canonical contract spans five package kinds; accepted direction
+(ADR-0074, tracked in OpenSpec Phases 1A–2) unifies Quartermaster onto one
+composable `Package` model (`manuals`, `commands`, `services` with mandatory
+`mcp2fs`, and `llm_drivers`), an expanded `/mnt/package` `aP` tree, a
+first-class `Quartermaster` Desktop Tile, and signed TUF/Git-backed remote
+distribution. Installing a package grants no authority, credential, or mount.
 
 **First-party provider** — A built-in provider preset:
 OpenAI Responses/Codex, ChatGPT, Google Cloud Vertex AI, OpenRouter, and the
 subscription/API presets (TypeSafe, Command Code, OpenCode Go/Zen, DeepSeek).
-The four built-in generation wire protocol drivers (`openai_chat`,
-`openai_responses`, `anthropic_messages`, `gemini_generate_content`) are also
-directly usable for custom endpoints (including local no-auth servers and
-non-secret custom headers) without requiring a `q` package; Quartermaster (`q`)
-provider packages remain the extension hub for non-standardized or third-party
-vendor packages. Connection Service still owns profile metadata.
+The five built-in pure wire protocol drivers (`openai_chat`,
+`openai_responses`, `anthropic_messages`, `gemini_generate_content`,
+`decisions_native` per ADR-0065) are directly usable for custom endpoints
+(including local no-auth servers and non-secret custom headers) without
+requiring a `q` package; Quartermaster (`q`) packages remain the extension hub
+for non-standardized or custom inference/decision services and driver presets.
+Connection Service still owns profile metadata.
 _Avoid_: Default provider list, built-in protocol set
 
 **Service Handle Registry (`/srv`)** — The rendezvous tree where a running file

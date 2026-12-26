@@ -137,6 +137,21 @@ derivation into Sandboxed Workstreams, V0 context-taint egress gating, and
 Plan 9-style human-present reverse `/mnt/term` companion projection (Phases
 A–C). Each phase requires its own OpenSpec change and verification evidence.
 
+### Unified Quartermaster package model, desktop app and signed distribution
+
+[ADR-0074](0074-unified-quartermaster-package-model-app-and-signed-distribution.md)
+amends [ADR-0030](0030-quartermaster-package-management.md),
+[ADR-0061](0061-terminal-native-os-boundary-quartermaster-and-first-party-providers.md),
+[ADR-0064](0064-file-tree-native-alan-gui-direction.md), and
+[ADR-0067](0067-plan9-fileserver-containers-and-nsh-live-apps.md) to replace
+mutually exclusive package kinds with one composable `Package` model
+(`manuals`, `commands`, `services`, `llm_drivers`), make `mcp2fs` mandatory,
+upgrade `/mnt/package` to a full Plan 9 `aP` tree, promote `Quartermaster` and
+`Memory` into first-class Desktop Tiles outside `Settings`, and add signed
+TUF/Git-backed remote Taps, `q.lock`, and upgrade Permission-Diff gates
+(Phases 1A, 1B, and 2). Each phase requires its own OpenSpec change and
+verification evidence.
+
 ### Deferred work
 
 These proposals describe possible future scope. None is a prerequisite for
