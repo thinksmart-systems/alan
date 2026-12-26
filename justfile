@@ -85,8 +85,14 @@ fast-check:
     PY
 
 # Change-aware fast verification loop (static fast-check + affected crates clippy & nextest)
-verify-fast base="origin/main":
-    python3 scripts/verify-changed.py --base {{base}}
+verify-fast base="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -n "{{base}}" ]]; then
+        python3 scripts/verify-changed.py --base "{{base}}"
+    else
+        python3 scripts/verify-changed.py
+    fi
 
 # Run OpenSpec guard fixtures, current-surface checks, and strict validation
 openspec-check:

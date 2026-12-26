@@ -54,8 +54,32 @@ class VerifyChangedTests(unittest.TestCase):
         self.assertFalse(plan["check_ios"])
 
     def test_global_cargo_file_escalates_fail_closed(self):
-        plan = MOD.classify_changed_files(["Cargo.lock"], self.pkg_dirs, self.rev_deps)
-        self.assertTrue(plan["full_workspace"])
+        for path in ("Cargo.lock", "Cargo.toml", "rust-toolchain.toml"):
+            plan = MOD.classify_changed_files([path], self.pkg_dirs, self.rev_deps)
+            self.assertTrue(plan["full_workspace"], path)
+            self.assertTrue(plan["check_gui"], path)
+            self.assertTrue(plan["check_ios"], path)
+
+    def test_hidden_dot_config_dirs_preserve_leading_dot_and_escalate(self):
+        for path in (".cargo/config.toml", "./.cargo/config.toml", ".config/nextest.toml"):
+            plan = MOD.classify_changed_files([path], self.pkg_dirs, self.rev_deps)
+            self.assertTrue(plan["full_workspace"], path)
+            self.assertTrue(plan["check_gui"], path)
+            self.assertTrue(plan["check_ios"], path)
+
+    def test_unresolved_explicit_base_ref_fails_closed(self):
+        import subprocess, tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@alan.local"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+            (repo / "README.md").write_text("hi\n")
+            subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+            with self.assertRaisesRegex(ValueError, "does not resolve to a commit"):
+                MOD.resolve_diff_base(repo, "origin/nonexistent-branch")
 
     def test_docs_only_change_skips_cargo_builds(self):
         plan = MOD.classify_changed_files(["docs/README.md"], self.pkg_dirs, self.rev_deps)

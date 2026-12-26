@@ -70,11 +70,15 @@ def classify_changed_files(
     )
 
     for raw in changed_files:
-        path = raw.replace("\\", "/").lstrip("./")
+        path = raw.replace("\\", "/")
+        while path.startswith("./"):
+            path = path[2:]
         if not path:
             continue
         if path in GLOBAL_ESCALATION_FILES or path.startswith(GLOBAL_ESCALATION_PREFIXES):
             full_workspace = True
+            check_gui = True
+            check_ios = True
             continue
         if path.startswith("apps/alan-gui/"):
             check_gui = True
@@ -111,13 +115,29 @@ def classify_changed_files(
     }
 
 
-def git_changed_files(root: Path, base: str) -> list[str]:
-    files: set[str] = set()
-    ref = base
-    if subprocess.run(["git", "rev-parse", "--verify", ref], cwd=root, capture_output=True).returncode != 0:
-        ref = "HEAD"
+def resolve_diff_base(root: Path, base: str | None) -> str:
+    """Resolve the git commit to diff against; fail closed if an explicit base does not exist."""
+    if base is not None:
+        if subprocess.run(["git", "rev-parse", "--verify", f"{base}^{{commit}}"], cwd=root, capture_output=True).returncode != 0:
+            raise ValueError(f"base ref `{base}` does not resolve to a commit")
+        ref = base
+    else:
+        ref = ""
+        for candidate in ("origin/main", "main"):
+            if subprocess.run(["git", "rev-parse", "--verify", f"{candidate}^{{commit}}"], cwd=root, capture_output=True).returncode == 0:
+                ref = candidate
+                break
+        if not ref:
+            raise ValueError("could not resolve default base ref (`origin/main` or `main`); pass `--base <ref>`")
     mb = subprocess.run(["git", "merge-base", ref, "HEAD"], cwd=root, capture_output=True, text=True)
-    diff_base = mb.stdout.strip() if mb.returncode == 0 and mb.stdout.strip() else ref
+    if mb.returncode != 0 or not mb.stdout.strip():
+        raise ValueError(f"could not determine merge-base between `{ref}` and HEAD")
+    return mb.stdout.strip()
+
+
+def git_changed_files(root: Path, base: str | None) -> list[str]:
+    files: set[str] = set()
+    diff_base = resolve_diff_base(root, base)
     for args in (
         ["git", "diff", "--name-only", diff_base],
         ["git", "ls-files", "--others", "--exclude-standard"],
@@ -142,14 +162,22 @@ def run_step(label: str, cmd: list[str], cwd: Path) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base", default="origin/main", help="Git ref to diff against (default: origin/main)")
+    parser.add_argument(
+        "--base",
+        default=None,
+        help="Git ref to diff against (default: auto-resolve `origin/main` then `main`; fails closed if unresolved)",
+    )
     parser.add_argument("--skip-static", action="store_true", help="Skip parallel static fast-check")
     parser.add_argument("--dry-run", action="store_true", help="Print resolved verification plan as JSON and exit")
     args = parser.parse_args(argv)
 
     root = Path(__file__).resolve().parent.parent
     pkg_dirs, rev_deps = load_workspace_graph(root)
-    changed = git_changed_files(root, args.base)
+    try:
+        changed = git_changed_files(root, args.base)
+    except ValueError as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 2
     plan = classify_changed_files(changed, pkg_dirs, rev_deps)
     plan["changed_count"] = len(changed)
 
