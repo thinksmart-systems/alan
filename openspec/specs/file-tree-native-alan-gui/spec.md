@@ -123,7 +123,7 @@ SHALL clear secret buffers on save or close, and SHALL display `driver=` /
   to the masked API key field and does not invoke `alan account add custom`
 
 ### Requirement: Desktop commands follow the scope of the selection
-The desktop SHALL keep new chat in the Alan menu and on the keyboard. It SHALL leave Chat and Tape with the Agent window and avoid a permanent Agent, New chat or Diff button on the system bar. The focused file selection MAY expose a cross-window command there.
+The desktop SHALL keep new chat in the Alan menu and on the keyboard. It SHALL leave Chat and Tape with the Agent window and avoid permanent Agent, New chat, Diff, or `Ask Alan` buttons on the system bar. Line selections inside a `Files` preview SHALL expose contextual `Ask Alan` directly beside the selected lines with an anchored destination chooser and a preview footer fallback.
 
 #### Scenario: A user starts a conversation from a project
 - **WHEN** a project is active and the user opens the Alan menu
@@ -131,14 +131,14 @@ The desktop SHALL keep new chat in the Alan menu and on the keyboard. It SHALL l
 - **AND** Command-N starts a separate draft in that project and Shift-Command-N starts an unbound draft
 
 #### Scenario: A user references selected lines
-- **WHEN** a Namespace file opened from a live conversation has selected lines and owns focus
-- **THEN** the bar offers Ask Alan with the selected range
+- **WHEN** a `Files` tile opened from a live conversation has selected lines in preview
+- **THEN** a floating contextual `Ask Alan` pill with the selected line range appears beside the selected line or cursor inside the preview (clamped within the viewport), with a footer fallback in the preview status bar when scrolled out of view, and no `Ask Alan` button appears in the global system bar
 - **AND** when the originating Agent still has a matching mount, activating it or pressing Command-Return adds the path and line range to the original conversation's editable text draft without submitting it or modifying another conversation
-- **AND** moving focus away from the file removes the selection action from the bar
+- **AND** clearing the selection dismisses the floating pill
 
 #### Scenario: Choose a draft for a selection
-- **WHEN** the user opens the Ask Alan destination menu
-- **THEN** offer a new conversation and show the status of live Agents in that boot with a matching readable mount for the file
+- **WHEN** the user opens the `Ask Alan` destination menu from the floating pill chevron
+- **THEN** the menu anchors beside the floating pill, offers a new conversation, and shows the status of live Agents in that boot with a matching readable mount for the file
 - **AND** selecting a recipient adds only the path and line range to its editable draft without granting access, sending input or changing control
 - **AND** the default action uses a new draft if the originating conversation is gone
 - **AND** an unavailable explicit recipient or a command draft must not redirect the reference to another Agent
