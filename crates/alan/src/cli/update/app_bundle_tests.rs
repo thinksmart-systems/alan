@@ -424,6 +424,7 @@ fn channel_neutral_app_bundle_version_matching_and_beta_updates_work() {
         AppVersionContext {
             manifest_channel: Some(super::super::ReleaseChannel::Beta),
             manifest_commit: Some("2222222"),
+            configured_channel: None,
             selected_channel: Some(super::super::ReleaseChannel::Beta),
             explicit_channel_arg: None,
             enclosing_commit: Some("1111111"),
@@ -457,6 +458,7 @@ fn channel_neutral_app_bundle_version_matching_and_beta_updates_work() {
         AppVersionContext {
             manifest_channel: Some(super::super::ReleaseChannel::Beta),
             manifest_commit: Some("2222222"),
+            configured_channel: None,
             selected_channel: Some(super::super::ReleaseChannel::Beta),
             explicit_channel_arg: None,
             enclosing_commit: Some("1111111"),
@@ -494,6 +496,7 @@ fn channel_neutral_app_bundle_version_matching_and_beta_updates_work() {
         AppVersionContext {
             manifest_channel: Some(super::super::ReleaseChannel::Stable),
             manifest_commit: Some("1111111"),
+            configured_channel: None,
             selected_channel: Some(super::super::ReleaseChannel::Stable),
             explicit_channel_arg: Some(super::super::ReleaseChannel::Stable),
             enclosing_commit: Some("1111111"),
@@ -726,6 +729,7 @@ fn channel_neutral_app_updates_independently_of_standalone_cli() {
         AppVersionContext {
             manifest_channel: Some(super::super::ReleaseChannel::Beta),
             manifest_commit: Some("2222222"),
+            configured_channel: None,
             selected_channel: Some(super::super::ReleaseChannel::Beta),
             explicit_channel_arg: Some(super::super::ReleaseChannel::Beta),
             enclosing_commit: None,
@@ -927,4 +931,69 @@ fn receiptless_equal_base_version_app_updates_on_differing_stable_commit() {
     .unwrap();
     assert!(!no_commit.needs_install);
     assert!(no_commit.matches_candidate);
+
+    // Receipt-less beta Alan.app (0.1.16) with channel.json=beta returns to Stable 0.1.15 via
+    // `--channel stable`, while genuine Stable (channel.json absent/stable) still refuses downgrade.
+    let older_return_dir = temp.path().join("AppsBetaReturn");
+    std::fs::create_dir_all(&older_return_dir).unwrap();
+    create_bundle_with_meta(
+        &older_return_dir,
+        ALAN_BUNDLE_ID,
+        "0.1.16",
+        Some("401"),
+        Some("aaaaaaa"),
+    );
+    let beta_return = resolve_app_update_plan(
+        Some(&stable_artifact),
+        "0.1.15",
+        "aarch64-apple-darwin",
+        true,
+        false,
+        false,
+        Some(&older_return_dir),
+        None,
+        None,
+        Some(temp.path()),
+        false,
+        false,
+        AppVersionContext {
+            manifest_channel: Some(super::super::ReleaseChannel::Stable),
+            manifest_commit: Some("2222222"),
+            configured_channel: Some(super::super::ReleaseChannel::Beta),
+            selected_channel: Some(super::super::ReleaseChannel::Stable),
+            explicit_channel_arg: Some(super::super::ReleaseChannel::Stable),
+            ..AppVersionContext::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(beta_return.needs_install);
+    let stable_refused = resolve_app_update_plan(
+        Some(&stable_artifact),
+        "0.1.15",
+        "aarch64-apple-darwin",
+        true,
+        false,
+        false,
+        Some(&older_return_dir),
+        None,
+        None,
+        Some(temp.path()),
+        false,
+        false,
+        AppVersionContext {
+            manifest_channel: Some(super::super::ReleaseChannel::Stable),
+            manifest_commit: Some("2222222"),
+            configured_channel: Some(super::super::ReleaseChannel::Stable),
+            selected_channel: Some(super::super::ReleaseChannel::Stable),
+            explicit_channel_arg: Some(super::super::ReleaseChannel::Stable),
+            ..AppVersionContext::default()
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        stable_refused.contains("refusing to downgrade"),
+        "{stable_refused}"
+    );
 }

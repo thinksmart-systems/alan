@@ -818,3 +818,181 @@ async fn standalone_force_preserves_newer_app_and_no_app_then_app_updates_beta_b
     assert_eq!(promoted_app_receipt["channel"], "stable");
     assert_eq!(promoted_app_receipt["commit"], "2222222");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receiptless_beta_returns_to_older_stable_via_channel_json_or_sibling_manifest() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let install_dir = temp.path().join("bin");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&install_dir).unwrap();
+
+    let target = current_target();
+    let older_stable = "0.0.1";
+    let older_tar = build_tar_gz(b"#!/bin/sh\necho older-stable-bin\n");
+    let older_asset = format!("alan-{older_stable}-{target}.tar.gz");
+    let payload_server = MockHttpServer::start(HashMap::from([(
+        format!("/{older_asset}"),
+        MockResponse {
+            status: 200,
+            content_type: "application/gzip",
+            body: older_tar.clone(),
+        },
+    )]))
+    .await;
+    let manifest_body = serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "product": "alan",
+        "channel": "stable",
+        "version": older_stable,
+        "tag": format!("v{older_stable}"),
+        "commit": "1111111",
+        "targets": {
+            target: {
+                "asset": older_asset,
+                "url": payload_server.url(&format!("/{older_asset}")),
+                "sha256": sha256_hex(&older_tar),
+                "size": older_tar.len(),
+                "signed": false,
+                "notarized": false,
+            }
+        }
+    }))
+    .unwrap();
+    let manifest_server = MockHttpServer::start(HashMap::from([(
+        "/stable.json".to_string(),
+        MockResponse {
+            status: 200,
+            content_type: "application/json",
+            body: manifest_body,
+        },
+    )]))
+    .await;
+    let manifest_url = manifest_server.url("/stable.json");
+
+    // 1. Genuine Stable without receipt or beta channel.json still refuses downgrade to 0.0.1.
+    let home_1 = home.clone();
+    let bin_1 = install_dir.to_str().unwrap().to_string();
+    let url_1 = manifest_url.clone();
+    let refused = tokio::task::spawn_blocking(move || {
+        run_alan_update(
+            &home_1,
+            &[
+                "--channel",
+                "stable",
+                "--no-app",
+                "--install-dir",
+                &bin_1,
+                "--manifest-url",
+                &url_1,
+            ],
+        )
+    })
+    .await
+    .unwrap();
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("downgrade"),
+        "stderr={}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+
+    // 2. Legacy updater path: channel.json = beta (NO install-receipt.json) switches back to 0.0.1.
+    let updater_dir = updater_dir_for_home(&home);
+    std::fs::create_dir_all(&updater_dir).unwrap();
+    std::fs::write(
+        updater_dir.join("channel.json"),
+        b"{\"channel\":\"beta\"}\n",
+    )
+    .unwrap();
+    let home_2 = home.clone();
+    let bin_2 = install_dir.to_str().unwrap().to_string();
+    let url_2 = manifest_url.clone();
+    let via_channel_json = tokio::task::spawn_blocking(move || {
+        run_alan_update(
+            &home_2,
+            &[
+                "--channel",
+                "stable",
+                "--no-app",
+                "--json",
+                "--install-dir",
+                &bin_2,
+                "--manifest-url",
+                &url_2,
+            ],
+        )
+    })
+    .await
+    .unwrap();
+    assert!(
+        via_channel_json.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&via_channel_json.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&via_channel_json.stdout).unwrap();
+    assert_eq!(report["updated"], true);
+    assert_eq!(report["previous_channel"], "beta");
+    assert_eq!(report["channel"], "stable");
+
+    // 3. Manual tarball extract: copy binary + verified sibling manifest.json (channel=beta),
+    // with fresh HOME (no receipt, no channel.json), and verify `--channel stable --check` allows switch.
+    let manual_dir = temp.path().join("manual-extract");
+    let fresh_home = temp.path().join("fresh-home");
+    std::fs::create_dir_all(&manual_dir).unwrap();
+    std::fs::create_dir_all(&fresh_home).unwrap();
+    let copied_bin = manual_dir.join("alan");
+    std::fs::copy(env!("CARGO_BIN_EXE_alan"), &copied_bin).unwrap();
+    let copied_sha = sha256_hex(&std::fs::read(&copied_bin).unwrap());
+    let current_ver = env!("ALAN_VERSION");
+    std::fs::write(
+        manual_dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "product": "alan-cli",
+            "version": format!("{current_ver}-beta.20261226.400"),
+            "channel": "beta",
+            "target": target,
+            "binaries": ["alan"],
+            "binary_sha256": copied_sha,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let bin_3 = temp.path().join("manual-target-bin");
+    std::fs::create_dir_all(&bin_3).unwrap();
+    let bin_3_str = bin_3.to_str().unwrap().to_string();
+    let url_3 = manifest_url.clone();
+    let via_sibling = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(&copied_bin);
+        cmd.args([
+            "update",
+            "--channel",
+            "stable",
+            "--no-app",
+            "--check",
+            "--json",
+            "--install-dir",
+            &bin_3_str,
+            "--manifest-url",
+            &url_3,
+        ])
+        .env("HOME", &fresh_home)
+        .env("XDG_DATA_HOME", fresh_home.join(".local/share"))
+        .env_remove("ALAN_CHANNEL")
+        .env_remove("ALAN_MANIFEST_URL")
+        .env_remove("ALAN_RELEASE_MANIFEST_URL")
+        .env_remove("ALAN_RELEASE_BASE_URL");
+        cmd.output().expect("run copied alan binary")
+    })
+    .await
+    .unwrap();
+    assert!(
+        via_sibling.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&via_sibling.stderr)
+    );
+    let sibling_report: serde_json::Value = serde_json::from_slice(&via_sibling.stdout).unwrap();
+    assert_eq!(sibling_report["status"], "channel_switch");
+    assert_eq!(sibling_report["previous_channel"], "beta");
+    assert_eq!(sibling_report["channel"], "stable");
+}

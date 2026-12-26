@@ -539,7 +539,17 @@ async fn run_with_full_options(
     release_base_env: Option<&str>,
     channel_env: Option<&str>,
 ) -> Result<UpdateReport> {
-    let installed_channel = matching_receipt
+    let sibling_receipt = if matching_receipt.is_none() {
+        receipt::read_matching_sibling_manifest_for_exe(
+            current_exe,
+            current_version,
+            current_commit,
+        )
+    } else {
+        None
+    };
+    let effective_receipt = matching_receipt.or(sibling_receipt.as_ref());
+    let installed_channel = effective_receipt
         .map(|(_, ch)| *ch)
         .unwrap_or(current_channel);
     let _current_ver = parse_semver(current_version)
@@ -639,8 +649,9 @@ async fn run_with_full_options(
         current_version,
         current_commit,
         current_channel,
+        configured_channel,
         selected_channel,
-        matching_receipt.map(|(r, ch)| (r.version.as_str(), *ch)),
+        effective_receipt.map(|(r, ch)| (r.version.as_str(), *ch)),
         &manifest.version,
         manifest_channel,
         manifest
@@ -700,10 +711,11 @@ async fn run_with_full_options(
                 .commit
                 .as_deref()
                 .or(manifest.target_sha.as_deref()),
+            configured_channel,
             selected_channel,
             explicit_channel_arg,
             enclosing_commit: (!current_commit.trim().is_empty()).then_some(current_commit),
-            enclosing_receipt: matching_receipt
+            enclosing_receipt: effective_receipt
                 .map(|(r, ch)| (r.version.as_str(), *ch, r.commit.as_deref())),
             system_store,
         },

@@ -38,6 +38,7 @@ pub(super) struct AppUpdatePlan {
 pub(super) struct AppVersionContext<'a> {
     pub manifest_channel: Option<super::ReleaseChannel>,
     pub manifest_commit: Option<&'a str>,
+    pub configured_channel: Option<super::ReleaseChannel>,
     pub selected_channel: Option<super::ReleaseChannel>,
     pub explicit_channel_arg: Option<super::ReleaseChannel>,
     pub enclosing_commit: Option<&'a str>,
@@ -220,10 +221,12 @@ pub(super) fn resolve_app_update_plan(
         let current_version = app_receipt_ver.unwrap_or(&info.version).to_string();
         let info_sv = super::parse_semver(&info.version).ok();
         let app_channel = app_receipt_ch.or_else(|| {
-            info_sv
-                .as_ref()
-                .is_some_and(|sv| !sv.pre.is_empty())
-                .then_some(super::ReleaseChannel::Beta)
+            let inferred_beta = info_sv.as_ref().is_some_and(|sv| !sv.pre.is_empty())
+                || (info_sv.as_ref().is_some_and(|sv| sv.pre.is_empty())
+                    && version_ctx.configured_channel == Some(super::ReleaseChannel::Beta)
+                    && version_ctx.manifest_channel == Some(super::ReleaseChannel::Stable)
+                    && version_ctx.selected_channel == Some(super::ReleaseChannel::Stable));
+            inferred_beta.then_some(super::ReleaseChannel::Beta)
         });
         let app_commit = info
             .build_commit

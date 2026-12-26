@@ -248,7 +248,91 @@ pub(crate) fn read_matching_app_receipt_in(
     None
 }
 
-/// Read `install-receipt.json` when it cryptographically or commit-wise matches the running binary.
+/// Sibling `./manifest.json` packaged alongside `./alan` inside release tarballs.
+#[derive(Debug, Deserialize)]
+struct SiblingArchiveManifest {
+    version: String,
+    channel: String,
+    #[serde(default)]
+    commit: Option<String>,
+    #[serde(default)]
+    binary_sha256: Option<String>,
+}
+
+/// Recover provenance from a cryptographically verified sibling `manifest.json` next to `exe`
+/// (e.g. a manually extracted release tarball `./alan` + `./manifest.json`).
+pub(crate) fn read_matching_sibling_manifest_for_exe(
+    exe: Option<&Path>,
+    compiled_version: &str,
+    compiled_commit: &str,
+) -> Option<(InstallReceipt, ReleaseChannel)> {
+    let exe_path = exe?;
+    read_matching_sibling_manifest_with_hash(exe_path, compiled_version, compiled_commit, || {
+        sha256_file(exe_path).ok()
+    })
+}
+
+pub(crate) fn read_matching_sibling_manifest_with_hash(
+    exe_path: &Path,
+    compiled_version: &str,
+    compiled_commit: &str,
+    resolve_exe_sha256: impl FnOnce() -> Option<String>,
+) -> Option<(InstallReceipt, ReleaseChannel)> {
+    let manifest_path = exe_path.parent()?.join("manifest.json");
+    let meta = std::fs::symlink_metadata(&manifest_path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_RECEIPT_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&manifest_path).ok()?;
+    let parsed = serde_json::from_slice::<SiblingArchiveManifest>(&bytes).ok()?;
+    let channel = ReleaseChannel::parse(&parsed.channel).ok()?;
+    let manifest_sv = parse_semver(&parsed.version).ok()?;
+    let compiled_sv = parse_semver(compiled_version).ok()?;
+    if (manifest_sv.major, manifest_sv.minor, manifest_sv.patch)
+        != (compiled_sv.major, compiled_sv.minor, compiled_sv.patch)
+    {
+        return None;
+    }
+    let expected_sha = parsed
+        .binary_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| is_valid_sha256_hex(s))?
+        .to_ascii_lowercase();
+    let norm_compiled = compiled_commit.trim();
+    if let Some(manifest_commit) = parsed
+        .commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && is_git_commit_hex(norm_compiled)
+        && !commits_match(manifest_commit, norm_compiled)
+    {
+        return None;
+    }
+    let actual_sha = resolve_exe_sha256()?;
+    if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
+        return None;
+    }
+    Some((
+        InstallReceipt {
+            schema_version: 1,
+            version: parsed.version,
+            channel: channel.as_str().to_string(),
+            tag: None,
+            commit: parsed.commit,
+            archive_sha256: None,
+            binary_sha256: Some(expected_sha),
+            app_bundle_path: None,
+            cli_path: Some(exe_path.display().to_string()),
+            installed_at_rfc3339: None,
+        },
+        channel,
+    ))
+}
+
+/// Read `install-receipt.json` (or a verified sibling `manifest.json` next to `current_exe`) when
+/// it cryptographically or commit-wise matches the running binary.
 pub(crate) fn read_matching_receipt_in(
     store: &SystemStorePaths,
     compiled_version: &str,
@@ -260,6 +344,15 @@ pub(crate) fn read_matching_receipt_in(
         compiled_commit,
         cached_current_exe_sha256,
     )
+    .or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        read_matching_sibling_manifest_with_hash(
+            &exe,
+            compiled_version,
+            compiled_commit,
+            cached_current_exe_sha256,
+        )
+    })
 }
 
 pub(crate) fn read_matching_receipt_with_hash_in(
@@ -320,6 +413,7 @@ pub(crate) fn evaluate_update_decision(
     current_version: &str,
     current_commit: &str,
     binary_channel: ReleaseChannel,
+    configured_channel: Option<ReleaseChannel>,
     selected_channel: Option<ReleaseChannel>,
     matching_receipt: Option<(&str, ReleaseChannel)>,
     candidate_version: &str,
@@ -336,6 +430,16 @@ pub(crate) fn evaluate_update_decision(
     let (effective_version, effective_channel) = match matching_receipt {
         Some((receipt_ver, receipt_ch)) if parse_semver(receipt_ver).is_ok() => {
             (receipt_ver, receipt_ch)
+        }
+        // Receipt-less channel-neutral beta installed via an older updater that persisted
+        // `channel.json = beta`: returning to Stable must still be treated as a channel switch
+        // rather than a blocked downgrade when beta's base version exceeds Stable.
+        _ if current_bin_sv.pre.is_empty()
+            && configured_channel == Some(ReleaseChannel::Beta)
+            && candidate_channel == ReleaseChannel::Stable
+            && selected_channel == Some(ReleaseChannel::Stable) =>
+        {
+            (current_version, ReleaseChannel::Beta)
         }
         _ => (current_version, binary_channel),
     };

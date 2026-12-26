@@ -121,6 +121,7 @@ fn evaluate_update_decision_handles_channel_neutral_beta_promote_and_rollback_ma
         "c33f4bb",
         ReleaseChannel::Stable,
         Some(ReleaseChannel::Beta),
+        Some(ReleaseChannel::Beta),
         Some(("0.1.15-beta.20261226.400", ReleaseChannel::Beta)),
         "0.1.15-beta.20261226.400",
         ReleaseChannel::Beta,
@@ -139,6 +140,7 @@ fn evaluate_update_decision_handles_channel_neutral_beta_promote_and_rollback_ma
         "0.1.15",
         "c33f4bb",
         ReleaseChannel::Stable,
+        None,
         Some(ReleaseChannel::Stable),
         Some(("0.1.15-beta.20261226.400", ReleaseChannel::Beta)),
         "0.1.15",
@@ -159,6 +161,7 @@ fn evaluate_update_decision_handles_channel_neutral_beta_promote_and_rollback_ma
         "c33f4bb",
         ReleaseChannel::Stable,
         Some(ReleaseChannel::Beta),
+        Some(ReleaseChannel::Beta),
         None,
         "0.1.15-beta.20261226.401",
         ReleaseChannel::Beta,
@@ -176,6 +179,7 @@ fn evaluate_update_decision_handles_channel_neutral_beta_promote_and_rollback_ma
         "0.1.15",
         "c33f4bb",
         ReleaseChannel::Stable,
+        Some(ReleaseChannel::Stable),
         Some(ReleaseChannel::Stable),
         Some(("0.1.15-beta.20261226.400", ReleaseChannel::Beta)),
         "0.1.14",
@@ -319,6 +323,7 @@ fn receiptless_equal_base_version_stable_checks_commit_identity() {
         "0.1.15",
         "1111111",
         ReleaseChannel::Stable,
+        None,
         Some(ReleaseChannel::Stable),
         None,
         "0.1.15",
@@ -337,6 +342,7 @@ fn receiptless_equal_base_version_stable_checks_commit_identity() {
         "0.1.15",
         "2222222",
         ReleaseChannel::Stable,
+        None,
         Some(ReleaseChannel::Stable),
         None,
         "0.1.15",
@@ -355,6 +361,7 @@ fn receiptless_equal_base_version_stable_checks_commit_identity() {
         "0.1.15",
         "",
         ReleaseChannel::Stable,
+        None,
         Some(ReleaseChannel::Stable),
         None,
         "0.1.15",
@@ -366,4 +373,121 @@ fn receiptless_equal_base_version_stable_checks_commit_identity() {
     .unwrap();
     assert!(no_commit.is_same);
     assert!(!no_commit.is_newer);
+}
+
+#[test]
+fn receiptless_beta_return_to_older_stable_and_sibling_manifest_recovery() {
+    // 1. Legacy updater path: channel-neutral 0.1.16 with channel.json=beta (no receipt)
+    // explicitly returning to Stable 0.1.15 via `--channel stable` is a channel switch.
+    let via_configured_beta = evaluate_update_decision(
+        "0.1.16",
+        "abcdef1",
+        ReleaseChannel::Stable,
+        Some(ReleaseChannel::Beta),
+        Some(ReleaseChannel::Stable),
+        None,
+        "0.1.15",
+        ReleaseChannel::Stable,
+        Some("1111111"),
+        false,
+        Some(ReleaseChannel::Stable),
+    )
+    .unwrap();
+    assert!(via_configured_beta.is_older);
+    assert!(via_configured_beta.is_channel_switch);
+    assert_eq!(
+        via_configured_beta.effective_current_channel,
+        ReleaseChannel::Beta
+    );
+
+    // 2. Genuine Stable 0.1.16 (channel.json absent or stable, no receipt) still refuses
+    // downgrade to Stable 0.1.15 even when `--channel stable` is supplied.
+    for configured in [None, Some(ReleaseChannel::Stable)] {
+        let genuine_stable = evaluate_update_decision(
+            "0.1.16",
+            "abcdef1",
+            ReleaseChannel::Stable,
+            configured,
+            Some(ReleaseChannel::Stable),
+            None,
+            "0.1.15",
+            ReleaseChannel::Stable,
+            Some("1111111"),
+            false,
+            Some(ReleaseChannel::Stable),
+        )
+        .unwrap();
+        assert!(genuine_stable.is_older);
+        assert!(!genuine_stable.is_channel_switch);
+        assert_eq!(
+            genuine_stable.effective_current_channel,
+            ReleaseChannel::Stable
+        );
+    }
+
+    // 3. Genuine Stable 0.1.15 that ran `alan update channel beta` (channel.json=beta, no receipt)
+    // still sees `is_channel_switch=true` when switching forward/sideways onto Beta.
+    let stable_to_beta = evaluate_update_decision(
+        "0.1.15",
+        "",
+        ReleaseChannel::Stable,
+        Some(ReleaseChannel::Beta),
+        Some(ReleaseChannel::Beta),
+        None,
+        "0.1.15-beta.20261226.400",
+        ReleaseChannel::Beta,
+        Some("abcdef1"),
+        false,
+        None,
+    )
+    .unwrap();
+    assert!(stable_to_beta.is_channel_switch);
+    assert_eq!(
+        stable_to_beta.effective_current_channel,
+        ReleaseChannel::Stable
+    );
+
+    // 4. Manual archive extract: verified sibling manifest.json recovers Beta provenance and
+    // rejects mismatched binary_sha256, mismatched commit, mismatched base SemVer, and symlinks.
+    let temp = tempfile::tempdir().unwrap();
+    let exe_path = temp.path().join("alan");
+    std::fs::write(&exe_path, b"channel-neutral-beta-binary").unwrap();
+    let exe_sha = sha256_file(&exe_path).unwrap();
+    let manifest_path = temp.path().join("manifest.json");
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "product": "alan-cli",
+            "version": "0.1.16-beta.20261226.400",
+            "channel": "beta",
+            "commit": "abcdef1",
+            "target": "aarch64-apple-darwin",
+            "binaries": ["alan"],
+            "binary_sha256": exe_sha,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (rec, ch) =
+        read_matching_sibling_manifest_for_exe(Some(&exe_path), "0.1.16", "abcdef1").unwrap();
+    assert_eq!(rec.version, "0.1.16-beta.20261226.400");
+    assert_eq!(ch, ReleaseChannel::Beta);
+
+    // Mismatched commit, base version, or tampered binary hash must be rejected.
+    assert!(read_matching_sibling_manifest_for_exe(Some(&exe_path), "0.1.16", "9999999").is_none());
+    assert!(read_matching_sibling_manifest_for_exe(Some(&exe_path), "0.1.15", "abcdef1").is_none());
+    std::fs::write(&exe_path, b"tampered-binary").unwrap();
+    assert!(read_matching_sibling_manifest_for_exe(Some(&exe_path), "0.1.16", "abcdef1").is_none());
+
+    #[cfg(unix)]
+    {
+        std::fs::write(&exe_path, b"channel-neutral-beta-binary").unwrap();
+        let target_manifest = temp.path().join("outside-manifest.json");
+        std::fs::rename(&manifest_path, &target_manifest).unwrap();
+        std::os::unix::fs::symlink(&target_manifest, &manifest_path).unwrap();
+        assert!(
+            read_matching_sibling_manifest_for_exe(Some(&exe_path), "0.1.16", "abcdef1").is_none()
+        );
+    }
 }

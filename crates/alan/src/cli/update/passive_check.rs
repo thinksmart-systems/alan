@@ -186,6 +186,7 @@ pub(crate) fn evaluate_cache_for_notice_with_provenance(
         current_version,
         current_commit,
         current_channel,
+        configured_channel,
         configured_channel.or(Some(target_channel)),
         matching_receipt,
         &cache.latest_version,
