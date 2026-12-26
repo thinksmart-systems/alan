@@ -600,8 +600,8 @@ fn reject_write_unblocks_browser_refresh_frame_and_takeover_ops() {
         Intent::Browser(BrowserIntent {
             key: "boot-lost".into(),
             request_id: 12,
-            op: BrowserOp::Ctl {
-                command: "release tab-1".into(),
+            op: BrowserOp::ReleaseTakeover {
+                tab_id: "tab-1".into(),
             },
         }),
         &updates,

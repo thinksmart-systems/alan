@@ -455,16 +455,12 @@ async fn ap_client_reads_status_live_png_frame_and_respects_takeover_shield() {
     )
     .await
     .unwrap();
-    write_ctl(&shell_open, "release tab-1").await.unwrap();
     write_ctl(&shell_open, "switch_backend isolated")
         .await
         .unwrap();
     {
         let g = fs_open.inner.lock().unwrap();
-        assert_eq!(
-            g.ctl_writes,
-            vec!["release tab-1", "switch_backend isolated"]
-        );
+        assert_eq!(g.ctl_writes, vec!["switch_backend isolated"]);
         assert_eq!(g.act_writes.len(), 1);
         assert!(g.act_writes[0].contains("\"scroll\""));
     }
@@ -533,20 +529,20 @@ fn takeover_yield_lifecycle_opens_viewport_resumes_and_cancels_cleanly() {
         let _overlay = super::viewport::render_overlay(store);
         let _pills = super::viewport::render_top_bar_pills(store);
 
-        // 1. Resume Agent sends `release tab-1` and WAITS for confirmation before answering Yield.
+        // 1. Resume Agent dispatches authenticated `BrowserOp::ReleaseTakeover` and WAITS before answering Yield.
         store.resume_agent_after_takeover();
         let release_req_id = match rx.try_recv() {
             Ok(Intent::Browser(BrowserIntent {
                 request_id,
-                op: BrowserOp::Ctl { command },
+                op: BrowserOp::ReleaseTakeover { tab_id },
                 ..
-            })) if command == "release tab-1" => request_id,
-            other => panic!("expected `/mnt/browser/ctl` release command, got {other:?}"),
+            })) if tab_id == "tab-1" => request_id,
+            other => panic!("expected authenticated ReleaseTakeover intent, got {other:?}"),
         };
-        // Must NOT optimistically approve or close before `release` succeeds!
+        // Must NOT optimistically approve or close before authenticated Host release succeeds!
         assert!(
             rx.try_recv().is_err(),
-            "must not send AgentFS approve before `/mnt/browser/ctl` release succeeds"
+            "must not send AgentFS approve before authenticated Host release succeeds"
         );
         assert!(store.browser.with_untracked(|b| b.open));
 
@@ -568,21 +564,21 @@ fn takeover_yield_lifecycle_opens_viewport_resumes_and_cancels_cleanly() {
                 .contains("IO error"))
         );
 
-        // 3. Retry Resume -> `release` succeeds -> AgentFS `approve` delivered and viewport closes!
+        // 3. Retry Resume -> `ReleaseTakeover` succeeds -> AgentFS `approve` delivered and viewport closes!
         store.resume_agent_after_takeover();
         let ok_req_id = match rx.try_recv() {
             Ok(Intent::Browser(BrowserIntent {
                 request_id,
-                op: BrowserOp::Ctl { command },
+                op: BrowserOp::ReleaseTakeover { tab_id },
                 ..
-            })) if command == "release tab-1" => request_id,
-            other => panic!("expected retry release command, got {other:?}"),
+            })) if tab_id == "tab-1" => request_id,
+            other => panic!("expected retry ReleaseTakeover intent, got {other:?}"),
         };
         store.apply_browser_update(BrowserUpdate::OpResult {
             key: "boot-b1".into(),
             request_id: ok_req_id,
             ok: true,
-            message: "Browser `release` applied.".into(),
+            message: "Browser takeover released on `tab-1`.".into(),
             blocked_by_takeover: false,
         });
         assert!(matches!(
@@ -595,17 +591,17 @@ fn takeover_yield_lifecycle_opens_viewport_resumes_and_cancels_cleanly() {
         ));
         assert!(!store.browser.with_untracked(|b| b.open));
 
-        // 4. Reopen and verify Cancel Takeover also gates `reject` on confirmed `release`.
+        // 4. Reopen and verify Cancel Takeover also gates `reject` on confirmed authenticated release.
         store.open_browser_viewport(Some("boot-b1".into()), Some("tab-1".into()), None);
         let _ = rx.try_recv(); // drain RefreshFrame
         store.cancel_browser_takeover();
         let cancel_req_id = match rx.try_recv() {
             Ok(Intent::Browser(BrowserIntent {
                 request_id,
-                op: BrowserOp::Ctl { command },
+                op: BrowserOp::ReleaseTakeover { tab_id },
                 ..
-            })) if command == "release tab-1" => request_id,
-            other => panic!("expected cancel release command, got {other:?}"),
+            })) if tab_id == "tab-1" => request_id,
+            other => panic!("expected cancel ReleaseTakeover intent, got {other:?}"),
         };
         assert!(rx.try_recv().is_err(), "cancel must wait for release ack");
         store.apply_browser_update(BrowserUpdate::OpResult {
@@ -691,10 +687,10 @@ fn takeover_and_high_impact_yields_on_same_tab_never_cross_approve() {
         let rel_id = match rx.try_recv() {
             Ok(Intent::Browser(BrowserIntent {
                 request_id,
-                op: BrowserOp::Ctl { .. },
+                op: BrowserOp::ReleaseTakeover { .. },
                 ..
             })) => request_id,
-            other => panic!("expected release ctl, got {other:?}"),
+            other => panic!("expected authenticated ReleaseTakeover intent, got {other:?}"),
         };
         store.apply_browser_update(BrowserUpdate::OpResult {
             key: "boot-mix".into(),

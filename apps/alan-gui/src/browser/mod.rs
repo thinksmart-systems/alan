@@ -502,10 +502,15 @@ pub struct BrowserActPayload {
     pub delta_y: Option<i32>,
 }
 
-/// Operation dispatched through the `aP` worker onto `/mnt/browser`.
+/// Operation dispatched through the `aP` worker onto `/mnt/browser` (or the authenticated
+/// Host local command socket for privileged takeover release).
 #[derive(Debug)]
 pub enum BrowserOp {
     RefreshFrame {
+        tab_id: String,
+    },
+    /// Authenticate and release human takeover via `LocalRequest::ReleaseBrowserTakeover`.
+    ReleaseTakeover {
         tab_id: String,
     },
     Ctl {

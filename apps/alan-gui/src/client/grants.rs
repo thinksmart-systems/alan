@@ -52,7 +52,7 @@ impl HostMountGrantItem {
 }
 
 #[derive(Deserialize)]
-struct LocalRevokeResponse {
+struct LocalControlResponse {
     boot_id: String,
     error: Option<String>,
 }
@@ -108,42 +108,66 @@ impl Session {
         out
     }
 
-    /// Revoke an active Host Mount grant (including JIT Read-Only Leases) through the Host
-    /// command socket (`LocalRequest::RevokeHostMount`).
-    pub async fn revoke_host_mount(&self, grant_id: &str) -> Result<()> {
-        ensure!(!grant_id.trim().is_empty(), "grant id cannot be empty");
-        let req = serde_json::json!({
-            "op": "revoke_host_mount",
-            "grant_id": grant_id,
-        });
+    async fn call_local_host_control(&self, req: Value, op_label: &str) -> Result<()> {
         let req_bytes = serde_json::to_vec(&req)?;
         let sock_path = socket_path(&self.runtime_dir);
-        let resp: LocalRevokeResponse = tokio::time::timeout(CONNECT_TIMEOUT, async {
+        let resp: LocalControlResponse = tokio::time::timeout(CONNECT_TIMEOUT, async {
             let mut stream = UnixStream::connect(&sock_path)
                 .await
-                .context("connect to Host socket for revocation")?;
+                .with_context(|| format!("connect to Host socket for {op_label}"))?;
             stream.write_u32(req_bytes.len() as u32).await?;
             stream.write_all(&req_bytes).await?;
             let len = stream.read_u32().await? as usize;
             ensure!(
                 len <= MAX_LOCAL_RESPONSE_BYTES,
-                "Host revocation response too large"
+                "Host {op_label} response too large"
             );
             let mut buf = vec![0u8; len];
             stream.read_exact(&mut buf).await?;
-            serde_json::from_slice(&buf).context("decode Host revocation response")
+            serde_json::from_slice(&buf).with_context(|| format!("decode Host {op_label} response"))
         })
         .await
-        .context("timed out waiting for Host Mount Service")??;
+        .with_context(|| format!("timed out waiting for Host {op_label}"))??;
 
         ensure!(
             resp.boot_id == self.boot_id,
-            "Host revocation response belongs to another boot"
+            "Host {op_label} response belongs to another boot"
         );
         if let Some(err) = resp.error {
             bail!("{err}");
         }
         Ok(())
+    }
+
+    /// Revoke an active Host Mount grant (including JIT Read-Only Leases) through the Host
+    /// command socket (`LocalRequest::RevokeHostMount`).
+    pub async fn revoke_host_mount(&self, grant_id: &str) -> Result<()> {
+        ensure!(!grant_id.trim().is_empty(), "grant id cannot be empty");
+        self.call_local_host_control(
+            serde_json::json!({
+                "op": "revoke_host_mount",
+                "grant_id": grant_id,
+            }),
+            "revocation",
+        )
+        .await
+    }
+
+    /// Authenticate and release an active `/mnt/browser` human takeover lock through the Host
+    /// command socket (`LocalRequest::ReleaseBrowserTakeover`).
+    pub async fn release_browser_takeover(&self, tab_id: &str) -> Result<()> {
+        ensure!(
+            crate::browser::valid_tab_id(tab_id),
+            "invalid browser tab id `{tab_id}`"
+        );
+        self.call_local_host_control(
+            serde_json::json!({
+                "op": "release_browser_takeover",
+                "tab_id": tab_id,
+            }),
+            "browser takeover release",
+        )
+        .await
     }
 }
 
@@ -225,5 +249,22 @@ mod tests {
         session.revoke_host_mount("hm-9").await.unwrap();
         server.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn release_browser_takeover_rejects_invalid_tab_id_before_dialing() {
+        let fs = Arc::new(MemFs::writable());
+        let session = Session {
+            shell: Shell::new(InProcessTransport::new(fs)),
+            boot_id: "boot-invalid-tab".into(),
+            runtime_dir: std::path::PathBuf::from("/tmp/nonexistent-alan-runtime"),
+        };
+        for bad in ["", "tab 1", "../escape", "tab/1"] {
+            let err = session.release_browser_takeover(bad).await.unwrap_err();
+            assert!(
+                err.to_string().contains("invalid browser tab id"),
+                "expected validation failure for `{bad}`, got {err:#}"
+            );
+        }
     }
 }

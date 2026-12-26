@@ -323,14 +323,14 @@ impl Store {
         });
     }
 
-    /// Complete human takeover: write `release <tab_id>` to `/mnt/browser/ctl` and gate the
-    /// linked AgentFS takeover Yield approval + viewport close on confirmed `release` success.
+    /// Complete human takeover: authenticate `release_browser_takeover` through the Host command
+    /// plane and gate the linked AgentFS takeover Yield approval + viewport close on confirmed success.
     pub fn resume_agent_after_takeover(&self) {
         self.resolve_browser_takeover(true);
     }
 
-    /// Cancel human takeover: write `release <tab_id>` to `/mnt/browser/ctl` and gate the
-    /// linked AgentFS takeover Yield rejection + viewport close on confirmed `release` success.
+    /// Cancel human takeover: authenticate `release_browser_takeover` through the Host command
+    /// plane and gate the linked AgentFS takeover Yield rejection + viewport close on confirmed success.
     pub fn cancel_browser_takeover(&self) {
         self.resolve_browser_takeover(false);
     }
@@ -356,17 +356,15 @@ impl Store {
                 });
                 b.last_error = None;
                 b.last_notice = Some(if approve {
-                    "Releasing human takeover on /mnt/browser…".to_string()
+                    "Releasing human takeover via Host control…".to_string()
                 } else {
-                    "Cancelling human takeover on /mnt/browser…".to_string()
+                    "Cancelling human takeover via Host control…".to_string()
                 });
             });
             self.send(Intent::Browser(BrowserIntent {
                 key,
                 request_id: req_id,
-                op: BrowserOp::Ctl {
-                    command: format!("release {tab_id}"),
-                },
+                op: BrowserOp::ReleaseTakeover { tab_id },
             }));
             return;
         }

@@ -518,7 +518,10 @@ fn run_single_gui_seed(seed: u64) {
                     harness.with_agent(move |_| {
                         for cmd in captured {
                             let is_frame = matches!(cmd.op, BrowserOp::RefreshFrame { .. });
-                            let is_ctl = matches!(cmd.op, BrowserOp::Ctl { .. });
+                            let is_ctl = matches!(
+                                cmd.op,
+                                BrowserOp::Ctl { .. } | BrowserOp::ReleaseTakeover { .. }
+                            );
                             let req_id = cmd.request_id;
                             let rejected =
                                 reject_intent(cmd, "Agent unavailable. Operation withheld.".into());
@@ -942,8 +945,8 @@ fn worker_reject_write_unwedges_browser_frame_and_takeover_release() {
     bridge.send(Intent::Browser(crate::browser::BrowserIntent {
         key: "boot-unattached".into(),
         request_id: 42,
-        op: BrowserOp::Ctl {
-            command: "release tab-1".into(),
+        op: BrowserOp::ReleaseTakeover {
+            tab_id: "tab-1".into(),
         },
     }));
 
