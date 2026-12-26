@@ -115,21 +115,60 @@ def classify_changed_files(
     }
 
 
+GIT_REPO_ENV_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+)
+
+
+def _clean_git_env() -> dict[str, str]:
+    """Return a copy of os.environ without git-hook repository overrides."""
+    return {k: v for k, v in os.environ.items() if k not in GIT_REPO_ENV_VARS}
+
+
 def resolve_diff_base(root: Path, base: str | None) -> str:
     """Resolve the git commit to diff against; fail closed if an explicit base does not exist."""
+    env = _clean_git_env()
     if base is not None:
-        if subprocess.run(["git", "rev-parse", "--verify", f"{base}^{{commit}}"], cwd=root, capture_output=True).returncode != 0:
+        if (
+            subprocess.run(
+                ["git", "rev-parse", "--verify", f"{base}^{{commit}}"],
+                cwd=root,
+                env=env,
+                capture_output=True,
+            ).returncode
+            != 0
+        ):
             raise ValueError(f"base ref `{base}` does not resolve to a commit")
         ref = base
     else:
         ref = ""
         for candidate in ("origin/main", "main"):
-            if subprocess.run(["git", "rev-parse", "--verify", f"{candidate}^{{commit}}"], cwd=root, capture_output=True).returncode == 0:
+            if (
+                subprocess.run(
+                    ["git", "rev-parse", "--verify", f"{candidate}^{{commit}}"],
+                    cwd=root,
+                    env=env,
+                    capture_output=True,
+                ).returncode
+                == 0
+            ):
                 ref = candidate
                 break
         if not ref:
             raise ValueError("could not resolve default base ref (`origin/main` or `main`); pass `--base <ref>`")
-    mb = subprocess.run(["git", "merge-base", ref, "HEAD"], cwd=root, capture_output=True, text=True)
+    mb = subprocess.run(
+        ["git", "merge-base", ref, "HEAD"],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
     if mb.returncode != 0 or not mb.stdout.strip():
         raise ValueError(f"could not determine merge-base between `{ref}` and HEAD")
     return mb.stdout.strip()
@@ -137,12 +176,13 @@ def resolve_diff_base(root: Path, base: str | None) -> str:
 
 def git_changed_files(root: Path, base: str | None) -> list[str]:
     files: set[str] = set()
+    env = _clean_git_env()
     diff_base = resolve_diff_base(root, base)
     for args in (
         ["git", "diff", "--name-only", "--no-renames", diff_base],
         ["git", "ls-files", "--others", "--exclude-standard"],
     ):
-        proc = subprocess.run(args, cwd=root, capture_output=True, text=True, check=True)
+        proc = subprocess.run(args, cwd=root, env=env, capture_output=True, text=True, check=True)
         for line in proc.stdout.splitlines():
             line = line.strip()
             if line:

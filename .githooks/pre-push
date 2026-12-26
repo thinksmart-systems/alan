@@ -2,6 +2,10 @@
 set -euo pipefail
 
 ROOT="$(git rev-parse --show-toplevel)"
+# Strip git-hook repository overrides so child quality/test scripts resolve git
+# state from $ROOT (or their own temp repos) and never mutate the caller's .git/config.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
+    GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
 cd "$ROOT"
 
 "$ROOT/scripts/check-quality.sh"
