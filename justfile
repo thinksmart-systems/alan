@@ -275,6 +275,10 @@ harness-autonomy:
 harness-autonomy-ci:
     bash scripts/harness/run_autonomy_suite.sh --ci-blocking
 
+# Offline product E2E and behavior checks using a fresh native GUI and Host (macOS)
+product-gate:
+    python3 -B scripts/harness/product_gate.py
+
 # Run self-eval profile regression in local mode
 self-eval:
     bash scripts/harness/run_self_eval_suite.sh --mode local

@@ -971,4 +971,6 @@ pub(crate) use surface::hint;
 #[path = "desktop_tests.rs"]
 mod desktop_tests;
 #[cfg(test)]
+mod product_gate;
+#[cfg(test)]
 mod tests;

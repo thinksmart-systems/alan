@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, master]
   pull_request:
-    branches: [main, master]
+    branches: [main, master, 'stack/**']
 
 permissions:
   contents: read
@@ -58,7 +58,7 @@ jobs:
             fi
           }
           {
-            echo "rust=$(match '^(justfile$|ast-grep/|\.cargo/|\.config/|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|clippy\.toml|rustfmt\.toml|deploy/|packaging/|crates/|fuzz/|docs/harness/scenarios/|docs/harness/self_eval/.*[.]env$|scripts/|\.github/workflows/(ci|promote-stable|_release-build|release|release-beta)\.yml)')"
+            echo "rust=$(match '^(justfile$|ast-grep/|\.cargo/|\.config/|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|clippy\.toml|rustfmt\.toml|deploy/|packaging/|crates/|fuzz/|docs/harness/scenarios/|docs/harness/self_eval/.*[.]env$|scripts/|\.github/workflows/(ci|_product-gate|promote-stable|_release-build|release|release-beta)\.yml)')"
             echo "gui=$(match '^(Cargo\.toml|Cargo\.lock|\.cargo/|apps/alan-gui/|crates/ap/|crates/shell/|crates/agent-protocol/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
             echo "ios=$(match '^(Cargo\.toml|Cargo\.lock|\.cargo/|apps/alan-ios/|crates/ap/|crates/shell/|crates/agent-protocol/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
             echo "apns=$(match '^(services/apns-wake-bridge/|\.github/workflows/ci\.yml)')"
@@ -219,6 +219,11 @@ jobs:
           cargo test --manifest-path apps/alan-ios/Cargo.toml --locked
           xcrun --sdk iphoneos clang -target arm64-apple-ios17.0 -fsyntax-only -fobjc-arc -Wall -Wextra -Werror -x objective-c apps/alan-ios/src/ios_qr_scanner.m
           bash apps/alan-ios/scripts/test-ota-tailscale.sh
+
+  product:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.gui == 'true'
+    uses: ./.github/workflows/_product-gate.yml
 
   alan-gui-linux:
     name: Alan GUI Check (ubuntu-latest)
@@ -529,7 +534,7 @@ jobs:
   required-quality:
     name: Repository Quality Gate
     if: always()
-    needs: [changes, quality, rust-quality-macos, test, harness-autonomy, self-eval, alan-gui-linux, apns-wake-bridge, formal-check, openspec, build]
+    needs: [changes, quality, rust-quality-macos, test, harness-autonomy, self-eval, product, alan-gui-linux, apns-wake-bridge, formal-check, openspec, build]
     runs-on: ubuntu-slim
     steps:
       - name: Require verification and the applicable release builds
@@ -545,6 +550,7 @@ jobs:
             .test.result == "success" and
             gate(.changes.outputs.rust == "true"; ."harness-autonomy") and
             gate(.changes.outputs.rust == "true"; ."self-eval") and
+            gate(.changes.outputs.rust == "true" or .changes.outputs.gui == "true"; .product) and
             gate(.changes.outputs.gui == "true"; ."alan-gui-linux") and
             gate(.changes.outputs.apns == "true"; ."apns-wake-bridge") and
             gate(.changes.outputs.formal == "true"; ."formal-check") and
