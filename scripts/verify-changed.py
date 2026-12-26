@@ -139,7 +139,7 @@ def git_changed_files(root: Path, base: str | None) -> list[str]:
     files: set[str] = set()
     diff_base = resolve_diff_base(root, base)
     for args in (
-        ["git", "diff", "--name-only", diff_base],
+        ["git", "diff", "--name-only", "--no-renames", diff_base],
         ["git", "ls-files", "--others", "--exclude-standard"],
     ):
         proc = subprocess.run(args, cwd=root, capture_output=True, text=True, check=True)

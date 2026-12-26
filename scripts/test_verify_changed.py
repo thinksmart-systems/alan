@@ -81,6 +81,36 @@ class VerifyChangedTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not resolve to a commit"):
                 MOD.resolve_diff_base(repo, "origin/nonexistent-branch")
 
+    def test_renamed_file_across_crates_includes_source_and_dest(self):
+        import subprocess, tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@alan.local"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+            (repo / "crates/ap/tests").mkdir(parents=True)
+            (repo / "crates/alan/tests").mkdir(parents=True)
+            src = repo / "crates/ap/tests/example.rs"
+            src.write_text("fn main() {}\n")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+            base_sha = subprocess.check_output(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+            ).strip()
+            subprocess.run(
+                ["git", "-C", str(repo), "mv", "crates/ap/tests/example.rs", "crates/alan/tests/example.rs"],
+                check=True,
+            )
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "move"], check=True)
+            changed = MOD.git_changed_files(repo, base_sha)
+            self.assertIn("crates/ap/tests/example.rs", changed)
+            self.assertIn("crates/alan/tests/example.rs", changed)
+            plan = MOD.classify_changed_files(changed, self.pkg_dirs, self.rev_deps)
+            self.assertIn("alan-ap", plan["affected_crates"])
+            self.assertTrue(plan["check_gui"])
+            self.assertTrue(plan["check_ios"])
+
     def test_docs_only_change_skips_cargo_builds(self):
         plan = MOD.classify_changed_files(["docs/README.md"], self.pkg_dirs, self.rev_deps)
         self.assertFalse(plan["full_workspace"])
