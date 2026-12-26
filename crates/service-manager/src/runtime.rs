@@ -16,6 +16,7 @@ use uuid::Uuid;
 pub(crate) mod boot_setup;
 mod config;
 pub(crate) mod embed_mounts;
+pub(crate) mod package_control;
 mod packages;
 pub(crate) mod packages_fileserver;
 pub(crate) mod service_activation;
@@ -120,9 +121,21 @@ impl ServiceManager {
             Some(manifest) => manifest,
             None => BootManifest::system().context("load system /lib/boot units")?,
         };
+        let credential_probe = config.credential_probe.clone();
+        let remote_fetcher = config.remote_fetcher.clone();
+        let official_tap_override = config.official_tap_override.clone();
         let (package_bootstrap, package_service) =
             if config.in_memory_stores && config.package_store.is_none() {
                 let service = PackageService::in_memory();
+                if let Some(probe) = credential_probe {
+                    service.set_credential_probe(probe);
+                }
+                if let Some(fetcher) = remote_fetcher {
+                    service.set_remote_fetcher(fetcher);
+                }
+                if let Some((url, root_json)) = official_tap_override {
+                    service.with_official_tap_override(url, root_json)?;
+                }
                 seed_preinstalled_packages(&service)?;
                 (None, service)
             } else {
@@ -130,6 +143,15 @@ impl ServiceManager {
                 let open = package_bootstrap.opener(config.package_store.take());
                 let service = tokio::task::spawn_blocking(move || {
                     let service = open()?;
+                    if let Some(probe) = credential_probe {
+                        service.set_credential_probe(probe);
+                    }
+                    if let Some(fetcher) = remote_fetcher {
+                        service.set_remote_fetcher(fetcher);
+                    }
+                    if let Some((url, root_json)) = official_tap_override {
+                        service.with_official_tap_override(url, root_json)?;
+                    }
                     seed_preinstalled_packages(&service)?;
                     Ok::<_, anyhow::Error>(service)
                 })

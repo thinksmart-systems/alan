@@ -14,6 +14,7 @@ mod local;
 pub mod macos_nfs_reification;
 mod one_shot;
 pub mod paths;
+pub mod remote_fetcher;
 pub mod remote_iroh;
 pub mod reset;
 mod secret_store;
@@ -61,5 +62,6 @@ pub use macos_nfs_reification::{
 };
 pub use one_shot::{account_models, complete_one_shot_prompt};
 pub use paths::{AgentRuntimeStorePaths, HostStorePaths, SystemStorePaths};
+pub use remote_fetcher::{ConfinedFetchLimits, ConfinedRemoteFetcher};
 pub use reset::{ResetReport, ResetScope, reset_alan_stores};
 pub use secret_store::{EphemeralAdcFile, SecretStore, apply_profile_to_config};

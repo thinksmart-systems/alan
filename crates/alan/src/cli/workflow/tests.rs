@@ -599,9 +599,7 @@ async fn cli_init_self_iterate_and_release_prep_require_grants_and_render_safe_p
 async fn quartermaster_self_iterate_and_release_prep_skills_pass_snapshot_and_q_install() {
     use crate::cli::q::{QAction, QArgs, run_with_service};
     use alan_agent_engine::skills::{SkillScope, parse_skill_metadata};
-    use alan_service_manager::{
-        PackageCommand, PackageExportKind, PackageService, PackageSnapshot,
-    };
+    use alan_service_manager::{PackageCommand, PackageService, PackageSnapshot};
 
     let packages_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../service-manager/packages");
     let q_service = PackageService::ephemeral().unwrap();
@@ -627,9 +625,9 @@ async fn quartermaster_self_iterate_and_release_prep_skills_pass_snapshot_and_q_
             .unwrap();
         assert!(install.success, "{pkg_id}: {}", install.message);
         let record = install.package.unwrap();
-        assert_eq!(record.export_kind, PackageExportKind::Skill);
-        assert_eq!(record.exports.len(), 1);
-        assert_eq!(record.exports[0].skill_id, pkg_id);
+        assert!(record.facets.has_manuals() && !record.facets.has_runtime_capabilities());
+        assert_eq!(record.facets.manuals.len(), 1);
+        assert_eq!(record.facets.manuals[0].skill_id, pkg_id);
 
         let lease = service.acquire(pkg_id).unwrap();
         let shell = alan_shell::Shell::new(alan_ap::InProcessTransport::new(
@@ -666,7 +664,9 @@ async fn quartermaster_self_iterate_and_release_prep_skills_pass_snapshot_and_q_
                 action: QAction::Install {
                     name: None,
                     catalog_only: false,
-                    path: pkg_dir,
+                    expected_tree_sha256: None,
+                    json: false,
+                    source: pkg_dir.to_string_lossy().into_owned(),
                 },
             },
         )
@@ -685,7 +685,7 @@ async fn quartermaster_self_iterate_and_release_prep_skills_pass_snapshot_and_q_
     .unwrap();
     assert!(list_out.contains("alan-self-iterate"), "{list_out}");
     assert!(list_out.contains("alan-release-prep"), "{list_out}");
-    assert!(list_out.contains("export=skill"), "{list_out}");
+    assert!(list_out.contains("facets=manuals"), "{list_out}");
 }
 
 #[tokio::test]

@@ -1,6 +1,43 @@
-use super::*;
-use alan_service_manager::FileserverGrantDir;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use alan_service_manager::{
+    CredentialProbe, FileserverGrantDir, FileserverMountAccess, PackageRiskFlag, PackageService,
+    RootBindingMode,
+};
+use anyhow::Result;
 use clap::Parser;
+use serde_json::{Value, json};
+
+use super::*;
+
+#[derive(Parser)]
+struct QCli {
+    #[command(flatten)]
+    q: QArgs,
+}
+
+#[derive(Debug, Default)]
+struct TestCredentialProbe(Mutex<BTreeSet<String>>);
+
+impl TestCredentialProbe {
+    fn set(&self, id: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string());
+    }
+}
+
+impl CredentialProbe for TestCredentialProbe {
+    fn has_credential(&self, credential_id: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(credential_id)
+    }
+}
 
 async fn run_q(service: &Arc<PackageService>, action: QAction) -> Result<String> {
     run_with_service(service, QArgs { action }).await
@@ -17,7 +54,9 @@ async fn install_q(
         QAction::Install {
             name: name.map(str::to_string),
             catalog_only,
-            path: path.to_path_buf(),
+            expected_tree_sha256: None,
+            json: false,
+            source: path.to_string_lossy().into_owned(),
         },
     )
     .await
@@ -26,7 +65,7 @@ async fn install_q(
 async fn enable_q(
     service: &Arc<PackageService>,
     package_id: &str,
-    access: Option<FileserverAccessArg>,
+    access: Option<ServiceAccessArg>,
     allow_network: bool,
 ) -> Result<String> {
     run_q(
@@ -37,9 +76,7 @@ async fn enable_q(
             allow_network,
             grant_dirs: Vec::new(),
             allow_local_unix_sockets: false,
-            mcp2fs: false,
-            allow_calls: false,
-            skills_only: false,
+            manuals_only: false,
         },
     )
     .await
@@ -53,10 +90,10 @@ async fn cli_q_install_list_sync_upgrade_and_uninstall_round_trip() {
     std::fs::write(
         pkg_dir.path().join("alan-package.toml"),
         r#"
-kind = "tool"
+schema_version = 2
 description = "CLI q test tool"
 
-[tool]
+[[commands]]
 name = "cli_probe"
 description = "Probe tool"
 entrypoint = "bin/probe.sh"
@@ -82,7 +119,8 @@ parameters = { type = "object" }
         .await
         .unwrap();
     assert!(listing.contains("cli-probe-pack"), "{listing}");
-    assert!(listing.contains("export=tool"), "{listing}");
+    assert!(listing.contains("facets=commands"), "{listing}");
+    assert!(listing.contains("commands=cli_probe"), "{listing}");
 
     std::fs::write(
         pkg_dir.path().join("bin/probe.sh"),
@@ -93,6 +131,9 @@ parameters = { type = "object" }
         &service,
         QAction::Sync {
             name: Some("cli-probe-pack".to_string()),
+            locked: false,
+            lock_file: None,
+            json: false,
             path: Some(pkg_dir.path().to_path_buf()),
         },
     )
@@ -112,213 +153,299 @@ parameters = { type = "object" }
 }
 
 #[tokio::test]
-async fn cli_q_install_list_and_inspect_displays_fileserver_package() {
+async fn cli_q_handles_composable_v2_package_and_secret_readiness_without_leaking_secrets() {
     let service = PackageService::ephemeral().unwrap();
-    let pkg_dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(pkg_dir.path().join("bin")).unwrap();
-    std::fs::write(
-        pkg_dir.path().join("alan-package.toml"),
-        r#"
-schema_version = 1
-kind = "fileserver"
-version = "0.1.0"
-description = "Demo fileserver plugin"
+    let probe = Arc::new(TestCredentialProbe::default());
+    service.set_credential_probe(probe.clone());
 
-[fileserver]
-id = "demo-fs"
-entrypoint = "bin/demo-fs"
-allow_network = true
-network_domains = ["api.github.com"]
-timeout_secs = 20
-max_message_bytes = 65536
-
-[fileserver.transport]
-type = "stdio"
-args = ["--serve"]
-"#,
-    )
-    .unwrap();
-    std::fs::write(pkg_dir.path().join("bin/demo-fs"), "#!/bin/sh\nexit 0\n").unwrap();
-
-    let installed = install_q(&service, Some("demo-fileserver"), false, pkg_dir.path())
-        .await
-        .unwrap();
-    assert!(
-        installed.starts_with("installed demo-fileserver"),
-        "{installed}"
-    );
-
-    let listing = run_q(&service, QAction::List { json: false })
-        .await
-        .unwrap();
-    assert!(listing.contains("demo-fileserver"), "{listing}");
-    assert!(listing.contains("export=fileserver"), "{listing}");
-    assert!(
-        listing.contains("fileserver=demo-fs(stdio)"),
-        "expected fileserver summary in listing: {listing}"
-    );
-
-    let inspected = run_q(
-        &service,
-        QAction::Inspect {
-            package_id: "demo-fileserver".to_string(),
-            json: false,
-        },
-    )
-    .await
-    .unwrap();
-    assert!(inspected.contains("export_kind: fileserver"), "{inspected}");
-    assert!(inspected.contains("service_id: demo-fs"), "{inspected}");
-    assert!(
-        inspected.contains("srv_handle: /srv/demo-fs"),
-        "{inspected}"
-    );
-    assert!(
-        inspected.contains("mount_path: /mnt/demo-fs"),
-        "{inspected}"
-    );
-    assert!(inspected.contains("transport: stdio"), "{inspected}");
-    assert!(
-        inspected.contains("network_domains: api.github.com"),
-        "{inspected}"
-    );
-}
-
-#[tokio::test]
-async fn cli_q_install_auto_attaches_companion_skills_and_enable_disable_controls_runtime() {
-    let service = PackageService::ephemeral().unwrap();
     let pkg_dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(pkg_dir.path().join("bin")).unwrap();
     std::fs::create_dir_all(pkg_dir.path().join("skills/guide")).unwrap();
     std::fs::write(
         pkg_dir.path().join("alan-package.toml"),
         r#"
-schema_version = 1
-kind = "fileserver"
-version = "0.1.0"
-[fileserver]
-id = "guidefs"
-entrypoint = "bin/guidefs"
+schema_version = 2
+version = "0.2.0"
+description = "Composable demo package"
+
+[manuals]
+paths = ["skills/guide"]
+
+[[commands]]
+name = "demo_cli"
+description = "Demo CLI helper"
+entrypoint = "bin/demo-cli"
+arguments = "argv"
 allow_network = true
-[fileserver.transport]
+network_domains = ["api.example.com"]
+required_secrets = [{ env = "DEMO_API_TOKEN", credential_id = "demo-api-token" }]
+
+[[services]]
+id = "demo-fs"
+protocol = "ap"
+entrypoint = "bin/demo-fs"
+allow_network = true
+network_domains = ["api.example.com"]
+timeout_secs = 20
+max_message_bytes = 65536
+
+[services.transport]
 type = "stdio"
+args = ["--serve"]
 "#,
     )
     .unwrap();
-    std::fs::write(pkg_dir.path().join("bin/guidefs"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::write(
+        pkg_dir.path().join("bin/demo-cli"),
+        "#!/bin/sh\necho '{}'\n",
+    )
+    .unwrap();
+    std::fs::write(pkg_dir.path().join("bin/demo-fs"), "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::write(
         pkg_dir.path().join("skills/guide/SKILL.md"),
-        "---\nname: guide\ndescription: Guide companion skill.\n---\nSetup guide.\n",
+        "---\nname: guide\ndescription: Composable guide manual.\n---\nDetailed manual.\n",
     )
     .unwrap();
 
-    // 1. Default `alan q install` attaches Companion Skills (`SkillsOnly`) while keeping runtime inactive.
-    let installed = install_q(&service, Some("guide-pack"), false, pkg_dir.path())
+    // 1. Install auto-attaches read-only `manuals` and keeps runtime inactive.
+    let installed = install_q(&service, Some("demo-pack"), false, pkg_dir.path())
         .await
         .unwrap();
     assert!(
-        installed.contains("root_skills: attached (guide)"),
+        installed.contains("root_manuals: attached (guide)"),
         "{installed}"
     );
     assert!(installed.contains("runtime: inactive"), "{installed}");
     assert_eq!(
-        service.root_binding("guide-pack").unwrap().unwrap().mode,
-        RootBindingMode::SkillsOnly
+        service.root_binding("demo-pack").unwrap().unwrap().mode,
+        RootBindingMode::Manuals
     );
 
-    let inspected = run_q(
+    // 2. Inspect shows facets + secret readiness (`present=false`, then `present=true`).
+    let before = run_q(
         &service,
         QAction::Inspect {
-            package_id: "guide-pack".to_string(),
+            package_id: "demo-pack".to_string(),
             json: false,
         },
     )
     .await
     .unwrap();
     assert!(
-        inspected.contains("root_binding: skills_only"),
-        "{inspected}"
+        before.contains("facets: manuals, commands, fileserver"),
+        "{before}"
     );
-    assert!(inspected.contains("companion_skills: guide"), "{inspected}");
+    assert!(before.contains("root_binding: manuals"), "{before}");
+    assert!(before.contains("service_id: demo-fs"), "{before}");
+    assert!(before.contains("srv_handle: /srv/demo-fs"), "{before}");
+    assert!(before.contains("mount_path: /mnt/demo-fs"), "{before}");
+    assert!(
+        before.contains("demo-api-token (env=DEMO_API_TOKEN, kind=secret, present=false)"),
+        "{before}"
+    );
 
-    // 2. `enable` without escalation defaults to `ReadOnly` and `allow_network = false`.
-    let enabled_ro = enable_q(&service, "guide-pack", None, false).await.unwrap();
+    probe.set("demo-api-token");
+    let after = run_q(
+        &service,
+        QAction::Inspect {
+            package_id: "demo-pack".to_string(),
+            json: true,
+        },
+    )
+    .await
+    .unwrap();
+    let parsed: Value = serde_json::from_str(&after).unwrap();
+    assert_eq!(
+        parsed["status"]["secrets"][0]["credential_id"],
+        "demo-api-token"
+    );
+    assert_eq!(parsed["status"]["secrets"][0]["present"], true);
+
+    // 3. Enable defaults to read_only + allow_network=false, then upgrades cleanly to rw+net.
+    let enabled_ro = enable_q(&service, "demo-pack", None, false).await.unwrap();
     assert!(enabled_ro.contains("access=read_only"), "{enabled_ro}");
     assert!(enabled_ro.contains("allow_network=false"), "{enabled_ro}");
 
-    // 3. Explicit `enable --access rw --allow-network` updates binding cleanly.
     let enabled_rw = enable_q(
         &service,
-        "guide-pack",
-        Some(FileserverAccessArg::ReadWrite),
+        "demo-pack",
+        Some(ServiceAccessArg::ReadWrite),
         true,
     )
     .await
     .unwrap();
     assert!(enabled_rw.contains("access=read_write"), "{enabled_rw}");
     assert!(enabled_rw.contains("allow_network=true"), "{enabled_rw}");
-    let list_rw = run_q(&service, QAction::List { json: false })
+
+    let list_out = run_q(&service, QAction::List { json: false })
         .await
         .unwrap();
-    assert!(list_rw.contains("root=active(rw,net)"), "{list_rw}");
-    assert!(list_rw.contains("companion_skills=guide"), "{list_rw}");
+    assert!(list_out.contains("root=active(rw,net)"), "{list_out}");
+    assert!(
+        list_out.contains("facets=manuals,commands,fileserver"),
+        "{list_out}"
+    );
 
-    // 4. `disable --keep-skills` downgrades back to `skills_only`; `disable` removes binding.
+    // 4. `disable --keep-manuals` downgrades back to `manuals`; `disable` removes binding.
     let kept = run_q(
         &service,
         QAction::Disable {
-            package_id: "guide-pack".to_string(),
-            keep_skills: true,
+            package_id: "demo-pack".to_string(),
+            keep_manuals: true,
         },
     )
     .await
     .unwrap();
-    assert!(kept.contains("skills_only"), "{kept}");
+    assert!(
+        kept.contains("downgraded `demo-pack` to `manuals`"),
+        "{kept}"
+    );
     assert_eq!(
-        service.root_binding("guide-pack").unwrap().unwrap().mode,
-        RootBindingMode::SkillsOnly
+        service.root_binding("demo-pack").unwrap().unwrap().mode,
+        RootBindingMode::Manuals
     );
 
     run_q(
         &service,
         QAction::Disable {
-            package_id: "guide-pack".to_string(),
-            keep_skills: false,
+            package_id: "demo-pack".to_string(),
+            keep_manuals: false,
         },
     )
     .await
     .unwrap();
-    assert!(service.root_binding("guide-pack").unwrap().is_none());
+    assert!(service.root_binding("demo-pack").unwrap().is_none());
+}
 
-    // 5. `--catalog-only` skips auto-attaching Root binding.
-    let cat_dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(cat_dir.path().join("bin")).unwrap();
-    std::fs::create_dir_all(cat_dir.path().join("skills/helper")).unwrap();
+#[tokio::test]
+async fn cli_q_retires_mcp2fs_flags_accepts_uniform_access_and_surfaces_unpinned_runner() {
+    // `--mcp2fs` and `--allow-calls` special cases are completely retired.
+    assert!(QCli::try_parse_from(["q", "enable", "example", "--mcp2fs"]).is_err());
+    assert!(QCli::try_parse_from(["q", "enable", "example", "--allow-calls"]).is_err());
+
+    // `--manuals-only` works alongside legacy `--skills-only` alias, and `--keep-manuals` / `--keep-skills`.
+    assert!(matches!(
+        QCli::try_parse_from(["q", "enable", "example", "--manuals-only"])
+            .unwrap()
+            .q
+            .action,
+        QAction::Enable {
+            manuals_only: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        QCli::try_parse_from(["q", "enable", "example", "--skills-only"])
+            .unwrap()
+            .q
+            .action,
+        QAction::Enable {
+            manuals_only: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        QCli::try_parse_from(["q", "disable", "example", "--keep-manuals"])
+            .unwrap()
+            .q
+            .action,
+        QAction::Disable {
+            keep_manuals: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        QCli::try_parse_from(["q", "disable", "example", "--keep-skills"])
+            .unwrap()
+            .q
+            .action,
+        QAction::Disable {
+            keep_manuals: true,
+            ..
+        }
+    ));
+
+    // Importing `mcp.json` with `npx -y` flags `unpinned_runner` and uses uniform `--access ro|rw`.
+    let packages = PackageService::ephemeral().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let mcp_json_path = temp.path().join("mcp.json");
     std::fs::write(
-        cat_dir.path().join("alan-package.toml"),
-        r#"
-kind = "tool"
-[tool]
-name = "cat_tool"
-description = "Cat"
-entrypoint = "bin/t.sh"
-parameters = { type = "object" }
-"#,
+        &mcp_json_path,
+        r#"{
+  "mcpServers": {
+    "demo-npx": {
+      "command": "npx",
+      "args": ["-y", "@example/mcp-server"]
+    }
+  }
+}"#,
     )
     .unwrap();
-    std::fs::write(cat_dir.path().join("bin/t.sh"), "#!/bin/sh\necho '{}'\n").unwrap();
-    std::fs::write(
-        cat_dir.path().join("skills/helper/SKILL.md"),
-        "---\nname: helper\ndescription: Helper.\n---\nBody.\n",
-    )
-    .unwrap();
-    let cat_out = install_q(&service, Some("cat-pack"), true, cat_dir.path())
+
+    let installed = install_q(&packages, None, false, &mcp_json_path)
         .await
         .unwrap();
-    assert!(cat_out.contains("catalog-only"), "{cat_out}");
-    assert!(service.root_binding("cat-pack").unwrap().is_none());
+    assert!(installed.contains("installed demo-npx"), "{installed}");
+    assert!(installed.contains("unpinned_runner"), "{installed}");
+    assert!(packages.root_binding("demo-npx").unwrap().is_none());
 
-    // Reinstalling the same or `--catalog-only` package preserves existing Active binding.
+    let record = packages.resolve("demo-npx").unwrap();
+    assert!(record.has_risk(PackageRiskFlag::UnpinnedRunner));
+
+    // Uniform `q enable demo-npx` activates read-only `/mnt/mcp/demo-npx`.
+    let ro_out = enable_q(&packages, "demo-npx", None, false).await.unwrap();
+    assert!(ro_out.contains("/mnt/mcp/demo-npx"), "{ro_out}");
+    assert!(ro_out.contains("access=read_only"), "{ro_out}");
+    assert!(ro_out.contains("risk=unpinned_runner"), "{ro_out}");
+
+    let binding_ro = packages.root_binding("demo-npx").unwrap().unwrap();
+    assert_eq!(binding_ro.mode, RootBindingMode::Active);
+    assert_eq!(binding_ro.access, FileserverMountAccess::ReadOnly);
+
+    // Uniform `q enable demo-npx --access rw` upgrades to read-write `/mnt/mcp/demo-npx`.
+    let rw_action = QCli::try_parse_from(["q", "enable", "demo-npx", "--access", "rw"])
+        .unwrap()
+        .q
+        .action;
+    let rw_out = run_q(&packages, rw_action).await.unwrap();
+    assert!(rw_out.contains("access=read_write"), "{rw_out}");
+    let binding_rw = packages.root_binding("demo-npx").unwrap().unwrap();
+    assert_eq!(binding_rw.mode, RootBindingMode::Active);
+    assert_eq!(binding_rw.access, FileserverMountAccess::ReadWrite);
+
+    let list_json = run_q(&packages, QAction::List { json: true })
+        .await
+        .unwrap();
+    let parsed: Vec<Value> = serde_json::from_str(&list_json).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0]["id"], "demo-npx");
+    assert_eq!(parsed[0]["facets"], json!(["mcp_bridge"]));
+    assert_eq!(parsed[0]["risk_flags"], json!(["unpinned_runner"]));
+    assert_eq!(parsed[0]["root_binding"], "active(rw)");
+    assert_eq!(parsed[0]["services"][0]["mount_path"], "/mnt/mcp/demo-npx");
+
+    let inspect_text = run_q(
+        &packages,
+        QAction::Inspect {
+            package_id: "demo-npx".to_string(),
+            json: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        inspect_text.contains("risk_flags: unpinned_runner"),
+        "{inspect_text}"
+    );
+    assert!(
+        inspect_text.contains("mount_path: /mnt/mcp/demo-npx"),
+        "{inspect_text}"
+    );
+}
+
+#[tokio::test]
+async fn cli_q_preserves_active_binding_on_reinstall_and_honors_catalog_only() {
+    let service = PackageService::ephemeral().unwrap();
     let repo_packages =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../service-manager/packages");
     let gh_pkg = repo_packages.join("github-fileserver");
@@ -326,7 +453,7 @@ parameters = { type = "object" }
     enable_q(
         &service,
         "github-fileserver",
-        Some(FileserverAccessArg::ReadWrite),
+        Some(ServiceAccessArg::ReadWrite),
         true,
     )
     .await
@@ -341,19 +468,48 @@ parameters = { type = "object" }
         );
         let preserved = service.root_binding("github-fileserver").unwrap().unwrap();
         assert_eq!(preserved.mode, RootBindingMode::Active);
-        let fs = preserved.fileserver.unwrap();
-        assert_eq!(fs.access, FileserverMountAccess::ReadWrite);
-        assert!(fs.allow_network);
+        assert_eq!(preserved.access, FileserverMountAccess::ReadWrite);
+        assert!(preserved.allow_network);
     }
 
-    // Non-network tool `--allow-network` fails cleanly.
-    assert!(enable_q(&service, "cat-pack", None, true).await.is_err());
-}
+    // Enabling preserves pre-existing host_grant_ids and allowed_mounts on the binding.
+    service
+        .bind_for_root(
+            "github-fileserver",
+            RootBindingMode::Active,
+            Some(alan_service_manager::RootActivationOptions {
+                access: FileserverMountAccess::ReadOnly,
+                allow_network: false,
+                host_grant_ids: vec!["repo-grant".to_string()],
+                allowed_mounts: vec!["/mnt/github".to_string()],
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    enable_q(
+        &service,
+        "github-fileserver",
+        Some(ServiceAccessArg::ReadWrite),
+        true,
+    )
+    .await
+    .unwrap();
+    let updated = service.root_binding("github-fileserver").unwrap().unwrap();
+    assert_eq!(updated.host_grant_ids, vec!["repo-grant".to_string()]);
+    assert_eq!(updated.allowed_mounts, vec!["/mnt/github".to_string()]);
 
-#[derive(Parser)]
-struct TestQCli {
-    #[command(flatten)]
-    q: QArgs,
+    // `--catalog-only` skips auto-attaching Root binding.
+    let cat_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cat_dir.path().join("SKILL.md"),
+        "---\nname: bare-manual\ndescription: Bare manual package.\n---\nBody.\n",
+    )
+    .unwrap();
+    let cat_out = install_q(&service, Some("bare-manual"), true, cat_dir.path())
+        .await
+        .unwrap();
+    assert!(cat_out.contains("catalog-only"), "{cat_out}");
+    assert!(service.root_binding("bare-manual").unwrap().is_none());
 }
 
 #[tokio::test]
@@ -382,13 +538,11 @@ type = "stdio"
         .unwrap();
 
     let data_root = tempfile::tempdir().unwrap();
-    let ro_dir = std::fs::canonicalize(data_root.path().join("ro-data"))
-        .ok()
-        .unwrap_or_else(|| {
-            let p = data_root.path().join("ro-data");
-            std::fs::create_dir_all(&p).unwrap();
-            std::fs::canonicalize(p).unwrap()
-        });
+    let ro_dir = {
+        let p = data_root.path().join("ro-data");
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::canonicalize(p).unwrap()
+    };
     let rw_dir = {
         let p = data_root.path().join("rw-data");
         std::fs::create_dir_all(&p).unwrap();
@@ -396,7 +550,7 @@ type = "stdio"
     };
 
     // Parse repeatable `--grant-dir` and `--allow-local-unix-sockets` via Clap.
-    let parsed = TestQCli::try_parse_from([
+    let parsed = QCli::try_parse_from([
         "q",
         "enable",
         "slowpage-fileserver",
@@ -417,11 +571,10 @@ type = "stdio"
         .root_binding("slowpage-fileserver")
         .unwrap()
         .unwrap();
-    let fs = binding.fileserver.unwrap();
-    assert_eq!(fs.access, FileserverMountAccess::ReadWrite);
-    assert!(fs.allow_local_unix_sockets);
+    assert_eq!(binding.access, FileserverMountAccess::ReadWrite);
+    assert!(binding.allow_local_unix_sockets);
     assert_eq!(
-        fs.grant_dirs,
+        binding.grant_dirs,
         vec![
             FileserverGrantDir {
                 path: ro_dir.clone(),
@@ -444,15 +597,15 @@ type = "stdio"
     .await
     .unwrap();
     assert!(
-        inspected.contains("root_fileserver_allow_local_unix_sockets: true"),
+        inspected.contains("root_allow_local_unix_sockets: true"),
         "{inspected}"
     );
     assert!(
-        inspected.contains(&format!("{}:ro", ro_dir.display())),
-        "{inspected}"
-    );
-    assert!(
-        inspected.contains(&format!("{}:rw", rw_dir.display())),
+        inspected.contains(&format!(
+            "root_grant_dirs: {}:ro, {}:rw",
+            ro_dir.display(),
+            rw_dir.display()
+        )),
         "{inspected}"
     );
 
@@ -462,13 +615,11 @@ type = "stdio"
             &service,
             QAction::Enable {
                 package_id: "slowpage-fileserver".to_string(),
-                access: Some(FileserverAccessArg::ReadOnly),
+                access: Some(ServiceAccessArg::ReadOnly),
                 allow_network: false,
                 grant_dirs: vec![format!("{bad}:ro")],
                 allow_local_unix_sockets: false,
-                mcp2fs: false,
-                allow_calls: false,
-                skills_only: false,
+                manuals_only: false,
             },
         )
         .await
@@ -487,13 +638,11 @@ type = "stdio"
                         &service,
                         QAction::Enable {
                             package_id: "slowpage-fileserver".to_string(),
-                            access: Some(FileserverAccessArg::ReadOnly),
+                            access: Some(ServiceAccessArg::ReadOnly),
                             allow_network: false,
                             grant_dirs: vec![candidate.display().to_string()],
                             allow_local_unix_sockets: false,
-                            mcp2fs: false,
-                            allow_calls: false,
-                            skills_only: false,
+                            manuals_only: false,
                         },
                     )
                     .await

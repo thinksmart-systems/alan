@@ -13,8 +13,8 @@ use alan_service_manager::desktopfs::{
     serve_io,
 };
 use alan_service_manager::{
-    FileserverLaunchGrant, FileserverManager, PackageCommand, PackageExportKind, PackageService,
-    PackageSnapshot,
+    FileserverLaunchGrant, FileserverManager, PackageCommand, PackageService, PackageSnapshot,
+    ServicePackageExport,
 };
 use alan_shell::Shell;
 use serde_json::{Value, json};
@@ -44,14 +44,19 @@ async fn desktop_fileserver_package_and_unix_nsh_agent_bridge_over_framed_ap() {
         .unwrap();
     assert!(installed.success, "{}", installed.message);
     let record = installed.package.unwrap();
-    assert_eq!(record.export_kind, PackageExportKind::Fileserver);
-    let export = record.fileserver_export.as_ref().unwrap();
+    assert!(record.facets.has_ap_services());
+    let export = record
+        .facets
+        .ap_services()
+        .next()
+        .and_then(ServicePackageExport::as_fileserver_export)
+        .unwrap();
     assert_eq!(export.service_id, DESKTOP_SRV_HANDLE);
     assert_eq!(export.entrypoint, "fileservers/desktop/bin");
     assert!(!export.allow_network);
     assert!(export.network_domains.is_empty());
-    assert_eq!(record.exports.len(), 1);
-    assert_eq!(record.exports[0].skill_id, "desktop-setup");
+    assert_eq!(record.facets.manuals.len(), 1);
+    assert_eq!(record.facets.manuals[0].skill_id, "desktop-setup");
 
     // 2. Stand up a real Unix domain socket mock `nsh-agent/0.3` server + `app.json`.
     let dir = tempfile::Builder::new()

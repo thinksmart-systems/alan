@@ -115,7 +115,7 @@ use crate::connection_profile::{
     ConnectionProfile, ConnectionsFile, first_party_provider_catalog, normalize_profile_settings,
     validate_profile_settings,
 };
-use crate::{PackageExportKind, PackageService, PackageState, ProviderPackageExport};
+use crate::{PackageService, PackageState, ProviderPackageExport};
 
 /// Prefix stored in [`ConnectionProfile::source`] for package-backed provider connections.
 pub const PROVIDER_PACKAGE_SOURCE_PREFIX: &str = "pkg:";
@@ -144,6 +144,9 @@ pub fn protocol_to_llm_provider(protocol: &str) -> Result<LlmProvider> {
         "gemini_generate_content" | "google_gemini_generate_content" | "gemini" => {
             Ok(LlmProvider::GoogleGeminiGenerateContent)
         }
+        "decisions_native" | "decisions-native" | "typesafe_evaluation" | "typesafe" => {
+            Ok(LlmProvider::TypesafeEvaluation)
+        }
         other => bail!("unsupported extension provider protocol `{other}`"),
     }
 }
@@ -163,13 +166,17 @@ pub fn validate_provider_package_for_profile(
         format!("provider package `{package_id}` is not installed or is retiring")
     })?;
     ensure!(
-        record.state == PackageState::Installed
-            && record.export_kind == PackageExportKind::Provider,
-        "package `{package_id}` is not an active provider package"
+        record.state == PackageState::Installed && !record.facets.llm_drivers.is_empty(),
+        "package `{package_id}` is not an active llm_drivers package"
     );
     let export = record
-        .provider_export
-        .with_context(|| format!("package `{package_id}` lacks a provider adapter export"))?;
+        .facets
+        .llm_drivers
+        .iter()
+        .find(|driver| protocol_to_llm_provider(&driver.protocol).ok() == Some(profile.provider))
+        .or_else(|| record.facets.llm_drivers.first())
+        .cloned()
+        .with_context(|| format!("package `{package_id}` lacks an llm_driver adapter export"))?;
     alan_llmfs::validate_base_url(&export.default_base_url)?;
     let expected_provider = protocol_to_llm_provider(&export.protocol)?;
     ensure!(
@@ -304,6 +311,7 @@ fn is_builtin_protocol_driver(provider: LlmProvider) -> bool {
             | LlmProvider::OpenAiResponses
             | LlmProvider::AnthropicMessages
             | LlmProvider::GoogleGeminiGenerateContent
+            | LlmProvider::TypesafeEvaluation
     )
 }
 
@@ -327,7 +335,9 @@ fn parse_builtin_provider_name(raw: &str) -> Option<LlmProvider> {
         "anthropic_messages" | "anthropic-messages" | "anthropic" => {
             Some(LlmProvider::AnthropicMessages)
         }
-        "typesafe_evaluation" | "typesafe" => Some(LlmProvider::TypesafeEvaluation),
+        "decisions_native" | "decisions-native" | "typesafe_evaluation" | "typesafe" => {
+            Some(LlmProvider::TypesafeEvaluation)
+        }
         _ => None,
     }
 }

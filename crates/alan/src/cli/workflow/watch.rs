@@ -14,8 +14,8 @@ use alan_service_manager::githubfs::{
     WORKER_PORT, new_routefs_transport,
 };
 use alan_service_manager::{
-    FileserverManager, FileserverMountAccess, PackageExportKind, PackageService,
-    RootFileserverActivation, prepare_fileserver_launch_grant, validate_package_id,
+    FileserverManager, FileserverMountAccess, PackageService, RootFileserverActivation,
+    ServicePackageExport, prepare_fileserver_launch_grant, validate_package_id,
 };
 use alan_shell::Shell;
 use anyhow::{Context, Result, bail, ensure};
@@ -223,18 +223,17 @@ pub async fn run_watch_with_stores_and_shutdown(
         None => std::env::current_exe().context("resolve current `alan` executable path")?,
     };
     let pkg_record = package_service.resolve(&args.fileserver_package)?;
-    ensure!(
-        pkg_record.export_kind == PackageExportKind::Fileserver,
-        "package `{}` is `{}` rather than `fileserver`",
-        args.fileserver_package,
-        pkg_record.export_kind.as_str()
-    );
-    let fs_export = pkg_record.fileserver_export.with_context(|| {
-        format!(
-            "fileserver package `{}` lacks a fileserver export",
-            args.fileserver_package
-        )
-    })?;
+    let fs_export = pkg_record
+        .facets
+        .ap_services()
+        .next()
+        .and_then(ServicePackageExport::as_fileserver_export)
+        .with_context(|| {
+            format!(
+                "package `{}` does not export an `ap` fileserver service",
+                args.fileserver_package
+            )
+        })?;
 
     let trust_posture = match manifest.trust {
         WorkflowTrustPosture::Governed => TrustPosture::Governed,

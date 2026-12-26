@@ -15,8 +15,7 @@ use crate::local_entry::LocalEntryService;
 use crate::runtime::embed_mounts::RESERVED_MNT_ROOTS;
 use crate::runtime::packages::prepare_fileserver_launch_grant;
 use crate::{
-    FileserverMountAccess, PackageExportKind, PackageService, PackageState, RootBindingMode,
-    validate_package_id,
+    FileserverMountAccess, PackageService, PackageState, RootBindingMode, validate_package_id,
 };
 
 #[derive(Clone)]
@@ -82,35 +81,38 @@ impl ServiceActivationAuthority for ProcessServiceActivation {
         let Ok(catalog) = self.packages.catalog() else {
             return Vec::new();
         };
-        let mut out = catalog
+        let mut out = Vec::new();
+        for record in catalog
             .packages
             .into_values()
-            .filter(|record| {
-                record.state == PackageState::Installed
-                    && record.export_kind == PackageExportKind::Fileserver
-            })
-            .filter_map(|record| {
-                let export = record.fileserver_export?;
-                if RESERVED_MNT_ROOTS.contains(&export.service_id.as_str()) {
-                    return None;
+            .filter(|record| record.state == PackageState::Installed)
+        {
+            for svc in record.facets.ap_services() {
+                if RESERVED_MNT_ROOTS.contains(&svc.id.as_str()) {
+                    continue;
                 }
-                let mount_path = format!("/mnt/{}", export.service_id);
-                let active_grant = self.active_grant_for_package(&record.id, &export.service_id);
-                Some(AvailableFileserverPackage {
-                    package_id: record.id,
-                    service_id: export.service_id,
+                let mount_path = format!("/mnt/{}", svc.id);
+                let active_grant = self.active_grant_for_package(&record.id, &svc.id);
+                out.push(AvailableFileserverPackage {
+                    package_id: record.id.clone(),
+                    service_id: svc.id.clone(),
                     mount_path,
-                    description: export.description.or(record.description),
-                    allow_network: export.allow_network,
-                    network_domains: export.network_domains,
+                    description: svc
+                        .description
+                        .clone()
+                        .or_else(|| record.description.clone()),
+                    allow_network: svc.allow_network,
+                    network_domains: svc.network_domains.clone(),
                     active: active_grant.is_some(),
                     active_access: active_grant.map(|(access, _)| access),
                     active_allow_network: active_grant
                         .is_some_and(|(_, allow_network)| allow_network),
-                })
-            })
-            .collect::<Vec<_>>();
-        out.sort_by(|left, right| left.package_id.cmp(&right.package_id));
+                });
+            }
+        }
+        out.sort_by(|left, right| {
+            (&left.package_id, &left.service_id).cmp(&(&right.package_id, &right.service_id))
+        });
         out
     }
 
@@ -130,16 +132,14 @@ impl ServiceActivationAuthority for ProcessServiceActivation {
         if record.state != PackageState::Installed {
             return Err(format!("package `{pkg_id}` is not installed"));
         }
-        if record.export_kind != PackageExportKind::Fileserver {
-            return Err(format!(
-                "package `{pkg_id}` is `{}` rather than `fileserver`",
-                record.export_kind.as_str()
-            ));
-        }
         let export = record
-            .fileserver_export
-            .as_ref()
-            .ok_or_else(|| format!("fileserver package `{pkg_id}` lacks a fileserver export"))?;
+            .facets
+            .ap_services()
+            .next()
+            .and_then(|svc| svc.as_fileserver_export())
+            .ok_or_else(|| {
+                format!("package `{pkg_id}` does not declare an `ap` fileserver service")
+            })?;
         if RESERVED_MNT_ROOTS.contains(&export.service_id.as_str()) {
             return Err(format!("service `{}` is reserved", export.service_id));
         }
@@ -165,7 +165,7 @@ impl ServiceActivationAuthority for ProcessServiceActivation {
             mount_path,
             description: export.description.clone().or(record.description),
             allow_network: export.allow_network,
-            network_domains: export.network_domains.clone(),
+            network_domains: export.network_domains,
             active: active_grant.is_some(),
             active_access: active_grant.map(|(access, _)| access),
             active_allow_network: active_grant.is_some_and(|(_, allow_network)| allow_network),
@@ -200,7 +200,7 @@ impl ServiceActivationAuthority for ProcessServiceActivation {
             .root_binding(&available.package_id)
             .ok()
             .flatten()
-            .and_then(|binding| binding.fileserver);
+            .map(|binding| binding.activation_options());
         let build_activation = |access: FileserverMountAccess, allow_network: bool| {
             let mut activation = existing_activation.clone().unwrap_or_default();
             activation.access = access;

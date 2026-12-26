@@ -143,6 +143,19 @@ pub(super) async fn reset_turn_after_cancelling_host_mounts(
                             "error": "Service activation request was cancelled before user approval.",
                         }),
                     );
+                } else if pending.checkpoint_type == crate::approval::PACKAGE_STAGE_CHECKPOINT_TYPE
+                    && machine
+                        .tool_payload_by_call_id(&pending.checkpoint_id)
+                        .is_none()
+                {
+                    machine.add_tool_message(
+                        &pending.checkpoint_id,
+                        "stage_package",
+                        serde_json::json!({
+                            "status": "cancelled",
+                            "error": "Package stage request was cancelled before user approval.",
+                        }),
+                    );
                 }
                 agent_files.cancel_request(&request_id).await?;
                 machine.take_pending(&request_id);

@@ -4,10 +4,10 @@ use serde_json::json;
 
 use crate::ROLLBACK_NON_DURABLE_WARNING;
 use crate::approval::{
-    RUNTIME_CONFIRMATION_CONTROL_SOURCE, RUNTIME_CONFIRMATION_CONTROL_VERSION,
-    SERVICE_ACTIVATION_CHECKPOINT_TYPE, checkpoint_choice_for_rollout,
-    is_approved_confirmation_choice, is_effect_replay_confirmation, replays_tool_calls,
-    runtime_confirmation_control_kind,
+    PACKAGE_STAGE_CHECKPOINT_TYPE, RUNTIME_CONFIRMATION_CONTROL_SOURCE,
+    RUNTIME_CONFIRMATION_CONTROL_VERSION, SERVICE_ACTIVATION_CHECKPOINT_TYPE,
+    checkpoint_choice_for_rollout, is_approved_confirmation_choice, is_effect_replay_confirmation,
+    replays_tool_calls, runtime_confirmation_control_kind,
 };
 use crate::tape::ContentPart;
 
@@ -594,6 +594,31 @@ async fn handle_confirmation_resolution(
         runtime
             .machine
             .add_tool_message(&pending.checkpoint_id, "request_service", result_json);
+        persist_runtime_confirmation_checkpoint(
+            runtime.machine,
+            &runtime.agent_files,
+            &pending,
+            choice_str,
+        )
+        .await;
+        return Ok(RuntimeOpAction::RunTurn {
+            turn_kind: TurnRunKind::ResumeTurn,
+            user_input: None,
+            activate_task: false,
+        });
+    }
+
+    if pending.checkpoint_type == PACKAGE_STAGE_CHECKPOINT_TYPE {
+        let result_json = super::package_control_tool::resolve_package_stage_confirmation(
+            runtime,
+            &pending,
+            choice_str,
+            modifications.as_deref(),
+        )
+        .await;
+        runtime
+            .machine
+            .add_tool_message(&pending.checkpoint_id, "stage_package", result_json);
         persist_runtime_confirmation_checkpoint(
             runtime.machine,
             &runtime.agent_files,

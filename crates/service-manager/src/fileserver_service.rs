@@ -22,8 +22,7 @@ use crate::package::validate_package_id;
 use crate::runtime::embed_mounts::RESERVED_MNT_ROOTS;
 use crate::temporary_store::TemporaryStore;
 use crate::{
-    FileserverPackageExport, FileserverTransportSpec, PackageExportKind, PackageReferenceLease,
-    PackageService,
+    FileserverPackageExport, FileserverTransportSpec, PackageReferenceLease, PackageService,
 };
 
 mod proxy;
@@ -179,22 +178,29 @@ impl FileserverManager {
         let lease = self.packages.acquire(&grant.package_id)?;
         let record = lease.record().clone();
         let pkg = &grant.package_id;
+        let ap_services: Vec<_> = record.facets.ap_services().collect();
         ensure!(
-            record.export_kind == PackageExportKind::Fileserver,
-            "package `{pkg}` is `{}` rather than `fileserver`",
-            record.export_kind.as_str()
+            !ap_services.is_empty(),
+            "package `{pkg}` does not export an `ap` fileserver service"
         );
-        let export = record
-            .fileserver_export
-            .clone()
-            .with_context(|| format!("package `{pkg}` lacks a fileserver export"))?;
-        let sid = export.service_id.clone();
-        if let Some(expected) = grant.expected_service_id.as_deref() {
+        let selected = if let Some(expected) = grant.expected_service_id.as_deref() {
+            ap_services
+                .into_iter()
+                .find(|svc| svc.id == expected)
+                .with_context(|| {
+                    format!("package `{pkg}` does not export `ap` service `{expected}`")
+                })?
+        } else {
             ensure!(
-                sid == expected,
-                "package `{pkg}` exports `{sid}` rather than `{expected}`"
+                ap_services.len() == 1,
+                "package `{pkg}` exports multiple `ap` services; specify `expected_service_id`"
             );
-        }
+            ap_services[0]
+        };
+        let export = selected
+            .as_fileserver_export()
+            .with_context(|| format!("package `{pkg}` lacks a valid fileserver export"))?;
+        let sid = export.service_id.clone();
         ensure!(
             !RESERVED_MNT_ROOTS.contains(&sid.as_str()),
             "service `{sid}` is reserved"

@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     FileserverMountAccess, PackageCommand, PackageSnapshot, PackageSnapshotEntry, RootBindingMode,
-    RootFileserverActivation, RootPackageBinding,
+    RootPackageBinding,
 };
 use alan_ap::ErrorCode;
 
@@ -144,7 +144,7 @@ async fn skills_only_and_active_fileserver_root_bindings_enforce_lifecycle_and_m
     let pkg_store = temp.path().join("packages");
     install_demo_fileserver_package(&pkg_store);
 
-    // 1. `SkillsOnly`: Companion Skill mounts at `/lib/pkg/demo-plugin` without spawning fileserver.
+    // 1. `Manuals`: manual mounts at `/man/demo-plugin` and `/lib/pkg/demo-plugin` without spawning fileserver.
     let mut skills_only_cfg = ServiceManagerConfig::ephemeral(
         AgentProcessConfig::default(),
         ProcessLaunchContext::root(),
@@ -153,8 +153,13 @@ async fn skills_only_and_active_fileserver_root_bindings_enforce_lifecycle_and_m
     )
     .with_root_package_bindings(vec![RootPackageBinding {
         package_id: "demo-plugin".to_string(),
-        mode: RootBindingMode::SkillsOnly,
-        fileserver: None,
+        mode: RootBindingMode::Manuals,
+        access: FileserverMountAccess::ReadOnly,
+        allow_network: false,
+        host_grant_ids: Vec::new(),
+        allowed_mounts: Vec::new(),
+        grant_dirs: Vec::new(),
+        allow_local_unix_sockets: false,
         updated_at: chrono::Utc::now(),
     }]);
     skills_only_cfg.package_store = Some(pkg_store.clone());
@@ -200,11 +205,12 @@ async fn skills_only_and_active_fileserver_root_bindings_enforce_lifecycle_and_m
     .with_explicit_root_package_bindings(vec![RootPackageBinding {
         package_id: "demo-plugin".to_string(),
         mode: RootBindingMode::Active,
-        fileserver: Some(RootFileserverActivation {
-            access: FileserverMountAccess::ReadOnly,
-            allow_network: false,
-            ..Default::default()
-        }),
+        access: FileserverMountAccess::ReadOnly,
+        allow_network: false,
+        host_grant_ids: Vec::new(),
+        allowed_mounts: Vec::new(),
+        grant_dirs: Vec::new(),
+        allow_local_unix_sockets: false,
         updated_at: chrono::Utc::now(),
     }]);
     active_ro_cfg.package_store = Some(pkg_store.clone());
@@ -257,17 +263,23 @@ async fn skills_only_and_active_fileserver_root_bindings_enforce_lifecycle_and_m
         RootPackageBinding {
             package_id: "demo-plugin".to_string(),
             mode: RootBindingMode::Active,
-            fileserver: Some(RootFileserverActivation {
-                access: FileserverMountAccess::ReadWrite,
-                allow_network: false,
-                ..Default::default()
-            }),
+            access: FileserverMountAccess::ReadWrite,
+            allow_network: false,
+            host_grant_ids: Vec::new(),
+            allowed_mounts: Vec::new(),
+            grant_dirs: Vec::new(),
+            allow_local_unix_sockets: false,
             updated_at: chrono::Utc::now(),
         },
         RootPackageBinding {
             package_id: "missing-package".to_string(),
             mode: RootBindingMode::Active,
-            fileserver: None,
+            access: FileserverMountAccess::ReadOnly,
+            allow_network: false,
+            host_grant_ids: Vec::new(),
+            allowed_mounts: Vec::new(),
+            grant_dirs: Vec::new(),
+            allow_local_unix_sockets: false,
             updated_at: chrono::Utc::now(),
         },
     ]);
@@ -332,7 +344,12 @@ async fn durable_root_binding_collision_rolls_back_all_partial_tool_projections(
         .map(|id| RootPackageBinding {
             package_id: id.to_string(),
             mode: RootBindingMode::Active,
-            fileserver: None,
+            access: FileserverMountAccess::ReadOnly,
+            allow_network: false,
+            host_grant_ids: Vec::new(),
+            allowed_mounts: Vec::new(),
+            grant_dirs: Vec::new(),
+            allow_local_unix_sockets: false,
             updated_at: chrono::Utc::now(),
         })
         .collect::<Vec<_>>();
@@ -431,7 +448,7 @@ async fn boot_preinstalls_github_fileserver_catalog_only_without_ambient_authori
         .get("github-fileserver")
         .expect("github-fileserver preinstalled in catalog");
     assert_eq!(gh.kind, crate::PackageKind::Preinstalled);
-    assert_eq!(gh.export_kind, crate::PackageExportKind::Fileserver);
+    assert!(gh.facets.has_ap_services());
     assert!(
         manager
             .package
@@ -594,21 +611,23 @@ async fn child_workstream_mount_allowlist_enforces_least_privilege_end_to_end() 
             RootPackageBinding {
                 package_id: "github-test-fs".to_string(),
                 mode: RootBindingMode::Active,
-                fileserver: Some(RootFileserverActivation {
-                    access: FileserverMountAccess::ReadWrite,
-                    allow_network: false,
-                    ..Default::default()
-                }),
+                access: FileserverMountAccess::ReadWrite,
+                allow_network: false,
+                host_grant_ids: Vec::new(),
+                allowed_mounts: Vec::new(),
+                grant_dirs: Vec::new(),
+                allow_local_unix_sockets: false,
                 updated_at: chrono::Utc::now(),
             },
             RootPackageBinding {
                 package_id: "gdrive-test-fs".to_string(),
                 mode: RootBindingMode::Active,
-                fileserver: Some(RootFileserverActivation {
-                    access: FileserverMountAccess::ReadOnly,
-                    allow_network: false,
-                    ..Default::default()
-                }),
+                access: FileserverMountAccess::ReadOnly,
+                allow_network: false,
+                host_grant_ids: Vec::new(),
+                allowed_mounts: Vec::new(),
+                grant_dirs: Vec::new(),
+                allow_local_unix_sockets: false,
                 updated_at: chrono::Utc::now(),
             },
         ]);
@@ -819,8 +838,13 @@ async fn explicit_package_projects_only_active_scripts_and_rejects_symlink_escap
     )
     .with_explicit_root_package_bindings(vec![RootPackageBinding {
         package_id: "active-pack".to_string(),
-        mode: RootBindingMode::SkillsOnly,
-        fileserver: None,
+        mode: RootBindingMode::Manuals,
+        access: FileserverMountAccess::ReadOnly,
+        allow_network: false,
+        host_grant_ids: Vec::new(),
+        allowed_mounts: Vec::new(),
+        grant_dirs: Vec::new(),
+        allow_local_unix_sockets: false,
         updated_at: chrono::Utc::now(),
     }]);
     cfg.include_builtin_skills = false;

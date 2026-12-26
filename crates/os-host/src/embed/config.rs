@@ -81,6 +81,10 @@ pub struct EmbeddedConfig {
     pub response_schema: Option<serde_json::Value>,
     /// Optional synchronous policy hook invoked before executing non-virtual Tools.
     pub tool_policy_hook: Option<Arc<dyn ToolPolicyHook>>,
+    /// Optional isolated network-only Host [`alan_service_manager::RemoteFetcher`] for signed Tap distribution.
+    pub remote_fetcher: Option<Arc<dyn alan_service_manager::RemoteFetcher>>,
+    /// Optional hermetic override for the bundled `alan-official` Tap `(url, root_json)`.
+    pub official_tap_override: Option<(String, Vec<u8>)>,
     pub(super) host_mounts_enabled: bool,
 }
 
@@ -100,6 +104,8 @@ impl EmbeddedConfig {
             builtin_skills: true,
             response_schema: None,
             tool_policy_hook: None,
+            remote_fetcher: None,
+            official_tap_override: None,
             host_mounts_enabled: false,
         }
     }
@@ -123,8 +129,29 @@ impl EmbeddedConfig {
             builtin_skills: true,
             response_schema: None,
             tool_policy_hook: None,
+            remote_fetcher: None,
+            official_tap_override: None,
             host_mounts_enabled: true,
         }
+    }
+
+    /// Attach a custom [`alan_service_manager::RemoteFetcher`] for signed Quartermaster Taps.
+    pub fn with_remote_fetcher(
+        mut self,
+        fetcher: Arc<dyn alan_service_manager::RemoteFetcher>,
+    ) -> Self {
+        self.remote_fetcher = Some(fetcher);
+        self
+    }
+
+    /// Override the bundled `alan-official` Tap URL and signed `root.json` (for hermetic tests).
+    pub fn with_official_tap_override(
+        mut self,
+        url: impl Into<String>,
+        root_json: Vec<u8>,
+    ) -> Self {
+        self.official_tap_override = Some((url.into(), root_json));
+        self
     }
 
     /// Set an isolated Host Store root when using [`StorageMode::Isolated`].
@@ -297,14 +324,18 @@ impl EmbeddedConfig {
             }
         };
 
+        let initial_secret_store = host_store_paths
+            .as_ref()
+            .map(|host_store| crate::SecretStore::from_directory(&host_store.credentials))
+            .transpose()?
+            .map(Arc::new);
         let mut tool_secret_resolver: Option<
             Arc<dyn alan_agent_engine::tools::ToolSecretResolver>,
-        > = match host_store_paths.as_ref() {
-            Some(host_store) => Some(Arc::new(crate::SecretStore::from_directory(
-                &host_store.credentials,
-            )?)),
-            None => None,
-        };
+        > = initial_secret_store
+            .as_ref()
+            .map(|store| Arc::clone(store) as _);
+        let mut credential_probe: Option<Arc<dyn alan_service_manager::CredentialProbe>> =
+            initial_secret_store.map(|store| store as _);
         let llm_factory: Arc<dyn LlmClientFactory> = match self.llm {
             LlmSource::Factory(factory) => factory,
             LlmSource::Client(client) => Arc::new(ReusableClientFactory(client.into_reusable())),
@@ -312,27 +343,47 @@ impl EmbeddedConfig {
                 LlmClient::from_shared_provider(provider).into_reusable(),
             )),
             LlmSource::IsolatedHostStore => {
-                let host_store = host_store_paths.context(
+                let host_store = host_store_paths.as_ref().context(
                     "LlmSource::IsolatedHostStore requires StorageMode::Isolated with host_store_root",
                 )?;
                 Arc::new(ProductLlmClientFactory::new(
-                    host_store.credentials,
-                    Some(host_store.managed_auth),
+                    host_store.credentials.clone(),
+                    Some(host_store.managed_auth.clone()),
                 ))
             }
             LlmSource::SharedProductCredentials => {
                 let product_system_store = SystemStorePaths::detect()?;
                 let product_host_store = HostStorePaths::detect()?;
                 connection_store = Some(product_system_store.connection_bindings()?);
-                tool_secret_resolver = Some(Arc::new(crate::SecretStore::from_directory(
+                let shared_secrets = Arc::new(crate::SecretStore::from_directory(
                     &product_host_store.credentials,
-                )?));
+                )?);
+                tool_secret_resolver = Some(Arc::clone(&shared_secrets) as _);
+                credential_probe = Some(shared_secrets);
                 Arc::new(ProductLlmClientFactory::new(
                     product_host_store.credentials,
                     Some(product_host_store.managed_auth),
                 ))
             }
         };
+
+        let remote_fetcher: Option<Arc<dyn alan_service_manager::RemoteFetcher>> =
+            match self.remote_fetcher {
+                Some(fetcher) => Some(fetcher),
+                None => {
+                    let mut denied = Vec::new();
+                    if let Some(ref host_store) = host_store_paths {
+                        denied.push(host_store.credentials.clone());
+                        denied.push(host_store.managed_auth.clone());
+                    }
+                    if let Some(ref pkg_dir) = package_store {
+                        denied.push(pkg_dir.clone());
+                    }
+                    Some(Arc::new(
+                        crate::ConfinedRemoteFetcher::new().with_denied_read_paths(denied),
+                    ))
+                }
+            };
 
         let sm_config = ServiceManagerConfig {
             process: self.process,
@@ -352,6 +403,9 @@ impl EmbeddedConfig {
             root_package_bindings: Vec::new(),
             explicit_root_package_bindings: Vec::new(),
             tool_secret_resolver,
+            credential_probe,
+            remote_fetcher,
+            official_tap_override: self.official_tap_override,
             workspace_isolation_port: None,
             boot_manifest: None,
             remote_access_enabled: false,

@@ -203,6 +203,8 @@ pub struct NamespaceRuntimeEnvironment {
     pub(crate) evaluation_publisher: Option<super::super::shadow_evaluation::EvaluationPublisher>,
     pub(crate) service_activation:
         Option<Arc<dyn super::super::service_activation::ServiceActivationAuthority>>,
+    pub(crate) package_control:
+        Option<Arc<dyn super::super::package_control::PackageControlAuthority>>,
     root: InProcessTransport,
     agent_path: String,
     llm_connection: String,
@@ -461,6 +463,7 @@ impl NamespaceRuntimeEnvironment {
             evaluation_publisher: None,
             work_publisher: None,
             service_activation: None,
+            package_control: None,
             root,
             agent_path: agent_path.into(),
             llm_connection: llm_connection.into(),
@@ -547,6 +550,21 @@ impl NamespaceRuntimeEnvironment {
         &self,
     ) -> Option<&Arc<dyn super::super::service_activation::ServiceActivationAuthority>> {
         self.service_activation.as_ref()
+    }
+
+    /// Attach the Root-only host package search & staging authority.
+    pub fn with_package_control_authority(
+        mut self,
+        authority: Arc<dyn super::super::package_control::PackageControlAuthority>,
+    ) -> Self {
+        self.package_control = Some(authority);
+        self
+    }
+
+    pub(crate) fn package_control(
+        &self,
+    ) -> Option<&Arc<dyn super::super::package_control::PackageControlAuthority>> {
+        self.package_control.as_ref()
     }
 
     /// Use the role surface exclusively, including while the role is withheld.

@@ -1,8 +1,5 @@
 use super::*;
-use alan_agent_engine::runtime::tool_packages::ToolPackageManifest;
-use alan_agent_engine::tools::{
-    ToolCapability, ToolExecutionBinding, ToolProcessInvocation, ToolRegistry,
-};
+use alan_agent_engine::tools::{ToolExecutionBinding, ToolProcessInvocation, ToolRegistry};
 use alan_kernel::{Credentials, Namespace};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -46,7 +43,10 @@ async fn spawn_http_mcp_projection_mock() -> String {
                                     let body = serde_json::json!({
                                         "jsonrpc": "2.0",
                                         "id": id,
-                                        "result": { "protocolVersion": "2025-03-26" }
+                                        "result": {
+                                            "protocolVersion": "2025-03-26",
+                                            "capabilities": { "tools": {} }
+                                        }
                                     })
                                     .to_string();
                                     format!(
@@ -184,7 +184,7 @@ while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
       id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26"}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}\n' "$id"
       ;;
     *'"method":"tools/list"'*)
       id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
@@ -225,7 +225,8 @@ done
         .await
         .unwrap();
 
-    // Verify namespace isolation: Process A sees /bin/* and /lib/exec/*/manifest; Process B sees NONE!
+    // Verify namespace isolation: Process A sees /bin/json_echo and mandatory /mnt/mcp/* trees
+    // (with ZERO direct prompt-injected `/bin/mcp_*` tools); Process B sees NONE!
     let shell_a = alan_shell::Shell::new(alan_ap::InProcessTransport::new(Arc::new(
         alan_kernel::MountFs::new(ctx_a.namespace.clone()),
     )));
@@ -233,6 +234,7 @@ done
         alan_kernel::MountFs::new(ctx_b.namespace.clone()),
     )));
     assert!(shell_b.ls("/bin").await.is_err());
+    assert!(shell_b.ls("/mnt/mcp/stdio-srv").await.is_err());
 
     let bin_entries = shell_a.ls("/bin").await.unwrap();
     assert!(
@@ -240,37 +242,57 @@ done
         "{bin_entries:?}"
     );
     assert!(
-        bin_entries.contains(&"mcp_stdio_srv_ping".to_string()),
-        "{bin_entries:?}"
+        !bin_entries.iter().any(|entry| entry.starts_with("mcp_")),
+        "direct prompt-injected MCP tools must be retired: {bin_entries:?}"
     );
     assert!(
-        bin_entries.contains(&"mcp_http_srv_status".to_string()),
-        "{bin_entries:?}"
+        ctx_a
+            .packaged_tools
+            .iter()
+            .all(|tool| !tool.name().starts_with("mcp_")),
+        "MCP services must mount exclusively via mcp2fs with zero prompt tool registration"
     );
 
-    let stdio_manifest: ToolPackageManifest = serde_json::from_slice(
+    // On-demand mcp2fs discovery works on both stdio and HTTP MCP services while denying writes.
+    assert_eq!(
+        shell_a.ls("/mnt/mcp/stdio-srv/tools").await.unwrap(),
+        vec!["ping"]
+    );
+    let stdio_schema: serde_json::Value = serde_json::from_slice(
         &shell_a
-            .cat("/lib/exec/mcp_stdio_srv_ping/manifest")
+            .cat("/mnt/mcp/stdio-srv/tools/ping/schema.json")
             .await
             .unwrap(),
     )
     .unwrap();
-    stdio_manifest
-        .validate_for_name("mcp_stdio_srv_ping")
-        .unwrap();
-    assert_eq!(stdio_manifest.capability, ToolCapability::Unknown);
+    assert_eq!(stdio_schema["type"], "object");
+    assert!(
+        shell_a
+            .write("/mnt/mcp/stdio-srv/call", b"{}")
+            .await
+            .is_err(),
+        "read-only mcp2fs mount must reject call writes fail-closed"
+    );
 
-    let http_manifest: ToolPackageManifest = serde_json::from_slice(
+    assert_eq!(
+        shell_a.ls("/mnt/mcp/http-srv/tools").await.unwrap(),
+        vec!["status"]
+    );
+    let http_schema: serde_json::Value = serde_json::from_slice(
         &shell_a
-            .cat("/lib/exec/mcp_http_srv_status/manifest")
+            .cat("/mnt/mcp/http-srv/tools/status/schema.json")
             .await
             .unwrap(),
     )
     .unwrap();
-    http_manifest
-        .validate_for_name("mcp_http_srv_status")
-        .unwrap();
-    assert_eq!(http_manifest.capability, ToolCapability::Network);
+    assert_eq!(http_schema["type"], "object");
+    assert!(
+        shell_a
+            .write("/mnt/mcp/http-srv/call", b"{}")
+            .await
+            .is_err(),
+        "read-only mcp2fs mount must reject call writes fail-closed"
+    );
 
     // Execute via ToolProcessRunner for Process A (pid = 101) vs Process B (pid = 102).
     let runner = ToolRegistry::new().process_runner();
@@ -305,34 +327,6 @@ done
     let parsed: serde_json::Value = serde_json::from_slice(&tool_out.output).unwrap();
     assert_eq!(parsed["confined"], serde_json::json!(true));
     assert_eq!(parsed["echoed"]["msg"], serde_json::json!("hello"));
-
-    let mcp_stdio_out = runner
-        .run(ToolProcessInvocation {
-            pid: 1002,
-            parent: Some(101),
-            executable: "/bin/mcp_stdio_srv_ping".to_string(),
-            args: vec!["{}".to_string()],
-        })
-        .await;
-    assert_eq!(mcp_stdio_out.exit_code, 0);
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&mcp_stdio_out.output).unwrap(),
-        serde_json::json!({ "stdio_ping": "pong" })
-    );
-
-    let mcp_http_out = runner
-        .run(ToolProcessInvocation {
-            pid: 1003,
-            parent: Some(101),
-            executable: "/bin/mcp_http_srv_status".to_string(),
-            args: vec!["{}".to_string()],
-        })
-        .await;
-    assert_eq!(mcp_http_out.exit_code, 0);
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&mcp_http_out.output).unwrap(),
-        serde_json::json!({ "remote_status": "healthy" })
-    );
 
     // Non-referencing Process B must NOT be able to invoke Process A's packaged tools!
     let unauthorized = runner

@@ -110,6 +110,7 @@ async fn catalog_fs_exposes_logical_metadata_and_rejects_all_mutations() {
         root_entries,
         vec![
             "fileservers.json",
+            "packages.json",
             "repos",
             "repos.json",
             "services.json",
@@ -452,5 +453,240 @@ async fn narrowed_workstation_root_allows_legitimate_library_repo() {
             .resolve_workstation_target("/mnt/workstation/library/.alan/state")
             .await,
         Err(ErrorCode::NoAccess)
+    );
+}
+
+#[tokio::test]
+async fn catalog_packages_json_projects_only_bound_packages_with_synopses_and_risk_flags() {
+    let host_mount = HostMountService::unavailable();
+    let packages = PackageService::ephemeral().unwrap();
+
+    // 1. Install an unbound (Catalog) package, a Manuals-bound package, an Active composable
+    // package, a manual-only preinstalled package, and an unbound runtime-capable preinstalled package.
+    packages
+        .seed_preinstalled(
+            "preinstalled-manuals",
+            crate::PackageSnapshot {
+                source_name: "preinstalled-manuals".to_string(),
+                entries: vec![crate::PackageSnapshotEntry {
+                    path: "SKILL.md".to_string(),
+                    bytes: b"---\nname: preinstalled-manuals\ndescription: Built-in pure manual.\n---\n\nBuilt-in guide.\n".to_vec(),
+                    executable: false,
+                }],
+            },
+        )
+        .unwrap();
+    packages
+        .seed_preinstalled(
+            "preinstalled-runtime",
+            crate::PackageSnapshot {
+                source_name: "preinstalled-runtime".to_string(),
+                entries: vec![
+                    crate::PackageSnapshotEntry {
+                        path: "alan-package.toml".to_string(),
+                        bytes: br#"schema_version = 2
+description = "Built-in fileserver that starts unbound in Catalog"
+
+[manuals]
+paths = ["SKILL.md"]
+
+[[services]]
+id = "pre-svc"
+protocol = "ap"
+entrypoint = "bin/pre.sh"
+
+[services.transport]
+type = "stdio"
+command = "bin/pre.sh"
+"#
+                        .to_vec(),
+                        executable: false,
+                    },
+                    crate::PackageSnapshotEntry {
+                        path: "SKILL.md".to_string(),
+                        bytes: b"---\nname: preinstalled-runtime\ndescription: Must stay omitted until bound.\n---\n\nHidden.\n".to_vec(),
+                        executable: false,
+                    },
+                    crate::PackageSnapshotEntry {
+                        path: "bin/pre.sh".to_string(),
+                        bytes: b"#!/bin/sh\nexit 0\n".to_vec(),
+                        executable: true,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+    packages
+        .execute(crate::PackageCommand::Install {
+            request_id: "cat-unbound".to_string(),
+            package_id: "unbound-pack".to_string(),
+            snapshot: crate::PackageSnapshot {
+                source_name: "unbound-pack".to_string(),
+                entries: vec![crate::PackageSnapshotEntry {
+                    path: "SKILL.md".to_string(),
+                    bytes: b"---\nname: unbound-pack\ndescription: Must stay hidden from catalog/packages.json.\n---\n\nHidden.\n".to_vec(),
+                    executable: false,
+                }],
+            },
+        })
+        .unwrap();
+    packages
+        .execute(crate::PackageCommand::Install {
+            request_id: "cat-manuals".to_string(),
+            package_id: "manual-pack".to_string(),
+            snapshot: crate::PackageSnapshot {
+                source_name: "manual-pack".to_string(),
+                entries: vec![crate::PackageSnapshotEntry {
+                    path: "SKILL.md".to_string(),
+                    bytes: b"---\nname: manual-pack\ndescription: Short manual synopsis.\n---\n\nVERY_LONG_SECRET_MANUAL_BODY_NOT_INLINED\n".to_vec(),
+                    executable: false,
+                }],
+            },
+        })
+        .unwrap();
+    packages
+        .bind_for_root("manual-pack", crate::RootBindingMode::Manuals, None)
+        .unwrap();
+
+    packages
+        .execute(crate::PackageCommand::Install {
+            request_id: "cat-active".to_string(),
+            package_id: "active-pack".to_string(),
+            snapshot: crate::PackageSnapshot {
+                source_name: "active-pack".to_string(),
+                entries: vec![
+                    crate::PackageSnapshotEntry {
+                        path: "alan-package.toml".to_string(),
+                        bytes: br#"schema_version = 2
+description = "Active service and command pack"
+
+[[commands]]
+name = "act_cmd"
+description = "Run active command"
+entrypoint = "bin/act.sh"
+
+[[services]]
+id = "act-mcp"
+protocol = "mcp"
+
+[services.transport]
+type = "stdio"
+command = "bin/mcp.sh"
+"#
+                        .to_vec(),
+                        executable: false,
+                    },
+                    crate::PackageSnapshotEntry {
+                        path: "bin/act.sh".to_string(),
+                        bytes: b"#!/bin/sh\necho ok\n".to_vec(),
+                        executable: true,
+                    },
+                    crate::PackageSnapshotEntry {
+                        path: "bin/mcp.sh".to_string(),
+                        bytes: b"#!/bin/sh\nnpx -y demo-mcp\n".to_vec(),
+                        executable: true,
+                    },
+                ],
+            },
+        })
+        .unwrap();
+    packages
+        .bind_for_root(
+            "active-pack",
+            crate::RootBindingMode::Active,
+            Some(crate::RootActivationOptions::default()),
+        )
+        .unwrap();
+
+    let srvfs = Arc::new(SrvFs::new());
+    let fileserver_manager = Arc::new(FileserverManager::new(Arc::clone(&packages), srvfs));
+    let manager_state = Arc::new(tokio::sync::Mutex::new(ManagerState::new(
+        BootManifest::system().unwrap(),
+    )));
+    let mut sys = Namespace::new();
+    sys.mount(
+        "/mnt/mcp/act-mcp",
+        InProcessTransport::new(Arc::new(alan_ap::reference::MemFs::empty())),
+        Access::ReadOnly,
+    );
+    let catalog = CatalogService::new(
+        host_mount,
+        fileserver_manager,
+        packages,
+        manager_state,
+        LiveNamespace::new(sys),
+        Weak::new(),
+        Weak::new(),
+    );
+    let shell = Shell::new(InProcessTransport::new(catalog.file_server()));
+
+    let raw = shell.cat("/packages.json").await.unwrap();
+    let text = String::from_utf8(raw.clone()).unwrap();
+    assert!(
+        !text.contains("VERY_LONG_SECRET_MANUAL_BODY_NOT_INLINED"),
+        "/mnt/catalog/packages.json must never inline full manual bodies"
+    );
+
+    let doc: CatalogPackagesDocument = serde_json::from_slice(&raw).unwrap();
+    let ids: Vec<&str> = doc.packages.iter().map(|p| p.package_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["active-pack", "manual-pack", "preinstalled-manuals"]
+    );
+
+    let preinstalled_manual_entry = doc
+        .packages
+        .iter()
+        .find(|p| p.package_id == "preinstalled-manuals")
+        .unwrap();
+    assert_eq!(
+        preinstalled_manual_entry.binding,
+        crate::RootBindingMode::Manuals
+    );
+    assert!(
+        !doc.packages
+            .iter()
+            .any(|p| p.package_id == "preinstalled-runtime"),
+        "unbound preinstalled package with runtime capabilities must be omitted from /mnt/catalog/packages.json"
+    );
+
+    let manual_entry = doc
+        .packages
+        .iter()
+        .find(|p| p.package_id == "manual-pack")
+        .unwrap();
+    assert_eq!(manual_entry.binding, crate::RootBindingMode::Manuals);
+    assert_eq!(manual_entry.synopsis, "Short manual synopsis.");
+    assert_eq!(
+        manual_entry.manuals,
+        vec!["/man/manual-pack/manual-pack/SKILL.md"]
+    );
+    assert!(manual_entry.commands.is_empty());
+    assert!(manual_entry.services.is_empty());
+
+    let active_entry = doc
+        .packages
+        .iter()
+        .find(|p| p.package_id == "active-pack")
+        .unwrap();
+    assert_eq!(active_entry.binding, crate::RootBindingMode::Active);
+    assert_eq!(active_entry.commands, vec!["/bin/act_cmd"]);
+    assert_eq!(active_entry.services, vec!["/mnt/mcp/act-mcp"]);
+    assert_eq!(
+        active_entry.risk_flags,
+        vec![crate::PackageRiskFlag::UnpinnedRunner]
+    );
+
+    // `/mnt/catalog/fileservers.json` also discovers mounted `/mnt/mcp/act-mcp`.
+    let fs_doc: CatalogFileserversDocument =
+        serde_json::from_slice(&shell.cat("/fileservers.json").await.unwrap()).unwrap();
+    assert!(
+        fs_doc
+            .fileservers
+            .iter()
+            .any(|entry| entry.mount_path == "/mnt/mcp/act-mcp"),
+        "expected /mnt/mcp/act-mcp in {:?}",
+        fs_doc.fileservers
     );
 }

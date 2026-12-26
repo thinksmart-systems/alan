@@ -128,9 +128,12 @@ anthropic-version = "2023-06-01"
     assert_eq!(catalog.packages.len(), 4);
 
     let tool_rec = service.resolve("jq-tool").unwrap();
-    assert_eq!(tool_rec.export_kind, PackageExportKind::Tool);
-    assert_eq!(tool_rec.tool_exports.len(), 1);
-    assert_eq!(tool_rec.tool_exports[0].capability, ToolCapability::Unknown);
+    assert!(tool_rec.facets.has_commands());
+    assert_eq!(tool_rec.facets.commands.len(), 1);
+    assert_eq!(
+        tool_rec.facets.commands[0].capability,
+        ToolCapability::Unknown
+    );
 
     let tool_lease = service.acquire("jq-tool").unwrap();
     assert!(tool_lease.content_file_path("tools/jq_filter/bin").is_ok());
@@ -142,19 +145,26 @@ anthropic-version = "2023-06-01"
     drop(tool_lease);
 
     let mcp_rec = service.resolve("mcp-pack").unwrap();
-    assert_eq!(mcp_rec.export_kind, PackageExportKind::Mcp);
-    assert_eq!(mcp_rec.mcp_exports.len(), 2);
-    assert_eq!(mcp_rec.mcp_exports[0].capability, ToolCapability::Unknown);
-    assert_eq!(mcp_rec.mcp_exports[1].capability, ToolCapability::Network);
+    assert!(mcp_rec.facets.has_mcp_services());
+    assert_eq!(mcp_rec.facets.services.len(), 2);
+    assert_eq!(
+        mcp_rec.facets.services[0].capability,
+        ToolCapability::Unknown
+    );
+    assert_eq!(
+        mcp_rec.facets.services[1].capability,
+        ToolCapability::Network
+    );
 
     let provider_rec = service.resolve("anthropic-provider").unwrap();
-    assert_eq!(provider_rec.export_kind, PackageExportKind::Provider);
-    let provider_export = provider_rec.provider_export.unwrap();
+    assert!(provider_rec.facets.has_llm_drivers());
+    let provider_export = provider_rec.facets.llm_drivers[0].clone();
     assert_eq!(provider_export.provider_id, "anthropic_messages");
     assert_eq!(provider_export.auth_mode, ProviderAuthMode::HeaderApiKey);
 
     let skill_rec = service.resolve("helper-skill").unwrap();
-    assert_eq!(skill_rec.export_kind, PackageExportKind::Skill);
+    assert!(skill_rec.facets.has_manuals());
+    assert!(!skill_rec.facets.has_runtime_capabilities());
 
     // Atomic batch rollback test: second entry is invalid -> first valid change MUST NOT commit!
     let before_gen = service.catalog().unwrap().generation;
@@ -333,7 +343,7 @@ credential_id = "colab-adc"
         .unwrap();
     assert!(ok.success, "{}", ok.message);
     let record = service.resolve("governed-tool").unwrap();
-    let export = &record.tool_exports[0];
+    let export = &record.facets.commands[0];
     assert_eq!(export.arguments, "argv");
     assert_eq!(
         export.network_domains,

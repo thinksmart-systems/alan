@@ -12,8 +12,8 @@ use alan_agent_engine::runtime::tool_packages::{
 use alan_agent_engine::tools::{Tool, ToolContext, ToolExecutionBinding};
 use alan_os_host::SecretStore;
 use alan_service_manager::{
-    PackageCommand, PackageExportKind, PackageService, PackageSnapshot, PackageSnapshotEntry,
-    RootBindingMode,
+    PackageCommand, PackageService, PackageSnapshot, PackageSnapshotEntry, RootBindingMode,
+    ServicePackageExport,
 };
 use tempfile::TempDir;
 
@@ -79,13 +79,15 @@ fn packaged_tool_from_repo(
             action: QAction::Install {
                 name: None,
                 catalog_only: false,
-                path: pkg_dir.clone(),
+                expected_tree_sha256: None,
+                json: false,
+                source: pkg_dir.to_string_lossy().into_owned(),
             },
         },
     ))
     .unwrap();
     let record = service.resolve(package_id).unwrap();
-    let export = record.tool_exports.first().unwrap();
+    let export = record.facets.commands.first().unwrap();
     let manifest = ToolPackageManifest {
         version: ToolPackageManifest::schema_version(),
         name: export.name.clone(),
@@ -121,7 +123,7 @@ fn packaged_tool_from_repo(
 }
 
 #[tokio::test]
-async fn reference_packages_validate_and_default_to_skills_only_zero_authority() {
+async fn reference_packages_validate_and_default_to_manuals_zero_authority() {
     let packages_dir = repo_packages_dir();
 
     // 1. gemini-api
@@ -133,22 +135,27 @@ async fn reference_packages_validate_and_default_to_skills_only_zero_authority()
                 action: QAction::Install {
                     name: None,
                     catalog_only: false,
-                    path: packages_dir.join("gemini-api"),
+                    expected_tree_sha256: None,
+                    json: false,
+                    source: packages_dir
+                        .join("gemini-api")
+                        .to_string_lossy()
+                        .into_owned(),
                 },
             },
         )
         .await
         .unwrap();
-        assert!(out.contains("root_skills: attached (gemini-api)"), "{out}");
+        assert!(out.contains("root_manuals: attached (gemini-api)"), "{out}");
         assert!(
             out.contains("alan q enable gemini-api --allow-network"),
             "{out}"
         );
 
         let record = service.resolve("gemini-api").unwrap();
-        assert_eq!(record.export_kind, PackageExportKind::Tool);
-        assert_eq!(record.tool_exports.len(), 1);
-        let export = &record.tool_exports[0];
+        assert!(record.facets.has_commands());
+        assert_eq!(record.facets.commands.len(), 1);
+        let export = &record.facets.commands[0];
         assert_eq!(export.name, "gemini_api");
         assert_eq!(export.arguments, TOOL_ARGUMENTS_ARGV);
         assert!(export.allow_network);
@@ -161,22 +168,20 @@ async fn reference_packages_validate_and_default_to_skills_only_zero_authority()
         assert_eq!(export.required_secrets[0].credential_id, "gemini-api-key");
         assert_eq!(
             service.root_binding("gemini-api").unwrap().unwrap().mode,
-            RootBindingMode::SkillsOnly
+            RootBindingMode::Manuals
         );
 
-        // Network-enabled tool packages require `--allow-network` and reject `--access`.
+        // Network-enabled command packages require `--allow-network` and reject `--access`.
         let no_net = run_with_service(
             &service,
             QArgs {
                 action: QAction::Enable {
-                    mcp2fs: false,
-                    allow_calls: false,
                     package_id: "gemini-api".to_string(),
                     access: None,
                     allow_network: false,
                     grant_dirs: Vec::new(),
                     allow_local_unix_sockets: false,
-                    skills_only: false,
+                    manuals_only: false,
                 },
             },
         )
@@ -189,14 +194,12 @@ async fn reference_packages_validate_and_default_to_skills_only_zero_authority()
             &service,
             QArgs {
                 action: QAction::Enable {
-                    mcp2fs: false,
-                    allow_calls: false,
                     package_id: "gemini-api".to_string(),
-                    access: Some(alan::cli::q::FileserverAccessArg::ReadOnly),
+                    access: Some(alan::cli::q::ServiceAccessArg::ReadOnly),
                     allow_network: true,
                     grant_dirs: Vec::new(),
                     allow_local_unix_sockets: false,
-                    skills_only: false,
+                    manuals_only: false,
                 },
             },
         )
@@ -209,14 +212,12 @@ async fn reference_packages_validate_and_default_to_skills_only_zero_authority()
             &service,
             QArgs {
                 action: QAction::Enable {
-                    mcp2fs: false,
-                    allow_calls: false,
                     package_id: "gemini-api".to_string(),
                     access: None,
                     allow_network: true,
                     grant_dirs: Vec::new(),
                     allow_local_unix_sockets: false,
-                    skills_only: false,
+                    manuals_only: false,
                 },
             },
         )
@@ -238,14 +239,19 @@ async fn reference_packages_validate_and_default_to_skills_only_zero_authority()
                 action: QAction::Install {
                     name: None,
                     catalog_only: false,
-                    path: packages_dir.join("colab-compute"),
+                    expected_tree_sha256: None,
+                    json: false,
+                    source: packages_dir
+                        .join("colab-compute")
+                        .to_string_lossy()
+                        .into_owned(),
                 },
             },
         )
         .await
         .unwrap();
         assert!(
-            out.contains("root_skills: attached (colab-compute)"),
+            out.contains("root_manuals: attached (colab-compute)"),
             "{out}"
         );
         assert!(
@@ -254,9 +260,9 @@ async fn reference_packages_validate_and_default_to_skills_only_zero_authority()
         );
 
         let record = service.resolve("colab-compute").unwrap();
-        assert_eq!(record.export_kind, PackageExportKind::Tool);
-        assert_eq!(record.tool_exports.len(), 1);
-        let export = &record.tool_exports[0];
+        assert!(record.facets.has_commands());
+        assert_eq!(record.facets.commands.len(), 1);
+        let export = &record.facets.commands[0];
         assert_eq!(export.name, "colab_compute");
         assert_eq!(export.arguments, TOOL_ARGUMENTS_ARGV);
         assert!(export.allow_network);
@@ -275,7 +281,7 @@ async fn reference_packages_validate_and_default_to_skills_only_zero_authority()
         assert_eq!(adc.credential_id, "colab-adc");
         assert_eq!(
             service.root_binding("colab-compute").unwrap().unwrap().mode,
-            RootBindingMode::SkillsOnly
+            RootBindingMode::Manuals
         );
 
         assert!(
@@ -283,14 +289,12 @@ async fn reference_packages_validate_and_default_to_skills_only_zero_authority()
                 &service,
                 QArgs {
                     action: QAction::Enable {
-                        mcp2fs: false,
-                        allow_calls: false,
                         package_id: "colab-compute".to_string(),
                         access: None,
                         allow_network: false,
                         grant_dirs: Vec::new(),
                         allow_local_unix_sockets: false,
-                        skills_only: false,
+                        manuals_only: false,
                     },
                 },
             )
@@ -301,14 +305,12 @@ async fn reference_packages_validate_and_default_to_skills_only_zero_authority()
             &service,
             QArgs {
                 action: QAction::Enable {
-                    mcp2fs: false,
-                    allow_calls: false,
                     package_id: "colab-compute".to_string(),
                     access: None,
                     allow_network: true,
                     grant_dirs: Vec::new(),
                     allow_local_unix_sockets: false,
-                    skills_only: false,
+                    manuals_only: false,
                 },
             },
         )
@@ -330,22 +332,27 @@ async fn reference_packages_validate_and_default_to_skills_only_zero_authority()
                 action: QAction::Install {
                     name: None,
                     catalog_only: false,
-                    path: packages_dir.join("alan-arena"),
+                    expected_tree_sha256: None,
+                    json: false,
+                    source: packages_dir
+                        .join("alan-arena")
+                        .to_string_lossy()
+                        .into_owned(),
                 },
             },
         )
         .await
         .unwrap();
-        assert!(out.contains("root_skills: attached (alan-arena)"), "{out}");
+        assert!(out.contains("root_manuals: attached (alan-arena)"), "{out}");
         assert!(!out.contains("runtime: inactive"), "{out}");
 
         let record = service.resolve("alan-arena").unwrap();
-        assert_eq!(record.export_kind, PackageExportKind::Skill);
-        assert!(record.tool_exports.is_empty());
-        assert!(record.fileserver_export.is_none());
+        assert!(record.facets.has_manuals());
+        assert!(record.facets.commands.is_empty());
+        assert!(record.facets.services.is_empty());
         assert_eq!(
             service.root_binding("alan-arena").unwrap().unwrap().mode,
-            RootBindingMode::SkillsOnly
+            RootBindingMode::Manuals
         );
     }
 
@@ -358,18 +365,28 @@ async fn reference_packages_validate_and_default_to_skills_only_zero_authority()
                 action: QAction::Install {
                     name: None,
                     catalog_only: false,
-                    path: packages_dir.join("gdrive-fileserver"),
+                    expected_tree_sha256: None,
+                    json: false,
+                    source: packages_dir
+                        .join("gdrive-fileserver")
+                        .to_string_lossy()
+                        .into_owned(),
                 },
             },
         )
         .await
         .unwrap();
-        assert!(out.contains("root_skills: attached"), "{out}");
+        assert!(out.contains("root_manuals: attached"), "{out}");
         assert!(out.contains("runtime: inactive"), "{out}");
 
         let record = service.resolve("gdrive-fileserver").unwrap();
-        assert_eq!(record.export_kind, PackageExportKind::Fileserver);
-        let fs_export = record.fileserver_export.as_ref().unwrap();
+        assert!(record.facets.has_ap_services());
+        let fs_export = record
+            .facets
+            .ap_services()
+            .next()
+            .and_then(ServicePackageExport::as_fileserver_export)
+            .unwrap();
         assert_eq!(fs_export.service_id, "gdrive");
         assert!(fs_export.allow_network);
         assert_eq!(
@@ -385,7 +402,7 @@ async fn reference_packages_validate_and_default_to_skills_only_zero_authority()
                 .unwrap()
                 .unwrap()
                 .mode,
-            RootBindingMode::SkillsOnly
+            RootBindingMode::Manuals
         );
 
         let inspected = run_with_service(
@@ -399,10 +416,7 @@ async fn reference_packages_validate_and_default_to_skills_only_zero_authority()
         )
         .await
         .unwrap();
-        assert!(
-            inspected.contains("root_binding: skills_only"),
-            "{inspected}"
-        );
+        assert!(inspected.contains("root_binding: manuals"), "{inspected}");
         assert!(inspected.contains("mount_path: /mnt/gdrive"), "{inspected}");
     }
 
@@ -857,18 +871,24 @@ fn cli_help_discoverability_turn_budget_eval_fixture() {
             max_help_bytes: 4000,
         },
         CliHelpEvalCase {
-            task: "Discover `alan q install` flags (`--catalog-only`, `--name`)",
+            task: "Discover `alan q install` flags (`--catalog-only`, `--name`, `<SOURCE>`)",
             help_args: &[&["q", "--help"], &["q", "install", "--help"]],
-            required_tokens: &["--catalog-only", "--name", "<PATH>"],
+            required_tokens: &["--catalog-only", "--name", "<SOURCE>"],
             max_help_bytes: 3000,
         },
         CliHelpEvalCase {
-            task: "Discover `alan q enable` flags (`--access`, `--allow-network`, `--skills-only`)",
+            task: "Discover Phase 2 signed Tap & lock subcommands (`tap`, `search`, `stage`, `verify`, `sync --locked`)",
+            help_args: &[&["q", "--help"], &["q", "tap", "--help"]],
+            required_tokens: &["tap", "search", "stage", "verify", "add", "trust", "sync"],
+            max_help_bytes: 4000,
+        },
+        CliHelpEvalCase {
+            task: "Discover `alan q enable` flags (`--access`, `--allow-network`, `--manuals-only`)",
             help_args: &[&["q", "--help"], &["q", "enable", "--help"]],
             required_tokens: &[
                 "--access",
                 "--allow-network",
-                "--skills-only",
+                "--manuals-only",
                 "<PACKAGE_ID>",
             ],
             max_help_bytes: 3000,

@@ -15,6 +15,7 @@ pub const TASK_BUDGET_CHECKPOINT_TYPE: &str = "task_budget_extension";
 /// Request kind a delegated child publishes when only an ancestor can lift its stop.
 pub const INHERITED_BUDGET_CHECKPOINT_TYPE: &str = "inherited_budget";
 pub const SERVICE_ACTIVATION_CHECKPOINT_TYPE: &str = "service_activation";
+pub const PACKAGE_STAGE_CHECKPOINT_TYPE: &str = "package_stage_confirmation";
 
 pub const RUNTIME_CONFIRMATION_CONTROL_SOURCE: &str = "runtime/submission_handlers";
 pub const RUNTIME_CONFIRMATION_CONTROL_VERSION: u64 = 1;
@@ -90,10 +91,11 @@ pub fn checkpoint_choice_for_rollout(choice_str: &str) -> &str {
     }
 }
 
-/// Budget extension requires an explicit approval rather than an empty response.
+/// Budget extensions and package staging require an explicit approval rather than an empty response.
 pub(crate) fn runtime_confirmation_default_choice(checkpoint_type: &str) -> &'static str {
     if checkpoint_type == TASK_BUDGET_CHECKPOINT_TYPE
         || checkpoint_type == INHERITED_BUDGET_CHECKPOINT_TYPE
+        || checkpoint_type == PACKAGE_STAGE_CHECKPOINT_TYPE
     {
         "reject"
     } else {
@@ -364,5 +366,27 @@ mod tests {
             "allow_persistent"
         );
         assert_eq!(checkpoint_choice_for_rollout("reject"), "rejected");
+    }
+
+    #[test]
+    fn package_stage_confirmation_defaults_to_reject_fail_closed() {
+        let pending = PendingConfirmation {
+            checkpoint_id: "stage_call_1".to_string(),
+            checkpoint_type: PACKAGE_STAGE_CHECKPOINT_TYPE.to_string(),
+            summary: "Approve staged package?".to_string(),
+            details: serde_json::json!({"capability": "package_stage", "staged_id": "stg-1"}),
+            options: vec!["approve".to_string(), "reject".to_string()],
+        };
+        assert_eq!(
+            runtime_confirmation_default_choice(&pending.checkpoint_type),
+            "reject"
+        );
+        let payload = runtime_confirmation_yield_payload(&pending);
+        assert_eq!(payload.default_option.as_deref(), Some("reject"));
+        assert_eq!(
+            runtime_confirmation_control_kind(PACKAGE_STAGE_CHECKPOINT_TYPE),
+            None
+        );
+        assert!(!replays_tool_calls(PACKAGE_STAGE_CHECKPOINT_TYPE));
     }
 }

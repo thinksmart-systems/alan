@@ -239,6 +239,15 @@ impl ToolSecretResolver for SecretStore {
     }
 }
 
+impl alan_service_manager::CredentialProbe for SecretStore {
+    fn has_credential(&self, credential_id: &str) -> bool {
+        self.load(credential_id)
+            .ok()
+            .flatten()
+            .is_some_and(|value| !value.trim().is_empty())
+    }
+}
+
 /// Resolve Connection Service metadata, then project Host-owned credential
 /// material into the runtime provider config without exposing it to the service.
 pub fn apply_profile_to_config(
@@ -699,6 +708,24 @@ mod tests {
         }
         drop(adc_file);
         assert!(!adc_path.exists());
+    }
+
+    #[test]
+    fn credential_probe_reports_presence_boolean_only_and_respects_revocation() {
+        use alan_service_manager::CredentialProbe;
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = SecretStore::from_directory(&temp.path().join("creds")).unwrap();
+        assert!(!store.has_credential("gemini-api-key"));
+        assert!(!store.has_credential("../escape"));
+
+        store
+            .set_named_secret("gemini-api-key", "super-secret-value")
+            .unwrap();
+        assert!(store.has_credential("gemini-api-key"));
+
+        assert!(store.delete("gemini-api-key").unwrap());
+        assert!(!store.has_credential("gemini-api-key"));
     }
 
     #[test]

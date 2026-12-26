@@ -185,7 +185,7 @@ async fn package_projection_keeps_login_root_and_delegated_sessions_distinct() {
     let service = PackageService::ephemeral().unwrap();
     install(&fixture, &service, &dir).await;
     service
-        .bind_for_root("fixture", RootBindingMode::Mcp2fs, None)
+        .bind_for_root("fixture", RootBindingMode::Active, None)
         .unwrap();
     let grant = service.root_binding("fixture").unwrap().unwrap();
     let mut context = ProcessLaunchContext::root();
@@ -307,7 +307,15 @@ async fn governed_file_call_keeps_receipts_separate_and_never_repeats_uncertain_
     let service = PackageService::open(packages.clone()).unwrap();
     install(&fixture, &service, &tempfile::tempdir().unwrap()).await;
     service
-        .bind_for_root("fixture", RootBindingMode::Mcp2fsCalls, None)
+        .bind_for_root(
+            "fixture",
+            RootBindingMode::Active,
+            Some(crate::RootActivationOptions {
+                access: crate::FileserverMountAccess::ReadWrite,
+                allow_network: false,
+                ..Default::default()
+            }),
+        )
         .unwrap();
     let grant = service.root_binding("fixture").unwrap().unwrap();
     let projects = path.join("projects");
@@ -418,4 +426,134 @@ async fn governed_file_call_keeps_receipts_separate_and_never_repeats_uncertain_
     );
     assert_eq!(fixture.calls.load(Ordering::Relaxed), 2);
     manager.shutdown().await.unwrap();
+}
+
+#[test]
+fn mcpfs_server_config_enforces_binding_allow_network_for_stdio_and_http() {
+    let service = crate::PackageService::ephemeral().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+
+    // 1. Stdio MCP declaring `allow_network = true` MUST still get `allow_network = false`
+    // when bound without an explicit `allow_network` grant.
+    let stdio_res = service
+        .execute(crate::PackageCommand::Install {
+            request_id: "mcp-net-stdio".to_string(),
+            package_id: "net-stdio-mcp".to_string(),
+            snapshot: crate::PackageSnapshot {
+                source_name: "net-stdio-mcp".to_string(),
+                entries: vec![
+                    crate::PackageSnapshotEntry {
+                        path: "alan-package.toml".to_string(),
+                        bytes: br#"schema_version = 2
+
+[[services]]
+id = "net-stdio"
+protocol = "mcp"
+allow_network = true
+
+[services.transport]
+type = "stdio"
+command = "bin/mcp.sh"
+"#
+                        .to_vec(),
+                        executable: false,
+                    },
+                    crate::PackageSnapshotEntry {
+                        path: "bin/mcp.sh".to_string(),
+                        bytes: b"#!/bin/sh\nexit 0\n".to_vec(),
+                        executable: true,
+                    },
+                ],
+            },
+        })
+        .unwrap();
+    assert!(stdio_res.success, "{}", stdio_res.message);
+
+    let stdio_lease = service.acquire("net-stdio-mcp").unwrap();
+    let stdio_export = stdio_lease
+        .record()
+        .facets
+        .mcp_services()
+        .next()
+        .unwrap()
+        .as_mcp_export()
+        .unwrap();
+
+    let denied_cfg = server_config(&stdio_lease, &stdio_export, scratch.path(), false).unwrap();
+    match denied_cfg.transport {
+        McpTransportKind::Stdio(stdio) => assert!(
+            !stdio.allow_network,
+            "binding.allow_network = false must disable sandbox networking on stdio MCP"
+        ),
+        other => panic!("expected stdio transport, got {other:?}"),
+    }
+
+    let granted_cfg = server_config(&stdio_lease, &stdio_export, scratch.path(), true).unwrap();
+    match granted_cfg.transport {
+        McpTransportKind::Stdio(stdio) => assert!(stdio.allow_network),
+        other => panic!("expected stdio transport, got {other:?}"),
+    }
+
+    // 2. Non-loopback Streamable HTTP fails closed when `binding_allow_network == false`,
+    // while loopback `127.0.0.1` remains allowed for local servers/tests.
+    let http_res = service
+        .execute(crate::PackageCommand::Install {
+            request_id: "mcp-net-http".to_string(),
+            package_id: "net-http-mcp".to_string(),
+            snapshot: crate::PackageSnapshot {
+                source_name: "net-http-mcp".to_string(),
+                entries: vec![crate::PackageSnapshotEntry {
+                    path: "alan-package.toml".to_string(),
+                    bytes: br#"schema_version = 2
+
+[[services]]
+id = "remote-http"
+protocol = "mcp"
+allow_network = true
+
+[services.transport]
+type = "streamable_http"
+url = "https://mcp.example.com/rpc"
+
+[[services]]
+id = "local-http"
+protocol = "mcp"
+allow_network = false
+
+[services.transport]
+type = "streamable_http"
+url = "http://127.0.0.1:9999/mcp"
+"#
+                    .to_vec(),
+                    executable: false,
+                }],
+            },
+        })
+        .unwrap();
+    assert!(http_res.success, "{}", http_res.message);
+
+    let http_lease = service.acquire("net-http-mcp").unwrap();
+    let remote_export = http_lease
+        .record()
+        .facets
+        .mcp_services()
+        .find(|svc| svc.id == "remote-http")
+        .unwrap()
+        .as_mcp_export()
+        .unwrap();
+    let local_export = http_lease
+        .record()
+        .facets
+        .mcp_services()
+        .find(|svc| svc.id == "local-http")
+        .unwrap()
+        .as_mcp_export()
+        .unwrap();
+
+    assert!(
+        server_config(&http_lease, &remote_export, scratch.path(), false).is_err(),
+        "non-loopback MCP HTTP endpoint must fail closed when binding.allow_network == false"
+    );
+    assert!(server_config(&http_lease, &remote_export, scratch.path(), true).is_ok());
+    assert!(server_config(&http_lease, &local_export, scratch.path(), false).is_ok());
 }

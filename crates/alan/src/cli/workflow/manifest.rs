@@ -872,7 +872,6 @@ pub(crate) fn parse_workflow_package_inputs(
     let mut fileservers = Vec::new();
     for spec in raw_fileservers {
         let parsed = crate::cli::trust::parse_fileserver_cli_spec(spec)?;
-        let activation = parsed.fileserver.unwrap_or_default();
         ensure!(
             seen.insert(parsed.package_id.clone()),
             "duplicate `--package` / `--fileserver` selection `{}`",
@@ -880,8 +879,8 @@ pub(crate) fn parse_workflow_package_inputs(
         );
         fileservers.push(WorkflowFileserverSpec {
             package_id: parsed.package_id,
-            access: activation.access,
-            allow_network: activation.allow_network,
+            access: parsed.access,
+            allow_network: parsed.allow_network,
         });
     }
     Ok((packages, fileservers))

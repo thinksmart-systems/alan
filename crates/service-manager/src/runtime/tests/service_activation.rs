@@ -408,9 +408,8 @@ async fn request_service_hot_mounts_github_fileserver_for_session_and_persists_o
         .unwrap()
         .expect("allow_persistent must persist RootPackageBinding");
     assert_eq!(binding.mode, RootBindingMode::Active);
-    let fs_activation = binding.fileserver.unwrap();
-    assert_eq!(fs_activation.access, FileserverMountAccess::ReadWrite);
-    assert!(fs_activation.allow_network);
+    assert_eq!(binding.access, FileserverMountAccess::ReadWrite);
+    assert!(binding.allow_network);
 
     // Non-primary sessions must never receive `request_service`.
     let session = manager
@@ -513,5 +512,79 @@ async fn request_service_hot_mounts_github_fileserver_for_session_and_persists_o
     );
 
     session.close().await.unwrap();
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn activate_fileserver_persist_for_root_preserves_existing_grants_and_mounts() {
+    let temp = tempfile::tempdir().unwrap();
+    let pkg_store = temp.path().join("packages");
+    let packages = install_github_fileserver_package(&pkg_store);
+
+    // Pre-populate durable binding with explicit `host_grant_ids` and `allowed_mounts`.
+    packages
+        .bind_for_root(
+            "github-fileserver",
+            crate::RootBindingMode::Active,
+            Some(crate::RootActivationOptions {
+                access: crate::FileserverMountAccess::ReadOnly,
+                allow_network: false,
+                host_grant_ids: vec!["grant-keep".to_string()],
+                allowed_mounts: vec!["/mnt/github".to_string()],
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+
+    let mock = MockLlmProvider::new().with_responses(vec![text_response("ready")]);
+    let mut cfg = ServiceManagerConfig::ephemeral(
+        AgentProcessConfig::default(),
+        ProcessLaunchContext::root(),
+        LlmClient::new(mock),
+        ToolRegistry::new(),
+    );
+    cfg.package_store = Some(pkg_store.clone());
+    cfg.process.agent_config.core_config.memory.enabled = false;
+    cfg.process.agent_config.core_config.streaming_mode = alan_agent_engine::StreamingMode::Off;
+
+    let manager = ServiceManager::boot(cfg).await.unwrap();
+    let deps = crate::runtime::service_activation::ServiceActivationDeps {
+        packages: Arc::clone(&manager.package),
+        fileserver_manager: Arc::clone(&manager.fileserver_manager),
+        srvfs: Arc::clone(&manager.srvfs),
+        system_namespace: manager.system_namespace.clone(),
+        local_entry: Arc::clone(&manager.local_entry),
+    };
+    let port = deps.for_root(
+        manager.system_namespace.clone(),
+        alan_agent_engine::TrustPosture::default(),
+    );
+    let activated = port
+        .activate_fileserver(
+            &alan_agent_engine::runtime::service_activation::ServiceActivationRequest {
+                package_id: "github-fileserver".to_string(),
+                access:
+                    alan_agent_engine::runtime::service_activation::ServiceMountAccess::ReadWrite,
+                allow_network: true,
+                reason: "Upgrade access while preserving grants".to_string(),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(activated.persisted);
+    assert!(activated.allow_network);
+
+    let persisted = manager
+        .package
+        .root_binding("github-fileserver")
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.mode, crate::RootBindingMode::Active);
+    assert_eq!(persisted.access, crate::FileserverMountAccess::ReadWrite);
+    assert!(persisted.allow_network);
+    assert_eq!(persisted.host_grant_ids, vec!["grant-keep"]);
+    assert_eq!(persisted.allowed_mounts, vec!["/mnt/github"]);
+
     manager.shutdown().await.unwrap();
 }

@@ -19,6 +19,11 @@ mod inspection;
 mod lock_boundaries;
 #[cfg(unix)]
 mod lock_contention;
+mod package_fs;
+mod phase2_lock_diff_hygiene;
+mod phase2_tuf_and_taps;
+mod root_binding_migration;
+mod v2_composable;
 
 fn native_snapshot(name: &str, body: &str) -> PackageSnapshot {
     PackageSnapshot {
@@ -103,7 +108,7 @@ fn native_required_tools_are_recorded_as_package_dependencies() {
 
     assert!(result.success, "{}", result.message);
     assert_eq!(
-        result.package.unwrap().exports[0]
+        result.package.unwrap().facets.manuals[0]
             .dependencies
             .iter()
             .map(SkillTypedDependency::identity_key)
@@ -355,7 +360,8 @@ fn portable_root_uses_source_leaf_and_suppresses_nested_discovery() {
         result
             .package
             .unwrap()
-            .exports
+            .facets
+            .manuals
             .iter()
             .map(|export| export.skill_id.as_str())
             .collect::<Vec<_>>(),
@@ -840,7 +846,7 @@ fn command_materialization_keeps_unsupported_capability_visible() {
         .unwrap();
     let record = result.package.unwrap();
     assert_eq!(
-        record.exports[0]
+        record.facets.manuals[0]
             .dependencies
             .iter()
             .map(SkillTypedDependency::identity_key)
@@ -944,7 +950,8 @@ fn command_skill_names_use_canonical_normalization() {
 
     assert_eq!(
         record
-            .exports
+            .facets
+            .manuals
             .iter()
             .map(|export| export.skill_id.as_str())
             .collect::<Vec<_>>(),

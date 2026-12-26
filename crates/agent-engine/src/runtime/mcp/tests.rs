@@ -11,17 +11,9 @@ use tokio::sync::Mutex;
 
 use crate::ProcessFileTree;
 use crate::policy::{PolicyAction, PolicyContext, PolicyEngine};
-use crate::tools::{Sandbox, SandboxSpec, Tool, ToolContext, ToolExecutionBinding};
+use crate::tools::{Sandbox, SandboxSpec};
 
 use super::*;
-
-fn scratch_context(scratch: &std::path::Path) -> ToolContext {
-    let binding = ToolExecutionBinding::awaiting_host_projection(
-        std::path::PathBuf::from("/workspace"),
-        scratch.to_path_buf(),
-    );
-    ToolContext::from_binding(binding, Arc::new(crate::Config::default()))
-}
 
 fn write_executable_script(dir: &std::path::Path, name: &str, script: &str) -> std::path::PathBuf {
     let path = dir.join(name);
@@ -100,24 +92,30 @@ done
     };
 
     let sandbox = Sandbox::from_spec(SandboxSpec::seed(temp.path().to_path_buf()));
-    let session = Arc::new(McpServerSession::new(config));
-    let tools = session.discover_tools(&sandbox, "scope-a").await.unwrap();
-    let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
+    let client = McpClient::connect(&config, &sandbox).await.unwrap();
+    let tools = client.list_tools().await.unwrap();
+    let names: Vec<String> = tools
+        .iter()
+        .map(|tool| canonical_mcp_tool_name("demo-stdio", &tool.name).unwrap())
+        .collect();
     assert_eq!(
         names,
         vec!["mcp_demo_stdio_ping", "mcp_demo_stdio_echo_tool"]
     );
 
-    let ctx = scratch_context(&temp.path().join("scratch"));
-    let result = tools[1].execute(json!({"msg": "hi"}), &ctx).await.unwrap();
+    let output = client
+        .call_tool("echo.tool", json!({"msg": "hi"}))
+        .await
+        .unwrap();
+    assert!(!output.is_error);
     assert_eq!(
-        result,
-        json!({"parent_secret": "clean", "public_flag": "enabled"})
+        output.structured_content,
+        Some(json!({"parent_secret": "clean", "public_flag": "enabled"}))
     );
 
     let pid_text = std::fs::read_to_string(&pid_file).unwrap();
     let child_pid: i32 = pid_text.trim().parse().unwrap();
-    session.shutdown().await;
+    client.shutdown().await;
     // Allow OS signal delivery to reap the terminated process group.
     tokio::time::sleep(Duration::from_millis(50)).await;
     // SAFETY: `libc::kill(pid, 0)` only queries process existence cleanly without modifying state.
@@ -301,27 +299,23 @@ async fn streamable_http_mcp_handles_json_sse_and_session_id() {
             timeout: Duration::from_secs(5),
         };
         let sandbox = Sandbox::from_spec(SandboxSpec::seed(temp.path().to_path_buf()));
-        let session = Arc::new(McpServerSession::new(config));
-        let tools = session
-            .discover_tools(&sandbox, "scope-http")
-            .await
-            .unwrap();
+        let client = McpClient::connect(&config, &sandbox).await.unwrap();
+        let tools = client.list_tools().await.unwrap();
         assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].name(), "mcp_remote_http_lookup_doc");
-        assert_eq!(tools[0].capability(&Value::Null), ToolCapability::Network);
+        assert_eq!(
+            canonical_mcp_tool_name("remote-http", &tools[0].name).unwrap(),
+            "mcp_remote_http_lookup_doc"
+        );
 
-        let manifest = tools[0].manifest().unwrap();
-        manifest
-            .validate_for_name("mcp_remote_http_lookup_doc")
-            .unwrap();
-        assert_eq!(manifest.capability, ToolCapability::Network);
-
-        let ctx = scratch_context(temp.path());
-        let outcome = tools[0]
-            .execute(json!({"query": "alan9"}), &ctx)
+        let outcome = client
+            .call_tool("lookup-doc", json!({"query": "alan9"}))
             .await
             .unwrap();
-        assert_eq!(outcome, json!({"answer": "http:alan9"}));
+        assert!(!outcome.is_error);
+        assert_eq!(
+            outcome.structured_content,
+            Some(json!({"answer": "http:alan9"}))
+        );
 
         let recorded = state.lock().await;
         assert_eq!(

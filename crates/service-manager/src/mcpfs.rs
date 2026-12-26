@@ -260,6 +260,7 @@ pub(crate) fn server_config(
     lease: &crate::PackageReferenceLease,
     mcp_export: &crate::McpPackageExport,
     scratch: &std::path::Path,
+    binding_allow_network: bool,
 ) -> anyhow::Result<McpServerConfig> {
     use crate::McpTransportSpec;
     use alan_agent_engine::runtime::mcp::{
@@ -278,9 +279,15 @@ pub(crate) fn server_config(
             env: env.clone(),
             cwd: scratch_dir.clone(),
             scratch_dir,
-            allow_network: *allow_network,
+            allow_network: *allow_network && binding_allow_network,
         }),
         McpTransportSpec::StreamableHttp { url, headers } => {
+            anyhow::ensure!(
+                binding_allow_network
+                    || crate::connection::provider_packages::is_loopback_base_url(url),
+                "MCP HTTP service `{}` requires `allow_network = true` binding grant for non-loopback endpoint",
+                mcp_export.server_id
+            );
             McpTransportKind::StreamableHttp(McpHttpTransportConfig {
                 url: url.clone(),
                 headers: headers.clone(),

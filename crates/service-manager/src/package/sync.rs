@@ -4,10 +4,10 @@ use std::collections::BTreeSet;
 
 use anyhow::{Result, ensure};
 
+use super::events::PackageEventKind;
 use super::materializer::{MaterializationManifest, fingerprint};
-use super::types::{
-    PackageCommandResult, PackageKind, PackageRecord, PackageState, PackageSyncEntry,
-};
+use super::types::{PackageKind, PackageRecord, PackageState};
+use super::wire_docs::{PackageCommandResult, PackageSyncEntry};
 use super::{MAX_PACKAGES, PackageService};
 
 impl PackageService {
@@ -23,14 +23,14 @@ impl PackageService {
                 self.store.verify_revision(record)?;
             }
             self.store.gc_unreferenced_revisions(&current)?;
-            return Ok(PackageCommandResult {
+            let mut res = PackageCommandResult::base(
                 request_id,
-                success: true,
-                action: "sync".to_string(),
-                message: format!("synced ({} packages)", current.packages.len()),
-                package: None,
-                catalog: Some(current),
-            });
+                true,
+                "sync",
+                format!("synced ({} packages)", current.packages.len()),
+            );
+            res.catalog = Some(current);
+            return Ok(res);
         }
 
         let mut seen = BTreeSet::new();
@@ -60,8 +60,10 @@ impl PackageService {
 
         let mut next = current.clone();
         let now = chrono::Utc::now();
+        let mut touched_events: Vec<(PackageEventKind, String, String)> = Vec::new();
         let mut touched_ids = Vec::new();
         let mut single_record = None;
+        let mut updated_records = Vec::new();
         let single_message = if prepared.len() == 1 && !prune {
             let (_, ref existing, ref rev) = prepared[0];
             match existing {
@@ -79,14 +81,20 @@ impl PackageService {
                     && prev.revision == revision
                 {
                     single_record = Some(prev.clone());
+                    updated_records.push(prev.clone());
                     continue;
                 }
                 let materialization =
                     self.store
                         .materialize(&entry.package_id, &revision, &entry.snapshot)?;
+                let event_kind = if existing.is_some() {
+                    PackageEventKind::Upgraded
+                } else {
+                    PackageEventKind::Installed
+                };
                 let record = record_from_materialization(
                     entry.package_id.clone(),
-                    revision,
+                    revision.clone(),
                     PackageKind::Installed,
                     existing.as_ref().map_or(0, |r| r.reference_count),
                     existing.as_ref().map_or(now, |r| r.created_at),
@@ -94,7 +102,9 @@ impl PackageService {
                     materialization,
                 );
                 touched_ids.push(entry.package_id.clone());
+                touched_events.push((event_kind, entry.package_id.clone(), revision));
                 single_record = Some(record.clone());
+                updated_records.push(record.clone());
                 next.packages.insert(entry.package_id, record);
             }
             Ok(())
@@ -106,6 +116,7 @@ impl PackageService {
         }
 
         let mut staged_removals = Vec::new();
+        let mut pruned_events = Vec::new();
         let mut pruned_ids = Vec::new();
         if prune {
             let removed_ids = current
@@ -122,8 +133,18 @@ impl PackageService {
                     if existing.reference_count > 0 {
                         let mut retiring = existing;
                         retiring.state = PackageState::Retiring;
+                        pruned_events.push((
+                            PackageEventKind::Retiring,
+                            removed_id.clone(),
+                            retiring.revision.clone(),
+                        ));
                         next.packages.insert(removed_id, retiring);
                     } else {
+                        pruned_events.push((
+                            PackageEventKind::Uninstalled,
+                            removed_id.clone(),
+                            existing.revision.clone(),
+                        ));
                         next.packages.remove(&removed_id);
                         if let Some(staged) = self.store.stage_package_revisions(&removed_id)? {
                             staged_removals.push((removed_id, staged));
@@ -150,6 +171,9 @@ impl PackageService {
                 return Err(error);
             }
             self.state.lock().unwrap_or_else(|e| e.into_inner()).catalog = next.clone();
+            if let Some(root) = self.store.disk_root() {
+                super::lockfile::persist_lockfile(root, &next)?;
+            }
             for (removed_id, staged) in staged_removals {
                 self.store.discard_staged_package_revisions(Some(staged));
                 self.store.remove_in_memory_revisions(&removed_id);
@@ -160,16 +184,16 @@ impl PackageService {
             for id in &touched_ids {
                 self.gc_package_revisions_after_commit(id, "sync package");
             }
+            for (kind, id, rev) in touched_events.into_iter().chain(pruned_events) {
+                self.events.emit(kind, id, Some(rev), None, None);
+            }
         }
 
-        Ok(PackageCommandResult {
-            request_id,
-            success: true,
-            action: "sync".to_string(),
-            message: single_message,
-            package: single_record,
-            catalog: Some(next),
-        })
+        let mut res = PackageCommandResult::base(request_id, true, "sync", single_message);
+        res.package = single_record;
+        res.packages = updated_records;
+        res.catalog = Some(next);
+        Ok(res)
     }
 }
 
@@ -182,6 +206,11 @@ pub(super) fn record_from_materialization(
     updated_at: chrono::DateTime<chrono::Utc>,
     materialization: MaterializationManifest,
 ) -> PackageRecord {
+    let source_kind = if kind == PackageKind::Preinstalled {
+        "preinstalled".to_string()
+    } else {
+        materialization.source_kind
+    };
     PackageRecord {
         id,
         revision,
@@ -189,16 +218,21 @@ pub(super) fn record_from_materialization(
         state: PackageState::Installed,
         materializer_version: materialization.materializer_version,
         materialized_fingerprint: materialization.tree_fingerprint,
-        exports: materialization.exports,
+        facets: materialization.facets,
+        risk_flags: materialization.risk_flags,
         reference_count,
         created_at,
         updated_at,
-        export_kind: materialization.export_kind,
         manifest_version: materialization.manifest_version,
         description: materialization.description,
-        tool_exports: materialization.tool_exports,
-        mcp_exports: materialization.mcp_exports,
-        provider_export: materialization.provider_export,
-        fileserver_export: materialization.fileserver_export,
+        source_kind,
+        source_name: materialization.source_name,
+        tap: None,
+        package_ref: None,
+        source_url: None,
+        commit: None,
+        signer_key_id: None,
+        attestation: None,
+        locked_at: Some(updated_at),
     }
 }

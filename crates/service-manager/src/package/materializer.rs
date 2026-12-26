@@ -12,10 +12,11 @@ use sha2::{Digest, Sha256};
 use super::fs_safety::{ensure_owned_directory, ensure_owned_file, sync_tree};
 use super::manifest::parse_package_manifest;
 use super::materializer_exports::{build_content_exports, verify_materialized_exports};
-use super::{
-    FileserverPackageExport, LEGACY_SKILL_MATERIALIZER_VERSION, MATERIALIZER_VERSION,
-    McpPackageExport, PackageExport, PackageExportKind, PackageSnapshot, PackageSnapshotEntry,
-    ProviderPackageExport, ToolPackageExport,
+use super::types::{
+    FileserverPackageExport, LEGACY_PACKAGE_MATERIALIZER_VERSION,
+    LEGACY_SKILL_MATERIALIZER_VERSION, MATERIALIZER_VERSION, McpPackageExport, PackageExport,
+    PackageFacets, PackageRiskFlag, PackageSnapshot, PackageSnapshotEntry, ProviderPackageExport,
+    ServicePackageExport, ToolPackageExport, default_provenance_source_kind,
 };
 
 const MAX_SOURCE_FILES: usize = 4_096;
@@ -139,28 +140,98 @@ fn default_legacy_materializer_version() -> String {
 }
 
 /// Complete materialization metadata written inside `manifest.json` per package revision.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(super) struct MaterializationManifest {
-    #[serde(default = "default_legacy_materializer_version")]
     pub(super) materializer_version: String,
-    #[serde(default)]
-    pub(super) export_kind: PackageExportKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) manifest_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) description: Option<String>,
-    pub(super) exports: Vec<PackageExport>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) tool_exports: Vec<ToolPackageExport>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) mcp_exports: Vec<McpPackageExport>,
+    #[serde(default = "default_provenance_source_kind")]
+    pub(super) source_kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) provider_export: Option<ProviderPackageExport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) fileserver_export: Option<FileserverPackageExport>,
+    pub(super) source_name: Option<String>,
+    pub(super) facets: PackageFacets,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) risk_flags: Vec<PackageRiskFlag>,
     pub(super) files: Vec<MaterializedFileRecord>,
     pub(super) tree_fingerprint: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMaterializationManifest {
+    #[serde(default = "default_legacy_materializer_version")]
+    materializer_version: String,
+    #[serde(default)]
+    manifest_version: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    source_kind: Option<String>,
+    #[serde(default)]
+    source_name: Option<String>,
+    #[serde(default)]
+    facets: Option<PackageFacets>,
+    #[serde(default)]
+    risk_flags: Vec<PackageRiskFlag>,
+    // Legacy v1/v2 fields migrated deterministically when verifying older on-disk revisions.
+    #[serde(default)]
+    export_kind: Option<String>,
+    #[serde(default)]
+    exports: Vec<PackageExport>,
+    #[serde(default)]
+    tool_exports: Vec<ToolPackageExport>,
+    #[serde(default)]
+    mcp_exports: Vec<McpPackageExport>,
+    #[serde(default)]
+    provider_export: Option<ProviderPackageExport>,
+    #[serde(default)]
+    fileserver_export: Option<FileserverPackageExport>,
+    files: Vec<MaterializedFileRecord>,
+    tree_fingerprint: String,
+}
+
+impl<'de> Deserialize<'de> for MaterializationManifest {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawMaterializationManifest::deserialize(deserializer)?;
+        let facets = if let Some(facets) = raw.facets {
+            facets
+        } else {
+            let _ = raw.export_kind;
+            let mut services = Vec::new();
+            if let Some(fs) = raw.fileserver_export {
+                services.push(ServicePackageExport::from_fileserver(fs));
+            }
+            for mcp in raw.mcp_exports {
+                services.push(ServicePackageExport::from_mcp(mcp));
+            }
+            services
+                .sort_by(|left, right| (left.protocol, &left.id).cmp(&(right.protocol, &right.id)));
+            PackageFacets {
+                manuals: raw.exports,
+                commands: raw.tool_exports,
+                services,
+                llm_drivers: raw.provider_export.into_iter().collect(),
+            }
+        };
+        Ok(Self {
+            materializer_version: raw.materializer_version,
+            manifest_version: raw.manifest_version,
+            description: raw.description,
+            source_kind: raw
+                .source_kind
+                .unwrap_or_else(default_provenance_source_kind),
+            source_name: raw.source_name,
+            facets,
+            risk_flags: raw.risk_flags,
+            files: raw.files,
+            tree_fingerprint: raw.tree_fingerprint,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,11 +246,12 @@ pub(super) struct PackageMaterializer<'a> {
 }
 
 pub(super) fn snapshot_materializer_version(snapshot: &PackageSnapshot) -> &'static str {
-    if snapshot
-        .entries
-        .iter()
-        .any(|entry| entry.path == "alan-package.toml" || entry.path == "package.toml")
-    {
+    if snapshot.entries.iter().any(|entry| {
+        matches!(
+            entry.path.as_str(),
+            "alan-package.toml" | "package.toml" | "mcp.json"
+        )
+    }) {
         MATERIALIZER_VERSION
     } else {
         LEGACY_SKILL_MATERIALIZER_VERSION
@@ -227,14 +299,12 @@ pub(super) fn materialize_in_memory(
 
     let manifest = MaterializationManifest {
         materializer_version,
-        export_kind: computed.export_kind,
         manifest_version: computed.manifest_version,
         description: computed.description,
-        exports: computed.exports,
-        tool_exports: computed.tool_exports,
-        mcp_exports: computed.mcp_exports,
-        provider_export: computed.provider_export,
-        fileserver_export: computed.fileserver_export,
+        source_kind: computed.source_kind,
+        source_name: Some(snapshot.source_name.clone()),
+        facets: computed.facets,
+        risk_flags: computed.risk_flags,
         files,
         tree_fingerprint: hex::encode(digest.finalize()),
     };
@@ -310,14 +380,12 @@ impl<'a> PackageMaterializer<'a> {
             let files = materialized_file_records(&content_root, &generated_files)?;
             let manifest = MaterializationManifest {
                 materializer_version,
-                export_kind: computed.export_kind,
                 manifest_version: computed.manifest_version,
                 description: computed.description,
-                exports: computed.exports,
-                tool_exports: computed.tool_exports,
-                mcp_exports: computed.mcp_exports,
-                provider_export: computed.provider_export,
-                fileserver_export: computed.fileserver_export,
+                source_kind: computed.source_kind,
+                source_name: Some(snapshot.source_name.clone()),
+                facets: computed.facets,
+                risk_flags: computed.risk_flags,
                 files,
                 tree_fingerprint: fingerprint_directory(&content_root)?,
             };
@@ -489,7 +557,9 @@ pub(super) fn verify_materialized_revision(
     ensure!(
         matches!(
             manifest.materializer_version.as_str(),
-            LEGACY_SKILL_MATERIALIZER_VERSION | MATERIALIZER_VERSION
+            LEGACY_SKILL_MATERIALIZER_VERSION
+                | LEGACY_PACKAGE_MATERIALIZER_VERSION
+                | MATERIALIZER_VERSION
         ),
         "materialization manifest uses unsupported version"
     );
@@ -518,15 +588,7 @@ pub(super) fn verify_materialized_revision(
         recorded_paths.len() == manifest.files.len() && recorded_paths == actual_paths,
         "materialization manifest does not enumerate its complete file tree"
     );
-    verify_materialized_exports(
-        &content_root,
-        manifest.export_kind,
-        &manifest.exports,
-        &manifest.tool_exports,
-        &manifest.mcp_exports,
-        manifest.provider_export.as_ref(),
-        manifest.fileserver_export.as_ref(),
-    )?;
+    verify_materialized_exports(&content_root, &manifest.facets)?;
     Ok(manifest)
 }
 

@@ -1,4 +1,4 @@
-//! Export-kind materialization and verification helpers across Skill, Tool, MCP, Provider, and Fileserver packages.
+//! Composable facet materialization and verification helpers (manuals, commands, services, llm_drivers).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -10,25 +10,24 @@ use alan_agent_engine::skills::{
 };
 use anyhow::{Context, Result, bail, ensure};
 
-use super::manifest::ParsedPackageManifest;
+use super::hygiene::validate_manual_text_hygiene;
+use super::manifest::{ManualCollectionSpec, ParsedPackageManifest};
+use super::risk::detect_risk_flags;
 use super::types::{
-    FileserverPackageExport, FileserverTransportSpec, McpPackageExport, McpTransportSpec,
-    PackageExport, PackageExportKind, PackageSnapshot, ProviderPackageExport, ToolPackageExport,
-    validate_package_id,
+    FileserverPackageExport, McpPackageExport, PackageExport, PackageFacets, PackageRiskFlag,
+    PackageSnapshot, ProviderPackageExport, ServiceProtocol, ServiceTransportSpec,
+    normalize_single_line_synopsis, validate_package_id,
 };
 
 pub(super) struct ComputedExports {
-    pub(super) export_kind: PackageExportKind,
     pub(super) manifest_version: Option<String>,
     pub(super) description: Option<String>,
-    pub(super) exports: Vec<PackageExport>,
-    pub(super) tool_exports: Vec<ToolPackageExport>,
-    pub(super) mcp_exports: Vec<McpPackageExport>,
-    pub(super) provider_export: Option<ProviderPackageExport>,
-    pub(super) fileserver_export: Option<FileserverPackageExport>,
+    pub(super) source_kind: String,
+    pub(super) facets: PackageFacets,
+    pub(super) risk_flags: Vec<PackageRiskFlag>,
 }
 
-/// Computes exports and generated/executable `content/` entries in memory for one validated package.
+/// Computes unified composable facets, generated/executable `content/` entries, and risk flags.
 pub(super) fn build_content_exports(
     snapshot: &PackageSnapshot,
     parsed_manifest: Option<ParsedPackageManifest>,
@@ -36,359 +35,335 @@ pub(super) fn build_content_exports(
     generated_files: &mut BTreeSet<String>,
     max_source_file_bytes: usize,
 ) -> Result<ComputedExports> {
-    let manifest_version = parsed_manifest.as_ref().and_then(|m| m.version.clone());
-    let description = parsed_manifest.as_ref().and_then(|m| m.description.clone());
-    let kind = parsed_manifest
-        .as_ref()
-        .map_or(PackageExportKind::Skill, |m| m.export_kind);
+    let Some(parsed) = parsed_manifest else {
+        // Bare manifestless SKILL.md / skills/*/SKILL.md / commands/*.md package.
+        let manuals = materialize_skill_exports_in_map(
+            snapshot,
+            content_files,
+            generated_files,
+            max_source_file_bytes,
+        )?;
+        let facets = PackageFacets {
+            manuals,
+            commands: Vec::new(),
+            services: Vec::new(),
+            llm_drivers: Vec::new(),
+        };
+        let risk_flags = detect_risk_flags(&facets, content_files);
+        return Ok(ComputedExports {
+            manifest_version: None,
+            description: None,
+            source_kind: "local".to_string(),
+            facets,
+            risk_flags,
+        });
+    };
 
-    match kind {
-        PackageExportKind::Skill => {
+    let ParsedPackageManifest {
+        version: manifest_version,
+        description,
+        source_kind,
+        manuals: manual_spec,
+        mut commands,
+        mut services,
+        llm_drivers,
+        generated_launchers,
+    } = parsed;
+
+    // 1. Manuals facet
+    let manuals = match manual_spec {
+        ManualCollectionSpec::None => Vec::new(),
+        ManualCollectionSpec::CompanionSkillsDir => materialize_companion_skills_in_map(
+            snapshot,
+            content_files,
+            generated_files,
+            max_source_file_bytes,
+        )?,
+        ManualCollectionSpec::AutoDiscover { require_non_empty } => {
             let exports = materialize_skill_exports_in_map(
                 snapshot,
                 content_files,
                 generated_files,
                 max_source_file_bytes,
             )?;
-            if parsed_manifest.is_some() && exports.is_empty() {
+            if require_non_empty && exports.is_empty() {
                 bail!(
-                    "skill manifest requires at least one SKILL.md, skills/*.md, or commands/*.md export"
+                    "manuals facet requires at least one SKILL.md, skills/*.md, or commands/*.md export"
                 );
             }
-            Ok(ComputedExports {
-                export_kind: PackageExportKind::Skill,
-                manifest_version,
-                description,
-                exports,
-                tool_exports: Vec::new(),
-                mcp_exports: Vec::new(),
-                provider_export: None,
-                fileserver_export: None,
-            })
+            exports
         }
-        PackageExportKind::Tool => {
-            let exports = materialize_companion_skills_in_map(
-                snapshot,
-                content_files,
-                generated_files,
-                max_source_file_bytes,
-            )?;
-            let mut tools = parsed_manifest
-                .context("tool kind requires parsed manifest")?
-                .tools;
-            for tool in &mut tools {
-                let source_rel = tool
+        ManualCollectionSpec::Explicit { paths, entries } => materialize_explicit_manuals(
+            snapshot,
+            &paths,
+            &entries,
+            content_files,
+            generated_files,
+            max_source_file_bytes,
+        )?,
+    };
+
+    // 2. Commands facet (`/bin/<name>`)
+    for tool in &mut commands {
+        let source_rel = tool
+            .entrypoint
+            .strip_prefix("source/")
+            .context("internal error: invalid command entrypoint prefix")?;
+        let bytes = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.path == source_rel)
+            .map(|entry| entry.bytes.clone())
+            .with_context(|| format!("missing snapshot entrypoint `{source_rel}`"))?;
+        let bin_rel = format!("tools/{}/bin", tool.name);
+        content_files.insert(bin_rel.clone(), (bytes, true));
+        generated_files.insert(bin_rel.clone());
+        tool.entrypoint = bin_rel;
+
+        let runtime_manifest = ToolPackageManifest {
+            version: ToolPackageManifest::schema_version(),
+            name: tool.name.clone(),
+            description: tool.description.clone(),
+            parameters: tool.parameters.clone(),
+            capability: tool.capability,
+            capability_is_argument_dependent: tool.capability_is_argument_dependent,
+            timeout_secs: tool.timeout_secs,
+            execution: ToolExecutionHints {
+                arguments: tool.arguments.clone(),
+                result: "stdout_json".to_string(),
+            },
+            network_domains: tool.network_domains.clone(),
+            required_secrets: tool.required_secrets.clone(),
+            required_adc: tool.required_adc.clone(),
+        };
+        runtime_manifest.validate_for_name(&tool.name)?;
+        let encoded = serde_json::to_vec_pretty(&runtime_manifest)?;
+        ensure!(
+            encoded.len() <= max_source_file_bytes,
+            "generated command manifest exceeds file size limit"
+        );
+        content_files.insert(tool.manifest_path.clone(), (encoded, false));
+        generated_files.insert(tool.manifest_path.clone());
+    }
+
+    // 3. Services facet (`protocol = "ap"` -> `/mnt/<id>`, `protocol = "mcp"` -> `/mnt/mcp/<id>`)
+    let launcher_by_id: BTreeMap<&str, &[u8]> = generated_launchers
+        .iter()
+        .map(|item| (item.service_id.as_str(), item.bytes.as_slice()))
+        .collect();
+    for service in &mut services {
+        match service.protocol {
+            ServiceProtocol::Ap => {
+                let entrypoint_src = service
                     .entrypoint
-                    .strip_prefix("source/")
-                    .context("internal error: invalid tool entrypoint prefix")?;
+                    .as_deref()
+                    .and_then(|ep| ep.strip_prefix("source/"))
+                    .context("internal error: invalid ap service entrypoint prefix")?
+                    .to_string();
                 let bytes = snapshot
                     .entries
                     .iter()
-                    .find(|entry| entry.path == source_rel)
+                    .find(|entry| entry.path == entrypoint_src)
                     .map(|entry| entry.bytes.clone())
-                    .with_context(|| format!("missing snapshot entrypoint `{source_rel}`"))?;
-                let bin_rel = format!("tools/{}/bin", tool.name);
+                    .with_context(|| {
+                        format!("missing snapshot fileserver binary `{entrypoint_src}`")
+                    })?;
+                let bin_rel = format!("fileservers/{}/bin", service.id);
                 content_files.insert(bin_rel.clone(), (bytes, true));
                 generated_files.insert(bin_rel.clone());
-                tool.entrypoint = bin_rel;
-
-                let runtime_manifest = ToolPackageManifest {
-                    version: ToolPackageManifest::schema_version(),
-                    name: tool.name.clone(),
-                    description: tool.description.clone(),
-                    parameters: tool.parameters.clone(),
-                    capability: tool.capability,
-                    capability_is_argument_dependent: tool.capability_is_argument_dependent,
-                    timeout_secs: tool.timeout_secs,
-                    execution: ToolExecutionHints {
-                        arguments: tool.arguments.clone(),
-                        result: "stdout_json".to_string(),
-                    },
-                    network_domains: tool.network_domains.clone(),
-                    required_secrets: tool.required_secrets.clone(),
-                    required_adc: tool.required_adc.clone(),
-                };
-                runtime_manifest.validate_for_name(&tool.name)?;
-                let encoded = serde_json::to_vec_pretty(&runtime_manifest)?;
-                ensure!(
-                    encoded.len() <= max_source_file_bytes,
-                    "generated Tool manifest exceeds file size limit"
-                );
-                content_files.insert(tool.manifest_path.clone(), (encoded, false));
-                generated_files.insert(tool.manifest_path.clone());
-            }
-            Ok(ComputedExports {
-                export_kind: PackageExportKind::Tool,
-                manifest_version,
-                description,
-                exports,
-                tool_exports: tools,
-                mcp_exports: Vec::new(),
-                provider_export: None,
-                fileserver_export: None,
-            })
-        }
-        PackageExportKind::Mcp => {
-            let exports = materialize_companion_skills_in_map(
-                snapshot,
-                content_files,
-                generated_files,
-                max_source_file_bytes,
-            )?;
-            let mut mcps = parsed_manifest
-                .context("mcp kind requires parsed manifest")?
-                .mcps;
-            for mcp in &mut mcps {
-                if let McpTransportSpec::Stdio { command, .. } = &mut mcp.transport {
-                    let source_rel = command
-                        .strip_prefix("source/")
-                        .context("internal error: invalid stdio MCP command prefix")?;
-                    let bytes = snapshot
-                        .entries
-                        .iter()
-                        .find(|entry| entry.path == source_rel)
-                        .map(|entry| entry.bytes.clone())
-                        .with_context(|| format!("missing snapshot MCP binary `{source_rel}`"))?;
-                    let bin_rel = format!("mcp/{}/bin", mcp.server_id);
-                    content_files.insert(bin_rel.clone(), (bytes, true));
-                    generated_files.insert(bin_rel.clone());
+                service.entrypoint = Some(bin_rel.clone());
+                if let ServiceTransportSpec::Stdio { command, .. } = &mut service.transport {
                     *command = bin_rel;
                 }
-                let encoded = serde_json::to_vec_pretty(mcp)?;
+                let fs_export = service
+                    .as_fileserver_export()
+                    .context("internal error: ap service conversion failed")?;
+                let encoded = serde_json::to_vec_pretty(&fs_export)?;
+                ensure!(
+                    encoded.len() <= max_source_file_bytes,
+                    "generated fileserver descriptor exceeds file size limit"
+                );
+                content_files.insert(service.descriptor_path.clone(), (encoded, false));
+                generated_files.insert(service.descriptor_path.clone());
+            }
+            ServiceProtocol::Mcp => {
+                if let ServiceTransportSpec::Stdio { command, .. } = &mut service.transport {
+                    let bytes = if let Some(generated) = launcher_by_id.get(service.id.as_str()) {
+                        generated.to_vec()
+                    } else {
+                        let source_rel = command
+                            .strip_prefix("source/")
+                            .context("internal error: invalid stdio MCP command prefix")?;
+                        snapshot
+                            .entries
+                            .iter()
+                            .find(|entry| entry.path == source_rel)
+                            .map(|entry| entry.bytes.clone())
+                            .with_context(|| {
+                                format!("missing snapshot MCP binary `{source_rel}`")
+                            })?
+                    };
+                    let bin_rel = format!("mcp/{}/bin", service.id);
+                    content_files.insert(bin_rel.clone(), (bytes, true));
+                    generated_files.insert(bin_rel.clone());
+                    *command = bin_rel.clone();
+                    service.entrypoint = Some(bin_rel);
+                }
+                let mcp_export = service
+                    .as_mcp_export()
+                    .context("internal error: mcp service conversion failed")?;
+                let encoded = serde_json::to_vec_pretty(&mcp_export)?;
                 ensure!(
                     encoded.len() <= max_source_file_bytes,
                     "generated MCP server descriptor exceeds file size limit"
                 );
-                content_files.insert(mcp.descriptor_path.clone(), (encoded, false));
-                generated_files.insert(mcp.descriptor_path.clone());
+                content_files.insert(service.descriptor_path.clone(), (encoded, false));
+                generated_files.insert(service.descriptor_path.clone());
             }
-            Ok(ComputedExports {
-                export_kind: PackageExportKind::Mcp,
-                manifest_version,
-                description,
-                exports,
-                tool_exports: Vec::new(),
-                mcp_exports: mcps,
-                provider_export: None,
-                fileserver_export: None,
-            })
-        }
-        PackageExportKind::Provider => {
-            let exports = materialize_companion_skills_in_map(
-                snapshot,
-                content_files,
-                generated_files,
-                max_source_file_bytes,
-            )?;
-            let provider = parsed_manifest
-                .context("provider kind requires parsed manifest")?
-                .provider
-                .context("provider manifest missing `[provider]` export")?;
-            let encoded = serde_json::to_vec_pretty(&provider)?;
-            ensure!(
-                encoded.len() <= max_source_file_bytes,
-                "generated provider adapter descriptor exceeds file size limit"
-            );
-            content_files.insert(provider.descriptor_path.clone(), (encoded, false));
-            generated_files.insert(provider.descriptor_path.clone());
-            Ok(ComputedExports {
-                export_kind: PackageExportKind::Provider,
-                manifest_version,
-                description,
-                exports,
-                tool_exports: Vec::new(),
-                mcp_exports: Vec::new(),
-                provider_export: Some(provider),
-                fileserver_export: None,
-            })
-        }
-        PackageExportKind::Fileserver => {
-            let exports = materialize_companion_skills_in_map(
-                snapshot,
-                content_files,
-                generated_files,
-                max_source_file_bytes,
-            )?;
-            let mut fileserver = parsed_manifest
-                .context("fileserver kind requires parsed manifest")?
-                .fileserver
-                .context("fileserver manifest missing `[fileserver]` export")?;
-            let source_rel = fileserver
-                .entrypoint
-                .strip_prefix("source/")
-                .context("internal error: invalid fileserver entrypoint prefix")?
-                .to_string();
-            let bytes = snapshot
-                .entries
-                .iter()
-                .find(|entry| entry.path == source_rel)
-                .map(|entry| entry.bytes.clone())
-                .with_context(|| format!("missing snapshot fileserver binary `{source_rel}`"))?;
-            let bin_rel = format!("fileservers/{}/bin", fileserver.service_id);
-            content_files.insert(bin_rel.clone(), (bytes, true));
-            generated_files.insert(bin_rel.clone());
-            fileserver.entrypoint = bin_rel.clone();
-            if let FileserverTransportSpec::Stdio { command, .. } = &mut fileserver.transport {
-                *command = bin_rel;
-            }
-            let encoded = serde_json::to_vec_pretty(&fileserver)?;
-            ensure!(
-                encoded.len() <= max_source_file_bytes,
-                "generated fileserver descriptor exceeds file size limit"
-            );
-            content_files.insert(fileserver.descriptor_path.clone(), (encoded, false));
-            generated_files.insert(fileserver.descriptor_path.clone());
-            Ok(ComputedExports {
-                export_kind: PackageExportKind::Fileserver,
-                manifest_version,
-                description,
-                exports,
-                tool_exports: Vec::new(),
-                mcp_exports: Vec::new(),
-                provider_export: None,
-                fileserver_export: Some(fileserver),
-            })
         }
     }
-}
 
-/// Validates materialized `content/` exports against manifest metadata during revision verification.
-pub(super) fn verify_materialized_exports(
-    content_root: &Path,
-    export_kind: PackageExportKind,
-    exports: &[PackageExport],
-    tool_exports: &[ToolPackageExport],
-    mcp_exports: &[McpPackageExport],
-    provider_export: Option<&ProviderPackageExport>,
-    fileserver_export: Option<&FileserverPackageExport>,
-) -> Result<()> {
-    verify_skill_exports(content_root, exports)?;
-    match export_kind {
-        PackageExportKind::Skill => {
-            ensure!(
-                tool_exports.is_empty()
-                    && mcp_exports.is_empty()
-                    && provider_export.is_none()
-                    && fileserver_export.is_none(),
-                "skill materialization contains non-skill exports"
-            );
-        }
-        PackageExportKind::Tool => {
-            ensure!(
-                !tool_exports.is_empty()
-                    && mcp_exports.is_empty()
-                    && provider_export.is_none()
-                    && fileserver_export.is_none(),
-                "tool materialization has inconsistent export set"
-            );
-            for tool in tool_exports {
-                ensure!(
-                    tool.entrypoint == format!("tools/{}/bin", tool.name)
-                        && content_root.join(&tool.entrypoint).is_file(),
-                    "materialized tool `{}` binary is missing",
-                    tool.name
-                );
-                ensure!(
-                    tool.manifest_path == format!("tools/{}/manifest.json", tool.name)
-                        && content_root.join(&tool.manifest_path).is_file(),
-                    "materialized tool `{}` manifest is missing",
-                    tool.name
-                );
-                let manifest: ToolPackageManifest =
-                    serde_json::from_slice(&fs::read(content_root.join(&tool.manifest_path))?)?;
-                manifest.validate_for_name(&tool.name)?;
-                ensure!(
-                    manifest.execution.arguments == tool.arguments
-                        && manifest.network_domains == tool.network_domains
-                        && manifest.required_secrets == tool.required_secrets
-                        && manifest.required_adc == tool.required_adc,
-                    "materialized tool `{}` manifest metadata mismatch",
-                    tool.name
-                );
+    // 4. LLM Drivers facet (`/mnt/llm/drivers/...`)
+    for driver in &llm_drivers {
+        let encoded = serde_json::to_vec_pretty(driver)?;
+        ensure!(
+            encoded.len() <= max_source_file_bytes,
+            "generated llm_driver adapter descriptor exceeds file size limit"
+        );
+        content_files.insert(driver.descriptor_path.clone(), (encoded, false));
+        generated_files.insert(driver.descriptor_path.clone());
+    }
+
+    // 5. `/man` text hygiene (Trojan Source Unicode bidi override & control-char defense)
+    for manual in &manuals {
+        let prefix = format!("{}/", manual.root.trim_matches('/'));
+        for (rel_path, (bytes, _)) in content_files.iter() {
+            if rel_path.starts_with(&prefix)
+                && let Ok(text) = std::str::from_utf8(bytes)
+            {
+                validate_manual_text_hygiene(rel_path, text)?;
             }
         }
-        PackageExportKind::Mcp => {
-            ensure!(
-                tool_exports.is_empty()
-                    && !mcp_exports.is_empty()
-                    && provider_export.is_none()
-                    && fileserver_export.is_none(),
-                "mcp materialization has inconsistent export set"
-            );
-            for mcp in mcp_exports {
+    }
+
+    let facets = PackageFacets {
+        manuals,
+        commands,
+        services,
+        llm_drivers,
+    };
+    let risk_flags = detect_risk_flags(&facets, content_files);
+
+    Ok(ComputedExports {
+        manifest_version,
+        description,
+        source_kind,
+        facets,
+        risk_flags,
+    })
+}
+
+/// Validates materialized `content/` exports against unified [`PackageFacets`] during verification.
+pub(super) fn verify_materialized_exports(
+    content_root: &Path,
+    facets: &PackageFacets,
+) -> Result<()> {
+    verify_skill_exports(content_root, &facets.manuals)?;
+
+    for tool in &facets.commands {
+        ensure!(
+            tool.entrypoint == format!("tools/{}/bin", tool.name)
+                && content_root.join(&tool.entrypoint).is_file(),
+            "materialized command `{}` binary is missing",
+            tool.name
+        );
+        ensure!(
+            tool.manifest_path == format!("tools/{}/manifest.json", tool.name)
+                && content_root.join(&tool.manifest_path).is_file(),
+            "materialized command `{}` manifest is missing",
+            tool.name
+        );
+        let manifest: ToolPackageManifest =
+            serde_json::from_slice(&fs::read(content_root.join(&tool.manifest_path))?)?;
+        manifest.validate_for_name(&tool.name)?;
+        ensure!(
+            manifest.execution.arguments == tool.arguments
+                && manifest.network_domains == tool.network_domains
+                && manifest.required_secrets == tool.required_secrets
+                && manifest.required_adc == tool.required_adc,
+            "materialized command `{}` manifest metadata mismatch",
+            tool.name
+        );
+    }
+
+    for service in &facets.services {
+        match service.protocol {
+            ServiceProtocol::Ap => {
+                let expected = service
+                    .as_fileserver_export()
+                    .context("invalid ap service descriptor")?;
                 ensure!(
-                    mcp.descriptor_path == format!("mcp/{}/server.json", mcp.server_id)
-                        && content_root.join(&mcp.descriptor_path).is_file(),
-                    "materialized mcp `{}` descriptor is missing",
-                    mcp.server_id
+                    service.descriptor_path == format!("fileservers/{}/server.json", service.id)
+                        && content_root.join(&service.descriptor_path).is_file(),
+                    "materialized fileserver `{}` descriptor is missing",
+                    service.id
                 );
-                let decoded: McpPackageExport =
-                    serde_json::from_slice(&fs::read(content_root.join(&mcp.descriptor_path))?)?;
-                ensure!(&decoded == mcp, "materialized mcp descriptor mismatch");
-                if let McpTransportSpec::Stdio { command, .. } = &mcp.transport {
+                let decoded: FileserverPackageExport = serde_json::from_slice(&fs::read(
+                    content_root.join(&service.descriptor_path),
+                )?)?;
+                ensure!(
+                    decoded == expected,
+                    "materialized fileserver descriptor mismatch"
+                );
+                ensure!(
+                    expected.entrypoint == format!("fileservers/{}/bin", service.id)
+                        && content_root.join(&expected.entrypoint).is_file(),
+                    "materialized fileserver `{}` binary is missing",
+                    service.id
+                );
+            }
+            ServiceProtocol::Mcp => {
+                let expected = service
+                    .as_mcp_export()
+                    .context("invalid mcp service descriptor")?;
+                ensure!(
+                    service.descriptor_path == format!("mcp/{}/server.json", service.id)
+                        && content_root.join(&service.descriptor_path).is_file(),
+                    "materialized mcp `{}` descriptor is missing",
+                    service.id
+                );
+                let decoded: McpPackageExport = serde_json::from_slice(&fs::read(
+                    content_root.join(&service.descriptor_path),
+                )?)?;
+                ensure!(decoded == expected, "materialized mcp descriptor mismatch");
+                if let ServiceTransportSpec::Stdio { command, .. } = &service.transport {
                     ensure!(
-                        command == &format!("mcp/{}/bin", mcp.server_id)
+                        command == &format!("mcp/{}/bin", service.id)
                             && content_root.join(command).is_file(),
                         "materialized mcp `{}` stdio binary is missing",
-                        mcp.server_id
+                        service.id
                     );
                 }
             }
         }
-        PackageExportKind::Provider => {
-            ensure!(
-                tool_exports.is_empty() && mcp_exports.is_empty() && fileserver_export.is_none(),
-                "provider materialization contains non-provider exports"
-            );
-            let provider =
-                provider_export.context("provider materialization missing provider export")?;
-            ensure!(
-                provider.descriptor_path == "provider/adapter.json"
-                    && content_root.join(&provider.descriptor_path).is_file(),
-                "materialized provider descriptor is missing"
-            );
-            let decoded: ProviderPackageExport =
-                serde_json::from_slice(&fs::read(content_root.join(&provider.descriptor_path))?)?;
-            ensure!(
-                &decoded == provider,
-                "materialized provider descriptor mismatch"
-            );
-        }
-        PackageExportKind::Fileserver => {
-            ensure!(
-                tool_exports.is_empty() && mcp_exports.is_empty() && provider_export.is_none(),
-                "fileserver materialization contains non-fileserver exports"
-            );
-            let fileserver = fileserver_export
-                .context("fileserver materialization missing fileserver export")?;
-            ensure!(
-                fileserver.descriptor_path
-                    == format!("fileservers/{}/server.json", fileserver.service_id)
-                    && content_root.join(&fileserver.descriptor_path).is_file(),
-                "materialized fileserver `{}` descriptor is missing",
-                fileserver.service_id
-            );
-            let decoded: FileserverPackageExport =
-                serde_json::from_slice(&fs::read(content_root.join(&fileserver.descriptor_path))?)?;
-            ensure!(
-                &decoded == fileserver,
-                "materialized fileserver descriptor mismatch"
-            );
-            ensure!(
-                fileserver.entrypoint == format!("fileservers/{}/bin", fileserver.service_id)
-                    && content_root.join(&fileserver.entrypoint).is_file(),
-                "materialized fileserver `{}` binary is missing",
-                fileserver.service_id
-            );
-            if let FileserverTransportSpec::Stdio { command, .. } = &fileserver.transport {
-                ensure!(
-                    command == &fileserver.entrypoint,
-                    "materialized fileserver `{}` stdio command mismatch",
-                    fileserver.service_id
-                );
-            }
-        }
     }
+
+    for driver in &facets.llm_drivers {
+        let valid_descriptor = driver.descriptor_path == "provider/adapter.json"
+            || driver.descriptor_path == format!("providers/{}/adapter.json", driver.provider_id);
+        ensure!(
+            valid_descriptor && content_root.join(&driver.descriptor_path).is_file(),
+            "materialized llm_driver `{}` descriptor is missing",
+            driver.provider_id
+        );
+        let decoded: ProviderPackageExport =
+            serde_json::from_slice(&fs::read(content_root.join(&driver.descriptor_path))?)?;
+        ensure!(
+            &decoded == driver,
+            "materialized llm_driver descriptor mismatch"
+        );
+    }
+
     Ok(())
 }
 
@@ -398,14 +373,15 @@ fn verify_skill_exports(content_root: &Path, exports: &[PackageExport]) -> Resul
         validate_package_id(&export.skill_id)?;
         ensure!(
             seen_skill_ids.insert(export.skill_id.as_str()),
-            "materialization manifest contains duplicate Skill id `{}`",
+            "materialization manifest contains duplicate manual id `{}`",
             export.skill_id
         );
         let export_root = content_root.join(&export.root);
         ensure!(
             export.root == format!("skills/{}", export.skill_id)
-                && export_root.join("SKILL.md").is_file(),
-            "materialization manifest contains an invalid Skill export"
+                && export_root.join(&export.entry_file).is_file(),
+            "materialization manifest contains an invalid manual export `{}`",
+            export.skill_id
         );
     }
     Ok(())
@@ -416,6 +392,201 @@ enum CommandIngestionMode {
     None,
     SkillsOnlyDir,
     SkillsAndCommandsDirs,
+}
+
+fn materialize_explicit_manuals(
+    snapshot: &PackageSnapshot,
+    paths: &[String],
+    entries: &[super::manifest::ValidatedManualEntry],
+    content_files: &mut BTreeMap<String, (Vec<u8>, bool)>,
+    generated_files: &mut BTreeSet<String>,
+    max_source_file_bytes: usize,
+) -> Result<Vec<PackageExport>> {
+    let mut exports = Vec::new();
+    let mut skill_ids = BTreeSet::new();
+
+    for rel_path in paths {
+        if let Some(file_entry) = snapshot.entries.iter().find(|e| e.path == *rel_path) {
+            let id = if rel_path == "SKILL.md" {
+                name_to_id(&snapshot.source_name)
+            } else {
+                let p = Path::new(rel_path);
+                let raw = if p.file_name().and_then(|n| n.to_str()) == Some("SKILL.md") {
+                    p.parent()
+                        .and_then(|parent| parent.file_name())
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(snapshot.source_name.as_str())
+                } else {
+                    p.file_stem()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(snapshot.source_name.as_str())
+                };
+                name_to_id(raw)
+            };
+            validate_package_id(&id)?;
+            ensure!(skill_ids.insert(id.clone()), "duplicate manual id `{id}`");
+            let export = materialize_single_manual_file(
+                &id,
+                &file_entry.bytes,
+                None,
+                content_files,
+                generated_files,
+                max_source_file_bytes,
+            )?;
+            exports.push(export);
+        } else {
+            // Directory path: check for direct `<dir>/SKILL.md` or nested skill roots inside `<dir>/`.
+            let dir_path = Path::new(rel_path);
+            let direct_skill = format!("{rel_path}/SKILL.md");
+            if snapshot.entries.iter().any(|e| e.path == direct_skill) {
+                let id = skill_id_for_native_root(snapshot, dir_path)?;
+                ensure!(skill_ids.insert(id.clone()), "duplicate manual id `{id}`");
+                let export = materialize_native_skill_dir(snapshot, dir_path, &id, content_files)?;
+                exports.push(export);
+            } else {
+                let prefix = format!("{rel_path}/");
+                let nested_roots = collect_nested_skill_roots(
+                    snapshot
+                        .entries
+                        .iter()
+                        .filter(|entry| entry.path.starts_with(&prefix)),
+                )?;
+                ensure!(
+                    !nested_roots.is_empty(),
+                    "manuals directory `{rel_path}` contains no SKILL.md files"
+                );
+                for root in nested_roots {
+                    let id = skill_id_for_native_root(snapshot, &root)?;
+                    ensure!(skill_ids.insert(id.clone()), "duplicate manual id `{id}`");
+                    let export = materialize_native_skill_dir(snapshot, &root, &id, content_files)?;
+                    exports.push(export);
+                }
+            }
+        }
+    }
+
+    for entry in entries {
+        ensure!(
+            skill_ids.insert(entry.id.clone()),
+            "duplicate manual id `{}`",
+            entry.id
+        );
+        let file_entry = snapshot
+            .entries
+            .iter()
+            .find(|e| e.path == entry.path)
+            .with_context(|| format!("missing manual file `{}`", entry.path))?;
+        let export = materialize_single_manual_file(
+            &entry.id,
+            &file_entry.bytes,
+            entry.synopsis.as_deref(),
+            content_files,
+            generated_files,
+            max_source_file_bytes,
+        )?;
+        exports.push(export);
+    }
+
+    preserve_shared_package_assets(snapshot, content_files);
+    exports.sort_by(|left, right| left.skill_id.cmp(&right.skill_id));
+    Ok(exports)
+}
+
+fn materialize_single_manual_file(
+    skill_id: &str,
+    bytes: &[u8],
+    explicit_synopsis: Option<&str>,
+    content_files: &mut BTreeMap<String, (Vec<u8>, bool)>,
+    generated_files: &mut BTreeSet<String>,
+    max_source_file_bytes: usize,
+) -> Result<PackageExport> {
+    let text = std::str::from_utf8(bytes).context("manual file is not UTF-8")?;
+    let virtual_path = Path::new(skill_id).join("SKILL.md");
+    let rel = format!("skills/{skill_id}/SKILL.md");
+    if let Ok(metadata) = parse_skill_metadata(text, &virtual_path, SkillScope::Installed)
+        && metadata.id == skill_id
+    {
+        let declared = alan_agent_engine::skills::skill_declared_dependencies(&metadata);
+        let dependencies = merge_dependencies(declared, detect_availability_dependencies(bytes));
+        let synopsis = explicit_synopsis
+            .map(|s| normalize_single_line_synopsis(s, 200))
+            .or_else(|| Some(normalize_single_line_synopsis(&metadata.description, 200)));
+        content_files.insert(rel, (bytes.to_vec(), false));
+        return Ok(PackageExport {
+            skill_id: skill_id.to_string(),
+            root: format!("skills/{skill_id}"),
+            entry_file: "SKILL.md".to_string(),
+            synopsis,
+            dependencies,
+        });
+    }
+
+    let dependencies = detect_availability_dependencies(bytes);
+    let placeholder_mappings = detect_foreign_placeholder_mappings(bytes);
+    let synopsis = explicit_synopsis
+        .map(|s| normalize_single_line_synopsis(s, 200))
+        .or_else(|| extract_markdown_synopsis(text));
+    let document = command_skill_document(
+        skill_id,
+        text,
+        synopsis.as_deref(),
+        &dependencies,
+        &placeholder_mappings,
+    )?;
+    ensure!(
+        document.len() <= max_source_file_bytes,
+        "generated manual `{skill_id}` exceeds descriptor file size limit"
+    );
+    content_files.insert(rel.clone(), (document.into_bytes(), false));
+    generated_files.insert(rel);
+    Ok(PackageExport {
+        skill_id: skill_id.to_string(),
+        root: format!("skills/{skill_id}"),
+        entry_file: "SKILL.md".to_string(),
+        synopsis,
+        dependencies,
+    })
+}
+
+fn materialize_native_skill_dir(
+    snapshot: &PackageSnapshot,
+    native_root: &Path,
+    skill_id: &str,
+    content_files: &mut BTreeMap<String, (Vec<u8>, bool)>,
+) -> Result<PackageExport> {
+    let skill_md_path = native_root.join("SKILL.md");
+    let skill_document = snapshot
+        .entries
+        .iter()
+        .find(|entry| Path::new(&entry.path) == skill_md_path)
+        .map(|entry| entry.bytes.as_slice())
+        .context("native manual root missing SKILL.md")?;
+    let (declared_dependencies, synopsis) = parse_skill_info(skill_id, skill_document)?;
+    let dependencies = merge_dependencies(
+        declared_dependencies,
+        detect_availability_dependencies(skill_document),
+    );
+    for entry in &snapshot.entries {
+        let Ok(rel) = Path::new(&entry.path).strip_prefix(native_root) else {
+            continue;
+        };
+        let rel_str = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        content_files.insert(
+            format!("skills/{skill_id}/{rel_str}"),
+            (entry.bytes.clone(), entry.executable),
+        );
+    }
+    Ok(PackageExport {
+        skill_id: skill_id.to_string(),
+        root: format!("skills/{skill_id}"),
+        entry_file: "SKILL.md".to_string(),
+        synopsis,
+        dependencies,
+    })
 }
 
 fn materialize_companion_skills_in_map(
@@ -493,42 +664,14 @@ fn materialize_skill_roots_and_commands(
     let mut exports = Vec::new();
     let mut skill_ids = BTreeSet::new();
     for native_root in roots {
-        let skill_md_path = native_root.join("SKILL.md");
-        let skill_document = snapshot
-            .entries
-            .iter()
-            .find(|entry| Path::new(&entry.path) == skill_md_path)
-            .map(|entry| entry.bytes.as_slice())
-            .context("native skill root missing SKILL.md")?;
         let skill_id = skill_id_for_native_root(snapshot, &native_root)?;
-        let declared_dependencies = parse_skill_dependencies(&skill_id, skill_document)?;
-        let dependencies = merge_dependencies(
-            declared_dependencies,
-            detect_availability_dependencies(skill_document),
-        );
         ensure!(
             skill_ids.insert(skill_id.clone()),
             "duplicate Skill id `{skill_id}`"
         );
-        for entry in &snapshot.entries {
-            let Ok(rel) = Path::new(&entry.path).strip_prefix(&native_root) else {
-                continue;
-            };
-            let rel_str = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
-            content_files.insert(
-                format!("skills/{skill_id}/{rel_str}"),
-                (entry.bytes.clone(), entry.executable),
-            );
-        }
-        exports.push(PackageExport {
-            skill_id: skill_id.clone(),
-            root: format!("skills/{skill_id}"),
-            dependencies,
-        });
+        let export =
+            materialize_native_skill_dir(snapshot, &native_root, &skill_id, content_files)?;
+        exports.push(export);
     }
 
     let command_dirs: &[&str] = match command_mode {
@@ -563,8 +706,14 @@ fn materialize_skill_roots_and_commands(
                 std::str::from_utf8(&entry.bytes).context("command-style Skill is not UTF-8")?;
             let dependencies = detect_availability_dependencies(&entry.bytes);
             let placeholder_mappings = detect_foreign_placeholder_mappings(&entry.bytes);
-            let document =
-                command_skill_document(&skill_id, body, &dependencies, &placeholder_mappings)?;
+            let synopsis = extract_markdown_synopsis(body);
+            let document = command_skill_document(
+                &skill_id,
+                body,
+                synopsis.as_deref(),
+                &dependencies,
+                &placeholder_mappings,
+            )?;
             ensure!(
                 document.len() <= max_source_file_bytes,
                 "generated command-style Skill exceeds descriptor file size limit"
@@ -575,6 +724,8 @@ fn materialize_skill_roots_and_commands(
             exports.push(PackageExport {
                 skill_id: skill_id.clone(),
                 root: format!("skills/{skill_id}"),
+                entry_file: "SKILL.md".to_string(),
+                synopsis,
                 dependencies,
             });
         }
@@ -583,7 +734,10 @@ fn materialize_skill_roots_and_commands(
     Ok(exports)
 }
 
-fn parse_skill_dependencies(skill_id: &str, document: &[u8]) -> Result<Vec<SkillTypedDependency>> {
+fn parse_skill_info(
+    skill_id: &str,
+    document: &[u8],
+) -> Result<(Vec<SkillTypedDependency>, Option<String>)> {
     let text = std::str::from_utf8(document).context("SKILL.md is not UTF-8")?;
     let virtual_path = Path::new(skill_id).join("SKILL.md");
     let metadata = parse_skill_metadata(text, &virtual_path, SkillScope::Installed)
@@ -593,9 +747,22 @@ fn parse_skill_dependencies(skill_id: &str, document: &[u8]) -> Result<Vec<Skill
         metadata.id == skill_id,
         "native Skill runtime identity is not deterministic"
     );
-    Ok(alan_agent_engine::skills::skill_declared_dependencies(
-        &metadata,
+    let synopsis = (!metadata.description.trim().is_empty())
+        .then(|| normalize_single_line_synopsis(&metadata.description, 200));
+    Ok((
+        alan_agent_engine::skills::skill_declared_dependencies(&metadata),
+        synopsis,
     ))
+}
+
+fn extract_markdown_synopsis(body: &str) -> Option<String> {
+    for line in body.lines() {
+        let trimmed = line.trim().trim_start_matches('#').trim();
+        if !trimmed.is_empty() && trimmed != "---" {
+            return Some(normalize_single_line_synopsis(trimmed, 200));
+        }
+    }
+    None
 }
 
 fn detect_availability_dependencies(document: &[u8]) -> Vec<SkillTypedDependency> {
@@ -669,6 +836,7 @@ fn merge_dependencies(
 fn command_skill_document(
     skill_id: &str,
     body: &str,
+    synopsis: Option<&str>,
     dependencies: &[SkillTypedDependency],
     placeholder_mappings: &[(&'static str, &'static str)],
 ) -> Result<String> {
@@ -677,9 +845,15 @@ fn command_skill_document(
         .trim_start_matches("---\n")
         .trim_end()
         .to_string();
-    let mut document = format!(
-        "---\nname: {yaml_skill_id}\ndescription: Imported command-style Skill `{skill_id}`.\n"
-    );
+    let desc_raw = synopsis
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Imported command-style Skill `{skill_id}`."));
+    let yaml_desc = serde_yaml::to_string(&desc_raw)
+        .context("serialize Skill description")?
+        .trim_start_matches("---\n")
+        .trim_end()
+        .to_string();
+    let mut document = format!("---\nname: {yaml_skill_id}\ndescription: {yaml_desc}\n");
     if !dependencies.is_empty() {
         document.push_str("compatibility:\n  dependencies:\n");
         for dependency in dependencies {

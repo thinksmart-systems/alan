@@ -501,7 +501,7 @@ async fn multi_tool_batch_pausing_on_request_service_leaves_no_dangling_tool_cal
 
 #[tokio::test]
 async fn child_agent_without_authority_excludes_request_service_and_dynamic_context() {
-    let child_defs = virtual_tool_definitions(true, false, false);
+    let child_defs = virtual_tool_definitions(true, false, false, false);
     assert!(!child_defs.iter().any(|d| d.name == "request_service"));
 
     let mut child_state = create_state(None);
