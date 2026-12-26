@@ -319,4 +319,39 @@ expect_pass "source-size all-zero base ref fallback" \
 expect_pass "dead-exports unit tests" \
     python3 "$repo_root/scripts/test_dead_exports.py"
 
+# ---------------------------------------------------------------------------
+# 5. pre-push must let quality checks create independent Git repositories.
+# ---------------------------------------------------------------------------
+(
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+    outer="$tmp_root/outer"
+    linked="$tmp_root/linked"
+    remote="$tmp_root/remote.git"
+    export fixture="$tmp_root/inner"
+    mkdir -p "$outer/.githooks" "$outer/scripts"
+    init_git_repo "$outer"
+    git -C "$outer" config core.hooksPath .githooks
+    cp "$repo_root/.githooks/pre-push" "$outer/.githooks/"
+    cat >"$outer/scripts/check-quality.sh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+git init -q "$fixture"
+git -C "$fixture" config user.name "Fixture"
+if [[ "$(git -C "$fixture" config user.name)" != Fixture ]]; then
+    echo "fixture inherited the push command's identity" >&2
+    exit 1
+fi
+SH
+    chmod +x "$outer/scripts/check-quality.sh"
+    commit_all "$outer" initial
+    git -C "$outer" worktree add -q --detach "$linked"
+    git init -q --bare "$remote"
+    cp "$outer/.git/config" "$tmp_root/before"
+
+    expect_pass "pre-push from linked worktree" \
+        git -C "$linked" -c user.name=PushCaller push -q "$remote" HEAD:refs/heads/topic
+    cmp -s "$tmp_root/before" "$outer/.git/config" || fail "pre-push changed shared Git config"
+    [[ "$(git -C "$fixture" config --local user.name)" == Fixture ]] || fail "missing fixture identity"
+)
+
 printf 'Governance script self-tests passed.\n'
