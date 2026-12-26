@@ -1,4 +1,4 @@
-//! Centered `Alan` Dynamic Island capsule in the 40pt System Bar.
+//! Centered `Alan` Dynamic Island in the 40pt System Bar.
 //!
 //! Persistent non-remounted layout with symmetric balance spacers so the
 //! centered `Alan` wordmark stays locked at exact window midpoint (`0.0px`
@@ -21,89 +21,15 @@ use nsh_core::prelude::*;
 use nsh_core::{LayoutTransition, TransformKind};
 use nsh_ui_sdk::AgentViewExt;
 
-const WORDMARK_W: f32 = 57.0;
+const WORDMARK_BUTTON_W: f32 = 57.0;
 const WING_SPRING_MS: f32 = 220.0;
 const WING_EXIT_MS: f32 = 140.0;
-
-fn capsule_bg(d: Desktop, expanded: bool) -> Hsla {
-    if !expanded {
-        ink::clear()
-    } else if d.look().klein {
-        hexa(0xffffff1a)
-    } else {
-        ink::card()
-    }
-}
-
-fn capsule_border(d: Desktop, expanded: bool) -> Hsla {
-    if !expanded {
-        ink::clear()
-    } else if d.look().klein {
-        hexa(0xffffff36)
-    } else {
-        ink::line_strong()
-    }
-}
-
-fn inner_hover(d: Desktop) -> Hsla {
-    if d.look().klein {
-        d.frame_hover()
-    } else {
-        ink::hover()
-    }
-}
-
-fn inner_active(d: Desktop) -> Hsla {
-    if d.look().klein {
-        hexa(0xffffff30)
-    } else {
-        ink::select()
-    }
-}
 
 fn amber_fg(d: Desktop) -> Hsla {
     if d.look().klein {
         hex(0xffdb91)
     } else {
         ink::wait()
-    }
-}
-
-fn amber_bg(d: Desktop, open: bool) -> Hsla {
-    if open {
-        if d.look().klein {
-            hexa(0xffdb9133)
-        } else if is_dark() {
-            hexa(0xf59e0b2e)
-        } else {
-            hexa(0xd9770622)
-        }
-    } else {
-        ink::clear()
-    }
-}
-
-fn amber_hover(d: Desktop) -> Hsla {
-    if d.look().klein {
-        hexa(0xffdb9129)
-    } else if is_dark() {
-        hexa(0xf59e0b24)
-    } else {
-        hexa(0xd9770618)
-    }
-}
-
-fn status_dot_color(d: Desktop, is_running: bool) -> Hsla {
-    if is_running {
-        if d.look().klein {
-            hex(0x6ee7b7)
-        } else {
-            ink::run()
-        }
-    } else if d.look().klein {
-        hex(0xbfdbfe)
-    } else {
-        ink::accent()
     }
 }
 
@@ -124,7 +50,7 @@ fn animate_wing_value(val: &AnimatedValue, open: bool, reduced: bool) {
     }
 }
 
-fn attention_glyph(d: Desktop, halo_scale: &AnimatedValue, halo_opacity: &AnimatedValue) -> View {
+fn attention_glyph(d: Desktop) -> View {
     view()
         .relative()
         .w(px(12.))
@@ -136,12 +62,11 @@ fn attention_glyph(d: Desktop, halo_scale: &AnimatedValue, halo_opacity: &Animat
         .child(
             view()
                 .absolute()
-                .w(px(11.))
-                .h(px(11.))
-                .rounded(px(5.5))
+                .w(px(12.))
+                .h(px(12.))
+                .rounded(px(6.))
                 .bg(move || amber_fg(d))
-                .bind_opacity(halo_opacity)
-                .bind_transform(TransformKind::Scale, halo_scale),
+                .opacity(0.14),
         )
         .child(
             view()
@@ -163,7 +88,13 @@ fn equalizer_glyph(
             .w(px(2.))
             .h(px(10.))
             .rounded(px(1.))
-            .bg(move || status_dot_color(d, true))
+            .bg(move || {
+                if d.look().klein {
+                    d.on_frame()
+                } else {
+                    ink::accent()
+                }
+            })
             .bind_transform(TransformKind::ScaleY, anim)
     };
     row()
@@ -182,7 +113,7 @@ fn pause_glyph(d: Desktop) -> View {
     view().flex_shrink_0().child(
         canvas(move || {
             Painter::new()
-                .stroke_color(status_dot_color(d, false))
+                .stroke_color(d.on_frame())
                 .line_cap(nsh_core::canvas::LineCap::Round)
                 .line_width(1.8)
                 .stroke_svg("M3.4 2.2 V8.8 M7.6 2.2 V8.8")
@@ -192,35 +123,29 @@ fn pause_glyph(d: Desktop) -> View {
     )
 }
 
-fn wordmark_button(d: Desktop, expanded: Memo<bool>) -> View {
+fn wordmark_button(d: Desktop) -> View {
+    // alan.path spans 42 pt, with its ink centered at (21, 10.65).
+    // Scale only the artwork so the menu target and status wings stay put.
+    const MARK_W: f32 = 32.;
+    const SCALE: f32 = MARK_W / 42.;
     row()
-        .w(px(WORDMARK_W))
+        .w(px(WORDMARK_BUTTON_W))
         .h(px(26.))
         .flex_shrink_0()
         .justify_center()
-        .rounded(px(13.))
+        .rounded(px(7.))
         .cursor_pointer()
         .accessible(true)
         .role(AccessibilityRole::Button)
         .label("Alan menu")
         .bg(move || {
             if d.menu.get() == Some("Alan") {
-                if expanded.get() {
-                    inner_active(d)
-                } else {
-                    d.frame_hover()
-                }
+                d.frame_hover()
             } else {
                 ink::clear()
             }
         })
-        .hover(move |s| {
-            s.bg(if expanded.get() {
-                inner_hover(d)
-            } else {
-                d.frame_hover()
-            })
-        })
+        .hover(move |s| s.bg(d.frame_hover()))
         .on_press(move || {
             d.agents_monitor.set(false);
             d.scope_open.set(false);
@@ -230,11 +155,12 @@ fn wordmark_button(d: Desktop, expanded: Memo<bool>) -> View {
         .child(
             canvas(move || {
                 Painter::new()
+                    .scale(SCALE, SCALE)
                     .fill_color(d.on_frame())
                     .fill_svg(include_str!("../alan.path"))
             })
-            .w(px(43.))
-            .h(px(22.)),
+            .w(px(MARK_W))
+            .h(px(16.)),
         )
 }
 
@@ -242,7 +168,6 @@ fn wordmark_button(d: Desktop, expanded: Memo<bool>) -> View {
 pub(crate) fn bar_island(store: Store) -> View {
     let summary = computed(move || store.instances.with(|list| agents_monitor::summarize(list)));
     let visual = computed(move || classify_island_state(summary.get()));
-    let expanded = computed(move || visual.get().is_expanded());
     let left_w = computed(move || wing_width_for_count(visual.get().needs_you_count()));
     let right_w = computed(move || wing_width_for_count(visual.get().right_wing_count()));
     let spacers = computed(move || balance_spacers(left_w.get(), right_w.get()));
@@ -339,37 +264,21 @@ pub(crate) fn bar_island(store: Store) -> View {
         }
     });
 
-    // Compositor-driven subtle amber halo breath when needs_you > 0; stopped when 0.
-    let halo_scale = animated_value(1.0);
-    let halo_opacity = animated_value(0.28);
-    let halo_loop = Animation::parallel([
-        Animation::sequence([
-            Animation::timing(&halo_scale, 1.18, Timing::new(900.0, Easing::EaseInOut)),
-            Animation::timing(&halo_scale, 0.92, Timing::new(900.0, Easing::EaseInOut)),
-        ])
-        .looped(None),
-        Animation::sequence([
-            Animation::timing(&halo_opacity, 0.16, Timing::new(900.0, Easing::EaseInOut)),
-            Animation::timing(&halo_opacity, 0.34, Timing::new(900.0, Easing::EaseInOut)),
-        ])
-        .looped(None),
-    ]);
-    let halo_active = stored(false);
-    effect(move || {
-        let should_pulse = visual.get().needs_you_count() > 0 && !reduce_motion();
-        let was_pulsing = halo_active.with(|p| *p);
-        if should_pulse && !was_pulsing {
-            halo_active.replace(true);
-            halo_scale.set(0.92);
-            halo_opacity.set(0.34);
-            drop(halo_loop.start());
-        } else if !should_pulse && was_pulsing {
-            halo_active.replace(false);
-            halo_loop.stop();
-            halo_scale.set(1.0);
-            halo_opacity.set(0.28);
+    let pending = agents_monitor::MonitorFilter::NeedsYou;
+    let activity = move || {
+        if visual.get().is_running_dot() {
+            agents_monitor::MonitorFilter::Running
+        } else {
+            agents_monitor::MonitorFilter::All
         }
-    });
+    };
+    let selected = move |filter| {
+        if d.agents_monitor.get() && d.monitor_filter.get() == filter {
+            d.frame_hover()
+        } else {
+            ink::clear()
+        }
+    };
 
     let left_scale = left_anim.interpolate(&[0.0, 1.0], &[0.84, 1.0]);
     let right_scale = right_anim.interpolate(&[0.0, 1.0], &[0.84, 1.0]);
@@ -380,26 +289,26 @@ pub(crate) fn bar_island(store: Store) -> View {
         .gap(px(4.))
         .justify_center()
         .flex_shrink_0()
-        .rounded(px(13.))
+        .rounded(px(7.))
         .cursor_pointer()
-        .bg(move || amber_bg(d, d.agents_monitor.get()))
-        .hover(move |s| s.bg(amber_hover(d)))
+        .bg(move || selected(pending))
+        .hover(move |s| s.bg(d.frame_hover()))
         .accessible(move || visual.get().needs_you_count() > 0)
         .role(AccessibilityRole::Button)
-        .label(move || island_accessible_label(summary.get()))
+        .label(move || format!("Needs you · {}", visual.get().needs_you_count()))
         .tooltip(hint(move || island_accessible_label(summary.get())))
-        .on_press(move || store.toggle_agents_monitor())
+        .on_press(move || store.toggle_monitor_filter(pending))
         .bind_opacity(&left_anim)
         .bind_transform(TransformKind::Scale, &left_scale)
-        .child(attention_glyph(d, &halo_scale, &halo_opacity))
+        .child(attention_glyph(d))
         .child(
             styled(
                 move || format_compact_count(last_left_count.get()),
                 ts::SMALL,
                 17.,
-                move || amber_fg(d),
+                move || d.on_frame(),
             )
-            .font_weight(FontWeight::SEMIBOLD)
+            .font_weight(FontWeight::MEDIUM)
             .tabular_nums(),
         );
 
@@ -435,21 +344,25 @@ pub(crate) fn bar_island(store: Store) -> View {
         .gap(px(4.))
         .justify_center()
         .flex_shrink_0()
-        .rounded(px(13.))
+        .rounded(px(7.))
         .cursor_pointer()
-        .bg(move || {
-            if d.agents_monitor.get() {
-                inner_active(d)
-            } else {
-                ink::clear()
-            }
-        })
-        .hover(move |s| s.bg(inner_hover(d)))
+        .bg(move || selected(activity()))
+        .hover(move |s| s.bg(d.frame_hover()))
         .accessible(move || visual.get().right_wing_count() > 0)
         .role(AccessibilityRole::Button)
-        .label(move || island_accessible_label(summary.get()))
+        .label(move || {
+            format!(
+                "{} · {}",
+                if visual.get().is_running_dot() {
+                    "Running"
+                } else {
+                    "Paused"
+                },
+                visual.get().right_wing_count()
+            )
+        })
         .tooltip(hint(move || island_accessible_label(summary.get())))
-        .on_press(move || store.toggle_agents_monitor())
+        .on_press(move || store.toggle_monitor_filter(activity()))
         .bind_opacity(&right_anim)
         .bind_transform(TransformKind::Scale, &right_scale)
         .child(right_glyph)
@@ -460,7 +373,7 @@ pub(crate) fn bar_island(store: Store) -> View {
                 17.,
                 move || d.on_frame(),
             )
-            .font_weight(FontWeight::SEMIBOLD)
+            .font_weight(FontWeight::MEDIUM)
             .tabular_nums(),
         );
 
@@ -482,19 +395,13 @@ pub(crate) fn bar_island(store: Store) -> View {
         })
         .child(right_btn);
 
-    let capsule = row()
+    let controls = row()
         .h(px(30.))
-        .px(px(2.))
+        .px(px(3.))
         .gap(px(0.))
-        .rounded(px(15.))
-        .border_1()
-        .border_color(move || capsule_border(d, expanded.get()))
-        .bg(move || capsule_bg(d, expanded.get()))
-        .transition_colors()
-        .duration(180.0)
         .agent_presence_target(crate::agent_bridge::ids::DESKTOP_ISLAND_DRAWER)
         .child(left_slot)
-        .child(wordmark_button(d, expanded))
+        .child(wordmark_button(d))
         .child(right_slot);
 
     row()
@@ -510,7 +417,7 @@ pub(crate) fn bar_island(store: Store) -> View {
                 .flex_shrink_0()
                 .window_drag(true),
         )
-        .child(capsule)
+        .child(controls)
         .child(
             view()
                 .w(move || px(spacers.get().1))

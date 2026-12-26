@@ -28,8 +28,8 @@ type ColorFn = fn() -> Hsla;
 const DRAWER_MAX_W: f32 = 440.;
 const DRAWER_MIN_W: f32 = 300.;
 const DRAWER_MARGIN: f32 = 24.;
-const DRAWER_ENTER_MS: f32 = 220.;
-const DRAWER_EXIT_MS: f32 = 140.;
+const DRAWER_ENTER_MS: f32 = 180.;
+const DRAWER_EXIT_MS: f32 = 110.;
 const REDUCED_EXIT_MS: f32 = 110.;
 
 const CORE_FILTERS: [MonitorFilter; 3] = [
@@ -68,7 +68,11 @@ fn status_dot_color(state: AgentState) -> ColorFn {
 /// Concise second-line activity copy that omits `"No recent activity"` boilerplate.
 fn format_agent_activity_line(entry: &AgentEntry) -> String {
     let trimmed = entry.preview.trim();
-    let has_real_preview = !trimmed.is_empty() && trimmed != "No recent activity";
+    let trimmed = trimmed.strip_prefix("Needs you: ").unwrap_or(trimmed);
+    let has_real_preview = !trimmed.is_empty()
+        && trimmed != "No recent activity"
+        && trimmed != preview(&entry.title, 84)
+        && trimmed != entry.display_title();
 
     let mut line = if has_real_preview {
         trimmed.to_string()
@@ -104,26 +108,27 @@ fn filter_pill(
     active_filter: Signal<MonitorFilter>,
 ) -> View {
     row()
-        .h(px(22.))
-        .px(px(7.))
+        .h(px(26.))
+        .px(px(6.))
         .rounded(px(R_SM))
         .cursor_pointer()
-        .border_1()
-        .border_color(move || {
-            if active_filter.get() == tab {
-                ink::line()
-            } else {
-                ink::clear()
-            }
-        })
         .bg(move || {
             if active_filter.get() == tab {
-                ink::card()
+                ink::select()
             } else {
                 ink::clear()
             }
         })
-        .hover(|s| s.bg(ink::hover()))
+        .hover(move |s| {
+            s.bg(move || {
+                if active_filter.get() == tab {
+                    ink::select()
+                } else {
+                    ink::hover()
+                }
+            })
+        })
+        .focus_visible(|s| s.ring(px(2.)).ring_color(ink::accent))
         .accessible(true)
         .role(AccessibilityRole::Button)
         .label(move || filter_tab_label(tab, summary.get().count_for(tab)))
@@ -152,6 +157,7 @@ fn render_agent_row(
     host_label: Option<String>,
     first: bool,
 ) -> View {
+    let name = entry.display_title().to_owned();
     let dot_color = status_dot_color(entry.state);
     let activity_line = format_agent_activity_line(&entry);
     let has_pending = entry.pending_requests > 0;
@@ -163,7 +169,7 @@ fn render_agent_row(
         let rr = entry.first_request_id;
         Some(button_sized(
             "Review",
-            Tone::Primary,
+            Tone::Quiet,
             BtnSize::Xs,
             move || {
                 review_entry(store, &rk, &rp, rr.as_deref());
@@ -189,35 +195,31 @@ fn render_agent_row(
     let open_key = entry.instance_key;
     let open_path = entry.agent_path;
     let row_a11y_label = format!("Open {} {}", entry.instance_label, entry.path_badge);
-
-    let mut line_one = row()
+    let context = if name == entry.instance_label {
+        entry.path_badge
+    } else {
+        entry.instance_label
+    };
+    let context = if let Some(host) = host_label {
+        format!("{host} · {context}")
+    } else {
+        context
+    };
+    let line_one = row()
         .gap(px(6.))
         .min_w(px(0.))
         .child(
-            body(entry.instance_label)
-                .font_weight(FontWeight::SEMIBOLD)
+            small(name)
+                .text_color(ink::text)
+                .font_weight(FontWeight::MEDIUM)
+                .min_w(px(0.))
                 .truncate(),
         )
-        .child(mono_small(entry.path_badge).text_color(ink::faint));
-
-    if let Some(host) = host_label {
-        line_one = line_one.child(tag_toned(host, ink::accent, ink::accent_wash));
+        .child(caption(preview(&context, 22)).truncate());
+    let mut copy = column().gap(px(2.)).flex_1().min_w(px(0.)).child(line_one);
+    if activity_line != AgentState::Running.label() || entry.state != AgentState::Running {
+        copy = copy.child(caption(activity_line).truncate());
     }
-
-    if !entry.title.is_empty() && !entry.title.eq_ignore_ascii_case("root") {
-        line_one = line_one.child(caption(preview(&entry.title, 22)).truncate());
-    } else if entry.source == AgentSource::External {
-        line_one = line_one.child(caption("External"));
-    }
-
-    let line_two = small(activity_line)
-        .text_color(if has_pending {
-            ink::wait()
-        } else {
-            ink::muted()
-        })
-        .truncate();
-
     let clickable_body = row()
         .flex_1()
         .min_w(px(0.))
@@ -226,25 +228,20 @@ fn render_agent_row(
         .cursor_pointer()
         .accessible(true)
         .role(AccessibilityRole::Button)
-        .label(row_a11y_label)
+        .label(row_a11y_label.clone())
+        .tooltip(hint(row_a11y_label))
         .on_press(move || {
             store.desktop.agents_monitor.set(false);
             store.reveal_process(&open_key, &open_path);
         })
-        .child(status_dot(7., dot_color))
-        .child(
-            column()
-                .gap(px(2.))
-                .flex_1()
-                .min_w(px(0.))
-                .child(line_one)
-                .child(line_two),
-        );
+        .child(status_dot(6., dot_color))
+        .child(copy);
 
     let mut content = row()
         .w_full()
         .px(px(12.))
-        .py(px(9.))
+        .min_h(px(36.))
+        .py(px(6.))
         .gap(px(10.))
         .items_center()
         .hover(|s| s.bg(ink::hover()))
@@ -262,7 +259,7 @@ fn render_agent_row(
 }
 
 fn render_expanded_drawer(store: Store, progress: AnimatedValue, interactive: Memo<bool>) -> View {
-    let active_filter = signal(MonitorFilter::All);
+    let active_filter = store.desktop.monitor_filter;
     let close = move || store.desktop.agents_monitor.set(false);
 
     let all_entries = computed(move || store.instances.with(|list| project_agents(list)));
@@ -285,12 +282,7 @@ fn render_expanded_drawer(store: Store, progress: AnimatedValue, interactive: Me
             .collect::<Vec<_>>()
     });
 
-    let mut header = row()
-        .h(px(34.))
-        .px(px(10.))
-        .gap(px(4.))
-        .items_center()
-        .bg(move || super::super::surface::tag_color(true));
+    let mut header = row().h(px(38.)).px(px(6.)).gap(px(2.)).items_center();
     for tab in CORE_FILTERS {
         header = header.child(filter_pill(tab, summary, active_filter));
     }
@@ -638,6 +630,9 @@ mod tests {
             "Running tests · 2 queued"
         );
 
+        let mut no_update = sample_entry(AgentSource::Managed, AgentState::Running, "Layout");
+        no_update.title = "Layout".into();
+        assert_eq!(format_agent_activity_line(&no_update), "Running");
         let ext = sample_entry(
             AgentSource::External,
             AgentState::ExternalActive,

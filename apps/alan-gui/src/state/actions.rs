@@ -1,6 +1,29 @@
 use super::*;
+use crate::desktop::agents_monitor::MonitorFilter;
 
 impl Store {
+    pub(crate) fn toggle_monitor_filter(&self, filter: MonitorFilter) {
+        if self.desktop.agents_monitor.get_untracked() {
+            if self.desktop.monitor_filter.get_untracked() == filter {
+                self.desktop.agents_monitor.set(false);
+                return;
+            }
+            self.yield_inspect_open.set(false);
+        }
+        self.show_monitor(filter);
+    }
+
+    pub(crate) fn open_agents_monitor(&self) {
+        self.show_monitor(MonitorFilter::All);
+    }
+
+    pub(crate) fn show_monitor(&self, filter: MonitorFilter) {
+        self.desktop.menu.set(None);
+        self.desktop.scope_open.set(false);
+        self.desktop.monitor_filter.set(filter);
+        self.desktop.agents_monitor.set(true);
+    }
+
     pub fn start_selected_project(&self) {
         let Some(p) = self.focused_project() else {
             return;

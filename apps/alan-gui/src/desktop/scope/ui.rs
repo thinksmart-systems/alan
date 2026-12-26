@@ -141,7 +141,7 @@ pub(crate) fn select_scope(
     store.desktop.reveal.update(|n| *n += 1);
 }
 
-/// Compact top-left Namespace & Machine switcher pill inside the 40pt System Bar.
+/// Compact top-left Namespace & Machine switcher inside the 40pt System Bar.
 pub(crate) fn switcher_capsule(
     store: Store,
     scope: Signal<NamespaceScope>,
@@ -159,7 +159,7 @@ pub(crate) fn switcher_capsule(
         .cursor_pointer()
         .h(px(28.))
         .px(px(7.))
-        .gap(px(6.))
+        .gap(px(5.))
         .rounded(px(7.))
         .max_w(px(220.))
         .bg(move || {
@@ -190,27 +190,31 @@ pub(crate) fn switcher_capsule(
             } else {
                 symbol_sized(
                     include_str!("../../../assets/iconmcp/layers.path"),
-                    15.,
+                    14.,
                     move || d.on_frame(),
                 )
+                .opacity(0.78)
             }
         }))
         .child(
             styled(
                 move || display.get().label,
-                ts::BODY,
-                19.,
+                ts::SMALL,
+                17.,
                 move || d.on_frame(),
             )
-            .font_weight(FontWeight::MEDIUM)
+            .font_weight(FontWeight::NORMAL)
             .min_w(px(0.))
             .truncate(),
         )
-        .child(symbol_sized(
-            include_str!("../../../assets/iconmcp/chevron-down.path"),
-            13.,
-            move || d.on_frame(),
-        ))
+        .child(
+            symbol_sized(
+                include_str!("../../../assets/iconmcp/chevron-down.path"),
+                11.,
+                move || d.on_frame(),
+            )
+            .opacity(0.68),
+        )
 }
 
 fn check_slot(selected: bool) -> View {

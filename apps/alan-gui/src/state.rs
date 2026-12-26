@@ -739,18 +739,6 @@ impl Store {
         self.desktop.delegation.set(true);
     }
 
-    pub(crate) fn open_agents_monitor(&self) {
-        self.desktop.menu.set(None);
-        self.desktop.scope_open.set(false);
-        self.desktop.agents_monitor.set(true);
-    }
-
-    pub(crate) fn toggle_agents_monitor(&self) {
-        self.desktop.menu.set(None);
-        self.desktop.scope_open.set(false);
-        self.desktop.agents_monitor.update(|open| *open = !*open);
-    }
-
     pub fn attach(&self, candidate: Candidate) {
         self.attach_candidate(candidate, true);
     }

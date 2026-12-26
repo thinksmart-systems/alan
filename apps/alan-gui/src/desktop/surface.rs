@@ -784,6 +784,19 @@ pub(crate) fn render(store: Store) -> View {
                 .w(move || px(viewport.get().unwrap_or_default().1))
                 .border(px(1.5))
                 .rounded(px(9.))
+                .bg(move || match viewport.get() {
+                    Some((_, w)) if w < map.get() - 0.5 => {
+                        let held = drag.get().is_some();
+                        if d.look().klein {
+                            hexa(if held { 0xffffff2b } else { 0xffffff11 })
+                        } else if held {
+                            ink::accent_wash()
+                        } else {
+                            ink::hover()
+                        }
+                    }
+                    _ => ink::clear(),
+                })
                 .border_color(
                     move || match (viewport.get().is_some(), d.look().klein, is_dark()) {
                         (false, _, _) => ink::clear(),
