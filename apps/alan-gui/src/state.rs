@@ -752,6 +752,10 @@ impl Store {
     }
 
     pub fn attach(&self, candidate: Candidate) {
+        self.attach_candidate(candidate, true);
+    }
+
+    pub(crate) fn attach_candidate(&self, candidate: Candidate, focus: bool) {
         let key = candidate.status.boot_id.clone();
         self.candidates
             .update(|list| list.retain(|c| c.status.boot_id != key));
@@ -776,7 +780,9 @@ impl Store {
         if attach_epoch.is_some() {
             self.clear_live_for(&key, Some(0));
         }
-        self.select_instance(&key);
+        if focus {
+            self.select_instance(&key);
+        }
         if let Some(epoch) = attach_epoch {
             self.send(Intent::Attach { candidate, epoch });
         }

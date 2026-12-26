@@ -152,7 +152,7 @@ pub(super) fn compute_picker_placement(
     } else {
         360.0
     };
-    let width = PICKER_PREFERRED_WIDTH.min((vw - 2.0 * EDGE_MARGIN).max(200.0));
+    let width = (vw - 2.0 * EDGE_MARGIN).clamp(0.0, PICKER_PREFERRED_WIDTH);
     let max_left = (vw - width - EDGE_MARGIN).max(EDGE_MARGIN);
 
     if from_footer || !pill.visible {
@@ -441,15 +441,14 @@ fn destination_picker_overlay(
     store: Store,
     key: String,
     picker_open: Signal<bool>,
-    placement_fn: impl Fn() -> PickerPlacement + 'static,
+    picker_placement: Memo<PickerPlacement>,
 ) -> View {
     view().child(when(
         move || picker_open.get(),
         move || {
-            let placement = placement_fn();
             let list = column()
                 .gap(px(0.))
-                .w(px(placement.width))
+                .w(move || px(picker_placement.get().width))
                 .p(px(4.))
                 .rounded(px(R_MD))
                 .bg(ink::card)
@@ -461,13 +460,19 @@ fn destination_picker_overlay(
                 key.clone(),
                 list,
                 Some(picker_open),
-                placement.max_height,
+                move || picker_placement.get().max_height,
             );
-            let positioned = populated.absolute().left(px(placement.left));
-            match placement.vertical {
-                VerticalAnchor::Top(top) => positioned.top(px(top)),
-                VerticalAnchor::Bottom(bottom) => positioned.bottom(px(bottom)),
-            }
+            populated
+                .absolute()
+                .left(move || px(picker_placement.get().left))
+                .top(move || match picker_placement.get().vertical {
+                    VerticalAnchor::Top(top) => Length::from(px(top)),
+                    VerticalAnchor::Bottom(_) => Length::Auto,
+                })
+                .bottom(move || match picker_placement.get().vertical {
+                    VerticalAnchor::Bottom(bottom) => Length::from(px(bottom)),
+                    VerticalAnchor::Top(_) => Length::Auto,
+                })
         },
     ))
 }
@@ -779,14 +784,15 @@ pub(super) fn file_preview(store: Store, key: String, seq: u64, f: FsPreview) ->
         },
     );
 
-    let picker_view = destination_picker_overlay(store, key.clone(), picker.open, move || {
+    let picker_placement = computed(move || {
         compute_picker_placement(
-            viewport.get_untracked(),
-            pill_placement.get_untracked(),
+            viewport.get(),
+            pill_placement.get(),
             PILL_HEIGHT,
-            picker.from_footer.get_untracked(),
+            picker.from_footer.get(),
         )
     });
+    let picker_view = destination_picker_overlay(store, key.clone(), picker.open, picker_placement);
 
     let preview_viewport = view()
         .relative()
@@ -868,14 +874,10 @@ pub(super) fn error_with_lines(store: Store, key: String, seq: u64) -> View {
         }
     });
 
-    let picker_view = destination_picker_overlay(store, key.clone(), picker.open, move || {
-        compute_picker_placement(
-            viewport.get_untracked(),
-            pill_placement.get_untracked(),
-            PILL_HEIGHT,
-            false,
-        )
+    let picker_placement = computed(move || {
+        compute_picker_placement(viewport.get(), pill_placement.get(), PILL_HEIGHT, false)
     });
+    let picker_view = destination_picker_overlay(store, key.clone(), picker.open, picker_placement);
 
     view()
         .relative()

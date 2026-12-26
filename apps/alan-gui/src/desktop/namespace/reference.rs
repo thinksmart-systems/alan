@@ -6,7 +6,7 @@ pub(super) fn destinations_for_key(
     key: String,
     list: View,
     close: Option<Signal<bool>>,
-    max_height: f32,
+    max_height: impl Fn() -> f32 + 'static,
 ) -> View {
     let Some(path) = store.desktop.pages.with_untracked(|pages| {
         let p = pages.get(&key)?;
@@ -50,7 +50,6 @@ pub(super) fn destinations_for_key(
             .cursor_pointer()
             .hover(|s| s.bg(ink::accent_wash()))
     };
-    let scroll_max_h = (max_height - 96.0).clamp(80.0, 238.0);
     let context_key = key.clone();
     list.child(
         column()
@@ -87,7 +86,7 @@ pub(super) fn destinations_for_key(
     ))
     .child(
         scroll()
-            .max_h(px(scroll_max_h))
+            .max_h(move || px((max_height() - 96.0).clamp(80.0, 238.0)))
             .child(column().gap(px(0.)).child(each(
                 move || choices.get(),
                 |e: &AgentEntry| e.row_key(),

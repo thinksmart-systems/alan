@@ -904,3 +904,58 @@ fn stopped_and_rebooted_local_vm_tiles_retain_vm_host_ownership() {
         ));
     });
 }
+
+#[test]
+fn attaching_new_host_for_scoped_project_preserves_project_scope() {
+    use crate::agent_bridge::tests::mock_live_instance;
+    use crate::cli_bridge::{ProjectCountsDto, ProjectRecordDto};
+    use crate::desktop::scope::DomainKey;
+    use std::path::PathBuf;
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        let project_dir = PathBuf::from("/tmp/alan-scope-attach-proj");
+        store.projects.set(vec![ProjectRecordDto {
+            project_key: "proj-attach".into(),
+            canonical_root_path: project_dir.clone(),
+            grant_ref: None,
+            counts: ProjectCountsDto::default(),
+            active_non_archived: 0,
+            unread_inbox_count: 0,
+            streams: vec![],
+        }]);
+        let project_scope = NamespaceScope::Domain {
+            host: HostScope::LocalNative,
+            domain: DomainKey::Project {
+                key: "proj-attach".into(),
+                label: "alan-scope-attach-proj".into(),
+            },
+        };
+        store.desktop.scope.set(project_scope.clone());
+
+        // Simulate `spawn_project_host_with_placement` attaching the first canonical host
+        // without prematurely calling `select_instance` on `/agent/root`, then registering
+        // the scoped workstream and focusing `/agent/2`.
+        let candidate = mock_live_instance("boot-fresh", "/agent/root", "/agent/root").candidate;
+        store.attach_candidate(candidate, false);
+        assert_eq!(store.desktop.scope.get_untracked(), project_scope);
+
+        store.scoped_workstreams.with(|list| {
+            list.push((
+                "boot-fresh".into(),
+                "/agent/2".into(),
+                project_dir.clone(),
+                "smart".into(),
+            ));
+        });
+        store.focus_agent("boot-fresh", "/agent/2".into());
+        assert_eq!(store.desktop.scope.get_untracked(), project_scope);
+        assert_eq!(
+            store.selected_project.get_untracked().as_deref(),
+            Some("proj-attach")
+        );
+
+        // Explicitly focusing `/agent/root` (Personal) widens out of the project filter to All.
+        store.focus_agent("boot-fresh", "/agent/root".into());
+        assert_eq!(store.desktop.scope.get_untracked(), NamespaceScope::All);
+    });
+}

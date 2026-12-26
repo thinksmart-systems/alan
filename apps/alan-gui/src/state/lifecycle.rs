@@ -293,7 +293,7 @@ impl Store {
                             // Preserve ownership of the shared canonical host in case another
                             // concurrent launch already attached to it; close only `opened_pid`.
                             if let Some(host) = owned_host {
-                                store.attach_canonical_owned(host, false);
+                                store.attach_canonical_owned(host);
                             }
                             spawn_detached(async move {
                                 let _ = blocking(move || {
@@ -313,12 +313,12 @@ impl Store {
                         )
                     };
                     if let Some(host) = owned_host {
-                        store.attach_canonical_owned(host, focus);
+                        store.attach_canonical_owned(host);
                     } else if !store.instances.with_untracked(|list| {
                         list.iter()
                             .any(|i| i.key() == boot_id && !matches!(i.link, Link::Lost(_)))
                     }) {
-                        store.attach(candidate);
+                        store.attach_candidate(candidate, false);
                     }
                     let is_unbound_scratchpad = draft.is_some_and(|(_, temporary)| temporary);
                     if mode == LaunchMode::Ephemeral {
@@ -398,7 +398,7 @@ impl Store {
         });
     }
 
-    pub(crate) fn attach_canonical_owned(&self, host: ManagedHost, focus: bool) {
+    pub(crate) fn attach_canonical_owned(&self, host: ManagedHost) {
         if self.quitting.get_untracked() {
             self.drain_resources(vec![], Some(host));
             return;
@@ -438,9 +438,6 @@ impl Store {
             });
             if attach_epoch.is_some() {
                 self.clear_live_for(&key, Some(0));
-            }
-            if focus {
-                self.select_instance(&key);
             }
         });
         if let Some(epoch) = attach_epoch {

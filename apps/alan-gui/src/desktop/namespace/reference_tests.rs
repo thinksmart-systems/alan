@@ -499,3 +499,50 @@ fn floating_ask_geometry_clamps_to_viewport_flips_above_and_hides_when_scrolled_
     let picker_footer = compute_picker_placement(vp, p_hidden, PILL_HEIGHT, true);
     assert_eq!(picker_footer.vertical, VerticalAnchor::Bottom(EDGE_MARGIN));
 }
+
+#[test]
+fn picker_placement_tracks_viewport_resize_and_anchor_flip_reactively() {
+    use super::floating_ask::{PICKER_PREFERRED_WIDTH, PillPlacement};
+    let (mut h, ()) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), ()));
+    h.with_agent(|_| {
+        let viewport = signal(ViewportMetrics {
+            width: 560.0,
+            height: 420.0,
+            scroll_y: 0.0,
+        });
+        let pill = signal(PillPlacement {
+            left: 260.0,
+            top: 120.0,
+            visible: true,
+        });
+        let from_footer = signal(false);
+        let picker_placement = computed(move || {
+            compute_picker_placement(viewport.get(), pill.get(), PILL_HEIGHT, from_footer.get())
+        });
+
+        let wide = picker_placement.get();
+        assert_eq!(wide.width, PICKER_PREFERRED_WIDTH);
+        assert!(matches!(wide.vertical, VerticalAnchor::Top(_)));
+        assert!(wide.left + wide.width <= 560.0 - EDGE_MARGIN + 0.5);
+
+        // Shrinking the tile horizontally while the picker stays open narrows and reclamps it.
+        viewport.set(ViewportMetrics {
+            width: 260.0,
+            height: 420.0,
+            scroll_y: 0.0,
+        });
+        let narrow = picker_placement.get();
+        assert!(narrow.width < wide.width);
+        assert!(narrow.left + narrow.width <= 260.0 - EDGE_MARGIN + 0.5);
+
+        // Shrinking vertically flips the open picker from below the pill to above it.
+        viewport.set(ViewportMetrics {
+            width: 260.0,
+            height: 220.0,
+            scroll_y: 0.0,
+        });
+        let short = picker_placement.get();
+        assert!(matches!(short.vertical, VerticalAnchor::Bottom(_)));
+        assert!(short.max_height < wide.max_height);
+    });
+}
