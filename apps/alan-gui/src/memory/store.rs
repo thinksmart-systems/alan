@@ -169,14 +169,13 @@ impl Store {
                 hits,
             } => {
                 self.memory.update(|m| {
-                    if m.bound_boot.as_deref().is_some_and(|b| b != key.as_str()) {
+                    if m.bound_boot.as_deref() != Some(key.as_str()) {
                         return;
                     }
                     // Ignore stale responses if the user changed query or domain in flight.
                     if m.domain != domain || m.query != query {
                         return;
                     }
-                    m.bound_boot = Some(key);
                     m.mount_root = mount_root;
                     m.loading = false;
                     m.error = None;
@@ -187,20 +186,18 @@ impl Store {
             }
             MemoryUpdate::LoadFailed { key, message } => {
                 self.memory.update(|m| {
-                    if m.bound_boot.as_deref().is_some_and(|b| b != key.as_str()) {
+                    if m.bound_boot.as_deref() != Some(key.as_str()) {
                         return;
                     }
-                    m.bound_boot = Some(key);
                     m.loading = false;
                     m.error = Some(message);
                 });
             }
             MemoryUpdate::DocumentLoaded { key, document } => {
                 self.memory.update(|m| {
-                    if m.bound_boot.as_deref().is_some_and(|b| b != key.as_str()) {
+                    if m.bound_boot.as_deref() != Some(key.as_str()) {
                         return;
                     }
-                    m.bound_boot = Some(key);
                     m.doc_loading = false;
                     m.doc_error = None;
                     m.selected = Some(document);
@@ -208,10 +205,9 @@ impl Store {
             }
             MemoryUpdate::DocumentFailed { key, message } => {
                 self.memory.update(|m| {
-                    if m.bound_boot.as_deref().is_some_and(|b| b != key.as_str()) {
+                    if m.bound_boot.as_deref() != Some(key.as_str()) {
                         return;
                     }
-                    m.bound_boot = Some(key);
                     m.doc_loading = false;
                     m.doc_error = Some(message);
                 });

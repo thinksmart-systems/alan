@@ -682,6 +682,9 @@ fn agent_staged_yield_confirmation_and_quartermaster_phase2_controls() {
             crate::agent_bridge::tests::mock_live_instance("boot-p2", "/agent/1", "/agent/1");
         store.instances.set(vec![mock]);
         store.select_instance("boot-p2");
+        store
+            .quartermaster
+            .update(|qm| qm.bound_boot = Some("boot-p2".into()));
 
         // Feed Phase 2 TOFU prompt + staged review updates into Store.
         store.apply_quartermaster_phase2_update(QuartermasterPhase2Update::TapTofuRequired {

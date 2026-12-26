@@ -185,7 +185,7 @@ async fn missing_child_receipt_stream_preserves_input_before_write() {
         &mut 0,
         &mut target,
         &mut tokio::task::JoinSet::new(),
-        &Notify::new(),
+        &std::sync::Arc::new(Notify::new()),
         &mut commands,
         &updates,
     )
@@ -252,7 +252,7 @@ async fn missing_child_tape_does_not_disconnect_a_live_sibling() {
         &mut epoch,
         &mut target,
         &mut tokio::task::JoinSet::new(),
-        &Notify::new(),
+        &std::sync::Arc::new(Notify::new()),
         &mut commands,
         &updates,
     )
@@ -641,4 +641,317 @@ fn reject_write_unblocks_browser_refresh_frame_and_takeover_ops() {
             ..
         })) if key == "boot-lost"
     ));
+}
+
+#[tokio::test]
+async fn control_interrupt_is_not_blocked_by_in_flight_quartermaster_op_and_disconnect_aborts_task()
+{
+    use std::collections::HashSet;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    use alan_ap::{
+        ErrorCode, Fid, FileKind, FileServer, InProcessTransport, Offset, OpenMode, Qid, Stat,
+        reference::MemFs,
+    };
+
+    use crate::quartermaster::{
+        QuartermasterIntent, QuartermasterOp, QuartermasterPhase2Op, QuartermasterUpdate,
+    };
+
+    struct SlowPackageCtlFs {
+        inner: Arc<MemFs>,
+        ctl_fids: StdMutex<HashSet<Fid>>,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+        cancelled: Arc<AtomicBool>,
+    }
+
+    struct CancelGuard {
+        flag: Arc<AtomicBool>,
+        completed: bool,
+    }
+
+    impl Drop for CancelGuard {
+        fn drop(&mut self) {
+            if !self.completed {
+                self.flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    impl FileServer for SlowPackageCtlFs {
+        fn walk<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            fid: Fid,
+            newfid: Fid,
+            names: &'life1 [String],
+        ) -> Pin<Box<dyn Future<Output = Result<Qid, ErrorCode>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let qid = self.inner.walk(fid, newfid, names).await?;
+                if names.len() == 3
+                    && names[0] == "mnt"
+                    && names[1] == "package"
+                    && names[2] == "ctl"
+                {
+                    self.ctl_fids
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(newfid);
+                }
+                Ok(qid)
+            })
+        }
+
+        fn open<'life0, 'async_trait>(
+            &'life0 self,
+            fid: Fid,
+            mode: OpenMode,
+        ) -> Pin<Box<dyn Future<Output = Result<Qid, ErrorCode>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.open(fid, mode).await })
+        }
+
+        fn read<'life0, 'async_trait>(
+            &'life0 self,
+            fid: Fid,
+            offset: Offset,
+            count: u32,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ErrorCode>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.read(fid, offset, count).await })
+        }
+
+        fn write<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            fid: Fid,
+            offset: Offset,
+            data: &'life1 [u8],
+        ) -> Pin<Box<dyn Future<Output = Result<u32, ErrorCode>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let is_ctl = self
+                    .ctl_fids
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .contains(&fid);
+                if is_ctl {
+                    let mut guard = CancelGuard {
+                        flag: Arc::clone(&self.cancelled),
+                        completed: false,
+                    };
+                    self.started.notify_one();
+                    self.release.notified().await;
+                    guard.completed = true;
+                }
+                self.inner.write(fid, offset, data).await
+            })
+        }
+
+        fn stat<'life0, 'async_trait>(
+            &'life0 self,
+            fid: Fid,
+        ) -> Pin<Box<dyn Future<Output = Result<Stat, ErrorCode>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.stat(fid).await })
+        }
+
+        fn create<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            fid: Fid,
+            newfid: Fid,
+            name: &'life1 str,
+            kind: FileKind,
+        ) -> Pin<Box<dyn Future<Output = Result<Qid, ErrorCode>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.create(fid, newfid, name, kind).await })
+        }
+
+        fn remove<'life0, 'async_trait>(
+            &'life0 self,
+            fid: Fid,
+        ) -> Pin<Box<dyn Future<Output = Result<(), ErrorCode>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.inner.remove(fid).await })
+        }
+
+        fn clunk<'life0, 'async_trait>(
+            &'life0 self,
+            fid: Fid,
+        ) -> Pin<Box<dyn Future<Output = Result<(), ErrorCode>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.ctl_fids
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&fid);
+                self.inner.clunk(fid).await
+            })
+        }
+    }
+
+    let inner = Arc::new(MemFs::writable());
+    let entries = [
+        (Fid::ROOT, Fid::new(201), "agent", FileKind::Dir),
+        (Fid::new(201), Fid::new(202), "7", FileKind::Dir),
+        (Fid::new(202), Fid::new(203), "machine", FileKind::Dir),
+        (Fid::new(203), Fid::new(204), "ctl", FileKind::File),
+        (Fid::new(203), Fid::new(205), "tape", FileKind::File),
+        (Fid::new(203), Fid::new(206), "ui", FileKind::Dir),
+        (Fid::new(206), Fid::new(207), "events", FileKind::File),
+        (Fid::ROOT, Fid::new(208), "mnt", FileKind::Dir),
+        (
+            Fid::new(208),
+            Fid::new(209),
+            "service-manager",
+            FileKind::Dir,
+        ),
+        (Fid::new(209), Fid::new(210), "units", FileKind::Dir),
+        (Fid::new(210), Fid::new(211), "root-agent", FileKind::Dir),
+        (Fid::new(211), Fid::new(212), "pid", FileKind::File),
+        (Fid::new(208), Fid::new(213), "package", FileKind::Dir),
+        (Fid::new(213), Fid::new(214), "ctl", FileKind::File),
+        (Fid::new(213), Fid::new(215), "result", FileKind::File),
+    ];
+    for &(parent, child, name, kind) in &entries {
+        inner.create(parent, child, name, kind).await.unwrap();
+    }
+    for (_, fid, _, _) in entries {
+        inner.clunk(fid).await.unwrap();
+    }
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let fs = Arc::new(SlowPackageCtlFs {
+        inner,
+        ctl_fids: StdMutex::new(HashSet::new()),
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+        cancelled: Arc::clone(&cancelled),
+    });
+    let session = Session {
+        shell: alan_shell::Shell::new(InProcessTransport::new(fs)),
+        boot_id: "first".into(),
+        runtime_dir: PathBuf::new(),
+    };
+    session
+        .shell
+        .write("/mnt/service-manager/units/root-agent/pid", b"7")
+        .await
+        .unwrap();
+
+    let (tx, mut commands) = mpsc::unbounded_channel();
+    let (updates, mut rx) = mpsc::unbounded_channel();
+    let loop_session = session.clone();
+    let loop_task = tokio::spawn(async move {
+        let mut epoch = 0;
+        let mut target = None;
+        let mut observers = tokio::task::JoinSet::new();
+        let dirty = Arc::new(Notify::new());
+        let outcome = refresh_loop(
+            "first",
+            &loop_session,
+            "/agent/7",
+            &mut epoch,
+            &mut target,
+            &mut observers,
+            &dirty,
+            &mut commands,
+            &updates,
+        )
+        .await;
+        // Dropping `observers` on disconnect aborts in-flight utility ops.
+        drop(observers);
+        outcome
+    });
+
+    // 1. Trigger a slow Quartermaster remote Tap sync that stalls on `/mnt/package/ctl`.
+    tx.send(Intent::Quartermaster(QuartermasterIntent {
+        key: "first".into(),
+        op: QuartermasterOp::Phase2(QuartermasterPhase2Op::TapSync { alias: None }),
+    }))
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("Quartermaster op should reach /mnt/package/ctl");
+
+    // 2. While Quartermaster op is STILL blocked, Stop (`Control::Interrupt`) must execute promptly.
+    tx.send(Intent::Control {
+        key: "first".into(),
+        agent: "/agent/7".into(),
+        operation: Control::Interrupt,
+    })
+    .unwrap();
+    let got_interrupt = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(update) = rx.recv().await {
+            if let Update::Receipt { key, ok, message } = &update
+                && key == "first"
+                && *ok
+                && message == "Stop requested"
+            {
+                return true;
+            }
+            assert!(
+                !matches!(
+                    update,
+                    Update::Quartermaster(QuartermasterUpdate::OpResult { .. })
+                ),
+                "Quartermaster op should still be blocked in flight"
+            );
+        }
+        false
+    })
+    .await
+    .expect("Control::Interrupt must not be blocked by in-flight Quartermaster op");
+    assert!(got_interrupt);
+    assert_eq!(
+        session.shell.cat("/agent/7/machine/ctl").await.unwrap(),
+        b"interrupt"
+    );
+
+    // 3. Disconnecting the Host (`tx` dropped) exits `refresh_loop` and aborts the stalled task.
+    drop(tx);
+    let outcome = tokio::time::timeout(Duration::from_secs(2), loop_task)
+        .await
+        .expect("refresh_loop should exit promptly on disconnect")
+        .unwrap();
+    assert!(matches!(outcome, Follow::Lost(_)));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !cancelled.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("in-flight Quartermaster task must be aborted on Host disconnect");
 }

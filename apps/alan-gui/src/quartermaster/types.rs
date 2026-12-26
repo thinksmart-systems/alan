@@ -941,6 +941,7 @@ pub enum QuartermasterUpdate {
         message: String,
     },
     ManualLoaded {
+        key: String,
         package_id: String,
         manual_path: String,
         content: Result<String, String>,

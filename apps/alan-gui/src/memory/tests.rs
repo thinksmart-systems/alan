@@ -300,6 +300,9 @@ async fn production_memory_root_loads_revision_history_and_surfaces_revert() {
         (super::render(store), store)
     });
     harness.with_agent(move |_| {
+        store
+            .memory
+            .update(|m| m.bound_boot = Some("boot-mem".into()));
         store.apply_memory_update(super::types::MemoryUpdate::DocumentLoaded {
             key: "boot-mem".into(),
             document: doc,

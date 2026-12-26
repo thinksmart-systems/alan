@@ -67,17 +67,14 @@ impl Store {
 
     /// Refresh `/mnt/package/{taps,lock,staged}` over `aP` on the tile's bound Host.
     pub fn refresh_quartermaster_remote(&self) {
-        let Some(key) = self
-            .quartermaster_bound_boot_key()
-            .or_else(|| self.live_system_boot_key())
-        else {
-            self.ensure_canonical_host_for_tile();
-            return;
-        };
-        self.send(Intent::Quartermaster(QuartermasterIntent {
-            key,
-            op: QuartermasterOp::Phase2(QuartermasterPhase2Op::RefreshRemoteState),
-        }));
+        if let Some(key) = self.quartermaster_bound_boot_key() {
+            self.send(Intent::Quartermaster(QuartermasterIntent {
+                key,
+                op: QuartermasterOp::Phase2(QuartermasterPhase2Op::RefreshRemoteState),
+            }));
+        } else {
+            self.refresh_quartermaster();
+        }
     }
 
     /// Register a signed Git-backed Tap. Without `confirm_fingerprint`, Package Service
@@ -407,10 +404,9 @@ impl Store {
                 staged_reviews,
             } => {
                 self.quartermaster.update(|qm| {
-                    if qm.bound_boot.as_deref().is_some_and(|b| b != key.as_str()) {
+                    if qm.bound_boot.as_deref() != Some(key.as_str()) {
                         return;
                     }
-                    qm.bound_boot = Some(key);
                     if let Some(pending) = &qm.phase2.pending_tofu
                         && taps.iter().any(|t| {
                             t.alias == pending.alias && t.meta.trusted && !t.meta.pending_tofu
@@ -434,10 +430,9 @@ impl Store {
             }
             QuartermasterPhase2Update::TapTofuRequired { key, tap_meta } => {
                 self.quartermaster.update(|qm| {
-                    if qm.bound_boot.as_deref().is_some_and(|b| b != key.as_str()) {
+                    if qm.bound_boot.as_deref() != Some(key.as_str()) {
                         return;
                     }
-                    qm.bound_boot = Some(key);
                     qm.mutating = false;
                     qm.phase2.pending_tofu = Some(tap_meta);
                     qm.phase2.section = QuartermasterSection::Taps;
@@ -448,15 +443,14 @@ impl Store {
                 review,
                 message,
             } => {
-                let stale = self
+                let matches_bound = self
                     .quartermaster
-                    .with_untracked(|qm| qm.bound_boot.as_deref().is_some_and(|b| b != key));
-                if stale {
+                    .with_untracked(|qm| qm.bound_boot.as_deref() == Some(key.as_str()));
+                if !matches_bound {
                     return;
                 }
                 let staged_id = review.staged_id.clone();
                 self.quartermaster.update(|qm| {
-                    qm.bound_boot = Some(key);
                     qm.mutating = false;
                     qm.phase2
                         .staged_reviews
@@ -468,14 +462,13 @@ impl Store {
                 self.toast.set(Some((message, true)));
             }
             QuartermasterPhase2Update::VerifyResult { key, ok, message } => {
-                let stale = self
+                let matches_bound = self
                     .quartermaster
-                    .with_untracked(|qm| qm.bound_boot.as_deref().is_some_and(|b| b != key));
-                if stale {
+                    .with_untracked(|qm| qm.bound_boot.as_deref() == Some(key.as_str()));
+                if !matches_bound {
                     return;
                 }
                 self.quartermaster.update(|qm| {
-                    qm.bound_boot = Some(key);
                     qm.mutating = false;
                     qm.phase2.verify_summary = Some((ok, message.clone()));
                 });

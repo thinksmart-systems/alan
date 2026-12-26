@@ -424,12 +424,33 @@ pub async fn read_memory_document(
         .unwrap_or_else(|| anyhow!("cannot read {domain}/{relative_path}")))
 }
 
+/// Convert a withheld [`MemoryIntent`] into a matching failure update so UI loading flags unblock.
+pub(crate) fn reject_intent(cmd: MemoryIntent, message: String) -> MemoryUpdate {
+    match cmd.op {
+        MemoryOp::Refresh { .. } => MemoryUpdate::LoadFailed {
+            key: cmd.key,
+            message,
+        },
+        MemoryOp::ReadDocument { .. } => MemoryUpdate::DocumentFailed {
+            key: cmd.key,
+            message,
+        },
+    }
+}
+
 /// Worker entrypoint handling `Intent::Memory` over a live `aP` session.
 pub async fn handle_intent(
     session: &Session,
     cmd: MemoryIntent,
     updates: &mpsc::UnboundedSender<Update>,
 ) {
+    if cmd.key != session.boot_id {
+        let _ = updates.send(Update::Memory(reject_intent(
+            cmd,
+            "Attached Alan Host changed before Memory operation.".into(),
+        )));
+        return;
+    }
     let key = cmd.key;
     match cmd.op {
         MemoryOp::Refresh {

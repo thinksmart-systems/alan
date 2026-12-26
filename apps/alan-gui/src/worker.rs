@@ -309,6 +309,12 @@ fn reject_write(intent: Intent, updates: &mpsc::UnboundedSender<Update>) {
             ok: false,
         },
         Intent::Browser(cmd) => Update::Browser(ap_client::reject_intent(cmd, message)),
+        Intent::Quartermaster(cmd) => {
+            Update::Quartermaster(crate::quartermaster::ap_client::reject_intent(cmd, message))
+        }
+        Intent::Memory(cmd) => {
+            Update::Memory(crate::memory::ap_client::reject_intent(cmd, message))
+        }
         _ => return,
     };
     let _ = updates.send(update);
@@ -533,7 +539,7 @@ async fn refresh_loop(
     epoch: &mut u64,
     next_agent: &mut Option<String>,
     observers: &mut tokio::task::JoinSet<()>,
-    dirty: &Notify,
+    dirty: &std::sync::Arc<Notify>,
     commands: &mut mpsc::UnboundedReceiver<Intent>,
     updates: &mpsc::UnboundedSender<Update>,
 ) -> Follow {
@@ -541,6 +547,7 @@ async fn refresh_loop(
     let mut cursor = None;
     let mut published = std::time::Instant::now();
     loop {
+        while observers.try_join_next().is_some() {}
         // Every wakeup (hint, heartbeat or own write) ends in one bounded re-read.
         tokio::time::sleep(COALESCE).await;
         if next_agent.is_none() {
@@ -609,11 +616,22 @@ async fn refresh_loop(
                     }
                     Intent::Browser(cmd) => ap_client::handle_intent(session, cmd, dirty, updates).await,
                     Intent::Quartermaster(cmd) => {
-                        crate::quartermaster::ap_client::handle_intent(session, cmd, dirty, updates)
+                        let session = session.clone();
+                        let dirty = std::sync::Arc::clone(dirty);
+                        let updates = updates.clone();
+                        observers.spawn(async move {
+                            crate::quartermaster::ap_client::handle_intent(
+                                &session, cmd, &dirty, &updates,
+                            )
                             .await;
+                        });
                     }
                     Intent::Memory(cmd) => {
-                        crate::memory::ap_client::handle_intent(session, cmd, updates).await;
+                        let session = session.clone();
+                        let updates = updates.clone();
+                        observers.spawn(async move {
+                            crate::memory::ap_client::handle_intent(&session, cmd, &updates).await;
+                        });
                     }
                     Intent::RevokeHostGrant { key: req_key, grant_id } => {
                         let res = if req_key == session.boot_id { session.revoke_host_mount(&grant_id).await } else { Err(anyhow::anyhow!("Host changed before revocation")) };

@@ -407,6 +407,45 @@ pub(crate) async fn events_tail(
     }
 }
 
+/// Convert a withheld [`QuartermasterIntent`] into a matching failure update so UI flags unblock.
+pub(crate) fn reject_intent(intent: QuartermasterIntent, message: String) -> QuartermasterUpdate {
+    let QuartermasterIntent { key, op } = intent;
+    match op {
+        QuartermasterOp::Refresh => QuartermasterUpdate::PackagesError { key, message },
+        QuartermasterOp::ReadManual {
+            package_id,
+            manual_path,
+        } => QuartermasterUpdate::ManualLoaded {
+            key,
+            package_id,
+            manual_path,
+            content: Err(message),
+        },
+        QuartermasterOp::StageDir { .. } | QuartermasterOp::StageMcpJson { .. } => {
+            QuartermasterUpdate::StagePreview {
+                key,
+                items: Err(message),
+            }
+        }
+        QuartermasterOp::Phase2(super::phase2_types::QuartermasterPhase2Op::VerifyLocked) => {
+            QuartermasterUpdate::Phase2(
+                super::phase2_types::QuartermasterPhase2Update::VerifyResult {
+                    key,
+                    ok: false,
+                    message,
+                },
+            )
+        }
+        _ => QuartermasterUpdate::OpResult {
+            key,
+            ok: false,
+            message,
+            installed_ids: Vec::new(),
+            refresh: false,
+        },
+    }
+}
+
 /// Handle one [`QuartermasterIntent`] inside the attached `aP` worker loop.
 pub(crate) async fn handle_intent(
     session: &Session,
@@ -454,6 +493,7 @@ pub(crate) async fn handle_intent(
                 .await
                 .map_err(|e| format!("{e:#}"));
             let _ = updates.send(Update::Quartermaster(QuartermasterUpdate::ManualLoaded {
+                key,
                 package_id,
                 manual_path,
                 content,
