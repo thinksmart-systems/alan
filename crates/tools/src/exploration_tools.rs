@@ -750,12 +750,23 @@ impl Tool for ListDirTool {
                     "type": "string",
                     "description": "Directory path (default: current directory)",
                     "default": "."
+                },
+                "check_only": {
+                    "type": "boolean",
+                    "description": "Use true for access checks. Returns readability without directory entries."
                 }
             }
         })
     }
 
     fn execute(&self, args: Value, ctx: &ToolContext) -> ToolResult {
+        let check = match args.get("check_only") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => {
+                return Box::pin(async { Err(anyhow::anyhow!("check_only must be boolean")) });
+            }
+        };
         if let Some(transport) = ctx.namespace().cloned() {
             let path = match resolve_namespace_path(&ctx.namespace_cwd, args["path"].as_str()) {
                 Ok(path) => path,
@@ -763,6 +774,10 @@ impl Tool for ListDirTool {
             };
             let ns = NamespaceFs::new(transport);
             return Box::pin(async move {
+                if check {
+                    ns.check_directory(&path).await?;
+                    return Ok(json!({"path": path, "readable": true}));
+                }
                 let (entries, truncated) = ns.list_dir_entries(&path).await?;
                 let items: Vec<Value> = entries
                     .into_iter()
@@ -801,6 +816,10 @@ impl Tool for ListDirTool {
         let visible_path = ctx.visible_path(&path).to_string_lossy().to_string();
 
         Box::pin(async move {
+            if check {
+                sandbox.check_directory(&path).await?;
+                return Ok(json!({"path": visible_path, "readable": true}));
+            }
             let entries = sandbox.list_dir(&path).await?;
             let mut items = Vec::new();
 

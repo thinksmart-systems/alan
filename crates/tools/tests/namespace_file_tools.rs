@@ -154,6 +154,26 @@ async fn hostdirfs_project_mount_supports_full_file_and_exploration_lifecycle_vi
         .await
         .unwrap();
 
+    let check = ListDirTool::new()
+        .execute(json!({"check_only":true}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(check, json!({"path":"/mnt/project-1", "readable":true}));
+    for path in ["src/nested/app.rs", "/unmounted", "escape"] {
+        assert!(
+            ListDirTool::new()
+                .execute(json!({"path":path,"check_only":true}), &ctx)
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        ListDirTool::new()
+            .execute(json!({"check_only":"true"}), &ctx)
+            .await
+            .is_err()
+    );
+
     // list_dir on cwd, /mnt, and / all work cleanly and skip symlinks.
     let cwd_list = ListDirTool::new().execute(json!({}), &ctx).await.unwrap();
     assert_eq!(cwd_list["path"], "/mnt/project-1");

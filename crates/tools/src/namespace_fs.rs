@@ -598,11 +598,7 @@ impl NamespaceFs {
         Ok(())
     }
 
-    async fn read_dir_names_limited(
-        &self,
-        path: &str,
-        max_entries: usize,
-    ) -> std::result::Result<(Vec<String>, bool), ErrorCode> {
+    async fn open_directory(&self, path: &str) -> std::result::Result<Fid, ErrorCode> {
         let (fid, qid) = self.walk_to(path).await?;
         if qid.kind != FileKind::Dir {
             self.clunk_quietly(fid).await;
@@ -623,6 +619,29 @@ impl NamespaceFs {
             self.clunk_quietly(fid).await;
             return Err(err);
         }
+        Ok(fid)
+    }
+
+    /// Check one read through the same directory-only path as a listing.
+    /// Do not stat children or retain names, even for a very large directory.
+    pub(crate) async fn check_directory(&self, path: &str) -> Result<()> {
+        let fid = self
+            .open_directory(path)
+            .await
+            .map_err(|err| anyhow!("Cannot open directory '{path}': {err}"))?;
+        let result = self.read_at(fid, 0, 1).await;
+        self.clunk_quietly(fid).await;
+        result
+            .map(|_| ())
+            .map_err(|err| anyhow!("Cannot read directory '{path}': {err}"))
+    }
+
+    async fn read_dir_names_limited(
+        &self,
+        path: &str,
+        max_entries: usize,
+    ) -> std::result::Result<(Vec<String>, bool), ErrorCode> {
+        let fid = self.open_directory(path).await?;
         let read_res = self
             .read_bounded_opened(fid, MAX_NAMESPACE_DIR_LISTING_BYTES)
             .await;
