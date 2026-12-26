@@ -271,6 +271,7 @@ async fn q_install_browser_fileserver_confined_start_isolated_takeover_and_scope
             action: QAction::Install {
                 name: None,
                 catalog_only: false,
+                allow_network: false,
                 expected_tree_sha256: None,
                 json: false,
                 source: repo_packages
@@ -668,6 +669,7 @@ async fn host_command_plane_and_cli_confirm_browser_yield_and_release_takeover_e
             action: QAction::Install {
                 name: None,
                 catalog_only: false,
+                allow_network: false,
                 expected_tree_sha256: None,
                 json: false,
                 source: repo_packages

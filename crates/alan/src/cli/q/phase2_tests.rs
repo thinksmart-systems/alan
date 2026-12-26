@@ -353,6 +353,7 @@ async fn phase2_cli_tofu_anti_typosquatting_stage_approve_verify_and_sync_locked
             QAction::Install {
                 name: None,
                 catalog_only: false,
+                allow_network: false,
                 expected_tree_sha256: None,
                 json: false,
                 source: raw_url.to_string(),
@@ -407,6 +408,7 @@ async fn phase2_cli_tofu_anti_typosquatting_stage_approve_verify_and_sync_locked
             QAction::Install {
                 name: None,
                 catalog_only: false,
+                allow_network: false,
                 expected_tree_sha256: None,
                 json: false,
                 source: "community/hello".to_string(),
@@ -471,6 +473,7 @@ async fn phase2_cli_tofu_anti_typosquatting_stage_approve_verify_and_sync_locked
             QAction::Install {
                 name: None,
                 catalog_only: false,
+                allow_network: false,
                 expected_tree_sha256: None,
                 json: false,
                 source: "hello".to_string(),
@@ -675,6 +678,7 @@ async fn phase2_cli_patch_upgrade_commits_and_capability_expansion_holds_for_app
         QAction::Install {
             name: None,
             catalog_only: false,
+            allow_network: false,
             expected_tree_sha256: None,
             json: false,
             source: "community/toolpkg".to_string(),

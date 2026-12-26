@@ -664,6 +664,7 @@ async fn quartermaster_self_iterate_and_release_prep_skills_pass_snapshot_and_q_
                 action: QAction::Install {
                     name: None,
                     catalog_only: false,
+                    allow_network: false,
                     expected_tree_sha256: None,
                     json: false,
                     source: pkg_dir.to_string_lossy().into_owned(),

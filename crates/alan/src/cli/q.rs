@@ -113,6 +113,9 @@ pub enum QAction {
         /// Catalog the immutable revision only without attaching manuals to Root.
         #[arg(long = "catalog-only")]
         catalog_only: bool,
+        /// Declare outbound network capability when importing a stdio `mcp.json` file (activation still requires `alan q enable --allow-network`).
+        #[arg(long = "allow-network")]
+        allow_network: bool,
         /// Optional expected `tree_sha256` pin when installing from a remote Tap.
         #[arg(long = "expected-tree-sha256")]
         expected_tree_sha256: Option<String>,
@@ -356,6 +359,7 @@ pub async fn run_with_service(service: &Arc<PackageService>, args: QArgs) -> Res
         QAction::Install {
             name,
             catalog_only,
+            allow_network,
             expected_tree_sha256,
             json,
             source,
@@ -370,6 +374,10 @@ pub async fn run_with_service(service: &Arc<PackageService>, args: QArgs) -> Res
                     name.is_none(),
                     "`--name` is only supported for local directory or `mcp.json` installs (remote Tap packages use their canonical Tap id)"
                 );
+                ensure!(
+                    !allow_network,
+                    "`--allow-network` on `alan q install` only applies when importing a local `mcp.json` file (enable network separately via `alan q enable <pkg> --allow-network`)"
+                );
                 return run_install_remote(service, source, expected_tree_sha256, json).await;
             }
             ensure!(
@@ -378,8 +386,20 @@ pub async fn run_with_service(service: &Arc<PackageService>, args: QArgs) -> Res
             );
             let path = PathBuf::from(&source);
             if path.is_file() {
-                return run_install_mcp_json_file(service, name, catalog_only, json, &path).await;
+                return run_install_mcp_json_file(
+                    service,
+                    name,
+                    catalog_only,
+                    allow_network,
+                    json,
+                    &path,
+                )
+                .await;
             }
+            ensure!(
+                !allow_network,
+                "`--allow-network` on `alan q install` only applies when importing a local `mcp.json` file (directory packages declare capabilities in `alan-package.toml`; enable network separately via `alan q enable <pkg> --allow-network`)"
+            );
             let canonical = canonical_package_source_dir(&path)?;
             let package_id = resolve_effective_package_id(name, &canonical)?;
             let q_args = vec![
@@ -676,6 +696,7 @@ async fn run_install_mcp_json_file(
     service: &Arc<PackageService>,
     name: Option<String>,
     _catalog_only: bool,
+    allow_network: bool,
     json: bool,
     path: &Path,
 ) -> Result<String> {
@@ -697,7 +718,7 @@ async fn run_install_mcp_json_file(
     let command = PackageCommand::ImportMcpJson {
         request_id: request_id.clone(),
         raw_json,
-        allow_network: false,
+        allow_network,
         package_id: name,
         pin_versions: BTreeMap::new(),
     };

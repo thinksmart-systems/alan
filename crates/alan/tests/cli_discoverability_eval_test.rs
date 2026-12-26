@@ -79,6 +79,7 @@ fn packaged_tool_from_repo(
             action: QAction::Install {
                 name: None,
                 catalog_only: false,
+                allow_network: false,
                 expected_tree_sha256: None,
                 json: false,
                 source: pkg_dir.to_string_lossy().into_owned(),
@@ -135,6 +136,7 @@ async fn reference_packages_validate_and_default_to_manuals_zero_authority() {
                 action: QAction::Install {
                     name: None,
                     catalog_only: false,
+                    allow_network: false,
                     expected_tree_sha256: None,
                     json: false,
                     source: packages_dir
@@ -239,6 +241,7 @@ async fn reference_packages_validate_and_default_to_manuals_zero_authority() {
                 action: QAction::Install {
                     name: None,
                     catalog_only: false,
+                    allow_network: false,
                     expected_tree_sha256: None,
                     json: false,
                     source: packages_dir
@@ -332,6 +335,7 @@ async fn reference_packages_validate_and_default_to_manuals_zero_authority() {
                 action: QAction::Install {
                     name: None,
                     catalog_only: false,
+                    allow_network: false,
                     expected_tree_sha256: None,
                     json: false,
                     source: packages_dir
@@ -365,6 +369,7 @@ async fn reference_packages_validate_and_default_to_manuals_zero_authority() {
                 action: QAction::Install {
                     name: None,
                     catalog_only: false,
+                    allow_network: false,
                     expected_tree_sha256: None,
                     json: false,
                     source: packages_dir

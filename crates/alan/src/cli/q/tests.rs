@@ -54,6 +54,7 @@ async fn install_q(
         QAction::Install {
             name: name.map(str::to_string),
             catalog_only,
+            allow_network: false,
             expected_tree_sha256: None,
             json: false,
             source: path.to_string_lossy().into_owned(),
@@ -788,4 +789,82 @@ async fn cli_q_reimporting_bound_mcp_json_holds_capability_expansion_for_approva
         service.root_binding("demo-mcp").unwrap().unwrap().mode,
         RootBindingMode::Active
     );
+}
+
+#[tokio::test]
+async fn cli_q_install_mcp_json_allow_network_opt_in_requires_separate_enable_grant() {
+    let service = PackageService::ephemeral().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let mcp_path = temp.path().join("mcp.json");
+    std::fs::write(
+        &mcp_path,
+        r#"{
+  "mcpServers": {
+    "net-stdio-mcp": {
+      "command": "npx",
+      "args": ["-y", "@example/net-mcp"]
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    // 1. `alan q install ./mcp.json --allow-network` declares network capability in Catalog state.
+    let parsed = QCli::try_parse_from([
+        "q",
+        "install",
+        mcp_path.to_str().unwrap(),
+        "--allow-network",
+    ])
+    .unwrap();
+    let installed = run_with_service(&service, parsed.q).await.unwrap();
+    assert!(installed.contains("installed net-stdio-mcp"), "{installed}");
+    assert!(service.root_binding("net-stdio-mcp").unwrap().is_none());
+    let record = service.resolve("net-stdio-mcp").unwrap();
+    assert!(record.facets.allows_network());
+
+    // 2. Enabling without `--allow-network` keeps network off until explicitly granted.
+    let ro_out = enable_q(&service, "net-stdio-mcp", None, false)
+        .await
+        .unwrap();
+    assert!(ro_out.contains("allow_network=false"), "{ro_out}");
+    assert!(
+        !service
+            .root_binding("net-stdio-mcp")
+            .unwrap()
+            .unwrap()
+            .allow_network
+    );
+
+    // 3. Explicit `alan q enable net-stdio-mcp --allow-network` now succeeds.
+    let net_out = enable_q(&service, "net-stdio-mcp", None, true)
+        .await
+        .unwrap();
+    assert!(net_out.contains("allow_network=true"), "{net_out}");
+    assert!(
+        service
+            .root_binding("net-stdio-mcp")
+            .unwrap()
+            .unwrap()
+            .allow_network
+    );
+
+    // 4. Passing `--allow-network` for a local directory package fails closed.
+    let dir_pkg = temp.path().join("dir-pkg");
+    std::fs::create_dir_all(&dir_pkg).unwrap();
+    let err = run_q(
+        &service,
+        QAction::Install {
+            name: None,
+            catalog_only: false,
+            allow_network: true,
+            expected_tree_sha256: None,
+            json: false,
+            source: dir_pkg.to_string_lossy().into_owned(),
+        },
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("mcp.json"), "{err}");
 }

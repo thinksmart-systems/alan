@@ -298,6 +298,7 @@ async fn q_install_github_fileserver_start_mount_issue_write_and_routefs_dispatc
                 action: QAction::Install {
                     name: None,
                     catalog_only: false,
+                    allow_network: false,
                     expected_tree_sha256: None,
                     json: false,
                     source: repo_packages.join(pkg_id).to_string_lossy().into_owned(),
