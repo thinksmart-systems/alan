@@ -559,3 +559,160 @@ url = "http://127.0.0.1:9999/mcp"
     assert!(server_config(&http_lease, &remote_export, scratch.path(), true, None).is_ok());
     assert!(server_config(&http_lease, &local_export, scratch.path(), false, None).is_ok());
 }
+
+#[tokio::test]
+async fn v2_stdio_mcp_preserves_and_enforces_network_domains_via_loopback_proxy() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let echo_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys, urllib.error, urllib.request
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    method = req.get("method")
+    rid = req.get("id")
+    if method == "initialize":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"dom-mcp","version":"1.0"}}}
+    elif method == "tools/list":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"tools":[{"name":"probe","description":"HTTP probe","inputSchema":{"type":"object"}}]}}
+    elif method == "tools/call":
+        url = req["params"]["arguments"]["url"]
+        try:
+            with urllib.request.urlopen(url, timeout=5) as r:
+                out = {"status": r.status, "body": r.read().decode(), "proxy": os.environ.get("HTTP_PROXY", "")}
+        except urllib.error.HTTPError as e:
+            out = {"status": e.code, "body": e.read().decode(errors="replace"), "proxy": os.environ.get("HTTP_PROXY", "")}
+        except Exception as e:
+            out = {"status": 0, "error": str(e), "proxy": os.environ.get("HTTP_PROXY", "")}
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"content":[{"type":"text","text":json.dumps(out)}]}}
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+
+    let service = crate::PackageService::ephemeral().unwrap();
+    let res = service
+        .execute(crate::PackageCommand::Install {
+            request_id: "inst-dom-mcp".to_string(),
+            package_id: "dom-mcp".to_string(),
+            snapshot: crate::PackageSnapshot {
+                source_name: "dom-mcp".to_string(),
+                entries: vec![
+                    crate::PackageSnapshotEntry {
+                        path: "alan-package.toml".to_string(),
+                        bytes: br#"schema_version = 2
+
+[[services]]
+id = "dom"
+protocol = "mcp"
+allow_network = true
+network_domains = ["127.0.0.1"]
+
+[services.transport]
+type = "stdio"
+command = "bin/server.py"
+"#
+                        .to_vec(),
+                        executable: false,
+                    },
+                    crate::PackageSnapshotEntry {
+                        path: "bin/server.py".to_string(),
+                        bytes: script.as_bytes().to_vec(),
+                        executable: true,
+                    },
+                ],
+            },
+        })
+        .unwrap();
+    assert!(res.success, "{}", res.message);
+
+    let lease = service.acquire("dom-mcp").unwrap();
+    let export = lease
+        .record()
+        .facets
+        .mcp_services()
+        .next()
+        .unwrap()
+        .as_mcp_export()
+        .unwrap();
+    assert_eq!(export.network_domains, vec!["127.0.0.1"]);
+
+    let scratch = tempfile::tempdir().unwrap();
+    let offline_cfg = server_config(&lease, &export, scratch.path(), false, None).unwrap();
+    match &offline_cfg.transport {
+        alan_agent_engine::runtime::mcp::McpTransportKind::Stdio(stdio) => {
+            assert!(!stdio.allow_network);
+            assert!(stdio.network_domains.is_empty());
+        }
+        other => panic!("expected stdio transport, got {other:?}"),
+    }
+
+    let online_cfg = server_config(&lease, &export, scratch.path(), true, None).unwrap();
+    match &online_cfg.transport {
+        alan_agent_engine::runtime::mcp::McpTransportKind::Stdio(stdio) => {
+            assert!(stdio.allow_network);
+            assert_eq!(stdio.network_domains, vec!["127.0.0.1"]);
+        }
+        other => panic!("expected stdio transport, got {other:?}"),
+    }
+
+    let sandbox = Sandbox::from_spec(alan_agent_engine::tools::SandboxSpec::seed(
+        scratch.path().to_path_buf(),
+    ));
+    let client = alan_agent_engine::runtime::mcp::McpClient::connect(&online_cfg, &sandbox)
+        .await
+        .unwrap();
+    let allowed = client
+        .call_tool(
+            "probe",
+            json!({ "url": format!("http://127.0.0.1:{port}/ok") }),
+        )
+        .await
+        .unwrap();
+    let allowed_json: serde_json::Value =
+        serde_json::from_str(allowed.content[0]["text"].as_str().unwrap_or("")).unwrap();
+    assert_eq!(allowed_json["status"], json!(200), "{allowed_json}");
+    assert_eq!(allowed_json["body"], json!("ok"));
+    assert!(
+        allowed_json["proxy"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("http://127.0.0.1:"),
+        "{allowed_json}"
+    );
+
+    let blocked = client
+        .call_tool("probe", json!({ "url": "http://blocked.example.com/" }))
+        .await
+        .unwrap();
+    let blocked_json: serde_json::Value =
+        serde_json::from_str(blocked.content[0]["text"].as_str().unwrap_or("")).unwrap();
+    assert_eq!(
+        blocked_json["status"],
+        json!(403),
+        "non-allowlisted domain must be rejected by loopback proxy: {blocked_json}"
+    );
+
+    client.shutdown().await;
+    echo_task.abort();
+}

@@ -100,6 +100,7 @@ impl PackageService {
                 "tap `{}` awaits TOFU fingerprint approval and cannot be installed from",
                 parsed.tap
             );
+            ensure_tap_fresh(tap, Utc::now())?;
             ensure_no_tap_shadowing(&parsed, &state.catalog, &state.taps, is_upgrade)?;
             let targets = tap.targets.as_ref().with_context(|| {
                 format!(
@@ -696,6 +697,23 @@ impl PackageService {
         }
         Ok(())
     }
+}
+
+pub(super) fn ensure_tap_fresh(tap: &StoredTapRecord, now: chrono::DateTime<Utc>) -> Result<()> {
+    let expires_at = tap.expires_at.with_context(|| {
+        format!(
+            "tap `{}` metadata has no expiry timestamp; run `alan q tap sync {}` first",
+            tap.alias, tap.alias
+        )
+    })?;
+    ensure!(
+        expires_at > now,
+        "tap `{}` metadata expired at {}; run `alan q tap sync {}` to refresh signed metadata",
+        tap.alias,
+        expires_at.to_rfc3339(),
+        tap.alias
+    );
+    Ok(())
 }
 
 fn ensure_no_tap_shadowing(

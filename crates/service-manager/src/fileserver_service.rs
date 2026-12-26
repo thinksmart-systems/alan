@@ -562,6 +562,7 @@ struct RunningFileserver {
     _lease: Arc<PackageReferenceLease>,
     _runtime_dir: TemporaryStore,
     _socket_dir: Option<tempfile::TempDir>,
+    _network_proxy: Option<alan_agent_engine::runtime::tool_packages::NetworkDomainProxy>,
 }
 
 impl RunningFileserver {
@@ -623,6 +624,22 @@ impl RunningFileserver {
         let host_confirm_key = (export.service_id == "browser"
             && grant.package_id == "browser-fileserver")
             .then(crate::browserfs::generate_browser_confirm_key);
+        let needs_local_unix = socket_path.is_some() || grant.allow_local_unix_sockets;
+        ensure!(
+            !(needs_local_unix && allow_network && !export.network_domains.is_empty()),
+            "fileserver `{}` cannot combine local Unix sockets with domain-restricted networking",
+            export.service_id
+        );
+        let network_proxy = if allow_network && !export.network_domains.is_empty() {
+            Some(
+                alan_agent_engine::runtime::tool_packages::NetworkDomainProxy::start(
+                    export.network_domains.clone(),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         let mut command = prepare_confined_command(
             grant,
             &export,
@@ -631,9 +648,16 @@ impl RunningFileserver {
             &runtime_path,
             socket_path.as_deref(),
             injected_gh_token.as_deref(),
+            network_proxy.as_ref().map(|proxy| proxy.port()),
         )?;
         for (env_name, env_value) in &resolved_creds.env_pairs {
             command.env(env_name, env_value);
+        }
+        if let Some(proxy) = network_proxy.as_ref() {
+            alan_agent_engine::runtime::tool_packages::apply_loopback_proxy_env(
+                &mut command,
+                proxy.port(),
+            );
         }
         if let Some(key) = host_confirm_key.as_ref() {
             command.env(
@@ -731,6 +755,7 @@ impl RunningFileserver {
             _lease: lease,
             _runtime_dir: runtime_dir,
             _socket_dir: socket_dir,
+            _network_proxy: network_proxy,
         })
     }
 
@@ -769,6 +794,10 @@ fn create_private_socket_dir() -> Result<tempfile::TempDir> {
     Ok(dir)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "cohesive confined fileserver launch command builder"
+)]
 fn prepare_confined_command(
     grant: &FileserverLaunchGrant,
     export: &FileserverPackageExport,
@@ -777,6 +806,7 @@ fn prepare_confined_command(
     runtime_dir: &Path,
     socket_path: Option<&Path>,
     injected_gh_token: Option<&str>,
+    proxy_port: Option<u16>,
 ) -> Result<Command> {
     let allow_network = export.allow_network && grant.allow_network;
     let (args, manifest_env) = match &export.transport {
@@ -797,7 +827,9 @@ fn prepare_confined_command(
     let sandbox = Sandbox::from_spec(spec.clone())
         .with_trust_posture(grant.trust_posture)
         .with_staged_workspace_roots(staged_roots);
-    let mut command = if needs_local_unix && !allow_network {
+    let mut command = if let Some(port) = proxy_port {
+        sandbox.build_confined_program_command_with_proxy(executable, args, runtime_dir, port)?
+    } else if needs_local_unix && !allow_network {
         sandbox.build_confined_unix_socket_program_command(executable, args, runtime_dir)?
     } else {
         sandbox.build_confined_program_command(executable, args, runtime_dir, allow_network)?

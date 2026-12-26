@@ -845,3 +845,138 @@ fn concurrent_package_services_preserve_tap_add_tofu_sync_and_remove_across_proc
     assert!(reopened.tap_meta("tap-b").is_err());
     assert_eq!(reopened.tap_meta("tap-a").unwrap().targets_version, 2);
 }
+
+#[test]
+fn expired_cached_tap_metadata_blocks_stage_install_upgrade_and_sync_locked_until_resynced() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_root = dir.path().join("packages");
+    let tap = SignedTapHarness::new("https://tap.expiry.example", 77);
+    let fixture = Arc::new(MockRemoteFixture::default());
+
+    let snap_a1 = simple_v2_manual_snapshot("alpha", "1.0.0", "alpha v1");
+    let snap_b1 = simple_v2_manual_snapshot("beta", "1.0.0", "beta v1");
+    let target_a1 = make_target(&tap.base_url, "alpha", "1.0.0", &snap_a1, None);
+    let target_b1 = make_target(&tap.base_url, "beta", "1.0.0", &snap_b1, None);
+    fixture.put_snapshot(&target_a1.artifact_url, snap_a1);
+    fixture.put_snapshot(&target_b1.artifact_url, snap_b1);
+    tap.publish(
+        &fixture,
+        1,
+        Utc::now() + Duration::hours(12),
+        BTreeMap::from([
+            ("alpha".to_string(), target_a1),
+            ("beta".to_string(), target_b1),
+        ]),
+    );
+
+    let service = PackageService::open(store_root.clone())
+        .unwrap()
+        .with_remote_fetcher(fixture.clone());
+    let add = service
+        .execute(PackageCommand::TapAdd {
+            request_id: "exp-add".into(),
+            alias: "exptap".into(),
+            url: tap.base_url,
+            confirm_fingerprint: Some(tap.root_fp),
+        })
+        .unwrap();
+    assert!(add.success, "{}", add.message);
+
+    // Install `exptap/alpha` while metadata is fresh, then capture `q.lock` for sync_locked check.
+    let inst_a = service
+        .execute(PackageCommand::InstallRemote {
+            request_id: "exp-inst-a".into(),
+            package_ref: "exptap/alpha".into(),
+            expected_tree_sha256: None,
+        })
+        .unwrap();
+    assert!(inst_a.success, "{}", inst_a.message);
+    let lock_with_a = service.lock_doc().unwrap();
+
+    // Simulate time advancing past cached metadata expiry in durable `taps.json`.
+    let taps_path = store_root.join("taps.json");
+    let mut persisted: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&taps_path).unwrap()).unwrap();
+    let expired_iso = (Utc::now() - Duration::minutes(5)).to_rfc3339();
+    persisted["taps"]["exptap"]["expires_at"] = serde_json::json!(expired_iso);
+    std::fs::write(&taps_path, serde_json::to_vec_pretty(&persisted).unwrap()).unwrap();
+
+    // Reopen and verify stage_remote, install_remote, and upgrade_remote ALL fail closed on expiry.
+    let reopened = PackageService::open(store_root)
+        .unwrap()
+        .with_remote_fetcher(fixture);
+    for (label, cmd) in [
+        (
+            "stage_remote",
+            PackageCommand::StageRemote {
+                request_id: "exp-stage-b".into(),
+                package_ref: "exptap/beta".into(),
+                requested_by: crate::package::remote::StagedRequester::Operator,
+            },
+        ),
+        (
+            "install_remote",
+            PackageCommand::InstallRemote {
+                request_id: "exp-inst-b".into(),
+                package_ref: "exptap/beta".into(),
+                expected_tree_sha256: None,
+            },
+        ),
+        (
+            "upgrade_remote",
+            PackageCommand::UpgradeRemote {
+                request_id: "exp-upg-a".into(),
+                package_ref: "exptap/alpha".into(),
+            },
+        ),
+    ] {
+        let res = reopened.execute(cmd).unwrap();
+        assert!(
+            !res.success,
+            "{label} must fail closed on expired cached tap"
+        );
+        assert!(
+            res.message.contains("expired") && res.message.contains("tap sync"),
+            "{label}: {}",
+            res.message
+        );
+    }
+
+    // Uninstall alpha and verify `sync_locked` ALSO rejects fetching missing remote package from expired tap.
+    let rm = reopened
+        .execute(PackageCommand::Uninstall {
+            request_id: "exp-rm-a".into(),
+            package_id: "exptap-alpha".into(),
+        })
+        .unwrap();
+    assert!(rm.success, "{}", rm.message);
+    let sync_locked = reopened
+        .execute(PackageCommand::SyncLocked {
+            request_id: "exp-sync-locked".into(),
+            lock_doc: Some(lock_with_a),
+        })
+        .unwrap();
+    assert!(!sync_locked.success);
+    assert!(
+        sync_locked.message.contains("expired") && sync_locked.message.contains("tap sync"),
+        "{}",
+        sync_locked.message
+    );
+
+    // Refreshing signed metadata via `tap_sync` restores fresh expiry and unblocks installs.
+    let synced = reopened
+        .execute(PackageCommand::TapSync {
+            request_id: "exp-resync".into(),
+            alias: Some("exptap".into()),
+        })
+        .unwrap();
+    assert!(synced.success, "{}", synced.message);
+    let inst_b = reopened
+        .execute(PackageCommand::InstallRemote {
+            request_id: "exp-inst-b-ok".into(),
+            package_ref: "exptap/beta".into(),
+            expected_tree_sha256: None,
+        })
+        .unwrap();
+    assert!(inst_b.success, "{}", inst_b.message);
+}

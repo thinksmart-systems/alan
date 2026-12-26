@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use self::network_proxy::NetworkDomainProxy;
+pub use self::network_proxy::{NetworkDomainProxy, apply_loopback_proxy_env};
 use crate::tools::{Sandbox, SandboxSpec, Tool, ToolContext, ToolResult, ToolSecretResolver};
 
 const TOOL_MANIFEST_VERSION: u16 = 1;
@@ -577,18 +577,7 @@ impl Tool for PackagedTool {
 
             configure_sanitized_subprocess(&mut command, &ctx_env_home(&cwd), &name);
             if let Some(proxy) = proxy.as_ref() {
-                let proxy_url = format!("http://127.0.0.1:{}", proxy.port());
-                for var in [
-                    "HTTP_PROXY",
-                    "HTTPS_PROXY",
-                    "ALL_PROXY",
-                    "http_proxy",
-                    "https_proxy",
-                    "all_proxy",
-                ] {
-                    command.env(var, &proxy_url);
-                }
-                command.env("NO_PROXY", "").env("no_proxy", "");
+                apply_loopback_proxy_env(&mut command, proxy.port());
             }
             for (env_name, env_value) in &resolved_secrets.env_pairs {
                 command.env(env_name, env_value);

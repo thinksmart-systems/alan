@@ -86,6 +86,7 @@ done
             cwd: temp.path().to_path_buf(),
             scratch_dir: temp.path().join("scratch"),
             allow_network: false,
+            network_domains: Vec::new(),
         }),
         capability: ToolCapability::Unknown,
         timeout: Duration::from_secs(5),
@@ -121,6 +122,138 @@ done
     // SAFETY: `libc::kill(pid, 0)` only queries process existence cleanly without modifying state.
     let alive = unsafe { libc::kill(child_pid, 0) } == 0;
     assert!(!alive, "MCP stdio subprocess should terminate on shutdown");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdio_mcp_transport_enforces_network_domains_via_loopback_proxy() {
+    // 1. Spawn a local HTTP target server that returns 200 OK.
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target_listener.local_addr().unwrap().port();
+    let target_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = target_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import http.client, json, os, socket, sys, urllib.parse
+
+TARGET_PORT = {target_port}
+
+def probe():
+    proxy_url = os.environ.get("HTTP_PROXY", "")
+    no_proxy = os.environ.get("NO_PROXY", "missing")
+    parsed = urllib.parse.urlparse(proxy_url)
+    proxy_port = parsed.port or 0
+
+    conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=3)
+    conn.request("GET", f"http://127.0.0.1:{{TARGET_PORT}}/ok")
+    resp = conn.getresponse()
+    allowed_status = resp.status
+    allowed_body = resp.read().decode("utf-8", errors="replace")
+    conn.close()
+
+    conn2 = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=3)
+    conn2.request("GET", "http://blocked.invalid/secret")
+    resp2 = conn2.getresponse()
+    blocked_status = resp2.status
+    resp2.read()
+    conn2.close()
+
+    direct_blocked = False
+    try:
+        s = socket.create_connection(("127.0.0.1", TARGET_PORT), timeout=2)
+        s.close()
+    except OSError:
+        direct_blocked = True
+
+    return {{
+        "proxy_port": proxy_port,
+        "no_proxy": no_proxy,
+        "allowed_status": allowed_status,
+        "allowed_body": allowed_body,
+        "blocked_status": blocked_status,
+        "direct_blocked": direct_blocked,
+    }}
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"protocolVersion":"2025-03-26","serverInfo":{{"name":"net-mcp","version":"0.1.0"}}}}}}) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/list":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"tools":[{{"name":"probe","description":"Probe network proxy","inputSchema":{{"type":"object"}}}}]}}}}) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/call":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"content":[{{"type":"text","text":"ok"}}],"structuredContent":probe()}}}}) + "\n")
+        sys.stdout.flush()
+"#
+    );
+    let executable = write_executable_script(temp.path(), "net-mcp.py", &script);
+
+    // Attempt to bypass proxy via manifest static env (`NO_PROXY=*`); transport must override it.
+    let mut static_env = BTreeMap::new();
+    static_env.insert("NO_PROXY".to_string(), "*".to_string());
+    static_env.insert("HTTP_PROXY".to_string(), "http://127.0.0.1:1".to_string());
+
+    let config = McpServerConfig {
+        server_id: "net-mcp".to_string(),
+        description: Some("Domain-restricted stdio MCP".to_string()),
+        transport: McpTransportKind::Stdio(McpStdioTransportConfig {
+            executable,
+            args: Vec::new(),
+            env: static_env,
+            cwd: temp.path().to_path_buf(),
+            scratch_dir: temp.path().join("scratch"),
+            allow_network: true,
+            network_domains: vec!["127.0.0.1".to_string()],
+        }),
+        capability: ToolCapability::Network,
+        timeout: Duration::from_secs(10),
+    };
+
+    let sandbox = Sandbox::from_spec(SandboxSpec::seed(temp.path().to_path_buf()));
+    let client = McpClient::connect(&config, &sandbox).await.unwrap();
+    let result = client.call_tool("probe", json!({})).await.unwrap();
+    assert!(!result.is_error, "{result:?}");
+    let sc = result.structured_content.expect("structured probe payload");
+    assert_eq!(sc["no_proxy"], "");
+    assert_eq!(sc["allowed_status"], 200);
+    assert_eq!(sc["allowed_body"], "OK");
+    assert_eq!(sc["blocked_status"], 403);
+    if cfg!(target_os = "macos") {
+        assert_eq!(
+            sc["direct_blocked"], true,
+            "direct connection bypassing loopback proxy port must be blocked by OS sandbox: {sc}"
+        );
+    }
+
+    let proxy_port = sc["proxy_port"].as_u64().unwrap() as u16;
+    assert!(proxy_port > 0);
+    client.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
+            .await
+            .is_err(),
+        "loopback NetworkDomainProxy must stop accepting after client shutdown"
+    );
+    target_task.abort();
 }
 
 #[derive(Default)]

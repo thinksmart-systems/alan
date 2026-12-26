@@ -315,6 +315,7 @@ impl ServicePackageExport {
             description: self.description.clone(),
             transport,
             capability: self.capability,
+            network_domains: self.network_domains.clone(),
             required_secrets: self.required_secrets.clone(),
             required_adc: self.required_adc.clone(),
             timeout_secs: self.timeout_secs,
@@ -376,7 +377,7 @@ impl ServicePackageExport {
             transport,
             capability: mcp.capability,
             allow_network,
-            network_domains: Vec::new(),
+            network_domains: mcp.network_domains,
             required_secrets: mcp.required_secrets,
             required_adc: mcp.required_adc,
             timeout_secs: mcp.timeout_secs,
@@ -427,6 +428,9 @@ pub struct McpPackageExport {
     pub transport: McpTransportSpec,
     /// Conservative Tool governance capability assigned to calls on this server.
     pub capability: ToolCapability,
+    /// Declared outbound host/domain allowlist enforced by the loopback proxy when networking is enabled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_domains: Vec<String>,
     /// Named Host Store secrets projected into the confined subprocess environment.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_secrets: Vec<ToolSecretRef>,

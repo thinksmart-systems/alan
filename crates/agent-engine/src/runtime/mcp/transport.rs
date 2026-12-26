@@ -24,6 +24,11 @@ pub struct McpStdioTransportConfig {
     pub scratch_dir: PathBuf,
     /// Whether outbound network is permitted inside the OS sandbox.
     pub allow_network: bool,
+    /// Hostnames allowlisted for outbound HTTP/HTTPS proxy egress when `allow_network` is true.
+    ///
+    /// When `allow_network` is true and non-empty, outbound network is confined strictly to a
+    /// Host loopback [`crate::runtime::tool_packages::NetworkDomainProxy`] enforcing these domains.
+    pub network_domains: Vec<String>,
 }
 
 /// Streamable HTTP MCP endpoint configuration.

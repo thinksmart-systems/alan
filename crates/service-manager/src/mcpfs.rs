@@ -284,13 +284,19 @@ pub(crate) fn server_config(
             )?;
             let mut merged_env = env.clone();
             merged_env.extend(resolved_creds.env_pairs);
+            let effective_allow_network = *allow_network && binding_allow_network;
             McpTransportKind::Stdio(McpStdioTransportConfig {
                 executable: lease.content_file_path(command)?,
                 args: args.clone(),
                 env: merged_env,
                 cwd: scratch_dir.clone(),
                 scratch_dir,
-                allow_network: *allow_network && binding_allow_network,
+                allow_network: effective_allow_network,
+                network_domains: if effective_allow_network {
+                    mcp_export.network_domains.clone()
+                } else {
+                    Vec::new()
+                },
             })
         }
         McpTransportSpec::StreamableHttp { url, headers } => {

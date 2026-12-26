@@ -227,6 +227,7 @@ impl PackageService {
                             format!("locked tap `{tap_alias}` is not registered")
                         })?;
                         ensure!(tap.trusted, "locked tap `{tap_alias}` is not TOFU-trusted");
+                        super::staging_ops::ensure_tap_fresh(tap, Utc::now())?;
                         let targets = tap.targets.as_ref().with_context(|| {
                             format!("locked tap `{tap_alias}` has not been synced")
                         })?;
