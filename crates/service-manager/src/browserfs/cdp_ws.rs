@@ -53,10 +53,44 @@ struct ManagedChromiumProcess {
     child: Option<Child>,
 }
 
+#[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "POSIX kill(-pgid, SIGTERM/SIGKILL) terminates the isolated Chromium process group"
+)]
+fn terminate_chromium_process_group(pgid: libc::pid_t) {
+    if let Some(neg_pgid) = pgid.checked_neg() {
+        // SAFETY: The child was launched with `process_group(0)` and `try_wait()` confirmed it
+        // has not been reaped yet, so `pgid` is positive, owned by this handle, and cannot have
+        // been reused by the OS. Signaling `-pgid` targets only Chromium and its helper group.
+        unsafe {
+            libc::kill(neg_pgid, libc::SIGTERM);
+            libc::kill(neg_pgid, libc::SIGKILL);
+        }
+    }
+}
+
+fn terminate_chromium_child(child: &mut Child) {
+    // Only signal `-pgid` if `try_wait()` confirms the child has not been reaped yet,
+    // avoiding PID-reuse hazards on already-exited Chromium processes.
+    if matches!(child.try_wait(), Ok(None)) {
+        #[cfg(unix)]
+        if let Some(pgid) = child
+            .id()
+            .and_then(|pid| libc::pid_t::try_from(pid).ok())
+            .filter(|&p| p > 0)
+        {
+            terminate_chromium_process_group(pgid);
+        }
+        let _ = child.start_kill();
+        let _ = child.try_wait();
+    }
+}
+
 impl Drop for ManagedChromiumProcess {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.start_kill();
+            terminate_chromium_child(&mut child);
         }
     }
 }
@@ -388,6 +422,27 @@ fn build_http_client() -> Result<reqwest::Client, BrowserBackendError> {
         })
 }
 
+fn isolated_chromium_args(profile_dir: &Path, headless: bool) -> Vec<String> {
+    let mut args = vec![
+        format!("--user-data-dir={}", profile_dir.display()),
+        "--remote-debugging-address=127.0.0.1".to_string(),
+        "--remote-debugging-port=0".to_string(),
+        "--no-first-run".to_string(),
+        "--no-default-browser-check".to_string(),
+        "--disable-sync".to_string(),
+        "--disable-background-networking".to_string(),
+        "--disable-default-apps".to_string(),
+        // Never touch the host OS keychain/keyring (avoids macOS SecurityAgent -25307 prompts
+        // under temporary HOME or Seatbelt ~/Library/Keychains read-deny, and Linux keyring prompts).
+        "--use-mock-keychain".to_string(),
+        "--password-store=basic".to_string(),
+    ];
+    if headless {
+        args.push("--headless=new".to_string());
+    }
+    args
+}
+
 async fn spawn_isolated_chromium(
     config: &IsolatedChromiumConfig,
 ) -> Result<ManagedChromiumProcess, BrowserBackendError> {
@@ -420,36 +475,36 @@ async fn spawn_isolated_chromium(
 
     let mut cmd = Command::new(&bin);
     cmd.env_remove(super::act::BROWSER_HOST_CONFIRM_KEY_ENV)
-        .arg(format!("--user-data-dir={}", profile_dir.display()))
-        .arg("--remote-debugging-address=127.0.0.1")
-        .arg("--remote-debugging-port=0")
-        .arg("--no-first-run")
-        .arg("--no-default-browser-check")
-        .arg("--disable-sync")
-        .arg("--disable-background-networking")
-        .arg("--disable-default-apps")
+        .args(isolated_chromium_args(&profile_dir, config.headless))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    if config.headless {
-        cmd.arg("--headless=new");
-    }
+    #[cfg(unix)]
+    cmd.process_group(0);
 
-    let mut child = cmd.spawn().map_err(|err| {
+    let child = cmd.spawn().map_err(|err| {
         BrowserBackendError::new(
             ErrorCode::Io,
             "BROWSER_CHROMIUM_SPAWN_FAILED",
             format!("failed launching isolated Chromium: {err}"),
         )
     })?;
-    let stderr = child.stderr.take().ok_or_else(|| {
-        BrowserBackendError::new(
-            ErrorCode::Io,
-            "BROWSER_CHROMIUM_STDERR_MISSING",
-            "isolated Chromium process missing stderr pipe",
-        )
-    })?;
+    let mut managed = ManagedChromiumProcess {
+        endpoint_base_url: String::new(),
+        child: Some(child),
+    };
+    let stderr = managed
+        .child
+        .as_mut()
+        .and_then(|child| child.stderr.take())
+        .ok_or_else(|| {
+            BrowserBackendError::new(
+                ErrorCode::Io,
+                "BROWSER_CHROMIUM_STDERR_MISSING",
+                "isolated Chromium process missing stderr pipe",
+            )
+        })?;
 
     let (ws_line, mut lines) = tokio::time::timeout(CHROMIUM_STARTUP_TIMEOUT, async {
         let mut lines = BufReader::new(stderr).lines();
@@ -475,7 +530,6 @@ async fn spawn_isolated_chromium(
     })
     .await
     .map_err(|_| {
-        let _ = child.start_kill();
         BrowserBackendError::new(
             ErrorCode::Io,
             "BROWSER_CHROMIUM_STARTUP_TIMEOUT",
@@ -486,10 +540,8 @@ async fn spawn_isolated_chromium(
     // Keep draining Chromium stderr so the browser child never terminates on SIGPIPE.
     tokio::spawn(async move { while matches!(lines.next_line().await, Ok(Some(_))) {} });
 
-    Ok(ManagedChromiumProcess {
-        endpoint_base_url: ws_line,
-        child: Some(child),
-    })
+    managed.endpoint_base_url = ws_line;
+    Ok(managed)
 }
 
 /// Locate a Chromium/Chrome executable without touching any primary user profile directory.
@@ -685,5 +737,177 @@ pub(crate) fn configure_browser_fileserver_grant(
             "ALAN_BROWSERFS_HEADLESS".into(),
             default_headless.to_string(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isolated_chromium_args_disable_host_keychain_and_password_store() {
+        let profile = Path::new("/tmp/alan-browser-profile");
+        let headless_args = isolated_chromium_args(profile, true);
+        assert!(headless_args.contains(&"--user-data-dir=/tmp/alan-browser-profile".to_string()));
+        assert!(headless_args.contains(&"--use-mock-keychain".to_string()));
+        assert!(headless_args.contains(&"--password-store=basic".to_string()));
+        assert!(headless_args.contains(&"--headless=new".to_string()));
+
+        let headed_args = isolated_chromium_args(profile, false);
+        assert!(headed_args.contains(&"--use-mock-keychain".to_string()));
+        assert!(headed_args.contains(&"--password-store=basic".to_string()));
+        assert!(!headed_args.contains(&"--headless=new".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[allow(
+        unsafe_code,
+        reason = "POSIX kill(pid, 0) checks liveness in process-group cleanup regression tests"
+    )]
+    fn is_pid_alive(pid: libc::pid_t) -> bool {
+        // SAFETY: `pid` is a validated positive PID; signal 0 probes liveness without signaling.
+        let rc = unsafe { libc::kill(pid, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+
+    #[cfg(unix)]
+    struct PidCleanupGuard {
+        pgid: libc::pid_t,
+        descendant_pid: Option<libc::pid_t>,
+        disarmed: bool,
+    }
+
+    #[cfg(unix)]
+    impl PidCleanupGuard {
+        fn new(pgid: libc::pid_t) -> Self {
+            Self {
+                pgid,
+                descendant_pid: None,
+                disarmed: false,
+            }
+        }
+
+        fn disarm(&mut self) {
+            self.disarmed = true;
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for PidCleanupGuard {
+        #[allow(
+            unsafe_code,
+            reason = "test cleanup guarantees no leaked sleep subprocess on assertion failure"
+        )]
+        fn drop(&mut self) {
+            if self.disarmed {
+                return;
+            }
+            if let Some(neg_pgid) = self.pgid.checked_neg() {
+                // SAFETY: `self.pgid` was created with `process_group(0)` by this test.
+                unsafe {
+                    libc::kill(neg_pgid, libc::SIGKILL);
+                }
+            }
+            if let Some(descendant) = self.descendant_pid
+                && descendant > 0
+            {
+                // SAFETY: `descendant` was spawned by this test's shell child.
+                unsafe {
+                    libc::kill(descendant, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drop_terminates_parent_and_descendant_process_group() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "sleep 30 >/dev/null 2>&1 & child=$!; printf '%s\\n' \"$child\"; wait \"$child\"",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .process_group(0);
+
+        let mut child = cmd.spawn().expect("spawn sh parent in own process group");
+        let parent_pid = libc::pid_t::try_from(child.id().expect("parent pid"))
+            .expect("parent pid fits in pid_t");
+        assert!(parent_pid > 0);
+
+        let mut cleanup = PidCleanupGuard::new(parent_pid);
+
+        let stdout = child.stdout.take().expect("piped stdout");
+        let mut lines = BufReader::new(stdout).lines();
+        let pid_line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("timed out reading descendant pid")
+            .expect("read descendant pid line")
+            .expect("shell printed descendant pid");
+        let descendant_pid: libc::pid_t = pid_line
+            .trim()
+            .parse()
+            .expect("descendant pid parses as pid_t");
+        assert!(descendant_pid > 0);
+        assert_ne!(descendant_pid, parent_pid);
+        cleanup.descendant_pid = Some(descendant_pid);
+
+        assert!(
+            is_pid_alive(parent_pid),
+            "parent pid {parent_pid} should be alive before drop"
+        );
+        assert!(
+            is_pid_alive(descendant_pid),
+            "descendant pid {descendant_pid} should be alive before drop"
+        );
+
+        let managed = ManagedChromiumProcess {
+            endpoint_base_url: "http://127.0.0.1:1".to_string(),
+            child: Some(child),
+        };
+        drop(managed);
+
+        let mut both_exited = false;
+        for _ in 0..100 {
+            if !is_pid_alive(parent_pid) && !is_pid_alive(descendant_pid) {
+                both_exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            both_exited,
+            "dropping ManagedChromiumProcess must terminate both parent ({parent_pid}, alive={}) \
+             and descendant ({descendant_pid}, alive={})",
+            is_pid_alive(parent_pid),
+            is_pid_alive(descendant_pid)
+        );
+        cleanup.disarm();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drop_skips_process_group_signal_after_child_already_reaped() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "exit 0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0);
+
+        let mut child = cmd.spawn().expect("spawn short-lived shell child");
+        let status = child.wait().await.expect("reap exited child");
+        assert!(status.success());
+        assert!(child.id().is_none(), "reaped child must not retain a PID");
+
+        let managed = ManagedChromiumProcess {
+            endpoint_base_url: "http://127.0.0.1:1".to_string(),
+            child: Some(child),
+        };
+        drop(managed);
     }
 }

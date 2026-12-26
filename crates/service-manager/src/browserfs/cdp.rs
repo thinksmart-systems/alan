@@ -423,10 +423,18 @@ impl<T: CdpTransport + 'static> BrowserBackend for CdpBrowserBackend<T> {
                 tokio::time::sleep(Duration::from_millis(ms)).await;
             }
             BrowserActionKind::Click | BrowserActionKind::Submit => {
-                let ref_json = encode_js_string(action.ref_id.as_deref().unwrap_or(""))?;
+                let target_ref = action.ref_id.as_deref().unwrap_or("");
+                if target_ref.is_empty() {
+                    return Err(BrowserBackendError::new(
+                        ErrorCode::NotFound,
+                        "BROWSER_REF_NOT_FOUND",
+                        "ref not found",
+                    ));
+                }
+                let ref_json = encode_js_string(target_ref)?;
                 let is_submit = action.action == BrowserActionKind::Submit;
                 let expr = format!(
-                    "(() => {{ const r = {ref_json}; const el = r ? document.querySelector('[data-alan-ref=\"' + r + '\"]') : document.querySelector('form'); if (!el) return {{ok:false,error:'ref not found'}}; if ({is_submit}) {{ const form = el.tagName === 'FORM' ? el : (el.form && el.tagName !== 'BUTTON' && el.type !== 'submit' ? el.form : null); if (form) {{ form.requestSubmit ? form.requestSubmit() : form.submit(); }} else {{ el.click(); }} }} else {{ el.click(); }} return {{ok:true}}; }})()"
+                    "(() => {{ const r = {ref_json}; const el = document.querySelector('[data-alan-ref=\"' + r + '\"]'); if (!el) return {{ok:false,error:'ref not found'}}; if ({is_submit}) {{ const form = el.tagName === 'FORM' ? el : (el.form && el.tagName !== 'BUTTON' && el.type !== 'submit' ? el.form : null); if (form) {{ form.requestSubmit ? form.requestSubmit() : form.submit(); }} else {{ el.click(); }} }} else {{ el.click(); }} return {{ok:true}}; }})()"
                 );
                 eval_checked(&*self.transport, tab_id, &expr).await?;
             }

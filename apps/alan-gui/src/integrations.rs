@@ -105,6 +105,43 @@ pub(crate) enum CliLinkStatus {
     },
 }
 
+/// True when `target` looks like a bundled `Alan.app/Contents/Resources/bin/alan` CLI path.
+pub(crate) fn is_alan_bundle_cli_target(target: &Path) -> bool {
+    target.ends_with("Alan.app/Contents/Resources/bin/alan")
+}
+
+impl CliLinkStatus {
+    /// Returns a human-readable confirmation prompt when replacing `link_path` would overwrite
+    /// a regular file or a symlink pointing outside an `Alan.app` bundle.
+    pub(crate) fn overwrite_warning(&self) -> Option<String> {
+        match self {
+            Self::Drifted {
+                link_path,
+                actual_target: None,
+                expected_target,
+            } => Some(format!(
+                "{} is an existing standalone file, not an Alan.app symlink. Replace it with a symlink to {}?",
+                link_path.display(),
+                expected_target.display()
+            )),
+            Self::Drifted {
+                link_path,
+                actual_target: Some(actual),
+                expected_target,
+            } if !is_alan_bundle_cli_target(actual) => Some(format!(
+                "{} currently links to {} (outside Alan.app). Replace it with a symlink to {}?",
+                link_path.display(),
+                actual.display(),
+                expected_target.display()
+            )),
+            Self::Linked { .. }
+            | Self::Drifted { .. }
+            | Self::Missing { .. }
+            | Self::BundleUnavailable { .. } => None,
+        }
+    }
+}
+
 /// Returns the installed `SKILL.md` content with its RPC client link rewritten
 /// to `./scripts/alan_rpc_client.py` so every relative link resolves inside
 /// `~/.agents/skills/alan-external-control/`.
@@ -465,6 +502,24 @@ pub(crate) fn inspect_cli_link_at(link_path: &Path, expected_bundle_cli: &Path) 
             expected_target,
         }
     }
+}
+
+/// Relinks `link_path` to `expected_bundle_cli`, failing closed when `allow_overwrite` is
+/// `false` and the live path on disk would clobber a regular file or non-Alan symlink.
+pub(crate) fn relink_cli_to_bundle_guarded(
+    link_path: &Path,
+    expected_bundle_cli: &Path,
+    allow_overwrite: bool,
+) -> Result<()> {
+    if !allow_overwrite {
+        let live = inspect_cli_link_at(link_path, expected_bundle_cli);
+        if let Some(warning) = live.overwrite_warning() {
+            return Err(anyhow!(
+                "confirmation required before overwriting: {warning}"
+            ));
+        }
+    }
+    relink_cli_to_bundle_at(link_path, expected_bundle_cli)
 }
 
 /// Atomically points `link_path` at `expected_bundle_cli` by creating a sibling

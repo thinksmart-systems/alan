@@ -39,7 +39,6 @@ mod machine_projection;
 mod request_control;
 mod root;
 mod surface_state;
-use actor_view::is_write_intent;
 use surface_state::node_identity;
 
 use std::collections::{BTreeMap, HashMap};
@@ -427,7 +426,7 @@ impl FileServer for AgentFs {
         if fid == Fid::ROOT {
             // The root is a read-only directory: a write-intent open is denied
             // here rather than slipping through the fast-path.
-            if is_write_intent(mode) {
+            if mode.is_write() {
                 return Err(ErrorCode::NoAccess);
             }
             return Ok(qid_v0(&Node::Root));
@@ -439,7 +438,7 @@ impl FileServer for AgentFs {
         let node = state.node_of(fid)?;
         // Dial-time access check: a write-intent open on a read-only node fails at
         // open, not later as Unsupported on write.
-        if is_write_intent(mode) && !surface_state::is_writable(&node) {
+        if mode.is_write() && !surface_state::is_writable(&node) {
             return Err(ErrorCode::NoAccess);
         }
         // Single-producer engine streams (`machine/tape`, `io/output`,
@@ -542,7 +541,7 @@ impl FileServer for AgentFs {
             // NotFound — distinct from a live fid lacking read intent (NoAccess).
             if fid != Fid::ROOT {
                 let f = state.fids.get(&fid).ok_or(ErrorCode::NotFound)?;
-                if !matches!(f.mode, Some(OpenMode::Read | OpenMode::ReadWrite)) {
+                if !f.mode.is_some_and(OpenMode::is_read) {
                     return Err(ErrorCode::NoAccess);
                 }
             }
@@ -605,7 +604,7 @@ impl FileServer for AgentFs {
             if surface_state::requires_write_exclusive(&node) {
                 f.mode == Some(OpenMode::WriteExclusive)
             } else {
-                f.mode.is_some_and(is_write_intent)
+                f.mode.is_some_and(OpenMode::is_write)
             }
         });
         if !has_write {

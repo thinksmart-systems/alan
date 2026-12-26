@@ -71,9 +71,9 @@ async fn snapshot_destructive_write_and_rollback_restores_vm_while_host_files_st
     fs::write(&host_file, "primary-mac-untouched\n").unwrap();
 
     let runtime_dir = dir.path().join("rt-rollback");
-    let config = test_boot_config("dev-box", &store, &runtime_dir);
+    let boot = || test_boot_config("dev-box", &store, &runtime_dir);
 
-    let mut vm = manager.boot(config).await.unwrap();
+    let vm = manager.boot(boot()).await.unwrap();
     let initial = vm.status().unwrap();
     assert_eq!(initial.state, WorkstationLifecycleState::Running);
     assert_eq!(initial.placement, WorkstationPlacement::LocalVm);
@@ -102,13 +102,11 @@ async fn snapshot_destructive_write_and_rollback_restores_vm_while_host_files_st
         shell.cat("/mnt/personal/notes.txt").await.unwrap(),
         b"baseline-notes"
     );
-    let root_pid_str = String::from_utf8(
-        shell
-            .cat("/mnt/service-manager/units/root-agent/pid")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let root_pid_bytes = shell
+        .cat("/mnt/service-manager/units/root-agent/pid")
+        .await
+        .unwrap();
+    let root_pid_str = String::from_utf8(root_pid_bytes).unwrap();
     assert_eq!(
         root_pid_str.trim().parse::<u64>().unwrap(),
         vm.root_pid().unwrap().as_u64()
@@ -128,22 +126,22 @@ async fn snapshot_destructive_write_and_rollback_restores_vm_while_host_files_st
     assert_eq!(ws_meta["host_projection_enabled"], false);
     // Host projection is disabled by default: `/mnt/workstation` must not exist.
     assert!(shell.ls("/mnt/workstation").await.is_err());
-    drop(shell);
-    drop(attached);
+    drop((shell, attached));
 
-    // Take quiesced live snapshot before destructive operation.
-    let snap = vm
-        .snapshot("clean-base", Some("before destructive experiment".into()))
-        .await
-        .unwrap();
+    // Offline snapshot / rollback / reset while VM is running must fail closed on lock.
+    assert!(manager.snapshot("dev-box", "clean-base", None).is_err());
+    assert!(manager.rollback("dev-box", "clean-base").is_err());
+    assert!(manager.reset("dev-box", false, None).await.is_err());
+
+    // Stop VM, take an offline CoW snapshot, then reboot for destructive operations.
+    vm.stop().await.unwrap();
+    let note = Some("before destructive experiment".into());
+    let snap = manager.snapshot("dev-box", "clean-base", note).unwrap();
     assert_eq!(snap.id, "clean-base");
     assert_eq!(snap.personal_file_count, 1);
     assert_eq!(snap.personal_data_bytes, b"baseline-notes".len() as u64);
 
-    // Offline rollback / reset while VM is running must fail closed on lock.
-    assert!(manager.rollback("dev-box", "clean-base").is_err());
-    assert!(manager.reset("dev-box", false, None).await.is_err());
-
+    let vm = manager.boot(boot()).await.unwrap();
     // Run destructive operations inside the VM personal space and private disk.
     vm.exec_in_vm("wipe-personal").await.unwrap();
     vm.exec_in_vm("write broken.txt corrupted-state")
@@ -158,10 +156,17 @@ async fn snapshot_destructive_write_and_rollback_restores_vm_while_host_files_st
         "corrupted-state"
     );
 
-    // Roll back the running VM to `clean-base`.
-    let after_rollback = vm.rollback("clean-base").await.unwrap();
-    assert_eq!(after_rollback.state, WorkstationLifecycleState::Running);
+    // Stop VM, roll back offline to `clean-base`, and reboot onto the restored disk.
+    vm.stop().await.unwrap();
+    let after_rollback = manager.rollback("dev-box", "clean-base").unwrap();
+    assert_eq!(after_rollback.state, WorkstationLifecycleState::Stopped);
     assert_eq!(after_rollback.last_snapshot.as_deref(), Some("clean-base"));
+
+    let vm = manager.boot(boot()).await.unwrap();
+    assert_eq!(
+        vm.status().unwrap().state,
+        WorkstationLifecycleState::Running
+    );
 
     // Personal space and disk image header are restored cleanly.
     assert_eq!(

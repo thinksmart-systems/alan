@@ -15,7 +15,7 @@ use alan_service_manager::githubfs::{
 };
 use alan_service_manager::{
     FileserverManager, FileserverMountAccess, PackageExportKind, PackageService,
-    prepare_fileserver_launch_grant, validate_package_id,
+    RootFileserverActivation, prepare_fileserver_launch_grant, validate_package_id,
 };
 use alan_shell::Shell;
 use anyhow::{Context, Result, bail, ensure};
@@ -251,15 +251,19 @@ pub async fn run_watch_with_stores_and_shutdown(
 
     let srvfs = Arc::new(SrvFs::new());
     let fileserver_manager = FileserverManager::new(package_service.clone(), srvfs.clone());
+    let activation = RootFileserverActivation {
+        access: FileserverMountAccess::ReadWrite,
+        allow_network: fs_export.allow_network,
+        ..Default::default()
+    };
     let grant = prepare_fileserver_launch_grant(
         &args.fileserver_package,
         &fs_export.service_id,
-        FileserverMountAccess::ReadWrite,
-        fs_export.allow_network,
+        &activation,
         trust_posture,
         Some(&fileserver_alan_bin),
         args.gh_bin.as_deref(),
-    );
+    )?;
     let status = match fileserver_manager.start(grant).await {
         Ok(status) => status,
         Err(err) => {

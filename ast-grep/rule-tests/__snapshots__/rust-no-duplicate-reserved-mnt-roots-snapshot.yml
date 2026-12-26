@@ -1,0 +1,35 @@
+id: rust-no-duplicate-reserved-mnt-roots
+snapshots:
+  ? |
+    const RESERVED_MNT_NAMES: &[&str] = &["branch", "catalog"];
+  : labels:
+    - source: 'const RESERVED_MNT_NAMES: &[&str] = &["branch", "catalog"];'
+      style: primary
+      start: 0
+      end: 59
+    - source: RESERVED_MNT_NAMES
+      style: secondary
+      start: 6
+      end: 24
+  ? |
+    const RESERVED_MNT_ROOTS: &[&str] = &["catalog", "mem"];
+  : labels:
+    - source: 'const RESERVED_MNT_ROOTS: &[&str] = &["catalog", "mem"];'
+      style: primary
+      start: 0
+      end: 56
+    - source: RESERVED_MNT_ROOTS
+      style: secondary
+      start: 6
+      end: 24
+  ? |
+    pub(crate) const RESERVED_MOUNT_NAMESPACE_ROOTS: &[&str] = &["catalog", "desktop"];
+  : labels:
+    - source: 'pub(crate) const RESERVED_MOUNT_NAMESPACE_ROOTS: &[&str] = &["catalog", "desktop"];'
+      style: primary
+      start: 0
+      end: 83
+    - source: RESERVED_MOUNT_NAMESPACE_ROOTS
+      style: secondary
+      start: 17
+      end: 47

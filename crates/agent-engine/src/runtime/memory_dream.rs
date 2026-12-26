@@ -21,6 +21,8 @@ use crate::rollout::{
     MessageRecord, RolloutItem, RolloutMessageRole, RolloutRecorder, ToolCallRecord,
 };
 
+#[cfg(test)]
+mod dream_regression_tests;
 mod engine;
 pub mod hygiene;
 pub mod reflection;
@@ -28,6 +30,7 @@ pub mod reflection;
 mod reflection_cluster_tests;
 pub mod reflection_judge;
 mod reflection_scripts;
+mod unified_diff;
 pub(super) use engine::run_deferred_dream_action;
 pub use engine::{MEMORY_INDEX_FILENAME, run_memory_dream_with_client, validate_organize_plan};
 pub(crate) use engine::{MemoryDreamJob, build_opportunistic_memory_dream_job};
@@ -617,20 +620,34 @@ pub async fn discover_unconsolidated_rollouts(
         .map(String::as_str)
         .collect();
 
-    let mut candidate_paths = Vec::new();
+    let mut candidate_paths: Vec<(Option<DateTime<Utc>>, PathBuf)> = Vec::new();
     for entry in fs::read_dir(rollouts_dir)
         .with_context(|| format!("read rollouts directory {}", rollouts_dir.display()))?
     {
         let entry = entry?;
         let path = entry.path();
-        if path.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
-            candidate_paths.push(path);
+        if !path.is_file() || !path.extension().is_some_and(|ext| ext == "jsonl") {
+            continue;
         }
+        let mtime = entry
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .map(DateTime::<Utc>::from);
+        if let (Some(cutoff), Some(modified)) = (since, mtime)
+            && modified < cutoff
+        {
+            continue;
+        }
+        candidate_paths.push((mtime, path));
     }
-    candidate_paths.sort();
+    // Scan newest-first so `max_rollouts` stops after reading recent files rather than O(N) old history.
+    candidate_paths.sort_by(|(a_mtime, a_path), (b_mtime, b_path)| {
+        b_mtime.cmp(a_mtime).then_with(|| b_path.cmp(a_path))
+    });
 
     let mut exported = Vec::new();
-    for path in candidate_paths {
+    for (_, path) in candidate_paths {
         if exported.len() >= max_rollouts {
             break;
         }
@@ -794,8 +811,19 @@ pub(super) async fn collect_rollout_contrast_reflections(
 ) -> Vec<DreamAnalyzedReflection> {
     let mut signals = Vec::new();
     for rollout in rollouts {
-        if let Ok(items) = crate::rollout::RolloutRecorder::load_history(&rollout.path).await {
-            signals.extend(extract_arena_contrast_signals(&rollout.rollout_id, &items));
+        if !rollout
+            .rendered_text
+            .contains(crate::runtime::executable_arena::ARENA_CONTRAST_RECORD_BEGIN)
+        {
+            continue;
+        }
+        let mut seen_keys = std::collections::BTreeSet::new();
+        for signal in
+            extract_arena_contrast_signals_from_text(&rollout.rollout_id, &rollout.rendered_text)
+        {
+            if seen_keys.insert(signal.pattern_key.clone()) {
+                signals.push(signal);
+            }
         }
     }
     signals

@@ -390,3 +390,57 @@ fn fallback_request_honors_decision_reasoning_effort_override() {
     let high_gen = build_fallback_generation_request(&high).unwrap();
     assert_eq!(high_gen.reasoning.effort, Some(ReasoningEffort::High));
 }
+
+#[test]
+fn decision_fallback_schema_omits_unsupported_strict_keywords_while_rust_decoder_enforces_bounds() {
+    fn assert_strict_schema(node: &serde_json::Value) {
+        if let Some(obj) = node.as_object() {
+            for forbidden in [
+                "maxItems",
+                "minItems",
+                "minimum",
+                "maximum",
+                "exclusiveMinimum",
+                "exclusiveMaximum",
+                "multipleOf",
+            ] {
+                assert!(
+                    !obj.contains_key(forbidden),
+                    "forbidden strict schema keyword `{forbidden}` in {node}"
+                );
+            }
+            if obj.get("type").and_then(serde_json::Value::as_str) == Some("object") {
+                assert_eq!(
+                    obj.get("additionalProperties"),
+                    Some(&serde_json::Value::Bool(false))
+                );
+                let props = obj["properties"].as_object().expect("properties");
+                let req = obj["required"].as_array().expect("required");
+                assert_eq!(req.len(), props.len());
+                for key in props.keys() {
+                    assert!(req.iter().any(|v| v.as_str() == Some(key.as_str())));
+                }
+            }
+            obj.values().for_each(assert_strict_schema);
+        } else if let Some(arr) = node.as_array() {
+            arr.iter().for_each(assert_strict_schema);
+        }
+    }
+
+    let request = multi_question_request();
+    let gen_req = build_fallback_generation_request(&request).unwrap();
+    let schema = gen_req
+        .response_schema
+        .as_ref()
+        .expect("decision fallback response_schema");
+    assert_strict_schema(schema);
+
+    // Rust validation must still reject out-of-range probabilities despite schema omitting min/max.
+    let out_of_range = gen_response(
+        r#"{"answers":{"safe":{"yes_probability":1.5,"confidence":0.9},"action":{"choice":"allow","probabilities":{"allow":1.0,"deny":0.0,"escalate":0.0},"confidence":1.0},"risk":{"probabilities":{"low":1.0,"medium":0.0,"high":0.0},"confidence":1.0}}}"#,
+        None,
+    );
+    assert!(
+        decode_fallback_generation_response("openai", "gpt-5", &request, out_of_range).is_err()
+    );
+}

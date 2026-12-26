@@ -7,9 +7,11 @@
 //! non-owning client and never stops it. Closing an owned host's stdin pipe
 //! triggers graceful checkpoint & shutdown.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -22,6 +24,74 @@ const BOOT_TIMEOUT: Duration = Duration::from_secs(15);
 // Session shutdown alone may wait twelve seconds for process exit.
 // Allow time for checkpoint and delivery after that before forced cleanup.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const MAX_STDERR_TAIL_BYTES: usize = 4 * 1024;
+
+/// Continuously drain a child's `stderr` reader in a background thread so OS pipe buffers
+/// never fill and deadlock long-lived child sessions. While `capture_tail` is true, keeps
+/// a bounded tail (up to `MAX_STDERR_TAIL_BYTES`) for pre-ready diagnostics; once flipped
+/// false, discards all subsequent bytes cleanly until EOF.
+pub(crate) fn spawn_stderr_drain<R: Read + Send + 'static>(
+    mut reader: R,
+    capture_tail: Arc<AtomicBool>,
+) -> (Arc<Mutex<Vec<u8>>>, Option<std::thread::JoinHandle<()>>) {
+    let tail = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let tail_writer = Arc::clone(&tail);
+    let handle = std::thread::Builder::new()
+        .name("alan-child-stderr".into())
+        .spawn(move || {
+            let mut buf = [0u8; 2048];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if capture_tail.load(Ordering::Relaxed) {
+                            let mut guard = tail_writer
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            let slice = &buf[..n];
+                            if slice.len() >= MAX_STDERR_TAIL_BYTES {
+                                guard.clear();
+                                guard.extend_from_slice(
+                                    &slice[slice.len() - MAX_STDERR_TAIL_BYTES..],
+                                );
+                            } else {
+                                let overflow = (guard.len() + slice.len())
+                                    .saturating_sub(MAX_STDERR_TAIL_BYTES);
+                                if overflow > 0 {
+                                    guard.drain(..overflow);
+                                }
+                                guard.extend_from_slice(slice);
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .ok();
+    (tail, handle)
+}
+
+pub(crate) fn cleanup_child_on_drop(stdin: &mut Option<ChildStdin>, child: &mut Child) {
+    drop(stdin.take());
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn read_captured_stderr(
+    stderr_tail: &Arc<Mutex<Vec<u8>>>,
+    stderr_thread: Option<std::thread::JoinHandle<()>>,
+) -> String {
+    if let Some(handle) = stderr_thread {
+        let _ = handle.join();
+    }
+    let raw = stderr_tail
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    String::from_utf8_lossy(&raw).into_owned()
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LaunchMode {
@@ -256,21 +326,30 @@ impl ManagedHost {
         let bin = resolve_alan_bin().ok_or_else(|| {
             anyhow!("could not find `alan` binary beside Alan.app, in ALAN_BIN, or on PATH")
         })?;
+        Self::launch_binary(&bin, &args, BOOT_TIMEOUT)
+    }
 
-        let mut child = Command::new(&bin)
-            .args(&args)
+    fn launch_binary(bin: &Path, args: &[String], timeout: Duration) -> Result<Self> {
+        let mut child = Command::new(bin)
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("launch `{}` for canonical host", bin.display()))?;
 
-        let stdin = child.stdin.take();
+        let mut stdin = child.stdin.take();
         let stdout = child
             .stdout
             .take()
             .ok_or_else(|| anyhow!("host serve stdout missing"))?;
         let stderr = child.stderr.take();
+        let capture_stderr = Arc::new(AtomicBool::new(true));
+        let (stderr_tail, stderr_thread) = match stderr {
+            Some(err_pipe) => spawn_stderr_drain(err_pipe, Arc::clone(&capture_stderr)),
+            None => (Arc::new(Mutex::new(Vec::new())), None),
+        };
+        let capture_flag = Arc::clone(&capture_stderr);
 
         let (tx, rx) = std::sync::mpsc::channel::<Result<String>>();
         std::thread::Builder::new()
@@ -282,9 +361,7 @@ impl ManagedHost {
                     line.clear();
                     match reader.read_line(&mut line) {
                         Ok(0) => {
-                            let err_text = stderr
-                                .and_then(|s| std::io::read_to_string(s).ok())
-                                .unwrap_or_default();
+                            let err_text = read_captured_stderr(&stderr_tail, stderr_thread);
                             let msg = if err_text.trim().is_empty() {
                                 "alan host serve exited before becoming ready".to_string()
                             } else {
@@ -295,6 +372,7 @@ impl ManagedHost {
                         }
                         Ok(_) => {
                             if line.contains("\"instance_ready\"") {
+                                capture_flag.store(false, Ordering::Relaxed);
                                 let _ = tx.send(Ok(line));
                                 // Drain remaining stdout so the child never hits SIGPIPE.
                                 let _ = std::io::copy(&mut reader, &mut std::io::sink());
@@ -302,6 +380,7 @@ impl ManagedHost {
                             }
                         }
                         Err(err) => {
+                            capture_flag.store(false, Ordering::Relaxed);
                             let _ = tx.send(Err(anyhow!("read host serve stdout: {err}")));
                             break;
                         }
@@ -310,19 +389,19 @@ impl ManagedHost {
             })
             .ok();
 
-        let line = match rx.recv_timeout(BOOT_TIMEOUT) {
+        let line = match rx.recv_timeout(timeout) {
             Ok(Ok(value)) => value,
             Ok(Err(err)) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                capture_stderr.store(false, Ordering::Relaxed);
+                cleanup_child_on_drop(&mut stdin, &mut child);
                 return Err(err);
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                capture_stderr.store(false, Ordering::Relaxed);
+                cleanup_child_on_drop(&mut stdin, &mut child);
                 bail!(
                     "timed out waiting for alan host serve ({}s)",
-                    BOOT_TIMEOUT.as_secs()
+                    timeout.as_secs()
                 );
             }
         };
@@ -330,8 +409,8 @@ impl ManagedHost {
         let (candidate, posture, root_agent) = match parse_ready_line(&line) {
             Ok(parsed) => parsed,
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                capture_stderr.store(false, Ordering::Relaxed);
+                cleanup_child_on_drop(&mut stdin, &mut child);
                 return Err(err);
             }
         };
@@ -347,11 +426,18 @@ impl ManagedHost {
 
     /// Close stdin EOF so `alan host serve` checkpoints and shuts down cleanly.
     fn shutdown(mut self, deadline: Instant) -> Result<()> {
+        drop(self.stdin.take());
         await_exit(
             &mut self.child,
             deadline.saturating_duration_since(Instant::now()),
         )
         .with_context(|| format!("Host {}", self.candidate.short_id()))
+    }
+}
+
+impl Drop for ManagedHost {
+    fn drop(&mut self) {
+        cleanup_child_on_drop(&mut self.stdin, &mut self.child);
     }
 }
 
@@ -420,27 +506,41 @@ impl ReifiedMount {
         let bin = resolve_alan_bin().ok_or_else(|| {
             anyhow!("could not find `alan` binary beside Alan.app, in ALAN_BIN, or on PATH")
         })?;
-        let mut child = Command::new(&bin)
-            .args([
-                "ns",
-                "reify",
-                "--runtime-dir",
-                &runtime_dir.display().to_string(),
-                "--mount-dir",
-                &mount_dir.display().to_string(),
-            ])
+        let args = vec![
+            "ns".to_string(),
+            "reify".to_string(),
+            format!("--runtime-dir={}", runtime_dir.display()),
+            format!("--mount-dir={}", mount_dir.display()),
+        ];
+        Self::spawn_binary(&bin, &args, mount_dir, BOOT_TIMEOUT)
+    }
+
+    fn spawn_binary(
+        bin: &Path,
+        args: &[String],
+        mount_dir: &Path,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let mut child = Command::new(bin)
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("mount aP namespace at {}", mount_dir.display()))?;
 
-        let stdin = child.stdin.take();
+        let mut stdin = child.stdin.take();
         let stdout = child
             .stdout
             .take()
             .ok_or_else(|| anyhow!("ns reify stdout missing"))?;
         let stderr = child.stderr.take();
+        let capture_stderr = Arc::new(AtomicBool::new(true));
+        let (stderr_tail, stderr_thread) = match stderr {
+            Some(err_pipe) => spawn_stderr_drain(err_pipe, Arc::clone(&capture_stderr)),
+            None => (Arc::new(Mutex::new(Vec::new())), None),
+        };
+        let capture_flag = Arc::clone(&capture_stderr);
         let (tx, rx) = std::sync::mpsc::channel::<Result<PathBuf>>();
 
         std::thread::Builder::new()
@@ -452,9 +552,7 @@ impl ReifiedMount {
                     line.clear();
                     match reader.read_line(&mut line) {
                         Ok(0) => {
-                            let err = stderr
-                                .and_then(|s| std::io::read_to_string(s).ok())
-                                .unwrap_or_default();
+                            let err = read_captured_stderr(&stderr_tail, stderr_thread);
                             let msg = if err.trim().is_empty() {
                                 "alan ns reify exited before mounting".to_string()
                             } else {
@@ -467,6 +565,7 @@ impl ReifiedMount {
                             if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim())
                                 && v.get("type").and_then(|t| t.as_str()) == Some("reify_ready")
                             {
+                                capture_flag.store(false, Ordering::Relaxed);
                                 let mp = v
                                     .get("mount_point")
                                     .and_then(|m| m.as_str())
@@ -478,6 +577,7 @@ impl ReifiedMount {
                             }
                         }
                         Err(err) => {
+                            capture_flag.store(false, Ordering::Relaxed);
                             let _ = tx.send(Err(anyhow!("read ns reify stdout: {err}")));
                             break;
                         }
@@ -486,16 +586,16 @@ impl ReifiedMount {
             })
             .ok();
 
-        let mounted_at = match rx.recv_timeout(BOOT_TIMEOUT) {
+        let mounted_at = match rx.recv_timeout(timeout) {
             Ok(Ok(value)) => value,
             Ok(Err(err)) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                capture_stderr.store(false, Ordering::Relaxed);
+                cleanup_child_on_drop(&mut stdin, &mut child);
                 return Err(err);
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                capture_stderr.store(false, Ordering::Relaxed);
+                cleanup_child_on_drop(&mut stdin, &mut child);
                 bail!("timed out mounting namespace in Finder");
             }
         };
@@ -511,11 +611,18 @@ impl ReifiedMount {
     }
 
     fn unmount(mut self, deadline: Instant) -> Result<()> {
+        drop(self.stdin.take());
         await_exit(
             &mut self.child,
             deadline.saturating_duration_since(Instant::now()),
         )
         .context("Finder mount")
+    }
+}
+
+impl Drop for ReifiedMount {
+    fn drop(&mut self) {
+        cleanup_child_on_drop(&mut self.stdin, &mut self.child);
     }
 }
 
@@ -577,5 +684,90 @@ mod tests {
         assert_eq!(candidate.status.owner_kind, "desktop_app");
         assert_eq!(candidate.short_id(), "b00d0000");
         assert_eq!(posture, "governed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_host_and_reified_mount_drain_large_stderr_without_deadlock() {
+        let ready = r#"{"type":"instance_ready","boot_id":"b00d0000-0000-4000-8000-000000000002","pid":888,"owner_kind":"desktop_app","runtime_dir":"/tmp/alan-2","socket":"/tmp/alan-2/namespace.ap.sock","root_pid":9,"trust_posture":"governed","reified_mount":null}"#;
+        let host_script = format!(
+            "printf '%s\\n' '{ready}'; dd if=/dev/zero bs=1024 count=160 2>/dev/null | tr '\\0' 'E' >&2; cat >/dev/null"
+        );
+        let host = ManagedHost::launch_binary(
+            Path::new("/bin/sh"),
+            &["-c".to_string(), host_script],
+            Duration::from_secs(5),
+        )
+        .expect("managed host must launch and drain >128 KiB stderr");
+        let (errors, failed) = shutdown_all(Vec::new(), Some(host));
+        assert!(
+            errors.is_empty(),
+            "unexpected host shutdown errors: {errors:?}"
+        );
+        assert!(failed.is_empty());
+
+        let mount_script = "printf '%s\\n' '{\"type\":\"reify_ready\",\"mount_point\":\"/tmp/alan-mnt-test\"}'; dd if=/dev/zero bs=1024 count=160 2>/dev/null | tr '\\0' 'M' >&2; cat >/dev/null";
+        let mount = ReifiedMount::spawn_binary(
+            Path::new("/bin/sh"),
+            &["-c".to_string(), mount_script.to_string()],
+            Path::new("/tmp/alan-mnt-test"),
+            Duration::from_secs(5),
+        )
+        .expect("reified mount must launch and drain >128 KiB stderr");
+        assert_eq!(mount.mount_dir, PathBuf::from("/tmp/alan-mnt-test"));
+        let (errors, _) = shutdown_all(vec![mount], None);
+        assert!(
+            errors.is_empty(),
+            "unexpected mount shutdown errors: {errors:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_managed_host_and_reified_mount_kills_and_reaps_child() {
+        let pid_alive = |pid: u32| -> bool {
+            let Ok(raw) = i32::try_from(pid) else {
+                return false;
+            };
+            // SAFETY: signal 0 only checks process existence without delivering a signal.
+            let rc = unsafe { libc::kill(raw, 0) };
+            rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        };
+
+        let ready = r#"{"type":"instance_ready","boot_id":"b00d0000-0000-4000-8000-000000000003","pid":889,"owner_kind":"desktop_app","runtime_dir":"/tmp/alan-3","socket":"/tmp/alan-3/namespace.ap.sock","root_pid":9,"trust_posture":"governed","reified_mount":null}"#;
+        let host = ManagedHost::launch_binary(
+            Path::new("/bin/sh"),
+            &[
+                "-c".to_string(),
+                format!("printf '%s\\n' '{ready}'; exec sleep 60"),
+            ],
+            Duration::from_secs(5),
+        )
+        .expect("spawn host fixture");
+        let host_pid = host.child.id();
+        assert!(pid_alive(host_pid));
+        drop(host);
+        assert!(
+            !pid_alive(host_pid),
+            "ManagedHost::drop must kill and reap child"
+        );
+
+        let mount = ReifiedMount::spawn_binary(
+            Path::new("/bin/sh"),
+            &[
+                "-c".to_string(),
+                "printf '%s\\n' '{\"type\":\"reify_ready\",\"mount_point\":\"/tmp/alan-mnt-drop\"}'; exec sleep 60".to_string(),
+            ],
+            Path::new("/tmp/alan-mnt-drop"),
+            Duration::from_secs(5),
+        )
+        .expect("spawn mount fixture");
+        let mount_pid = mount.child.id();
+        assert!(pid_alive(mount_pid));
+        drop(mount);
+        assert!(
+            !pid_alive(mount_pid),
+            "ReifiedMount::drop must kill and reap child"
+        );
     }
 }

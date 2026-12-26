@@ -43,8 +43,9 @@ use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::sync::Mutex;
 
 pub use act::{
-    BROWSER_HOST_CONFIRM_KEY_ENV, compute_browser_confirm_mac, generate_browser_confirm_key,
-    parse_browser_confirm_key_hex, verify_browser_confirm_mac,
+    BROWSER_HOST_CONFIRM_KEY_ENV, compute_browser_confirm_mac, compute_browser_release_mac,
+    generate_browser_confirm_key, parse_browser_confirm_key_hex, verify_browser_confirm_mac,
+    verify_browser_release_mac,
 };
 use bridge::PrimaryBridgeSlot;
 pub use cdp::{CdpBrowserBackend, CdpTargetInfo, CdpTransport};
@@ -136,13 +137,19 @@ impl<B: BrowserBackend> BrowserFs<B> {
         let epoch_before = self.state.lock().await.tab_mutation_epoch;
         match self.backend_list_tabs(backend).await {
             Ok(tabs) => {
-                let mut state = self.state.lock().await;
-                // Only evict missing tabs when no concurrent open/close/takeover mutation
-                // occurred while the CDP target list was in flight, preventing stale snapshots
-                // from erasing newly opened tabs or unreleased takeover locks.
-                let allow_eviction = state.tab_mutation_epoch == epoch_before;
-                state.sync_backend_tabs(tabs.clone(), backend, allow_eviction);
-                state.last_error = None;
+                let evicted_takeovers = {
+                    let mut state = self.state.lock().await;
+                    // Only evict missing tabs when no concurrent open/close/takeover mutation
+                    // occurred while the CDP target list was in flight, preventing stale snapshots
+                    // from erasing newly opened tabs or unreleased takeover locks.
+                    let allow_eviction = state.tab_mutation_epoch == epoch_before;
+                    let evicted = state.sync_backend_tabs(tabs.clone(), backend, allow_eviction);
+                    state.last_error = None;
+                    evicted
+                };
+                for tab_id in evicted_takeovers {
+                    let _ = self.backend_release_takeover(backend, &tab_id).await;
+                }
                 Ok(tabs)
             }
             Err(err) => {
@@ -453,20 +460,7 @@ impl<B: BrowserBackend> BrowserFs<B> {
                     .map_err(|e| e.code)?;
                 Ok(join_lines(entries.into_iter().map(|e| e.name)))
             }
-            Node::DownloadFile(name) => {
-                let mut state = self.state.lock().await;
-                state.context_tainted_reads = state.context_tainted_reads.saturating_add(1);
-                drop(state);
-                self.backend_read_download(
-                    self.active_backend(),
-                    name,
-                    0,
-                    MAX_DOWNLOAD_BYTES as u32,
-                )
-                .await
-                .map_err(|e| e.code)
-            }
-            Node::TabEvents(_, _) => Err(ErrorCode::Unsupported),
+            Node::DownloadFile(_) | Node::TabEvents(_, _) => Err(ErrorCode::Unsupported),
             _ => unreachable!("handled by static_bytes"),
         }
     }
@@ -559,9 +553,7 @@ impl<B: BrowserBackend + 'static> FileServer for BrowserFs<B> {
             return Err(ErrorCode::BadRequest);
         }
         let node = state.node_of(fid)?;
-        if matches!(mode, OpenMode::Write | OpenMode::ReadWrite)
-            && !node.is_writable(state.read_only)
-        {
+        if mode.is_write() && !node.is_writable(state.read_only) {
             return Err(ErrorCode::NoAccess);
         }
         let qid = state.qid(&node);
@@ -575,7 +567,7 @@ impl<B: BrowserBackend + 'static> FileServer for BrowserFs<B> {
             let state = self.state.lock().await;
             if fid != Fid::ROOT {
                 let f = state.fids.get(&fid).ok_or(ErrorCode::NotFound)?;
-                if !matches!(f.mode, Some(OpenMode::Read | OpenMode::ReadWrite)) {
+                if !f.mode.is_some_and(OpenMode::is_read) {
                     return Err(ErrorCode::NoAccess);
                 }
             }
@@ -653,7 +645,7 @@ impl<B: BrowserBackend + 'static> FileServer for BrowserFs<B> {
         let read_only = state.read_only;
         let node = state.node_of(fid)?;
         let f = state.fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
-        if !matches!(f.mode, Some(OpenMode::Write | OpenMode::ReadWrite)) {
+        if !f.mode.is_some_and(OpenMode::is_write) {
             return Err(ErrorCode::NoAccess);
         }
         if !node.is_writable(read_only) {
@@ -746,10 +738,7 @@ impl<B: BrowserBackend + 'static> FileServer for BrowserFs<B> {
             .fids
             .remove(&fid)
             .ok_or(ErrorCode::NotFound)?;
-        if f.wrote
-            && !f.write_failed
-            && matches!(f.mode, Some(OpenMode::Write | OpenMode::ReadWrite))
-        {
+        if f.wrote && !f.write_failed && f.mode.is_some_and(OpenMode::is_write) {
             self.commit_write(f.node, f.write_buf).await?;
         }
         Ok(())

@@ -24,6 +24,8 @@ jobs:
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       gui: ${{ steps.filter.outputs.gui }}
+      ios: ${{ steps.filter.outputs.ios }}
+      apns: ${{ steps.filter.outputs.apns }}
       formal: ${{ steps.filter.outputs.formal }}
       openspec: ${{ steps.filter.outputs.openspec }}
     steps:
@@ -44,7 +46,7 @@ jobs:
             range="$BASE_SHA..$HEAD_SHA"
           else
             # Initial push or an unavailable previous tip. Validate everything.
-            printf 'rust=true\ngui=true\nformal=true\nopenspec=true\n' >> "$GITHUB_OUTPUT"
+            printf 'rust=true\ngui=true\nios=true\napns=true\nformal=true\nopenspec=true\n' >> "$GITHUB_OUTPUT"
             exit 0
           fi
           changed="$(git diff --name-only --no-renames -z "$range" | tr '\0' '\n')"
@@ -58,7 +60,9 @@ jobs:
           {
             echo "rust=$(match '^(justfile$|ast-grep/|\.cargo/|\.config/|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|clippy\.toml|rustfmt\.toml|deploy/|packaging/|crates/|fuzz/|docs/harness/scenarios/|docs/harness/self_eval/.*[.]env$|scripts/|\.github/workflows/ci\.yml)')"
             echo "gui=$(match '^(Cargo\.toml|Cargo\.lock|\.cargo/|apps/alan-gui/|crates/ap/|crates/shell/|crates/agent-protocol/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
-            echo "formal=$(match '^(formal/|justfile$|\.github/workflows/ci\.yml)')"
+            echo "ios=$(match '^(Cargo\.toml|Cargo\.lock|\.cargo/|apps/alan-ios/|crates/ap/|crates/shell/|crates/agent-protocol/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
+            echo "apns=$(match '^(services/apns-wake-bridge/|\.github/workflows/ci\.yml)')"
+            echo "formal=$(match '^(formal/|crates/kernel/src/(mountfs|process)|crates/agent-engine/src/(agent_machine/(transition|context_taint)|runtime/transition|policy/taint)|crates/service-manager/src/(remote_access|browserfs|desktopfs|companion_term)/|crates/os-host/src/remote_iroh/|justfile$|\.github/workflows/ci\.yml)')"
             echo "openspec=$(match '^(openspec/|scripts/.*openspec|\.github/workflows/ci\.yml)')"
           } >> "$GITHUB_OUTPUT"
 
@@ -69,7 +73,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
     name: Repository checks
-    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.gui == 'true'
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.gui == 'true' || needs.changes.outputs.ios == 'true' || needs.changes.outputs.apns == 'true'
     needs: [changes]
     runs-on: ubuntu-latest
     steps:
@@ -131,7 +135,11 @@ jobs:
         env:
           ALAN_QUALITY_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
 
-      - if: needs.changes.outputs.rust != 'true'
+      - if: needs.changes.outputs.rust != 'true' && (needs.changes.outputs.gui == 'true' || needs.changes.outputs.ios == 'true')
+        name: Check dead exports for standalone GUI or iOS changes
+        run: python3 scripts/check-dead-exports.py
+
+      - if: needs.changes.outputs.rust != 'true' && needs.changes.outputs.gui == 'true'
         name: Check source sizes for standalone GUI changes
         env:
           ALAN_QUALITY_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -211,6 +219,120 @@ jobs:
           ./scripts/check-rust-architecture.sh --gui-only
           cargo clippy --manifest-path apps/alan-gui/Cargo.toml --locked --all-targets -- -D warnings
           cargo test --manifest-path apps/alan-gui/Cargo.toml --locked
+
+  alan-gui-linux:
+    name: Alan GUI Check (ubuntu-latest)
+    needs: [changes]
+    if: needs.changes.outputs.gui == 'true'
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Linux GTK4 and Wayland development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes pkg-config libgtk-4-dev libpango1.0-dev libcairo2-dev libfontconfig1-dev libxkbcommon-dev libwayland-dev
+          pkg-config --atleast-version=4.14 gtk4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d7828c2ed39c218db364800868e9ed9d0a58324c # 1.99.1
+        with:
+          components: clippy, rustfmt
+
+      - name: Install cargo-machete
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-machete
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: apps/alan-gui
+
+      - name: Format, boundary, unused deps, clippy and test apps/alan-gui
+        run: |
+          cargo fmt --manifest-path apps/alan-gui/Cargo.toml --all -- --check
+          cargo machete apps/alan-gui
+          ./scripts/check-rust-architecture.sh --gui-only
+          cargo clippy --manifest-path apps/alan-gui/Cargo.toml --locked --all-targets -- -D warnings
+          cargo test --manifest-path apps/alan-gui/Cargo.toml --locked
+
+  alan-ios:
+    name: Alan iOS Check (macos-latest)
+    needs: [changes]
+    if: needs.changes.outputs.ios == 'true'
+    runs-on: macos-latest
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d7828c2ed39c218db364800868e9ed9d0a58324c # 1.99.1
+        with:
+          components: clippy, rustfmt
+
+      - name: Install cargo-machete
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-machete
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          env-vars: MACOSX_DEPLOYMENT_TARGET
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: apps/alan-ios
+
+      - name: Format, unused deps, clippy, test, Obj-C syntax and OTA script checks for apps/alan-ios
+        run: |
+          cargo fmt --manifest-path apps/alan-ios/Cargo.toml --all -- --check
+          cargo machete apps/alan-ios
+          cargo clippy --manifest-path apps/alan-ios/Cargo.toml --locked --all-targets -- -D warnings
+          cargo test --manifest-path apps/alan-ios/Cargo.toml --locked
+          xcrun --sdk iphoneos clang -target arm64-apple-ios17.0 -fsyntax-only -fobjc-arc -Wall -Wextra -Werror -x objective-c apps/alan-ios/src/ios_qr_scanner.m
+          bash apps/alan-ios/scripts/test-ota-tailscale.sh
+
+  apns-wake-bridge:
+    name: APNs Wake Bridge Check
+    needs: [changes]
+    if: needs.changes.outputs.apns == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/apns-wake-bridge
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify TypeScript module syntax and strict types
+        run: |
+          node -e 'JSON.parse(require("node:fs").readFileSync("tsconfig.json", "utf8"))'
+          node --input-type=module -e 'await Promise.all(["./src/index.ts", "./src/apns_jwt.ts", "./src/rate_limit.ts"].map((m) => import(m)))'
+          npm install --no-save --prefix "$RUNNER_TEMP/tsc" typescript@5.6.3
+          "$RUNNER_TEMP/tsc/node_modules/.bin/tsc" --noEmit \
+            --target ES2022 --module ESNext --moduleResolution bundler \
+            --lib ES2022,DOM --strict --allowImportingTsExtensions --skipLibCheck \
+            src/index.ts src/apns_jwt.ts src/rate_limit.ts
+
+      - name: Run worker test suite
+        run: npm test
 
   formal-check:
     name: Quint Formal Check
@@ -443,7 +565,7 @@ jobs:
   required-quality:
     name: Repository Quality Gate
     if: always()
-    needs: [changes, quality, test, alan-gui-macos, formal-check, openspec, build]
+    needs: [changes, quality, test, harness-autonomy, self-eval, alan-gui-macos, alan-gui-linux, alan-ios, apns-wake-bridge, formal-check, openspec, build]
     runs-on: ubuntu-slim
     steps:
       - name: Require verification and the applicable release builds
@@ -454,9 +576,14 @@ jobs:
             def gate(active; job):
               if active then job.result == "success" else job.result == "skipped" end;
             .changes.result == "success" and
-            gate(.changes.outputs.rust == "true" or .changes.outputs.gui == "true"; .quality) and
+            gate(.changes.outputs.rust == "true" or .changes.outputs.gui == "true" or .changes.outputs.ios == "true" or .changes.outputs.apns == "true"; .quality) and
             .test.result == "success" and
+            gate(.changes.outputs.rust == "true"; ."harness-autonomy") and
+            gate(.changes.outputs.rust == "true"; ."self-eval") and
             gate(.changes.outputs.gui == "true"; ."alan-gui-macos") and
+            gate(.changes.outputs.gui == "true"; ."alan-gui-linux") and
+            gate(.changes.outputs.ios == "true"; ."alan-ios") and
+            gate(.changes.outputs.apns == "true"; ."apns-wake-bridge") and
             gate(.changes.outputs.formal == "true"; ."formal-check") and
             gate(.changes.outputs.openspec == "true" or .changes.outputs.rust == "true"; .openspec) and
             gate(.changes.outputs.rust == "true"; .build)

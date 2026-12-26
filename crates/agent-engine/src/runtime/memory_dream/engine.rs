@@ -192,12 +192,8 @@ where
     Fut: std::future::Future<Output = Result<String>>,
 {
     ensure_not_cancelled(cancel)?;
-    ensure_memory_store_layout_at(memory_dir).with_context(|| {
-        format!(
-            "ensure memory store layout before dreaming at {}",
-            memory_dir.display()
-        )
-    })?;
+    ensure_memory_store_layout_at(memory_dir)
+        .with_context(|| format!("ensure memory store layout at {}", memory_dir.display()))?;
 
     let (mut state, initial_state_digest) = load_dream_state_with_digest(memory_dir)?;
     // Use a rolling lookback window rather than `last_dream_at` so rollouts
@@ -321,8 +317,12 @@ where
     let reflection_proposals = if raw_proposals.is_empty() {
         Vec::new()
     } else {
-        let rollout_items =
-            super::load_rollout_items_for_proposals(rollouts_dir, &raw_proposals).await;
+        let rollout_items = super::reflection_judge::load_rollout_items_for_proposals_with_known(
+            rollouts_dir,
+            &rollouts,
+            &raw_proposals,
+        )
+        .await;
         if budget.llm_eval_judge {
             super::filter_proposals_with_blind_llm_judge(
                 raw_proposals,
@@ -342,6 +342,8 @@ where
     };
 
     let rollout_ids: Vec<String> = rollouts.iter().map(|r| r.rollout_id.clone()).collect();
+    let reflections_proposed =
+        super::persist_reflection_proposals(memory_dir, &reflection_proposals)?.len();
     let (files_committed, revision_ids, inbox_processed) = commit_dream_transaction(
         memory_dir,
         &existing_snapshot,
@@ -354,9 +356,6 @@ where
         plan.conflicts,
         &reflection_proposals,
     )?;
-
-    let reflections_proposed =
-        super::persist_reflection_proposals(memory_dir, &reflection_proposals)?.len();
 
     if let Err(err) = super::run_memory_store_hygiene(
         memory_dir,

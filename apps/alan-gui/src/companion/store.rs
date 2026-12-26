@@ -14,12 +14,12 @@ use crate::state::{Link, Store, spawn_detached};
 
 use super::bridge::{
     ActiveBridge, BridgeOverlayWire, BridgeSelectionPayload, BridgeTccPayload,
-    CompanionBridgeCommand, CompanionBridgeEvent, CompanionInbound, CompanionRuntimeHandles,
-    LocalCompanionBridge, parse_bridge_tier,
+    CompanionBridgeCommand, CompanionBridgeEvent, CompanionInbound, LocalCompanionBridge,
+    parse_bridge_tier,
 };
 use super::platform::{
     hardware_hid_idle_secs, install_system_revocation_monitor, is_secure_input_active,
-    list_running_apps, open_tcc_settings, probe_tcc_status, read_selection_snapshot,
+    list_running_apps, open_tcc_settings, probe_tcc_status,
 };
 use super::policy::{
     current_device_label, now_rfc3339, now_unix_ms, reconcile_allowlist_delta,
@@ -215,14 +215,10 @@ impl Store {
             return;
         };
         let secure_input = is_secure_input_active();
-        let initial_selection =
-            read_selection_snapshot(secure_input).map(|sel| BridgeSelectionPayload {
-                clipboard_text: sel.clipboard_text,
-                active_selection: sel.active_selection,
-                source_app: sel.source_app,
-                source_window_title: sel.source_window_title,
-                captured_at: now_rfc3339(),
-            });
+        let initial_selection = self
+            .companion_runtime
+            .with(|rt| rt.poll_selection(secure_input, true))
+            .map(|sel| BridgeSelectionPayload::from_selection(sel, now_rfc3339()));
         self.companion.update(|c| {
             c.activating = true;
             c.last_error = None;
@@ -263,7 +259,7 @@ impl Store {
                 // Close any prior local bridge before switching to remote Iroh transport.
                 if let Some(old_local) = self.companion_runtime.with(|rt| rt.take_local_bridge()) {
                     self.clear_live_state_for_transport_switch();
-                    shutdown_local_async(old_local);
+                    self.drain_local_companion(old_local);
                 }
                 // Switching to a different remote peer also stops any prior remote stream first.
                 let switching_remote_peer = self.companion_runtime.with(|rt| {
@@ -331,7 +327,7 @@ impl Store {
                 });
                 if let Some(old_local) = displaced_local {
                     self.clear_live_state_for_transport_switch();
-                    shutdown_local_async(old_local);
+                    self.drain_local_companion(old_local);
                 }
                 if existing_local_reused {
                     return;
@@ -525,15 +521,11 @@ impl Store {
             .companion
             .with_untracked(|c| c.tier.is_active() || c.activating);
         // 1. Hide and destroy the click-through presence overlay unconditionally first.
-        let old_local = self.companion_runtime.with(|rt| {
-            rt.active_generation = rt.active_generation.saturating_add(1);
-            rt.pending_transport = None;
-            rt.last_clipboard = None;
-            rt.overlay.hide_and_close();
-            self.detach_active_bridge(rt, Some(&reason_wire))
-        });
-        if let Some(local) = old_local {
-            shutdown_local_async(local);
+        let taken = self
+            .companion_runtime
+            .with(|rt| rt.reset_for_teardown(false));
+        if let Some(local) = self.finalize_detached_bridge(taken, Some(&reason_wire)) {
+            self.drain_local_companion(local);
         }
         let summary = reason.label();
         self.companion
@@ -563,13 +555,13 @@ impl Store {
         let had_active_or_overlay = self
             .companion
             .with_untracked(|c| c.tier.is_active() || c.overlay.visible || c.overlay.enabled);
-        let stale_local = self.companion_runtime.with(|rt| {
+        let taken = self.companion_runtime.with(|rt| {
             rt.pending_transport = None;
             rt.overlay.hide_and_close();
-            self.detach_active_bridge(rt, None)
+            rt.active_bridge.take()
         });
-        if let Some(local) = stale_local {
-            shutdown_local_async(local);
+        if let Some(local) = self.finalize_detached_bridge(taken, None) {
+            self.drain_local_companion(local);
         }
         self.companion.update(|c| {
             if had_active_or_overlay {
@@ -610,15 +602,11 @@ impl Store {
     /// closes overlay window, drops lock/sleep monitor, and unregisters global shortcut.
     pub(crate) fn shutdown_companion(&self) {
         nsh_core::element::desktop::unregister_global_shortcut(TAKEOVER_SHORTCUT_SPEC);
-        let old_local = self.companion_runtime.with(|rt| {
-            rt.active_generation = rt.active_generation.saturating_add(1);
-            rt.lock_guard = None;
-            rt.overlay.hide_and_close();
-            rt.pending_transport = None;
-            self.detach_active_bridge(rt, Some("client_toggle_off"))
-        });
-        if let Some(local) = old_local {
-            local.shutdown();
+        let taken = self
+            .companion_runtime
+            .with(|rt| rt.reset_for_teardown(true));
+        if let Some(local) = self.finalize_detached_bridge(taken, Some("client_toggle_off")) {
+            self.drain_local_companion(local);
         }
         if self.companion.try_get().is_some() {
             self.companion.update(|c| {
@@ -631,12 +619,12 @@ impl Store {
         }
     }
 
-    fn detach_active_bridge(
+    fn finalize_detached_bridge(
         &self,
-        rt: &mut CompanionRuntimeHandles,
+        bridge: Option<ActiveBridge>,
         revoke_reason: Option<&str>,
     ) -> Option<LocalCompanionBridge> {
-        match rt.active_bridge.take() {
+        match bridge {
             Some(ActiveBridge::Local(bridge)) => {
                 if let Some(reason) = revoke_reason {
                     let _ = bridge.send_command(&CompanionBridgeCommand::CompanionRevoke {
@@ -766,13 +754,10 @@ impl Store {
                 }
             }
             CompanionInbound::BridgeEvent { generation, event } => {
-                let is_current = self.companion_runtime.with(|rt| {
-                    rt.active_generation == generation
-                        && event
-                            .request_id()
-                            .is_none_or(|rid| rid == rt.active_generation)
-                });
-                if !is_current {
+                if !self
+                    .companion_runtime
+                    .with(|rt| rt.is_event_current(generation, &event))
+                {
                     return;
                 }
                 match event {
@@ -840,7 +825,11 @@ impl Store {
                             );
                         });
                         self.sync_native_overlay();
-                        if !secure_input && let Some(sel) = read_selection_snapshot(false) {
+                        if !secure_input
+                            && let Some(sel) = self
+                                .companion_runtime
+                                .with(|rt| rt.poll_selection(false, false))
+                        {
                             self.sync_companion_selection(sel);
                         }
                         self.toast.set(Some((
@@ -967,20 +956,20 @@ impl Store {
         }
 
         // Keep Tier 1 `/mnt/term/selection` synced when clipboard changes and secure input is off.
-        if !secure_input && let Some(sel) = read_selection_snapshot(false) {
+        if !secure_input
+            && let Some(sel) = self
+                .companion_runtime
+                .with(|rt| rt.poll_selection(false, false))
+        {
             self.sync_companion_selection(sel);
         }
     }
 
     pub(super) fn sync_companion_selection(&self, sel: super::platform::SelectionPayload) {
-        let changed = self.companion_runtime.with(|rt| {
-            let changed = rt.last_clipboard != sel.clipboard_text;
-            if changed {
-                rt.last_clipboard = sel.clipboard_text.clone();
-            }
-            changed
-        });
-        if changed {
+        if self
+            .companion_runtime
+            .with(|rt| rt.record_clipboard_if_changed(&sel.clipboard_text))
+        {
             self.send_active_companion_command(&CompanionBridgeCommand::CompanionSetSelection {
                 clipboard_text: sel.clipboard_text,
                 active_selection: sel.active_selection,
@@ -989,10 +978,20 @@ impl Store {
             });
         }
     }
-}
 
-fn shutdown_local_async(local: LocalCompanionBridge) {
-    spawn_detached(async move {
-        let _ = blocking(move || local.shutdown()).await;
-    });
+    fn drain_local_companion(&self, local: LocalCompanionBridge) {
+        let store = *self;
+        self.stopping.update(|c| *c += 1);
+        spawn_detached(async move {
+            let _ = blocking(move || local.shutdown()).await;
+            if untracked(|| store.stopping.try_get()).is_none() {
+                return;
+            }
+            store.stopping.update(|c| *c = c.saturating_sub(1));
+            if store.quitting.get_untracked() {
+                store.try_finalize_quit_snapshot();
+            }
+            store.finish_shutdown();
+        });
+    }
 }

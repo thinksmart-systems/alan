@@ -467,6 +467,7 @@ fn summary(snap: &Snapshot, writes: &[InputWrite], live: bool) -> String {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct QueueItem {
+    id: String,
     badge: String,
     preview: String,
     recallable: bool,
@@ -509,6 +510,7 @@ fn queue_items(snap: &Snapshot, writes: &[InputWrite], live: bool) -> Vec<QueueI
                     let recallable =
                         kind != "Active" && write.is_some_and(|w| !w.preview.trim().is_empty());
                     out.push(QueueItem {
+                        id: id.clone(),
                         badge,
                         preview,
                         recallable,
@@ -519,7 +521,7 @@ fn queue_items(snap: &Snapshot, writes: &[InputWrite], live: bool) -> Vec<QueueI
     }
     for w in writes
         .iter()
-        .filter(|w| w.agent == snap.agent && !seen.contains(&w.id))
+        .filter(|w| w.agent == snap.agent && seen.insert(&w.id))
     {
         let badge = if w.uncertain {
             "Uncertain".into()
@@ -535,6 +537,7 @@ fn queue_items(snap: &Snapshot, writes: &[InputWrite], live: bool) -> Vec<QueueI
             w.preview.trim().to_string()
         };
         out.push(QueueItem {
+            id: w.id.clone(),
             badge,
             preview,
             recallable: !w.preview.trim().is_empty(),
@@ -614,31 +617,32 @@ pub(crate) fn queue_shelf_section(store: Store) -> View {
                     .max_h(px(112.))
                     .child(column().gap(px(4.)).child(each(
                         items,
-                        |item: &QueueItem| (item.badge.clone(), item.preview.clone()),
+                        |item: &QueueItem| item.id.clone(),
                         move |item, _| {
-                            let item = item.get();
-                            let recall_text = item.preview.clone();
-                            let recallable = item.recallable;
-                            let mut r = row()
+                            row()
                                 .gap(px(6.))
                                 .h(px(24.))
                                 .px(px(6.))
                                 .rounded(px(R_SM))
                                 .bg(ink::well)
                                 .items_center()
-                                .child(tag(item.badge))
-                                .child(small(item.preview).truncate().flex_1());
-                            if recallable {
-                                r = r.child(button_sized(
-                                    "Recall",
-                                    Tone::Quiet,
-                                    BtnSize::Xs,
+                                .child(tag(move || item.get().badge))
+                                .child(small(move || item.get().preview).truncate().flex_1())
+                                .child(when(
+                                    move || item.get().recallable,
                                     move || {
-                                        recall_to_draft(store, &recall_text);
+                                        button_sized(
+                                            "Recall",
+                                            Tone::Quiet,
+                                            BtnSize::Xs,
+                                            move || {
+                                                let preview =
+                                                    item.with_untracked(|i| i.preview.clone());
+                                                recall_to_draft(store, &preview);
+                                            },
+                                        )
                                     },
-                                ));
-                            }
-                            r
+                                ))
                         },
                     )))
             },
@@ -841,5 +845,38 @@ mod tests {
         assert_eq!(writes.len(), 1);
         snap.queue.uncertain_submission_ids.push("id".into());
         assert_eq!(rows(&snap, &[], true), ["Uncertain · id"]);
+    }
+
+    #[test]
+    fn queue_items_keep_unique_submission_ids_for_identical_badges_and_previews() {
+        let mut s1 = InputWrite::from_result("/agent/1", "steer-1".into(), Ok(())).unwrap();
+        s1.preview = "Focus on tests".into();
+        s1.steer = true;
+        let mut s2 = InputWrite::from_result("/agent/1", "steer-2".into(), Ok(())).unwrap();
+        s2.preview = "Focus on tests".into();
+        s2.steer = true;
+
+        let mut snap = Snapshot {
+            agent: "/agent/1".into(),
+            ..Default::default()
+        };
+        snap.queue.known = true;
+        snap.queue.revision = 2;
+        snap.queue.uncertain_submission_ids = vec!["uncertain-1".into(), "uncertain-2".into()];
+        snap.queue.pending_submission_ids = vec!["steer-1".into(), "steer-2".into()];
+
+        let items = queue_items(&snap, &[s1, s2], true);
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].badge, "Uncertain");
+        assert_eq!(items[0].preview, "Delivery uncertain");
+        assert_eq!(items[1].badge, "Uncertain");
+        assert_eq!(items[1].preview, "Delivery uncertain");
+        assert_eq!(items[2].badge, "Steer");
+        assert_eq!(items[2].preview, "Focus on tests");
+        assert_eq!(items[3].badge, "Steer");
+        assert_eq!(items[3].preview, "Focus on tests");
+
+        let keys: std::collections::HashSet<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(keys.len(), 4, "every queue row must have a unique key");
     }
 }

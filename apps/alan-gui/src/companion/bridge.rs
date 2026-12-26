@@ -47,6 +47,18 @@ pub struct BridgeSelectionPayload {
     pub captured_at: String,
 }
 
+impl BridgeSelectionPayload {
+    pub fn from_selection(sel: super::platform::SelectionPayload, captured_at: String) -> Self {
+        Self {
+            clipboard_text: sel.clipboard_text,
+            active_selection: sel.active_selection,
+            source_app: sel.source_app,
+            source_window_title: sel.source_window_title,
+            captured_at,
+        }
+    }
+}
+
 /// Outbound JSONL command sent from `Alan.app` to `alan remote companion-bridge` or `alan remote proxy`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -355,6 +367,17 @@ impl LocalCompanionBridge {
             deadline.saturating_duration_since(Instant::now()),
         );
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_child(runtime_dir: PathBuf, mut child: Child) -> Self {
+        let stdin = child.stdin.take();
+        Self {
+            runtime_dir,
+            generation: Arc::new(AtomicU64::new(1)),
+            stdin: Arc::new(Mutex::new(stdin)),
+            child,
+        }
+    }
 }
 
 impl Drop for LocalCompanionBridge {
@@ -398,6 +421,7 @@ pub struct CompanionRuntimeHandles {
     pub(super) lock_guard: Option<SystemRevocationGuard>,
     pub(super) inbound_tx: Option<tokio::sync::mpsc::UnboundedSender<CompanionInbound>>,
     pub(super) last_clipboard: Option<String>,
+    pub(super) last_pasteboard_change_count: Option<isize>,
     pub(super) installed: bool,
     #[cfg(test)]
     pub(super) test_sent_commands: Vec<CompanionBridgeCommand>,
@@ -413,5 +437,94 @@ impl CompanionRuntimeHandles {
             }
             None => None,
         }
+    }
+
+    pub(super) fn reset_for_teardown(&mut self, clear_lock_guard: bool) -> Option<ActiveBridge> {
+        self.active_generation = self.active_generation.saturating_add(1);
+        if clear_lock_guard {
+            self.lock_guard = None;
+        }
+        self.pending_transport = None;
+        self.last_clipboard = None;
+        self.last_pasteboard_change_count = None;
+        self.overlay.hide_and_close();
+        self.active_bridge.take()
+    }
+
+    pub(super) fn poll_selection(
+        &mut self,
+        secure_input: bool,
+        reset_change_count: bool,
+    ) -> Option<super::platform::SelectionPayload> {
+        if reset_change_count {
+            self.last_pasteboard_change_count = None;
+        }
+        super::platform::read_selection_snapshot(
+            secure_input,
+            &mut self.last_pasteboard_change_count,
+        )
+    }
+
+    pub(super) fn record_clipboard_if_changed(&mut self, clipboard: &Option<String>) -> bool {
+        if &self.last_clipboard == clipboard {
+            return false;
+        }
+        self.last_clipboard = clipboard.clone();
+        true
+    }
+
+    pub(super) fn is_event_current(&self, generation: u64, event: &CompanionBridgeEvent) -> bool {
+        self.active_generation == generation
+            && event
+                .request_id()
+                .is_none_or(|rid| rid == self.active_generation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Store;
+    use nsh_core::prelude::view;
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_companion_offloads_local_bridge_via_stopping_without_blocking_ui() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _guard = rt.enter();
+        let (mut harness, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+
+        let child = Command::new("/bin/sh")
+            .args(["-c", "cat >/dev/null"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("spawn companion bridge fixture");
+        let bridge = LocalCompanionBridge::from_test_child(PathBuf::from("/tmp/alan-comp"), child);
+
+        harness.with_agent(move |_| {
+            store.companion_runtime.with(|rt| {
+                rt.active_bridge = Some(ActiveBridge::Local(bridge));
+            });
+            store.shutdown_companion();
+            assert_eq!(
+                store.stopping.get_untracked(),
+                1,
+                "shutdown_companion must offload local.shutdown() tracked by self.stopping"
+            );
+            assert!(store.shutdown_pending());
+        });
+
+        for _ in 0..80 {
+            harness.flush_tasks();
+            if harness.with_agent(move |_| store.stopping.get_untracked() == 0) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        harness.with_agent(move |_| {
+            assert_eq!(store.stopping.get_untracked(), 0);
+            assert!(!store.shutdown_pending());
+        });
     }
 }

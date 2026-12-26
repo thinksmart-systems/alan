@@ -2,17 +2,21 @@
 //! one-click `alan-external-control` skill sync + Codex & Antigravity MCP setup.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use nsh_core::prelude::*;
 
 use crate::components::*;
 use crate::integrations::{self, AntigravityMcpStatus, CliLinkStatus, CodexMcpStatus, SkillStatus};
-use crate::state::Store;
+use crate::platform_chrome::PlatformChrome;
+use crate::state::{Store, spawn_detached};
 
 use super::{page_header, page_shell, section_head, setting_row, status_pill};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct IntegrationsSnapshot {
+    loading: bool,
     alan_bin: PathBuf,
     alan_bin_found: bool,
     cli_link_status: Option<CliLinkStatus>,
@@ -23,9 +27,29 @@ struct IntegrationsSnapshot {
     antigravity_status: AntigravityMcpStatus,
 }
 
-fn inspect_default() -> IntegrationsSnapshot {
+impl Default for IntegrationsSnapshot {
+    fn default() -> Self {
+        Self {
+            loading: true,
+            alan_bin: PathBuf::from("alan"),
+            alan_bin_found: false,
+            cli_link_status: None,
+            skill_path: None,
+            skill_status: SkillStatus::NotInstalled,
+            codex_config_path: None,
+            codex_status: CodexMcpStatus::NotConfigured,
+            antigravity_status: AntigravityMcpStatus::NotConfigured { path: None },
+        }
+    }
+}
+
+fn inspect_for_chrome(chrome: PlatformChrome) -> IntegrationsSnapshot {
     let (alan_bin, alan_bin_found) = integrations::resolve_mcp_alan_bin();
-    let cli_link_status = integrations::inspect_cli_link();
+    let cli_link_status = if chrome.supports_app_bundle_relaunch {
+        integrations::inspect_cli_link()
+    } else {
+        None
+    };
     let skill_path = integrations::default_skill_path();
     let skill_status = skill_path
         .as_deref()
@@ -41,6 +65,7 @@ fn inspect_default() -> IntegrationsSnapshot {
         integrations::inspect_antigravity_configs(&antigravity_candidates, &alan_bin);
 
     IntegrationsSnapshot {
+        loading: false,
         alan_bin,
         alan_bin_found,
         cli_link_status,
@@ -52,8 +77,43 @@ fn inspect_default() -> IntegrationsSnapshot {
     }
 }
 
-fn warn_pill(label: impl IntoReactive<SharedString>) -> View {
-    tag_toned(label, ink::wait, ink::warn_wash)
+fn inspect_default() -> IntegrationsSnapshot {
+    inspect_for_chrome(PlatformChrome::current())
+}
+
+fn trigger_relink_action(
+    store: Store,
+    status: &CliLinkStatus,
+    on_run: impl Fn(PathBuf, PathBuf, bool) + Clone + Send + Sync + 'static,
+) {
+    let (link_path, expected_target) = match status {
+        CliLinkStatus::Linked {
+            link_path,
+            target_path,
+        } => (link_path.clone(), target_path.clone()),
+        CliLinkStatus::Drifted {
+            link_path,
+            expected_target,
+            ..
+        }
+        | CliLinkStatus::Missing {
+            link_path,
+            expected_target,
+        } => (link_path.clone(), expected_target.clone()),
+        CliLinkStatus::BundleUnavailable { .. } => return,
+    };
+    if let Some(warning) = status.overwrite_warning() {
+        let lp = link_path.clone();
+        let target = expected_target;
+        store.request_confirm(
+            format!("Replace {}?", link_path.display()),
+            warning,
+            "Replace CLI Link",
+            move || on_run(lp.clone(), target.clone(), true),
+        );
+    } else {
+        on_run(link_path, expected_target, false);
+    }
 }
 
 fn code_block(snippet: impl IntoReactive<SharedString>) -> View {
@@ -90,13 +150,68 @@ fn integration_row(
 }
 
 pub fn render(store: Store) -> View {
-    let state: Signal<IntegrationsSnapshot> = signal(inspect_default());
+    let chrome = PlatformChrome::current();
+    let state: Signal<IntegrationsSnapshot> = signal(IntegrationsSnapshot::default());
+    let inspect_gen = Arc::new(AtomicU64::new(0));
 
+    let refresh_gen = Arc::clone(&inspect_gen);
     let refresh = move || {
-        state.set(inspect_default());
+        let gen_id = refresh_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen_check = Arc::clone(&refresh_gen);
+        spawn_detached(async move {
+            let Ok(snap) = blocking(inspect_default).await else {
+                return;
+            };
+            if gen_check.load(Ordering::SeqCst) != gen_id {
+                return;
+            }
+            let _ = state.try_set(snap);
+        });
     };
+    refresh();
 
-    let cli_link_group = {
+    let cli_link_group = if chrome.supports_app_bundle_relaunch {
+        let relink_gen = Arc::clone(&inspect_gen);
+        let run_relink =
+            move |link_path: PathBuf, expected_target: PathBuf, allow_overwrite: bool| {
+                let gen_id = relink_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                let gen_check = Arc::clone(&relink_gen);
+                spawn_detached(async move {
+                    let lp = link_path.clone();
+                    let res = blocking(move || {
+                        integrations::relink_cli_to_bundle_guarded(
+                            &lp,
+                            &expected_target,
+                            allow_overwrite,
+                        )?;
+                        Ok::<_, anyhow::Error>(inspect_default())
+                    })
+                    .await
+                    .map_err(|err| format!("{err}"))
+                    .and_then(|inner| inner.map_err(|err| format!("{err:#}")));
+                    match res {
+                        Ok(snap) => {
+                            if gen_check.load(Ordering::SeqCst) == gen_id {
+                                let _ = state.try_set(snap);
+                            }
+                            let _ = store.toast.try_set(Some((
+                                format!(
+                                    "Linked {} to {} CLI.",
+                                    link_path.display(),
+                                    chrome.app_label
+                                ),
+                                true,
+                            )));
+                        }
+                        Err(err) => {
+                            let _ = store
+                                .toast
+                                .try_set(Some((format!("CLI relink failed: {err}"), false)));
+                        }
+                    }
+                });
+            };
+
         let status_view = dynamic(move || match state.with(|s| s.cli_link_status.clone()) {
             Some(CliLinkStatus::Linked { .. }) => status_pill("Linked", true),
             Some(CliLinkStatus::Drifted { .. }) => warn_pill("Drifted"),
@@ -108,50 +223,18 @@ pub fn render(store: Store) -> View {
 
         let action_btn = dynamic(move || {
             let status = state.with(|s| s.cli_link_status.clone());
-            let (label, tone, target_pair) = match status {
-                Some(CliLinkStatus::Linked {
-                    link_path,
-                    target_path,
-                }) => ("Relink CLI", Tone::Plain, Some((link_path, target_path))),
-                Some(CliLinkStatus::Drifted {
-                    link_path,
-                    expected_target,
-                    ..
-                }) => (
-                    "Relink CLI",
-                    Tone::Primary,
-                    Some((link_path, expected_target)),
-                ),
-                Some(CliLinkStatus::Missing {
-                    link_path,
-                    expected_target,
-                }) => (
-                    "Link CLI",
-                    Tone::Primary,
-                    Some((link_path, expected_target)),
-                ),
-                Some(CliLinkStatus::BundleUnavailable { .. }) | None => {
-                    return view();
-                }
+            let (label, tone) = match &status {
+                Some(CliLinkStatus::Linked { .. }) => ("Relink CLI", Tone::Plain),
+                Some(CliLinkStatus::Drifted { .. }) => ("Relink CLI", Tone::Primary),
+                Some(CliLinkStatus::Missing { .. }) => ("Link CLI", Tone::Primary),
+                Some(CliLinkStatus::BundleUnavailable { .. }) | None => return view(),
             };
+            let run_relink = run_relink.clone();
             button_sized(label, tone, BtnSize::Sm, move || {
-                let Some((link_path, expected_target)) = target_pair.clone() else {
+                let Some(ref st) = status else {
                     return;
                 };
-                match integrations::relink_cli_to_bundle_at(&link_path, &expected_target) {
-                    Ok(()) => {
-                        state.set(inspect_default());
-                        store.toast.set(Some((
-                            format!("Linked {} to Alan.app CLI.", link_path.display()),
-                            true,
-                        )));
-                    }
-                    Err(err) => {
-                        store
-                            .toast
-                            .set(Some((format!("CLI relink failed: {err:#}"), false)));
-                    }
-                }
+                trigger_relink_action(store, st, run_relink.clone());
             })
         });
 
@@ -170,9 +253,10 @@ pub fn render(store: Store) -> View {
                             expected_target,
                             ..
                         }) => format!(
-                            "Points to {} instead of {}. Relink to keep CLI in sync with Alan.app.",
+                            "Points to {} instead of {}. Relink to keep CLI in sync with {}.",
                             actual.display(),
-                            expected_target.display()
+                            expected_target.display(),
+                            chrome.app_label
                         ),
                         Some(CliLinkStatus::Drifted {
                             actual_target: None,
@@ -190,14 +274,18 @@ pub fn render(store: Store) -> View {
                             "Bundled CLI not found at {}.",
                             expected_target.display()
                         ),
+                        None if s.loading => "Checking ~/.local/bin/alan…".to_string(),
                         None => "HOME is not set; cannot inspect ~/.local/bin/alan.".to_string(),
                     })
                 },
                 row().gap(px(8.0)).child(status_view).child(action_btn),
             ))
+    } else {
+        view()
     };
 
     let skill_group = {
+        let skill_gen = Arc::clone(&inspect_gen);
         let status_view = dynamic(move || match state.with(|s| s.skill_status) {
             SkillStatus::Installed => status_pill("Installed", true),
             SkillStatus::Outdated => warn_pill("Outdated"),
@@ -211,6 +299,7 @@ pub fn render(store: Store) -> View {
                 SkillStatus::Outdated => ("Update Skill", Tone::Primary),
                 SkillStatus::NotInstalled => ("Install Skill", Tone::Primary),
             };
+            let gen_ref = Arc::clone(&skill_gen);
             button_sized(label, tone, BtnSize::Sm, move || {
                 let Some(target) = state.with_untracked(|s| s.skill_path.clone()) else {
                     store.toast.set(Some((
@@ -219,24 +308,38 @@ pub fn render(store: Store) -> View {
                     )));
                     return;
                 };
-                match integrations::install_skill(&target) {
-                    Ok(()) => {
-                        state.set(inspect_default());
-                        let verb = if status == SkillStatus::NotInstalled {
-                            "Installed"
-                        } else {
-                            "Updated"
-                        };
-                        store
-                            .toast
-                            .set(Some((format!("{verb} alan-external-control skill."), true)));
+                let gen_id = gen_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                let gen_check = Arc::clone(&gen_ref);
+                spawn_detached(async move {
+                    let res = blocking(move || {
+                        integrations::install_skill(&target)?;
+                        Ok::<_, anyhow::Error>(inspect_default())
+                    })
+                    .await
+                    .map_err(|err| format!("{err}"))
+                    .and_then(|inner| inner.map_err(|err| format!("{err:#}")));
+                    match res {
+                        Ok(snap) => {
+                            if gen_check.load(Ordering::SeqCst) == gen_id {
+                                let _ = state.try_set(snap);
+                            }
+                            let verb = if status == SkillStatus::NotInstalled {
+                                "Installed"
+                            } else {
+                                "Updated"
+                            };
+                            let _ = store.toast.try_set(Some((
+                                format!("{verb} alan-external-control skill."),
+                                true,
+                            )));
+                        }
+                        Err(err) => {
+                            let _ = store
+                                .toast
+                                .try_set(Some((format!("Skill install failed: {err}"), false)));
+                        }
                     }
-                    Err(err) => {
-                        store
-                            .toast
-                            .set(Some((format!("Skill install failed: {err:#}"), false)));
-                    }
-                }
+                });
             })
         });
 
@@ -269,6 +372,7 @@ pub fn render(store: Store) -> View {
     };
 
     let codex_group = {
+        let codex_gen = Arc::clone(&inspect_gen);
         let status_view = dynamic(move || match state.with(|s| s.codex_status.clone()) {
             CodexMcpStatus::Configured => status_pill("Configured", true),
             CodexMcpStatus::Outdated { .. } => warn_pill("Outdated"),
@@ -282,6 +386,7 @@ pub fn render(store: Store) -> View {
                 CodexMcpStatus::Outdated { .. } => ("Update Codex MCP", Tone::Primary),
                 CodexMcpStatus::NotConfigured => ("Configure Codex MCP", Tone::Primary),
             };
+            let gen_ref = Arc::clone(&codex_gen);
             button_sized(label, tone, BtnSize::Sm, move || {
                 let (path_opt, alan_bin) =
                     state.with_untracked(|s| (s.codex_config_path.clone(), s.alan_bin.clone()));
@@ -292,20 +397,33 @@ pub fn render(store: Store) -> View {
                     )));
                     return;
                 };
-                match integrations::configure_codex_mcp(&path, &alan_bin) {
-                    Ok(()) => {
-                        state.set(inspect_default());
-                        store.toast.set(Some((
-                            "Updated [mcp_servers.alan] in ~/.codex/config.toml.".into(),
-                            true,
-                        )));
+                let gen_id = gen_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                let gen_check = Arc::clone(&gen_ref);
+                spawn_detached(async move {
+                    let res = blocking(move || {
+                        integrations::configure_codex_mcp(&path, &alan_bin)?;
+                        Ok::<_, anyhow::Error>(inspect_default())
+                    })
+                    .await
+                    .map_err(|err| format!("{err}"))
+                    .and_then(|inner| inner.map_err(|err| format!("{err:#}")));
+                    match res {
+                        Ok(snap) => {
+                            if gen_check.load(Ordering::SeqCst) == gen_id {
+                                let _ = state.try_set(snap);
+                            }
+                            let _ = store.toast.try_set(Some((
+                                "Updated [mcp_servers.alan] in ~/.codex/config.toml.".into(),
+                                true,
+                            )));
+                        }
+                        Err(err) => {
+                            let _ = store
+                                .toast
+                                .try_set(Some((format!("Codex MCP setup failed: {err}"), false)));
+                        }
                     }
-                    Err(err) => {
-                        store
-                            .toast
-                            .set(Some((format!("Codex MCP setup failed: {err:#}"), false)));
-                    }
-                }
+                });
             })
         });
 
@@ -448,4 +566,81 @@ pub fn render(store: Store) -> View {
             .child(codex_group)
             .child(antigravity_group),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn relink_triggers_confirm_modal_for_file_and_non_alan_symlink_and_linux_skips_bundle() {
+        let linux_snap = inspect_for_chrome(PlatformChrome::linux());
+        assert!(
+            linux_snap.cli_link_status.is_none(),
+            "Linux must not inspect or expose .app bundle relink UI"
+        );
+
+        let (mut harness, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        harness.with_agent(move |_| {
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_cb = Arc::clone(&ran);
+            let regular_file = CliLinkStatus::Drifted {
+                link_path: PathBuf::from("/tmp/.local/bin/alan"),
+                actual_target: None,
+                expected_target: PathBuf::from(
+                    "/Applications/Alan.app/Contents/Resources/bin/alan",
+                ),
+            };
+            trigger_relink_action(store, &regular_file, move |_, _, allow_overwrite| {
+                assert!(allow_overwrite);
+                ran_cb.store(true, Ordering::SeqCst);
+            });
+            assert!(
+                !ran.load(Ordering::SeqCst),
+                "regular file overwrite must wait for explicit confirmation"
+            );
+            assert!(store.confirm_action.with_untracked(|c| c.is_some()));
+            store.accept_confirm();
+            assert!(ran.load(Ordering::SeqCst));
+
+            // Non-Alan symlink must also prompt confirmation.
+            let ran2 = Arc::new(AtomicBool::new(false));
+            let ran2_cb = Arc::clone(&ran2);
+            let non_alan_link = CliLinkStatus::Drifted {
+                link_path: PathBuf::from("/tmp/.local/bin/alan"),
+                actual_target: Some(PathBuf::from("/opt/homebrew/bin/alan")),
+                expected_target: PathBuf::from(
+                    "/Applications/Alan.app/Contents/Resources/bin/alan",
+                ),
+            };
+            trigger_relink_action(store, &non_alan_link, move |_, _, allow_overwrite| {
+                assert!(allow_overwrite);
+                ran2_cb.store(true, Ordering::SeqCst);
+            });
+            assert!(!ran2.load(Ordering::SeqCst));
+            assert!(store.confirm_action.with_untracked(|c| c.is_some()));
+            store.cancel_confirm();
+            assert!(!ran2.load(Ordering::SeqCst));
+
+            // Missing link proceeds directly without confirmation modal.
+            let ran3 = Arc::new(AtomicBool::new(false));
+            let ran3_cb = Arc::clone(&ran3);
+            let missing = CliLinkStatus::Missing {
+                link_path: PathBuf::from("/tmp/.local/bin/alan"),
+                expected_target: PathBuf::from(
+                    "/Applications/Alan.app/Contents/Resources/bin/alan",
+                ),
+            };
+            trigger_relink_action(store, &missing, move |_, _, allow_overwrite| {
+                assert!(!allow_overwrite);
+                ran3_cb.store(true, Ordering::SeqCst);
+            });
+            assert!(ran3.load(Ordering::SeqCst));
+            assert!(store.confirm_action.with_untracked(|c| c.is_none()));
+        });
+    }
 }

@@ -617,7 +617,9 @@ where
             .map(|(_, callable)| &callable.config)
             .unwrap_or(&state.core_config);
         let supported_reasoning_efforts: Option<Vec<alan_agent_protocol::ReasoningEffort>> =
-            if let Some(info) = active_config.effective_model_info() {
+            if effective_provider == "pool" {
+                None
+            } else if let Some(info) = active_config.effective_model_info() {
                 Some(info.supported_reasoning_efforts.clone())
             } else if active_config.llm_provider
                 == crate::config::LlmProvider::GoogleGeminiGenerateContent

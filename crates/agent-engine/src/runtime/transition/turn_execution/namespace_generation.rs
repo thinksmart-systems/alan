@@ -156,14 +156,19 @@ impl NamespaceTurnGeneration {
             if live.text_visible() || !retryable || attempt >= max_retries {
                 return Err(error);
             }
-            last_error = Some(error);
             if reasoning_exhausted {
-                attempt_request.reasoning.effort = step_down_reasoning_effort(
-                    attempt_request.reasoning.effort,
+                let prev_effort = attempt_request.reasoning.effort;
+                let next_effort = step_down_reasoning_effort(
+                    prev_effort,
                     self.supported_reasoning_efforts.as_deref(),
                     self.capabilities.supports_reasoning_effort_control,
                 );
+                if next_effort == prev_effort {
+                    return Err(error);
+                }
+                attempt_request.reasoning.effort = next_effort;
             }
+            last_error = Some(error);
             live.apply(live.plan_retry()).await;
             generation.wait_before_retry(attempt + 1, cancel).await?;
         }
@@ -184,10 +189,17 @@ fn is_reasoning_exhausted(response: &crate::llm::GenerationResponse) -> bool {
     matches!(
         response.finish_reason.as_deref(),
         Some("length" | "LENGTH" | "max_tokens" | "MAX_TOKENS")
-    ) && response
+    ) && (response
         .thinking
         .as_deref()
         .is_some_and(|thinking| !thinking.trim().is_empty())
+        || response
+            .usage
+            .as_ref()
+            .and_then(|u| u.reasoning_tokens)
+            .unwrap_or(0)
+            > 0
+        || !response.redacted_thinking.is_empty())
 }
 
 /// Step reasoning effort down one tier for the next attempt, honoring the model's declared
@@ -368,5 +380,43 @@ mod tests {
             step_down_reasoning_effort(None, Some(&gemini_3_pro), false),
             None
         );
+    }
+
+    #[test]
+    fn is_reasoning_exhausted_detects_thinking_reasoning_tokens_and_redacted_thinking() {
+        let base = crate::llm::GenerationResponse {
+            content: String::new(),
+            thinking: None,
+            thinking_signature: None,
+            redacted_thinking: Vec::new(),
+            tool_calls: Vec::new(),
+            usage: None,
+            finish_reason: Some("length".to_string()),
+            provider_response_id: None,
+            provider_response_status: None,
+            warnings: Vec::new(),
+        };
+        assert!(!is_reasoning_exhausted(&base));
+
+        let mut openai_reasoning = base.clone();
+        openai_reasoning.usage = Some(crate::llm::TokenUsage {
+            prompt_tokens: 100,
+            cached_prompt_tokens: None,
+            cache_creation_tokens: None,
+            completion_tokens: 4096,
+            total_tokens: 4196,
+            reasoning_tokens: Some(4096),
+            cost_usd: None,
+        });
+        assert!(is_reasoning_exhausted(&openai_reasoning));
+
+        let mut anthropic_redacted = base;
+        anthropic_redacted.finish_reason = Some("max_tokens".to_string());
+        anthropic_redacted.redacted_thinking = vec!["encrypted-blob".to_string()];
+        assert!(is_reasoning_exhausted(&anthropic_redacted));
+
+        let mut normal_stop = openai_reasoning;
+        normal_stop.finish_reason = Some("stop".to_string());
+        assert!(!is_reasoning_exhausted(&normal_stop));
     }
 }

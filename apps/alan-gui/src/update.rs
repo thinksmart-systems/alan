@@ -87,6 +87,19 @@ impl UpdatePolicy {
     }
 }
 
+/// Unified presentation phase for the top-right Update popover heading and actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdatePopoverPhase {
+    Applying,
+    Checking,
+    DeferredRestart,
+    ReadyToRestart,
+    Failed,
+    DeferredUpdate,
+    Available,
+    UpToDate,
+}
+
 /// Next step produced by evaluating the idle-safe auto-update state machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IdleUpdateAction {
@@ -535,6 +548,31 @@ impl UpdateState {
             || self.last_error.is_some()
     }
 
+    /// Unified popover phase (checks `last_error` before `notice` so failed installs show Failed).
+    pub fn popover_phase(&self) -> UpdatePopoverPhase {
+        if self.applying {
+            UpdatePopoverPhase::Applying
+        } else if self.checking {
+            UpdatePopoverPhase::Checking
+        } else if self.applied_version.is_some() {
+            if self.pending_auto_restart {
+                UpdatePopoverPhase::DeferredRestart
+            } else {
+                UpdatePopoverPhase::ReadyToRestart
+            }
+        } else if self.last_error.is_some() {
+            UpdatePopoverPhase::Failed
+        } else if self.notice.is_some() {
+            if self.is_deferred_update() {
+                UpdatePopoverPhase::DeferredUpdate
+            } else {
+                UpdatePopoverPhase::Available
+            }
+        } else {
+            UpdatePopoverPhase::UpToDate
+        }
+    }
+
     /// Concise single-line status for `Settings -> General -> Current version`.
     pub fn compact_version_status(&self) -> String {
         if let Some(ver) = &self.applied_version {
@@ -547,13 +585,17 @@ impl UpdateState {
             }
         } else if self.checking {
             format!("v{} · Checking…", self.current_version)
+        } else if self.last_error.is_some() {
+            if self.notice.is_some() {
+                format!("v{} · Update failed", self.current_version)
+            } else {
+                format!("v{} · Check failed", self.current_version)
+            }
         } else if let Some(n) = &self.notice {
             format!(
                 "v{} · v{} available",
                 self.current_version, n.latest_version
             )
-        } else if self.last_error.is_some() {
-            format!("v{} · Check failed", self.current_version)
         } else {
             format!("v{} · Up to date", self.current_version)
         }
@@ -573,6 +615,12 @@ impl UpdateState {
             )
         } else if self.checking {
             format!("Checking {} channel for updates…", self.channel.as_str())
+        } else if let Some(err) = &self.last_error {
+            if self.notice.is_some() {
+                format!("v{} · update failed: {err}", self.current_version)
+            } else {
+                format!("v{} · last check failed: {err}", self.current_version)
+            }
         } else if let Some(n) = &self.notice {
             if self.is_deferred_update() {
                 format!(
@@ -589,8 +637,6 @@ impl UpdateState {
                     n.channel.as_str()
                 )
             }
-        } else if let Some(err) = &self.last_error {
-            format!("v{} · last check failed: {err}", self.current_version)
         } else {
             format!(
                 "v{} · {} channel",

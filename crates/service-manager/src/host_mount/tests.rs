@@ -807,3 +807,67 @@ fn history_follows_the_active_projection_instead_of_grant_order_or_label() {
     );
     assert_ne!(service.history_projection(8, path).unwrap().0, initial);
 }
+
+#[test]
+fn reserved_mount_namespace_roots_contract_blocks_all_system_roots_on_enqueue() {
+    let expected = [
+        "catalog",
+        "connections",
+        "desktop",
+        "host-mount",
+        "llm",
+        "mem",
+        "metrics",
+        "package",
+        "route",
+        "service-manager",
+        "term",
+        "work",
+    ];
+    assert_eq!(RESERVED_MOUNT_NAMESPACE_ROOTS, expected);
+    let service = service();
+    register(&service, 7);
+    for root in expected {
+        for candidate in [format!("/mnt/{root}"), format!("/mnt/{root}/nested")] {
+            let err = service
+                .enqueue(HostMountRequest {
+                    id: format!("req-{root}"),
+                    label: "Reserved".into(),
+                    namespace_path: candidate.clone(),
+                    access: HostMountAccess::ReadOnly,
+                    reason: "contract test".into(),
+                    requesting_pid: 7,
+                })
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("reserved mount root"),
+                "enqueue must reject {candidate}, got: {err}"
+            );
+        }
+    }
+    // Isolated child delegation permits exact `/mnt/work` (Arena contender) while rejecting subpaths & other reserved roots.
+    assert!(
+        validate_child_mount_requests(&[selection(
+            "grant",
+            "/mnt/work",
+            SpawnMountAccess::ReadWrite
+        )])
+        .is_ok()
+    );
+    assert!(
+        validate_child_mount_requests(&[selection(
+            "grant",
+            "/mnt/work/catalog",
+            SpawnMountAccess::ReadOnly
+        )])
+        .is_err()
+    );
+    assert!(
+        validate_child_mount_requests(&[selection(
+            "grant",
+            "/mnt/desktop",
+            SpawnMountAccess::ReadOnly
+        )])
+        .is_err()
+    );
+}

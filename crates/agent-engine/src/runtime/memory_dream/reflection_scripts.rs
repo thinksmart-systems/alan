@@ -10,8 +10,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::reflection::{
-    DreamAnalyzedReflection, DreamReflectionProposal, ReflectionTargetKind,
-    record_reflection_pre_image, write_atomic_synced,
+    DreamAnalyzedReflection, ReflectionTargetKind, record_reflection_pre_image, write_atomic_synced,
 };
 use crate::evidence::redact_secret_tokens;
 use crate::rollout::RolloutItem;
@@ -738,55 +737,7 @@ pub(super) fn sanitize_bounded_text(raw: &str, max_chars: usize) -> String {
     }
 }
 
-pub(super) fn render_applied_content(
-    prior: Option<&str>,
-    proposal: &DreamReflectionProposal,
-) -> String {
-    let addition = extract_diff_addition(proposal);
-    let mut base = prior.unwrap_or_default().to_string();
-    if !base.is_empty() && !base.ends_with('\n') {
-        base.push('\n');
-    }
-    if base.is_empty() {
-        if matches!(
-            proposal.target_kind,
-            ReflectionTargetKind::SkillPatch | ReflectionTargetKind::SkillDraft
-        ) && addition.trim_start().starts_with("---")
-        {
-            return format!("{addition}\n");
-        }
-        let heading = match proposal.target_kind {
-            ReflectionTargetKind::UserPreference => "# User Preferences\n\n".to_string(),
-            ReflectionTargetKind::SkillPatch | ReflectionTargetKind::SkillDraft => {
-                format!("# {}\n\n", proposal.pattern_key)
-            }
-            ReflectionTargetKind::SystemDiagnostic => String::new(),
-        };
-        format!("{heading}{addition}\n")
-    } else {
-        format!("{base}\n{addition}\n")
-    }
-}
-
-fn extract_diff_addition(proposal: &DreamReflectionProposal) -> String {
-    if let Some(diff) = proposal.unified_diff.as_deref() {
-        let added: Vec<&str> = diff
-            .lines()
-            .filter_map(|l| {
-                (!l.starts_with("+++ ") && !l.starts_with("--- ") && !l.starts_with("@@ "))
-                    .then(|| l.strip_prefix('+'))
-                    .flatten()
-            })
-            .collect();
-        if !added.is_empty() {
-            return added.join("\n").trim().to_string();
-        }
-        if !diff.trim().is_empty() {
-            return diff.trim().to_string();
-        }
-    }
-    format!("- {}", proposal.summary.trim())
-}
+pub(super) use super::unified_diff::render_applied_content;
 
 pub(super) fn validate_reflection_target_path(
     kind: ReflectionTargetKind,

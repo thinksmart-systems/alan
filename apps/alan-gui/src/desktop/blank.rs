@@ -294,21 +294,30 @@ impl Store {
     ) -> Option<(String, bool)> {
         let d = self.desktop;
         let mut active = false;
-        let mut bound = false;
+        let mut bound_target = None;
         d.board.update(|b| {
             if let Some(t) = b.tiles.iter_mut().find(|t| t.id == id && t.starting) {
                 t.starting = false;
                 if let Some(k) = boot {
                     let path = agent_path.unwrap_or("/agent/root");
-                    t.target = Target::Agent(k.into(), path.into());
+                    let target = Target::Agent(k.into(), path.into());
+                    t.target = target.clone();
                     active = b.active == Some(id) && !b.overview;
-                    bound = true;
+                    bound_target = Some(target);
                 }
             }
         });
-        if !bound {
-            return None;
+        let bound_target = bound_target?;
+        let draft_scope = crate::canvas::draft_scope_key(id);
+        let agent_scope = crate::canvas::target_scope_key(&bound_target);
+        if self
+            .composer_chips
+            .with_untracked(|c| c.has_scope(&draft_scope))
+        {
+            self.composer_chips.update(|c| c.remove_scope(&draft_scope));
         }
+        self.prompt_history
+            .with(|h| h.migrate_scope(&draft_scope, &agent_scope));
         let mut body = None;
         d.blank_text.update(|m| body = m.remove(&id));
         body.map(|text| (text, active))
@@ -488,6 +497,37 @@ fn draft_project_selector(
                 .child(menu)
         },
     ))
+}
+
+fn handle_draft_editor_shortcut(store: Store, id: Id, editing: bool, key: &str) -> bool {
+    let d = store.desktop;
+    if !editing || store.desktop_shortcuts_blocked() || d.menu.get_untracked().is_some() {
+        return false;
+    }
+    if key == "shift+tab" {
+        let _ = crate::canvas::cycle_default_posture(store);
+        return true;
+    }
+    let scope = crate::canvas::draft_scope_key(id);
+    let cur = d
+        .blank_text
+        .with_untracked(|m| m.get(&id).cloned())
+        .unwrap_or_default();
+    let next = if key == "ArrowUp" {
+        store.prompt_history.with(|h| h.step_up(&scope, &cur))
+    } else if key == "ArrowDown" && store.prompt_history.with(|h| h.is_browsing(&scope)) {
+        store.prompt_history.with(|h| h.step_down(&scope))
+    } else {
+        None
+    };
+    if let Some(val) = next {
+        d.blank_text.update(|m| {
+            m.insert(id, val);
+        });
+        true
+    } else {
+        false
+    }
 }
 
 pub(super) fn render(store: Store, id: Id) -> View {
@@ -748,6 +788,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                         ))
                         .child(
                             when(active, move || {
+                                let editing = signal(false);
                                 on_key_with(
                                     "mod+enter",
                                     KeyOptions {
@@ -757,60 +798,29 @@ pub(super) fn render(store: Store, id: Id) -> View {
                                     },
                                     move |_| submit(),
                                 );
-                                on_key_with(
-                                    "shift+tab",
-                                    KeyOptions {
-                                        when: When::Always,
-                                        over_focused: OverFocused::Always,
-                                        ..Default::default()
-                                    },
-                                    move |_| {
-                                        if !store.desktop_shortcuts_blocked()
-                                            && d.menu.get_untracked().is_none()
-                                        {
-                                            let _ = crate::canvas::cycle_default_posture(store);
-                                        }
-                                    },
-                                );
-                                for key in ["ArrowUp", "ArrowDown"] {
-                                    on_key_with(
-                                        key,
-                                        KeyOptions {
-                                            when: When::Always,
-                                            over_focused: OverFocused::Always,
-                                            ..Default::default()
-                                        },
-                                        move |_| {
-                                            if store.desktop_shortcuts_blocked()
-                                                || d.menu.get_untracked().is_some()
-                                            {
-                                                return;
-                                            }
-                                            let scope = crate::canvas::draft_scope_key(id);
-                                            let cur = d
-                                                .blank_text
-                                                .with_untracked(|m| m.get(&id).cloned())
-                                                .unwrap_or_default();
-                                            let next = if key == "ArrowUp" {
-                                                store
-                                                    .prompt_history
-                                                    .with(|h| h.step_up(&scope, &cur))
-                                            } else if store
-                                                .prompt_history
-                                                .with(|h| h.is_browsing(&scope))
-                                            {
-                                                store.prompt_history.with(|h| h.step_down(&scope))
-                                            } else {
-                                                None
-                                            };
-                                            if let Some(val) = next {
-                                                d.blank_text.update(|m| {
-                                                    m.insert(id, val);
-                                                });
-                                            }
-                                        },
-                                    );
-                                }
+                                effect(move || {
+                                    if !editing.get() {
+                                        return;
+                                    }
+                                    for key in ["shift+tab", "ArrowUp", "ArrowDown"] {
+                                        on_key_with(
+                                            key,
+                                            KeyOptions {
+                                                when: When::Always,
+                                                over_focused: OverFocused::Always,
+                                                ..Default::default()
+                                            },
+                                            move |_| {
+                                                handle_draft_editor_shortcut(
+                                                    store,
+                                                    id,
+                                                    editing.get_untracked(),
+                                                    key,
+                                                );
+                                            },
+                                        );
+                                    }
+                                });
                                 composer_text().child(
                                     row()
                                         .items_start()
@@ -819,6 +829,8 @@ pub(super) fn render(store: Store, id: Id) -> View {
                                         .child(
                                             view().flex_1().min_w(px(0.)).child(
                                                 input()
+                                                    .on_focus(move || editing.set(true))
+                                                    .on_blur(move || editing.set(false))
                                                     .multiline(true)
                                                     .placeholder(PROMPT)
                                                     .h(move || d.composer_height(&draft()))

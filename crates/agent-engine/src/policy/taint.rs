@@ -18,6 +18,11 @@ use super::{
     NormalizedPathMatchValue, collect_path_candidates_for_keys, normalize_path_match_value,
 };
 
+#[path = "taint_shell.rs"]
+mod shell;
+
+use shell::{command_basename, effective_tokens, split_command_fragments};
+
 /// Always-human policy rule ID for taint-gated external egress.
 pub const TAINT_EXTERNAL_EGRESS_RULE_ID: &str = "human-taint-external-egress";
 
@@ -38,6 +43,7 @@ const TAINT_PATH_KEYS: &[&str] = &[
 
 const UNTRUSTED_MOUNT_PREFIXES: &[(&str, TaintSourceKind)] = &[
     ("/mnt/browser/", TaintSourceKind::BrowserMount),
+    ("/mnt/desktop/", TaintSourceKind::BrowserMount),
     ("/mnt/github/", TaintSourceKind::GithubMount),
     ("/mnt/gdrive/", TaintSourceKind::GdriveMount),
     ("/mnt/mcp/", TaintSourceKind::ThirdPartyMcp),
@@ -47,6 +53,7 @@ const EXTERNAL_EGRESS_MOUNT_PREFIXES: &[&str] = &[
     "/mnt/github/",
     "/mnt/gdrive/",
     "/mnt/browser/",
+    "/mnt/desktop/",
     "/mnt/mcp/",
     "/mnt/peer/",
 ];
@@ -274,7 +281,7 @@ pub fn classify_taint_ingestion(
 }
 
 /// Classify whether a proposed tool call must pause behind explicit single-action human Yield
-/// while `context_tainted == true`.
+/// while `context_tainted == true`, assuming OS-level network confinement is active.
 ///
 /// Internal workstation work (reading `/mnt/workstation`, writing Personal notes/scratch or
 /// local workspace files, running local offline checks) returns `None`.
@@ -283,6 +290,29 @@ pub fn classify_taint_gated_action(
     arguments: &Value,
     capability: ToolCapability,
     current_cwd: Option<&Path>,
+) -> Option<TaintGatedAction> {
+    classify_taint_gated_action_with_confinement(
+        tool_name,
+        arguments,
+        capability,
+        current_cwd,
+        true,
+    )
+}
+
+/// Classify whether a proposed tool call must pause behind explicit single-action human Yield
+/// while `context_tainted == true`, accounting for whether OS-level network confinement is
+/// currently enforced on shell commands.
+///
+/// When OS network confinement is inactive (for example under `HostAccountTrusted`, an unconfined
+/// fallback backend, or an open network posture), any non-`ToolCapability::Read` `bash` call can
+/// perform arbitrary outbound network egress and therefore requires single-action human approval.
+pub fn classify_taint_gated_action_with_confinement(
+    tool_name: &str,
+    arguments: &Value,
+    capability: ToolCapability,
+    current_cwd: Option<&Path>,
+    os_network_confined: bool,
 ) -> Option<TaintGatedAction> {
     let lower_tool = tool_name.trim().to_ascii_lowercase();
     let mutating = matches!(lower_tool.as_str(), "write_file" | "edit_file")
@@ -363,6 +393,16 @@ pub fn classify_taint_gated_action(
         });
     }
 
+    // 6. Without OS network confinement, any non-read `bash` call can invoke arbitrary
+    //    interpreters or binaries with unrestricted outbound network access.
+    if !os_network_confined && lower_tool == "bash" && capability != ToolCapability::Read {
+        return Some(TaintGatedAction {
+            category: TaintEgressCategory::ExternalEgress,
+            rule_id: TAINT_EXTERNAL_EGRESS_RULE_ID,
+            reason: "non-read `bash` execution without OS network confinement while context is tainted requires single-action human confirmation".to_string(),
+        });
+    }
+
     None
 }
 
@@ -430,7 +470,27 @@ fn collect_all_call_paths(
         paths.push(normalize_path_match_value(&cwd.to_string_lossy()));
     }
     if lower_tool == "bash" {
-        let base_cwd = current_cwd.map(|cwd| normalize_path_match_value(&cwd.to_string_lossy()));
+        let current_base =
+            current_cwd.map(|cwd| normalize_path_match_value(&cwd.to_string_lossy()));
+        let base_cwd = match arguments
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(explicit_cwd) => {
+                let normalized = normalize_path_match_value(explicit_cwd);
+                if normalized.is_absolute {
+                    Some(normalized)
+                } else {
+                    current_base
+                        .as_ref()
+                        .map(|base| normalized.resolved_against(base))
+                        .or(Some(normalized))
+                }
+            }
+            None => current_base,
+        };
         if let Some(cwd) = base_cwd.as_ref() {
             paths.push(cwd.clone());
         }
@@ -627,74 +687,6 @@ fn classify_bash_external_egress(arguments: &Value) -> Option<String> {
     None
 }
 
-fn split_command_fragments(command: &str) -> Vec<String> {
-    let mut fragments = Vec::new();
-    let mut current = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let chars: Vec<char> = command.chars().collect();
-    let mut idx = 0;
-
-    while idx < chars.len() {
-        let ch = chars[idx];
-        if escaped {
-            current.push(ch);
-            escaped = false;
-            idx += 1;
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            current.push(ch);
-            idx += 1;
-            continue;
-        }
-        if in_double {
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-            current.push(ch);
-            idx += 1;
-            continue;
-        }
-        match ch {
-            '\\' => {
-                escaped = true;
-                current.push(ch);
-            }
-            '\'' => {
-                in_single = true;
-                current.push(ch);
-            }
-            '"' => {
-                in_double = true;
-                current.push(ch);
-            }
-            ';' | '|' | '&' | '\n' => {
-                if matches!(ch, '|' | '&') && chars.get(idx + 1).copied() == Some(ch) {
-                    idx += 1;
-                }
-                if !current.trim().is_empty() {
-                    fragments.push(std::mem::take(&mut current));
-                } else {
-                    current.clear();
-                }
-            }
-            _ => current.push(ch),
-        }
-        idx += 1;
-    }
-    if !current.trim().is_empty() {
-        fragments.push(current);
-    }
-    fragments
-}
-
 fn bash_network_source(arguments: &Value) -> String {
     if let Some(raw) = arguments.get("command").and_then(Value::as_str) {
         let reviewed = crate::tools::review_command(raw);
@@ -709,79 +701,6 @@ fn bash_network_source(arguments: &Value) -> String {
         }
     }
     "bash:network".to_string()
-}
-
-fn effective_tokens(fragment: &str) -> Vec<String> {
-    let tokens: Vec<String> = fragment
-        .split_whitespace()
-        .map(|tok| tok.trim_matches(['\'', '"']).to_string())
-        .filter(|tok| !tok.is_empty())
-        .collect();
-    let mut idx = 0;
-    while let Some(tok) = tokens.get(idx) {
-        if is_env_assignment(tok) {
-            idx += 1;
-            continue;
-        }
-        match command_basename(tok) {
-            "env" => {
-                idx += 1;
-                while let Some(arg) = tokens.get(idx) {
-                    if is_env_assignment(arg) {
-                        idx += 1;
-                    } else if arg == "--" {
-                        idx += 1;
-                        break;
-                    } else if matches!(
-                        arg.as_str(),
-                        "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string"
-                    ) {
-                        idx += 2;
-                    } else if arg == "-" || arg.starts_with('-') {
-                        idx += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            "command" => {
-                idx += 1;
-                while let Some(arg) = tokens.get(idx) {
-                    if arg == "--" {
-                        idx += 1;
-                        break;
-                    } else if matches!(arg.as_str(), "-p" | "-v" | "-V") {
-                        idx += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            "builtin" | "nohup" => {
-                idx += 1;
-            }
-            _ => break,
-        }
-    }
-    if idx >= tokens.len() {
-        Vec::new()
-    } else {
-        tokens[idx..].to_vec()
-    }
-}
-
-fn is_env_assignment(token: &str) -> bool {
-    let Some((name, _)) = token.split_once('=') else {
-        return false;
-    };
-    !name.is_empty()
-        && name
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-}
-
-fn command_basename(token: &str) -> &str {
-    token.rsplit('/').next().unwrap_or(token)
 }
 
 fn first_non_flag_token(tokens: &[String]) -> Option<String> {

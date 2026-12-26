@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use alan_ap::ErrorCode;
 use sha2::{Digest, Sha256};
 
-use super::types::DesktopActionRequest;
+use super::types::{DesktopActionRequest, DesktopAppRecord, DesktopWindowInfo};
 
 /// Validate an application identifier segment under `apps/<id>`.
 pub fn valid_app_id(id: &str) -> bool {
@@ -305,27 +305,9 @@ pub fn snapshot_fingerprint(app_id: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Deterministic SHA-256 fingerprint for a per-app `ctl` verb Yield request.
-pub fn app_ctl_fingerprint(app_id: &str, verb: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"app-ctl\0");
-    hasher.update(normalize_app_key(app_id).as_bytes());
-    hasher.update(b"\0");
-    hasher.update(verb.trim().as_bytes());
-    hex::encode(hasher.finalize())
-}
-
 /// Parse a single-line UTF-8 control command written to `ctl`.
 pub fn parse_single_line_ctl(bytes: &[u8]) -> Result<String, ErrorCode> {
-    let text = std::str::from_utf8(bytes).map_err(|_| ErrorCode::BadRequest)?;
-    if text.contains('\0') {
-        return Err(ErrorCode::BadRequest);
-    }
-    let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
-        return Err(ErrorCode::BadRequest);
-    }
-    Ok(trimmed.to_string())
+    crate::fileserver_util::parse_single_line_ctl(bytes)
 }
 
 /// Narrowing-only top-level `/mnt/desktop/ctl` commands accepted over `aP`.
@@ -410,4 +392,98 @@ pub fn parse_app_ctl(bytes: &[u8]) -> Result<AppCtlCommand, ErrorCode> {
         (Some("cancel"), None) => Ok(AppCtlCommand::Cancel),
         _ => Err(ErrorCode::BadRequest),
     }
+}
+
+pub(super) fn window_belongs_to_app(win: &DesktopWindowInfo, app: &DesktopAppRecord) -> bool {
+    let app_key = normalize_app_key(&app.id);
+    normalize_app_key(&win.app_id) == app_key
+        || app
+            .bundle_id
+            .as_deref()
+            .zip(win.bundle_id.as_deref())
+            .is_some_and(|(a, b)| normalize_app_key(a) == normalize_app_key(b))
+}
+
+pub(super) fn is_elevated_system_auth_window(win: &DesktopWindowInfo) -> bool {
+    const AUTH_AGENTS: &[&str] = &[
+        "securityagent",
+        "com.apple.securityagent",
+        "localauthenticationuiagent",
+        "com.apple.localauthenticationuiagent",
+        "coreservicesuiagent",
+        "com.apple.coreservicesuiagent",
+        "coreauthentication",
+        "com.apple.coreauthentication",
+    ];
+    [
+        normalize_app_key(&win.app_id),
+        win.bundle_id
+            .as_deref()
+            .map(normalize_app_key)
+            .unwrap_or_default(),
+        normalize_app_key(&win.app_name),
+    ]
+    .iter()
+    .any(|c| {
+        !c.is_empty()
+            && AUTH_AGENTS
+                .iter()
+                .any(|pat| c == pat || c.starts_with("com.apple.securityagent"))
+    })
+}
+
+pub(super) fn validate_target_window_id(
+    windows: &[DesktopWindowInfo],
+    app: &DesktopAppRecord,
+    wanted_window_id: u64,
+) -> Result<(), (ErrorCode, String)> {
+    let exists = windows.iter().any(|win| {
+        win.visible && win.window_id == wanted_window_id && window_belongs_to_app(win, app)
+    });
+    if !exists {
+        return Err((
+            ErrorCode::NoAccess,
+            format!(
+                "target window_id `{wanted_window_id}` is not a visible window of allowlisted app `{}`",
+                app.id
+            ),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn check_target_window_sensitivity_in(
+    windows: &[DesktopWindowInfo],
+    app: &DesktopAppRecord,
+) -> Option<SensitiveSurfaceMatch> {
+    for win in windows {
+        if !window_belongs_to_app(win, app) || (!win.focused && !win.visible) {
+            continue;
+        }
+        if let Some(matched) = classify_sensitive_window(&win.title) {
+            return Some(matched);
+        }
+    }
+    None
+}
+
+pub(super) fn check_visible_window_sensitivity_in(
+    windows: &[DesktopWindowInfo],
+    app: &DesktopAppRecord,
+) -> Option<SensitiveSurfaceMatch> {
+    if let Some(matched) = check_target_window_sensitivity_in(windows, app) {
+        return Some(matched);
+    }
+    for win in windows.iter().filter(|w| w.visible) {
+        if let Some(sensitive) =
+            classify_sensitive_app(&win.app_id, win.bundle_id.as_deref(), &win.app_name)
+            && sensitive.kind.gates_snapshot()
+        {
+            return Some(sensitive);
+        }
+        if let Some(matched) = classify_sensitive_window(&win.title) {
+            return Some(matched);
+        }
+    }
+    None
 }

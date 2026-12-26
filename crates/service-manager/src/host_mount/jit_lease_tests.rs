@@ -248,3 +248,230 @@ async fn monotonic_origin_narrowing_and_lifecycle_revocation_hold_fail_closed() 
         assert!(snap.grant.is_none());
     }
 }
+
+#[tokio::test]
+async fn workstation_layer1_rejection_emits_reject_secret_guard_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = HostMountService::unavailable();
+    service.register_process(Pid::new(1), LiveNamespace::new(Namespace::new()));
+    let export = Arc::new(TestWorkstationExport::new(dir.path().to_path_buf(), false));
+    service
+        .project_workstation_read_root(Pid::new(1), export)
+        .unwrap();
+
+    assert_eq!(
+        submit_clone_request(&service, 1, "/mnt/workstation/.ssh", "read_only").await,
+        Err(ErrorCode::NoAccess)
+    );
+    let audit = service.state.lock().unwrap().audit.clone();
+    assert!(
+        audit
+            .iter()
+            .any(|entry| entry.action == "reject_secret_guard"
+                && entry.affected_processes == vec![1]),
+        "expected reject_secret_guard audit entry, got: {audit:?}"
+    );
+}
+
+#[tokio::test]
+async fn backing_conflict_rejects_jit_lease_and_approve_export_cleanly() {
+    #[derive(Debug)]
+    struct RejectAdditionalAdapter;
+    impl super::super::HostMountExportAdapter for RejectAdditionalAdapter {
+        fn tool_execution_adapter(
+            &self,
+            _projections: &[super::super::HostMountToolProjection],
+            _requested_namespace_cwd: &std::path::Path,
+        ) -> anyhow::Result<Arc<dyn alan_agent_engine::tools::ToolExecutionAdapter>> {
+            anyhow::bail!("unused in test")
+        }
+        fn validate_additional_projection(
+            &self,
+            existing: &[super::super::HostMountToolProjection],
+            _candidate: &super::super::HostMountToolProjection,
+        ) -> anyhow::Result<()> {
+            if !existing.is_empty() {
+                anyhow::bail!("simulated overlapping native backing conflict");
+            }
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("Developer/alpha")).unwrap();
+    std::fs::create_dir_all(dir.path().join("Developer/beta")).unwrap();
+
+    let service = HostMountService::new(Arc::new(RejectAdditionalAdapter));
+    service.register_process(Pid::new(1), LiveNamespace::new(Namespace::new()));
+    let ws = Arc::new(TestWorkstationExport::new(dir.path().to_path_buf(), false));
+    service
+        .project_workstation_read_root(Pid::new(1), ws)
+        .unwrap();
+
+    let child_ns = LiveNamespace::new(Namespace::new());
+    service
+        .register_child_process_with_origin(
+            Pid::new(1),
+            Pid::new(2),
+            child_ns,
+            &[],
+            ProcessLaunchOrigin::UserInitiated,
+        )
+        .unwrap();
+
+    let first_export = Arc::new(TestWorkstationExport::new(
+        dir.path().join("Developer/alpha"),
+        false,
+    ));
+    service
+        .grant_direct_with_scopes(
+            Pid::new(2),
+            "existing-rw".to_string(),
+            "alpha".to_string(),
+            "/mnt/project".to_string(),
+            HostMountAccess::ReadWrite,
+            first_export,
+            "test",
+            Vec::new(),
+        )
+        .unwrap();
+
+    // 1. JIT RO lease with backing conflict fails cleanly as BadRequest without enqueuing pending Yield.
+    assert_eq!(
+        submit_clone_request(&service, 2, "/mnt/workstation/Developer/alpha", "read_only").await,
+        Err(ErrorCode::BadRequest)
+    );
+    assert!(
+        service
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .values()
+            .all(|entry| entry.status != HostMountStatus::Pending),
+        "backing conflict must not enqueue a dead-end pending human Yield"
+    );
+
+    // 2. Direct `approve_export` with a conflicting additional projection fails in `project` cleanly.
+    let req_id = submit_clone_request(&service, 2, "/mnt/docs", "read_only")
+        .await
+        .unwrap();
+    let conflicting_export = Arc::new(TestWorkstationExport::new(
+        dir.path().join("Developer/beta"),
+        false,
+    ));
+    let err = service
+        .approve_export(&req_id, conflicting_export, "test", "local-user")
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("simulated overlapping native backing conflict"),
+        "{err}"
+    );
+    assert_eq!(
+        service.request_snapshot(&req_id).unwrap().status,
+        HostMountStatus::Failed
+    );
+    assert!(service.grant_record(&req_id).is_none());
+}
+
+#[tokio::test]
+async fn secret_read_override_rollback_revokes_permit_when_grant_deactivates_mid_approval() {
+    struct DeactivatingGrantExport {
+        tree: Arc<HostDirFs>,
+        service: Arc<HostMountService>,
+        grant_id: String,
+        _dir: tempfile::TempDir,
+    }
+    impl std::fmt::Debug for DeactivatingGrantExport {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("DeactivatingGrantExport")
+        }
+    }
+    impl super::super::HostMountExport for DeactivatingGrantExport {
+        fn file_tree(&self) -> InProcessTransport {
+            InProcessTransport::new(self.tree.clone())
+        }
+        fn file_tree_for_process(&self, pid: u64) -> InProcessTransport {
+            InProcessTransport::new(self.tree.scoped_for_caller(pid))
+        }
+        fn revoke(&self) {}
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn is_layer2_redacted(&self, rel: &[String]) -> bool {
+            self.tree.is_layer2_redacted(rel)
+        }
+        fn grant_single_use_secret_read(&self, pid: u64, rel: &[String]) -> Result<(), ErrorCode> {
+            self.tree
+                .grant_single_use_secret_read_for_caller(pid, rel)?;
+            self.service
+                .revoke(&self.grant_id, "concurrent-revoke")
+                .unwrap();
+            Ok(())
+        }
+        fn revoke_single_use_secret_read(&self, pid: u64, rel: &[String]) {
+            self.tree.revoke_single_use_secret_read_for_caller(pid, rel);
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".env"), "ROLLBACK_SECRET=1\n").unwrap();
+    let tree = Arc::new(
+        HostDirFs::new(dir.path(), HostDirAccess::ReadOnly)
+            .unwrap()
+            .with_policy(HostDirPolicy::for_host_mount(
+                dir.path(),
+                &[],
+                &[".git", ".alan", ".agents"],
+            )),
+    );
+    let service = HostMountService::unavailable();
+    service.register_process(Pid::new(9), LiveNamespace::new(Namespace::new()));
+    let export = Arc::new(DeactivatingGrantExport {
+        tree: Arc::clone(&tree),
+        service: Arc::clone(&service),
+        grant_id: "g-race".to_string(),
+        _dir: dir,
+    });
+    service
+        .grant_direct_with_scopes(
+            Pid::new(9),
+            "g-race".to_string(),
+            "Project".to_string(),
+            "/mnt/project".to_string(),
+            HostMountAccess::ReadOnly,
+            export,
+            "test",
+            Vec::new(),
+        )
+        .unwrap();
+    let req_id = submit_clone_request(&service, 9, "/mnt/project/.env", "read_only")
+        .await
+        .unwrap();
+    let err = service
+        .approve_single_use_secret_read(&req_id, "local-user")
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("revoked during secret read approval")
+    );
+    let scoped = InProcessTransport::new(tree.scoped_for_caller(9));
+    scoped
+        .call(Request::Walk {
+            fid: Fid::ROOT,
+            newfid: Fid::new(1),
+            names: vec![".env".into()],
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        scoped
+            .call(Request::Open {
+                fid: Fid::new(1),
+                mode: OpenMode::Read,
+            })
+            .await,
+        Err(ErrorCode::SecretRedacted)
+    );
+}

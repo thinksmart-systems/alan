@@ -348,3 +348,40 @@ async fn partial_telemetry_and_child_visibility_stay_isolated_across_mixed_scope
     assert_eq!(bridged_row["output_tokens"], 12);
     assert_eq!(bridged_row["cost_usd"], 0.25);
 }
+
+#[tokio::test]
+async fn summary_exposes_additive_runtime_health_counters_live() {
+    let hub = Hub::default();
+    let t = hub.client();
+    let _root = hub.start(1, None, None, &empty());
+
+    let before = document(&t, "summary.json").await;
+    let health = &before["runtime_health"];
+    assert!(health["system1_routing_failures_total"].is_u64());
+    assert!(health["sandbox_profile_build_slow_total"].is_u64());
+    assert!(health["sandbox_profile_build_last_ms"].is_u64());
+    let desktop_before = health["desktopfs_platform_calls_total"]
+        .as_u64()
+        .expect("desktopfs_platform_calls_total");
+    assert!(health["remote_open_fids"].is_u64());
+
+    let platform = Arc::new(crate::desktopfs::MemoryDesktopPlatform::new());
+    let bridge = Arc::new(crate::desktopfs::MemoryNshAgentBridge::new());
+    let desktop = crate::desktopfs::DesktopFs::new(
+        platform,
+        bridge,
+        crate::desktopfs::DesktopFsConfig::new(),
+    );
+    let _ = desktop.discovered_apps().await;
+
+    let after = document(&t, "summary.json").await;
+    let desktop_after = after["runtime_health"]["desktopfs_platform_calls_total"]
+        .as_u64()
+        .expect("desktopfs_platform_calls_total after probe");
+    assert!(
+        desktop_after > desktop_before,
+        "expected desktopfs_platform_calls_total to advance after platform probe ({desktop_before} -> {desktop_after})"
+    );
+    assert_eq!(after["version"], 1);
+    assert_eq!(after["idle"], 1);
+}

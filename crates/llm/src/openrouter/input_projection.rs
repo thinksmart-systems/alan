@@ -10,6 +10,7 @@ pub(super) fn is_openrouter_openai_reasoning_model(model: &str) -> bool {
     let Some(slug) = lower.strip_prefix("openai/") else {
         return false;
     };
+    let slug = slug.split(':').next().unwrap_or(slug);
     slug.starts_with("gpt-5")
         || slug == "o1"
         || slug.starts_with("o1-")

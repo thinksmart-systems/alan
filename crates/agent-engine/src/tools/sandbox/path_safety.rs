@@ -8,6 +8,10 @@ pub(crate) fn protected_path_component(path: &Path) -> Option<&'static str> {
     path.components().find_map(protected_component)
 }
 
+pub(crate) fn protected_subpath_matches(protected: &str, candidate: &str) -> bool {
+    super::secret_rules::component_matches(protected, candidate)
+}
+
 fn protected_component(component: Component<'_>) -> Option<&'static str> {
     let Component::Normal(name) = component else {
         return None;
@@ -16,7 +20,7 @@ fn protected_component(component: Component<'_>) -> Option<&'static str> {
     PROTECTED_SUBPATHS
         .iter()
         .copied()
-        .find(|protected| *protected == candidate)
+        .find(|protected| protected_subpath_matches(protected, candidate))
 }
 
 pub(super) fn is_path_guard_reason(reason: &str) -> bool {

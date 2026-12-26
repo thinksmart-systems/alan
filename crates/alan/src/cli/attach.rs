@@ -92,7 +92,7 @@ fn build_reverse_desktop_fs(
     // Reverse-exported CLI desktop mounts stay strictly read-only until an interactive
     // host-side Yield approval UI (Phase C3 `Alan.app`) is attached.
     let discovery_dirs =
-        super::fileserver_desktop::parse_discovery_dirs(explicit_nsh_dirs, env_nsh_dirs);
+        super::fileserver_desktop::resolve_discovery_dirs(explicit_nsh_dirs, env_nsh_dirs);
     let desktop_cfg = DesktopFsConfig::new()
         .with_read_only(true)
         .with_allowlisted_apps(desktop_apps);

@@ -4,6 +4,7 @@
 //! This module implements ADR-0028 D11 and ADR-0072 M2 while keeping
 //! `alan-kernel` and `alan-ap` completely free of `iroh` dependencies.
 
+pub(crate) mod client;
 pub mod companion_term;
 pub(crate) mod dial;
 pub mod pairing;
@@ -120,6 +121,95 @@ pub(super) async fn read_stream_header<R: AsyncBufReadExt + Unpin>(
     ensure!(read > 0, "remote stream closed before header");
     ensure!(line.ends_with('\n'), "stream header exceeded max length");
     Ok(line.trim().to_string())
+}
+
+/// Installed reverse-mount state returned by the `install` step of [`serve_imported_mount`].
+pub(crate) struct InstalledImportedMount<T, F> {
+    pub(crate) ack_bytes: Vec<u8>,
+    pub(crate) teardown_state: T,
+    pub(crate) revoked: F,
+}
+
+/// Stream writer abstraction for [`serve_imported_mount`] so QUIC streams can call
+/// `SendStream::finish()` on install failure while Unix streams simply flush.
+pub(crate) trait ImportedMountWriter:
+    tokio::io::AsyncWrite + Send + Unpin + 'static
+{
+    fn finish_after_error(&mut self) {}
+}
+
+impl ImportedMountWriter for iroh::endpoint::SendStream {
+    fn finish_after_error(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+impl ImportedMountWriter for tokio::net::unix::OwnedWriteHalf {}
+
+/// Serve an imported reverse `aP` mount across its writer-locked installation,
+/// acknowledgement handshake, revocation/disconnect select, and teardown.
+///
+/// Holding [`alan_ap::ImportedFileServer::lock_writer`] across `install` and the
+/// acknowledgement write guarantees no `aP` request frame can race ahead of the
+/// stream acknowledgement header.
+pub(crate) async fn serve_imported_mount<R, W, T, Revoke, InstallFut, RevokeFut, TeardownFut>(
+    reader: R,
+    writer: W,
+    install: impl FnOnce(Arc<dyn alan_ap::FileServer>) -> InstallFut,
+    teardown: impl FnOnce(T, Option<Revoke>) -> TeardownFut,
+) -> Result<()>
+where
+    R: tokio::io::AsyncBufRead + Send + Unpin + 'static,
+    W: ImportedMountWriter,
+    InstallFut: std::future::Future<
+            Output = std::result::Result<InstalledImportedMount<T, RevokeFut>, Vec<u8>>,
+        >,
+    RevokeFut: std::future::Future<Output = Revoke>,
+    TeardownFut: std::future::Future<Output = ()>,
+{
+    use tokio::io::AsyncWriteExt;
+
+    let imported = Arc::new(alan_ap::ImportedFileServer::new(reader, writer));
+    let mut writer_guard = imported.lock_writer().await;
+    let installed = match install(Arc::clone(&imported) as Arc<dyn alan_ap::FileServer>).await {
+        Ok(installed) => installed,
+        Err(err_bytes) => {
+            if let Some(writer) = writer_guard.as_mut() {
+                let _ = writer.write_all(&err_bytes).await;
+                let _ = writer.flush().await;
+                writer.finish_after_error();
+            }
+            drop(writer_guard);
+            imported.close().await;
+            return Ok(());
+        }
+    };
+
+    let ack_result = match writer_guard.as_mut() {
+        Some(writer) => match writer.write_all(&installed.ack_bytes).await {
+            Ok(()) => writer.flush().await.map_err(anyhow::Error::from),
+            Err(error) => Err(error.into()),
+        },
+        None => Err(anyhow::anyhow!(
+            "imported mount writer closed before acknowledgement"
+        )),
+    };
+    drop(writer_guard);
+    if let Err(error) = ack_result {
+        imported.close().await;
+        teardown(installed.teardown_state, None).await;
+        return Err(error);
+    }
+
+    let reason = tokio::select! {
+        biased;
+        reason = installed.revoked => Some(reason),
+        () = imported.closed() => None,
+    };
+
+    imported.close().await;
+    teardown(installed.teardown_state, reason).await;
+    Ok(())
 }
 
 /// ALPN for raw `aP` remote attachment streams over Iroh QUIC.

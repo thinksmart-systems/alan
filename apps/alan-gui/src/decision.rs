@@ -122,7 +122,7 @@ fn child_workstream_name(store: Store, attention: &Attention) -> (bool, Option<S
 pub(crate) fn render_inline(
     store: Store,
     attention: Attention,
-    pager: Option<(usize, usize)>,
+    pager: impl Fn() -> Option<(usize, usize)> + Copy + 'static,
 ) -> View {
     let request = attention.request.clone();
     let (headline, scope, raw_detail) = format_request_copy(&request);
@@ -201,46 +201,55 @@ pub(crate) fn render_inline(
         },
     );
 
-    let mut header_controls = row().gap(px(4.0)).items_center();
-    if let Some((idx, total)) = pager
-        && total > 1
-    {
-        header_controls = header_controls
-            .child(button_sized("‹", Tone::Quiet, BtnSize::Xs, move || {
-                store.step_inline_attention(-1);
-            }))
-            .child(
-                text(format!("{} of {}", idx + 1, total))
-                    .font_family(MONO)
-                    .tabular_nums()
-                    .text_size(px(ts::CAPTION))
-                    .text_color(ink::muted),
-            )
-            .child(button_sized("›", Tone::Quiet, BtnSize::Xs, move || {
-                store.step_inline_attention(1);
-            }));
-    }
-    header_controls = header_controls.child(button_sized(
-        move || {
-            if store.details_open.get().as_deref() == Some(id.as_str()) {
-                "Hide details"
-            } else {
-                "Details"
-            }
-        },
-        Tone::Quiet,
-        BtnSize::Xs,
-        move || {
-            let id = toggle_id.clone();
-            store.details_open.update(|open| {
-                *open = if open.as_deref() == Some(id.as_str()) {
-                    None
+    let header_controls = row()
+        .gap(px(4.0))
+        .items_center()
+        .child(when(
+            move || pager().is_some_and(|(_, total)| total > 1),
+            move || {
+                row()
+                    .gap(px(4.0))
+                    .items_center()
+                    .child(button_sized("‹", Tone::Quiet, BtnSize::Xs, move || {
+                        store.step_inline_attention(-1);
+                    }))
+                    .child(
+                        text(move || {
+                            pager()
+                                .map(|(idx, total)| format!("{} of {}", idx + 1, total))
+                                .unwrap_or_default()
+                        })
+                        .font_family(MONO)
+                        .tabular_nums()
+                        .text_size(px(ts::CAPTION))
+                        .text_color(ink::muted),
+                    )
+                    .child(button_sized("›", Tone::Quiet, BtnSize::Xs, move || {
+                        store.step_inline_attention(1);
+                    }))
+            },
+        ))
+        .child(button_sized(
+            move || {
+                if store.details_open.get().as_deref() == Some(id.as_str()) {
+                    "Hide details"
                 } else {
-                    Some(id)
+                    "Details"
                 }
-            })
-        },
-    ));
+            },
+            Tone::Quiet,
+            BtnSize::Xs,
+            move || {
+                let id = toggle_id.clone();
+                store.details_open.update(|open| {
+                    *open = if open.as_deref() == Some(id.as_str()) {
+                        None
+                    } else {
+                        Some(id)
+                    }
+                })
+            },
+        ));
 
     let section = column()
         .px(px(12.0))
@@ -259,7 +268,8 @@ pub(crate) fn render_inline(
 }
 
 /// Denies a pending confirmation using its exact wire choice and, when a
-/// non-empty steering note is provided, preserves or submits it as follow-up guidance.
+/// non-empty steering note is provided, sends it directly to `(attention.key, attention.agent)`
+/// with empty mounts/chips so unrelated composer drafts and attachments stay untouched.
 pub(crate) fn deny_with_steering(
     store: Store,
     attention: &Attention,
@@ -271,13 +281,45 @@ pub(crate) fn deny_with_steering(
     if trimmed.is_empty() {
         return;
     }
-    store.draft.set(trimmed.to_string());
-    let matches_focused = store
-        .focused()
-        .is_some_and(|i| i.key() == attention.key && i.agent_path() == attention.agent);
-    if matches_focused {
-        store.submit(false);
+    if let Err(msg) = crate::model::parse_submission_intent(trimmed) {
+        store.toast.set(Some((msg.into(), false)));
+        return;
     }
+    let target_live = store.instances.with_untracked(|list| {
+        let Some(inst) = list
+            .iter()
+            .find(|i| i.key() == attention.key && i.link == crate::state::Link::Live)
+        else {
+            return Err("Host is offline; steering note was not sent.");
+        };
+        if inst.snap_current()
+            && inst.agent_path() == attention.agent
+            && inst.snap.child_issue.is_some()
+        {
+            return Err("Target agent unavailable; steering note was not sent.");
+        }
+        if inst
+            .snap
+            .processes
+            .iter()
+            .any(|p| p.agent_path == attention.agent && p.status == "exited")
+        {
+            return Err("Target agent unavailable; steering note was not sent.");
+        }
+        Ok(())
+    });
+    if let Err(msg) = target_live {
+        store.toast.set(Some((msg.into(), false)));
+        return;
+    }
+    store.send(crate::worker::Intent::SubmitScoped {
+        model: store.desktop.chat_model(&attention.key, &attention.agent),
+        key: attention.key.clone(),
+        agent: attention.agent.clone(),
+        body: trimmed.to_string(),
+        steer: false,
+        mounts: Vec::new(),
+    });
 }
 
 pub(crate) fn answers(store: Store, attention: &Attention) -> View {
@@ -548,20 +590,109 @@ mod tests {
     }
 
     #[test]
-    fn deny_with_steering_preserves_guidance_note_in_draft() {
+    fn deny_with_steering_preserves_composer_draft_and_delivers_directly_to_root_and_child() {
+        use crate::model::MountChip;
+        use crate::worker::Intent;
+        use std::path::PathBuf;
+
         let (mut harness, store) =
             nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
-        let req = PendingRequest::from_files("r4", "confirmation", "Run rm -rf", "{}");
-        let att = Attention {
-            key: "boot-1".into(),
-            agent: "/agent/root".into(),
-            instance_label: "alan".into(),
-            source: "/agent/root/yield/r4".into(),
-            request: req,
-        };
         harness.with_agent(move |_| {
-            deny_with_steering(store, &att, "reject", "  Use git clean -n instead  ");
-            assert_eq!(store.draft.get_untracked(), "Use git clean -n instead");
+            let mut rx = store.record_intents();
+            let inst =
+                crate::agent_bridge::tests::mock_live_instance("boot-1", "/agent/8", "/agent/8");
+            store.instances.set(vec![inst]);
+            store.focus.set(Some("boot-1".into()));
+
+            // Unsent composer draft, chips, and mounts MUST remain untouched.
+            store.draft.set("unsent user draft".into());
+            store
+                .mount_chips
+                .set(vec![MountChip::new(PathBuf::from("/tmp/docs"), false)]);
+            store.composer_chips.update(|c| {
+                c.add_reference(
+                    "agent:boot-1:/agent/8",
+                    "@/mnt/work/src/lib.rs".into(),
+                    String::new(),
+                );
+                let _ = c.maybe_extract_paste("agent:boot-1:/agent/8", "", "1\n2\n3\n4");
+            });
+
+            // (a) Root denial + steering note sends Respond + SubmitScoped with empty mounts/chips.
+            let root_att = Attention {
+                key: "boot-1".into(),
+                agent: "/agent/8".into(),
+                instance_label: "alan".into(),
+                source: "/agent/8/requests/r4".into(),
+                request: PendingRequest::from_files("r4", "confirmation", "Run rm -rf", "{}"),
+            };
+            deny_with_steering(store, &root_att, "reject", "  Use git clean -n instead  ");
+
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Intent::Respond { key, agent, request_id, .. })
+                    if key == "boot-1" && agent == "/agent/8" && request_id == "r4"
+            ));
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Intent::SubmitScoped { key, agent, body, steer: false, mounts, .. })
+                    if key == "boot-1"
+                        && agent == "/agent/8"
+                        && body == "Use git clean -n instead"
+                        && mounts.is_empty()
+            ));
+            assert_eq!(store.draft.get_untracked(), "unsent user draft");
+            assert_eq!(store.mount_chips.get_untracked().len(), 1);
+            assert!(
+                store
+                    .composer_chips
+                    .with_untracked(|c| c.has_any("agent:boot-1:/agent/8"))
+            );
+
+            // (b) Child denial + steering note while focused on Root delivers directly to child.
+            let child_att = Attention {
+                key: "boot-1".into(),
+                agent: "/agent/12".into(),
+                instance_label: "alan".into(),
+                source: "/agent/12/requests/r5".into(),
+                request: PendingRequest::from_files("r5", "confirmation", "Edit file", "{}"),
+            };
+            deny_with_steering(store, &child_att, "reject", "Keep the diff smaller");
+
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Intent::Respond { key, agent, request_id, .. })
+                    if key == "boot-1" && agent == "/agent/12" && request_id == "r5"
+            ));
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Intent::SubmitScoped { key, agent, body, steer: false, mounts, .. })
+                    if key == "boot-1"
+                        && agent == "/agent/12"
+                        && body == "Keep the diff smaller"
+                        && mounts.is_empty()
+            ));
+            assert_eq!(store.draft.get_untracked(), "unsent user draft");
+
+            // (c) Offline boot falls back to a toast without touching composer draft or submitting.
+            let offline_att = Attention {
+                key: "boot-offline".into(),
+                agent: "/agent/99".into(),
+                instance_label: "offline".into(),
+                source: "/agent/99/requests/r6".into(),
+                request: PendingRequest::from_files("r6", "confirmation", "Push", "{}"),
+            };
+            deny_with_steering(store, &offline_att, "reject", "Hold off");
+
+            assert!(matches!(rx.try_recv(), Ok(Intent::Respond { .. })));
+            assert!(rx.try_recv().is_err());
+            assert_eq!(store.draft.get_untracked(), "unsent user draft");
+            assert!(
+                store
+                    .toast
+                    .get_untracked()
+                    .is_some_and(|(msg, ok)| !ok && msg.contains("offline"))
+            );
         });
     }
 }

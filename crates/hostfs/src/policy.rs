@@ -13,6 +13,28 @@ use std::path::{Component, Path, PathBuf};
 
 use alan_ap::ErrorCode;
 
+/// Monotonic security classification of a mount-relative path in [`HostDirPolicy`],
+/// ordered from least restrictive to most restrictive.
+///
+/// Encoding access rights in one closed enum makes illegal combinations (such as
+/// a path that is read-denied yet writable) unrepresentable: every policy check
+/// derives exhaustively from [`HostDirPolicy::classify_path`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PathClass {
+    /// Ordinary mount path: readable and writable (subject to mount access mode).
+    Normal,
+    /// Write-protected subpath (e.g. `.git`, `.alan`, `.agents`): readable, write-denied (`NoAccess`).
+    ProtectedSubpath,
+    /// Layer 2 secret filename (e.g. `.env`, `*.pem`, `*.key`, `*.p12`, `*credentials*.json`):
+    /// visible in `readdir`/`stat`, denied on `open`/`read`/`write`/`create`/`remove` with
+    /// `SecretRedacted` unless a single-use human read override is active.
+    Layer2Secret,
+    /// Layer 1 structural exclusion (e.g. `~/Library`, `~/.ssh`, `~/.cargo/credentials*`):
+    /// hidden from `readdir`, denied on `walk`/`open`/`read`/`write`/`create`/`remove` with
+    /// `NoAccess`, and non-escalatable.
+    Layer1Excluded,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ReadDenyRule {
     prefix: Vec<String>,
@@ -110,63 +132,108 @@ impl HostDirPolicy {
         }
     }
 
-    /// Whether `rel` falls under any Layer 1 read-denied subpath.
-    pub(crate) fn is_read_denied(&self, rel: &[String]) -> bool {
-        self.read_denied_subpaths
+    /// Classify a mount-relative path into its single authoritative [`PathClass`].
+    ///
+    /// Precedence runs strictly from most restrictive to least restrictive:
+    /// `Layer1Excluded` > `Layer2Secret` > `ProtectedSubpath` > `Normal`.
+    pub fn classify_path(&self, rel: &[String]) -> PathClass {
+        if self
+            .read_denied_subpaths
             .iter()
             .any(|rule| subpath_matches_rule(rule, rel))
-    }
-
-    /// Whether `[parent_rel..., child_name]` falls under any Layer 1 read-denied subpath.
-    pub(crate) fn is_child_read_denied(&self, parent_rel: &[String], child_name: &str) -> bool {
-        self.read_denied_subpaths
-            .iter()
-            .any(|rule| child_matches_rule(rule, parent_rel, child_name))
-    }
-
-    /// Whether `rel` is subject to Layer 2 filename-pattern redaction (visible in
-    /// `readdir`/`stat`, denied on `open`/`read` with `SecretRedacted` unless a
-    /// single-use override is active).
-    pub(crate) fn is_layer2_redacted(&self, rel: &[String]) -> bool {
-        self.redact_secret_filenames
-            && !self.is_read_denied(rel)
+        {
+            return PathClass::Layer1Excluded;
+        }
+        if self.redact_secret_filenames
             && rel
                 .last()
                 .is_some_and(|name| crate::secret_guard::is_layer2_secret_filename(name))
-    }
-
-    /// Whether writes, creates, or removes at `rel` are blocked by policy.
-    pub(crate) fn is_write_protected(&self, rel: &[String]) -> bool {
-        self.root_write_protected
-            || self.is_read_denied(rel)
+        {
+            return PathClass::Layer2Secret;
+        }
+        if self.root_write_protected
             || rel
                 .iter()
                 .any(|segment| self.is_protected_component(segment))
+        {
+            return PathClass::ProtectedSubpath;
+        }
+        PathClass::Normal
     }
 
-    /// Whether creating `child_name` under `parent_rel` is blocked by policy.
-    pub(crate) fn is_child_write_protected(&self, parent_rel: &[String], child_name: &str) -> bool {
-        self.root_write_protected
-            || self.is_child_read_denied(parent_rel, child_name)
+    /// Classify `[parent_rel..., child_name]` without allocating a temporary `Vec<String>`.
+    pub fn classify_child(&self, parent_rel: &[String], child_name: &str) -> PathClass {
+        if self
+            .read_denied_subpaths
+            .iter()
+            .any(|rule| child_matches_rule(rule, parent_rel, child_name))
+        {
+            return PathClass::Layer1Excluded;
+        }
+        if self.redact_secret_filenames
+            && crate::secret_guard::is_layer2_secret_filename(child_name)
+        {
+            return PathClass::Layer2Secret;
+        }
+        if self.root_write_protected
             || self.is_protected_component(child_name)
             || parent_rel
                 .iter()
                 .any(|segment| self.is_protected_component(segment))
+        {
+            return PathClass::ProtectedSubpath;
+        }
+        PathClass::Normal
+    }
+
+    /// Whether `rel` falls under any Layer 1 read-denied subpath.
+    pub(crate) fn is_read_denied(&self, rel: &[String]) -> bool {
+        match self.classify_path(rel) {
+            PathClass::Layer1Excluded => true,
+            PathClass::Normal | PathClass::ProtectedSubpath | PathClass::Layer2Secret => false,
+        }
+    }
+
+    /// Whether `[parent_rel..., child_name]` falls under any Layer 1 read-denied subpath.
+    pub(crate) fn is_child_read_denied(&self, parent_rel: &[String], child_name: &str) -> bool {
+        match self.classify_child(parent_rel, child_name) {
+            PathClass::Layer1Excluded => true,
+            PathClass::Normal | PathClass::ProtectedSubpath | PathClass::Layer2Secret => false,
+        }
+    }
+
+    /// Whether `rel` is subject to Layer 2 filename-pattern redaction (visible in
+    /// `readdir`/`stat`, denied on `open`/`read`/`write`/`create`/`remove` with
+    /// `SecretRedacted` unless a single-use read override is active).
+    pub(crate) fn is_layer2_redacted(&self, rel: &[String]) -> bool {
+        match self.classify_path(rel) {
+            PathClass::Layer2Secret => true,
+            PathClass::Normal | PathClass::ProtectedSubpath | PathClass::Layer1Excluded => false,
+        }
+    }
+
+    /// Whether writes, creates, or removes at `rel` are blocked by policy.
+    pub(crate) fn is_write_protected(&self, rel: &[String]) -> bool {
+        match self.classify_path(rel) {
+            PathClass::Normal => false,
+            PathClass::ProtectedSubpath | PathClass::Layer2Secret | PathClass::Layer1Excluded => {
+                true
+            }
+        }
     }
 
     pub(crate) fn check_read(&self, rel: &[String]) -> Result<(), ErrorCode> {
-        if self.is_read_denied(rel) {
-            Err(ErrorCode::NoAccess)
-        } else {
-            Ok(())
+        match self.classify_path(rel) {
+            PathClass::Layer1Excluded => Err(ErrorCode::NoAccess),
+            PathClass::Normal | PathClass::ProtectedSubpath | PathClass::Layer2Secret => Ok(()),
         }
     }
 
     pub(crate) fn check_write(&self, rel: &[String]) -> Result<(), ErrorCode> {
-        if self.is_write_protected(rel) {
-            Err(ErrorCode::NoAccess)
-        } else {
-            Ok(())
+        match self.classify_path(rel) {
+            PathClass::Normal => Ok(()),
+            PathClass::ProtectedSubpath | PathClass::Layer1Excluded => Err(ErrorCode::NoAccess),
+            PathClass::Layer2Secret => Err(ErrorCode::SecretRedacted),
         }
     }
 
@@ -175,10 +242,10 @@ impl HostDirPolicy {
         parent_rel: &[String],
         child_name: &str,
     ) -> Result<(), ErrorCode> {
-        if self.is_child_write_protected(parent_rel, child_name) {
-            Err(ErrorCode::NoAccess)
-        } else {
-            Ok(())
+        match self.classify_child(parent_rel, child_name) {
+            PathClass::Normal => Ok(()),
+            PathClass::ProtectedSubpath | PathClass::Layer1Excluded => Err(ErrorCode::NoAccess),
+            PathClass::Layer2Secret => Err(ErrorCode::SecretRedacted),
         }
     }
 
@@ -233,7 +300,9 @@ pub(crate) fn directory_listing(
     Ok(names.join("\n").into_bytes())
 }
 
-pub(crate) fn component_matches(expected: &str, actual: &str) -> bool {
+/// Compare two path components using host filesystem case semantics
+/// (ASCII case-insensitive on macOS APFS/HFS+, exact on other platforms).
+pub fn component_matches(expected: &str, actual: &str) -> bool {
     #[cfg(target_os = "macos")]
     {
         expected.eq_ignore_ascii_case(actual)
@@ -244,12 +313,15 @@ pub(crate) fn component_matches(expected: &str, actual: &str) -> bool {
     }
 }
 
-fn component_starts_with(prefix: &str, actual: &str) -> bool {
+/// Check whether `actual` starts with `prefix` using host filesystem case
+/// semantics (ASCII case-insensitive on macOS, exact on other platforms).
+pub fn component_starts_with(prefix: &str, actual: &str) -> bool {
     #[cfg(target_os = "macos")]
     {
         actual
+            .as_bytes()
             .get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -257,15 +329,63 @@ fn component_starts_with(prefix: &str, actual: &str) -> bool {
     }
 }
 
-/// Recognize an absolute Layer 1 `.cargo/credentials` entry before mount-root
-/// stripping so mounting `~/.cargo` directly preserves `.cargo/credentials*`.
-fn is_cargo_credentials_path(path: &Path) -> bool {
-    let Some(parts) = absolute_normal_components(path) else {
-        return false;
-    };
+fn parts_match_cargo_credentials(parts: &[&str]) -> bool {
     parts.len() >= 2
-        && component_matches(".cargo", &parts[parts.len() - 2])
-        && component_matches("credentials", &parts[parts.len() - 1])
+        && component_matches(".cargo", parts[parts.len() - 2])
+        && component_matches("credentials", parts[parts.len() - 1])
+}
+
+/// Recognize a Layer 1 `.cargo/credentials` denylist entry before mount-root
+/// stripping or symlink resolution so `.cargo/credentials*` wildcard matching
+/// is preserved when mounting `~/.cargo` directly or through symlinks.
+pub fn is_cargo_credentials_path(path: &Path) -> bool {
+    let normalized = lexically_normalize(path);
+    let parts: Vec<&str> = normalized
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => part.to_str(),
+            _ => None,
+        })
+        .collect();
+    parts_match_cargo_credentials(&parts)
+}
+
+/// Return `true` when `path` matches or falls beneath a Layer 1 `deny` entry.
+///
+/// Both paths must share absoluteness (`path.is_absolute() == deny.is_absolute()`).
+/// When `wildcard_tail` is `true` (or `deny` itself names `.cargo/credentials`),
+/// the final component of `deny` matches as a prefix so `.cargo/credentials*`
+/// variants such as `credentials.toml` and `credentials.bak` are covered.
+pub fn path_matches_layer1_deny_entry(path: &Path, deny: &Path, wildcard_tail: bool) -> bool {
+    let path_parts: Vec<&str> = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => part.to_str(),
+            _ => None,
+        })
+        .collect();
+    let deny_parts: Vec<&str> = deny
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => part.to_str(),
+            _ => None,
+        })
+        .collect();
+    if path.is_absolute() != deny.is_absolute()
+        || deny_parts.is_empty()
+        || path_parts.len() < deny_parts.len()
+    {
+        return false;
+    }
+    let cargo_credentials_wildcard = wildcard_tail || parts_match_cargo_credentials(&deny_parts);
+    deny_parts.iter().enumerate().all(|(idx, expected)| {
+        let actual = path_parts[idx];
+        if cargo_credentials_wildcard && idx + 1 == deny_parts.len() {
+            component_starts_with(expected, actual)
+        } else {
+            component_matches(expected, actual)
+        }
+    })
 }
 
 fn subpath_matches_rule(rule: &ReadDenyRule, rel: &[String]) -> bool {
@@ -313,7 +433,8 @@ fn path_has_protected_component(path: &Path, protected: &[String]) -> bool {
     })
 }
 
-fn lexically_normalize(path: &Path) -> PathBuf {
+/// Lexically normalize `.` and `..` components without touching the filesystem.
+pub fn lexically_normalize(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
@@ -329,7 +450,9 @@ fn lexically_normalize(path: &Path) -> PathBuf {
     normalized
 }
 
-fn resolve_with_existing_parents(path: &Path) -> PathBuf {
+/// Canonicalize `path` or, when the leaf does not exist yet, canonicalize its
+/// deepest existing ancestor and re-attach the remaining relative tail.
+pub fn resolve_with_existing_parents(path: &Path) -> PathBuf {
     if let Ok(canonical) = std::fs::canonicalize(path) {
         return canonical;
     }
@@ -462,5 +585,107 @@ mod mutant_tests {
             &[],
         );
         assert!(deny_strict_ancestor.is_read_denied(&[]));
+    }
+
+    #[test]
+    fn path_class_enforces_strict_precedence_and_unrepresentable_invariants() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = HostDirPolicy::for_host_mount(
+            dir.path(),
+            &[
+                dir.path().join(".ssh"),
+                dir.path().join(".cargo/credentials"),
+            ],
+            &[".git", ".alan", ".agents"],
+        );
+
+        let cases: &[(&[&str], PathClass)] = &[
+            (&["src", "lib.rs"], PathClass::Normal),
+            (&[".env.example"], PathClass::Normal),
+            (&[".cargo", "config.toml"], PathClass::Normal),
+            (&[".git", "config"], PathClass::ProtectedSubpath),
+            (
+                &[".agents", "skills", "guide.md"],
+                PathClass::ProtectedSubpath,
+            ),
+            (&[".env"], PathClass::Layer2Secret),
+            (&["sub", "private.key"], PathClass::Layer2Secret),
+            // Layer 2 outranks ProtectedSubpath so `.git/.env` can never be read unredacted.
+            (&[".git", ".env"], PathClass::Layer2Secret),
+            // Layer 1 outranks everything (including Layer 2 filenames inside `.ssh`).
+            (&[".ssh", "id_ed25519"], PathClass::Layer1Excluded),
+            (&[".ssh", ".env"], PathClass::Layer1Excluded),
+            (&[".ssh", "private.key"], PathClass::Layer1Excluded),
+            (&[".cargo", "credentials"], PathClass::Layer1Excluded),
+            (&[".cargo", "credentials.toml"], PathClass::Layer1Excluded),
+            (&[".cargo", "credentials.bak"], PathClass::Layer1Excluded),
+        ];
+
+        for &(segments, expected) in cases {
+            let rel: Vec<String> = segments.iter().map(|s| (*s).to_string()).collect();
+            let class = policy.classify_path(&rel);
+            assert_eq!(class, expected, "classify_path mismatch for {segments:?}");
+
+            if let Some((child, parent)) = rel.split_last() {
+                assert_eq!(
+                    policy.classify_child(parent, child),
+                    class,
+                    "classify_child must match classify_path for {segments:?}"
+                );
+                assert_eq!(
+                    policy.check_create(parent, child),
+                    policy.check_write(&rel),
+                    "check_create must match check_write for {segments:?}"
+                );
+            }
+
+            // Invariant: read-denied or Layer 2 redacted paths can NEVER be writable.
+            if policy.is_read_denied(&rel) {
+                assert!(policy.is_write_protected(&rel));
+                assert_eq!(policy.check_read(&rel), Err(ErrorCode::NoAccess));
+                assert_eq!(policy.check_write(&rel), Err(ErrorCode::NoAccess));
+                assert!(!policy.is_layer2_redacted(&rel));
+            }
+            if policy.is_layer2_redacted(&rel) {
+                assert!(policy.is_write_protected(&rel));
+                assert_eq!(policy.check_read(&rel), Ok(()));
+                assert_eq!(policy.check_write(&rel), Err(ErrorCode::SecretRedacted));
+            }
+            if class == PathClass::ProtectedSubpath {
+                assert!(!policy.is_read_denied(&rel));
+                assert!(!policy.is_layer2_redacted(&rel));
+                assert!(policy.is_write_protected(&rel));
+                assert_eq!(policy.check_read(&rel), Ok(()));
+                assert_eq!(policy.check_write(&rel), Err(ErrorCode::NoAccess));
+            }
+            if class == PathClass::Normal {
+                assert!(!policy.is_read_denied(&rel));
+                assert!(!policy.is_layer2_redacted(&rel));
+                assert!(!policy.is_write_protected(&rel));
+                assert_eq!(policy.check_read(&rel), Ok(()));
+                assert_eq!(policy.check_write(&rel), Ok(()));
+            }
+        }
+
+        // Cargo credentials helper handles normalization and platform case-folding.
+        assert!(is_cargo_credentials_path(Path::new(
+            "/Users/alice/.cargo/credentials"
+        )));
+        assert!(!is_cargo_credentials_path(Path::new(
+            "/Users/alice/.cargo/credentials/.."
+        )));
+        assert!(!is_cargo_credentials_path(Path::new(
+            "/Users/alice/.cargo/credentials.toml"
+        )));
+        assert!(path_matches_layer1_deny_entry(
+            Path::new("/Users/alice/.cargo/credentials.bak"),
+            Path::new("/Users/alice/.cargo/credentials"),
+            false,
+        ));
+        assert!(!path_matches_layer1_deny_entry(
+            Path::new("/Users/alice/.cargo/config.toml"),
+            Path::new("/Users/alice/.cargo/credentials"),
+            true,
+        ));
     }
 }

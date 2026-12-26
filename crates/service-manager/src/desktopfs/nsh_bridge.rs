@@ -5,8 +5,9 @@
 //! `apps/<id>/act` through this semantic bridge rather than Accessibility pixel scraping.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(test, feature = "test-utils"))]
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,11 +20,17 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[cfg(unix)]
 use tokio::net::UnixStream;
 
-use super::policy::normalize_app_key;
-use super::types::{
-    DesktopActionRequest, DesktopBackendError, DesktopBounds, DesktopUiElement,
-    NSH_AGENT_PROTOCOL_PREFIX,
+#[cfg(not(unix))]
+use super::nsh_discovery::read_verified_app_manifest;
+#[cfg(unix)]
+use super::nsh_discovery::{
+    read_verified_app_manifest, verify_unix_socket_path_same_uid, verify_unix_stream_peer_uid,
 };
+#[cfg(any(test, feature = "test-utils"))]
+use super::policy::normalize_app_key;
+#[cfg(any(test, feature = "test-utils"))]
+use super::types::NSH_AGENT_PROTOCOL_PREFIX;
+use super::types::{DesktopActionRequest, DesktopBackendError, DesktopBounds, DesktopUiElement};
 
 /// Maximum incoming NDJSON response size from an `nsh-agent/0.3` peer (1 MiB).
 pub const MAX_NSH_IPC_LINE_BYTES: usize = 1024 * 1024;
@@ -63,24 +70,6 @@ pub struct NshAppDiscoveryManifest {
 pub trait NshAgentBridge: Send + Sync {
     /// Discover all currently reachable `nsh-agent/0.3` bridge endpoints.
     async fn discover_all(&self) -> Vec<NshBridgeEndpoint>;
-
-    /// Resolve an `nsh-agent/0.3` endpoint matching `app_id`, optional `bundle_id`, or `display_name`.
-    async fn discover_app(
-        &self,
-        app_id: &str,
-        bundle_id: Option<&str>,
-        display_name: &str,
-    ) -> Option<NshBridgeEndpoint> {
-        let targets = [
-            normalize_app_key(app_id),
-            bundle_id.map(normalize_app_key).unwrap_or_default(),
-            normalize_app_key(display_name),
-        ];
-        self.discover_all().await.into_iter().find(|ep| {
-            let ep_key = normalize_app_key(&ep.app_id);
-            targets.iter().any(|t| !t.is_empty() && t == &ep_key)
-        })
-    }
 
     /// Fetch a structured `nsh-agent/0.3` semantic snapshot (`method = "snapshot"`).
     async fn snapshot(&self, endpoint: &NshBridgeEndpoint) -> Result<Value, DesktopBackendError>;
@@ -480,6 +469,7 @@ impl UnixNshAgentBridge {
         wire.push(b'\n');
 
         let fut = async {
+            verify_unix_socket_path_same_uid(&endpoint.socket_path)?;
             let stream = UnixStream::connect(&endpoint.socket_path)
                 .await
                 .map_err(|err| {
@@ -491,6 +481,7 @@ impl UnixNshAgentBridge {
                         ),
                     )
                 })?;
+            verify_unix_stream_peer_uid(&endpoint.socket_path, &stream)?;
             let (read_half, mut write_half) = stream.into_split();
             write_half.write_all(&wire).await.map_err(|err| {
                 DesktopBackendError::new(
@@ -596,83 +587,6 @@ impl UnixNshAgentBridge {
     }
 }
 
-#[cfg(unix)]
-fn read_verified_app_manifest(path: &Path) -> Option<NshBridgeEndpoint> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    let euid = current_euid();
-    if meta.uid() != euid {
-        return None;
-    }
-    let raw = std::fs::read(path).ok()?;
-    let doc: NshAppDiscoveryManifest = serde_json::from_slice(&raw).ok()?;
-    if doc.uid != euid
-        || !doc.protocol.starts_with(NSH_AGENT_PROTOCOL_PREFIX)
-        || !is_pid_alive(doc.pid)
-    {
-        return None;
-    }
-    let sock_meta = std::fs::symlink_metadata(&doc.socket).ok()?;
-    if !sock_meta.file_type().is_socket() || sock_meta.uid() != euid {
-        return None;
-    }
-    Some(NshBridgeEndpoint {
-        app_id: doc.app_id,
-        protocol: doc.protocol,
-        socket_path: doc.socket,
-        pid: Some(doc.pid),
-        boot_id: doc.boot_id,
-    })
-}
-
-#[cfg(unix)]
-fn is_pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    if pid == std::process::id() {
-        return true;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        Path::new(&format!("/proc/{pid}")).exists()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        std::process::Command::new("/bin/kill")
-            .args(["-0", &pid.to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    }
-}
-
-#[cfg(not(unix))]
-fn read_verified_app_manifest(_path: &Path) -> Option<NshBridgeEndpoint> {
-    None
-}
-
-#[cfg(unix)]
-fn current_euid() -> u32 {
-    static CACHED_UID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *CACHED_UID.get_or_init(|| {
-        std::process::Command::new("id")
-            .arg("-u")
-            .output()
-            .or_else(|_| std::process::Command::new("/usr/bin/id").arg("-u").output())
-            .ok()
-            .and_then(|out| String::from_utf8(out.stdout).ok())
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .unwrap_or(u32::MAX)
-    })
-}
-
 #[async_trait]
 impl NshAgentBridge for UnixNshAgentBridge {
     async fn discover_all(&self) -> Vec<NshBridgeEndpoint> {
@@ -701,12 +615,14 @@ impl NshAgentBridge for UnixNshAgentBridge {
 }
 
 /// Recorded `nsh-agent/0.3` action call captured by [`MemoryNshAgentBridge`].
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordedNshAction {
     pub app_id: String,
     pub params: Value,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Default)]
 struct MemoryNshState {
     endpoints: BTreeMap<String, NshBridgeEndpoint>,
@@ -721,12 +637,14 @@ struct MemoryNshState {
 }
 
 /// Deterministic in-memory [`NshAgentBridge`] for automated tests on macOS and Linux CI.
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Clone, Default)]
 pub struct MemoryNshAgentBridge {
     state: Arc<Mutex<MemoryNshState>>,
     in_flight_act_started: Arc<tokio::sync::Notify>,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl MemoryNshAgentBridge {
     /// Create an empty [`MemoryNshAgentBridge`].
     pub fn new() -> Self {
@@ -821,6 +739,7 @@ impl MemoryNshAgentBridge {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[async_trait]
 impl NshAgentBridge for MemoryNshAgentBridge {
     async fn discover_all(&self) -> Vec<NshBridgeEndpoint> {

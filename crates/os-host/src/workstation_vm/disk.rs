@@ -152,20 +152,21 @@ impl WorkstationDiskLayout {
                 let _ = remove_dir_all_writable(&staged);
                 return Err(err);
             }
-            fs::rename(&staged, &self.disk_dir).with_context(|| {
-                format!(
-                    "activate initial workstation disk {}",
-                    self.disk_dir.display()
-                )
-            })?;
+            let dest = self.disk_dir.display();
+            fs::rename(&staged, &self.disk_dir)
+                .with_context(|| format!("activate initial workstation disk {dest}"))?;
         } else {
             ensure_not_symlink(&self.disk_dir)?;
-            ensure_private_dir(&self.image_dir)?;
-            ensure_private_dir(&self.data_dir)?;
-            ensure_private_dir(&self.personal_dir)?;
-            ensure_private_dir(&self.cache_dir)?;
-            ensure_private_dir(&self.browser_profile_dir)?;
-            ensure_private_dir(&self.rootfs_dir)?;
+            for dir in [
+                &self.image_dir,
+                &self.data_dir,
+                &self.personal_dir,
+                &self.cache_dir,
+                &self.browser_profile_dir,
+                &self.rootfs_dir,
+            ] {
+                ensure_private_dir(dir)?;
+            }
             if !self.image_path.exists() {
                 create_sparse_image(&self.image_path, disk_size_bytes)?;
             } else {
@@ -247,11 +248,9 @@ impl WorkstationDiskLayout {
             let _ = remove_dir_all_writable(&stage_dir);
             return Err(err);
         }
+        let snap_dest = final_dir.display();
         fs::rename(&stage_dir, &final_dir).with_context(|| {
-            format!(
-                "publish workstation snapshot `{snapshot_id}` at {}",
-                final_dir.display()
-            )
+            format!("publish workstation snapshot `{snapshot_id}` at {snap_dest}")
         })?;
         Ok(record)
     }
@@ -302,12 +301,9 @@ impl WorkstationDiskLayout {
 
         if purge_snapshots && self.snapshots_dir.exists() {
             ensure_not_symlink(&self.snapshots_dir)?;
-            remove_dir_all_writable(&self.snapshots_dir).with_context(|| {
-                format!(
-                    "purge workstation snapshots {}",
-                    self.snapshots_dir.display()
-                )
-            })?;
+            let snap_root = self.snapshots_dir.display();
+            remove_dir_all_writable(&self.snapshots_dir)
+                .with_context(|| format!("purge workstation snapshots {snap_root}"))?;
             ensure_private_dir(&self.snapshots_dir)?;
         }
         self.measure_usage()
@@ -436,17 +432,20 @@ pub(crate) fn validate_disk_size(bytes: u64) -> Result<()> {
 }
 
 fn initialize_fresh_disk_tree(disk_dir: &Path, disk_size_bytes: u64) -> Result<()> {
-    ensure_private_dir(disk_dir)?;
     let image_dir = disk_dir.join(DISK_IMAGE_DIR);
-    ensure_private_dir(&image_dir)?;
     let data_dir = disk_dir.join(DISK_DATA_DIR);
-    ensure_private_dir(&data_dir)?;
-    ensure_private_dir(&data_dir.join(PERSONAL_SUBDIR))?;
-    ensure_private_dir(&data_dir.join(CACHE_SUBDIR))?;
-    ensure_private_dir(&data_dir.join(BROWSER_PROFILE_SUBDIR))?;
-    ensure_private_dir(&data_dir.join(ROOTFS_SUBDIR))?;
-    create_sparse_image(&image_dir.join(DISK_IMAGE_FILE), disk_size_bytes)?;
-    Ok(())
+    for dir in [disk_dir, &image_dir, &data_dir] {
+        ensure_private_dir(dir)?;
+    }
+    for sub in [
+        PERSONAL_SUBDIR,
+        CACHE_SUBDIR,
+        BROWSER_PROFILE_SUBDIR,
+        ROOTFS_SUBDIR,
+    ] {
+        ensure_private_dir(&data_dir.join(sub))?;
+    }
+    create_sparse_image(&image_dir.join(DISK_IMAGE_FILE), disk_size_bytes)
 }
 
 fn create_sparse_image(path: &Path, size_bytes: u64) -> Result<()> {
@@ -476,12 +475,9 @@ fn swap_disk_directory(active_disk: &Path, staged_new: &Path, staging_dir: &Path
             return Err(err)
                 .with_context(|| format!("activate restored disk at {}", active_disk.display()));
         }
-        remove_dir_all_writable(&backup).with_context(|| {
-            format!(
-                "remove retired workstation disk backup {}",
-                backup.display()
-            )
-        })?;
+        let backup_disp = backup.display();
+        remove_dir_all_writable(&backup)
+            .with_context(|| format!("remove retired workstation disk backup {backup_disp}"))?;
     } else {
         fs::rename(staged_new, active_disk)
             .with_context(|| format!("activate disk at {}", active_disk.display()))?;
@@ -719,6 +715,8 @@ where
                     hard_links.insert(key, dst_path);
                 }
             }
+        } else if file_type.is_socket() {
+            continue;
         } else {
             return Err(CloneTreeError::Other(anyhow::anyhow!(
                 "unsupported persistent filesystem entry type at {}",
@@ -762,7 +760,7 @@ pub(crate) fn copy_sparse_file(src: &Path, dst: &Path, mode: u32) -> Result<()> 
         .custom_flags(libc::O_NOFOLLOW)
         .open(dst)?;
 
-    let copied = if meta.blocks() == 0 {
+    let copied = if total_len == 0 {
         true
     } else {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -775,6 +773,7 @@ pub(crate) fn copy_sparse_file(src: &Path, dst: &Path, mode: u32) -> Result<()> 
         }
     };
 
+    let mut wrote_non_zero = false;
     if !copied {
         reader.seek(SeekFrom::Start(0))?;
         let mut buf = vec![0u8; SPARSE_COPY_CHUNK_BYTES];
@@ -785,12 +784,12 @@ pub(crate) fn copy_sparse_file(src: &Path, dst: &Path, mode: u32) -> Result<()> 
                 break;
             }
             let slice = &buf[..read];
+            offset = offset.saturating_add(read as u64);
             if slice.iter().all(|&b| b == 0) {
-                offset = offset.saturating_add(read as u64);
                 writer.seek(SeekFrom::Start(offset))?;
             } else {
                 writer.write_all(slice)?;
-                offset = offset.saturating_add(read as u64);
+                wrote_non_zero = true;
             }
         }
     }
@@ -799,19 +798,25 @@ pub(crate) fn copy_sparse_file(src: &Path, dst: &Path, mode: u32) -> Result<()> 
     writer.set_permissions(fs::Permissions::from_mode(mode & 0o7777))?;
     preserve_file_times(&writer, &meta)?;
     writer.sync_all()?;
+    debug_assert!(
+        writer.metadata().is_ok_and(|out| out.len() == total_len
+            && (total_len == 0
+                || (!wrote_non_zero && !(copied && meta.blocks() > 0))
+                || out.blocks() > 0)),
+        "copy_sparse_file post-condition violated for {}",
+        dst.display()
+    );
     Ok(())
 }
 
 fn preserve_file_times(dst: &File, src_meta: &fs::Metadata) -> std::io::Result<()> {
     let mut times = fs::FileTimes::new();
     let mut has_times = false;
-    if let Ok(accessed) = src_meta.accessed() {
-        times = times.set_accessed(accessed);
-        has_times = true;
+    if let Ok(t) = src_meta.accessed() {
+        (times, has_times) = (times.set_accessed(t), true);
     }
-    if let Ok(modified) = src_meta.modified() {
-        times = times.set_modified(modified);
-        has_times = true;
+    if let Ok(t) = src_meta.modified() {
+        (times, has_times) = (times.set_modified(t), true);
     }
     if has_times {
         dst.set_times(times)?;
@@ -862,16 +867,14 @@ fn preserve_symlink_times(path: &Path, src_meta: &fs::Metadata) -> std::io::Resu
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn is_sparse_seek_unsupported(errno: Option<i32>) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        matches!(errno, Some(libc::EINVAL | libc::ENOTSUP | libc::EOPNOTSUPP))
-    }
-    #[cfg(target_os = "linux")]
-    {
-        matches!(errno, Some(libc::EINVAL | libc::EOPNOTSUPP))
-    }
+    matches!(errno, Some(libc::EINVAL | libc::ENOTSUP | libc::EOPNOTSUPP))
+}
+
+#[cfg(target_os = "linux")]
+fn is_sparse_seek_unsupported(errno: Option<i32>) -> bool {
+    matches!(errno, Some(libc::EINVAL | libc::EOPNOTSUPP))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -968,13 +971,11 @@ fn ensure_not_symlink(path: &Path) -> Result<()> {
 
 pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T, label: &str) -> Result<()> {
     let encoded = serde_json::to_vec_pretty(value).with_context(|| format!("serialize {label}"))?;
-    let tmp = path.with_file_name(format!(
-        ".{}.tmp-{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("workstation"),
-        Uuid::new_v4()
-    ));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("workstation");
+    let tmp = path.with_file_name(format!(".{name}.tmp-{}", Uuid::new_v4()));
     {
         let mut file = OpenOptions::new()
             .write(true)
@@ -987,8 +988,7 @@ pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T, label: &st
         file.write_all(b"\n")?;
         file.sync_all()?;
     }
-    fs::rename(&tmp, path).with_context(|| format!("commit {label} {}", path.display()))?;
-    Ok(())
+    fs::rename(&tmp, path).with_context(|| format!("commit {label} {}", path.display()))
 }
 
 pub(crate) fn now_ms() -> u128 {

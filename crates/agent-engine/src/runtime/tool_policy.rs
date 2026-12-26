@@ -272,14 +272,27 @@ pub(super) fn evaluate_tool_policy_with_posture(
     } else {
         crate::tools::active_backend_path_mode().to_string()
     };
+    let os_network_confined = confinement.network && !trust_posture.is_unsandboxed_host_account();
     let taint_gate = match context_taint.filter(|state| state.is_tainted()) {
-        Some(state) => crate::policy::classify_taint_gated_action(
-            tool_name,
-            arguments,
-            capability,
-            current_cwd,
-        )
-        .map(|gated| (state, gated)),
+        Some(state) => {
+            let gated = if os_network_confined {
+                crate::policy::classify_taint_gated_action(
+                    tool_name,
+                    arguments,
+                    capability,
+                    current_cwd,
+                )
+            } else {
+                crate::policy::taint::classify_taint_gated_action_with_confinement(
+                    tool_name,
+                    arguments,
+                    capability,
+                    current_cwd,
+                    false,
+                )
+            };
+            gated.map(|gated| (state, gated))
+        }
         None => None,
     };
 
@@ -654,3 +667,75 @@ pub(super) fn capability_label(capability: alan_agent_protocol::ToolCapability) 
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod taint_confinement_tests {
+    use super::*;
+    use crate::agent_machine::{ContextTaintState, TaintProvenance, TaintSourceKind};
+    use crate::policy::taint::TAINT_EXTERNAL_EGRESS_RULE_ID;
+    use crate::policy::{PolicyEngine, TrustPosture};
+    use alan_agent_protocol::{GovernanceConfig, GovernanceProfile, ToolCapability};
+    use std::path::Path;
+
+    #[test]
+    fn tainted_non_read_bash_gates_always_human_without_os_network_confinement() {
+        let policy_engine = PolicyEngine::autonomous();
+        let governance = GovernanceConfig {
+            profile: GovernanceProfile::Autonomous,
+            policy_path: None,
+        };
+        let mut tainted = ContextTaintState::default();
+        tainted.record_provenance(TaintProvenance::new(
+            TaintSourceKind::BrowserMount,
+            "/mnt/desktop/windows/mail",
+        ));
+        let args = json!({ "command": "python3 -c 'print(1)'" });
+        let no_net = SandboxConfinement {
+            os_enforced: true,
+            permits_autonomous_bash: false,
+            network: false,
+        };
+        for (posture, conf) in [
+            (
+                TrustPosture::HostAccountTrusted,
+                SandboxConfinement::os_enforced(),
+            ),
+            (TrustPosture::ConfinedTrusted, no_net),
+        ] {
+            let dec = evaluate_tool_policy_with_posture(
+                &policy_engine,
+                &governance,
+                posture,
+                &[],
+                "bash",
+                &args,
+                ToolCapability::Write,
+                Some(Path::new("/mnt/workstation")),
+                conf,
+                Some(&tainted),
+            );
+            let ToolPolicyDecision::Escalate { route, audit, .. } = dec else {
+                panic!("expected AlwaysHuman taint escalation for {posture:?}, got {dec:?}");
+            };
+            assert_eq!(route, EscalationRoute::AlwaysHuman);
+            assert_eq!(audit.policy_source, CONTEXT_TAINT_GATE_POLICY_SOURCE);
+            assert_eq!(
+                audit.rule_id.as_deref(),
+                Some(TAINT_EXTERNAL_EGRESS_RULE_ID)
+            );
+        }
+        let read_dec = evaluate_tool_policy_with_posture(
+            &policy_engine,
+            &governance,
+            TrustPosture::HostAccountTrusted,
+            &[],
+            "bash",
+            &json!({ "command": "ls" }),
+            ToolCapability::Read,
+            Some(Path::new("/mnt/workstation")),
+            SandboxConfinement::os_enforced(),
+            Some(&tainted),
+        );
+        assert!(matches!(read_dec, ToolPolicyDecision::Allow { .. }));
+    }
+}

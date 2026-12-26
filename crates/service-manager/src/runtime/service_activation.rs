@@ -16,7 +16,7 @@ use crate::runtime::embed_mounts::RESERVED_MNT_ROOTS;
 use crate::runtime::packages::prepare_fileserver_launch_grant;
 use crate::{
     FileserverMountAccess, PackageExportKind, PackageService, PackageState, RootBindingMode,
-    RootFileserverActivation, validate_package_id,
+    validate_package_id,
 };
 
 #[derive(Clone)]
@@ -195,6 +195,18 @@ impl ServiceActivationAuthority for ProcessServiceActivation {
         let available = self.inspect_request(request)?;
         let mut started_fresh = false;
 
+        let existing_activation = self
+            .packages
+            .root_binding(&available.package_id)
+            .ok()
+            .flatten()
+            .and_then(|binding| binding.fileserver);
+        let build_activation = |access: FileserverMountAccess, allow_network: bool| {
+            let mut activation = existing_activation.clone().unwrap_or_default();
+            activation.access = access;
+            activation.allow_network = allow_network;
+            activation
+        };
         let status = match self.fileserver_manager.status(&available.service_id).await {
             Some(existing) if existing.running => {
                 if existing.package_id != available.package_id {
@@ -222,15 +234,16 @@ impl ServiceActivationAuthority for ProcessServiceActivation {
                         .await
                         .map_err(|err| err.to_string())?;
                     started_fresh = true;
+                    let activation = build_activation(target_access, target_network);
                     let grant = prepare_fileserver_launch_grant(
                         &available.package_id,
                         &available.service_id,
-                        target_access,
-                        target_network,
+                        &activation,
                         self.trust_posture,
                         None,
                         None,
-                    );
+                    )
+                    .map_err(|err| err.to_string())?;
                     self.fileserver_manager
                         .start(grant)
                         .await
@@ -240,15 +253,19 @@ impl ServiceActivationAuthority for ProcessServiceActivation {
             Some(_) => {
                 let _ = self.fileserver_manager.stop(&available.service_id).await;
                 started_fresh = true;
+                let activation = build_activation(
+                    service_to_fileserver_access(request.access),
+                    request.allow_network,
+                );
                 let grant = prepare_fileserver_launch_grant(
                     &available.package_id,
                     &available.service_id,
-                    service_to_fileserver_access(request.access),
-                    request.allow_network,
+                    &activation,
                     self.trust_posture,
                     None,
                     None,
-                );
+                )
+                .map_err(|err| err.to_string())?;
                 self.fileserver_manager
                     .start(grant)
                     .await
@@ -256,15 +273,19 @@ impl ServiceActivationAuthority for ProcessServiceActivation {
             }
             None => {
                 started_fresh = true;
+                let activation = build_activation(
+                    service_to_fileserver_access(request.access),
+                    request.allow_network,
+                );
                 let grant = prepare_fileserver_launch_grant(
                     &available.package_id,
                     &available.service_id,
-                    service_to_fileserver_access(request.access),
-                    request.allow_network,
+                    &activation,
                     self.trust_posture,
                     None,
                     None,
-                );
+                )
+                .map_err(|err| err.to_string())?;
                 self.fileserver_manager
                     .start(grant)
                     .await
@@ -307,15 +328,13 @@ impl ServiceActivationAuthority for ProcessServiceActivation {
         };
 
         if persist_for_root {
+            let persisted_activation =
+                build_activation(kernel_to_fileserver_access(effective), status.allow_network);
             self.packages
                 .bind_for_root(
                     &available.package_id,
                     RootBindingMode::Active,
-                    Some(RootFileserverActivation {
-                        access: kernel_to_fileserver_access(effective),
-                        allow_network: status.allow_network,
-                        host_grant_ids: Vec::new(),
-                    }),
+                    Some(persisted_activation),
                 )
                 .map_err(|err| err.to_string())?;
         }

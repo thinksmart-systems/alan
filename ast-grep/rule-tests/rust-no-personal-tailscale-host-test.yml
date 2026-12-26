@@ -1,0 +1,36 @@
+id: rust-no-personal-tailscale-host
+valid:
+  - |
+    fn is_tailscale_fqdn(host: &str) -> bool {
+        host.ends_with(".ts.net")
+    }
+  - |
+    fn default_host() -> &'static str {
+        "localhost"
+    }
+  - |
+    // Example hostname in a comment: macbook.tail1234.ts.net
+    fn ok_comment() {}
+  - |
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn test_tailscale_host() {
+            let url = "https://macbook.tail1234.ts.net/manifest.plist";
+            assert!(url.contains(".ts.net"));
+        }
+    }
+  - |
+    #[test]
+    fn standalone_test() {
+        let _ = "dev-box.tail9999.ts.net";
+    }
+invalid:
+  - |
+    const DEFAULT_OTA_HOST: &str = "macbook.tail1234.ts.net";
+  - |
+    fn build_url() -> String {
+        format!("https://morris-mbp.tail5f2a.ts.net/{}", "manifest.plist")
+    }
+  - |
+    const RAW_HOST: &str = r#"https://personal-host.ts.net/alan-ios.ipa"#;

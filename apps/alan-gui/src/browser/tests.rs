@@ -455,16 +455,12 @@ async fn ap_client_reads_status_live_png_frame_and_respects_takeover_shield() {
     )
     .await
     .unwrap();
-    write_ctl(&shell_open, "release tab-1").await.unwrap();
     write_ctl(&shell_open, "switch_backend isolated")
         .await
         .unwrap();
     {
         let g = fs_open.inner.lock().unwrap();
-        assert_eq!(
-            g.ctl_writes,
-            vec!["release tab-1", "switch_backend isolated"]
-        );
+        assert_eq!(g.ctl_writes, vec!["switch_backend isolated"]);
         assert_eq!(g.act_writes.len(), 1);
         assert!(g.act_writes[0].contains("\"scroll\""));
     }
@@ -533,20 +529,20 @@ fn takeover_yield_lifecycle_opens_viewport_resumes_and_cancels_cleanly() {
         let _overlay = super::viewport::render_overlay(store);
         let _pills = super::viewport::render_top_bar_pills(store);
 
-        // 1. Resume Agent sends `release tab-1` and WAITS for confirmation before answering Yield.
+        // 1. Resume Agent dispatches authenticated `BrowserOp::ReleaseTakeover` and WAITS before answering Yield.
         store.resume_agent_after_takeover();
         let release_req_id = match rx.try_recv() {
             Ok(Intent::Browser(BrowserIntent {
                 request_id,
-                op: BrowserOp::Ctl { command },
+                op: BrowserOp::ReleaseTakeover { tab_id },
                 ..
-            })) if command == "release tab-1" => request_id,
-            other => panic!("expected `/mnt/browser/ctl` release command, got {other:?}"),
+            })) if tab_id == "tab-1" => request_id,
+            other => panic!("expected authenticated ReleaseTakeover intent, got {other:?}"),
         };
-        // Must NOT optimistically approve or close before `release` succeeds!
+        // Must NOT optimistically approve or close before authenticated Host release succeeds!
         assert!(
             rx.try_recv().is_err(),
-            "must not send AgentFS approve before `/mnt/browser/ctl` release succeeds"
+            "must not send AgentFS approve before authenticated Host release succeeds"
         );
         assert!(store.browser.with_untracked(|b| b.open));
 
@@ -568,21 +564,21 @@ fn takeover_yield_lifecycle_opens_viewport_resumes_and_cancels_cleanly() {
                 .contains("IO error"))
         );
 
-        // 3. Retry Resume -> `release` succeeds -> AgentFS `approve` delivered and viewport closes!
+        // 3. Retry Resume -> `ReleaseTakeover` succeeds -> AgentFS `approve` delivered and viewport closes!
         store.resume_agent_after_takeover();
         let ok_req_id = match rx.try_recv() {
             Ok(Intent::Browser(BrowserIntent {
                 request_id,
-                op: BrowserOp::Ctl { command },
+                op: BrowserOp::ReleaseTakeover { tab_id },
                 ..
-            })) if command == "release tab-1" => request_id,
-            other => panic!("expected retry release command, got {other:?}"),
+            })) if tab_id == "tab-1" => request_id,
+            other => panic!("expected retry ReleaseTakeover intent, got {other:?}"),
         };
         store.apply_browser_update(BrowserUpdate::OpResult {
             key: "boot-b1".into(),
             request_id: ok_req_id,
             ok: true,
-            message: "Browser `release` applied.".into(),
+            message: "Browser takeover released on `tab-1`.".into(),
             blocked_by_takeover: false,
         });
         assert!(matches!(
@@ -595,17 +591,17 @@ fn takeover_yield_lifecycle_opens_viewport_resumes_and_cancels_cleanly() {
         ));
         assert!(!store.browser.with_untracked(|b| b.open));
 
-        // 4. Reopen and verify Cancel Takeover also gates `reject` on confirmed `release`.
+        // 4. Reopen and verify Cancel Takeover also gates `reject` on confirmed authenticated release.
         store.open_browser_viewport(Some("boot-b1".into()), Some("tab-1".into()), None);
         let _ = rx.try_recv(); // drain RefreshFrame
         store.cancel_browser_takeover();
         let cancel_req_id = match rx.try_recv() {
             Ok(Intent::Browser(BrowserIntent {
                 request_id,
-                op: BrowserOp::Ctl { command },
+                op: BrowserOp::ReleaseTakeover { tab_id },
                 ..
-            })) if command == "release tab-1" => request_id,
-            other => panic!("expected cancel release command, got {other:?}"),
+            })) if tab_id == "tab-1" => request_id,
+            other => panic!("expected cancel ReleaseTakeover intent, got {other:?}"),
         };
         assert!(rx.try_recv().is_err(), "cancel must wait for release ack");
         store.apply_browser_update(BrowserUpdate::OpResult {
@@ -691,10 +687,10 @@ fn takeover_and_high_impact_yields_on_same_tab_never_cross_approve() {
         let rel_id = match rx.try_recv() {
             Ok(Intent::Browser(BrowserIntent {
                 request_id,
-                op: BrowserOp::Ctl { .. },
+                op: BrowserOp::ReleaseTakeover { .. },
                 ..
             })) => request_id,
-            other => panic!("expected release ctl, got {other:?}"),
+            other => panic!("expected authenticated ReleaseTakeover intent, got {other:?}"),
         };
         store.apply_browser_update(BrowserUpdate::OpResult {
             key: "boot-mix".into(),
@@ -776,43 +772,30 @@ fn zero_credential_persistence_and_primary_bridge_indicator_invariants() {
         );
 
         // Ephemeral drafts are wiped on close, disconnect, and quit.
-        store.browser.update(|b| {
-            b.action_ref_draft = "e1".into();
-            b.action_key_draft = "Enter".into();
+        store.browser_drafts.update(|d| {
+            d.action_ref_draft = "e1".into();
+            d.action_key_draft = "Enter".into();
         });
         store.close_browser_viewport();
-        assert!(
-            store
-                .browser
-                .with_untracked(|b| b.action_ref_draft.is_empty() && b.action_key_draft.is_empty())
-        );
+        assert!(store.browser_drafts.with_untracked(|d| d.is_empty()));
 
         store.open_browser_viewport(Some("boot-sec".into()), Some("tab-1".into()), None);
-        store.browser.update(|b| {
-            b.action_ref_draft = "e2".into();
-            b.action_key_draft = "Tab".into();
+        store.browser_drafts.update(|d| {
+            d.action_ref_draft = "e2".into();
+            d.action_key_draft = "Tab".into();
         });
         store.apply_batch(vec![Update::Lost {
             key: "boot-sec".into(),
             reason: "socket closed".into(),
         }]);
-        assert!(
-            store
-                .browser
-                .with_untracked(|b| b.action_ref_draft.is_empty()
-                    && b.action_key_draft.is_empty()
-                    && !b.open)
-        );
+        assert!(store.browser_drafts.with_untracked(|d| d.is_empty()));
+        assert!(!store.browser.with_untracked(|b| b.open));
 
-        store.browser.update(|b| {
-            b.action_ref_draft = "e3".into();
+        store.browser_drafts.update(|d| {
+            d.action_ref_draft = "e3".into();
         });
         store.clear_browser_on_quit();
-        assert!(
-            store
-                .browser
-                .with_untracked(|b| b.action_ref_draft.is_empty())
-        );
+        assert!(store.browser_drafts.with_untracked(|d| d.is_empty()));
 
         // Verify `switch_browser_to_isolated` emits the exact `/mnt/browser/ctl` command.
         while rx.try_recv().is_ok() {}
@@ -829,5 +812,105 @@ fn zero_credential_persistence_and_primary_bridge_indicator_invariants() {
                 ..
             })) if command == "switch_backend isolated"
         ));
+    });
+}
+
+#[test]
+fn drafts_avoid_png_cloning_auto_poll_pauses_when_shielded_and_focus_gates_non_local_targets() {
+    use crate::workstation::WorkstationPlacement;
+
+    // 1. `data_uri` uses `Arc<str>` so frame clones are O(1) pointer bumps.
+    let uri = encode_png_data_uri(TINY_PNG).expect("encode tiny png");
+    let frame = BrowserViewportFrame {
+        tab_id: "tab-1".into(),
+        png_bytes_len: TINY_PNG.len(),
+        data_uri: Some(Arc::clone(&uri)),
+        blocked_by_takeover: false,
+        snapshot_text: None,
+        error: None,
+        captured_at: "12:00:00".into(),
+    };
+    let cloned = frame.clone();
+    assert!(Arc::ptr_eq(
+        frame.data_uri.as_ref().expect("orig"),
+        cloned.data_uri.as_ref().expect("clone")
+    ));
+
+    // 2. Auto-polling pauses whenever `blocked_by_takeover == true`.
+    let mut bstate = BrowserViewportState {
+        open: true,
+        auto_refresh: true,
+        loading_frame: false,
+        frame: Some(frame),
+        ..Default::default()
+    };
+    assert!(bstate.should_auto_refresh_frame());
+    bstate.frame.as_mut().expect("frame").blocked_by_takeover = true;
+    assert!(
+        !bstate.should_auto_refresh_frame(),
+        "1.5s auto-polling must pause while screenshot.png is blocked_by_takeover"
+    );
+
+    // 3. `Focus Browser Window` target resolution gates LocalVm, RemotePeer, and Linux.
+    assert!(
+        resolve_browser_handoff_target(
+            true,
+            WorkstationPlacement::LocalHostNative,
+            "default",
+            None,
+            false
+        )
+        .can_focus_local_window()
+    );
+    let vm_target =
+        resolve_browser_handoff_target(true, WorkstationPlacement::LocalVm, "work-vm", None, false);
+    assert!(!vm_target.can_focus_local_window());
+    assert!(vm_target.guidance("Login").contains("Local VM Workstation"));
+
+    let remote_target = resolve_browser_handoff_target(
+        true,
+        WorkstationPlacement::LocalHostNative,
+        "default",
+        Some("Office Studio"),
+        false,
+    );
+    assert!(!remote_target.can_focus_local_window());
+    assert!(remote_target.guidance("Login").contains("Office Studio"));
+
+    let linux_target = resolve_browser_handoff_target(
+        false,
+        WorkstationPlacement::LocalHostNative,
+        "default",
+        None,
+        false,
+    );
+    assert!(!linux_target.can_focus_local_window());
+    assert!(!linux_target.guidance("Login").contains("open -a"));
+
+    // 4. Typing into `store.browser_drafts` does not touch `store.browser` or `frame_revision`,
+    //    and `focus_browser_takeover_window` shows truthful guidance under LocalVm without erroring.
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        store.workstation.update(|w| {
+            w.placement = WorkstationPlacement::LocalVm;
+            w.workstation_name = "dev-vm".into();
+        });
+        let rev_before = store.browser.with_untracked(|b| b.frame_revision);
+        store.browser_drafts.update(|d| {
+            d.action_ref_draft = "e42".into();
+            d.action_key_draft = "Enter".into();
+        });
+        assert_eq!(
+            store.browser.with_untracked(|b| b.frame_revision),
+            rev_before
+        );
+
+        store.focus_browser_takeover_window();
+        assert!(store.browser.with_untracked(|b| b.last_error.is_none()));
+        assert!(store.browser.with_untracked(|b| {
+            b.last_notice
+                .as_deref()
+                .is_some_and(|m| m.contains("Local VM Workstation") && m.contains("dev-vm"))
+        }));
     });
 }

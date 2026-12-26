@@ -7,10 +7,26 @@ edition = "2024"
 [package.metadata]
 cargo-fuzz = true
 
+[package.metadata.cargo-machete]
+# `alan-llm` activates `all-providers` feature unification for `alan-agent-engine`;
+# `anyhow`, `reqwest`, and `rustls` are used via `#[path = "../../apps/alan-ios/src/ota_update.rs"]`
+# in `fuzz_targets/ios_plist_parser.rs` (outside `fuzz/`, so cargo-machete skips it).
+ignored = ["alan-llm", "anyhow", "reqwest", "rustls"]
+
 [dependencies]
 libfuzzer-sys = "0.4"
+alan-agent-engine = { path = "../crates/agent-engine", default-features = false }
+alan-agent-protocol = { path = "../crates/agent-protocol" }
 alan-ap = { path = "../crates/ap" }
 alan-hostfs = { path = "../crates/hostfs" }
+alan-kernel = { path = "../crates/kernel" }
+alan-llm = { path = "../crates/llm", features = ["all-providers"] }
+alan-service-manager = { path = "../crates/service-manager" }
+anyhow = "1.0"
+async-trait = "0.1"
+reqwest = { version = "0.13.4", default-features = false, features = ["json", "rustls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+serde_json = "1.0"
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "io-util"] }
 
@@ -27,6 +43,34 @@ bench = false
 [[bin]]
 name = "hostfs_path"
 path = "fuzz_targets/hostfs_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "taint_shell_parser"
+path = "fuzz_targets/taint_shell_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "remote_wire_headers"
+path = "fuzz_targets/remote_wire_headers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "browser_ctl_parser"
+path = "fuzz_targets/browser_ctl_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ios_plist_parser"
+path = "fuzz_targets/ios_plist_parser.rs"
 test = false
 doc = false
 bench = false

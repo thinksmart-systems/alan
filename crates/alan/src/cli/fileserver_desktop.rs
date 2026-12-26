@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use alan_service_manager::desktopfs::{
-    DesktopFs, DesktopFsConfig, UnixNshAgentBridge, default_platform, serve_stdio,
+    DesktopFs, DesktopFsConfig, UnixNshAgentBridge, default_nsh_discovery_dirs, default_platform,
+    serve_stdio,
 };
 use anyhow::Result;
 use clap::Args;
@@ -73,12 +74,33 @@ pub(crate) fn parse_discovery_dirs(
     out
 }
 
+/// Resolve `nsh-agent/0.3` discovery dirs: explicit CLI flags or `ALAN_DESKTOPFS_NSH_DISCOVERY_DIRS`
+/// take precedence; when both are unset, fall back to existing default ThinkSmart app discovery dirs.
+pub(crate) fn resolve_discovery_dirs(
+    args: &[PathBuf],
+    env_val: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
+    resolve_discovery_dirs_with_defaults(args, env_val, default_nsh_discovery_dirs)
+}
+
+fn resolve_discovery_dirs_with_defaults(
+    args: &[PathBuf],
+    env_val: Option<&std::ffi::OsStr>,
+    defaults: impl FnOnce() -> Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    if !args.is_empty() || env_val.is_some() {
+        parse_discovery_dirs(args, env_val)
+    } else {
+        defaults()
+    }
+}
+
 /// Serve `desktopfs` over stdio using framed `aP` wire transport.
 pub async fn run(args: FileserverDesktopArgs) -> Result<()> {
     let env_allow = std::env::var(ENV_DESKTOPFS_ALLOW_APPS).ok();
     let allowlisted_apps = parse_allow_apps(&args.allow_apps, env_allow.as_deref());
     let env_dirs = std::env::var_os(ENV_DESKTOPFS_NSH_DISCOVERY_DIRS);
-    let discovery_dirs = parse_discovery_dirs(&args.nsh_discovery_dirs, env_dirs.as_deref());
+    let discovery_dirs = resolve_discovery_dirs(&args.nsh_discovery_dirs, env_dirs.as_deref());
     let env_tainted = std::env::var(ENV_DESKTOPFS_TAINTED)
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
@@ -167,5 +189,19 @@ mod tests {
             std::env::join_paths([PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]).unwrap();
         let dirs = parse_discovery_dirs(&[PathBuf::from("/tmp/a")], Some(joined.as_os_str()));
         assert_eq!(dirs, vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]);
+
+        // Unset args and unset env falls back to default ThinkSmart discovery dirs.
+        let defaults = vec![PathBuf::from("/tmp/default-m3")];
+        assert_eq!(
+            resolve_discovery_dirs_with_defaults(&[], None, || defaults.clone()),
+            defaults
+        );
+        // Explicitly empty env overrides defaults (fail-closed opt-out).
+        assert!(
+            resolve_discovery_dirs_with_defaults(&[], Some(std::ffi::OsStr::new("")), || {
+                vec![PathBuf::from("/tmp/default-m3")]
+            })
+            .is_empty()
+        );
     }
 }

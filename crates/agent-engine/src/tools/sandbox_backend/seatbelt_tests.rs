@@ -140,12 +140,15 @@ fn pre_refactor_single_host_mount_profile(host_mount_root: &Path, allow_network:
     } else {
         "(deny network*)\n"
     };
+    let protected_subpath_write_blocks =
+        seatbelt_protected_subpath_write_denies(&[PathBuf::from(&canonical_root)]);
     format!(
         "(version 1)\n\
          (allow default)\n\
          {network_rule}\
          (deny file-write*)\n\
          {write_allows}\n\
+         {protected_subpath_write_blocks}\
          (allow file-write-data (literal \"/dev/null\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))\n"
     )
 }
@@ -235,6 +238,41 @@ fn seatbelt_profile_mirrors_layer1_home_exclusions_and_staged_workspace_carveout
         "(allow file-read* (subpath \"{}\"))",
         staged.display()
     )));
+    assert!(
+        allows.contains("(allow file-read-metadata (literal \"/Users/alice/Library\"))"),
+        "expected strict ancestor metadata allow for ~/Library in: {allows}"
+    );
+    assert!(
+        allows.contains(
+            "(allow file-read-metadata (literal \"/Users/alice/Library/Application Support\"))"
+        ),
+        "expected strict ancestor metadata allow for ~/Library/Application Support in: {allows}"
+    );
+    assert!(
+        !allows.contains("(subpath \"/Users/alice/Library\")")
+            && !allows.contains("(allow file-read-data")
+            && !allows.contains("(allow file-read* (literal \"/Users/alice/Library\"))"),
+        "ancestor traversal rule must NEVER widen to file-read-data or subpath: {allows}"
+    );
+
+    // Staging `~/Library/Application Support/Alan` (e.g. for desktopfs `app.json`) MUST keep
+    // nested `Host Store` and `System Store` excluded.
+    let alan_dir = home.join("Library/Application Support/Alan");
+    let alan_allows = seatbelt_staged_workspace_read_allows(std::slice::from_ref(&alan_dir));
+    assert!(
+        alan_allows.contains(&format!(
+            "(require-not (subpath \"{}/Host Store\"))",
+            alan_dir.display()
+        )),
+        "expected Host Store exclusion in: {alan_allows}"
+    );
+    assert!(
+        alan_allows.contains(&format!(
+            "(require-not (subpath \"{}/System Store\"))",
+            alan_dir.display()
+        )),
+        "expected System Store exclusion in: {alan_allows}"
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -529,4 +567,335 @@ fn seatbelt_enforces_layer2_secret_read_data_redaction_while_keeping_readdir_and
             String::from_utf8_lossy(&out.stdout)
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seatbelt_blocks_unmounted_sibling_repo_and_late_symlinks_under_home_while_allowing_tls() {
+    if !super::super::seatbelt_available() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let canonical_home = std::fs::canonicalize(home.path()).unwrap();
+    let mounted_repo = canonical_home.join("repo_a");
+    let unmounted_sibling = canonical_home.join("repo_b");
+    std::fs::create_dir_all(&mounted_repo).unwrap();
+    std::fs::create_dir_all(&unmounted_sibling).unwrap();
+    std::fs::write(unmounted_sibling.join(".env"), "SIBLING_SECRET=42\n").unwrap();
+    std::fs::write(unmounted_sibling.join("private.key"), "SIBLING_KEY\n").unwrap();
+    std::fs::write(
+        unmounted_sibling.join(".env.example"),
+        "SIBLING_EXAMPLE=1\n",
+    )
+    .unwrap();
+
+    let denylist = SandboxSpec::sensitive_read_denylist_for_home(&canonical_home);
+    let mut profile = seatbelt_profile(std::slice::from_ref(&mounted_repo), &denylist, false);
+    profile.push_str(
+        &seatbelt_layer2_secret_read_denies(
+            std::slice::from_ref(&mounted_repo),
+            &denylist,
+            std::slice::from_ref(&mounted_repo),
+            &[],
+        )
+        .unwrap(),
+    );
+
+    let run = |script: String| {
+        std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &profile, "/bin/sh", "-c", &script])
+            .output()
+            .unwrap()
+    };
+
+    let example = run(format!(
+        "cat '{}'",
+        unmounted_sibling.join(".env.example").display()
+    ));
+    if !example.status.success() {
+        return; // Restricted CI runner cannot invoke sandbox-exec.
+    }
+    assert_eq!(example.stdout, b"SIBLING_EXAMPLE=1\n");
+
+    // Unmounted sibling repo Layer 2 files and runtime-created symlinks to them are blocked.
+    for cmd in [
+        format!("cat '{}'", unmounted_sibling.join(".env").display()),
+        format!("cat '{}'", unmounted_sibling.join("private.key").display()),
+        format!(
+            "ln -s '{}' '{}/late_env' && cat '{}/late_env'",
+            unmounted_sibling.join(".env").display(),
+            mounted_repo.display(),
+            mounted_repo.display()
+        ),
+        format!(
+            "ln -s '{}' '{}/late_key' && cat '{}/late_key'",
+            unmounted_sibling.join("private.key").display(),
+            mounted_repo.display(),
+            mounted_repo.display()
+        ),
+    ] {
+        let out = run(cmd.clone());
+        assert!(!out.status.success(), "Seatbelt must deny `{cmd}`");
+        assert!(out.stdout.is_empty(), "Seatbelt leaked stdout for `{cmd}`");
+    }
+
+    // System TLS root certificates remain readable.
+    if Path::new("/etc/ssl/cert.pem").exists() {
+        let tls = run("head -c 32 /etc/ssl/cert.pem".to_string());
+        assert!(tls.status.success(), "/etc/ssl/cert.pem must stay readable");
+        assert!(!tls.stdout.is_empty());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seatbelt_blocks_protected_subpath_writes_case_insensitively_while_allowing_git_index_and_memory()
+{
+    if !super::super::seatbelt_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let repo = std::fs::canonicalize(root.path()).unwrap().join("repo");
+    std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+    std::fs::create_dir_all(repo.join(".agents")).unwrap();
+    std::fs::create_dir_all(repo.join(".alan")).unwrap();
+    std::fs::write(repo.join(".git/config"), "[core]\n").unwrap();
+
+    let profile = seatbelt_profile(std::slice::from_ref(&repo), &[], false);
+    let run = |script: String| {
+        std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &profile, "/bin/sh", "-c", &script])
+            .output()
+            .unwrap()
+    };
+
+    // Normal repo + git index/commit writes succeed.
+    let allowed = run(format!(
+        "echo ok > '{0}/normal.txt' && echo idx > '{0}/.git/index' && echo msg > '{0}/.git/COMMIT_EDITMSG'",
+        repo.display()
+    ));
+    if !allowed.status.success() {
+        return;
+    }
+
+    // Direct writes (including uppercase APFS case variants) to protected subpaths fail at kernel.
+    for rel in [
+        ".git/hooks/pre-commit",
+        ".GIT/HOOKS/evil",
+        ".git/config",
+        ".git/config.lock",
+        ".agents/evil.md",
+        ".AGENTS/evil.md",
+        ".alan/evil.toml",
+        ".ALAN/evil.toml",
+    ] {
+        let target = repo.join(rel);
+        let out = run(format!("echo pwn > '{}'", target.display()));
+        assert!(
+            !out.status.success(),
+            "Seatbelt must deny kernel write to {rel}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(repo.join(".git/config")).unwrap(),
+        "[core]\n"
+    );
+
+    // Explicitly mounted `.alan` process memory dir stays writable.
+    let mem_dir = std::fs::canonicalize(root.path())
+        .unwrap()
+        .join(".alan/memory");
+    std::fs::create_dir_all(&mem_dir).unwrap();
+    let mem_profile = seatbelt_profile(std::slice::from_ref(&mem_dir), &[], false);
+    let mem_write = std::process::Command::new("/usr/bin/sandbox-exec")
+        .args([
+            "-p",
+            &mem_profile,
+            "/bin/sh",
+            "-c",
+            &format!("echo ok > '{}/note.md'", mem_dir.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        mem_write.status.success(),
+        "explicitly mounted .alan/memory root must remain writable"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seatbelt_staged_library_grant_allows_ancestor_lstat_and_sqlite_while_denying_library_escape() {
+    if !super::super::seatbelt_available() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let canonical_home = std::fs::canonicalize(home.path()).unwrap();
+    let library_dir = canonical_home.join("Library");
+    let app_support_dir = library_dir.join("Application Support");
+    let app_dir = app_support_dir.join("app.slowpage.reader");
+    let other_app_dir = app_support_dir.join("OtherApp");
+    let keychains_dir = library_dir.join("Keychains");
+    let alan_dir = app_support_dir.join("Alan");
+    let alan_host_store = alan_dir.join("Host Store");
+    let alan_system_store = alan_dir.join("System Store");
+    for dir in [
+        &app_dir,
+        &other_app_dir,
+        &keychains_dir,
+        &alan_host_store,
+        &alan_system_store,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(app_dir.join("note.txt"), "SLOWPAGE_NOTE_OK").unwrap();
+    std::fs::write(other_app_dir.join("secret.txt"), "OTHER_APP_SECRET").unwrap();
+    std::fs::write(keychains_dir.join("secret"), "KEYCHAIN_SECRET").unwrap();
+    std::fs::write(alan_dir.join("app.json"), "{\"app_id\":\"alan\"}").unwrap();
+    std::fs::write(alan_host_store.join("credentials.json"), "ALAN_HOST_SECRET").unwrap();
+    std::fs::write(alan_system_store.join("state.db"), "ALAN_SYSTEM_SECRET").unwrap();
+
+    // Seed a real WAL-mode SQLite database inside ~/Library/Application Support/<app>
+    // so the test exercises SQLite `unixFullPathname()` calling `lstat()` on strict
+    // ancestors (`~/Library`, `~/Library/Application Support`) under Seatbelt.
+    let db_path = app_dir.join("annotations.sqlite");
+    let has_sqlite3 = Path::new("/usr/bin/sqlite3").is_file();
+    if has_sqlite3 {
+        let seed = std::process::Command::new("/usr/bin/sqlite3")
+            .arg(&db_path)
+            .arg("PRAGMA journal_mode=WAL; CREATE TABLE notes (body TEXT); INSERT INTO notes VALUES ('seeded-note');")
+            .output()
+            .unwrap();
+        assert!(
+            seed.status.success(),
+            "failed to seed sqlite fixture: {}",
+            String::from_utf8_lossy(&seed.stderr)
+        );
+    }
+
+    let denylist = SandboxSpec::sensitive_read_denylist_for_home(home.path());
+    let mut rw_profile = seatbelt_profile(std::slice::from_ref(&app_dir), &denylist, false);
+    rw_profile.push_str(&seatbelt_staged_workspace_read_allows(&[
+        app_dir.clone(),
+        alan_dir.clone(),
+    ]));
+
+    let run_rw = |script: String| {
+        std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &rw_profile, "/bin/sh", "-c", &script])
+            .output()
+            .unwrap()
+    };
+
+    // Probe sandbox-exec usability; skip cleanly on restricted runners.
+    let note_out = run_rw(format!("cat '{}'", app_dir.join("note.txt").display()));
+    if !note_out.status.success() {
+        return;
+    }
+    assert_eq!(note_out.stdout, b"SLOWPAGE_NOTE_OK");
+
+    // Strict ancestor `lstat()` traversal succeeds on ~/Library and ~/Library/Application Support.
+    for ancestor in [&library_dir, &app_support_dir] {
+        let stat_out = run_rw(format!("/usr/bin/stat -f %p '{}'", ancestor.display()));
+        assert!(
+            stat_out.status.success(),
+            "lstat() on strict ancestor {} must succeed under Seatbelt: {}",
+            ancestor.display(),
+            String::from_utf8_lossy(&stat_out.stderr)
+        );
+    }
+
+    // Real SQLite open + WAL write + read inside granted ~/Library/Application Support/<app>.
+    if has_sqlite3 {
+        let sqlite_out = run_rw(format!(
+            "/usr/bin/sqlite3 '{}' \"INSERT INTO notes VALUES ('confined-reply'); SELECT body FROM notes ORDER BY rowid;\"",
+            db_path.display()
+        ));
+        assert!(
+            sqlite_out.status.success(),
+            "sqlite3 inside granted ~/Library/Application Support/<app> must succeed: {}",
+            String::from_utf8_lossy(&sqlite_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&sqlite_out.stdout);
+        assert!(
+            stdout.contains("seeded-note"),
+            "unexpected stdout: {stdout}"
+        );
+        assert!(
+            stdout.contains("confined-reply"),
+            "unexpected stdout: {stdout}"
+        );
+    }
+
+    // Staged `~/Library/Application Support/Alan/app.json` stays readable while nested
+    // Alan `Host Store` / `System Store` remain kernel-denied.
+    let alan_manifest = run_rw(format!("cat '{}'", alan_dir.join("app.json").display()));
+    assert!(alan_manifest.status.success());
+    assert_eq!(alan_manifest.stdout, b"{\"app_id\":\"alan\"}");
+
+    // Surrounding `~/Library` listing (`readdir`), sibling `lstat`/`cat`, Keychains,
+    // and nested Alan stores MUST all fail closed (EPERM).
+    for denied_cmd in [
+        format!("/bin/ls '{}'", library_dir.display()),
+        format!("/bin/ls '{}'", app_support_dir.display()),
+        format!("/usr/bin/stat -f %p '{}'", keychains_dir.display()),
+        format!("cat '{}'", keychains_dir.join("secret").display()),
+        format!("cat '{}'", other_app_dir.join("secret.txt").display()),
+        format!(
+            "cat '{}'",
+            alan_host_store.join("credentials.json").display()
+        ),
+        format!("cat '{}'", alan_system_store.join("state.db").display()),
+    ] {
+        let out = run_rw(denied_cmd.clone());
+        assert!(
+            !out.status.success(),
+            "Seatbelt must fail closed for `{denied_cmd}` (stdout={:?})",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "Seatbelt leaked stdout for `{denied_cmd}`: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // `:ro` staged grant: ancestor lstat + file read succeed; writes and `~/Library` readdir fail.
+    let mut ro_spec = SandboxSpec::from_host_mounts(&[crate::tools::SandboxHostMount {
+        namespace_path: PathBuf::from("/host/grant-dir-0"),
+        host_path: app_dir.clone(),
+        access: crate::tools::ReifiedMountAccess::ReadOnly,
+    }]);
+    ro_spec.read_denylist = denylist;
+    let mut ro_profile = seatbelt_profile(&ro_spec.writable_roots, &ro_spec.read_denylist, false);
+    ro_profile.push_str(&seatbelt_staged_workspace_read_allows(
+        std::slice::from_ref(&app_dir),
+    ));
+    ro_profile.push_str(&seatbelt_read_only(&ro_spec));
+    let run_ro = |script: String| {
+        std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &ro_profile, "/bin/sh", "-c", &script])
+            .output()
+            .unwrap()
+    };
+    let ro_stat = run_ro(format!("/usr/bin/stat -f %p '{}'", library_dir.display()));
+    assert!(
+        ro_stat.status.success(),
+        "ro grant must still permit lstat() on ~/Library"
+    );
+    let ro_read = run_ro(format!("cat '{}'", app_dir.join("note.txt").display()));
+    assert!(ro_read.status.success());
+    assert_eq!(ro_read.stdout, b"SLOWPAGE_NOTE_OK");
+    let ro_write = run_ro(format!(
+        "echo blocked > '{}'",
+        app_dir.join("blocked.txt").display()
+    ));
+    assert!(
+        !ro_write.status.success(),
+        "ro grant must block writes inside granted ~/Library/Application Support/<app>"
+    );
+    assert!(!app_dir.join("blocked.txt").exists());
+    let ro_ls_lib = run_ro(format!("/bin/ls '{}'", library_dir.display()));
+    assert!(!ro_ls_lib.status.success());
+    assert!(ro_ls_lib.stdout.is_empty());
 }

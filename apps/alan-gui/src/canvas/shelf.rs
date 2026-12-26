@@ -343,6 +343,10 @@ fn morning_brief_capsule(store: Store) -> View {
         ))
 }
 
+fn inline_attention_key(item: &(usize, usize, crate::state::Attention)) -> String {
+    item.2.identity()
+}
+
 /// Renders the Unified Docked Activity Shelf fused above `composer_frame`.
 /// Returns empty (`0px`, zero chrome) when all 6 slots are idle.
 pub(super) fn render(store: Store) -> impl IntoElement {
@@ -399,10 +403,13 @@ pub(super) fn render(store: Store) -> impl IntoElement {
                             .into_iter()
                             .collect::<Vec<_>>()
                     },
-                    |(idx, total, a)| format!("{idx}/{total}:{}", a.identity()),
+                    inline_attention_key,
                     move |item, _| {
-                        let (idx, total, att) = item.get();
-                        crate::decision::render_inline(store, att, Some((idx, total)))
+                        let (_, _, att) = item.get_untracked();
+                        crate::decision::render_inline(store, att, move || {
+                            let (idx, total, _) = item.get();
+                            Some((idx, total))
+                        })
                     },
                 ))
             }))
@@ -537,5 +544,71 @@ mod tests {
                 removed: 1,
             })
         );
+    }
+
+    #[test]
+    fn inline_attention_key_stays_stable_when_pager_total_changes() {
+        let req = crate::model::PendingRequest::from_files("r1", "confirmation", "Approve?", "{}");
+        let att = crate::state::Attention {
+            key: "b1".into(),
+            agent: "/agent/8".into(),
+            instance_label: "alan".into(),
+            source: "/agent/8/requests/r1".into(),
+            request: req,
+        };
+        assert_eq!(
+            inline_attention_key(&(0, 2, att.clone())),
+            inline_attention_key(&(0, 3, att.clone()))
+        );
+        assert_eq!(
+            inline_attention_key(&(0, 2, att.clone())),
+            inline_attention_key(&(1, 3, att.clone()))
+        );
+
+        let mounts = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let mounts_for_mount = std::rc::Rc::clone(&mounts);
+        let (mut harness, pager_sig) = nsh_ui_sdk::AgentCoreHarness::mount_with(move || {
+            let store = Store::new();
+            let pager_sig = signal((0usize, 2usize, att));
+            let v = column().child(each(
+                move || vec![pager_sig.get()],
+                inline_attention_key,
+                move |item, _| {
+                    mounts_for_mount.set(mounts_for_mount.get() + 1);
+                    let (_, _, a) = item.get_untracked();
+                    crate::decision::render_inline(store, a, move || {
+                        let (idx, total, _) = item.get();
+                        Some((idx, total))
+                    })
+                },
+            ));
+            (v, pager_sig)
+        });
+        let initial_mounts = mounts.get();
+        assert_eq!(initial_mounts, 1, "initial decision should mount once");
+        harness.with_agent(move |_| {
+            pager_sig.update(|entry| entry.1 = 3);
+        });
+        harness.flush_tasks();
+        assert_eq!(
+            mounts.get(),
+            initial_mounts,
+            "adding another child yield must update pager reactively without remounting the inline decision"
+        );
+        // Switching to a genuinely different decision identity remounts for the new decision.
+        let other_req =
+            crate::model::PendingRequest::from_files("r2", "confirmation", "Other?", "{}");
+        let other_att = crate::state::Attention {
+            key: "b1".into(),
+            agent: "/agent/12".into(),
+            instance_label: "alan".into(),
+            source: "/agent/12/requests/r2".into(),
+            request: other_req,
+        };
+        harness.with_agent(move |_| {
+            pager_sig.set((1, 3, other_att));
+        });
+        harness.flush_tasks();
+        assert_eq!(mounts.get(), initial_mounts + 1);
     }
 }

@@ -1,7 +1,6 @@
-//! Workstation Host Mount export, quiescable `/mnt/personal` wrapper, and combined
-//! [`ToolExecutionAdapter`] enabling shared `! cd` and read-only/read-write sandbox enforcement
-//! across `/mnt/personal`, optional guarded `/mnt/workstation`, and any additional native Host
-//! Mount grants.
+//! Workstation Host Mount export and combined [`ToolExecutionAdapter`] enabling shared `! cd`
+//! and read-only/read-write sandbox enforcement across `/mnt/personal`, optional guarded
+//! `/mnt/workstation`, and any additional native Host Mount grants.
 
 use std::any::Any;
 use std::path::{Component, Path, PathBuf};
@@ -10,96 +9,26 @@ use std::sync::Arc;
 use alan_agent_engine::tools::{
     ReifiedMountAccess, Sandbox, SandboxHostMount, SandboxSpec, ToolExecutionAdapter,
 };
-use alan_ap::{
-    ErrorCode, Fid, FileKind, FileServer, InProcessTransport, Offset, OpenMode, Qid, Stat,
-};
+use alan_ap::{ErrorCode, InProcessTransport};
 use alan_hostfs::HostDirFs;
 use alan_service_manager::{
     HostMountAccess, HostMountExport, HostMountExportAdapter, HostMountToolProjection,
     PackageScriptProjection,
 };
 use anyhow::{Context, Result, bail, ensure};
-use async_trait::async_trait;
-use tokio::sync::RwLock;
 
 use crate::host_mounts::{
     NativeHostMountExportAdapter, native_export_host_path, native_export_is_staged_workspace,
 };
 
-/// Wrapper around a [`FileServer`] for `/mnt/personal` that shares a read lock across active
-/// `aP` operations so online VM snapshots can acquire an exclusive write lock and drain
-/// in-flight `/mnt/personal` mutations before cloning `disk/`.
-pub(crate) struct QuiescablePersonalFs {
-    inner: Arc<dyn FileServer>,
-    quiesce_gate: Arc<RwLock<()>>,
-}
-
-impl QuiescablePersonalFs {
-    pub(crate) fn new(inner: Arc<dyn FileServer>, quiesce_gate: Arc<RwLock<()>>) -> Self {
-        Self {
-            inner,
-            quiesce_gate,
-        }
-    }
-}
-
-#[async_trait]
-impl FileServer for QuiescablePersonalFs {
-    async fn walk(&self, fid: Fid, newfid: Fid, names: &[String]) -> Result<Qid, ErrorCode> {
-        let _guard = self.quiesce_gate.read().await;
-        self.inner.walk(fid, newfid, names).await
-    }
-
-    async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
-        let _guard = self.quiesce_gate.read().await;
-        self.inner.open(fid, mode).await
-    }
-
-    async fn create(
-        &self,
-        fid: Fid,
-        newfid: Fid,
-        name: &str,
-        kind: FileKind,
-    ) -> Result<Qid, ErrorCode> {
-        let _guard = self.quiesce_gate.read().await;
-        self.inner.create(fid, newfid, name, kind).await
-    }
-
-    async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
-        let _guard = self.quiesce_gate.read().await;
-        self.inner.read(fid, offset, count).await
-    }
-
-    async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
-        let _guard = self.quiesce_gate.read().await;
-        self.inner.write(fid, offset, data).await
-    }
-
-    async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
-        let _guard = self.quiesce_gate.read().await;
-        self.inner.stat(fid).await
-    }
-
-    async fn remove(&self, fid: Fid) -> Result<(), ErrorCode> {
-        let _guard = self.quiesce_gate.read().await;
-        self.inner.remove(fid).await
-    }
-
-    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
-        let _guard = self.quiesce_gate.read().await;
-        self.inner.clunk(fid).await
-    }
-}
-
-/// Host Mount export backing a Local VM Workstation's `/mnt/personal` (quiescable RW) or
-/// optional Secret-Guard `/mnt/workstation` (RO) mount so `HostMountService::reconcile` and
+/// Host Mount export backing a Local VM Workstation's `/mnt/personal` (RW) or optional
+/// Secret-Guard `/mnt/workstation` (RO) mount so `HostMountService::reconcile` and
 /// standalone `! cd` resolve directories cleanly without separate Host Mount grants.
-pub(crate) struct WorkstationMountExport {
+pub struct WorkstationMountExport {
     tree: Arc<HostDirFs>,
     host_root: PathBuf,
     maximum_access: HostMountAccess,
-    quiesce_gate: Option<Arc<RwLock<()>>>,
+    is_personal: bool,
     read_denylist: Vec<PathBuf>,
 }
 
@@ -107,27 +36,25 @@ impl std::fmt::Debug for WorkstationMountExport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WorkstationMountExport")
             .field("maximum_access", &self.maximum_access)
-            .field("quiescable", &self.quiesce_gate.is_some())
+            .field("is_personal", &self.is_personal)
             .finish()
     }
 }
 
 impl WorkstationMountExport {
-    pub(crate) fn quiescable_personal(
-        tree: Arc<HostDirFs>,
-        host_root: PathBuf,
-        quiesce_gate: Arc<RwLock<()>>,
-    ) -> Self {
+    /// Construct a read-write export for a Workstation's persistent `/mnt/personal` volume.
+    pub fn personal(tree: Arc<HostDirFs>, host_root: PathBuf) -> Self {
         Self {
             tree,
             host_root,
             maximum_access: HostMountAccess::ReadWrite,
-            quiesce_gate: Some(quiesce_gate),
+            is_personal: true,
             read_denylist: Vec::new(),
         }
     }
 
-    pub(crate) fn host_projection(
+    /// Construct a read-only Secret-Guard export for an optional Workstation host projection.
+    pub fn host_projection(
         tree: Arc<HostDirFs>,
         host_root: PathBuf,
         read_denylist: Vec<PathBuf>,
@@ -136,7 +63,7 @@ impl WorkstationMountExport {
             tree,
             host_root,
             maximum_access: HostMountAccess::ReadOnly,
-            quiesce_gate: None,
+            is_personal: false,
             read_denylist,
         }
     }
@@ -144,23 +71,11 @@ impl WorkstationMountExport {
 
 impl HostMountExport for WorkstationMountExport {
     fn file_tree(&self) -> InProcessTransport {
-        match &self.quiesce_gate {
-            Some(gate) => InProcessTransport::new(Arc::new(QuiescablePersonalFs::new(
-                self.tree.clone(),
-                gate.clone(),
-            ))),
-            None => InProcessTransport::new(self.tree.clone()),
-        }
+        InProcessTransport::new(self.tree.clone())
     }
 
     fn file_tree_for_process(&self, pid: u64) -> InProcessTransport {
-        let scoped = self.tree.scoped_for_caller(pid);
-        match &self.quiesce_gate {
-            Some(gate) => {
-                InProcessTransport::new(Arc::new(QuiescablePersonalFs::new(scoped, gate.clone())))
-            }
-            None => InProcessTransport::new(scoped),
-        }
+        InProcessTransport::new(self.tree.scoped_for_caller(pid))
     }
 
     fn revoke(&self) {
@@ -211,7 +126,7 @@ impl std::fmt::Debug for ResolvedWorkstationMount {
 /// constructing one combined [`Sandbox`] preserving every mount's exact read-only/read-write
 /// access and Layer 1 read denylist.
 #[derive(Debug, Default)]
-pub(crate) struct WorkstationHostMountExportAdapter;
+pub struct WorkstationHostMountExportAdapter;
 
 impl HostMountExportAdapter for WorkstationHostMountExportAdapter {
     fn tool_execution_adapter(
@@ -259,8 +174,7 @@ impl HostMountExportAdapter for WorkstationHostMountExportAdapter {
                 // ancestor Layer 1 denials (`System Store`, `~/Library`) so native read-only
                 // tools (`grep`/`glob`) can inspect `/mnt/personal` without weakening denials
                 // on the rest of `System Store` or `~/Library`. Never exempt Host projections.
-                if ws_export.quiesce_gate.is_some()
-                    && !exempt_roots.iter().any(|r| r == &ws_export.host_root)
+                if ws_export.is_personal && !exempt_roots.iter().any(|r| r == &ws_export.host_root)
                 {
                     exempt_roots.push(ws_export.host_root.clone());
                 }
@@ -403,7 +317,154 @@ impl WorkstationToolExecutionAdapter {
         let canonical_suffix = host_path
             .strip_prefix(&mount.host_root)
             .context("checked workstation mount containment")?;
+        let canonical_rel_segments: Vec<String> = canonical_suffix
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        ensure!(
+            !mount.tree.is_layer1_excluded(&canonical_rel_segments),
+            "directory `{}` is excluded by Secret Guard policy",
+            namespace_path.display()
+        );
         Ok(mount.namespace_path.join(canonical_suffix))
+    }
+
+    fn ensure_canonical_path_not_layer1_excluded(
+        mount: &ResolvedWorkstationMount,
+        suffix: &Path,
+        display_path: &Path,
+    ) -> Result<()> {
+        // Iteratively expand all symlinks (including dangling, chained, and relative targets)
+        // component-by-component with a bounded hop count, failing closed on loops or metadata
+        // errors, then enforce BOTH `mount.host_root` containment and Layer 1 Secret Guard policy.
+        const MAX_SYMLINK_HOPS: usize = 40;
+        let mut queue: std::collections::VecDeque<std::ffi::OsString> = suffix
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(part) => Some(part.to_os_string()),
+                Component::ParentDir => Some(std::ffi::OsString::from("..")),
+                Component::CurDir => None,
+                Component::RootDir | Component::Prefix(_) => None,
+            })
+            .collect();
+        let mut current = mount.host_root.clone();
+        let mut hops = 0usize;
+
+        while let Some(part) = queue.pop_front() {
+            if part == "." {
+                continue;
+            }
+            if part == ".." {
+                if current != Path::new("/") {
+                    current.pop();
+                }
+                continue;
+            }
+            let candidate = current.join(&part);
+            match std::fs::symlink_metadata(&candidate) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    hops += 1;
+                    ensure!(
+                        hops <= MAX_SYMLINK_HOPS,
+                        "symlink loop resolving path `{}`",
+                        display_path.display()
+                    );
+                    let target = std::fs::read_link(&candidate).with_context(|| {
+                        format!("cannot read symlink for path `{}`", display_path.display())
+                    })?;
+                    let mut expanded = Vec::new();
+                    for comp in target.components() {
+                        match comp {
+                            Component::RootDir => {
+                                current = PathBuf::from("/");
+                            }
+                            Component::CurDir => {}
+                            Component::ParentDir => {
+                                expanded.push(std::ffi::OsString::from(".."));
+                            }
+                            Component::Normal(seg) => expanded.push(seg.to_os_string()),
+                            Component::Prefix(_) => {
+                                bail!(
+                                    "unsupported symlink target prefix in `{}`",
+                                    display_path.display()
+                                )
+                            }
+                        }
+                    }
+                    for seg in expanded.into_iter().rev() {
+                        queue.push_front(seg);
+                    }
+                }
+                Ok(_) => {
+                    current = candidate;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    current = candidate;
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "cannot inspect path `{}` for Secret Guard verification",
+                            display_path.display()
+                        )
+                    });
+                }
+            }
+        }
+
+        // Canonicalize the deepest existing ancestor (e.g. normalizing macOS APFS case or `/tmp`)
+        // while failing closed on any unexpected canonicalization error on an existing path.
+        let mut anc = current.as_path();
+        let mut missing_tail: Vec<String> = Vec::new();
+        while !anc.exists() && anc.symlink_metadata().is_err() {
+            if let Some(name) = anc.file_name() {
+                missing_tail.push(name.to_string_lossy().into_owned());
+            }
+            match anc.parent() {
+                Some(parent) if parent != anc => anc = parent,
+                _ => break,
+            }
+        }
+        let resolved_base = if anc.symlink_metadata().is_ok() {
+            dunce::canonicalize(anc).with_context(|| {
+                format!(
+                    "cannot canonicalize ancestor for path `{}`",
+                    display_path.display()
+                )
+            })?
+        } else {
+            anc.to_path_buf()
+        };
+        let mut final_path = resolved_base;
+        for tail in missing_tail.into_iter().rev() {
+            final_path.push(tail);
+        }
+
+        ensure!(
+            final_path.starts_with(&mount.host_root),
+            "path `{}` resolves outside workstation mount {}",
+            display_path.display(),
+            mount.namespace_path.display()
+        );
+        let canonical_suffix = final_path
+            .strip_prefix(&mount.host_root)
+            .context("checked workstation mount containment")?;
+        let canonical_segments: Vec<String> = canonical_suffix
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        ensure!(
+            !mount.tree.is_layer1_excluded(&canonical_segments),
+            "path `{}` is excluded by Secret Guard policy",
+            display_path.display()
+        );
+        Ok(())
     }
 }
 
@@ -462,6 +523,7 @@ impl ToolExecutionAdapter for WorkstationToolExecutionAdapter {
                 "path `{}` is excluded by Secret Guard policy",
                 normalized.display()
             );
+            Self::ensure_canonical_path_not_layer1_excluded(mount, suffix, &normalized)?;
             return Ok(mount.host_root.join(suffix));
         }
         if let Some(native) = &self.native_fallback {

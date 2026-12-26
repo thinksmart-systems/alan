@@ -331,7 +331,7 @@ impl FileServer for HostMountFs {
             let state = fids.get(&fid).ok_or(ErrorCode::NotFound)?;
             (state.node.clone(), state.clone_id.clone(), state.mode)
         };
-        if !matches!(mode, Some(OpenMode::Read | OpenMode::ReadWrite)) {
+        if !mode.is_some_and(OpenMode::is_read) {
             return Err(ErrorCode::NoAccess);
         }
         if let Some(id) = clone_id {
@@ -355,7 +355,7 @@ impl FileServer for HostMountFs {
     async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
         let mut fids = self.fids.lock().await;
         let state = fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
-        if !matches!(state.mode, Some(OpenMode::Write | OpenMode::ReadWrite)) {
+        if !state.mode.is_some_and(OpenMode::is_write) {
             return Err(ErrorCode::NoAccess);
         }
         let start = usize::try_from(offset).map_err(|_| ErrorCode::BadRequest)?;

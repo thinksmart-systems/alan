@@ -1,0 +1,21 @@
+id: rust-no-duplicate-reserved-mnt-roots
+valid:
+  - |
+    use crate::runtime::embed_mounts::RESERVED_MNT_ROOTS;
+    fn check(name: &str) -> bool {
+        RESERVED_MNT_ROOTS.contains(&name)
+    }
+  - |
+    const ALLOWED_PATHS: &[&str] = &["/mnt/custom"];
+  - |
+    #[cfg(test)]
+    mod tests {
+        const RESERVED_MNT_ROOTS: &[&str] = &["catalog"];
+    }
+invalid:
+  - |
+    const RESERVED_MNT_ROOTS: &[&str] = &["catalog", "mem"];
+  - |
+    pub(crate) const RESERVED_MOUNT_NAMESPACE_ROOTS: &[&str] = &["catalog", "desktop"];
+  - |
+    const RESERVED_MNT_NAMES: &[&str] = &["branch", "catalog"];

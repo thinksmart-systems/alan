@@ -283,6 +283,7 @@ pub struct PairResponse {
 struct PendingSecret {
     expires_at: Instant,
     host_label: String,
+    allowed_role: PeerRole,
 }
 
 /// In-memory registry of active short-lived single-use pairing secrets on the host.
@@ -297,8 +298,20 @@ impl PendingPairingRegistry {
         Self::default()
     }
 
-    /// Generate and register a fresh cryptographically random single-use secret.
+    /// Generate and register a fresh cryptographically random single-use secret
+    /// authorizing [`PeerRole::Standard`].
     pub fn issue(&self, ttl: Duration, host_label: String) -> String {
+        self.issue_with_role(ttl, host_label, PeerRole::Standard)
+    }
+
+    /// Generate and register a fresh cryptographically random single-use secret
+    /// bound strictly to `allowed_role`.
+    pub fn issue_with_role(
+        &self,
+        ttl: Duration,
+        host_label: String,
+        allowed_role: PeerRole,
+    ) -> String {
         let mut bytes = [0u8; 24];
         rand::rng().fill(&mut bytes);
         let secret = hex::encode(bytes);
@@ -313,6 +326,7 @@ impl PendingPairingRegistry {
             PendingSecret {
                 expires_at,
                 host_label,
+                allowed_role,
             },
         );
         secret
@@ -320,8 +334,9 @@ impl PendingPairingRegistry {
 
     /// Consume a pairing secret once if it exists and has not expired.
     ///
-    /// Returns `Ok(host_label)` on success, or an error if expired, unknown, or already used.
-    pub fn consume(&self, candidate: &str) -> Result<String> {
+    /// Returns `Ok((host_label, allowed_role))` on success, or an error if expired,
+    /// unknown, or already used.
+    pub fn consume(&self, candidate: &str) -> Result<(String, PeerRole)> {
         let mut guard = self
             .secrets
             .lock()
@@ -342,7 +357,7 @@ impl PendingPairingRegistry {
         if Instant::now() > entry.expires_at {
             anyhow::bail!("pairing secret has expired");
         }
-        Ok(entry.host_label)
+        Ok((entry.host_label, entry.allowed_role))
     }
 
     /// Count currently unexpired pending pairing secrets.

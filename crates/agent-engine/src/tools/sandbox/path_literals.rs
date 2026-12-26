@@ -2,7 +2,7 @@ use super::path_safety::PROTECTED_SUBPATHS;
 use super::shell_syntax::{ShellToken, shell_commands};
 use alan_agent_protocol::ToolCapability;
 use std::ops::Range;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TokenPathRole {
@@ -563,10 +563,11 @@ pub(super) fn looks_like_path_token(token: &str) -> bool {
 }
 
 pub(super) fn looks_like_bare_protected_subpath_token(token: &str) -> bool {
+    let trimmed = token.trim_end_matches('/');
     PROTECTED_SUBPATHS
         .iter()
         .copied()
-        .any(|protected| token.trim_end_matches('/') == protected)
+        .any(|protected| super::path_safety::protected_subpath_matches(protected, trimmed))
 }
 
 pub(super) fn path_like_subtokens(token: &str) -> Vec<&str> {
@@ -621,20 +622,4 @@ pub(super) fn is_allowed_absolute_command_path(path: &Path) -> bool {
         path.to_str(),
         Some("/dev/null" | "/dev/stdin" | "/dev/stdout" | "/dev/stderr")
     )
-}
-
-pub(super) fn lexically_normalize_path(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-            Component::RootDir => normalized.push(component.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            Component::Normal(part) => normalized.push(part),
-        }
-    }
-    normalized
 }

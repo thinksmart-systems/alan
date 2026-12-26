@@ -1,6 +1,6 @@
 //! CLI bridge and `alan remote proxy` child-process runner for `apps/alan-gui`.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,15 +15,138 @@ use crate::companion::bridge::{
     CompanionBridgeCommand, CompanionBridgeEvent, encode_bridge_command, parse_bridge_event_line,
 };
 use crate::discovery::{Candidate, HostStatus, MIN_CLIENT_PROTOCOL};
-use crate::host_runner::{await_exit, resolve_alan_bin};
+#[cfg(test)]
+pub(crate) use crate::host_runner::MAX_STDERR_TAIL_BYTES;
+pub(crate) use crate::host_runner::spawn_stderr_drain;
+use crate::host_runner::{await_exit, cleanup_child_on_drop, resolve_alan_bin};
 
-use super::{
-    PairedPeerDto, PairingTokenDto, RemotePeersReport, RemoteRevokeReport, RemoteStatusReport,
-};
+use super::{PairedPeerDto, RemotePeersReport, RemoteRevokeReport, RemoteStatusReport};
+
+/// Mirror of `alan_os_host::remote_iroh::SleepAssertionStatus`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SleepGuardState {
+    Active,
+    SkippedOnBattery,
+    #[default]
+    Disabled,
+    UnsupportedPlatform,
+}
+
+impl SleepGuardState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Active => "Awake on AC",
+            Self::SkippedOnBattery => "On battery (sleep allowed)",
+            Self::Disabled => "Sleep guard off",
+            Self::UnsupportedPlatform => "Sleep guard unavailable",
+        }
+    }
+
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::SkippedOnBattery => "skipped_on_battery",
+            Self::Disabled => "disabled",
+            Self::UnsupportedPlatform => "unsupported_platform",
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        self == Self::Active
+    }
+}
+
+/// Role explicitly authorized by a single-use pairing token issued from Settings → Remote.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PairingRole {
+    /// Standard remote peer (least-privilege default).
+    #[default]
+    Standard,
+    /// Alan iOS mobile companion (`owner_mobile`).
+    OwnerMobile,
+    /// Owner Companion Mac (`owner_companion`).
+    OwnerCompanion,
+}
+
+impl PairingRole {
+    pub const ALL: [Self; 3] = [Self::Standard, Self::OwnerMobile, Self::OwnerCompanion];
+
+    pub fn cli_arg(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::OwnerMobile => "owner-mobile",
+            Self::OwnerCompanion => "owner-companion",
+        }
+    }
+
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::OwnerMobile => "owner_mobile",
+            Self::OwnerCompanion => "owner_companion",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard Peer",
+            Self::OwnerMobile => "Alan iOS",
+            Self::OwnerCompanion => "Owner Companion",
+        }
+    }
+
+    pub fn parse_wire(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "standard" => Some(Self::Standard),
+            "owner_mobile" | "owner-mobile" => Some(Self::OwnerMobile),
+            "owner_companion" | "owner-companion" => Some(Self::OwnerCompanion),
+            _ => None,
+        }
+    }
+}
+
+/// Short-lived single-use pairing token & vector QR path from `alan remote pair --json`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct PairingTokenDto {
+    pub token: String,
+    #[serde(default)]
+    pub role: String,
+    pub host_node_id: String,
+    #[serde(default)]
+    pub relay_hint: Option<String>,
+    #[serde(default)]
+    pub ttl_secs: u64,
+    #[serde(default)]
+    pub qr_size: usize,
+    #[serde(default)]
+    pub qr_svg_path: String,
+}
+
+impl PairingTokenDto {
+    pub fn cli_join_command(&self) -> String {
+        if self.role == "owner_companion" {
+            format!("alan remote pair --join \"{}\" --companion", self.token)
+        } else {
+            format!("alan remote pair --join \"{}\"", self.token)
+        }
+    }
+
+    pub fn is_owner_mobile(&self) -> bool {
+        self.role == "owner_mobile"
+    }
+
+    pub fn role_label(&self) -> &'static str {
+        match self.role.as_str() {
+            "owner_mobile" => "Alan iOS · Owner Mobile",
+            "owner_companion" => "Owner Companion",
+            _ => "Standard Peer",
+        }
+    }
+}
 
 const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const PROXY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
-pub(crate) const MAX_STDERR_TAIL_BYTES: usize = 4 * 1024;
 
 /// Structured failure from launching `alan remote proxy`, preserving whether the failure
 /// means the remote host is offline/unreachable versus an auth/revocation/configuration error.
@@ -37,51 +160,6 @@ impl std::fmt::Display for ProxySpawnFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.reason)
     }
-}
-
-/// Continuously drain a child's `stderr` reader in a background thread so OS pipe buffers
-/// never fill and deadlock long-lived proxy sessions. While `capture_tail` is true, keeps
-/// a bounded tail (up to `MAX_STDERR_TAIL_BYTES`) for pre-ready diagnostics; once flipped
-/// false, discards all subsequent bytes cleanly until EOF.
-pub(crate) fn spawn_stderr_drain<R: Read + Send + 'static>(
-    mut reader: R,
-    capture_tail: Arc<AtomicBool>,
-) -> (Arc<Mutex<Vec<u8>>>, Option<std::thread::JoinHandle<()>>) {
-    let tail = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let tail_writer = Arc::clone(&tail);
-    let handle = std::thread::Builder::new()
-        .name("alan-remote-proxy-stderr".into())
-        .spawn(move || {
-            let mut buf = [0u8; 2048];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if capture_tail.load(Ordering::Relaxed) {
-                            let mut guard = tail_writer
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            let slice = &buf[..n];
-                            if slice.len() >= MAX_STDERR_TAIL_BYTES {
-                                guard.clear();
-                                guard.extend_from_slice(
-                                    &slice[slice.len() - MAX_STDERR_TAIL_BYTES..],
-                                );
-                            } else {
-                                let overflow = (guard.len() + slice.len())
-                                    .saturating_sub(MAX_STDERR_TAIL_BYTES);
-                                if overflow > 0 {
-                                    guard.drain(..overflow);
-                                }
-                                guard.extend_from_slice(slice);
-                            }
-                        }
-                    }
-                }
-            }
-        })
-        .ok();
-    (tail, handle)
 }
 
 #[derive(Debug, Deserialize)]
@@ -162,6 +240,56 @@ pub struct RemoteProxy {
     child: Child,
 }
 
+pub(crate) fn build_proxy_args(peer: &str, lease_id: Option<&str>) -> Vec<String> {
+    let mut args = vec!["remote".to_string(), "proxy".to_string()];
+    if let Some(lease) = lease_id.map(str::trim).filter(|id| !id.is_empty()) {
+        args.push(format!("--lease={lease}"));
+    }
+    args.push("--".to_string());
+    args.push(peer.trim().to_string());
+    args
+}
+
+pub(crate) fn build_issue_pairing_token_args(role: PairingRole) -> Vec<String> {
+    vec![
+        "remote".to_string(),
+        "pair".to_string(),
+        "--role".to_string(),
+        role.cli_arg().to_string(),
+        "--json".to_string(),
+    ]
+}
+
+pub(crate) fn build_join_peer_args(
+    token: &str,
+    label: Option<&str>,
+    as_companion: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "remote".to_string(),
+        "pair".to_string(),
+        format!("--join={}", token.trim()),
+        "--json".to_string(),
+    ];
+    if as_companion {
+        args.push("--companion".to_string());
+    }
+    if let Some(l) = label.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(format!("--label={l}"));
+    }
+    args
+}
+
+pub(crate) fn build_revoke_peer_args(peer_id: &str) -> Vec<String> {
+    vec![
+        "remote".to_string(),
+        "revoke".to_string(),
+        "--json".to_string(),
+        "--".to_string(),
+        peer_id.trim().to_string(),
+    ]
+}
+
 impl RemoteProxy {
     pub fn spawn(
         peer: &str,
@@ -172,11 +300,7 @@ impl RemoteProxy {
             reason: "could not locate `alan` binary beside Alan.app, in ALAN_BIN, or on PATH"
                 .into(),
         })?;
-        let mut args = vec!["remote".to_string(), "proxy".to_string(), peer.to_string()];
-        if let Some(lease) = lease_id.filter(|id| !id.trim().is_empty()) {
-            args.push("--lease".to_string());
-            args.push(lease.to_string());
-        }
+        let args = build_proxy_args(peer, lease_id);
         let mut child = Command::new(&bin)
             .args(&args)
             .stdin(Stdio::piped())
@@ -188,7 +312,7 @@ impl RemoteProxy {
                 reason: format!("launch `{}` remote proxy: {err}", bin.display()),
             })?;
 
-        let stdin = child.stdin.take();
+        let mut stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or_else(|| ProxySpawnFailure {
             offline: false,
             reason: "remote proxy stdout missing".into(),
@@ -292,14 +416,13 @@ impl RemoteProxy {
         let ready = match rx.recv_timeout(PROXY_CONNECT_TIMEOUT) {
             Ok(Ok(parsed)) => parsed,
             Ok(Err(err)) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                capture_stderr.store(false, Ordering::Relaxed);
+                cleanup_child_on_drop(&mut stdin, &mut child);
                 return Err(err);
             }
             Err(_) => {
                 capture_stderr.store(false, Ordering::Relaxed);
-                let _ = child.kill();
-                let _ = child.wait();
+                cleanup_child_on_drop(&mut stdin, &mut child);
                 return Err(ProxySpawnFailure {
                     offline: true,
                     reason: format!(
@@ -353,6 +476,24 @@ impl RemoteProxy {
         )
         .with_context(|| format!("Remote peer {}", self.ready.device_label))
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_child(ready: ParsedRemoteReady, child: Child) -> Self {
+        let mut child = child;
+        let stdin = child.stdin.take();
+        Self {
+            ready,
+            stdin,
+            companion_listener: Arc::new(Mutex::new(None)),
+            child,
+        }
+    }
+}
+
+impl Drop for RemoteProxy {
+    fn drop(&mut self) {
+        cleanup_child_on_drop(&mut self.stdin, &mut self.child);
+    }
 }
 
 pub fn fetch_remote_status_sync() -> Result<RemoteStatusReport> {
@@ -371,8 +512,10 @@ pub fn set_remote_reachability_sync(enabled: bool) -> Result<RemoteStatusReport>
     serde_json::from_str(&raw).with_context(|| format!("decode `alan remote {sub} --json`"))
 }
 
-pub fn issue_pairing_token_sync() -> Result<PairingTokenDto> {
-    let raw = run_alan_sync(&["remote", "pair", "--json"])?;
+pub fn issue_pairing_token_sync(role: PairingRole) -> Result<PairingTokenDto> {
+    let args = build_issue_pairing_token_args(role);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let raw = run_alan_sync(&refs)?;
     serde_json::from_str(&raw).context("decode `alan remote pair --json`")
 }
 
@@ -381,21 +524,16 @@ pub fn join_remote_peer_sync(
     label: Option<&str>,
     as_companion: bool,
 ) -> Result<PairedPeerDto> {
-    let mut args = vec!["remote", "pair", "--join", token.trim(), "--json"];
-    if as_companion {
-        args.push("--companion");
-    }
-    let clean_label = label.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(l) = clean_label {
-        args.push("--label");
-        args.push(l);
-    }
-    let raw = run_alan_sync(&args)?;
+    let args = build_join_peer_args(token, label, as_companion);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let raw = run_alan_sync(&refs)?;
     serde_json::from_str(&raw).context("decode `alan remote pair --join --json`")
 }
 
 pub fn revoke_remote_peer_sync(peer_id: &str) -> Result<RemoteRevokeReport> {
-    let raw = run_alan_sync(&["remote", "revoke", peer_id.trim(), "--json"])?;
+    let args = build_revoke_peer_args(peer_id);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let raw = run_alan_sync(&refs)?;
     serde_json::from_str(&raw).context("decode `alan remote revoke --json`")
 }
 

@@ -19,10 +19,10 @@ use crate::ap_model::{
     append_output_delta_to_tape,
 };
 use crate::controller::{AlanIosController, MobileRoute, UiAction};
-use crate::ota_update::{
-    CURRENT_APP_VERSION, DEFAULT_OTA_MANIFEST_URL, OtaManifest, UpdateStatus,
-    build_itms_services_url,
-};
+use crate::ota_update::{CURRENT_APP_VERSION, OtaManifest, UpdateStatus, build_itms_services_url};
+
+const TEST_OTA_MANIFEST_URL: &str = "https://ota.example.test/alan-ios/manifest.plist";
+const TEST_OTA_IPA_URL: &str = "https://ota.example.test/alan-ios/alan-ios.ipa";
 use crate::platform_ios::HostStubPlatform;
 use crate::remote_client::{
     MobilePairRequest, PairedHost, PairingToken, RemoteAttachment, RemoteNamespaceConnector,
@@ -276,7 +276,7 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
         installed_version: CURRENT_APP_VERSION.to_string(),
         update_status: UpdateStatus::Available {
             latest_version: "9.9.9".to_string(),
-            install_url: build_itms_services_url(DEFAULT_OTA_MANIFEST_URL).unwrap(),
+            install_url: build_itms_services_url(TEST_OTA_MANIFEST_URL).unwrap(),
         },
         ..MobileUiState::default()
     };
@@ -444,14 +444,14 @@ async fn ota_update_controller_detects_newer_version_and_opens_itms_services_url
         "Morris iPhone Air",
         None,
     )
-    .with_ota_manifest_url(DEFAULT_OTA_MANIFEST_URL);
+    .with_ota_manifest_url(TEST_OTA_MANIFEST_URL);
 
     // Same version -> UpToDate, InstallUpdate fails closed without opening a URL.
     let same_manifest = OtaManifest {
         bundle_identifier: crate::APP_ID.to_string(),
         bundle_version: CURRENT_APP_VERSION.to_string(),
         title: "Alan".to_string(),
-        ipa_url: "https://officelab.stonecat-goldeye.ts.net/alan-ios/alan-ios.ipa".to_string(),
+        ipa_url: TEST_OTA_IPA_URL.to_string(),
     };
     let up_to_date = controller.apply_ota_manifest(&same_manifest).unwrap();
     assert_eq!(
@@ -468,10 +468,10 @@ async fn ota_update_controller_detects_newer_version_and_opens_itms_services_url
         bundle_identifier: crate::APP_ID.to_string(),
         bundle_version: "9.9.9".to_string(),
         title: "Alan".to_string(),
-        ipa_url: "https://officelab.stonecat-goldeye.ts.net/alan-ios/alan-ios.ipa".to_string(),
+        ipa_url: TEST_OTA_IPA_URL.to_string(),
     };
     let available = controller.apply_ota_manifest(&newer_manifest).unwrap();
-    let expected_url = build_itms_services_url(DEFAULT_OTA_MANIFEST_URL).unwrap();
+    let expected_url = build_itms_services_url(TEST_OTA_MANIFEST_URL).unwrap();
     assert_eq!(
         available,
         UpdateStatus::Available {
@@ -499,7 +499,7 @@ async fn ota_update_controller_detects_newer_version_and_opens_itms_services_url
 
     // begin_update_check publishes Checking immediately and deduplicates repeated taps.
     let first_url = controller.begin_update_check();
-    assert_eq!(first_url.as_deref(), Some(DEFAULT_OTA_MANIFEST_URL));
+    assert_eq!(first_url.as_deref(), Some(TEST_OTA_MANIFEST_URL));
     assert_eq!(controller.update_status(), &UpdateStatus::Checking);
     assert!(controller.begin_update_check().is_none());
 
@@ -510,13 +510,13 @@ async fn ota_update_controller_detects_newer_version_and_opens_itms_services_url
         "Morris iPhone Air",
         None,
     )
-    .with_ota_manifest_url(DEFAULT_OTA_MANIFEST_URL)
+    .with_ota_manifest_url(TEST_OTA_MANIFEST_URL)
     .with_installed_version("0.2.1");
     let manifest_021 = OtaManifest {
         bundle_identifier: crate::APP_ID.to_string(),
         bundle_version: "0.2.1".to_string(),
         title: "Alan".to_string(),
-        ipa_url: "https://officelab.stonecat-goldeye.ts.net/alan-ios/alan-ios.ipa".to_string(),
+        ipa_url: TEST_OTA_IPA_URL.to_string(),
     };
     assert_eq!(
         packaged.apply_ota_manifest(&manifest_021).unwrap(),
@@ -565,4 +565,15 @@ async fn ota_update_controller_detects_newer_version_and_opens_itms_services_url
             .unwrap_or_default()
             .contains("alan remote pair")
     );
+
+    // Spoofed/invalid manifest during finish_update_check transitions out of Checking into Error.
+    let _ = controller.begin_update_check();
+    let spoofed = OtaManifest {
+        bundle_identifier: "com.example.wrong".to_string(),
+        bundle_version: "9.9.9".to_string(),
+        title: "Spoof".to_string(),
+        ipa_url: TEST_OTA_IPA_URL.to_string(),
+    };
+    assert!(controller.finish_update_check(Ok(spoofed)).is_err());
+    assert!(matches!(controller.update_status(), UpdateStatus::Error(_)));
 }

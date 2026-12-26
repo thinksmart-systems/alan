@@ -776,7 +776,7 @@ type = "stdio"
             Some(RootFileserverActivation {
                 access: FileserverMountAccess::ReadWrite,
                 allow_network: true,
-                host_grant_ids: Vec::new(),
+                ..Default::default()
             }),
         )
         .unwrap_err();

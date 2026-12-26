@@ -1,0 +1,38 @@
+id: rust-no-subprocess-kill-or-id
+snapshots:
+  ? |
+    fn bad_id() {
+        let _ = std::process::Command::new("id");
+    }
+  : labels:
+    - source: std::process::Command::new("id")
+      style: primary
+      start: 26
+      end: 58
+  ? |
+    fn bad_kill() {
+        let _ = Command::new("/bin/kill");
+    }
+  : labels:
+    - source: Command::new("/bin/kill")
+      style: primary
+      start: 28
+      end: 53
+  ? |
+    fn bad_std_kill() {
+        let _ = std::process::Command::new("/bin/kill");
+    }
+  : labels:
+    - source: std::process::Command::new("/bin/kill")
+      style: primary
+      start: 32
+      end: 71
+  ? |
+    fn bad_tokio_id() {
+        let _ = tokio::process::Command::new("/usr/bin/id");
+    }
+  : labels:
+    - source: tokio::process::Command::new("/usr/bin/id")
+      style: primary
+      start: 32
+      end: 75

@@ -96,7 +96,7 @@ pub fn parse_fileserver_cli_spec(raw: &str) -> Result<RootPackageBinding> {
         fileserver: Some(RootFileserverActivation {
             access: access.unwrap_or(FileserverMountAccess::ReadOnly),
             allow_network,
-            host_grant_ids: Vec::new(),
+            ..Default::default()
         }),
         updated_at: chrono::Utc::now(),
     })

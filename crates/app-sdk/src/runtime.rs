@@ -170,7 +170,11 @@ impl AlanRuntimeConfig {
 
     /// Build the CLI arguments passed to `alan host serve`.
     pub fn to_cli_args(&self) -> Vec<String> {
-        let mut args = vec!["host".to_string(), "serve".to_string()];
+        let mut args = vec![
+            "host".to_string(),
+            "serve".to_string(),
+            "--isolated".to_string(),
+        ];
         if let Some(app_id) = &self.app_id {
             args.push("--app-id".to_string());
             args.push(app_id.clone());
@@ -616,6 +620,7 @@ mod tests {
             vec![
                 "host",
                 "serve",
+                "--isolated",
                 "--app-id",
                 "m3",
                 "--state-dir",
@@ -628,5 +633,11 @@ mod tests {
                 "/mnt/m3=/tmp/m3.ap.sock:rw",
             ]
         );
+    }
+
+    #[test]
+    fn runtime_config_always_passes_isolated_even_without_app_id() {
+        let args = AlanRuntimeConfig::default().to_cli_args();
+        assert_eq!(args, vec!["host", "serve", "--isolated", "--no-auto-mount"]);
     }
 }

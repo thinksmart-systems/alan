@@ -416,6 +416,7 @@ impl HostMountService {
                     .any(|p| p.pid == Pid::new(request.requesting_pid))
         });
         if !still_active {
+            export.revoke_single_use_secret_read(request.requesting_pid, &target.relative_path);
             let error_msg = "Owning Host Mount grant was revoked during secret read approval";
             if let Some(entry) = state.requests.get_mut(request_id) {
                 entry.status = HostMountStatus::Failed;
@@ -477,6 +478,17 @@ pub(super) fn validate_request(request: &HostMountRequest) -> Result<()> {
 }
 
 pub(super) fn validate_mount_namespace_path(path: &str) -> Result<()> {
+    validate_mount_namespace_path_inner(path, false)
+}
+
+/// Validate a Host-controlled direct grant or isolated child delegation target.
+/// Allows exact `"/mnt/work"` (Arena contender workspace; `/mnt/work` catalog
+/// lives in the login namespace only) while enforcing all other reserved roots.
+pub(super) fn validate_child_or_direct_mount_namespace_path(path: &str) -> Result<()> {
+    validate_mount_namespace_path_inner(path, true)
+}
+
+fn validate_mount_namespace_path_inner(path: &str, allow_exact_work: bool) -> Result<()> {
     ensure!(
         path == path.trim(),
         "Host Mount namespace path is not normalized"
@@ -492,8 +504,10 @@ pub(super) fn validate_mount_namespace_path(path: &str) -> Result<()> {
                 .all(|component| !component.is_empty() && !matches!(*component, "." | "..")),
         "Host Mount namespace path is not normalized"
     );
+    let reserved = RESERVED_MOUNT_NAMESPACE_ROOTS.contains(&components[0])
+        && !(allow_exact_work && components.as_slice() == ["work"]);
     ensure!(
-        !RESERVED_MOUNT_NAMESPACE_ROOTS.contains(&components[0]),
+        !reserved,
         "Host Mount namespace path targets a reserved mount root"
     );
     Ok(())
@@ -573,6 +587,11 @@ mod tests {
         ) -> Result<(), ErrorCode> {
             self.tree
                 .grant_single_use_secret_read_for_caller(pid, relative_path)
+        }
+
+        fn revoke_single_use_secret_read(&self, pid: u64, relative_path: &[String]) {
+            self.tree
+                .revoke_single_use_secret_read_for_caller(pid, relative_path);
         }
     }
 

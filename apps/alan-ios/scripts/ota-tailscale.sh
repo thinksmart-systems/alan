@@ -207,6 +207,7 @@ build_and_package_ipa() {
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$(xml_escape "$VERSION")</string>
 <key>CFBundleVersion</key><string>$(xml_escape "$VERSION")</string>
+<key>AlanOtaManifestURL</key><string>$(xml_escape "https://${TS_FQDN}/manifest.plist")</string>
 ${icon_plist}
 <key>LSRequiresIPhoneOS</key><true/><key>MinimumOSVersion</key><string>16.0</string>
 <key>NSCameraUsageDescription</key><string>Scan pairing QR codes to connect Alan to your Mac or Linux host.</string>

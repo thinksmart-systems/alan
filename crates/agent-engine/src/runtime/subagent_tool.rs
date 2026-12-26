@@ -260,7 +260,7 @@ pub(super) fn spawn_subagent_tool_definition() -> ToolDefinition {
                 },
                 "background": {
                     "type": "boolean",
-                    "description": "When true, launch this workstream asynchronously on an in-instance background task backed by a child Agent Process and return immediately with its running handle (/proc/<pid>, /agent/<pid>, stream_name) while Root remains interactive. background=false (default) already runs parallel spawn_subagent tool calls concurrently and returns their results directly in the same turn; use background=true ONLY for long-running work you want to leave running while returning to the user. Never poll a background child with `bash sleep`; inspect /agent/root/actions/<action_id>/result or /mnt/work/catalog instead."
+                    "description": "When true, launch this workstream asynchronously on an in-instance background task backed by a child Agent Process and return immediately with its running handle (/proc/<pid>, /agent/<pid>, stream_name) so you can fan out independent workstreams concurrently or stay interactive while they run. background=false (default) runs serially and blocks the current turn until each child finishes; use background=true for concurrent multi-subagent fan-out or long-running work. Never poll a background child with `bash sleep`; inspect /agent/root/actions/<action_id>/result or /mnt/work/catalog instead."
                 },
                 "write_mode": {
                     "type": "string",

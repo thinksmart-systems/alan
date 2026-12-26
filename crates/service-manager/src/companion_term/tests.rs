@@ -653,3 +653,139 @@ async fn coordinate_click_excludes_only_trusted_companion_overlay_and_rejects_ot
         "unrelated foreground windows must remain rejected"
     );
 }
+
+#[tokio::test]
+async fn host_disconnect_immediately_revokes_companion_term_and_cancels_in_flight_actuation() {
+    use tokio::io::BufReader;
+
+    let platform = seed_notes_and_terminal_platform();
+    platform.set_action_delay(Some(Duration::from_secs(5)));
+    let nsh = Arc::new(MemoryNshAgentBridge::new());
+    let term_fs = Arc::new(
+        CompanionTermFs::from_platform(
+            platform.clone(),
+            nsh,
+            vec!["com.apple.Notes".to_string()],
+            CompanionTermConfig::tier2_interactive(),
+        )
+        .unwrap(),
+    );
+
+    let (client_stream, host_stream) = tokio::io::duplex(4096);
+    let (read_half, write_half) = tokio::io::split(client_stream);
+    let noop_refresher: super::CompanionActivityRefresher =
+        Arc::new(|_| Box::pin(async { Ok(String::new()) }));
+    let _handle = super::spawn_companion_export(
+        Arc::clone(&term_fs),
+        BufReader::new(read_half),
+        write_half,
+        "companion-disconnect-1".to_string(),
+        "2026-12-25T00:00:00Z".to_string(),
+        noop_refresher,
+    );
+
+    // Start an in-flight actuation on `/ui/com.apple.Notes/act`.
+    let act_fs = Arc::clone(&term_fs);
+    let act_task = tokio::spawn(async move {
+        let shell = Shell::new(InProcessTransport::new(act_fs));
+        shell
+            .write("/ui/com.apple.Notes/act", br#"{"action":"focus"}"#)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), platform.wait_for_action_start())
+        .await
+        .expect("actuation entered backend");
+
+    // Host drops the reverse export transport -> `spawn_companion_export` MUST immediately revoke
+    // `CompanionTermFs` with `TransportDisconnected` and halt the in-flight actuation!
+    drop(host_stream);
+
+    let act_err = tokio::time::timeout(Duration::from_secs(2), act_task)
+        .await
+        .expect("in-flight actuation cancelled promptly on host disconnect")
+        .expect("act task joined")
+        .expect_err("actuation must fail closed on host disconnect");
+    assert_eq!(act_err, ErrorCode::NoAccess);
+    assert!(term_fs.is_revoked_or_expired());
+    assert_eq!(
+        term_fs.wait_until_revoked_or_idle_expired().await,
+        CompanionRevocationReason::TransportDisconnected
+    );
+    assert!(!term_fs.desktop().subscribe_overlay().borrow().visible);
+}
+
+#[tokio::test]
+async fn write_exclusive_is_rejected_on_read_only_companion_term_and_boundary_nodes() {
+    let platform = seed_notes_and_terminal_platform();
+    let nsh = Arc::new(MemoryNshAgentBridge::new());
+    let term_fs = Arc::new(
+        CompanionTermFs::from_platform(
+            platform,
+            nsh,
+            vec!["com.apple.Notes".to_string()],
+            CompanionTermConfig::tier2_interactive(),
+        )
+        .unwrap(),
+    );
+
+    for (idx, path) in [
+        vec!["status"],
+        vec!["selection"],
+        vec!["screen"],
+        vec!["ui", "com.apple.Notes", "meta.json"],
+        vec!["ui", "com.apple.Notes", "snapshot"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let fid = Fid::new(300 + idx as u64);
+        let segs: Vec<String> = path.into_iter().map(String::from).collect();
+        term_fs.walk(Fid::ROOT, fid, &segs).await.unwrap();
+        assert_eq!(
+            term_fs.open(fid, OpenMode::WriteExclusive).await,
+            Err(ErrorCode::NoAccess),
+            "CompanionTermFs must reject WriteExclusive on read-only path {segs:?}"
+        );
+        term_fs.clunk(fid).await.unwrap();
+    }
+
+    // Also verify `CompanionTermBoundary` rejects `OpenMode::WriteExclusive` on read-only files.
+    let root_ns = LiveNamespace::new(Namespace::new());
+    let manager = OwnerCompanionManager::new();
+    let _handle = manager
+        .mount_companion(
+            Pid::new(2),
+            root_ns.clone(),
+            CompanionMountSpec {
+                tier: CompanionTier::Tier2Interactive,
+                transport: CompanionTransportKind::LocalUnix,
+                peer_id: None,
+                device_label: "macbook".to_string(),
+                lease_id: None,
+                idle_timeout: Duration::from_secs(60),
+            },
+            term_fs,
+        )
+        .await
+        .unwrap();
+    let mount_fs = MountFs::from_live_namespace(root_ns);
+    for (idx, path) in [
+        vec!["mnt", "term", "status"],
+        vec!["mnt", "term", "selection"],
+        vec!["mnt", "term", "screen"],
+        vec!["mnt", "term", "ui", "com.apple.Notes", "snapshot"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let fid = Fid::new(400 + idx as u64);
+        let segs: Vec<String> = path.into_iter().map(String::from).collect();
+        mount_fs.walk(Fid::ROOT, fid, &segs).await.unwrap();
+        assert_eq!(
+            mount_fs.open(fid, OpenMode::WriteExclusive).await,
+            Err(ErrorCode::NoAccess),
+            "CompanionTermBoundary must reject WriteExclusive on read-only path {segs:?}"
+        );
+        mount_fs.clunk(fid).await.unwrap();
+    }
+}

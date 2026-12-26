@@ -646,3 +646,99 @@ async fn package_scripts_reject_symlink_escapes_and_path_traversal() {
         .to_string();
     assert!(err.contains("cyclic symlink"), "{err}");
 }
+
+#[tokio::test]
+async fn narrow_project_shell_sandbox_omits_workstation_read_root_while_hostdirfs_keeps_access() {
+    use super::workstation::{
+        WorkstationReadRootConfig, export_workstation_read_root, resolve_workstation_read_root,
+    };
+    use alan_ap::{Fid, InProcessTransport, OpenMode, Request};
+    use alan_kernel::MountFs;
+
+    let home = tempfile::tempdir().unwrap();
+    let canonical_home = std::fs::canonicalize(home.path()).unwrap();
+    let project = canonical_home.join("Developer/alpha");
+    let notes = canonical_home.join("notes");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::write(project.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+    std::fs::write(notes.join("journal.md"), "personal note\n").unwrap();
+
+    let resolved = resolve_workstation_read_root(
+        &WorkstationReadRootConfig::default(),
+        Some(&canonical_home),
+        &[],
+    )
+    .unwrap()
+    .unwrap();
+    let ws_export = export_workstation_read_root(&resolved).unwrap();
+
+    let service = service();
+    let ns = LiveNamespace::new(Namespace::new());
+    service.register_process(Pid::new(1), ns.clone());
+    service
+        .project_workstation_read_root(Pid::new(1), ws_export)
+        .unwrap();
+    approve(
+        &service,
+        1,
+        "/mnt/project",
+        HostMountAccess::ReadWrite,
+        &project,
+    )
+    .await;
+
+    let reconciled = service.reconcile(1, binding("/mnt/project")).unwrap();
+    let adapter = reconciled.adapter().unwrap();
+
+    // 1. Shell sandbox for `/mnt/project` omits `$HOME` (`/mnt/workstation`) from readable_roots.
+    let (_cwd, project_shell) = adapter
+        .shell_execution_at(Path::new("/"), Path::new("/mnt/project"))
+        .unwrap();
+    assert!(project_shell.is_writable(&project));
+    assert!(
+        !project_shell
+            .spec()
+            .readable_roots
+            .contains(&canonical_home),
+        "project shell sandbox must not include workstation_read_root: {:?}",
+        project_shell.spec().readable_roots
+    );
+
+    // 2. Shell sandbox whose selected cwd IS `/mnt/workstation/notes` still includes it.
+    let (_ws_cwd, ws_shell) = adapter
+        .shell_execution_at(Path::new("/"), Path::new("/mnt/workstation/notes"))
+        .unwrap();
+    assert!(ws_shell.is_readable(&notes.join("journal.md")));
+    assert!(!ws_shell.is_writable(&notes.join("journal.md")));
+
+    // 3. Personal Root still reads `/mnt/workstation` through `HostDirFs` and `adapter.sandbox()`.
+    assert!(
+        adapter
+            .sandbox()
+            .unwrap()
+            .is_readable(&notes.join("journal.md"))
+    );
+    let root = InProcessTransport::new(Arc::new(MountFs::from_live_namespace(ns)));
+    root.call(Request::Walk {
+        fid: Fid::ROOT,
+        newfid: Fid::new(1),
+        names: vec![
+            "mnt".into(),
+            "workstation".into(),
+            "notes".into(),
+            "journal.md".into(),
+        ],
+    })
+    .await
+    .unwrap();
+    root.call(Request::Open {
+        fid: Fid::new(1),
+        mode: OpenMode::Read,
+    })
+    .await
+    .unwrap();
+    root.call(Request::Clunk { fid: Fid::new(1) })
+        .await
+        .unwrap();
+}

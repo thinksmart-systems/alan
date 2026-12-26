@@ -376,6 +376,11 @@ pub struct Config {
     #[serde(default)]
     pub context_window_tokens: Option<u32>,
 
+    /// Optional default max output tokens requested per LLM generation.
+    /// When omitted, defaults to `DEFAULT_MAX_TOKENS`, clamped by known model ceilings.
+    #[serde(default)]
+    pub max_tokens: Option<i32>,
+
     /// Utilization ratio of the context window at which automatic compaction
     /// should first attempt a silent memory flush.
     #[serde(default)]
@@ -511,6 +516,9 @@ pub const DEFAULT_LLM_REQUEST_TIMEOUT_SECS: usize = 300;
 /// Default per-tool execution timeout in seconds when neither config nor tool specifies one.
 pub const DEFAULT_TOOL_TIMEOUT_SECS: usize = 120;
 
+/// Default maximum output tokens requested per generation when [`Config::max_tokens`] is unset.
+pub const DEFAULT_MAX_TOKENS: u32 = 65_536;
+
 fn default_anthropic_messages_model() -> String {
     alan_llm::anthropic_messages::DEFAULT_ANTHROPIC_MESSAGES_MODEL.to_string()
 }
@@ -590,6 +598,7 @@ impl Default for Config {
             task_budget: crate::TaskBudgetLimits::default(),
             tool_repeat_limit: 0,
             context_window_tokens: None,
+            max_tokens: None,
             compaction_soft_trigger_ratio: None,
             compaction_hard_trigger_ratio: None,
             compaction_preserve_kv_cache_prefix: false,
@@ -831,6 +840,13 @@ impl Config {
         self.skill_overrides.clone()
     }
 
+    pub fn effective_max_tokens(&self) -> u32 {
+        self.max_tokens
+            .and_then(|tokens| u32::try_from(tokens).ok())
+            .filter(|&tokens| tokens > 0)
+            .unwrap_or(DEFAULT_MAX_TOKENS)
+    }
+
     pub fn effective_compaction_hard_trigger_ratio(&self) -> f32 {
         self.compaction_hard_trigger_ratio
             .unwrap_or_else(default_compaction_hard_trigger_ratio)
@@ -842,6 +858,15 @@ impl Config {
     }
 
     fn validate_compaction_thresholds(&self, source: String) -> anyhow::Result<()> {
+        if let Some(max_tokens) = self.max_tokens
+            && max_tokens <= 0
+        {
+            anyhow::bail!(
+                "configuration file {} has invalid max_tokens {}; expected a positive integer",
+                source,
+                max_tokens
+            );
+        }
         let hard = self.effective_compaction_hard_trigger_ratio();
         let soft = self.effective_compaction_soft_trigger_ratio();
         if !(hard > 0.0 && hard <= 1.0) {

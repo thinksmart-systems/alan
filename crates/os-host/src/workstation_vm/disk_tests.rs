@@ -183,7 +183,7 @@ fn sparse_copy_and_snapshot_rollback_preserve_timestamps_permissions_and_hard_li
 }
 
 #[test]
-fn snapshot_clone_preserves_named_pipes_and_rejects_unsupported_sockets() {
+fn snapshot_clone_preserves_named_pipes_and_skips_ephemeral_sockets() {
     use std::os::unix::fs::FileTypeExt;
     use std::os::unix::net::UnixListener;
 
@@ -230,17 +230,144 @@ fn snapshot_clone_preserves_named_pipes_and_rejects_unsupported_sockets() {
     assert_eq!(r_a.ino(), r_b.ino());
     assert_eq!(r_a.nlink(), 2);
 
-    // 3. Unsupported Unix domain socket fails closed instead of silently producing an incomplete snapshot.
+    // 3. Ephemeral Unix domain sockets (e.g. gpg-agent / ssh-agent / daemon sockets) are skipped
+    //    cleanly instead of breaking offline/online snapshots while FIFOs & regular files survive.
     let sock_path = layout.personal_dir.join("ephemeral.sock");
     let _listener = UnixListener::bind(&sock_path).unwrap();
-    let err = layout
+    let keep_file = layout.personal_dir.join("after-sock.txt");
+    fs::write(&keep_file, b"kept-alongside-socket").unwrap();
+    layout
         .create_snapshot("snap-with-socket", None)
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("unsupported persistent filesystem entry type"),
-        "expected explicit error for unsupported socket entry, got {err:#}"
-    );
+        .expect("ephemeral Unix domain sockets must be skipped cleanly");
+    drop(_listener);
+    let _ = fs::remove_file(&sock_path);
+    fs::remove_file(&keep_file).unwrap();
+    layout.rollback_to_snapshot("snap-with-socket").unwrap();
+    assert!(!sock_path.exists(), "ephemeral socket must not be cloned");
+    assert_eq!(fs::read(&keep_file).unwrap(), b"kept-alongside-socket");
+    assert!(fs::symlink_metadata(&fifo_a).unwrap().file_type().is_fifo());
+}
+
+#[test]
+fn copy_sparse_file_and_snapshot_preserve_inline_and_randomized_sparse_files_byte_for_byte() {
+    use super::disk::copy_sparse_file;
+
+    // Deterministic xorshift64* PRNG (no extra crate dependency) covering 128 diverse layouts:
+    // 0-byte, tiny inline (< 64 B), ext4 delayed-alloc small files, block boundaries (4095/4096/4097),
+    // pure-zero sparse files, and multi-chunk (> 64 KiB) hole/data mixes.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn range(&mut self, max: usize) -> usize {
+            (self.next() as usize) % max
+        }
+    }
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let layout = WorkstationDiskLayout::from_root(dir.path().join("ws-proptest"));
+    layout.ensure_provisioned(MIN_DISK_SIZE_BYTES).unwrap();
+    let mut rng = Rng(0xA1A9_5EA1_D15C_2026);
+    let mut expected_map: Vec<(String, Vec<u8>)> = Vec::new();
+
+    // Explicit edge sizes first (especially tiny inline/delayed-allocation files that can report
+    // `st_blocks == 0` on Linux ext4 before writeback).
+    for (idx, payload) in [
+        Vec::new(),
+        vec![0x7F],
+        b"tiny inline ext4 file".to_vec(),
+        vec![0u8; 32],
+        vec![0u8; 131_072],
+        {
+            let mut v = vec![0u8; 4097];
+            v[4096] = 0xAA;
+            v
+        },
+        {
+            let mut v = vec![0u8; 70_000];
+            v[0] = 1;
+            v[65_535] = 2;
+            v[65_536] = 3;
+            v[69_999] = 4;
+            v
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("edge-{idx}.bin");
+        let src = layout.personal_dir.join(&name);
+        let dst = dir.path().join(format!("direct-{name}"));
+        fs::write(&src, &payload).unwrap();
+        let meta = fs::metadata(&src).unwrap();
+        copy_sparse_file(&src, &dst, meta.mode() & 0o7777).unwrap();
+        assert_eq!(
+            fs::read(&dst).unwrap(),
+            payload,
+            "direct copy mismatch for {name}"
+        );
+        expected_map.push((name, payload));
+    }
+
+    // 128 randomized sparse/dense/inline payloads verified through BOTH `copy_sparse_file` AND
+    // full `create_snapshot` + `rollback_to_snapshot`.
+    for case in 0..128usize {
+        let len = match case % 4 {
+            0 => rng.range(128),             // tiny / inline
+            1 => 4096 + rng.range(4096),     // single-block / boundary
+            2 => 65_536 + rng.range(16_384), // crosses 64 KiB CHUNK boundary
+            _ => rng.range(16_384),
+        };
+        let mut expected = vec![0u8; len];
+        let name = format!("rand-{case}.bin");
+        let src = layout.personal_dir.join(&name);
+        let mut f = File::create(&src).unwrap();
+        f.set_len(len as u64).unwrap();
+        if len > 0 && case % 7 != 0 {
+            let writes = 1 + rng.range(5);
+            for _ in 0..writes {
+                let off = rng.range(len);
+                let span = (1 + rng.range(128)).min(len - off);
+                let mut buf = vec![0u8; span];
+                for b in &mut buf {
+                    *b = (rng.next() & 0xFF) as u8;
+                }
+                f.seek(SeekFrom::Start(off as u64)).unwrap();
+                f.write_all(&buf).unwrap();
+                expected[off..off + span].copy_from_slice(&buf);
+            }
+        }
+        drop(f);
+
+        let dst = dir.path().join(format!("copy-{name}"));
+        let meta = fs::metadata(&src).unwrap();
+        copy_sparse_file(&src, &dst, meta.mode() & 0o7777).unwrap();
+        assert_eq!(
+            fs::read(&dst).unwrap(),
+            expected,
+            "copy_sparse_file mismatch on case {case}"
+        );
+        expected_map.push((name, expected));
+    }
+
+    layout.create_snapshot("snap-proptest", None).unwrap();
+    for (name, _) in &expected_map {
+        fs::write(layout.personal_dir.join(name), b"corrupted").unwrap();
+    }
+    layout.rollback_to_snapshot("snap-proptest").unwrap();
+    for (name, expected) in &expected_map {
+        assert_eq!(
+            fs::read(layout.personal_dir.join(name)).unwrap(),
+            *expected,
+            "snapshot rollback byte mismatch for {name}"
+        );
+    }
 }
 
 #[test]
@@ -440,7 +567,6 @@ async fn workstation_mount_adapter_exempts_personal_root_under_system_store_whil
     use alan_hostfs::{HostDirAccess, HostDirFs, HostDirPolicy};
     use alan_kernel::{LiveNamespace, Namespace, Pid};
     use alan_service_manager::{HostMountAccess, HostMountService};
-    use tokio::sync::RwLock;
 
     use super::mount_adapter::{WorkstationHostMountExportAdapter, WorkstationMountExport};
 
@@ -484,10 +610,9 @@ async fn workstation_mount_adapter_exempts_personal_root_under_system_store_whil
             "Workstation Personal".to_string(),
             "/mnt/personal".to_string(),
             HostMountAccess::ReadWrite,
-            Arc::new(WorkstationMountExport::quiescable_personal(
+            Arc::new(WorkstationMountExport::personal(
                 personal_fs,
                 personal_dir.clone(),
-                Arc::new(RwLock::new(())),
             )),
             "workstation-vm",
             Vec::new(),
@@ -550,6 +675,68 @@ async fn workstation_mount_adapter_exempts_personal_root_under_system_store_whil
             )
             .is_err()
     );
+    // Symlink inside `$HOME` pointing to a Layer 1 excluded subtree (`$HOME/link -> $HOME/Library`)
+    // MUST fail closed in BOTH `resolve_directory` and `resolve_path` after canonicalization!
+    let ssh_dir = fake_home.join(".ssh");
+    fs::create_dir_all(&ssh_dir).unwrap();
+    fs::write(ssh_dir.join("id_ed25519"), "PRIVATE-SSH-KEY").unwrap();
+    std::os::unix::fs::symlink(&library_dir, fake_home.join("link-lib")).unwrap();
+    std::os::unix::fs::symlink(&keychain_secret, fake_home.join("link-keychain")).unwrap();
+    assert!(
+        adapter
+            .resolve_directory(Path::new("/"), Path::new("/mnt/workstation/link-lib"))
+            .is_err(),
+        "resolve_directory must block symlink into Layer 1 excluded subtree"
+    );
+    assert!(
+        adapter
+            .resolve_path(
+                Path::new("/"),
+                Path::new("/mnt/workstation/link-lib/Keychains/login.keychain")
+            )
+            .is_err(),
+        "resolve_path must block traversal through symlink into Layer 1 excluded subtree"
+    );
+    assert!(
+        adapter
+            .resolve_path(Path::new("/"), Path::new("/mnt/workstation/link-keychain"))
+            .is_err(),
+        "resolve_path must block direct file symlink into Layer 1 excluded subtree"
+    );
+    // Dangling symlinks targeting Layer 1 excluded paths (e.g. `$HOME/dangling-ssh -> $HOME/Library/Keychains/new.keychain`),
+    // escaping `mount.host_root` (`$HOME/dangling-escape -> /etc/nonexistent-secret`), or looping MUST fail closed!
+    std::os::unix::fs::symlink(
+        library_dir.join("Keychains/nonexistent.keychain"),
+        fake_home.join("dangling-lib"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        ssh_dir.join("authorized_keys"),
+        fake_home.join("dangling-ssh"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(".ssh/authorized_keys", fake_home.join("rel-dangling-ssh")).unwrap();
+    std::os::unix::fs::symlink(
+        "/etc/nonexistent-alan-secret",
+        fake_home.join("dangling-escape"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(fake_home.join("loop-b"), fake_home.join("loop-a")).unwrap();
+    std::os::unix::fs::symlink(fake_home.join("loop-a"), fake_home.join("loop-b")).unwrap();
+    for blocked in [
+        "/mnt/workstation/dangling-lib",
+        "/mnt/workstation/dangling-ssh",
+        "/mnt/workstation/rel-dangling-ssh",
+        "/mnt/workstation/dangling-escape",
+        "/mnt/workstation/loop-a",
+    ] {
+        assert!(
+            adapter
+                .resolve_path(Path::new("/"), Path::new(blocked))
+                .is_err(),
+            "dangling/escaping/looping symlink `{blocked}` must fail closed"
+        );
+    }
     // Ordinary non-sensitive Host files under `/mnt/workstation` stay readable.
     assert_eq!(
         sandbox

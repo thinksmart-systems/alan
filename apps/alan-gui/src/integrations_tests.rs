@@ -654,3 +654,71 @@ fn resolve_bundled_app_cli_ignores_standalone_fallbacks() {
         default_bundle
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_link_overwrite_warning_and_guarded_relink_protect_regular_files_and_non_alan_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let dir = unique_test_dir("cli-relink-guard");
+    let bundle = dir.join("Alan.app/Contents/Resources/bin/alan");
+    let other_alan_bundle = dir.join("Alt/Alan.app/Contents/Resources/bin/alan");
+    let non_alan_bin = dir.join("homebrew/bin/alan");
+    let link = dir.join(".local/bin/alan");
+    atomic_write_file(&bundle, b"#!/bin/sh\necho bundled\n").expect("create bundle");
+    atomic_write_file(&other_alan_bundle, b"#!/bin/sh\necho alt\n").expect("create alt bundle");
+    atomic_write_file(&non_alan_bin, b"#!/bin/sh\necho brew\n").expect("create brew bin");
+    fs::create_dir_all(link.parent().expect("link parent")).expect("create link parent");
+
+    // 1. Missing link requires no overwrite confirmation.
+    let missing = inspect_cli_link_at(&link, &bundle);
+    assert!(missing.overwrite_warning().is_none());
+
+    // 2. Regular file at ~/.local/bin/alan requires confirmation and blocks unconfirmed relink.
+    atomic_write_file(&link, b"#!/bin/sh\necho custom\n").expect("write regular file");
+    let file_status = inspect_cli_link_at(&link, &bundle);
+    assert!(
+        file_status
+            .overwrite_warning()
+            .as_deref()
+            .is_some_and(|w| w.contains("standalone file"))
+    );
+    assert!(relink_cli_to_bundle_guarded(&link, &bundle, false).is_err());
+    assert_eq!(
+        fs::read_to_string(&link).expect("regular file intact"),
+        "#!/bin/sh\necho custom\n"
+    );
+    relink_cli_to_bundle_guarded(&link, &bundle, true).expect("confirmed overwrite succeeds");
+    assert_eq!(fs::read_link(&link).expect("relinked"), bundle);
+
+    // 3. Non-Alan symlink requires confirmation and blocks unconfirmed relink.
+    fs::remove_file(&link).expect("remove link");
+    symlink(&non_alan_bin, &link).expect("link to non-alan binary");
+    let non_alan_status = inspect_cli_link_at(&link, &bundle);
+    assert!(
+        non_alan_status
+            .overwrite_warning()
+            .as_deref()
+            .is_some_and(|w| w.contains("outside Alan.app"))
+    );
+    assert!(relink_cli_to_bundle_guarded(&link, &bundle, false).is_err());
+    assert_eq!(
+        fs::read_link(&link).expect("non-alan link intact"),
+        non_alan_bin
+    );
+    relink_cli_to_bundle_guarded(&link, &bundle, true).expect("confirmed symlink replace");
+    assert_eq!(fs::read_link(&link).expect("relinked to bundle"), bundle);
+
+    // 4. Symlink pointing to another Alan.app bundle does NOT require overwrite confirmation.
+    fs::remove_file(&link).expect("remove link");
+    symlink(&other_alan_bundle, &link).expect("link to alt Alan.app");
+    let alt_alan_status = inspect_cli_link_at(&link, &bundle);
+    assert!(alt_alan_status.overwrite_warning().is_none());
+    relink_cli_to_bundle_guarded(&link, &bundle, false).expect("Alan-to-Alan relink allowed");
+    assert_eq!(
+        fs::read_link(&link).expect("relinked to expected bundle"),
+        bundle
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

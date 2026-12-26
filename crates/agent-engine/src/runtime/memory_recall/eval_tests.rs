@@ -742,7 +742,11 @@ fn sparse_generation_fast_path_decodes_valid_fenced_and_abstained_and_rejects_ma
     let candidates = materialize_candidates(&memory_dir, &canonical_root, &query, &ordered_paths);
     let decision_req = build_memory_routing_request(&query, &candidates, &[]);
     let gen_req = build_sparse_generation_routing_request(&decision_req).expect("sparse gen req");
-    assert_eq!(gen_req.max_tokens, Some(256));
+    assert_eq!(gen_req.max_tokens, Some(2048));
+    assert_eq!(
+        gen_req.reasoning.effort,
+        Some(alan_llm::ReasoningEffort::Low)
+    );
     assert!(gen_req.response_schema.is_some());
 
     let first_id = candidates[0].id.clone();

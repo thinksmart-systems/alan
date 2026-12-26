@@ -345,6 +345,19 @@ pub(crate) fn register_settings_controls(store: Store) {
                                     store.remote.with(|r| {
                                         map.insert("has_token".into(), json!(r.pairing.is_some()));
                                         map.insert(
+                                            "selected_role".into(),
+                                            json!(r.pair_role.wire()),
+                                        );
+                                        map.insert(
+                                            "token_role".into(),
+                                            json!(
+                                                r.pairing
+                                                    .as_ref()
+                                                    .map(|t| t.role.as_str())
+                                                    .unwrap_or("")
+                                            ),
+                                        );
+                                        map.insert(
                                             "qr_size".into(),
                                             json!(r.pairing.as_ref().map_or(0, |t| t.qr_size)),
                                         );
@@ -356,13 +369,54 @@ pub(crate) fn register_settings_controls(store: Store) {
                                 });
                                 map
                             })
-                            .action_with_context("generate", move |ctx, _| {
+                            .action_with_context("set_role", move |ctx, args| {
+                                let raw = args.first().and_then(|v| {
+                                    v.as_str()
+                                        .or_else(|| v.get("role").and_then(Value::as_str))
+                                });
+                                let Some(raw) = raw else {
+                                    return ActionOutcome::Error(
+                                        "missing required `role` (standard | owner_mobile | owner_companion)"
+                                            .into(),
+                                    );
+                                };
+                                let Some(role) = crate::remote::PairingRole::parse_wire(raw) else {
+                                    return ActionOutcome::Error(format!(
+                                        "unsupported pairing role `{raw}`"
+                                    ));
+                                };
+                                store.set_remote_pairing_role(role);
+                                ctx.emit_commit();
+                                ActionOutcome::Ok
+                            })
+                            .action_with_context("generate", move |ctx, args| {
                                 if !store.remote.with_untracked(|r| r.status.enabled) {
                                     return ActionOutcome::Error(
                                         "Enable Remote Reachability first".into(),
                                     );
                                 }
-                                store.generate_remote_pairing_token();
+                                let role = match args.first() {
+                                    Some(arg) => {
+                                        let Some(raw) = arg
+                                            .as_str()
+                                            .or_else(|| arg.get("role").and_then(Value::as_str))
+                                        else {
+                                            return ActionOutcome::Error(
+                                                "invalid pairing `role` argument".into(),
+                                            );
+                                        };
+                                        match crate::remote::PairingRole::parse_wire(raw) {
+                                            Some(role) => role,
+                                            None => {
+                                                return ActionOutcome::Error(format!(
+                                                    "unsupported pairing role `{raw}`"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    None => store.remote.with_untracked(|r| r.pair_role),
+                                };
+                                store.generate_remote_pairing_token_for_role(role);
                                 ctx.emit_commit();
                                 ActionOutcome::Ok
                             })

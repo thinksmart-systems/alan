@@ -35,25 +35,15 @@ pub use workstation::{
     WORKSTATION_GRANT_PROVENANCE, WORKSTATION_MOUNT_PATH,
 };
 
+use crate::runtime::embed_mounts::RESERVED_MOUNT_NAMESPACE_ROOTS;
 use file_server::{HostMountEventStreams, HostMountFs};
 use jit_lease::ProcessEntry;
 use secret_guard::{
     SecretReadOverrideTarget, classify_request_secret_guard, concise_terminal_reason,
-    namespace_paths_strictly_overlap, validate_mount_namespace_path, validate_request,
+    namespace_paths_strictly_overlap, validate_child_or_direct_mount_namespace_path,
+    validate_request,
 };
 use workstation::audit;
-
-const RESERVED_MOUNT_NAMESPACE_ROOTS: &[&str] = &[
-    "catalog",
-    "connections",
-    "host-mount",
-    "llm",
-    "mem",
-    "package",
-    "route",
-    "service-manager",
-    "term",
-];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -102,6 +92,8 @@ pub trait HostMountExport: std::fmt::Debug + Send + Sync {
     ) -> Result<(), ErrorCode> {
         Err(ErrorCode::Unsupported)
     }
+    /// Revoke an unconsumed single-use Layer 2 secret read permit for `pid` on rollback.
+    fn revoke_single_use_secret_read(&self, _pid: u64, _relative_path: &[String]) {}
     /// Discover logical Workstation repositories beneath this export without exposing raw Host paths.
     fn discover_workstation_repositories(&self) -> Vec<CatalogWorkstationRepoHint> {
         Vec::new()
@@ -607,6 +599,14 @@ impl HostMountService {
             }),
             "Host Mount namespace path overlaps an active Process projection"
         );
+        let current = jit_lease::collect_existing_projections_for_pid(&state, pid, &namespace_path);
+        let candidate = HostMountToolProjection {
+            namespace_path: PathBuf::from(&namespace_path),
+            access,
+            export: Arc::clone(&export),
+        };
+        self.adapter
+            .validate_additional_projection(&current, &candidate)?;
         let mut replaced_jit_lease = false;
         for (id, grant) in &mut state.grants {
             if id != grant_id {

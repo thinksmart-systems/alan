@@ -149,26 +149,52 @@ module ios_pairing_lifecycle {
     hostTokenFresh' = false,
   }
 
+  // Mirrors `should_auto_dismiss_host_settings` in apps/alan-ios/src/lib.rs:
+  // Settings auto-dismisses ONLY when transitioning out of Connecting into Connected
+  // with an empty statusBanner (genuine connect success, NOT failed re-pairing that
+  // restores a prior live connection alongside an error banner).
+  pure def nextSettingsOpen(
+    wasConnecting: bool,
+    currentlyOpen: bool,
+    nextTransport: str,
+    nextBanner: str
+  ): bool = {
+    if (wasConnecting and currentlyOpen and nextTransport == "Connected" and nextBanner == "") {
+      false
+    } else {
+      currentlyOpen
+    }
+  }
+
   // Iroh `alan/pair/1` fails (e.g. token already used/expired or unreachable host).
   // If a prior live connection existed (`workstreamsLoaded`), preserve `Connected` instead
-  // of falsely marking the active host Offline.
+  // of falsely marking the active host Offline, and keep Settings open with the error banner.
   action pairFailure: bool = all {
     phase == "Pairing",
-    phase' = "Idle",
-    transportState' = if (workstreamsLoaded) {
+    val nextTransport = if (workstreamsLoaded) {
       "Connected"
     } else if (pairedHostPresent) {
       "Offline"
     } else {
       "Disconnected"
+    }
+    val nextBanner = "Pairing QR code expired or already used."
+    all {
+      phase' = "Idle",
+      transportState' = nextTransport,
+      pairedHostPresent' = pairedHostPresent,
+      workstreamsLoaded' = workstreamsLoaded,
+      settingsOpen' = nextSettingsOpen(
+        transportState == "Connecting",
+        settingsOpen,
+        nextTransport,
+        nextBanner
+      ),
+      scanButtonDisabled' = false,
+      statusBanner' = nextBanner,
+      activeScans' = activeScans,
+      hostTokenFresh' = hostTokenFresh,
     },
-    pairedHostPresent' = pairedHostPresent,
-    workstreamsLoaded' = workstreamsLoaded,
-    settingsOpen' = settingsOpen,
-    scanButtonDisabled' = false,
-    statusBanner' = "Pairing QR code expired or already used.",
-    activeScans' = activeScans,
-    hostTokenFresh' = hostTokenFresh,
   }
 
   // Iroh `alan/ap/1` attach + initial refresh succeeds -> Connected, workstreams loaded,
@@ -180,7 +206,12 @@ module ios_pairing_lifecycle {
     transportState' = "Connected",
     pairedHostPresent' = true,
     workstreamsLoaded' = true,
-    settingsOpen' = false,
+    settingsOpen' = nextSettingsOpen(
+      transportState == "Connecting",
+      settingsOpen,
+      "Connected",
+      ""
+    ),
     scanButtonDisabled' = false,
     statusBanner' = "",
     activeScans' = activeScans,
@@ -380,6 +411,29 @@ module ios_pairing_lifecycle {
         assert(not(pairedHostPresent)),
         assert(safetyInv),
         openSettings,
+      })
+  }
+
+  // Trace 6: Failed re-pair while already Connected keeps Settings open with the error banner
+  // and preserves the existing live connection.
+  run failedRepairWhileConnectedKeepsSettingsOpenTest = {
+    init
+      .then(openSettings)
+      .then(tapScanQr)
+      .then(qrScanDecoded)
+      .then(pairSuccess)
+      .then(attachSuccess)
+      .then(openSettings)
+      .then(tapScanQr)
+      .then(qrScanDecoded)
+      .then(pairFailure)
+      .then(all {
+        assert(transportState == "Connected"),
+        assert(workstreamsLoaded),
+        assert(settingsOpen),
+        assert(statusBanner != ""),
+        assert(safetyInv),
+        closeSettings,
       })
   }
 }

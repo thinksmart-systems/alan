@@ -1,0 +1,71 @@
+id: rust-no-bare-openmode-write-match
+language: rust
+severity: error
+message: "Avoid bare `OpenMode::Write | OpenMode::ReadWrite` matches without `OpenMode::WriteExclusive`; use `OpenMode::is_write()` or handle `OpenMode::WriteExclusive` explicitly."
+note: >-
+  Omitting `OpenMode::WriteExclusive` from write-mode checks can bypass write
+  authority guards or reject valid exclusive writes. Prefer `OpenMode::is_write()`
+  (or include `OpenMode::WriteExclusive` in the match).
+ignores:
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/*_test.rs"
+  - "**/*_tests.rs"
+  - "**/*_tests/**"
+  - "**/*_tests_extra.rs"
+  - "**/test_*.rs"
+  - "**/build.rs"
+  - "**/benches/**"
+  - "**/examples/**"
+rule:
+  all:
+    - any:
+        - all:
+            - kind: macro_invocation
+            - has:
+                field: macro
+                regex: '^((::)?(std|core)::)?matches$'
+            - has:
+                kind: token_tree
+                regex: 'OpenMode::(Write\s*\|\s*OpenMode::ReadWrite|ReadWrite\s*\|\s*OpenMode::Write)'
+            - not:
+                has:
+                  kind: token_tree
+                  regex: 'OpenMode::WriteExclusive'
+        - all:
+            - kind: match_arm
+            - has:
+                kind: match_pattern
+                regex: 'OpenMode::(Write\s*\|\s*OpenMode::ReadWrite|ReadWrite\s*\|\s*OpenMode::Write)'
+            - not:
+                inside:
+                  kind: match_block
+                  has:
+                    kind: match_arm
+                    has:
+                      kind: match_pattern
+                      regex: 'OpenMode::WriteExclusive'
+    - not:
+        inside:
+          stopBy: end
+          any:
+            - kind: mod_item
+              follows:
+                stopBy:
+                  not:
+                    any:
+                      - kind: attribute_item
+                      - kind: line_comment
+                      - kind: block_comment
+                kind: attribute_item
+                regex: '^#\[\s*cfg\s*\(\s*test\s*\)\s*\]$'
+            - kind: function_item
+              follows:
+                stopBy:
+                  not:
+                    any:
+                      - kind: attribute_item
+                      - kind: line_comment
+                      - kind: block_comment
+                kind: attribute_item
+                regex: '^#\[\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*::)*test(?:\s*\([^)]*\))?|cfg\s*\(\s*test\s*\))\s*\]$'

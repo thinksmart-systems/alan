@@ -327,6 +327,14 @@ impl RemoteAttachment {
     }
 }
 
+impl Drop for RemoteAttachment {
+    fn drop(&mut self) {
+        if let Some(hook) = self.disconnect_hook.take() {
+            hook();
+        }
+    }
+}
+
 /// Replaceable transport connector trait (implemented by `IrohApConnector` in production
 /// and in-memory test harnesses for deterministic headless verification).
 #[async_trait]
@@ -379,15 +387,49 @@ impl Default for IrohApConnector {
 }
 
 #[derive(Serialize, Default)]
-struct BootstrapRequestPayload {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    role: Option<PeerRole>,
-}
+struct BootstrapRequestPayload {}
 
 #[derive(Deserialize)]
 struct HandoffReceiptPayload {
     lease_id: String,
     entry_pid: u64,
+}
+
+/// Validate and normalize the stateless wake bridge registration URL, requiring `https://`
+/// (allowing loopback `http://` only under `#[cfg(test)]`).
+pub(crate) fn validate_wake_register_url(wake_bridge_url: &str) -> Result<String> {
+    validate_wake_register_url_with_loopback(wake_bridge_url, cfg!(test))
+}
+
+pub(crate) fn validate_wake_register_url_with_loopback(
+    wake_bridge_url: &str,
+    allow_loopback_http: bool,
+) -> Result<String> {
+    let trimmed = wake_bridge_url.trim();
+    ensure!(!trimmed.is_empty(), "wake_bridge_url must not be empty");
+    let register_url = if let Some(base) = trimmed.strip_suffix("/v1/wake") {
+        format!("{base}/v1/register")
+    } else {
+        format!("{}/v1/register", trimmed.trim_end_matches('/'))
+    };
+    let parsed = reqwest::Url::parse(&register_url)
+        .with_context(|| format!("invalid wake_bridge_url `{trimmed}`"))?;
+    let is_https = parsed.scheme() == "https";
+    let is_loopback_http = allow_loopback_http
+        && parsed.scheme() == "http"
+        && matches!(
+            parsed.host_str(),
+            Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")
+        );
+    ensure!(
+        is_https || is_loopback_http,
+        "wake_bridge_url must use https://"
+    );
+    ensure!(
+        parsed.username().is_empty() && parsed.password().is_none(),
+        "wake_bridge_url must not contain embedded credentials"
+    );
+    Ok(register_url)
 }
 
 #[async_trait]
@@ -402,6 +444,7 @@ impl RemoteNamespaceConnector for IrohApConnector {
             wake_secret: String,
         }
 
+        let register_url = validate_wake_register_url(wake_bridge_url)?;
         let Some(register_secret) = self
             .wake_register_secret
             .clone()
@@ -421,11 +464,7 @@ impl RemoteNamespaceConnector for IrohApConnector {
         else {
             return Ok(None);
         };
-        let register_url = if let Some(base) = wake_bridge_url.strip_suffix("/v1/wake") {
-            format!("{base}/v1/register")
-        } else {
-            format!("{}/v1/register", wake_bridge_url.trim_end_matches('/'))
-        };
+        crate::ota_update::ensure_crypto_provider();
         let client = reqwest::Client::builder()
             .timeout(self.timeout)
             .build()
@@ -640,9 +679,7 @@ async fn perform_remote_bootstrap(conn: &Connection) -> Result<HandoffReceiptPay
         "empty bootstrap id from /new/clone"
     );
 
-    let req_bytes = serde_json::to_vec(&BootstrapRequestPayload {
-        role: Some(PeerRole::OwnerMobile),
-    })?;
+    let req_bytes = serde_json::to_vec(&BootstrapRequestPayload::default())?;
     shell
         .write(&format!("/new/{bootstrap_id}/request"), &req_bytes)
         .await

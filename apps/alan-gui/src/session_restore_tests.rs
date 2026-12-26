@@ -202,3 +202,99 @@ fn restore_notice_reflects_unverified_interrupted_and_waiting_states() {
         Some(RestoreNotice::ShutdownUnverified)
     );
 }
+
+#[test]
+fn default_reopen_is_false_and_keep_running_preserves_browser_and_workstation() {
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        assert!(!store.reopen_on_launch.get_untracked());
+
+        // Seed a running managed instance so `request_quit` opens confirmation instead of exiting.
+        let mut running = mock_live_instance("boot-active", "/agent/1", "/agent/1");
+        running.managed = true;
+        running.snap.activity = Activity::Running;
+        store.instances.set(vec![running]);
+
+        // Seed active Browser Takeover viewport + drafts and an in-flight Workstation operation.
+        store.browser.update(|b| {
+            b.open = true;
+            b.instance_key = Some("boot-active".into());
+        });
+        store.browser_drafts.update(|d| {
+            d.action_ref_draft = "e7".into();
+        });
+        let cancel_token = crate::workstation::WorkstationCancelToken::new();
+        let token_check = cancel_token.clone();
+        store.workstation_runtime.with(|rt| {
+            rt.active_cancel = Some(cancel_token);
+        });
+        store.workstation.update(|w| {
+            w.begin_operation(crate::workstation::WorkstationOperation::Boot);
+        });
+
+        // Request quit -> prompts confirmation; clicking Keep Running preserves Browser & VM op.
+        store.request_quit();
+        assert!(store.confirm_quit.get_untracked());
+        assert!(store.browser.with_untracked(|b| b.open));
+        assert_eq!(
+            store
+                .browser_drafts
+                .with_untracked(|d| d.action_ref_draft.clone()),
+            "e7"
+        );
+        assert!(store.workstation.with_untracked(|w| w.is_busy()));
+        assert!(!token_check.is_cancelled());
+
+        store.cancel_shutdown();
+        assert!(!store.confirm_quit.get_untracked());
+        assert!(store.browser.with_untracked(|b| b.open));
+        assert!(store.workstation.with_untracked(|w| w.is_busy()));
+        assert!(!token_check.is_cancelled());
+
+        // Prevent `finish_shutdown()` from terminating the headless test process.
+        store.stop_failures.set(vec!["test-hold".into()]);
+        store.quit_now();
+        assert!(store.quitting.get_untracked());
+        assert!(!store.browser.with_untracked(|b| b.open));
+        assert!(store.browser_drafts.with_untracked(|d| d.is_empty()));
+        assert!(!store.workstation.with_untracked(|w| w.is_busy()));
+        assert!(token_check.is_cancelled());
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn drain_remote_proxies_tracks_stopping_until_child_exits() {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let _guard = rt.enter();
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+
+    let child = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat >/dev/null"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn proxy fixture");
+    let ready = crate::remote::parse_proxy_ready_line(
+        r#"{"type":"remote_ready","peer_id":"peer-drain","device_label":"Drain Mac","lease_id":"lease-d","entry_pid":1,"transport_path":"direct","boot_id":"b00d0000-0000-4000-8000-000000000011","pid":9003,"runtime_dir":"/tmp/alanr-drain","socket":"/tmp/alanr-drain/namespace.ap.sock"}"#,
+    )
+    .expect("ready");
+    let proxy = crate::remote::RemoteProxy::from_test_child(ready, child);
+
+    harness.with_agent(move |_| {
+        store.drain_remote_proxies(vec![proxy]);
+        assert_eq!(store.stopping.get_untracked(), 1);
+        assert!(store.shutdown_pending());
+    });
+
+    for _ in 0..80 {
+        harness.flush_tasks();
+        if harness.with_agent(move |_| store.stopping.get_untracked() == 0) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    harness.with_agent(move |_| {
+        assert_eq!(store.stopping.get_untracked(), 0);
+        assert!(!store.shutdown_pending());
+    });
+}

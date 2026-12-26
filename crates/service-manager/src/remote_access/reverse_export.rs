@@ -63,7 +63,7 @@ pub fn validate_export_name(raw: &str) -> Result<String, ErrorCode> {
     if trimmed.is_empty()
         || trimmed.len() > MAX_EXPORT_NAME_LEN
         || trimmed == "."
-        || trimmed == ".."
+        || trimmed.contains("..")
     {
         return Err(ErrorCode::BadRequest);
     }
@@ -293,6 +293,31 @@ impl RemoteAccessService {
             .map(|(_, manager)| Arc::clone(manager));
         if let Some(manager) = manager {
             manager.revoke_remote_companions(reason).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_export_name_rejects_dotdot_substrings_and_accepts_safe_names() {
+        for rejected in [
+            "", ".", "..", "..nnn", "...", "a..b", "foo..", "a/b", "a\0b",
+        ] {
+            assert_eq!(
+                validate_export_name(rejected),
+                Err(ErrorCode::BadRequest),
+                "expected validate_export_name to reject {rejected:?}"
+            );
+        }
+
+        for accepted in ["workspace", "repo_1", "proj-2", "v1.2.3", "  clean.name  "] {
+            assert_eq!(
+                validate_export_name(accepted),
+                Ok(accepted.trim().to_string())
+            );
         }
     }
 }

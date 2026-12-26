@@ -7,6 +7,7 @@ on:
       - crates/guest-mount/**
       - crates/os-host/build.rs
       - crates/os-host/src/cow_workspaces/**
+      - crates/os-host/src/workstation_vm/**
       - crates/os-host/tests/cow_branch_arena_e2e.rs
       - crates/tools/src/lib.rs
 permissions:
@@ -82,3 +83,19 @@ jobs:
           stat -c '%U %G %a' /dev/kvm
           /usr/bin/unshare --user --map-root-user --net --mount test -w /dev/kvm
           TMPDIR="$RUNNER_TEMP/cow" ALAN_HOST_ONLY=private cargo test --locked -p alan-os-host --test cow_branch_arena_e2e linux_kvm -- --ignored --nocapture
+      - name: Exercise workstation_vm Linux KVM, framed exec, and CoW disk tests
+        run: |
+          export ALAN_GUEST_MOUNT="$PWD/target/x86_64-unknown-linux-musl/debug/alan-guest-mount"
+          ALAN_GUEST_BUSYBOX="$(command -v busybox)"
+          export ALAN_GUEST_BUSYBOX
+          sudo mount -o loop "$RUNNER_TEMP/cow.img" "$RUNNER_TEMP/cow"
+          trap 'sudo umount "$RUNNER_TEMP/cow"' EXIT
+          sudo chown "$(id -u)" "$RUNNER_TEMP/cow"
+          TMPDIR="$RUNNER_TEMP/cow" cargo test --locked -p alan-os-host --lib \
+            workstation_vm::disk_tests::libkrun_bootstrap_configures_tsi_inet_networking_only_when_network_enabled -- --nocapture
+          TMPDIR="$RUNNER_TEMP/cow" cargo test --locked -p alan-os-host --lib \
+            workstation_vm::disk_tests::sparse_copy_and_snapshot_rollback_preserve_timestamps_permissions_and_hard_links -- --nocapture
+          TMPDIR="$RUNNER_TEMP/cow" cargo test --locked -p alan-os-host --lib \
+            workstation_vm::execution_tests::linux_guest_framed_exec_handles_no_trailing_newline_multiline_stderr_timeout_and_cancel_recovery -- --nocapture
+          TMPDIR="$RUNNER_TEMP/cow" cargo test --locked -p alan-os-host --lib \
+            workstation_vm::tests::unavailable_platform_substrate_fails_closed_without_host_native_downgrade -- --nocapture

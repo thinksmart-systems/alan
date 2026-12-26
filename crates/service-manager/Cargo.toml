@@ -6,6 +6,9 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[features]
+test-utils = []
+
 [dependencies]
 alan-ap = { path = "../ap" }
 alan-agent-engine.workspace = true
@@ -39,6 +42,7 @@ uuid.workspace = true
 [dev-dependencies]
 alan-agent-protocol.workspace = true
 jsonschema.workspace = true
+proptest.workspace = true
 alan-llm = { workspace = true, features = ["mock", "all-providers"] }
 alan-agent-engine = { workspace = true, features = ["tree-sitter-sandbox"] }
 tempfile.workspace = true

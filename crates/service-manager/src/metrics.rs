@@ -11,6 +11,7 @@ use std::{
 
 mod actor;
 mod measure;
+pub(crate) mod runtime_health;
 use measure::Row;
 
 pub(crate) const PATH: &str = "/mnt/metrics";

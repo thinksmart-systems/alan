@@ -21,10 +21,13 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::fileserver_service::{FileserverLaunchGrant, FileserverManager};
 use crate::local_entry::LocalEntryService;
 use crate::process_launch::ProcessLaunchContext;
+use crate::runtime::packages_fileserver::{
+    apply_explicit_fileserver_grant_dirs, configure_desktop_fileserver_discovery,
+};
 use crate::{
-    FileserverMountAccess, McpPackageExport, PackageExportKind, PackageKind, PackageReferenceLease,
-    PackageService, PackageSnapshot, PackageSnapshotEntry, RootBindingMode, RootPackageBinding,
-    ToolPackageExport,
+    McpPackageExport, PackageExportKind, PackageKind, PackageReferenceLease, PackageService,
+    PackageSnapshot, PackageSnapshotEntry, RootBindingMode, RootFileserverActivation,
+    RootPackageBinding, ToolPackageExport,
 };
 
 const GITHUB_FILESERVER_PACKAGE_ID: &str = "github-fileserver";
@@ -546,16 +549,18 @@ pub(crate) fn validate_package_reference_mounts(
 }
 
 /// Build an explicit confined [`FileserverLaunchGrant`] with Host binary/config read-only
-/// visibility for a packaged fileserver (`github` or generic `fileserver`).
+/// visibility, explicit user-approved `--grant-dir` mounts, and optional local Unix socket
+/// access for a packaged fileserver (`github`, `gdrive`, `desktop`, `browser`, or generic).
 pub fn prepare_fileserver_launch_grant(
     package_id: &str,
     service_id: &str,
-    access: FileserverMountAccess,
-    allow_network: bool,
+    activation: &RootFileserverActivation,
     trust_posture: TrustPosture,
     alan_bin_override: Option<&Path>,
     gh_bin_override: Option<&Path>,
-) -> FileserverLaunchGrant {
+) -> Result<FileserverLaunchGrant> {
+    let access = activation.access;
+    let allow_network = activation.allow_network;
     let mut host_mounts = Vec::new();
     let mut runtime_env = BTreeMap::new();
 
@@ -616,7 +621,7 @@ pub fn prepare_fileserver_launch_grant(
         }
     }
 
-    let mut allow_local_unix_sockets = false;
+    let mut allow_local_unix_sockets = activation.allow_local_unix_sockets;
     if service_id == "desktop" && package_id == "desktop-fileserver" {
         for key in [
             "ALAN_DESKTOPFS_ALLOW_APPS",
@@ -630,35 +635,14 @@ pub fn prepare_fileserver_launch_grant(
                 runtime_env.insert(key.to_string(), val);
             }
         }
-        if let Some(raw_dirs) = std::env::var("ALAN_DESKTOPFS_NSH_DISCOVERY_DIRS")
-            .ok()
-            .filter(|val| !val.trim().is_empty() && !val.contains(['\0', '\n', '\r']))
-        {
-            let mut canonical_dirs = Vec::new();
-            for (idx, raw) in std::env::split_paths(&raw_dirs).enumerate() {
-                if raw.is_dir() {
-                    let canonical = canonical_or_owned(&raw);
-                    push_dir_mount(
-                        &mut host_mounts,
-                        &format!("/host/desktop-nsh-{idx}"),
-                        &canonical,
-                        ReifiedMountAccess::ReadOnly,
-                        false,
-                    );
-                    canonical_dirs.push(canonical);
-                }
-            }
-            if let Ok(joined) = std::env::join_paths(&canonical_dirs)
-                && let Some(val) = joined.to_str()
-                && !val.is_empty()
-            {
-                allow_local_unix_sockets = true;
-                runtime_env.insert(
-                    "ALAN_DESKTOPFS_NSH_DISCOVERY_DIRS".to_string(),
-                    val.to_string(),
-                );
-            }
-        }
+        let env_dirs = std::env::var_os("ALAN_DESKTOPFS_NSH_DISCOVERY_DIRS");
+        configure_desktop_fileserver_discovery(
+            env_dirs.as_deref(),
+            crate::desktopfs::default_nsh_discovery_dirs,
+            &mut host_mounts,
+            &mut runtime_env,
+            &mut allow_local_unix_sockets,
+        );
     }
 
     if service_id == "browser" && package_id == "browser-fileserver" {
@@ -668,17 +652,23 @@ pub fn prepare_fileserver_launch_grant(
         );
     }
 
+    apply_explicit_fileserver_grant_dirs(
+        &activation.grant_dirs,
+        &mut host_mounts,
+        &mut runtime_env,
+    )?;
+
     let allow_host_gh_token =
         package_id == "github-fileserver" && service_id == "github" && allow_network;
 
-    FileserverLaunchGrant::new(package_id)
+    Ok(FileserverLaunchGrant::new(package_id)
         .with_mount_access(access.into_kernel_access())
         .with_allow_network(allow_network)
         .with_allow_local_unix_sockets(allow_local_unix_sockets)
         .with_allow_host_gh_token(allow_host_gh_token)
         .with_trust_posture(trust_posture)
         .with_host_mounts(host_mounts)
-        .with_runtime_env(runtime_env)
+        .with_runtime_env(runtime_env))
 }
 
 #[allow(
@@ -796,12 +786,11 @@ async fn apply_single_root_binding(
                 let grant = prepare_fileserver_launch_grant(
                     &binding.package_id,
                     &fs_export.service_id,
-                    activation.access,
-                    activation.allow_network,
+                    &activation,
                     trust_posture,
                     None,
                     None,
-                );
+                )?;
                 let status = fileserver_manager.start(grant).await?;
                 if let Err(err) = async {
                     if !record.exports.is_empty() {

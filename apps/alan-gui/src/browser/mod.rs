@@ -16,6 +16,7 @@ mod tests;
 pub mod viewport;
 
 use std::fmt;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -382,13 +383,107 @@ impl BrowserStatusDto {
 pub struct BrowserViewportFrame {
     pub tab_id: String,
     pub png_bytes_len: usize,
-    pub data_uri: Option<String>,
+    pub data_uri: Option<Arc<str>>,
     /// True when `/mnt/browser/tabs/<id>/screenshot.png` returned `NoAccess` because
     /// `browserfs` actively blocks agent screenshot reads during credential-isolated takeover.
     pub blocked_by_takeover: bool,
     pub snapshot_text: Option<String>,
     pub error: Option<String>,
     pub captured_at: String,
+}
+
+/// Truthful window-focus handoff capability for the currently inspected `/mnt/browser` instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrowserWindowHandoffTarget {
+    /// Local macOS Host-Native Chromium can be focused directly via `open -a`.
+    LocalMacOsHostNative,
+    /// Local VM Workstation runs Chromium inside the Linux VM guest.
+    LocalVm { workstation_name: String },
+    /// Remote peer runs Chromium on the remote host.
+    RemotePeer { device_label: String },
+    /// Linux desktop switches windows manually without macOS `open -a`.
+    LinuxDesktop,
+}
+
+impl BrowserWindowHandoffTarget {
+    pub fn can_focus_local_window(&self) -> bool {
+        matches!(self, Self::LocalMacOsHostNative)
+    }
+
+    pub fn guidance(&self, window_title: &str) -> String {
+        match self {
+            Self::LocalMacOsHostNative => format!(
+                "Switch to `{window_title}` directly for credential entry, then click Resume Agent."
+            ),
+            Self::LocalVm { workstation_name } => format!(
+                "Browser runs inside Local VM Workstation `{workstation_name}` (`{window_title}`); host window focus is unavailable. Complete this step in the VM browser session, then click Resume Agent."
+            ),
+            Self::RemotePeer { device_label } => format!(
+                "Browser runs on remote host `{device_label}` (`{window_title}`); local window focus is unavailable. Complete this step on `{device_label}`, then click Resume Agent."
+            ),
+            Self::LinuxDesktop => format!(
+                "Switch to your browser window (`{window_title}`) directly to complete this step, then click Resume Agent."
+            ),
+        }
+    }
+}
+
+/// Resolve whether `Focus Browser Window` (`open -a Chromium`) is valid for this context.
+pub fn resolve_browser_handoff_target(
+    supports_macos_open: bool,
+    placement: crate::workstation::WorkstationPlacement,
+    workstation_name: &str,
+    remote_device_label: Option<&str>,
+    is_vm_instance: bool,
+) -> BrowserWindowHandoffTarget {
+    if let Some(label) = remote_device_label {
+        return BrowserWindowHandoffTarget::RemotePeer {
+            device_label: label.to_string(),
+        };
+    }
+    if is_vm_instance || placement == crate::workstation::WorkstationPlacement::LocalVm {
+        return BrowserWindowHandoffTarget::LocalVm {
+            workstation_name: workstation_name.to_string(),
+        };
+    }
+    if !supports_macos_open {
+        return BrowserWindowHandoffTarget::LinuxDesktop;
+    }
+    BrowserWindowHandoffTarget::LocalMacOsHostNative
+}
+
+/// Separate reactive signal holding ephemeral inspection input drafts so typing never mutates
+/// `BrowserViewportState` or triggers frame/PNG re-renders.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct BrowserDrafts {
+    pub action_ref_draft: String,
+    pub action_key_draft: String,
+}
+
+impl fmt::Debug for BrowserDrafts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BrowserDrafts")
+            .field("action_ref_draft", &self.action_ref_draft)
+            .field("action_key_draft", &self.action_key_draft)
+            .finish()
+    }
+}
+
+impl Drop for BrowserDrafts {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+impl BrowserDrafts {
+    pub fn clear(&mut self) {
+        zeroize_string(&mut self.action_ref_draft);
+        zeroize_string(&mut self.action_key_draft);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.action_ref_draft.is_empty() && self.action_key_draft.is_empty()
+    }
 }
 
 /// Non-credential interactive browser action payload dispatched over `/mnt/browser/tabs/<id>/act`
@@ -407,10 +502,15 @@ pub struct BrowserActPayload {
     pub delta_y: Option<i32>,
 }
 
-/// Operation dispatched through the `aP` worker onto `/mnt/browser`.
+/// Operation dispatched through the `aP` worker onto `/mnt/browser` (or the authenticated
+/// Host local command socket for privileged takeover release).
 #[derive(Debug)]
 pub enum BrowserOp {
     RefreshFrame {
+        tab_id: String,
+    },
+    /// Authenticate and release human takeover via `LocalRequest::ReleaseBrowserTakeover`.
+    ReleaseTakeover {
         tab_id: String,
     },
     Ctl {
@@ -538,10 +638,9 @@ pub struct BrowserViewportState {
     pub linked_attention_id: Option<String>,
     pub pending_resolution: Option<PendingTakeoverResolution>,
     pub frame: Option<BrowserViewportFrame>,
+    pub frame_revision: u64,
     pub loading_frame: bool,
     pub auto_refresh: bool,
-    pub action_ref_draft: String,
-    pub action_key_draft: String,
     pub last_notice: Option<String>,
     pub last_error: Option<String>,
     pub request_seq: u64,
@@ -558,10 +657,9 @@ impl Default for BrowserViewportState {
             linked_attention_id: None,
             pending_resolution: None,
             frame: None,
+            frame_revision: 0,
             loading_frame: false,
             auto_refresh: true,
-            action_ref_draft: String::new(),
-            action_key_draft: String::new(),
             last_notice: None,
             last_error: None,
             request_seq: 0,
@@ -579,10 +677,9 @@ impl fmt::Debug for BrowserViewportState {
             .field("selected_tab_id", &self.selected_tab_id)
             .field("linked_attention_id", &self.linked_attention_id)
             .field("pending_resolution", &self.pending_resolution.is_some())
+            .field("frame_revision", &self.frame_revision)
             .field("loading_frame", &self.loading_frame)
             .field("auto_refresh", &self.auto_refresh)
-            .field("action_ref_draft", &self.action_ref_draft)
-            .field("action_key_draft", &self.action_key_draft)
             .field("last_notice", &self.last_notice)
             .field("last_error", &self.last_error)
             .field("request_seq", &self.request_seq)
@@ -590,17 +687,12 @@ impl fmt::Debug for BrowserViewportState {
     }
 }
 
-impl Drop for BrowserViewportState {
-    fn drop(&mut self) {
-        self.clear_ephemeral_inputs();
-    }
-}
-
 impl BrowserViewportState {
-    /// Immediately overwrite and clear all ephemeral viewport input buffers in memory.
-    pub fn clear_ephemeral_inputs(&mut self) {
-        zeroize_string(&mut self.action_ref_draft);
-        zeroize_string(&mut self.action_key_draft);
+    pub fn should_auto_refresh_frame(&self) -> bool {
+        self.open
+            && self.auto_refresh
+            && !self.loading_frame
+            && !self.frame.as_ref().is_some_and(|f| f.blocked_by_takeover)
     }
 
     pub fn is_releasing(&self) -> bool {
@@ -613,7 +705,6 @@ impl BrowserViewportState {
     }
 
     pub fn close_and_wipe(&mut self, active_yield_id: Option<&str>) {
-        self.clear_ephemeral_inputs();
         self.open = false;
         self.loading_frame = false;
         self.pending_resolution = None;
@@ -637,6 +728,7 @@ impl BrowserViewportState {
         }
         self.loading_frame = false;
         self.frame = Some(frame);
+        self.frame_revision = self.frame_revision.wrapping_add(1);
         true
     }
 }
@@ -670,7 +762,7 @@ pub fn valid_element_ref(ref_id: &str) -> bool {
 }
 
 /// Encode valid PNG bytes as a `data:image/png;base64,...` URI for `nsh_core::element::image`.
-pub fn encode_png_data_uri(png: &[u8]) -> Option<String> {
+pub fn encode_png_data_uri(png: &[u8]) -> Option<Arc<str>> {
     const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
     if png.len() < PNG_MAGIC.len()
         || png.len() > MAX_SCREENSHOT_BYTES
@@ -681,7 +773,7 @@ pub fn encode_png_data_uri(png: &[u8]) -> Option<String> {
     let mut uri = String::with_capacity(22 + png.len().div_ceil(3) * 4);
     uri.push_str("data:image/png;base64,");
     encode_base64_into(png, &mut uri);
-    Some(uri)
+    Some(Arc::from(uri))
 }
 
 fn encode_base64_into(input: &[u8], out: &mut String) {

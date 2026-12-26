@@ -20,6 +20,7 @@ mod path_literals;
 mod path_safety;
 mod program_command;
 mod sandbox_spec;
+pub(in crate::tools) mod secret_rules;
 mod shell_syntax;
 
 pub use command_process::OutputProgressCallback;
@@ -30,8 +31,11 @@ pub use sandbox_spec::{NetworkPosture, SandboxHostMount, SandboxSpec};
 
 #[cfg(test)]
 use command_wrappers::{shell_wrapper_inline_script, validate_nested_command_evaluators};
-use path_literals::lexically_normalize_path;
 use path_safety::is_path_guard_reason;
+use secret_rules::{
+    comparable_path_variants, is_cargo_credentials_deny_path, lexically_normalize_path,
+    path_matches_read_deny_entry, path_matches_read_denylist,
+};
 
 use anyhow::{Result, anyhow};
 use std::path::{Path, PathBuf};
@@ -343,35 +347,11 @@ impl Sandbox {
             .unwrap_or_else(|_| lexically_normalize_path(root));
         let normalized_root = lexically_normalize_path(root);
 
-        // For existing paths, use canonical path
-        if absolute_path.exists() {
-            let canonical_path = self
-                .canonicalize(absolute_path)
-                .unwrap_or_else(|_| lexically_normalize_path(absolute_path));
-            let normalized_path = lexically_normalize_path(&canonical_path);
-            return canonical_path.starts_with(&canonical_root)
-                || normalized_path.starts_with(&normalized_root);
-        }
-
-        // For new files, check that existing parent directories are within an
-        // allowed writable root.
-        let mut current = absolute_path.parent();
-        while let Some(parent) = current {
-            if parent.exists() {
-                let canonical_parent = self
-                    .canonicalize(parent)
-                    .unwrap_or_else(|_| lexically_normalize_path(parent));
-                let normalized_parent = lexically_normalize_path(&canonical_parent);
-                return canonical_parent.starts_with(&canonical_root)
-                    || normalized_parent.starts_with(&normalized_root);
-            }
-            current = parent.parent();
-        }
-
-        // If no parent exists, check if the path itself starts with the allowed root.
-        let normalized_path = lexically_normalize_path(absolute_path);
-        normalized_path.starts_with(&canonical_root)
-            || normalized_path.starts_with(&normalized_root)
+        let Some(resolved) = secret_rules::resolve_path_expanding_symlinks(absolute_path) else {
+            return false;
+        };
+        let normalized_resolved = lexically_normalize_path(&resolved);
+        resolved.starts_with(&canonical_root) || normalized_resolved.starts_with(&normalized_root)
     }
 
     /// Read a file within the host_mount
@@ -407,6 +387,7 @@ impl Sandbox {
             ));
         }
         self.ensure_path_not_read_denied(path, "write")?;
+        self.ensure_path_not_layer2_secret(path, "write")?;
         self.ensure_path_not_protected(path, "write")?;
         self.ensure_path_not_multiply_linked(path, "write")?;
 
@@ -550,7 +531,14 @@ impl Sandbox {
                 .await;
         }
 
-        let mut command = self.build_confined_command(cmd, cwd, allow_network, backend)?;
+        let sandbox_for_build = self.clone();
+        let cmd_owned = cmd.to_string();
+        let cwd_owned = cwd.to_path_buf();
+        let mut command = tokio::task::spawn_blocking(move || {
+            sandbox_for_build.build_confined_command(&cmd_owned, &cwd_owned, allow_network, backend)
+        })
+        .await
+        .map_err(|err| anyhow!("failed to build confined command on blocking pool: {err}"))??;
         command
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -600,7 +588,20 @@ impl Sandbox {
         timeout: Option<Duration>,
         allow_network: bool,
     ) -> Result<ExecResult> {
-        let input = self.reified_namespace_input_for_command(cmd, cwd, allow_network)?;
+        let sandbox_for_plan = self.clone();
+        let cmd_owned = cmd.to_string();
+        let cwd_owned = cwd.to_path_buf();
+        let input = tokio::task::spawn_blocking(move || {
+            sandbox_for_plan.reified_namespace_input_for_command(
+                &cmd_owned,
+                &cwd_owned,
+                allow_network,
+            )
+        })
+        .await
+        .map_err(|err| {
+            anyhow!("failed to build reified namespace input on blocking pool: {err}")
+        })??;
         #[cfg(target_os = "linux")]
         let input = super::reified_namespace::configure_linux_command_environment(
             input,
@@ -779,127 +780,6 @@ impl Sandbox {
             ))
         }
     }
-}
-
-fn canonicalize_preserving_missing_suffix(path: &Path) -> Option<PathBuf> {
-    if let Ok(canonical) = dunce::canonicalize(path) {
-        return Some(canonical);
-    }
-    let mut suffix = Vec::new();
-    let mut current = Some(path);
-    while let Some(candidate) = current {
-        if let Ok(canonical_ancestor) = dunce::canonicalize(candidate) {
-            let mut resolved = canonical_ancestor;
-            for part in suffix.into_iter().rev() {
-                resolved.push(part);
-            }
-            return Some(resolved);
-        }
-        let file_name = candidate.file_name()?;
-        suffix.push(file_name.to_os_string());
-        current = candidate.parent();
-    }
-    None
-}
-
-pub(super) fn comparable_path_variants(path: &Path) -> Vec<PathBuf> {
-    let normalized = lexically_normalize_path(path);
-    let mut variants = vec![normalized.clone()];
-    if let Some(canonical) = canonicalize_preserving_missing_suffix(&normalized)
-        && !variants.contains(&canonical)
-    {
-        variants.push(canonical);
-    }
-    variants
-}
-
-pub(super) fn is_cargo_credentials_deny_path(deny: &Path) -> bool {
-    let deny_parts: Vec<&str> = deny
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(part) => part.to_str(),
-            _ => None,
-        })
-        .collect();
-    deny_parts.len() >= 2
-        && component_matches(".cargo", deny_parts[deny_parts.len() - 2])
-        && component_matches("credentials", deny_parts[deny_parts.len() - 1])
-}
-
-pub(super) fn path_matches_read_deny_entry(
-    candidate: &Path,
-    deny: &Path,
-    wildcard_tail: bool,
-) -> bool {
-    let candidate_parts: Vec<&str> = candidate
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(part) => part.to_str(),
-            _ => None,
-        })
-        .collect();
-    let deny_parts: Vec<&str> = deny
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(part) => part.to_str(),
-            _ => None,
-        })
-        .collect();
-    if candidate.is_absolute() != deny.is_absolute()
-        || deny_parts.is_empty()
-        || candidate_parts.len() < deny_parts.len()
-    {
-        return false;
-    }
-    let cargo_credentials_wildcard = wildcard_tail
-        || (deny_parts.len() >= 2
-            && component_matches(".cargo", deny_parts[deny_parts.len() - 2])
-            && component_matches("credentials", deny_parts[deny_parts.len() - 1]));
-    deny_parts.iter().enumerate().all(|(idx, expected)| {
-        let actual = candidate_parts[idx];
-        if cargo_credentials_wildcard && idx + 1 == deny_parts.len() {
-            component_starts_with(expected, actual)
-        } else {
-            component_matches(expected, actual)
-        }
-    })
-}
-
-fn component_matches(expected: &str, actual: &str) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        expected.eq_ignore_ascii_case(actual)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        expected == actual
-    }
-}
-
-fn component_starts_with(prefix: &str, actual: &str) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        actual
-            .get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        actual.starts_with(prefix)
-    }
-}
-
-pub(super) fn path_matches_read_denylist(path: &Path, read_denylist: &[PathBuf]) -> bool {
-    let path_variants = comparable_path_variants(path);
-    read_denylist.iter().any(|deny_path| {
-        let wildcard = is_cargo_credentials_deny_path(deny_path);
-        let deny_variants = comparable_path_variants(deny_path);
-        path_variants.iter().any(|candidate| {
-            deny_variants
-                .iter()
-                .any(|deny| path_matches_read_deny_entry(candidate, deny, wildcard))
-        })
-    })
 }
 
 fn relative_suffix_under_home(

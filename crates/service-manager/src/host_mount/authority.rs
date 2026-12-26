@@ -13,7 +13,7 @@ use anyhow::{Context, Result, ensure};
 use super::{
     Grant, HostMountAccess, HostMountExport, HostMountExportAdapter, HostMountGrantRecord,
     HostMountService, HostMountToolProjection, Projection, audit, namespace_paths_strictly_overlap,
-    validate_mount_namespace_path,
+    validate_child_or_direct_mount_namespace_path,
 };
 
 #[derive(Debug, Default)]
@@ -91,7 +91,7 @@ impl HostMountService {
     ) -> Result<HostMountGrantRecord> {
         ensure!(!id.trim().is_empty(), "Host Mount grant id is empty");
         ensure!(!label.trim().is_empty(), "Host Mount label is empty");
-        validate_mount_namespace_path(&namespace_path)?;
+        validate_child_or_direct_mount_namespace_path(&namespace_path)?;
 
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let namespace = state

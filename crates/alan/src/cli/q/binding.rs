@@ -1,15 +1,56 @@
 //! Quartermaster projection modes and JSON rendering for `alan q list` / `inspect`.
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use alan_service_manager::{
-    PackageExportKind, PackageKind, PackageRecord, PackageService, PackageState,
+    FileserverGrantDir, PackageExportKind, PackageKind, PackageRecord, PackageService,
+    PackageState, validate_fileserver_grant_dir,
 };
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
 use super::{FileserverMountAccess, RootBindingMode, RootPackageBinding};
 use crate::cli::encode_cli_json;
+
+pub(super) fn parse_grant_dir_arg(raw: &str) -> Result<FileserverGrantDir> {
+    let trimmed = raw.trim();
+    ensure!(!trimmed.is_empty(), "`--grant-dir` path must not be empty");
+    let (raw_path, access) = if let Some(path) = trimmed
+        .strip_suffix(":ro")
+        .or_else(|| trimmed.strip_suffix(":read-only"))
+        .or_else(|| trimmed.strip_suffix(":read_only"))
+    {
+        (path, FileserverMountAccess::ReadOnly)
+    } else if let Some(path) = trimmed
+        .strip_suffix(":rw")
+        .or_else(|| trimmed.strip_suffix(":read-write"))
+        .or_else(|| trimmed.strip_suffix(":read_write"))
+    {
+        (path, FileserverMountAccess::ReadWrite)
+    } else {
+        (trimmed, FileserverMountAccess::ReadOnly)
+    };
+    let expanded = expand_leading_tilde(raw_path.trim())?;
+    let canonical = validate_fileserver_grant_dir(&expanded)
+        .with_context(|| format!("invalid `--grant-dir` `{raw}`"))?;
+    Ok(FileserverGrantDir {
+        path: canonical,
+        access,
+    })
+}
+
+fn expand_leading_tilde(raw: &str) -> Result<PathBuf> {
+    ensure!(!raw.is_empty(), "`--grant-dir` path must not be empty");
+    if raw == "~" {
+        return dirs::home_dir().context("cannot expand `~` without home directory");
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        let home = dirs::home_dir().context("cannot expand `~/` without home directory")?;
+        return Ok(home.join(rest));
+    }
+    Ok(PathBuf::from(raw))
+}
 
 pub(super) fn comma_skill_ids(record: &PackageRecord) -> String {
     record
@@ -195,7 +236,13 @@ mod tests {
     #[tokio::test]
     async fn file_projection_is_opt_in_and_specific_to_mcp() {
         let args = ["q", "enable", "example", "--mcp2fs"];
-        for option in ["--skills-only", "--allow-network", "--access=ro"] {
+        for option in [
+            "--skills-only",
+            "--allow-network",
+            "--access=ro",
+            "--grant-dir=/tmp",
+            "--allow-local-unix-sockets",
+        ] {
             assert!(Cli::try_parse_from(args.into_iter().chain([option])).is_err());
         }
         assert!(Cli::try_parse_from(["q", "enable", "example", "--allow-calls"]).is_err());

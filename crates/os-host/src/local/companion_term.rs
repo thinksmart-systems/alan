@@ -3,22 +3,24 @@
 //!
 //! Enables local `Alan.app` / Phase B Local VM Workstation attachments over the private
 //! same-user Unix socket (`namespace.ap.sock`) to export a bounded [`CompanionTermFs`]
-//! exclusively into `Personal` Root's `/mnt/term`, reusing M4's [`ImportedFileServer`] /
+//! exclusively into `Personal` Root's `/mnt/term`, reusing M4's [`alan_ap::ImportedFileServer`] /
 //! [`alan_ap::export_file_server`] pattern and [`alan_service_manager::OwnerCompanionManager`].
 
 use std::sync::Arc;
 
-use alan_ap::{ErrorCode, FileServer, ImportedFileServer};
+use alan_ap::ErrorCode;
 use alan_service_manager::{
     CompanionActivityRefresher, CompanionExportHandle, CompanionMountRequest, CompanionMountSpec,
     CompanionMountStatus, CompanionRevocationReason, CompanionTermFs, CompanionTransportKind,
     ServiceManager, spawn_companion_export,
 };
 use anyhow::{Context, Result, ensure};
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::BufReader;
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use uuid::Uuid;
+
+use crate::remote_iroh::{InstalledImportedMount, serve_imported_mount};
 
 use super::connections::{read_local_response, write_local_request, write_local_response};
 use super::{
@@ -187,7 +189,6 @@ pub(super) async fn handle_mount_companion_term(
         return Ok(());
     };
 
-    let imported = Arc::new(ImportedFileServer::new(BufReader::new(read), write));
     let companion = service_manager.companion_term();
     let spec = CompanionMountSpec {
         tier: request.tier,
@@ -198,71 +199,52 @@ pub(super) async fn handle_mount_companion_term(
         idle_timeout,
     };
 
-    // Hold the imported writer lock across mount installation and response ACK so zero `aP`
-    // request frames can precede the JSON `LocalResponse` handshake on the Unix stream.
-    let inner_server: Arc<dyn FileServer> = imported.clone();
-    let mut writer_guard = imported.lock_writer().await;
-    let mut mount = match companion
-        .mount_companion(root_pid, root_ns, spec, inner_server)
-        .await
-    {
-        Ok(handle) => handle,
-        Err(code) => {
-            if let Some(writer) = writer_guard.as_mut() {
-                let _ = write_local_response(
-                    writer,
-                    LocalResponse {
-                        error: Some(format!("failed to mount /mnt/term companion: {code:?}")),
-                        ..LocalResponse::empty(boot_id)
-                    },
-                )
-                .await;
-                let _ = writer.flush().await;
-            }
-            drop(writer_guard);
-            imported.close().await;
-            return Ok(());
-        }
-    };
-
-    let ack_result: Result<()> = match writer_guard.as_mut() {
-        Some(writer) => match write_local_response(
-            writer,
-            LocalResponse {
-                companion_term: Some(mount.status.clone()),
-                ..LocalResponse::empty(boot_id)
-            },
-        )
-        .await
-        {
-            Ok(()) => writer.flush().await.map_err(anyhow::Error::from),
-            Err(error) => Err(error),
-        },
-        None => Err(anyhow::anyhow!(
-            "local companion writer closed before acknowledgement"
-        )),
-    };
-    drop(writer_guard);
-    if let Err(error) = ack_result {
-        imported.close().await;
-        companion
-            .unmount_if_gen(
-                mount.mount_gen,
-                CompanionRevocationReason::TransportDisconnected,
+    let companion_install = Arc::clone(&companion);
+    serve_imported_mount(
+        BufReader::new(read),
+        write,
+        move |inner_server| async move {
+            let mut mount = match companion_install
+                .mount_companion(root_pid, root_ns, spec, inner_server)
+                .await
+            {
+                Ok(mount) => mount,
+                Err(code) => {
+                    let mut err_bytes = Vec::new();
+                    let _ = write_local_response(
+                        &mut err_bytes,
+                        LocalResponse {
+                            error: Some(format!("failed to mount /mnt/term companion: {code:?}")),
+                            ..LocalResponse::empty(boot_id)
+                        },
+                    )
+                    .await;
+                    return Err(err_bytes);
+                }
+            };
+            let mut ack_bytes = Vec::new();
+            let _ = write_local_response(
+                &mut ack_bytes,
+                LocalResponse {
+                    companion_term: Some(mount.status.clone()),
+                    ..LocalResponse::empty(boot_id)
+                },
             )
             .await;
-        return Err(error);
-    }
-
-    let exit_reason = tokio::select! {
-        biased;
-        reason = mount.cancelled() => reason,
-        () = imported.closed() => CompanionRevocationReason::TransportDisconnected,
-    };
-
-    imported.close().await;
-    companion.unmount_if_gen(mount.mount_gen, exit_reason).await;
-    Ok(())
+            let mount_gen = mount.mount_gen;
+            let revoked = async move { mount.cancelled().await };
+            Ok(InstalledImportedMount {
+                ack_bytes,
+                teardown_state: mount_gen,
+                revoked,
+            })
+        },
+        move |mount_gen, reason| async move {
+            let exit_reason = reason.unwrap_or(CompanionRevocationReason::TransportDisconnected);
+            companion.unmount_if_gen(mount_gen, exit_reason).await;
+        },
+    )
+    .await
 }
 
 pub(super) async fn handle_companion_term_status(

@@ -8,7 +8,7 @@
  * - Never logs or echoes `apns_token` or `wake_secret`.
  */
 
-import { signApnsJwt } from "./apns_jwt.ts";
+import { base64UrlEncode, signApnsJwt } from "./apns_jwt.ts";
 import { EphemeralRateLimiter } from "./rate_limit.ts";
 
 export const WAKE_GENERIC_TITLE = "Action needed in Alan";
@@ -134,14 +134,6 @@ const CAPABILITY_PREFIX = "wk1";
 const NONCE_RE = /^[A-Za-z0-9_-]{16,64}$/;
 const B64URL_MAC_RE = /^[A-Za-z0-9_-]{43}$/;
 
-function base64UrlEncodeBytes(bytes: Uint8Array): string {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += 1) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
 function base64UrlDecodeBytes(encoded: string): Uint8Array | null {
   try {
     const padded = encoded
@@ -186,7 +178,7 @@ export async function mintWakeCapabilityToken(
   }
   const effectiveNonce =
     nonce ??
-    base64UrlEncodeBytes(crypto.getRandomValues(new Uint8Array(12)));
+    base64UrlEncode(crypto.getRandomValues(new Uint8Array(12)));
   if (!NONCE_RE.test(effectiveNonce)) {
     throw new Error("invalid wake capability nonce");
   }
@@ -195,7 +187,7 @@ export async function mintWakeCapabilityToken(
     `${CAPABILITY_PREFIX}:${effectiveNonce}:${apnsToken.toLowerCase()}`,
   );
   const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, message));
-  return `${CAPABILITY_PREFIX}.${effectiveNonce}.${base64UrlEncodeBytes(sig)}`;
+  return `${CAPABILITY_PREFIX}.${effectiveNonce}.${base64UrlEncode(sig)}`;
 }
 
 /**
@@ -243,6 +235,61 @@ function extractWakeSecret(request: Request): string | null {
     return null;
   }
   return candidate;
+}
+
+export async function readBoundedBody(
+  request: Request,
+  maxBytes: number,
+): Promise<Uint8Array | null> {
+  const contentLength = request.headers.get("content-length");
+  if (contentLength !== null) {
+    const trimmed = contentLength.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      return null;
+    }
+    const declared = Number(trimmed);
+    if (!Number.isSafeInteger(declared) || declared === 0 || declared > maxBytes) {
+      return null;
+    }
+  }
+
+  if (!request.body) {
+    return null;
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (!value || value.byteLength === 0) {
+        continue;
+      }
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (total === 0) {
+    return null;
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
 }
 
 function jsonResponse(body: Record<string, unknown>, status: number, extraHeaders?: Record<string, string>): Response {
@@ -297,8 +344,8 @@ export function createWorker(deps: WorkerDeps = {}) {
         if (!supplied || !(await timingSafeEqualStrings(supplied, env.WAKE_BRIDGE_REGISTER_SECRET))) {
           return jsonResponse({ error: "unauthorized" }, 401);
         }
-        const rawBytes = new Uint8Array(await request.arrayBuffer());
-        if (rawBytes.byteLength === 0 || rawBytes.byteLength > MAX_REQUEST_BYTES) {
+        const rawBytes = await readBoundedBody(request, MAX_REQUEST_BYTES);
+        if (!rawBytes) {
           return jsonResponse({ error: "payload_too_large_or_empty" }, 413);
         }
         let parsed: unknown;
@@ -345,8 +392,8 @@ export function createWorker(deps: WorkerDeps = {}) {
         return jsonResponse({ error: "unauthorized" }, 401);
       }
 
-      const rawBytes = new Uint8Array(await request.arrayBuffer());
-      if (rawBytes.byteLength === 0 || rawBytes.byteLength > MAX_REQUEST_BYTES) {
+      const rawBytes = await readBoundedBody(request, MAX_REQUEST_BYTES);
+      if (!rawBytes) {
         return jsonResponse({ error: "payload_too_large_or_empty" }, 413);
       }
 

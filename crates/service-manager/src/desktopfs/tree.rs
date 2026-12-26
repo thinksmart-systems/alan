@@ -2,12 +2,14 @@
 //! for [`super::DesktopFs`].
 
 use std::collections::{BTreeMap, HashMap};
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use alan_ap::{ErrorCode, Fid, FileKind, Offset, OpenMode, Qid, VersionTable};
 use chrono::Utc;
 use tokio::sync::{Mutex, watch};
+
+pub(super) use crate::fileserver_util::{encode_pretty_json, join_lines, slice_bytes};
 
 use super::DesktopFs;
 use super::platform::DesktopPlatform;
@@ -18,6 +20,9 @@ use super::types::{
     TakeoverState, TrustedOverlayWindow,
 };
 
+pub(super) const MAX_PENDING_YIELDS: usize = 64;
+pub(super) const MAX_APPROVED_YIELDS: usize = 64;
+
 /// Drop-safe RAII guard ensuring `active_actuations` and click-through `overlay.visible`
 /// never leak even if an actuation future is dropped or timed out mid-await.
 pub(super) struct ActuationOverlayGuard {
@@ -25,16 +30,18 @@ pub(super) struct ActuationOverlayGuard {
     platform: Arc<dyn DesktopPlatform>,
     overlay_tx: watch::Sender<OverlayState>,
     takeover: TakeoverController,
+    active_actuations: Arc<AtomicUsize>,
     active: bool,
 }
 
 impl ActuationOverlayGuard {
-    pub(super) fn arm(fs: &DesktopFs) -> Self {
+    pub(super) fn arm(fs: &DesktopFs, active_actuations: Arc<AtomicUsize>) -> Self {
         Self {
             state: Arc::clone(&fs.state),
             platform: Arc::clone(&fs.platform),
             overlay_tx: fs.overlay_tx.clone(),
             takeover: fs.takeover.clone(),
+            active_actuations,
             active: true,
         }
     }
@@ -57,8 +64,9 @@ impl Drop for ActuationOverlayGuard {
             return;
         }
         self.active = false;
+        let takeover_active = self.takeover.is_active();
         if let Ok(mut guard) = self.state.try_lock() {
-            let ended = guard.end_actuation_overlay(true);
+            let ended = guard.end_actuation_overlay(takeover_active);
             self.overlay_tx.send_replace(ended.clone());
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let platform = Arc::clone(&self.platform);
@@ -68,22 +76,29 @@ impl Drop for ActuationOverlayGuard {
             }
             return;
         }
-        // Fallback if state mutex was contended at drop time: immediately hide overlay on the
-        // watch channel and finish state decrement asynchronously on the active runtime.
-        let mut hidden = self.overlay_tx.borrow().clone();
-        hidden.visible = false;
-        hidden.click_through = true;
-        hidden.active_app_id = None;
-        hidden.active_action = None;
-        hidden.cursor_target = None;
-        hidden.generation = hidden.generation.saturating_add(1);
-        self.overlay_tx.send_replace(hidden);
+        // Fallback if state mutex was contended at drop time: only hide the overlay immediately
+        // when no other concurrent actuation remains active (or Takeover is engaged), then finish
+        // decrementing under the state mutex asynchronously.
+        if self.active_actuations.load(Ordering::Acquire) <= 1 || takeover_active {
+            let mut hidden = self.overlay_tx.borrow().clone();
+            hidden.visible = false;
+            hidden.click_through = true;
+            hidden.active_app_id = None;
+            hidden.active_action = None;
+            hidden.cursor_target = None;
+            hidden.generation = hidden.generation.saturating_add(1);
+            self.overlay_tx.send_replace(hidden);
+        }
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let state = Arc::clone(&self.state);
             let platform = Arc::clone(&self.platform);
             let overlay_tx = self.overlay_tx.clone();
+            let takeover = self.takeover.clone();
             handle.spawn(async move {
-                let ended = state.lock().await.end_actuation_overlay(true);
+                let ended = state
+                    .lock()
+                    .await
+                    .end_actuation_overlay(takeover.is_active());
                 overlay_tx.send_replace(ended.clone());
                 let _ = platform.sync_overlay(&ended).await;
             });
@@ -159,6 +174,9 @@ pub(super) struct DesktopFid {
     pub(super) write_failed: bool,
     pub(super) read_snapshot: Option<Vec<u8>>,
     pub(super) read_revoked: bool,
+    pub(super) read_takeover_gen: u64,
+    pub(super) read_obs_gen: u64,
+    pub(super) read_allow_gen: u64,
 }
 
 impl DesktopFid {
@@ -171,6 +189,9 @@ impl DesktopFid {
             write_failed: false,
             read_snapshot: None,
             read_revoked: false,
+            read_takeover_gen: 0,
+            read_obs_gen: 0,
+            read_allow_gen: 0,
         }
     }
 
@@ -180,29 +201,21 @@ impl DesktopFid {
         data: &[u8],
         max_bytes: usize,
     ) -> Result<u32, ErrorCode> {
-        if self.write_failed {
-            return Err(ErrorCode::BadRequest);
-        }
-        let Ok(start) = usize::try_from(offset) else {
-            self.write_failed = true;
-            return Err(ErrorCode::BadRequest);
-        };
-        let Some(end) = start.checked_add(data.len()).filter(|e| *e <= max_bytes) else {
-            self.write_failed = true;
-            return Err(ErrorCode::BadRequest);
-        };
-        if self.write_buf.len() < end {
-            self.write_buf.resize(end, 0);
-        }
-        self.write_buf[start..end].copy_from_slice(data);
-        self.wrote = true;
-        Ok(data.len() as u32)
+        crate::fileserver_util::buffer_write(
+            &mut self.write_buf,
+            &mut self.wrote,
+            &mut self.write_failed,
+            offset,
+            data,
+            max_bytes,
+        )
     }
 }
 
 /// Single-use human Yield approval record bound to one `(app_id, action_fingerprint)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ApprovedYieldGrant {
+    pub(super) seq: u64,
     pub(super) app_key: String,
     pub(super) action_fingerprint: String,
     pub(super) kind: DesktopYieldKind,
@@ -241,6 +254,7 @@ pub(super) struct FsState {
     pub(super) overlay: OverlayState,
     pub(super) trusted_overlay: Option<TrustedOverlayWindow>,
     pub(super) active_actuations: usize,
+    pub(super) active_actuations_count: Arc<AtomicUsize>,
     pub(super) pending_yields: BTreeMap<String, DesktopYieldRequirement>,
     pub(super) pending_confirm_tokens: BTreeMap<String, BTreeMap<usize, String>>,
     pub(super) pending_satisfied_kinds: BTreeMap<String, Vec<DesktopYieldKind>>,
@@ -249,6 +263,7 @@ pub(super) struct FsState {
     pub(super) nsh_bridges_discovered: Vec<String>,
     pub(super) last_error: Option<String>,
     pub(super) next_yield_seq: u64,
+    pub(super) next_approved_seq: u64,
     pub(super) next_request_seq: u64,
     pub(super) snapshot_revision: u64,
     pub(super) observation_gen: u64,
@@ -281,6 +296,7 @@ impl FsState {
             },
             trusted_overlay: None,
             active_actuations: 0,
+            active_actuations_count: Arc::new(AtomicUsize::new(0)),
             pending_yields: BTreeMap::new(),
             pending_confirm_tokens: BTreeMap::new(),
             pending_satisfied_kinds: BTreeMap::new(),
@@ -289,6 +305,7 @@ impl FsState {
             nsh_bridges_discovered: Vec::new(),
             last_error: None,
             next_yield_seq: 0,
+            next_approved_seq: 0,
             next_request_seq: 0,
             snapshot_revision: 0,
             observation_gen: 0,
@@ -398,6 +415,20 @@ impl FsState {
                 return existing.clone();
             }
         }
+        while self.pending_yields.len() >= MAX_PENDING_YIELDS {
+            let Some(oldest_id) = oldest_yield_id(self.pending_yields.keys()) else {
+                break;
+            };
+            self.pending_yields.remove(&oldest_id);
+            self.pending_confirm_tokens.remove(&oldest_id);
+            self.pending_satisfied_kinds.remove(&oldest_id);
+        }
+        while self.pending_confirm_tokens.len() >= MAX_PENDING_YIELDS {
+            let Some(oldest_id) = oldest_yield_id(self.pending_confirm_tokens.keys()) else {
+                break;
+            };
+            self.pending_confirm_tokens.remove(&oldest_id);
+        }
         self.next_yield_seq = self.next_yield_seq.saturating_add(1);
         let yield_id = format!("desktop-yield-{}", self.next_yield_seq);
         let req = DesktopYieldRequirement {
@@ -422,6 +453,29 @@ impl FsState {
         self.pending_yields.insert(yield_id, req.clone());
         self.bump(&Node::Status);
         req
+    }
+
+    pub(super) fn record_approved_yield(
+        &mut self,
+        yield_id: String,
+        mut grant: ApprovedYieldGrant,
+    ) {
+        self.next_approved_seq = self.next_approved_seq.saturating_add(1);
+        grant.seq = self.next_approved_seq;
+        if !self.approved_yields.contains_key(&yield_id) {
+            while self.approved_yields.len() >= MAX_APPROVED_YIELDS {
+                let Some(oldest_id) = self
+                    .approved_yields
+                    .iter()
+                    .min_by_key(|(_, g)| g.seq)
+                    .map(|(id, _)| id.clone())
+                else {
+                    break;
+                };
+                self.approved_yields.remove(&oldest_id);
+            }
+        }
+        self.approved_yields.insert(yield_id, grant);
     }
 
     /// Atomically validate and consume single-use Host Yield approvals for an action invocation.
@@ -585,8 +639,10 @@ impl FsState {
         app_id: &str,
         action_summary: &str,
         cursor_target: Option<DesktopPoint>,
-    ) -> OverlayState {
+    ) -> (OverlayState, Arc<AtomicUsize>) {
         self.active_actuations = self.active_actuations.saturating_add(1);
+        self.active_actuations_count
+            .store(self.active_actuations, Ordering::Release);
         self.overlay.click_through = true;
         self.overlay.suspended_for_secure_input = self.secure_input_active;
         self.overlay.visible = self.overlay.enabled && !self.secure_input_active;
@@ -595,11 +651,16 @@ impl FsState {
         self.overlay.cursor_target = cursor_target;
         self.overlay.generation = self.overlay.generation.saturating_add(1);
         self.bump(&Node::Status);
-        self.overlay.clone()
+        (
+            self.overlay.clone(),
+            Arc::clone(&self.active_actuations_count),
+        )
     }
 
     pub(super) fn end_actuation_overlay(&mut self, takeover_active: bool) -> OverlayState {
         self.active_actuations = self.active_actuations.saturating_sub(1);
+        self.active_actuations_count
+            .store(self.active_actuations, Ordering::Release);
         self.overlay.click_through = true;
         if self.active_actuations == 0 || takeover_active {
             self.overlay.visible = false;
@@ -649,26 +710,16 @@ impl FsState {
     }
 }
 
-pub(super) fn join_lines(lines: impl IntoIterator<Item = String>) -> Vec<u8> {
-    lines
-        .into_iter()
-        .collect::<Vec<_>>()
-        .join("\n")
-        .into_bytes()
-}
-
-pub(super) fn encode_pretty_json<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, ErrorCode> {
-    let mut bytes = serde_json::to_vec_pretty(value).map_err(|_| ErrorCode::Io)?;
-    bytes.push(b'\n');
-    Ok(bytes)
-}
-
-pub(super) fn slice_bytes(bytes: &[u8], offset: Offset, count: u32) -> Vec<u8> {
-    let start = usize::try_from(offset)
-        .unwrap_or(usize::MAX)
-        .min(bytes.len());
-    let end = start.saturating_add(count as usize).min(bytes.len());
-    bytes[start..end].to_vec()
+fn oldest_yield_id<'a>(keys: impl Iterator<Item = &'a String>) -> Option<String> {
+    keys.min_by_key(|id| {
+        let seq = id
+            .rsplit('-')
+            .next()
+            .and_then(|part| part.parse::<u64>().ok())
+            .unwrap_or(u64::MAX);
+        (seq, (*id).clone())
+    })
+    .cloned()
 }
 
 fn node_identity(node: &Node) -> (FileKind, u64) {
@@ -683,9 +734,7 @@ fn node_identity(node: &Node) -> (FileKind, u64) {
         | Node::AppAct(_)
         | Node::AppCtl(_) => FileKind::File,
     };
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    node.hash(&mut hasher);
-    (kind, hasher.finish())
+    crate::fileserver_util::node_identity(kind, node)
 }
 
 #[cfg(test)]

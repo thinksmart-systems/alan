@@ -10,6 +10,9 @@ mod agent_guard;
 mod file_server;
 mod reverse_export;
 #[cfg(test)]
+mod security_tests;
+mod state;
+#[cfg(test)]
 mod tests;
 mod types;
 
@@ -30,101 +33,36 @@ use std::time::Duration;
 use alan_agentfs::{AgentActorView, AgentRootFs};
 use alan_ap::{ErrorCode, FileServer, InProcessTransport, WireError, export_file_server};
 use alan_kernel::{Access, Credentials, LiveNamespace, MountFs, Pid, ProcFs, ProcessRunner};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use tokio::io::{AsyncBufRead, AsyncWrite};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::metrics::runtime_health::{TrackedRemoteNamespace, remote_open_fids};
 use crate::{process_runner::SystemProcessRunner, process_spawn::spawn_process};
 
-use agent_guard::{SubmittedWorkSet, cancel_submitted_work};
+use agent_guard::cancel_submitted_work;
 use file_server::RemoteBootstrapFileServer;
+pub(crate) use state::{
+    BootstrapEntry, BootstrapPhase, LeaseEntry, MAX_PENDING_BOOTSTRAPS_PER_PEER,
+    MAX_RETAINED_TERMINAL_ENTRIES, RemoteAccessState, TERMINAL_ENTRY_RETENTION,
+    prune_terminal_entries,
+};
 
 /// Executable path for the Service-Manager-started Remote Access Service.
 pub const REMOTE_ACCESS_EXECUTABLE: &str = "/bin/remote-access-service";
 
 const SHELL_EXECUTABLE: &str = "/bin/alan-shell";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum BootstrapPhase {
-    Pending,
-    Preparing,
-    Ready(RemoteHandoffReceipt),
-    Consumed,
-    Cancelled,
-    Failed(String),
+tokio::task_local! {
+    static ABORT_UNCOMMITTED_WRITES: bool;
 }
 
-impl BootstrapPhase {
-    pub(crate) fn status_label(&self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Preparing => "preparing",
-            Self::Ready(_) => "ready",
-            Self::Consumed => "consumed",
-            Self::Cancelled => "cancelled",
-            Self::Failed(_) => "failed",
-        }
-    }
-}
-
-pub(crate) struct BootstrapEntry {
-    pub(crate) peer: RemotePeerProvenance,
-    pub(crate) admission_gen: u64,
-    pub(crate) phase: BootstrapPhase,
-    pub(crate) phase_tx: watch::Sender<BootstrapPhase>,
-    pub(crate) lease_id: Option<String>,
-    pub(crate) entry_pid: Option<Pid>,
-}
-
-pub(crate) struct LeaseEntry {
-    pub(crate) lease_id: String,
-    pub(crate) entry_pid: Pid,
-    pub(crate) peer_id: String,
-    pub(crate) device_label: String,
-    pub(crate) transport_path: String,
-    pub(crate) role: PeerRole,
-    pub(crate) status: RemoteLeaseStatus,
-    pub(crate) ttl: Duration,
-    pub(crate) expires_at_instant: Instant,
-    pub(crate) expires_at_utc: DateTime<Utc>,
-    pub(crate) namespace: LiveNamespace,
-    pub(crate) submitted_work: SubmittedWorkSet,
-    pub(crate) commit_gate: Arc<Mutex<()>>,
-    pub(crate) attachment_gen: u64,
-    pub(crate) revoked_tx: watch::Sender<bool>,
-    pub(crate) reverse_exports: BTreeMap<String, reverse_export::ActiveReverseExport>,
-    pub(crate) companion_cancels: BTreeMap<u64, watch::Sender<bool>>,
-}
-
-impl LeaseEntry {
-    pub(crate) fn metadata(&self) -> RemoteLeaseMetadata {
-        RemoteLeaseMetadata {
-            lease_id: self.lease_id.clone(),
-            entry_pid: self.entry_pid.as_u64(),
-            peer_id: self.peer_id.clone(),
-            device_label: self.device_label.clone(),
-            transport_path: self.transport_path.clone(),
-            role: self.role,
-            status: self.status,
-            expires_at: self.expires_at_utc.to_rfc3339(),
-        }
-    }
-
-    fn is_expired_at(&self, now: Instant) -> bool {
-        self.status.is_reattachable() && now >= self.expires_at_instant
-    }
-}
-
-pub(crate) struct RemoteAccessState {
-    pub(crate) service_pid: Option<Pid>,
-    pub(crate) next_bootstrap_id: u64,
-    pub(crate) next_lease_id: u64,
-    pub(crate) next_reverse_export_gen: u64,
-    pub(crate) bootstraps: BTreeMap<String, BootstrapEntry>,
-    pub(crate) leases: BTreeMap<String, LeaseEntry>,
-    pub(crate) revocation_hook: Option<Arc<dyn RemoteTransportRevocationHook>>,
+pub(crate) fn is_aborting_uncommitted_writes() -> bool {
+    ABORT_UNCOMMITTED_WRITES
+        .try_with(|flag| *flag)
+        .unwrap_or(false)
 }
 
 /// Service-Manager-owned File-Server Service posted at `/srv/remote-access`.
@@ -206,6 +144,11 @@ impl RemoteAccessService {
     /// Bind the Service-Manager-spawned Process ID for `/bin/remote-access-service`.
     pub async fn set_service_pid(&self, pid: Pid) {
         self.state.lock().await.service_pid = Some(pid);
+    }
+
+    /// Current count of open fids across active attached remote namespaces.
+    pub fn remote_open_fids() -> u64 {
+        remote_open_fids()
     }
 
     /// Underlying kernel [`ProcFs`] owning Remote Entry Process lineages.
@@ -349,6 +292,7 @@ impl RemoteAccessService {
     {
         let lease_id = attachment.lease_id.clone();
         let attachment_gen = attachment.attachment_gen;
+        let namespace = Arc::clone(&attachment.namespace);
         let renew_interval = self
             .lease_ttl(&lease_id)
             .await
@@ -357,26 +301,52 @@ impl RemoteAccessService {
         let mut renew_ticker = tokio::time::interval(renew_interval);
         renew_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         renew_ticker.tick().await;
-        let export_fut = export_file_server(attachment.namespace, reader, writer);
-        tokio::pin!(export_fut);
-        loop {
-            tokio::select! {
-                biased;
-                () = attachment.revoked.cancelled() => {
-                    return Err(WireError::Closed);
-                }
-                result = &mut export_fut => {
-                    if !attachment.revoked.is_cancelled() {
-                        self.mark_lease_detached_if_gen(&lease_id, Some(attachment_gen))
-                            .await;
+        let tracked = Arc::new(TrackedRemoteNamespace::new(Arc::clone(&namespace)));
+        let (result, was_revoked) = {
+            let export_fut =
+                export_file_server(Arc::clone(&tracked) as Arc<dyn FileServer>, reader, writer);
+            tokio::pin!(export_fut);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = attachment.revoked.cancelled() => {
+                        break (Err(WireError::Closed), true);
                     }
-                    return result;
-                }
-                _ = renew_ticker.tick() => {
-                    self.renew_active_lease(&lease_id, attachment_gen).await;
+                    result = &mut export_fut => {
+                        break (result, attachment.revoked.is_cancelled());
+                    }
+                    _ = renew_ticker.tick() => {
+                        self.renew_active_lease(&lease_id, attachment_gen).await;
+                    }
                 }
             }
+        };
+        // Release every open backing fid/lease on stream close or revocation without
+        // committing any uncommitted buffered writes on abrupt EOF or revoke.
+        ABORT_UNCOMMITTED_WRITES
+            .scope(true, namespace.clunk_all())
+            .await;
+        let drained_fids = tracked.release_all();
+        debug_assert_eq!(
+            tracked.open_fid_count(),
+            0,
+            "tracked remote fids leaked after clunk_all"
+        );
+        #[cfg(debug_assertions)]
+        for fid in drained_fids {
+            debug_assert_eq!(
+                namespace.stat(fid).await,
+                Err(ErrorCode::NotFound),
+                "remote fid {fid:?} still live after clunk_all"
+            );
         }
+        #[cfg(not(debug_assertions))]
+        let _ = drained_fids;
+        if !was_revoked {
+            self.mark_lease_detached_if_gen(&lease_id, Some(attachment_gen))
+                .await;
+        }
+        result
     }
 
     /// Immediately revoke `peer_id`: cancel pending bootstraps, expire all
@@ -410,8 +380,7 @@ impl RemoteAccessService {
                         BootstrapPhase::Consumed | BootstrapPhase::Cancelled
                     )
                 {
-                    bootstrap.phase = BootstrapPhase::Cancelled;
-                    let _ = bootstrap.phase_tx.send_replace(BootstrapPhase::Cancelled);
+                    bootstrap.set_phase(BootstrapPhase::Cancelled);
                     cancelled_bootstraps.push(id.clone());
                     if let Some(pid) = bootstrap.entry_pid.take() {
                         pids_to_kill.push(pid);
@@ -419,9 +388,11 @@ impl RemoteAccessService {
                 }
             }
 
+            let now = Instant::now();
             for (lease_id, lease) in &mut state.leases {
                 if lease.peer_id == peer_id && lease.status.is_reattachable() {
                     lease.status = RemoteLeaseStatus::Revoked;
+                    lease.terminal_at = Some(now);
                     let _ = lease.revoked_tx.send_replace(true);
                     reverse_export::clear_lease_reverse_exports(lease);
                     revoked_leases.push(lease_id.clone());
@@ -498,6 +469,7 @@ impl RemoteAccessService {
                 return Err(ErrorCode::BadRequest);
             }
             lease.status = RemoteLeaseStatus::Revoked;
+            lease.terminal_at = Some(Instant::now());
             let _ = lease.revoked_tx.send_replace(true);
             reverse_export::clear_lease_reverse_exports(lease);
             (
@@ -544,6 +516,7 @@ impl RemoteAccessService {
             for (lease_id, lease) in &mut state.leases {
                 if lease.is_expired_at(now) {
                     lease.status = RemoteLeaseStatus::Expired;
+                    lease.terminal_at = Some(now);
                     let _ = lease.revoked_tx.send_replace(true);
                     reverse_export::clear_lease_reverse_exports(lease);
                     due.push((
@@ -555,6 +528,12 @@ impl RemoteAccessService {
                     ));
                 }
             }
+            prune_terminal_entries(
+                &mut state,
+                now,
+                TERMINAL_ENTRY_RETENTION,
+                MAX_RETAINED_TERMINAL_ENTRIES,
+            );
             due
         };
 
@@ -624,6 +603,14 @@ impl RemoteAccessService {
         if state.service_pid.is_none() {
             return Err(ErrorCode::Io);
         }
+        let active_for_peer = state
+            .bootstraps
+            .values()
+            .filter(|entry| entry.peer.peer_id == peer.peer_id && !entry.phase.is_terminal())
+            .count();
+        if active_for_peer >= MAX_PENDING_BOOTSTRAPS_PER_PEER {
+            return Err(ErrorCode::RateLimited);
+        }
         let id = format!("b-{}", state.next_bootstrap_id);
         state.next_bootstrap_id += 1;
         let (phase_tx, _phase_rx) = watch::channel(BootstrapPhase::Pending);
@@ -636,6 +623,7 @@ impl RemoteAccessService {
                 phase_tx,
                 lease_id: None,
                 entry_pid: None,
+                terminal_at: None,
             },
         );
         Ok(id)
@@ -660,8 +648,7 @@ impl RemoteAccessService {
                 return Err(ErrorCode::NoAccess);
             }
             if self.peer_revocation_gen(&entry.peer.peer_id) != entry.admission_gen {
-                entry.phase = BootstrapPhase::Cancelled;
-                let _ = entry.phase_tx.send_replace(BootstrapPhase::Cancelled);
+                entry.set_phase(BootstrapPhase::Cancelled);
                 return Err(ErrorCode::NoAccess);
             }
             if entry.phase != BootstrapPhase::Pending {
@@ -708,6 +695,7 @@ impl RemoteAccessService {
             let tracked = RemoteBootstrapFileServer::for_lease_agent(
                 Arc::clone(self),
                 agent_root,
+                peer.role,
                 Arc::clone(&submitted_work),
                 Arc::clone(&commit_gate),
                 revoked_rx.clone(),
@@ -742,9 +730,7 @@ impl RemoteAccessService {
                 if let Some(entry) = state.bootstraps.get_mut(bootstrap_id)
                     && entry.phase == BootstrapPhase::Preparing
                 {
-                    let failed = BootstrapPhase::Failed(error.to_string());
-                    entry.phase = failed.clone();
-                    let _ = entry.phase_tx.send_replace(failed);
+                    entry.set_phase(BootstrapPhase::Failed(error.to_string()));
                 }
                 return Err(ErrorCode::Io);
             }
@@ -785,8 +771,7 @@ impl RemoteAccessService {
             let mut state = self.state.lock().await;
             if self.peer_revocation_gen(&peer.peer_id) != admission_gen {
                 if let Some(entry) = state.bootstraps.get_mut(bootstrap_id) {
-                    entry.phase = BootstrapPhase::Cancelled;
-                    let _ = entry.phase_tx.send_replace(BootstrapPhase::Cancelled);
+                    entry.set_phase(BootstrapPhase::Cancelled);
                 }
                 true
             } else if let Some(entry) = state.bootstraps.get_mut(bootstrap_id) {
@@ -810,6 +795,7 @@ impl RemoteAccessService {
                             ttl,
                             expires_at_instant,
                             expires_at_utc,
+                            terminal_at: None,
                             namespace,
                             submitted_work,
                             commit_gate,
@@ -869,6 +855,7 @@ impl RemoteAccessService {
                         .ok_or(ErrorCode::NotFound)?;
                     match std::mem::replace(&mut entry.phase, BootstrapPhase::Consumed) {
                         BootstrapPhase::Ready(receipt) => {
+                            entry.terminal_at = Some(Instant::now());
                             let _ = entry.phase_tx.send_replace(BootstrapPhase::Consumed);
                             return Ok(receipt);
                         }
@@ -910,8 +897,7 @@ impl RemoteAccessService {
                     | BootstrapPhase::Preparing
                     | BootstrapPhase::Ready(_)
                     | BootstrapPhase::Failed(_) => {
-                        entry.phase = BootstrapPhase::Cancelled;
-                        let _ = entry.phase_tx.send_replace(BootstrapPhase::Cancelled);
+                        entry.set_phase(BootstrapPhase::Cancelled);
                         (entry.lease_id.take(), entry.entry_pid.take())
                     }
                 }

@@ -717,7 +717,7 @@ pub(super) fn composer(store: Store) -> View {
                     {
                         return;
                     }
-                    let scope = chips::live_scope_key(store);
+                    let scope = chips::live_scope_key_untracked(store);
                     let cur = store.draft.get_untracked();
                     let next = if key == "ArrowUp" {
                         store.prompt_history.with(|h| h.step_up(&scope, &cur))
@@ -772,7 +772,7 @@ pub(super) fn composer(store: Store) -> View {
         } else {
             inp.element_ref(&input_ref).on_change(move |v: &str| {
                 store.mark_composer_typing();
-                let scope = chips::live_scope_key(store);
+                let scope = chips::live_scope_key_untracked(store);
                 let prev = store.draft.get_untracked();
                 store
                     .draft

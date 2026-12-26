@@ -2,7 +2,7 @@
 //!
 //! Boots an `AlanOsHost` on the Workstation's `HostEndpointPaths`, exposing the real
 //! Root Agent Process (`/proc/root_agent`, `/agent/root`, `/mnt/branch`, `HostCommandPlane`),
-//! `/srv/workstation`, the quiescable persistent `/mnt/personal` private disk tree, the
+//! `/srv/workstation`, the persistent `/mnt/personal` private disk tree, the
 //! optional read-only Two-Layer Secret Guard `/mnt/workstation` host projection, a
 //! Workstation Host Mount adapter enabling shared `! cd /mnt/personal/...` directory changes,
 //! and a VM-backed `bash` Tool implementation (`WorkstationVmBashTool`) that routes all Root
@@ -23,7 +23,7 @@ use alan_kernel::Access;
 use alan_service_manager::HostMountAccess;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use tokio::sync::{RwLock, RwLockWriteGuard, oneshot};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::boot::HostBootConfig;
@@ -31,9 +31,7 @@ use crate::local::{AlanOsHost, HostEndpointPaths, HostOwnerKind, HostStatus};
 use crate::paths::SystemStorePaths;
 
 use super::host_projection::GuardedHostProjection;
-use super::mount_adapter::{
-    QuiescablePersonalFs, WorkstationHostMountExportAdapter, WorkstationMountExport,
-};
+use super::mount_adapter::{WorkstationHostMountExportAdapter, WorkstationMountExport};
 use super::substrate::{VmInstanceHandle, VmSubstrate};
 
 const VM_BASH_DEFAULT_TIMEOUT_SECS: u64 = 180;
@@ -46,13 +44,11 @@ const WORKSTATION_PROJECTION_GRANT_ID: &str = "workstation-host-projection";
 /// Replaces the host-native `BashTool` (both in the Root registry and in its child-Process
 /// factory) so attached Agent turns execute commands inside the running persistent VM while
 /// enforcing the calling Process's live `HostMountService` / `Sandbox` authority (denying any
-/// Process that lacks full mount authority for the volumes exposed inside the shared VM) and
-/// holding a shared `quiesce_gate` read lock that drains cleanly during online snapshots.
+/// Process that lacks full mount authority for the volumes exposed inside the shared VM).
 #[derive(Clone)]
 pub(crate) struct WorkstationVmBashTool {
     substrate: Arc<dyn VmSubstrate>,
     handle: VmInstanceHandle,
-    quiesce_gate: Arc<RwLock<()>>,
     personal_host_root: PathBuf,
     projection_mount_point: Option<String>,
     projection_host_root: Option<PathBuf>,
@@ -63,7 +59,6 @@ impl WorkstationVmBashTool {
     fn new(
         substrate: Arc<dyn VmSubstrate>,
         handle: VmInstanceHandle,
-        quiesce_gate: Arc<RwLock<()>>,
         personal_host_root: PathBuf,
         projection_mount_point: Option<String>,
         projection_host_root: Option<PathBuf>,
@@ -72,7 +67,6 @@ impl WorkstationVmBashTool {
         Self {
             substrate,
             handle,
-            quiesce_gate,
             personal_host_root,
             projection_mount_point,
             projection_host_root,
@@ -85,7 +79,6 @@ impl WorkstationVmBashTool {
         Self::new(
             substrate,
             handle,
-            Arc::new(RwLock::new(())),
             PathBuf::from("/personal"),
             None,
             None,
@@ -105,7 +98,6 @@ impl WorkstationVmBashTool {
         Self::new(
             substrate,
             handle,
-            Arc::new(RwLock::new(())),
             personal_host_root,
             projection_mount_point,
             projection_host_root,
@@ -368,10 +360,8 @@ impl Tool for WorkstationVmBashTool {
         };
         let substrate = self.substrate.clone();
         let handle = self.handle.clone();
-        let quiesce_gate = self.quiesce_gate.clone();
 
         Box::pin(async move {
-            let _quiesce_guard = quiesce_gate.read().await;
             let output = substrate
                 .exec_with_timeout(
                     &handle,
@@ -404,13 +394,12 @@ pub(crate) struct WorkstationApEndpoint {
     #[cfg(test)]
     host_mount: Arc<alan_service_manager::HostMountService>,
     personal_tree: Arc<HostDirFs>,
-    quiesce_gate: Arc<RwLock<()>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     server_task: Option<JoinHandle<Result<()>>>,
 }
 
 impl WorkstationApEndpoint {
-    /// Boot a real [`AlanOsHost`] at `paths` with `/srv/workstation`, quiescable `/mnt/personal`,
+    /// Boot a real [`AlanOsHost`] at `paths` with `/srv/workstation`, `/mnt/personal`,
     /// optional guarded read-only `/mnt/workstation`, Workstation `cd` authority, and VM-backed
     /// `bash` tool execution.
     #[allow(
@@ -441,9 +430,6 @@ impl WorkstationApEndpoint {
                 )
             })?,
         );
-        let quiesce_gate = Arc::new(RwLock::new(()));
-        let quiescable_personal =
-            QuiescablePersonalFs::new(personal_tree.clone(), quiesce_gate.clone());
 
         let workstation_meta = serde_json::to_vec_pretty(&serde_json::json!({
             "name": workstation_name,
@@ -458,7 +444,6 @@ impl WorkstationApEndpoint {
         let vm_bash = WorkstationVmBashTool::new(
             substrate,
             vm_handle,
-            quiesce_gate.clone(),
             canonical_personal.clone(),
             host_projection.map(|p| p.mount_point().to_string()),
             host_projection.map(|p| p.host_root().to_path_buf()),
@@ -483,11 +468,7 @@ impl WorkstationApEndpoint {
                 ])),
                 Access::ReadOnly,
             )
-            .with_namespace_mount(
-                "/mnt/personal",
-                Arc::new(quiescable_personal),
-                Access::ReadWrite,
-            );
+            .with_namespace_mount("/mnt/personal", personal_tree.clone(), Access::ReadWrite);
         if let Some(projection) = host_projection {
             config = config.with_namespace_mount(
                 projection.mount_point(),
@@ -511,10 +492,9 @@ impl WorkstationApEndpoint {
                 "Workstation Personal".to_string(),
                 "/mnt/personal".to_string(),
                 HostMountAccess::ReadWrite,
-                Arc::new(WorkstationMountExport::quiescable_personal(
+                Arc::new(WorkstationMountExport::personal(
                     personal_tree.clone(),
                     canonical_personal,
-                    quiesce_gate.clone(),
                 )),
                 "workstation-vm",
                 Vec::new(),
@@ -555,7 +535,6 @@ impl WorkstationApEndpoint {
             #[cfg(test)]
             host_mount,
             personal_tree,
-            quiesce_gate,
             shutdown_tx: Some(shutdown_tx),
             server_task: Some(server_task),
         })
@@ -577,12 +556,6 @@ impl WorkstationApEndpoint {
     #[cfg(test)]
     pub(crate) fn host_mount_service(&self) -> Arc<alan_service_manager::HostMountService> {
         self.host_mount.clone()
-    }
-
-    /// Acquire an exclusive write lock on `/mnt/personal` and VM `bash` tool dispatch so in-flight
-    /// mutations finish and new mutations block while an online snapshot clones `disk/`.
-    pub(crate) async fn quiesce_personal(&self) -> RwLockWriteGuard<'_, ()> {
-        self.quiesce_gate.write().await
     }
 
     pub(crate) async fn stop(mut self) {

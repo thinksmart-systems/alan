@@ -6,7 +6,9 @@
 //! Workstream steering/interrupt/takeover, and Quick Capture) is testable
 //! headlessly without UI coupling.
 
-use std::collections::BTreeMap;
+mod actions;
+
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -14,12 +16,11 @@ use alan_agent_protocol::InputMode;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::ap_model::{
-    CaptureTarget, MobileApClient, MobileSnapshot, TapeEntry, WorkstreamActivity, YieldCard,
-    append_output_delta_to_tape,
+    CaptureTarget, MAX_TAPE_BYTES_PER_AGENT, MobileApClient, MobileSnapshot, TapeEntry,
+    WorkstreamActivity, YieldCard, append_output_delta_to_tape, enforce_tape_memory_cap,
 };
 use crate::ota_update::{
-    OtaManifest, UpdateStatus, build_itms_services_url, configured_manifest_url, fetch_manifest,
-    installed_app_version, is_newer_version,
+    OtaManifest, UpdateStatus, configured_manifest_url, installed_app_version,
 };
 use crate::platform_ios::{
     AppLifecycleEvent, BiometricDecision, BiometricPrompt, PlatformIos, WakeDeepLink,
@@ -120,7 +121,7 @@ pub struct AlanIosController {
     selected_capture_agent: Option<String>,
     last_status: Option<String>,
     installed_version: String,
-    ota_manifest_url: String,
+    ota_manifest_url: Option<String>,
     update_status: UpdateStatus,
 }
 
@@ -160,7 +161,9 @@ impl AlanIosController {
 
     /// Override the OTA `manifest.plist` URL (useful for custom hosts and tests).
     pub fn with_ota_manifest_url(mut self, manifest_url: impl Into<String>) -> Self {
-        self.ota_manifest_url = manifest_url.into();
+        let raw = manifest_url.into();
+        let trimmed = raw.trim();
+        self.ota_manifest_url = (!trimmed.is_empty()).then(|| trimmed.to_string());
         self
     }
 
@@ -276,9 +279,10 @@ impl AlanIosController {
     /// Scan an `alan-pair-v1:...` QR code via `platform_ios`, attach APNs token + random
     /// `wake_secret`, and pair as `owner_mobile` over `alan/pair/1`.
     pub async fn pair_via_qr(&mut self) -> Result<PairedHost> {
-        let raw_qr = self
-            .platform
-            .scan_pairing_qr()?
+        let platform = Arc::clone(&self.platform);
+        let raw_qr = tokio::task::spawn_blocking(move || platform.scan_pairing_qr())
+            .await
+            .context("QR scanner task failed")??
             .context("QR scan cancelled")?;
         self.pair_with_raw_token(&raw_qr).await
     }
@@ -367,14 +371,23 @@ impl AlanIosController {
 
         match final_attempt {
             Ok(attached) => {
+                let transport_path = attached.transport_path.clone();
                 self.session.peer_id = Some(attached.peer_id.clone());
                 self.session.lease_id = Some(attached.lease_id.clone());
                 self.session.entry_pid = Some(attached.entry_pid);
-                self.session.transport_state = TransportState::Connected {
-                    transport_path: attached.transport_path.clone(),
-                };
                 self.attachment = Some(attached);
-                self.refresh_once().await?;
+                if let Err(err) = self.refresh_once().await {
+                    if let Some(old) = self.attachment.take() {
+                        old.suspend();
+                    }
+                    let friendly = humanize_pairing_error(&err);
+                    self.session.transport_state = TransportState::Offline {
+                        reason: friendly.clone(),
+                    };
+                    self.last_status = Some(friendly);
+                    return Err(err);
+                }
+                self.session.transport_state = TransportState::Connected { transport_path };
                 self.last_status = None;
                 Ok(&self.snapshot)
             }
@@ -442,7 +455,25 @@ impl AlanIosController {
         )
         .await
         .map_err(|_| anyhow!("remote host poll timed out"))??;
-        if self.selected_capture_agent.is_none() {
+        let live_agents: HashSet<&str> = snap
+            .workstreams
+            .iter()
+            .map(|ws| ws.agent_path.as_str())
+            .collect();
+        self.tape_by_agent
+            .retain(|agent_path, _| live_agents.contains(agent_path.as_str()));
+        self.session
+            .stream_offsets
+            .retain(|agent_path, _| live_agents.contains(agent_path.as_str()));
+        self.guidance_drafts
+            .retain(|agent_path, _| live_agents.contains(agent_path.as_str()));
+        self.yield_drafts
+            .retain(|(agent_path, _), _| live_agents.contains(agent_path.as_str()));
+        if self
+            .selected_capture_agent
+            .as_deref()
+            .is_none_or(|path| !live_agents.contains(path))
+        {
             self.selected_capture_agent = snap
                 .capture_targets
                 .iter()
@@ -458,6 +489,15 @@ impl AlanIosController {
         }
         self.snapshot = snap;
         Ok(())
+    }
+
+    fn push_tape_entry(&mut self, agent_path: &str, entry: TapeEntry) {
+        let tape = self
+            .tape_by_agent
+            .entry(agent_path.to_string())
+            .or_default();
+        tape.push(entry);
+        enforce_tape_memory_cap(tape, MAX_TAPE_BYTES_PER_AGENT);
     }
 
     /// Handle iOS foreground/background lifecycle transitions cleanly.
@@ -560,7 +600,11 @@ impl AlanIosController {
                 request_id: card.id.clone(),
                 action: answer.to_string(),
             };
-            match self.platform.confirm_biometric(&prompt)? {
+            let platform = Arc::clone(&self.platform);
+            let decision = tokio::task::spawn_blocking(move || platform.confirm_biometric(&prompt))
+                .await
+                .context("biometric confirmation task failed")??;
+            match decision {
                 BiometricDecision::Confirmed { .. } => {}
                 BiometricDecision::Cancelled => {
                     self.last_status =
@@ -586,14 +630,15 @@ impl AlanIosController {
             .respond_yield(&card.agent_path, &card.id, &payload)
             .await?;
         self.tape_seq += 1;
-        self.tape_by_agent
-            .entry(card.agent_path.clone())
-            .or_default()
-            .push(TapeEntry::Steps {
-                id: format!("yield-{}-{}", self.tape_seq, card.id),
+        let step_id = format!("yield-{}-{}", self.tape_seq, card.id);
+        self.push_tape_entry(
+            &card.agent_path,
+            TapeEntry::Steps {
+                id: step_id,
                 label: format!("Decision committed · {answer}"),
                 items: vec![format!("requests/{}/response -> {answer}", card.id)],
-            });
+            },
+        );
         self.last_status = Some(format!("Submitted '{}' for {}", answer, card.id));
         Ok(YieldCommitOutcome::Committed {
             request_id: card.id,
@@ -624,12 +669,12 @@ impl AlanIosController {
         let sub_id = client
             .send_workstream_input(agent_path, guidance, mode)
             .await?;
-        self.tape_by_agent
-            .entry(agent_path.to_string())
-            .or_default()
-            .push(TapeEntry::User {
+        self.push_tape_entry(
+            agent_path,
+            TapeEntry::User {
                 text: guidance.trim().to_string(),
-            });
+            },
+        );
         self.last_status = Some(format!("Sent reply to {agent_path}"));
         Ok(sub_id)
     }
@@ -639,14 +684,15 @@ impl AlanIosController {
         let client = self.ap_client()?;
         client.interrupt_workstream(agent_path).await?;
         self.tape_seq += 1;
-        self.tape_by_agent
-            .entry(agent_path.to_string())
-            .or_default()
-            .push(TapeEntry::Steps {
-                id: format!("interrupt-{}", self.tape_seq),
+        let step_id = format!("interrupt-{}", self.tape_seq);
+        self.push_tape_entry(
+            agent_path,
+            TapeEntry::Steps {
+                id: step_id,
                 label: "Run interrupted".to_string(),
                 items: vec![format!("{agent_path}/machine/ctl -> interrupt")],
-            });
+            },
+        );
         self.last_status = Some(format!("Interrupted {agent_path}"));
         Ok(())
     }
@@ -671,17 +717,18 @@ impl AlanIosController {
             .takeover_workstream(agent_path, delegation.revision)
             .await?;
         self.tape_seq += 1;
-        self.tape_by_agent
-            .entry(agent_path.to_string())
-            .or_default()
-            .push(TapeEntry::Steps {
-                id: format!("takeover-{}", self.tape_seq),
+        let step_id = format!("takeover-{}", self.tape_seq);
+        self.push_tape_entry(
+            agent_path,
+            TapeEntry::Steps {
+                id: step_id,
                 label: "Human takeover active".to_string(),
                 items: vec![format!(
                     "{agent_path}/machine/ctl -> takeover {}",
                     delegation.revision
                 )],
-            });
+            },
+        );
         self.last_status = Some(format!("Took over {agent_path}"));
         Ok(())
     }
@@ -706,17 +753,18 @@ impl AlanIosController {
             .handback_workstream(agent_path, delegation.revision)
             .await?;
         self.tape_seq += 1;
-        self.tape_by_agent
-            .entry(agent_path.to_string())
-            .or_default()
-            .push(TapeEntry::Steps {
-                id: format!("handback-{}", self.tape_seq),
+        let step_id = format!("handback-{}", self.tape_seq);
+        self.push_tape_entry(
+            agent_path,
+            TapeEntry::Steps {
+                id: step_id,
                 label: "Handed back to delegate".to_string(),
                 items: vec![format!(
                     "{agent_path}/machine/ctl -> handback {}",
                     delegation.revision
                 )],
-            });
+            },
+        );
         self.last_status = Some(format!("Handed back {agent_path}"));
         Ok(())
     }
@@ -755,300 +803,18 @@ impl AlanIosController {
         };
         let client = self.ap_client()?;
         let sub_id = client.dispatch_quick_capture(&target, text).await?;
-        self.tape_by_agent
-            .entry(target.agent_path.clone())
-            .or_default()
-            .push(TapeEntry::User {
+        self.push_tape_entry(
+            &target.agent_path,
+            TapeEntry::User {
                 text: text.trim().to_string(),
-            });
+            },
+        );
         self.capture_draft.clear();
         self.route = MobileRoute::WorkstreamDetail {
             agent_path: target.agent_path.clone(),
         };
         self.last_status = Some(format!("Dispatched to {}", target.label));
         Ok(sub_id)
-    }
-
-    /// Transition into [`UpdateStatus::Checking`] and return the manifest URL to fetch,
-    /// or `None` if an update check is already in flight (deduplicating repeated taps).
-    pub fn begin_update_check(&mut self) -> Option<String> {
-        if self.update_status == UpdateStatus::Checking {
-            return None;
-        }
-        self.update_status = UpdateStatus::Checking;
-        self.last_status = Some("Checking for updates…".to_string());
-        Some(self.ota_manifest_url.clone())
-    }
-
-    /// Apply the result of an asynchronous OTA manifest fetch.
-    pub fn finish_update_check(
-        &mut self,
-        outcome: std::result::Result<OtaManifest, String>,
-    ) -> Result<UpdateStatus> {
-        match outcome {
-            Ok(manifest) => self.apply_ota_manifest(&manifest),
-            Err(err) => {
-                let message = format!("Update check failed: {err}");
-                self.update_status = UpdateStatus::Error(message.clone());
-                self.last_status = Some(message);
-                Err(anyhow!(err))
-            }
-        }
-    }
-
-    /// Evaluate a parsed OTA manifest against the installed bundle version and update controller state.
-    pub fn apply_ota_manifest(&mut self, manifest: &OtaManifest) -> Result<UpdateStatus> {
-        let next = if is_newer_version(&self.installed_version, &manifest.bundle_version) {
-            let install_url = build_itms_services_url(&self.ota_manifest_url)?;
-            self.last_status = Some(format!(
-                "Update available: v{} (current v{})",
-                manifest.bundle_version, self.installed_version
-            ));
-            UpdateStatus::Available {
-                latest_version: manifest.bundle_version.clone(),
-                install_url,
-            }
-        } else {
-            self.last_status = Some(format!("Alan is up to date (v{})", self.installed_version));
-            UpdateStatus::UpToDate {
-                current_version: self.installed_version.clone(),
-            }
-        };
-        self.update_status = next.clone();
-        Ok(next)
-    }
-
-    /// Fetch the configured OTA `manifest.plist` and check whether a newer build is available.
-    pub async fn check_for_update(&mut self) -> Result<UpdateStatus> {
-        let Some(url) = self.begin_update_check() else {
-            return Ok(self.update_status.clone());
-        };
-        let outcome = fetch_manifest(&url).await.map_err(|err| err.to_string());
-        self.finish_update_check(outcome)
-    }
-
-    /// Trigger the native iOS `itms-services://` overwrite-install prompt for an available update.
-    pub fn install_available_update(&mut self) -> Result<String> {
-        let UpdateStatus::Available {
-            latest_version,
-            install_url,
-        } = self.update_status.clone()
-        else {
-            bail!("No OTA update available; tap Check Update first");
-        };
-        self.platform.open_url(&install_url)?;
-        self.last_status = Some(format!("Opening iOS installer for v{latest_version}…"));
-        Ok(install_url)
-    }
-
-    /// Project the controller's live state into the pure [`crate::views::MobileUiState`]
-    /// rendered by the thin NSH root component.
-    pub fn ui_state(&self) -> crate::views::MobileUiState {
-        crate::views::MobileUiState {
-            route: self.route.clone(),
-            host_label: self
-                .paired_host
-                .as_ref()
-                .map(|h| h.host_label.clone())
-                .unwrap_or_default(),
-            transport_state: self.session.transport_state.clone(),
-            focused_yield_id: self.focused_yield_id.clone(),
-            snapshot: self.snapshot.clone(),
-            tape_by_agent: self.tape_by_agent.clone(),
-            pairing_token_draft: self.pairing_token_draft.clone(),
-            yield_drafts: self.yield_drafts.clone(),
-            guidance_drafts: self.guidance_drafts.clone(),
-            capture_draft: self.capture_draft.clone(),
-            selected_capture_agent: self.selected_capture_agent.clone().or_else(|| {
-                self.snapshot
-                    .capture_targets
-                    .iter()
-                    .find(|t| t.is_personal)
-                    .or_else(|| self.snapshot.capture_targets.first())
-                    .map(|t| t.agent_path.clone())
-            }),
-            status_banner: self.last_status.clone(),
-            update_status: self.update_status.clone(),
-            installed_version: self.installed_version.clone(),
-        }
-    }
-
-    /// Execute one UI action from the NSH view layer or native iOS callback and return the updated [`crate::views::MobileUiState`].
-    pub async fn handle_action(&mut self, action: UiAction) -> crate::views::MobileUiState {
-        let result: Result<()> = match action {
-            UiAction::NavigateHome => {
-                self.route = MobileRoute::Home;
-                Ok(())
-            }
-            UiAction::OpenWorkstream(agent_path) => {
-                self.route = MobileRoute::WorkstreamDetail { agent_path };
-                Ok(())
-            }
-            UiAction::UpdatePairingTokenDraft(draft) => {
-                self.pairing_token_draft = draft;
-                Ok(())
-            }
-            UiAction::PairWithToken(raw) => match self.pair_with_raw_token(&raw).await {
-                Ok(_) => self.connect_or_reattach().await.map(|_| ()),
-                Err(err) => Err(err),
-            },
-            UiAction::PairViaQr => match self.platform.scan_pairing_qr() {
-                Ok(Some(raw_qr)) => match self.pair_with_raw_token(&raw_qr).await {
-                    Ok(_) => self.connect_or_reattach().await.map(|_| ()),
-                    Err(err) => Err(err),
-                },
-                Ok(None) => Ok(()),
-                Err(err) => Err(err),
-            },
-            UiAction::QrScanCompleted(outcome) => match outcome {
-                Ok(Some(raw_qr)) => match self.pair_with_raw_token(&raw_qr).await {
-                    Ok(_) => self.connect_or_reattach().await.map(|_| ()),
-                    Err(err) => Err(err),
-                },
-                Ok(None) => Ok(()),
-                Err(err) => Err(anyhow!(err)),
-            },
-            UiAction::DisconnectHost => {
-                if let Some(old) = self.attachment.take() {
-                    old.suspend();
-                }
-                self.paired_host = None;
-                self.session = LeaseSessionState::default();
-                self.snapshot = MobileSnapshot::default();
-                self.route = MobileRoute::Home;
-                self.focused_yield_id = None;
-                self.tape_by_agent.clear();
-                self.pairing_token_draft.clear();
-                if let Some(path) = &self.paired_host_path {
-                    let _ = std::fs::remove_file(path);
-                }
-                self.last_status = Some("Disconnected from paired Mac".to_string());
-                Ok(())
-            }
-            UiAction::Refresh => {
-                if self.attachment.is_some() {
-                    self.refresh().await.map(|_| ())
-                } else if self.paired_host.is_some() {
-                    self.connect_or_reattach().await.map(|_| ())
-                } else {
-                    Err(anyhow!(
-                        "Paste an alan-pair-v1:... token or scan QR to pair"
-                    ))
-                }
-            }
-            UiAction::UpdateYieldDraft {
-                agent_path,
-                request_id,
-                draft,
-            } => {
-                self.yield_drafts.insert((agent_path, request_id), draft);
-                Ok(())
-            }
-            UiAction::ResolveYield {
-                agent_path,
-                request_id,
-                answer,
-            } => {
-                let effective_answer = if answer.is_empty() {
-                    self.yield_drafts
-                        .get(&(agent_path.clone(), request_id.clone()))
-                        .cloned()
-                        .unwrap_or_default()
-                } else {
-                    answer
-                };
-                let res = self
-                    .submit_yield_decision(&agent_path, &request_id, &effective_answer)
-                    .await
-                    .map(|_| ());
-                if res.is_ok() {
-                    self.yield_drafts.remove(&(agent_path, request_id));
-                    let _ = self.refresh().await;
-                }
-                res
-            }
-            UiAction::UpdateGuidanceDraft { agent_path, draft } => {
-                self.guidance_drafts.insert(agent_path, draft);
-                Ok(())
-            }
-            UiAction::SteerWorkstream {
-                agent_path,
-                guidance,
-            } => {
-                let res = self
-                    .send_workstream_guidance(&agent_path, &guidance)
-                    .await
-                    .map(|_| ());
-                if res.is_ok() {
-                    self.guidance_drafts.remove(&agent_path);
-                    let _ = self.refresh().await;
-                }
-                res
-            }
-            UiAction::InterruptWorkstream { agent_path } => {
-                let res = self.interrupt_workstream(&agent_path).await;
-                if res.is_ok() {
-                    let _ = self.refresh().await;
-                }
-                res
-            }
-            UiAction::TakeoverWorkstream { agent_path } => {
-                let res = self.takeover_workstream(&agent_path).await;
-                if res.is_ok() {
-                    let _ = self.refresh().await;
-                }
-                res
-            }
-            UiAction::HandbackWorkstream { agent_path } => {
-                let res = self.handback_workstream(&agent_path).await;
-                if res.is_ok() {
-                    let _ = self.refresh().await;
-                }
-                res
-            }
-            UiAction::SelectCaptureTarget(agent_path) => {
-                self.set_selected_capture_agent(Some(agent_path));
-                Ok(())
-            }
-            UiAction::UpdateCaptureDraft(draft) => {
-                self.set_capture_draft(draft);
-                Ok(())
-            }
-            UiAction::CaptureVoice => self.dictate_quick_capture().map(|_| ()),
-            UiAction::SubmitCapture => {
-                let target = self
-                    .selected_capture_agent
-                    .clone()
-                    .or_else(|| {
-                        self.snapshot
-                            .capture_targets
-                            .iter()
-                            .find(|t| t.is_personal)
-                            .or_else(|| self.snapshot.capture_targets.first())
-                            .map(|t| t.agent_path.clone())
-                    })
-                    .unwrap_or_else(|| "/agent/root".to_string());
-                let draft = self.capture_draft.clone();
-                let res = self.submit_quick_capture(&target, &draft).await.map(|_| ());
-                if res.is_ok() {
-                    let _ = self.refresh().await;
-                }
-                res
-            }
-            UiAction::Lifecycle(event) => self.handle_lifecycle(event).await,
-            UiAction::WakeNotification(raw_json) => {
-                self.handle_wake_notification(&raw_json).await.map(|_| ())
-            }
-            UiAction::CheckForUpdate => self.check_for_update().await.map(|_| ()),
-            UiAction::UpdateCheckCompleted(outcome) => {
-                self.finish_update_check(outcome).map(|_| ())
-            }
-            UiAction::InstallUpdate => self.install_available_update().map(|_| ()),
-        };
-        if let Err(err) = result {
-            self.last_status = Some(err.to_string());
-        }
-        self.ui_state()
     }
 
     fn ap_client(&self) -> Result<MobileApClient> {

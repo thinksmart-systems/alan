@@ -18,7 +18,7 @@ pub struct Look {
     pub always_show_controls: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GuiPrefs {
     pub look: Look,
@@ -33,25 +33,6 @@ pub struct GuiPrefs {
     pub companion_allowlisted_apps: Vec<String>,
     pub workstation_placement: Option<String>,
     pub workstation_name: Option<String>,
-}
-
-impl Default for GuiPrefs {
-    fn default() -> Self {
-        Self {
-            look: Look::default(),
-            last_project_key: None,
-            theme: None,
-            default_mode: None,
-            default_posture: None,
-            steer_on_return: false,
-            reopen_on_launch: true,
-            update_policy: None,
-            companion_idle_timeout_secs: None,
-            companion_allowlisted_apps: Vec::new(),
-            workstation_placement: None,
-            workstation_name: None,
-        }
-    }
 }
 
 pub fn prefs_path() -> Option<PathBuf> {
@@ -134,7 +115,7 @@ mod tests {
             default_mode: Some("ephemeral".into()),
             default_posture: Some("smart".into()),
             steer_on_return: true,
-            reopen_on_launch: false,
+            reopen_on_launch: true,
             update_policy: Some("auto_when_idle".into()),
             companion_idle_timeout_secs: Some(900),
             companion_allowlisted_apps: vec!["com.apple.TextEdit".into()],
@@ -145,7 +126,7 @@ mod tests {
         assert_eq!(load_from_path(&path), expected);
 
         // Keys written by earlier builds (`rack_layout`, `style`) are ignored,
-        // and missing `reopen_on_launch` defaults to true, `update_policy` to None.
+        // and missing `reopen_on_launch` defaults to false, `update_policy` to None.
         fs::write(
             &path,
             r#"{"last_project_key":"p","rack_layout":"top","style":"field","theme":"light"}"#,
@@ -155,7 +136,7 @@ mod tests {
         assert_eq!(legacy.last_project_key.as_deref(), Some("p"));
         assert_eq!(legacy.theme.as_deref(), Some("light"));
         assert!(!legacy.steer_on_return);
-        assert!(legacy.reopen_on_launch);
+        assert!(!legacy.reopen_on_launch);
         assert_eq!(legacy.update_policy, None);
 
         let _ = fs::remove_dir_all(&dir);

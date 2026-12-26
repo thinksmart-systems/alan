@@ -12,11 +12,13 @@ use alan_os_host::workstation_vm::{
     HostProjectionConfig, WorkstationBootConfig, WorkstationLifecycleState,
     WorkstationSnapshotRecord, WorkstationStatus, WorkstationVmManager,
 };
+use alan_os_host::{HostCommandPlane, HostEndpointPaths};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
 
 const GIB: u64 = 1024 * 1024 * 1024;
-const BOOT_READY_TIMEOUT: Duration = Duration::from_secs(15);
+const BOOT_READY_TIMEOUT: Duration = Duration::from_secs(60);
+const SUPERVISOR_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const SUPERVISOR_LOG_FILE: &str = "supervisor.log";
 
 /// Top-level `alan workstation ...` arguments.
@@ -113,6 +115,58 @@ pub enum WorkstationAction {
         /// Optional new sparse disk size in GiB (1..=512)
         #[arg(long = "disk-size-gib", value_name = "GIB")]
         disk_size_gib: Option<u64>,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Host-authenticated controls for `/mnt/browser` high-impact yields and human takeovers
+    Browser {
+        #[command(subcommand)]
+        action: WorkstationBrowserAction,
+    },
+}
+
+/// Host-authenticated `/mnt/browser` yield and takeover controls (`alan workstation browser ...`).
+#[derive(Subcommand, Debug, Clone)]
+pub enum WorkstationBrowserAction {
+    /// Authenticate and approve or reject a pending `/mnt/browser` high-impact action Yield
+    ConfirmYield {
+        /// Pending browser high-impact yield identifier
+        yield_id: String,
+        /// Approve the single-action high-impact browser yield
+        #[arg(long, conflicts_with = "reject", required_unless_present = "reject")]
+        approve: bool,
+        /// Reject the pending high-impact browser yield
+        #[arg(long, conflicts_with = "approve", required_unless_present = "approve")]
+        reject: bool,
+        /// Explicit Alan OS Host runtime directory (defaults to ALAN_INSTANCE_RUNTIME_DIR or canonical host)
+        #[arg(
+            long = "runtime-dir",
+            value_name = "PATH",
+            conflicts_with = "workstation"
+        )]
+        runtime_dir: Option<PathBuf>,
+        /// Target a running named Local VM Workstation's Host endpoint
+        #[arg(long, value_name = "NAME", conflicts_with = "runtime_dir")]
+        workstation: Option<String>,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Authenticate and release an active `/mnt/browser` human takeover lock
+    ReleaseTakeover {
+        /// Browser tab identifier locked in human takeover
+        tab_id: String,
+        /// Explicit Alan OS Host runtime directory (defaults to ALAN_INSTANCE_RUNTIME_DIR or canonical host)
+        #[arg(
+            long = "runtime-dir",
+            value_name = "PATH",
+            conflicts_with = "workstation"
+        )]
+        runtime_dir: Option<PathBuf>,
+        /// Target a running named Local VM Workstation's Host endpoint
+        #[arg(long, value_name = "NAME", conflicts_with = "runtime_dir")]
+        workstation: Option<String>,
         /// Emit structured JSON
         #[arg(long)]
         json: bool,
@@ -217,8 +271,91 @@ pub(crate) async fn run_with_manager(
             let status = manager.reset(&name, purge_snapshots, size_override).await?;
             print_status(&status, json)?;
         }
+        WorkstationAction::Browser { action } => match action {
+            WorkstationBrowserAction::ConfirmYield {
+                yield_id,
+                approve,
+                reject,
+                runtime_dir,
+                workstation,
+                json,
+            } => {
+                ensure!(
+                    approve ^ reject,
+                    "specify exactly one of `--approve` or `--reject`"
+                );
+                let paths = resolve_browser_host_paths(
+                    manager,
+                    runtime_dir.as_deref(),
+                    workstation.as_deref(),
+                )?;
+                HostCommandPlane::new(paths)
+                    .confirm_browser_high_impact_yield(&yield_id, approve)
+                    .await?;
+                let decision = if approve { "approved" } else { "rejected" };
+                if json {
+                    println!(
+                        "{}",
+                        super::encode_cli_json(&serde_json::json!({
+                            "ok": true,
+                            "op": "confirm_yield",
+                            "yield_id": yield_id,
+                            "decision": decision,
+                        }))?
+                    );
+                } else {
+                    println!("Browser high-impact yield `{yield_id}` {decision}.");
+                }
+            }
+            WorkstationBrowserAction::ReleaseTakeover {
+                tab_id,
+                runtime_dir,
+                workstation,
+                json,
+            } => {
+                let paths = resolve_browser_host_paths(
+                    manager,
+                    runtime_dir.as_deref(),
+                    workstation.as_deref(),
+                )?;
+                HostCommandPlane::new(paths)
+                    .release_browser_takeover(&tab_id)
+                    .await?;
+                if json {
+                    println!(
+                        "{}",
+                        super::encode_cli_json(&serde_json::json!({
+                            "ok": true,
+                            "op": "release_takeover",
+                            "tab_id": tab_id,
+                        }))?
+                    );
+                } else {
+                    println!("Released browser human takeover on tab `{tab_id}`.");
+                }
+            }
+        },
     }
     Ok(())
+}
+
+fn resolve_browser_host_paths(
+    manager: &WorkstationVmManager,
+    runtime_dir: Option<&Path>,
+    workstation: Option<&str>,
+) -> Result<HostEndpointPaths> {
+    if let Some(ws_name) = workstation {
+        let status = manager.status(ws_name)?;
+        ensure!(
+            status.state == WorkstationLifecycleState::Running,
+            "Local VM Workstation `{ws_name}` is not running"
+        );
+        let endpoint_dir = status
+            .endpoint_dir
+            .with_context(|| format!("running workstation `{ws_name}` is missing endpoint_dir"))?;
+        return HostEndpointPaths::from_endpoint_dir(&endpoint_dir);
+    }
+    super::attach::resolve_runtime_paths(runtime_dir)
 }
 
 #[allow(
@@ -265,7 +402,8 @@ async fn boot_detached_supervisor(
 
     let exe = std::env::current_exe().context("resolve current `alan` executable path")?;
     let mut cmd = tokio::process::Command::new(exe);
-    cmd.args(["workstation", "boot", "--foreground", "--name", name])
+    cmd.process_group(0)
+        .args(["workstation", "boot", "--foreground", "--name", name])
         .args(["--disk-size-gib", &disk_size_gib.to_string()])
         .args(["--cpus", &cpus.to_string()])
         .args(["--memory-mib", &memory_mib.to_string()])
@@ -299,13 +437,54 @@ fn open_private_log_file(path: &Path) -> Result<std::fs::File> {
         .with_context(|| format!("open workstation supervisor log {}", path.display()))
 }
 
+#[allow(
+    unsafe_code,
+    reason = "POSIX kill(-pgid, SIGTERM/SIGKILL) stops the detached supervisor process group cleanly"
+)]
+fn signal_supervisor_group(child: &tokio::process::Child, sig: libc::c_int) {
+    if let Some(pgid) = child.id().and_then(|id| i32::try_from(id).ok())
+        && pgid > 0
+    {
+        // SAFETY: supervisor was spawned with `process_group(0)` so `-pgid` targets only its group.
+        unsafe { libc::kill(-pgid, sig) };
+    }
+}
+
+async fn terminate_supervisor_gracefully(child: &mut tokio::process::Child, grace: Duration) {
+    signal_supervisor_group(child, libc::SIGTERM);
+    if tokio::time::timeout(grace, child.wait()).await.is_err() {
+        signal_supervisor_group(child, libc::SIGKILL);
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+}
+
 async fn wait_for_detached_boot(
     manager: &WorkstationVmManager,
     name: &str,
     child: &mut tokio::process::Child,
     log_path: &Path,
 ) -> Result<WorkstationStatus> {
-    let deadline = tokio::time::Instant::now() + BOOT_READY_TIMEOUT;
+    wait_for_detached_boot_with_timeouts(
+        manager,
+        name,
+        child,
+        log_path,
+        BOOT_READY_TIMEOUT,
+        SUPERVISOR_SHUTDOWN_GRACE,
+    )
+    .await
+}
+
+async fn wait_for_detached_boot_with_timeouts(
+    manager: &WorkstationVmManager,
+    name: &str,
+    child: &mut tokio::process::Child,
+    log_path: &Path,
+    ready_timeout: Duration,
+    shutdown_grace: Duration,
+) -> Result<WorkstationStatus> {
+    let deadline = tokio::time::Instant::now() + ready_timeout;
     loop {
         if let Some(exit) = child.try_wait()? {
             let log = std::fs::read_to_string(log_path).unwrap_or_default();
@@ -319,8 +498,7 @@ async fn wait_for_detached_boot(
             return Ok(status);
         }
         if tokio::time::Instant::now() >= deadline {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            terminate_supervisor_gracefully(child, shutdown_grace).await;
             let log = std::fs::read_to_string(log_path).unwrap_or_default();
             anyhow::bail!(
                 "timed out waiting for Local VM Workstation `{name}` to become ready: {}",
@@ -462,6 +640,35 @@ mod tests {
                 "dev",
                 "--purge-snapshots",
             ],
+            vec![
+                "alan",
+                "workstation",
+                "browser",
+                "confirm-yield",
+                "by-1",
+                "--approve",
+                "--workstation",
+                "dev",
+            ],
+            vec![
+                "alan",
+                "workstation",
+                "browser",
+                "confirm-yield",
+                "by-2",
+                "--reject",
+                "--runtime-dir",
+                "/tmp/alan-rt",
+            ],
+            vec![
+                "alan",
+                "workstation",
+                "browser",
+                "release-takeover",
+                "tab-1",
+                "--runtime-dir",
+                "/tmp/alan-rt",
+            ],
         ] {
             let parsed = Cli::try_parse_from(&argv).unwrap();
             assert!(
@@ -586,5 +793,61 @@ mod tests {
         assert_eq!(final_status.personal_file_count, 0);
         assert_eq!(final_status.personal_data_bytes, 0);
         assert!(final_status.snapshots.is_empty());
+    }
+
+    #[tokio::test]
+    async fn detached_boot_timeout_exceeds_guest_boot_and_sends_sigterm_before_sigkill() {
+        assert!(
+            BOOT_READY_TIMEOUT >= Duration::from_secs(60),
+            "BOOT_READY_TIMEOUT must exceed GUEST_BOOT_TIMEOUT (45s)"
+        );
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let store = SystemStorePaths::from_root(&dir.path().join("System Store")).unwrap();
+        let manager =
+            WorkstationVmManager::with_substrate(store, Arc::new(SimulatedVmSubstrate::new()));
+        let marker = dir.path().join("sigterm-received");
+        let ready = dir.path().join("trap-ready");
+        let log_path = dir.path().join("supervisor.log");
+        std::fs::write(&log_path, b"").unwrap();
+
+        let script = format!(
+            "trap 'printf got-sigterm > \"{}\"; exit 0' TERM; printf ready > \"{}\"; while :; do sleep 0.05; done",
+            marker.display(),
+            ready.display()
+        );
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.process_group(0)
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().unwrap();
+
+        // Wait until shell installs its SIGTERM trap.
+        for _ in 0..50 {
+            if ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready.exists(), "trap script failed to become ready");
+
+        let err = wait_for_detached_boot_with_timeouts(
+            &manager,
+            "timeout-box",
+            &mut child,
+            &log_path,
+            Duration::from_millis(80),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out waiting"));
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            "got-sigterm",
+            "detached supervisor timeout must deliver SIGTERM to process group before SIGKILL"
+        );
     }
 }

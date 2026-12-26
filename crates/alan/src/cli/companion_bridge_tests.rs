@@ -319,7 +319,11 @@ async fn remote_proxy_bridges_iroh_owner_companion_activate_refresh_and_screen_l
 
     let cp = HostCommandPlane::new(paths.clone());
     let token = cp
-        .issue_remote_pair_token(60, Some("mac-mini-workstation".to_string()))
+        .issue_remote_pair_token_for_role(
+            60,
+            Some("mac-mini-workstation".to_string()),
+            alan_os_host::remote_iroh::PeerRole::OwnerCompanion,
+        )
         .await
         .expect("issue pairing token");
 

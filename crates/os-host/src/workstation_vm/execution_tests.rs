@@ -1,5 +1,5 @@
 //! Focused behavior tests for VM-routed attached execution, persistent guest rootfs,
-//! suspend/resume online snapshots, and byte-length framed Linux guest exec.
+//! offline snapshot/rollback, and byte-length framed Linux guest exec.
 
 use std::fs;
 use std::sync::Arc;
@@ -297,17 +297,24 @@ async fn persistent_guest_rootfs_survives_reboot_and_snapshot_rollback() {
     // Stop and reboot the workstation: guest rootfs files MUST persist across reboots.
     vm.stop().await.unwrap();
     let rt2 = dir.path().join("rt2");
-    let mut vm = manager.boot(boot_cfg(&rt2)).await.unwrap();
+    let vm = manager.boot(boot_cfg(&rt2)).await.unwrap();
     let after_reboot = vm
         .exec_in_vm("read-rootfs usr/local/bin/mytool")
         .await
         .unwrap();
     assert_eq!(after_reboot.stdout, "v1-installed");
 
-    // Snapshot captures `disk/data/rootfs/`; destructive overwrite rolls back cleanly.
-    vm.snapshot("rootfs-v1", Some("with mytool v1".to_string()))
-        .await
+    // Offline snapshot captures `disk/data/rootfs/`; destructive overwrite rolls back cleanly.
+    vm.stop().await.unwrap();
+    manager
+        .snapshot(
+            "rootfs-box",
+            "rootfs-v1",
+            Some("with mytool v1".to_string()),
+        )
         .unwrap();
+    let rt3 = dir.path().join("rt3");
+    let vm = manager.boot(boot_cfg(&rt3)).await.unwrap();
     vm.exec_in_vm("write-rootfs usr/local/bin/mytool v2-broken")
         .await
         .unwrap();
@@ -319,7 +326,10 @@ async fn persistent_guest_rootfs_survives_reboot_and_snapshot_rollback() {
         "v2-broken"
     );
 
-    vm.rollback("rootfs-v1").await.unwrap();
+    vm.stop().await.unwrap();
+    manager.rollback("rootfs-box", "rootfs-v1").unwrap();
+    let rt4 = dir.path().join("rt4");
+    let vm = manager.boot(boot_cfg(&rt4)).await.unwrap();
     assert_eq!(
         vm.exec_in_vm("read-rootfs usr/local/bin/mytool")
             .await
@@ -327,73 +337,6 @@ async fn persistent_guest_rootfs_survives_reboot_and_snapshot_rollback() {
             .stdout,
         "v1-installed"
     );
-    vm.stop().await.unwrap();
-}
-
-#[tokio::test]
-async fn online_snapshot_suspends_guest_throughout_clone_and_resumes_on_error() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
-    let store = SystemStorePaths::from_root(&dir.path().join("System Store")).unwrap();
-    let substrate = Arc::new(SimulatedVmSubstrate::new());
-    let manager = WorkstationVmManager::with_substrate(store.clone(), substrate.clone());
-
-    let store_clone = store.clone();
-    let runtime_dir = dir.path().join("rt-snap-suspend");
-    let vm = manager
-        .boot(
-            WorkstationBootConfig::named("suspend-box")
-                .with_disk_size_bytes(MIN_DISK_SIZE_BYTES)
-                .with_runtime_dir(&runtime_dir)
-                .with_host_boot_factory(move || {
-                    let (cow_manager, _) = CowWorkspaceManager::new(CowWorkspaceConfig::new(
-                        store_clone.clone(),
-                        "vm-suspend-test",
-                    )?)?;
-                    Ok(HostBootConfig::ephemeral(
-                        AgentProcessConfig::default(),
-                        LlmClient::new(MockLlmProvider::new()),
-                        ToolRegistry::new(),
-                    )
-                    .with_cow_workspace_manager(cow_manager))
-                }),
-        )
-        .await
-        .unwrap();
-
-    // Verify guest mutations fail closed while suspended directly.
-    let vm_id = "alan-ws-suspend-box";
-    let handle = VmInstanceHandle {
-        backend: VmBackendKind::Simulated,
-        vm_id: vm_id.to_string(),
-        pid: Some(std::process::id()),
-        detail: "test".to_string(),
-    };
-    substrate.suspend_for_snapshot(&handle).await.unwrap();
-    assert!(substrate.is_suspended(vm_id));
-    assert!(
-        vm.exec_in_vm("write blocked.txt nope").await.is_err(),
-        "guest mutations must be rejected while suspended for snapshot"
-    );
-    substrate.resume_after_snapshot(&handle).await.unwrap();
-    assert!(!substrate.is_suspended(vm_id));
-
-    // Online snapshot suspends before cloning and resumes afterward.
-    let before = substrate.suspend_resume_counts();
-    vm.snapshot("snap-1", None).await.unwrap();
-    let after_ok = substrate.suspend_resume_counts();
-    assert_eq!(after_ok, (before.0 + 1, before.1 + 1));
-    assert!(!substrate.is_suspended(vm_id));
-
-    // Failing online snapshot (duplicate snapshot ID) MUST still resume the VM cleanly.
-    let dup_err = vm.snapshot("snap-1", None).await.unwrap_err();
-    assert!(dup_err.to_string().contains("already exists"));
-    let after_err = substrate.suspend_resume_counts();
-    assert_eq!(after_err, (after_ok.0 + 1, after_ok.1 + 1));
-    assert!(!substrate.is_suspended(vm_id));
-
-    // VM remains usable immediately after a failed online snapshot.
-    let out = vm.exec_in_vm("echo still-alive").await.unwrap();
-    assert_eq!(out.stdout, "still-alive\n");
     vm.stop().await.unwrap();
 }
 
@@ -528,7 +471,7 @@ async fn linux_guest_framed_exec_handles_no_trailing_newline_multiline_stderr_ti
     );
 
     // Recover the channel (same path `LibkrunKvmSubstrate::ensure_healthy_channel` runs).
-    channel.kill_and_wait(false).await;
+    channel.kill_and_wait().await;
     let mut recovered = FramedGuestChannel::spawn(build_cmd()).await.unwrap();
     assert_ne!(recovered.pid(), mid_pid);
     let follow = recovered
@@ -539,7 +482,7 @@ async fn linux_guest_framed_exec_handles_no_trailing_newline_multiline_stderr_ti
     assert_eq!(follow.stdout, "recovered-after-cancel");
     assert_eq!(follow.stderr, "");
 
-    recovered.kill_and_wait(false).await;
+    recovered.kill_and_wait().await;
 
     // 6. Refreshing `0o555` guest helper binaries on reboot/recovery must succeed as an
     //    unprivileged user (atomic rename replaces read-only target cleanly).
@@ -568,7 +511,6 @@ fn workstation_mount_adapter_combines_all_mounts_preserving_ro_rw_and_denylist()
 
     let proj_tree = Arc::new(HostDirFs::new(&proj_root, HostDirAccess::ReadOnly).unwrap());
     let personal_tree = Arc::new(HostDirFs::new(&personal_root, HostDirAccess::ReadWrite).unwrap());
-    let gate = Arc::new(tokio::sync::RwLock::new(()));
     let denied_ssh = proj_root.join(".ssh");
 
     let service = HostMountService::new(Arc::new(WorkstationHostMountExportAdapter));
@@ -584,10 +526,9 @@ fn workstation_mount_adapter_combines_all_mounts_preserving_ro_rw_and_denylist()
             "Workstation Personal".to_string(),
             "/mnt/personal".to_string(),
             HostMountAccess::ReadWrite,
-            Arc::new(WorkstationMountExport::quiescable_personal(
+            Arc::new(WorkstationMountExport::personal(
                 personal_tree,
                 personal_root.clone(),
-                gate,
             )),
             "workstation-vm",
             Vec::new(),
@@ -710,7 +651,6 @@ async fn bash_tool_enforces_process_mount_authority_and_access_modes_before_vm_d
     use alan_kernel::{LiveNamespace, Namespace, Pid};
     use alan_service_manager::{HostMountAccess, HostMountService};
     use serde_json::json;
-    use tokio::sync::RwLock;
 
     use super::mount_adapter::{WorkstationHostMountExportAdapter, WorkstationMountExport};
 
@@ -758,7 +698,6 @@ async fn bash_tool_enforces_process_mount_authority_and_access_modes_before_vm_d
     let personal_fs =
         Arc::new(HostDirFs::new(&canonical_personal, HostDirAccess::ReadWrite).unwrap());
     let proj_fs = Arc::new(HostDirFs::new(&canonical_proj, HostDirAccess::ReadOnly).unwrap());
-    let quiesce_gate = Arc::new(RwLock::new(()));
 
     let make_ctx = |pid: Pid| {
         let binding = service
@@ -799,10 +738,9 @@ async fn bash_tool_enforces_process_mount_authority_and_access_modes_before_vm_d
             "Personal RO".to_string(),
             "/mnt/personal".to_string(),
             HostMountAccess::ReadOnly,
-            Arc::new(WorkstationMountExport::quiescable_personal(
+            Arc::new(WorkstationMountExport::personal(
                 personal_fs.clone(),
                 canonical_personal.clone(),
-                quiesce_gate.clone(),
             )),
             "root",
             Vec::new(),
@@ -831,10 +769,9 @@ async fn bash_tool_enforces_process_mount_authority_and_access_modes_before_vm_d
             "Personal RW".to_string(),
             "/mnt/personal".to_string(),
             HostMountAccess::ReadWrite,
-            Arc::new(WorkstationMountExport::quiescable_personal(
+            Arc::new(WorkstationMountExport::personal(
                 personal_fs.clone(),
                 canonical_personal.clone(),
-                quiesce_gate.clone(),
             )),
             "root",
             Vec::new(),

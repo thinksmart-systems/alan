@@ -40,9 +40,9 @@ fuzz_target!(|data: &[u8]| {
     };
     let fs = fs.with_policy(policy);
 
-    let has_forbidden_segment = segments.iter().any(|s| {
-        s.is_empty() || s == "." || s == ".." || s.contains('/') || s.contains('\0')
-    });
+    let has_forbidden_segment = segments
+        .iter()
+        .any(|s| s.is_empty() || s == "." || s == ".." || s.contains('/') || s.contains('\0'));
 
     let result = shared_runtime().block_on(fs.walk(Fid::ROOT, Fid::new(1), &segments));
     if has_forbidden_segment {

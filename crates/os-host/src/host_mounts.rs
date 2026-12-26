@@ -101,6 +101,11 @@ impl HostMountExport for NativeHostMountExport {
             .grant_single_use_secret_read_for_caller(pid, relative_path)
     }
 
+    fn revoke_single_use_secret_read(&self, pid: u64, relative_path: &[String]) {
+        self.tree
+            .revoke_single_use_secret_read_for_caller(pid, relative_path);
+    }
+
     fn discover_workstation_repositories(&self) -> Vec<CatalogWorkstationRepoHint> {
         if !self.workstation_read_root || !self.root_is_current() {
             return Vec::new();
@@ -894,11 +899,11 @@ mod tests {
             host.path(),
         )
         .await;
-        approve(&service, 7, "/mnt/docs", HostMountAccess::ReadOnly, &nested).await;
-
-        let error = service.reconcile(7, binding("/mnt/project")).unwrap_err();
-
-        assert!(error.to_string().contains("overlap native backing"));
+        let docs_req = request(&service, 7, "/mnt/docs", HostMountAccess::ReadOnly).await;
+        let err =
+            approve_host_mount(&service, &docs_req, &nested, "test-overlap", "test").unwrap_err();
+        assert!(err.to_string().contains("overlap native backing"), "{err}");
+        assert!(service.reconcile(7, binding("/mnt/project")).is_ok());
     }
 
     #[tokio::test]

@@ -461,32 +461,12 @@ fn project_mounts_section(store: Store) -> View {
 }
 
 fn refresh_button(action: impl Fn() + 'static) -> View {
-    row()
-        .relative()
-        .overflow_hidden()
-        .h(px(28.0))
-        .px(px(10.0))
-        .gap(px(5.0))
-        .flex_shrink_0()
-        .rounded(px(R_SM))
-        .border_1()
-        .border_color(ink::line_strong)
-        .bg(ink::card)
-        .cursor_pointer()
-        .hover(|s| s.bg(ink::well()))
-        .active(|s| s.bg(ink::select()))
-        .on_press(action)
-        .child(symbol_sized(
-            include_str!("../assets/iconmcp/refresh.path"),
-            13.0,
-            ink::muted,
-        ))
-        .child(
-            small("Refresh")
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(ink::text),
-        )
-        .child(crate::tactile::overlay(R_SM, crate::tactile::secondary_btn))
+    leading_icon_button(
+        include_str!("../assets/iconmcp/refresh.path"),
+        "Refresh",
+        Tone::Plain,
+        action,
+    )
 }
 
 fn memory_section(store: Store) -> View {
@@ -953,5 +933,10 @@ mod tests {
         assert_eq!(limits[2].label, "Model calls");
         assert_eq!(limits[2].value, "2 / unlimited");
         assert_eq!(limits[2].ratio, None);
+    }
+
+    #[test]
+    fn refresh_button_reuses_shared_leading_icon_button() {
+        let _view = refresh_button(|| {});
     }
 }

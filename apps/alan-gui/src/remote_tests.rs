@@ -33,6 +33,7 @@ fn sample_token() -> PairingTokenDto {
         token:
             "alan-pair-v1:node1234:0123456789abcdef0123456789abcdef:https%3A%2F%2Frelay.example.com"
                 .into(),
+        role: "standard".into(),
         host_node_id: "node1234567890abcdef".into(),
         relay_hint: Some("https://relay.example.com".into()),
         ttl_secs: 300,
@@ -601,4 +602,208 @@ fn non_offline_attach_errors_and_concurrent_reachability_toggles_behave_truthful
         state.begin_reachability_toggle(),
         "toggle is re-enabled cleanly once prior toggle finishes"
     );
+}
+
+#[test]
+fn in_flight_counter_keeps_remote_busy_across_overlapping_ops() {
+    let mut state = RemoteState::default();
+    assert!(!state.is_busy());
+
+    state.begin_op(); // e.g. refresh_remote
+    state.begin_op(); // e.g. generate_remote_pairing_token
+    assert!(state.is_busy());
+    assert_eq!(state.in_flight, 2);
+
+    // First op finishing must NOT clear busy while second op is still running.
+    state.finish_op();
+    assert!(state.is_busy());
+    assert_eq!(state.in_flight, 1);
+
+    // Overlapping reachability toggle increments in_flight too.
+    assert!(state.begin_reachability_toggle());
+    assert_eq!(state.in_flight, 2);
+    state.finish_op();
+    assert!(state.is_busy());
+    assert!(state.reachability_toggling);
+
+    state.finish_reachability_toggle();
+    assert!(!state.is_busy());
+    assert_eq!(state.in_flight, 0);
+}
+
+#[test]
+fn remote_cli_arg_builders_block_dash_flag_injection_and_drop_reaps_proxy() {
+    assert_eq!(
+        proxy::build_proxy_args("-weird-peer", Some("-lease-id")),
+        vec!["remote", "proxy", "--lease=-lease-id", "--", "-weird-peer"]
+    );
+    assert_eq!(
+        proxy::build_join_peer_args("-token-val", Some("--evil-flag"), true),
+        vec![
+            "remote",
+            "pair",
+            "--join=-token-val",
+            "--json",
+            "--companion",
+            "--label=--evil-flag",
+        ]
+    );
+    assert_eq!(
+        proxy::build_revoke_peer_args("-peer-id"),
+        vec!["remote", "revoke", "--json", "--", "-peer-id"]
+    );
+
+    #[cfg(unix)]
+    {
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exec sleep 60"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn proxy fixture");
+        let pid = child.id();
+        let ready = parse_proxy_ready_line(
+            r#"{"type":"remote_ready","peer_id":"peer-drop","device_label":"Drop Mac","lease_id":"lease-d","entry_pid":1,"transport_path":"direct","boot_id":"b00d0000-0000-4000-8000-000000000010","pid":9002,"runtime_dir":"/tmp/alanr-drop","socket":"/tmp/alanr-drop/namespace.ap.sock"}"#,
+        )
+        .expect("ready");
+        let proxy = RemoteProxy::from_test_child(ready, child);
+        drop(proxy);
+        let raw = i32::try_from(pid).expect("pid fits i32");
+        // SAFETY: signal 0 checks whether the dropped child process was killed & reaped.
+        let rc = unsafe { libc::kill(raw, 0) };
+        assert_ne!(rc, 0, "RemoteProxy::drop must kill and reap child");
+    }
+}
+
+#[test]
+fn toggle_remote_reachability_refuses_host_native_spawn_under_local_vm_placement() {
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        store.workstation.update(|w| {
+            w.placement = crate::workstation::WorkstationPlacement::LocalVm;
+        });
+        store.toggle_remote_reachability(true);
+        assert!(
+            !store
+                .remote
+                .with_untracked(|r| r.is_busy() || r.reachability_toggling),
+            "LocalVm placement must fail closed before spawning Host-Native"
+        );
+        assert!(store.remote.with_untracked(|r| {
+            r.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Local VM Workstation"))
+        }));
+    });
+}
+
+#[test]
+fn pairing_role_selection_wires_explicit_cli_args_clears_stale_qr_and_validates_bridge_roles() {
+    assert_eq!(
+        proxy::build_issue_pairing_token_args(PairingRole::Standard),
+        vec!["remote", "pair", "--role", "standard", "--json"]
+    );
+    assert_eq!(
+        proxy::build_issue_pairing_token_args(PairingRole::OwnerMobile),
+        vec!["remote", "pair", "--role", "owner-mobile", "--json"]
+    );
+    assert_eq!(
+        proxy::build_issue_pairing_token_args(PairingRole::OwnerCompanion),
+        vec!["remote", "pair", "--role", "owner-companion", "--json"]
+    );
+
+    let companion_token: PairingTokenDto = serde_json::from_str(
+        r#"{"token":"alan-pair-v1:abc:def","role":"owner_companion","host_node_id":"abc","ttl_secs":300,"qr_size":21,"qr_svg_path":"M0 0"}"#,
+    )
+    .expect("deserialize companion token");
+    assert_eq!(
+        companion_token.cli_join_command(),
+        "alan remote pair --join \"alan-pair-v1:abc:def\" --companion"
+    );
+    assert!(!companion_token.is_owner_mobile());
+
+    let mobile_token: PairingTokenDto = serde_json::from_str(
+        r#"{"token":"alan-pair-v1:abc:def","role":"owner_mobile","host_node_id":"abc","ttl_secs":300,"qr_size":21,"qr_svg_path":"M0 0"}"#,
+    )
+    .expect("deserialize mobile token");
+    assert!(mobile_token.is_owner_mobile());
+
+    // Switching role clears any previously displayed QR issued for a different role.
+    let mut state = RemoteState::default();
+    assert_eq!(state.pair_role, PairingRole::Standard);
+    state.apply_pairing_token(sample_token());
+    assert!(state.pairing.is_some());
+    state.set_pair_role(PairingRole::Standard);
+    assert!(state.pairing.is_some(), "same role keeps existing QR");
+    state.set_pair_role(PairingRole::OwnerMobile);
+    assert_eq!(state.pair_role, PairingRole::OwnerMobile);
+    assert!(state.pairing.is_none(), "different role clears stale QR");
+
+    // Agent bridge exposes selected_role / token_role and rejects unknown roles fail-closed.
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        install_agent_bridge(store);
+        (view(), store)
+    });
+    harness.with_agent(move |_| {
+        store.settings_open.set(true);
+        store.settings_tab.set(SettingsTab::Remote);
+    });
+    harness.with_agent(move |registry| {
+        let _remote_view = crate::settings::render_page(store);
+        let pair_comp = || {
+            registry
+                .snapshot(&AgentSnapshotOptions {
+                    include_off_page: Some(true),
+                    limit: Some(0),
+                    ..Default::default()
+                })
+                .into_iter()
+                .find(|c| {
+                    c.state.get("id").and_then(Value::as_str)
+                        == Some(ids::SETTINGS_REMOTE_PAIR_TOKEN)
+                })
+                .expect("pair token control")
+        };
+
+        let initial = pair_comp();
+        let pair_ref = initial.r#ref.clone();
+        assert_eq!(initial.state.get("selected_role"), Some(&json!("standard")));
+
+        let ok = registry.act(
+            &[AgentStep::new(&pair_ref, "set_role").with_args(vec![json!("owner_mobile")])],
+            None,
+        );
+        assert!(ok[0].ok, "set_role owner_mobile should succeed: {ok:?}");
+        assert_eq!(
+            pair_comp().state.get("selected_role"),
+            Some(&json!("owner_mobile"))
+        );
+
+        let bad = registry.act(
+            &[AgentStep::new(&pair_ref, "set_role").with_args(vec![json!("superadmin")])],
+            None,
+        );
+        assert!(!bad[0].ok, "unknown role must fail closed");
+        assert_eq!(
+            pair_comp().state.get("selected_role"),
+            Some(&json!("owner_mobile"))
+        );
+
+        store.remote.update(|r| {
+            r.status.enabled = true;
+            r.apply_pairing_token(mobile_token.clone());
+        });
+        assert_eq!(
+            pair_comp().state.get("token_role"),
+            Some(&json!("owner_mobile"))
+        );
+        let bad_gen = registry.act(
+            &[AgentStep::new(&pair_ref, "generate").with_args(vec![json!("unknown_role")])],
+            None,
+        );
+        assert!(
+            !bad_gen[0].ok,
+            "generate with unknown role must fail closed"
+        );
+    });
 }

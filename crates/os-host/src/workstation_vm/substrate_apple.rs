@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -35,9 +36,10 @@ const APPLE_ACTIVE_GEN_FILE: &str = ".alan-apple-gen";
 const APPLE_CAPTURE_FRESH_FILE: &str = ".alan-apple-rootfs-captured";
 pub(crate) const APPLE_ROOTFS_OVERLAY_ARCHIVE: &str = "rootfs-overlay.tar";
 pub(crate) const APPLE_RESTORE_PENDING_FILE: &str = ".restore-pending";
+const APPLE_CAPTURE_TIMEOUT: Duration = Duration::from_secs(75);
 /// Bump whenever container entrypoint or init-phase protocol changes so existing containers
 /// capture their overlay and recreate cleanly under the new protocol.
-const APPLE_INIT_PROTOCOL_VERSION: u32 = 3;
+const APPLE_INIT_PROTOCOL_VERSION: u32 = 4;
 
 fn read_uuid_file(path: &Path) -> Option<Uuid> {
     std::fs::read_to_string(path)
@@ -200,17 +202,25 @@ fn record_apple_instance_meta(
     Ok(())
 }
 
-struct LiveAppleSession {
+pub(crate) struct LiveAppleSession {
     cli: PathBuf,
     spec: VmLaunchSpec,
     channel: Option<FramedGuestChannel>,
+}
+
+struct LiveAppleEntry {
+    cli: PathBuf,
+    workstation_root: PathBuf,
+    rootfs_dir: PathBuf,
+    channel_pid: Arc<AtomicU32>,
+    session: Arc<tokio::sync::Mutex<LiveAppleSession>>,
 }
 
 /// macOS Apple Silicon `apple/container` persistent Workstation VM backend (ADR-0067 / ADR-0073).
 #[derive(Clone, Default)]
 pub struct AppleContainerSubstrate {
     image_override: Option<String>,
-    sessions: Arc<tokio::sync::Mutex<HashMap<String, LiveAppleSession>>>,
+    sessions: Arc<std::sync::Mutex<HashMap<String, LiveAppleEntry>>>,
 }
 
 impl std::fmt::Debug for AppleContainerSubstrate {
@@ -343,7 +353,18 @@ impl AppleContainerSubstrate {
             .args(["exec", vm_id, "/bin/sh", "-c", APPLE_CAPTURE_OVERLAY_SH])
             .spawn();
         let output = match child {
-            Ok(child) => child.wait_with_output().await,
+            Ok(child) => {
+                match tokio::time::timeout(APPLE_CAPTURE_TIMEOUT, child.wait_with_output()).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        let _ = std::fs::remove_file(&staged);
+                        bail!(
+                            "Apple container guest rootfs snapshot archive timed out after {}s",
+                            APPLE_CAPTURE_TIMEOUT.as_secs()
+                        );
+                    }
+                }
+            }
             Err(err) => Err(err),
         };
         match output {
@@ -474,23 +495,87 @@ impl AppleContainerSubstrate {
         })
     }
 
-    async fn ensure_healthy_channel(session: &mut LiveAppleSession, vm_id: &str) -> Result<()> {
+    async fn ensure_healthy_channel(
+        session: &mut LiveAppleSession,
+        channel_pid: &AtomicU32,
+        vm_id: &str,
+    ) -> Result<()> {
         let needs_restart = match &session.channel {
             Some(ch) => ch.needs_restart(),
             None => true,
         };
         if needs_restart {
+            channel_pid.store(0, Ordering::Release);
             if let Some(mut ch) = session.channel.take() {
-                ch.kill_and_wait(false).await;
+                ch.kill_and_wait().await;
             }
             Self::force_stop_container(&session.cli, vm_id).await;
             let _ = std::fs::remove_file(session.spec.rootfs_dir.join(APPLE_RESTORE_PENDING_FILE));
             let ch = Self::spawn_attached_channel(&session.cli, vm_id)
                 .await
                 .context("recover Apple container persistent VM session after timeout/cancel")?;
+            channel_pid.store(ch.pid(), Ordering::Release);
             session.channel = Some(ch);
         }
         Ok(())
+    }
+
+    fn get_session_entry(
+        &self,
+        vm_id: &str,
+    ) -> Result<(Arc<AtomicU32>, Arc<tokio::sync::Mutex<LiveAppleSession>>)> {
+        let guard = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard
+            .get(vm_id)
+            .with_context(|| format!("Apple container VM `{vm_id}` is not running"))?;
+        Ok((Arc::clone(&entry.channel_pid), Arc::clone(&entry.session)))
+    }
+
+    fn insert_session_entry(&self, vm_id: String, session: LiveAppleSession) {
+        let pid = session.channel.as_ref().map_or(0, FramedGuestChannel::pid);
+        let cli = session.cli.clone();
+        let workstation_root = session.spec.workstation_root.clone();
+        let rootfs_dir = session.spec.rootfs_dir.clone();
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                vm_id,
+                LiveAppleEntry {
+                    cli,
+                    workstation_root,
+                    rootfs_dir,
+                    channel_pid: Arc::new(AtomicU32::new(pid)),
+                    session: Arc::new(tokio::sync::Mutex::new(session)),
+                },
+            );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_session_for_test(
+        &self,
+        cli: PathBuf,
+        spec: VmLaunchSpec,
+        channel: FramedGuestChannel,
+    ) -> Arc<tokio::sync::Mutex<LiveAppleSession>> {
+        let vm_id = spec.vm_id.clone();
+        self.insert_session_entry(
+            vm_id.clone(),
+            LiveAppleSession {
+                cli,
+                spec,
+                channel: Some(channel),
+            },
+        );
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&vm_id)
+            .map(|e| Arc::clone(&e.session))
+            .expect("inserted test session")
     }
 }
 
@@ -574,7 +659,7 @@ impl VmSubstrate for AppleContainerSubstrate {
             let _ = Self::stop_container_only(&cli, &spec.vm_id).await;
             let channel = Self::spawn_attached_channel(&cli, &spec.vm_id).await?;
             invalidate_apple_rootfs_capture_freshness(&spec.workstation_root);
-            self.sessions.lock().await.insert(
+            self.insert_session_entry(
                 spec.vm_id.clone(),
                 LiveAppleSession {
                     cli,
@@ -645,7 +730,7 @@ impl VmSubstrate for AppleContainerSubstrate {
             &fingerprint,
         )?;
         invalidate_apple_rootfs_capture_freshness(&spec.workstation_root);
-        self.sessions.lock().await.insert(
+        self.insert_session_entry(
             spec.vm_id.clone(),
             LiveAppleSession {
                 cli,
@@ -666,11 +751,9 @@ impl VmSubstrate for AppleContainerSubstrate {
         command: &str,
         timeout: Option<Duration>,
     ) -> Result<VmExecOutput> {
-        let mut sessions = self.sessions.lock().await;
-        let session = sessions
-            .get_mut(&handle.vm_id)
-            .with_context(|| format!("Apple container VM `{}` is not running", handle.vm_id))?;
-        Self::ensure_healthy_channel(session, &handle.vm_id).await?;
+        let (channel_pid, session_arc) = self.get_session_entry(&handle.vm_id)?;
+        let mut session = session_arc.lock().await;
+        Self::ensure_healthy_channel(&mut session, &channel_pid, &handle.vm_id).await?;
         let res = session
             .channel
             .as_mut()
@@ -680,58 +763,61 @@ impl VmSubstrate for AppleContainerSubstrate {
         if res.is_err() {
             // Stop the container immediately so no timed-out or runaway guest descendants survive
             // past an error, while preserving the persistent container rootfs for clean recovery.
+            channel_pid.store(0, Ordering::Release);
             if let Some(mut ch) = session.channel.take() {
-                ch.kill_and_wait(false).await;
+                ch.kill_and_wait().await;
             }
             Self::force_stop_container(&session.cli, &handle.vm_id).await;
         }
         res
     }
 
-    async fn suspend_for_snapshot(&self, handle: &VmInstanceHandle) -> Result<()> {
-        let mut sessions = self.sessions.lock().await;
-        let session = sessions
-            .get_mut(&handle.vm_id)
-            .with_context(|| format!("Apple container VM `{}` is not running", handle.vm_id))?;
-        Self::ensure_healthy_channel(session, &handle.vm_id).await?;
-        // Capture writable guest rootfs state into Host-owned `disk/data/rootfs/rootfs-overlay.tar`
-        // and flush buffers, then stop the microVM so zero background writers can mutate `disk/`
-        // while APFS `clonefile(2)` clones the snapshot.
-        Self::capture_rootfs_overlay_to(&session.cli, &handle.vm_id, &session.spec.rootfs_dir)
-            .await?;
-        Self::stop_container_only(&session.cli, &handle.vm_id).await?;
-        if let Some(mut ch) = session.channel.take() {
-            ch.kill_and_wait(false).await;
-        }
-        Ok(())
-    }
-
-    async fn resume_after_snapshot(&self, handle: &VmInstanceHandle) -> Result<()> {
-        let mut sessions = self.sessions.lock().await;
-        let session = sessions
-            .get_mut(&handle.vm_id)
-            .with_context(|| format!("Apple container VM `{}` is not running", handle.vm_id))?;
-        let _ = std::fs::remove_file(session.spec.rootfs_dir.join(APPLE_RESTORE_PENDING_FILE));
-        let channel = Self::spawn_attached_channel(&session.cli, &handle.vm_id).await?;
-        invalidate_apple_rootfs_capture_freshness(&session.spec.workstation_root);
-        session.channel = Some(channel);
-        Ok(())
-    }
-
     async fn stop(&self, handle: &VmInstanceHandle) -> Result<()> {
-        let session = self.sessions.lock().await.remove(&handle.vm_id);
-        match session {
-            Some(mut session) => {
+        let entry = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&handle.vm_id);
+        match entry {
+            Some(entry) => {
+                // Attempt a brief bounded lock to gracefully `sync` when idle, but NEVER block
+                // shutdown behind a stuck 600s `exec` (`APPLE_CAPTURE_OVERLAY_SH` already runs
+                // `sync` inside its own `container exec` before archiving and stopping).
+                if let Ok(mut session) =
+                    tokio::time::timeout(Duration::from_secs(2), entry.session.lock()).await
+                {
+                    if let Some(ch) = session.channel.as_mut()
+                        && !ch.needs_restart()
+                    {
+                        let _ = ch
+                            .exec(&handle.vm_id, "sync", Some(Duration::from_secs(10)))
+                            .await;
+                    }
+                    let res = Self::stop_session_with_cli(
+                        &entry.cli,
+                        &handle.vm_id,
+                        &entry.workstation_root,
+                        &entry.rootfs_dir,
+                    )
+                    .await;
+                    entry.channel_pid.store(0, Ordering::Release);
+                    if let Some(mut ch) = session.channel.take() {
+                        ch.kill_and_wait().await;
+                    }
+                    return res;
+                }
+
+                // Busy path: capture & stop the container immediately via the CLI metadata stored
+                // on `LiveAppleEntry`, then signal the attached channel process group lock-free so
+                // any hung `exec` unblocks promptly.
                 let res = Self::stop_session_with_cli(
-                    &session.cli,
+                    &entry.cli,
                     &handle.vm_id,
-                    &session.spec.workstation_root,
-                    &session.spec.rootfs_dir,
+                    &entry.workstation_root,
+                    &entry.rootfs_dir,
                 )
                 .await;
-                if let Some(mut ch) = session.channel.take() {
-                    ch.kill_and_wait(false).await;
-                }
+                super::substrate_linux::kill_process_group_pid_sync(&entry.channel_pid);
                 res
             }
             None => {
@@ -742,6 +828,14 @@ impl VmSubstrate for AppleContainerSubstrate {
     }
 
     fn stop_sync_on_drop(&self, handle: &VmInstanceHandle) {
+        if let Some(entry) = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&handle.vm_id)
+        {
+            super::substrate_linux::kill_process_group_pid_sync(&entry.channel_pid);
+        }
         if let Ok(cli) = Self::resolve_verified_cli() {
             let _ = std::process::Command::new(cli)
                 .env_clear()
@@ -752,10 +846,17 @@ impl VmSubstrate for AppleContainerSubstrate {
     }
 
     async fn delete(&self, vm_id: &str) -> Result<()> {
-        if let Some(mut session) = self.sessions.lock().await.remove(vm_id)
-            && let Some(mut ch) = session.channel.take()
-        {
-            ch.kill_and_wait(false).await;
+        let entry = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(vm_id);
+        if let Some(entry) = entry {
+            super::substrate_linux::kill_process_group_pid_sync(&entry.channel_pid);
+            let mut session = entry.session.lock().await;
+            if let Some(mut ch) = session.channel.take() {
+                ch.kill_and_wait().await;
+            }
         }
         let Ok(cli) = Self::resolve_verified_cli() else {
             return Ok(());

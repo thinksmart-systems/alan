@@ -342,3 +342,125 @@ async fn desktop_fileserver_package_and_unix_nsh_agent_bridge_over_framed_ap() {
     nsh_server.abort();
     let _ = export_task.await;
 }
+
+#[tokio::test]
+async fn desktop_fileserver_discovers_nsh_ui_sdk_app_json_manifest_without_uid_field() {
+    let dir = tempfile::Builder::new()
+        .prefix("alan-nsh-sdk-e2e-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let canonical_dir = std::fs::canonicalize(dir.path()).unwrap();
+    let socket_path = canonical_dir.join("control.sock");
+    let listener = UnixListener::bind(&socket_path).unwrap();
+
+    // `nsh-ui-sdk` format: `app` + `socketPath` + `instanceId`, omitting `uid`, `app_id`, and `socket`.
+    std::fs::write(
+        canonical_dir.join("app.json"),
+        serde_json::to_vec_pretty(&json!({
+            "protocol": "nsh-agent/0.3",
+            "app": "slowpage",
+            "pid": std::process::id(),
+            "instanceId": "slowpage-inst-1",
+            "socketPath": socket_path,
+            "startedAtMs": 1_700_000_000_000u64,
+            "capabilities": ["snapshot", "act"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let nsh_server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (read_half, mut write_half) = stream.into_split();
+            let mut lines = BufReader::new(read_half).lines();
+            if let Ok(Some(line)) = lines.next_line().await {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let resp = json!({
+                    "id": req["id"],
+                    "ok": true,
+                    "result": {
+                        "protocol": "nsh-agent/0.3",
+                        "components": [
+                            {
+                                "ref": "slowpage.reader.next",
+                                "role": "button",
+                                "label": "Next Page",
+                                "enabled": true,
+                                "actions": ["press"]
+                            }
+                        ]
+                    }
+                });
+                let mut wire = serde_json::to_vec(&resp).unwrap();
+                wire.push(b'\n');
+                let _ = write_half.write_all(&wire).await;
+                let _ = write_half.flush().await;
+            }
+        }
+    });
+
+    let pkg_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../service-manager/packages/desktop-fileserver");
+    let packages = PackageService::ephemeral().unwrap();
+    let snapshot = PackageSnapshot::from_directory(&pkg_dir).unwrap();
+    let installed = packages
+        .execute(PackageCommand::Install {
+            request_id: "install-desktop-sdk-e2e".to_string(),
+            package_id: "desktop-fileserver".to_string(),
+            snapshot,
+        })
+        .unwrap();
+    assert!(installed.success, "{}", installed.message);
+
+    let srvfs = Arc::new(SrvFs::new());
+    let fs_manager = FileserverManager::new(packages, srvfs);
+    let alan_bin = std::fs::canonicalize(env!("CARGO_BIN_EXE_alan")).unwrap();
+    let alan_bin_dir = alan_bin.parent().unwrap().to_path_buf();
+    let grant = FileserverLaunchGrant::new("desktop-fileserver")
+        .with_mount_access(Access::ReadOnly)
+        .with_allow_local_unix_sockets(true)
+        .with_host_mounts(vec![
+            SandboxHostMount {
+                namespace_path: PathBuf::from("/host/alan-bin"),
+                host_path: alan_bin_dir,
+                access: ReifiedMountAccess::ReadOnly,
+            },
+            SandboxHostMount {
+                namespace_path: PathBuf::from("/host/desktop-nsh-0"),
+                host_path: canonical_dir.clone(),
+                access: ReifiedMountAccess::ReadOnly,
+            },
+        ])
+        .with_runtime_env(std::collections::BTreeMap::from([
+            ("ALAN_BIN".to_string(), alan_bin.display().to_string()),
+            (
+                "ALAN_DESKTOPFS_ALLOW_APPS".to_string(),
+                "slowpage".to_string(),
+            ),
+            (
+                "ALAN_DESKTOPFS_NSH_DISCOVERY_DIRS".to_string(),
+                canonical_dir.display().to_string(),
+            ),
+        ]));
+
+    fs_manager.start(grant).await.unwrap();
+    let mut ns = Namespace::new();
+    fs_manager
+        .mount_into_namespace(DESKTOP_SRV_HANDLE, &mut ns, Access::ReadOnly)
+        .await
+        .unwrap();
+    let shell = Shell::new(InProcessTransport::new(Arc::new(MountFs::new(ns))));
+    let snap: DesktopSnapshot = serde_json::from_slice(
+        &shell
+            .cat("/mnt/desktop/apps/slowpage/snapshot")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(snap.driver, DesktopAppDriver::NshAgent);
+    assert_eq!(snap.elements.len(), 1);
+    assert_eq!(snap.elements[0].ref_id, "slowpage.reader.next");
+
+    fs_manager.stop(DESKTOP_SRV_HANDLE).await.unwrap();
+    nsh_server.abort();
+}

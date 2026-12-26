@@ -235,7 +235,9 @@ where
                         break;
                     }
                 }
-                _ = companion.poll_pending_activation(), if companion.has_pending_activation() => {}
+                Some(delivery) = companion.recv_pending_activation(), if companion.has_pending_activation() => {
+                    companion.finish_pending_activation(delivery).await;
+                }
                 _ = companion_poll.tick(), if companion.is_active() => {
                     companion.poll_active_exit().await;
                 }

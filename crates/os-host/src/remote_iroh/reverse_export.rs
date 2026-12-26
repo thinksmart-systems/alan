@@ -7,13 +7,13 @@
 //!
 //! The client serves a bounded local [`FileServer`] (for example, [`HostDirFs`]
 //! with explicit `ReadOnly` or `ReadWrite` access) while the remote host wraps
-//! the stream in [`ImportedFileServer`] and mounts it strictly inside that
+//! the stream in [`alan_ap::ImportedFileServer`] and mounts it strictly inside that
 //! lease's private namespace at `/mnt/term/<name>`.
 
 use std::path::Path;
 use std::sync::Arc;
 
-use alan_ap::{FileServer, ImportedFileServer, InProcessTransport, export_file_server};
+use alan_ap::{FileServer, InProcessTransport, export_file_server};
 use alan_hostfs::{HostDirAccess, HostDirFs};
 use alan_service_manager::{
     REVERSE_EXPORT_MOUNT_PREFIX, RemoteAccessService, RemotePeerProvenance, ReverseExportAccess,
@@ -24,8 +24,8 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use super::read_stream_header;
 use super::transport::RemoteAttachedNamespace;
+use super::{InstalledImportedMount, read_stream_header, serve_imported_mount};
 
 /// Client-side handle to an active `/mnt/term/<name>` reverse export stream.
 ///
@@ -189,55 +189,34 @@ pub(super) async fn handle_reverse_export_stream(
         }
     };
 
-    let imported = Arc::new(ImportedFileServer::new(reader, send));
-    let transport = InProcessTransport::new(Arc::clone(&imported) as Arc<dyn FileServer>);
-    // Hold the writer lock across mount installation so `"ok\n"` (or `"err ..."`) is
-    // strictly ordered before any `aP` request frames AND the mount is guaranteed live
-    // before the client observes success.
-    let mut writer_guard = imported.lock_writer().await;
-    let mut mount = match service
-        .mount_reverse_export(&provenance, lease_id, &clean_name, access, transport)
-        .await
-    {
-        Ok(mount) => mount,
-        Err(code) => {
-            if let Some(send) = writer_guard.as_mut() {
-                let _ = send.write_all(format!("err {code:?}\n").as_bytes()).await;
-                let _ = send.finish();
-            }
-            drop(writer_guard);
-            imported.close().await;
-            return Ok(());
-        }
-    };
-
-    let ack_result: Result<()> = match writer_guard.as_mut() {
-        Some(send) => match send.write_all(b"ok\n").await {
-            Ok(()) => send.flush().await.map_err(anyhow::Error::from),
-            Err(error) => Err(error.into()),
+    let service_install = Arc::clone(&service);
+    serve_imported_mount(
+        reader,
+        send,
+        move |server| async move {
+            let mut mount = service_install
+                .mount_reverse_export(
+                    &provenance,
+                    lease_id,
+                    &clean_name,
+                    access,
+                    InProcessTransport::new(server),
+                )
+                .await
+                .map_err(|code| format!("err {code:?}\n").into_bytes())?;
+            let teardown_state = (mount.lease_id, mount.name, mount.mount_gen);
+            let revoked = async move { mount.revoked.cancelled().await };
+            Ok(InstalledImportedMount {
+                ack_bytes: b"ok\n".to_vec(),
+                teardown_state,
+                revoked,
+            })
         },
-        None => Err(anyhow::anyhow!(
-            "reverse-export writer closed before acknowledgement"
-        )),
-    };
-    drop(writer_guard);
-    if let Err(error) = ack_result {
-        imported.close().await;
-        service
-            .unmount_reverse_export(&mount.lease_id, &mount.name, Some(mount.mount_gen))
-            .await;
-        return Err(error);
-    }
-
-    tokio::select! {
-        biased;
-        () = mount.revoked.cancelled() => {}
-        () = imported.closed() => {}
-    }
-
-    imported.close().await;
-    service
-        .unmount_reverse_export(&mount.lease_id, &mount.name, Some(mount.mount_gen))
-        .await;
-    Ok(())
+        move |(lease_id, name, mount_gen), _| async move {
+            service
+                .unmount_reverse_export(&lease_id, &name, Some(mount_gen))
+                .await;
+        },
+    )
+    .await
 }

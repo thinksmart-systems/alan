@@ -405,6 +405,7 @@ pub struct Store {
     pub companion: Signal<crate::companion::CompanionState>,
     pub workstation: Signal<crate::workstation::WorkstationState>,
     pub browser: Signal<crate::browser::BrowserViewportState>,
+    pub browser_drafts: Signal<crate::browser::BrowserDrafts>,
     bridge: Stored<Option<Bridge>>,
     pub(crate) canonical_host: Stored<Option<ManagedHost>>,
     pub(crate) remote_proxies: Stored<HashMap<Key, crate::remote::RemoteProxy>>,
@@ -493,7 +494,7 @@ impl Store {
             default_mode: signal(LaunchMode::default()),
             default_posture: signal(Posture::Governed),
             steer_on_return: signal(false),
-            reopen_on_launch: signal(true),
+            reopen_on_launch: signal(false),
             restore_slots: signal(HashMap::new()),
             restoring_inflight: signal(0),
             restore_notices: signal(HashMap::new()),
@@ -507,6 +508,7 @@ impl Store {
             companion: signal(crate::companion::CompanionState::default()),
             workstation: signal(crate::workstation::WorkstationState::default()),
             browser: signal(crate::browser::BrowserViewportState::default()),
+            browser_drafts: signal(crate::browser::BrowserDrafts::default()),
             bridge: stored(None),
             canonical_host: stored(None),
             remote_proxies: stored(HashMap::new()),
@@ -560,9 +562,7 @@ impl Store {
             }
         });
         self.scan_with_feedback(false);
-        if crate::LAUNCH_ATTACH.get().is_none() {
-            self.attach_canonical_if_live();
-        }
+        self.start_placement_bootstrap();
         self.refresh_projects();
         self.refresh_host_grants();
         self.refresh_routing();
@@ -579,6 +579,17 @@ impl Store {
             } else {
                 self.new_view();
             }
+        }
+    }
+
+    pub(crate) fn start_placement_bootstrap(&self) {
+        let local_vm = self
+            .workstation
+            .with_untracked(|w| w.placement == crate::workstation::WorkstationPlacement::LocalVm);
+        if local_vm {
+            self.refresh_workstation_status();
+        } else if crate::LAUNCH_ATTACH.get().is_none() {
+            self.attach_canonical_if_live();
         }
     }
 

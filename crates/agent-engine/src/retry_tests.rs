@@ -222,8 +222,23 @@ fn rate_limit_backoff_classifies_429_and_arms_workstream_registry() {
         })
         .context("429 Too Many Requests"),
         anyhow::anyhow!("HTTP 500 internal server error"),
+        anyhow::anyhow!("connection refused on 127.0.0.1:4290"),
+        anyhow::anyhow!("parse error at src/main.rs:429"),
+        anyhow::anyhow!("request req-429123 failed after 429 bytes"),
     ] {
         assert!(super::rate_limit_backoff(&non_rl).is_none(), "{non_rl:?}");
+    }
+
+    for rl_msg in [
+        "upstream returned status 429",
+        "HTTP 429 from gateway",
+        "429 Too Many Requests",
+        "Too Many Requests from MCP tool",
+    ] {
+        assert!(
+            super::rate_limit_backoff(&anyhow::anyhow!(rl_msg)).is_some(),
+            "expected backoff for `{rl_msg}`"
+        );
     }
 
     // Arming the registry via the extracted backoff rejects subsequent background fan-out.
