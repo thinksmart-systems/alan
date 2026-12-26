@@ -19,10 +19,12 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[cfg(target_os = "macos")]
+use alan_agent_engine::tools::seatbelt_profile;
 use alan_agent_engine::tools::{
     LandlockFsPlan, MAX_LAYER2_SCAN_ENTRIES, PROTECTED_SUBPATHS, ReifiedMountAccess, Sandbox,
     SandboxHostMount, SandboxSpec, ToolExecutionAdapter, ToolExecutionAuthority,
-    ToolExecutionBinding, plan_landlock_fs_anchored, seatbelt_profile,
+    ToolExecutionBinding, plan_landlock_fs_anchored,
 };
 use alan_ap::{ErrorCode, Fid, FileKind, FileServer, OpenMode};
 use alan_hostfs::{HostDirAccess, HostDirFs, HostDirPolicy, PathClass, is_layer2_secret_filename};
