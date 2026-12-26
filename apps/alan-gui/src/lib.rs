@@ -29,10 +29,12 @@ pub mod host_runner;
 mod inspector;
 mod integrations;
 pub mod mascot;
+pub mod memory;
 pub mod model;
 mod palette;
 pub(crate) mod platform_chrome;
 mod prefs;
+pub mod quartermaster;
 pub mod remote;
 pub mod session_restore;
 pub mod session_snapshot;
@@ -84,7 +86,7 @@ pub fn theme_on_launch(theme: &str) {
     let _ = LAUNCH_THEME.set(state::parse_theme_mode(theme));
 }
 
-/// Explicit launch-time Settings Hub tab (`--settings general|remote|companion|mcp|routing|accounts|pools|skills|memory|integrations`).
+/// Explicit launch-time Settings Hub tab (`--settings general|workstation|remote|companion|external_clients|routing|accounts|pools`).
 pub fn settings_on_launch(tab: &str) {
     let parsed = state::SettingsTab::from_wire(tab).unwrap_or_default();
     let _ = LAUNCH_SETTINGS.set(parsed);
@@ -677,6 +679,9 @@ fn setup_menu(store: Store) {
         MenuItem::submenu(
             "Window",
             [
+                MenuItem::new("Quartermaster").on_select(move || store.open_quartermaster()),
+                MenuItem::new("Memory").on_select(move || store.open_memory()),
+                MenuItem::separator(),
                 MenuItem::role(MenuRole::Minimize),
                 MenuItem::role(MenuRole::Zoom),
                 MenuItem::separator(),

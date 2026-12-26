@@ -227,7 +227,9 @@ pub fn idle_blockers(store: Store) -> Vec<String> {
         || !store.mount_chips.with(Vec::is_empty)
         || !store.answer_draft.with(|s| s.trim().is_empty())
         || store.desktop.has_unsent_drafts()
-        || !store.mcp_json_draft.with(|s| s.trim().is_empty())
+        || !store
+            .quartermaster
+            .with(|qm| qm.mcp_json_draft.trim().is_empty())
         || !store.workstream_name.with(|s| s.trim().is_empty())
         || !store.workstream_scope.with(|s| s.trim().is_empty());
     if has_unsent_drafts {

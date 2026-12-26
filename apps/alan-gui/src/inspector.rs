@@ -14,7 +14,7 @@ use serde_json::Value;
 use crate::agent_bridge::ids;
 use crate::components::*;
 use crate::model::{IsolationBacking, compact_cost, compact_secs, compact_tokens};
-use crate::state::{SettingsTab, StageTab, Store};
+use crate::state::{StageTab, Store};
 
 pub(crate) fn register_inspector_controls(store: Store) {
     use_revealed_scope_unit(
@@ -470,8 +470,8 @@ fn refresh_button(action: impl Fn() + 'static) -> View {
 }
 
 fn memory_section(store: Store) -> View {
-    let entries = move || store.memory_list.get().entries;
-    let domains = move || store.memory_list.get().domains;
+    let entries = move || store.memory.with(|m| m.entries.clone());
+    let domains = move || store.memory.with(|m| m.domains.clone());
 
     column()
         .gap(px(6.0))
@@ -486,12 +486,13 @@ fn memory_section(store: Store) -> View {
                     move || tag(move || format!("{}", entries().len())),
                 ))
                 .child(view().flex_1())
-                .child(refresh_button(move || {
-                    store.refresh_memory("all".into(), String::new())
-                }))
-                .child(button_sized("Hub", Tone::Plain, BtnSize::Xs, move || {
-                    store.open_settings_tab(SettingsTab::Memory)
-                })),
+                .child(refresh_button(move || store.refresh_memory_ap()))
+                .child(button_sized(
+                    "Open Memory",
+                    Tone::Plain,
+                    BtnSize::Xs,
+                    move || store.open_memory(),
+                )),
         )
         .child(when(
             move || !domains().is_empty(),
@@ -512,12 +513,13 @@ fn memory_section(store: Store) -> View {
                 let p_sel = e.relative_path.clone();
                 list_row(
                     move || {
-                        store
-                            .memory_show
-                            .get()
-                            .is_some_and(|s| s.domain == d_sel && s.relative_path == p_sel)
+                        store.memory.with(|m| {
+                            m.selected
+                                .as_ref()
+                                .is_some_and(|s| s.domain == d_sel && s.relative_path == p_sel)
+                        })
                     },
-                    move || store.inspect_memory(d_click.clone(), p_click.clone()),
+                    move || store.inspect_memory_ap(d_click.clone(), p_click.clone()),
                 )
                 .px(px(6.0))
                 .py(px(4.0))
@@ -531,7 +533,7 @@ fn memory_section(store: Store) -> View {
             },
         ))
         .child(when(
-            move || store.memory_show.get().is_some(),
+            move || store.memory.with(|m| m.selected.is_some()),
             move || {
                 column()
                     .gap(px(4.0))
@@ -544,23 +546,25 @@ fn memory_section(store: Store) -> View {
                         row()
                             .gap(px(6.0))
                             .child(path(move || {
-                                store
-                                    .memory_show
-                                    .get()
-                                    .map(|m| format!("{}/{}", m.domain, m.relative_path))
-                                    .unwrap_or_default()
+                                store.memory.with(|m| {
+                                    m.selected
+                                        .as_ref()
+                                        .map(|d| format!("{}/{}", d.domain, d.relative_path))
+                                        .unwrap_or_default()
+                                })
                             }))
                             .child(view().flex_1())
                             .child(button_sized("✕", Tone::Quiet, BtnSize::Xs, move || {
-                                store.memory_show.set(None)
+                                store.memory.update(|m| m.selected = None)
                             })),
                     )
                     .child(mono(move || {
-                        store
-                            .memory_show
-                            .get()
-                            .map(|m| m.content.chars().take(600).collect::<String>())
-                            .unwrap_or_default()
+                        store.memory.with(|m| {
+                            m.selected
+                                .as_ref()
+                                .map(|d| d.content.chars().take(600).collect::<String>())
+                                .unwrap_or_default()
+                        })
                     }))
             },
         ))

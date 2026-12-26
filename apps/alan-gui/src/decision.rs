@@ -17,6 +17,7 @@ fn humanize_capability(cap: &str) -> String {
         "shell.exec" | "bash" | "exec" | "command" | "run_command" => "Run a shell command".into(),
         "host.mount" | "mount" => "Access a host folder".into(),
         "net.http" | "network" | "web" => "Access the network".into(),
+        "package_stage" => "Stage a remote Quartermaster package".into(),
         other => other.replace(['.', '_', '-'], " "),
     }
 }
@@ -157,6 +158,26 @@ pub(crate) fn render_inline(
         && Some(&q.prompt) != request.detail.as_ref()
     {
         head = head.child(body(q.prompt.clone()).text_color(ink::muted));
+    }
+
+    if let Some(meta) = &request.quartermaster {
+        let mut qm_badges = row().flex_wrap().gap(px(6.0));
+        qm_badges = qm_badges.child(tag_toned(
+            if meta.is_upgrade {
+                "Quartermaster Upgrade"
+            } else {
+                "Agent-Staged Package"
+            },
+            ink::accent,
+            ink::accent_wash,
+        ));
+        if let Some(tap) = &meta.tap {
+            qm_badges = qm_badges.child(tag_toned(format!("tap: {tap}"), ink::muted, ink::select));
+        }
+        if meta.has_unpinned_runner() {
+            qm_badges = qm_badges.child(tag_toned("unpinned_runner", ink::wait, ink::warn_wash));
+        }
+        head = head.child(qm_badges);
     }
 
     let reason = request.reason.clone();
@@ -369,6 +390,15 @@ pub(crate) fn answers(store: Store, attention: &Attention) -> View {
         let deny_note = signal(String::new());
         let reject_choice = request.choices().into_iter().find(|o| is_reject(o));
         choices = choices.justify_end().flex_wrap().gap(px(6.));
+        if let Some(meta) = &request.quartermaster {
+            let staged_id = meta.staged_id.clone();
+            choices = choices.child(button_sized(
+                "Review in Quartermaster ↗",
+                Tone::Plain,
+                BtnSize::Xs,
+                move || store.open_quartermaster_review(Some(staged_id.clone())),
+            ));
+        }
         if let Some(meta) = &request.browser {
             let key = attention.key.clone();
             let tab = meta.tab_id.clone();

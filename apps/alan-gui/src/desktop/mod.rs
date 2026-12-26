@@ -8,6 +8,7 @@ pub(crate) mod island;
 mod layout;
 mod look;
 mod menu;
+mod mini;
 mod namespace;
 pub(crate) mod scope;
 mod surface;
@@ -368,6 +369,10 @@ impl Store {
                 }
                 Target::Welcome => json!({"kind":"welcome","tile_id":id}),
                 Target::Settings => json!({"kind":"settings","tile_id":id}),
+                Target::Quartermaster => {
+                    json!({"kind":"quartermaster","tile_id":id,"path":"/mnt/package"})
+                }
+                Target::Memory => json!({"kind":"memory","tile_id":id,"path":"/mnt/mem"}),
                 Target::Diff(boot) => json!({"kind":"diff","tile_id":id,"boot_id":boot,
                     "path":"/mnt/branch","file":tile.diff_file}),
                 Target::Namespace(boot) => self.desktop.pages.with(|pages| {
@@ -494,6 +499,8 @@ impl Store {
                         | Target::Diff(_)
                         | Target::Blank(_)
                         | Target::Settings
+                        | Target::Quartermaster
+                        | Target::Memory
                         | Target::Welcome
                 ),
                 None => false,
@@ -723,8 +730,16 @@ impl Store {
             }
             self.settings_open.set(is_settings);
         }
+        let is_quartermaster = target == Some(Target::Quartermaster);
+        if self.quartermaster_open.get_untracked() != is_quartermaster {
+            self.quartermaster_open.set(is_quartermaster);
+        }
+        let is_memory = target == Some(Target::Memory);
+        if self.memory_open.get_untracked() != is_memory {
+            self.memory_open.set(is_memory);
+        }
         match target {
-            Some(Target::Settings | Target::Welcome) => {}
+            Some(Target::Settings | Target::Quartermaster | Target::Memory | Target::Welcome) => {}
             Some(Target::Agent(key, path)) => {
                 if path == "/agent/root" {
                     self.select_instance(&key);

@@ -798,9 +798,10 @@ pub(super) fn render(store: Store, id: Id) -> View {
             column()
                 .flex_shrink_0()
                 .gap(px(0.))
-                .child(crate::canvas::reading(
-                    crate::settings::memory::morning_brief_card(store, brief_domain),
-                ))
+                .child(crate::canvas::reading(crate::memory::morning_brief_card(
+                    store,
+                    brief_domain,
+                )))
                 .child(crate::canvas::reading({
                     let is_cmd = move || draft().trim_start().starts_with('!');
                     let has_chips = move || {

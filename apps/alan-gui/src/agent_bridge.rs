@@ -77,10 +77,6 @@ pub mod ids {
     pub const SETTINGS_THEME: &str = "alan.settings.theme";
     pub const SETTINGS_LAUNCH_MODE: &str = "alan.settings.launch_mode";
     pub const SETTINGS_POSTURE: &str = "alan.settings.posture";
-    pub const SETTINGS_MCP: &str = "alan.settings.mcp";
-    pub const SETTINGS_MCP_JSON: &str = "alan.settings.mcp_json";
-    pub const SETTINGS_MCP_ALLOW_NET: &str = "alan.settings.mcp_allow_net";
-    pub const SETTINGS_MEMORY_QUERY: &str = "alan.settings.memory_query";
     pub const SETTINGS_REMOTE_REACHABILITY: &str = "alan.settings.remote_reachability";
     pub const SETTINGS_REMOTE_PAIR_TOKEN: &str = "alan.settings.remote_pair_token";
     pub const SETTINGS_REMOTE_JOIN_TOKEN: &str = "alan.settings.remote_join_token";
@@ -94,6 +90,25 @@ pub mod ids {
     pub const SETTINGS_WORKSTATION_PLACEMENT: &str = "alan.settings.workstation_placement";
     pub const SETTINGS_WORKSTATION_SNAPSHOT_ID: &str = "alan.settings.workstation_snapshot_id";
     pub const SETTINGS_WORKSTATION_ACTIONS: &str = "alan.settings.workstation_actions";
+
+    // Quartermaster Desktop Tile (`/mnt/package`)
+    pub const QUARTERMASTER_OPEN: &str = "alan.quartermaster.open";
+    pub const QUARTERMASTER_SECTION: &str = "alan.quartermaster.section";
+    pub const QUARTERMASTER_FILTER: &str = "alan.quartermaster.filter";
+    pub const QUARTERMASTER_MCP_JSON_INPUT: &str = "alan.quartermaster.mcp_json_input";
+    pub const QUARTERMASTER_SECRET_INPUT: &str = "alan.quartermaster.secret_input";
+    pub const QUARTERMASTER_INSTALL: &str = "alan.quartermaster.install";
+    pub const QUARTERMASTER_BINDING: &str = "alan.quartermaster.binding";
+    pub const QUARTERMASTER_UNINSTALL: &str = "alan.quartermaster.uninstall";
+    pub const QUARTERMASTER_SECRET: &str = "alan.quartermaster.secret";
+    pub const QUARTERMASTER_TAP: &str = "alan.quartermaster.tap";
+    pub const QUARTERMASTER_REVIEW: &str = "alan.quartermaster.review";
+
+    // Memory Desktop Tile (`/mnt/mem`)
+    pub const MEMORY_OPEN: &str = "alan.memory.open";
+    pub const MEMORY_DOMAIN: &str = "alan.memory.domain";
+    pub const MEMORY_QUERY: &str = "alan.memory.query";
+    pub const MEMORY_SELECT: &str = "alan.memory.select";
     pub const BROWSER_STATUS: &str = "alan.browser.status";
     pub const BROWSER_VIEWPORT_OPEN: &str = "alan.browser.viewport_open";
     pub const BROWSER_ACTIONS: &str = "alan.browser.actions";
@@ -154,6 +169,8 @@ pub fn install_agent_bridge(store: Store) -> AgentRegistry {
     crate::inspector::register_inspector_controls(store);
     crate::register_yield_and_topbar_controls(store);
     crate::settings::register_settings_controls(store);
+    crate::quartermaster::register_controls(store);
+    crate::memory::register_controls(store);
     crate::browser::viewport::register_controls(store);
     register_desktop_shell_disclosures(store);
     if let Some(layers) = nsh_ui_sdk::use_layer_stack() {
@@ -251,6 +268,13 @@ pub fn dispatch_external_ipc_request(registry: &AgentRegistry, req: &IpcRequest)
                         | ids::SETTINGS_OPEN
                         | ids::SETTINGS_TAB
                         | ids::SETTINGS_THEME
+                        | ids::QUARTERMASTER_OPEN
+                        | ids::QUARTERMASTER_SECTION
+                        | ids::QUARTERMASTER_FILTER
+                        | ids::MEMORY_OPEN
+                        | ids::MEMORY_DOMAIN
+                        | ids::MEMORY_QUERY
+                        | ids::MEMORY_SELECT
                         | ids::YIELD_NEXT
                         | ids::YIELD_PREV
                         | ids::YIELD_INSPECT_OPEN

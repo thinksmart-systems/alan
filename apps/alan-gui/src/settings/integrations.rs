@@ -1,4 +1,4 @@
-//! External client integrations tab (`Settings → Integrations`):
+//! External client setup tab (`Settings → System → External Clients`):
 //! one-click `alan-external-control` skill sync + Codex & Antigravity MCP setup.
 
 use std::path::PathBuf;
@@ -556,8 +556,8 @@ pub fn render(store: Store) -> View {
     page_shell(
         column()
             .child(page_header(
-                "Integrations",
-                "One-click setup for Codex, Antigravity, and external agent clients.",
+                "External Clients",
+                "CLI symlink and setup for Codex, Antigravity, and external agent clients.",
                 button_sized("Refresh", Tone::Plain, BtnSize::Xs, refresh),
             ))
             .child(binary_banner)

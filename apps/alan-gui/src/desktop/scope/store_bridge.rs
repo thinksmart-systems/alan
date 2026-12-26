@@ -290,7 +290,14 @@ impl ScopeMatcher {
 /// Non-destructive scope filter over a desktop [`Target`] backed by live [`Store`] signals.
 pub(crate) fn tile_matches_scope(store: Store, target: &Target, scope: &NamespaceScope) -> bool {
     if matches!(scope, NamespaceScope::All)
-        || matches!(target, Target::Settings | Target::Welcome | Target::Home)
+        || matches!(
+            target,
+            Target::Settings
+                | Target::Quartermaster
+                | Target::Memory
+                | Target::Welcome
+                | Target::Home
+        )
     {
         return true;
     }
@@ -313,6 +320,8 @@ pub(crate) fn host_badge_for_target(store: Store, target: &Target) -> Option<Str
             crate::desktop::island::host_label_for_instance(store, b)
         }
         Target::Settings
+        | Target::Quartermaster
+        | Target::Memory
         | Target::Welcome
         | Target::Home
         | Target::Project(_)
@@ -375,9 +384,12 @@ fn focus_fallback_environment(store: Store) -> Environment {
         }
         Target::Project(k) => Environment::Project(k, None),
         Target::Blank(e) => e,
-        Target::Home | Target::Settings | Target::Welcome | Target::RestoringSlot(_) => {
-            Environment::Home(None)
-        }
+        Target::Home
+        | Target::Settings
+        | Target::Quartermaster
+        | Target::Memory
+        | Target::Welcome
+        | Target::RestoringSlot(_) => Environment::Home(None),
     }
 }
 

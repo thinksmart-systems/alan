@@ -235,11 +235,14 @@ fn morning_brief_capsule(store: Store) -> View {
             move || {
                 scroll()
                     .max_h(px(220.))
-                    .child(view().px(px(8.)).pb(px(6.)).child(
-                        crate::settings::memory::morning_brief_card(store, move || {
-                            store.active_memory_domain()
-                        }),
-                    ))
+                    .child(
+                        view()
+                            .px(px(8.))
+                            .pb(px(6.))
+                            .child(crate::memory::morning_brief_card(store, move || {
+                                store.active_memory_domain()
+                            })),
+                    )
             },
         ))
 }
