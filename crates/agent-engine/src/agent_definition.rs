@@ -146,7 +146,7 @@ impl ResolvedAgentDefinition {
             let (package, errors) = capability_package_from_descriptor(
                 format!("skill:{skill_id}"),
                 &skill_id,
-                namespace_root.clone(),
+                namespace_root,
                 SkillScope::Descriptor,
                 Vec::new(),
                 &tree,

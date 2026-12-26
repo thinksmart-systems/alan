@@ -119,7 +119,7 @@ impl TrackedRemoteNamespace {
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&fid)
         {
-            let _ = REMOTE_OPEN_FIDS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            let _ = REMOTE_OPEN_FIDS.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 Some(v.saturating_sub(1))
             });
         }
@@ -139,7 +139,7 @@ impl TrackedRemoteNamespace {
                 .collect();
         if !drained.is_empty() {
             let n = drained.len() as u64;
-            let _ = REMOTE_OPEN_FIDS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            let _ = REMOTE_OPEN_FIDS.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 Some(v.saturating_sub(n))
             });
         }
