@@ -1,5 +1,5 @@
 use super::*;
-use alan_agent_protocol::InputSource;
+use alan_agent_protocol::{InputClient, InputOrigin};
 
 fn author(label: &'static str, color: fn() -> Hsla) -> Text {
     small(label)
@@ -263,37 +263,58 @@ fn prompt(text: String, command: bool) -> Text {
         .selectable(true)
 }
 
-pub(super) fn outgoing(text: String, pending: Option<&'static str>) -> View {
-    request(text, pending, false)
-}
-fn request(text: String, pending: Option<&'static str>, external: bool) -> View {
+pub(super) fn pending_input(text: String, status: &'static str) -> View {
     let command = text.starts_with('!');
-    let mut block = column().items_end().pl(px(44.)).gap(px(2.)).child(
+    request(text, command, Some(InputOrigin::Desktop)).child(caption(status))
+}
+
+// Role determines alignment. Only the committed source may identify the sender.
+fn request(text: String, command: bool, source: Option<InputOrigin>) -> View {
+    let mut block = column().items_end().pl(px(44.)).gap(px(2.));
+    let external = match source {
+        Some(InputOrigin::Desktop) => None,
+        Some(InputOrigin::ExternalAgent { input_client }) => Some(match input_client {
+            Some(InputClient::Codex) => (
+                "Codex",
+                Some(include_str!("../../assets/clients/codex.path")),
+            ),
+            Some(InputClient::Antigravity) => (
+                "Antigravity",
+                Some(include_str!("../../assets/clients/antigravity.path")),
+            ),
+            Some(InputClient::ClaudeCode) => (
+                "Claude Code",
+                Some(include_str!("../../assets/clients/claudecode.path")),
+            ),
+            Some(InputClient::Unknown) | None => ("External agent", None),
+        }),
+        None => Some(("Input", None)),
+    };
+    if let Some((label, mark)) = external {
+        let mut byline = row().gap(px(4.)).pr(px(6.));
+        if let Some(path) = mark {
+            byline = byline.child(
+                canvas(move || {
+                    Painter::new()
+                        .scale(0.5, 0.5)
+                        .fill_color(ink::muted())
+                        .fill_svg(path)
+                })
+                .w(px(12.))
+                .h(px(12.)),
+            );
+        }
+        block = block.child(byline.child(caption(label).text_color(ink::muted)));
+    }
+    block.child(
         column()
-            .gap(px(2.))
             .min_w(px(0.))
             .px(px(13.))
             .py(px(6.))
             .rounded(px(13.))
             .bg(ink::well)
-            .child(when(
-                move || external,
-                || {
-                    row()
-                        .gap(px(5.))
-                        .child(symbol(
-                            include_str!("../../assets/iconmcp/bot.path"),
-                            ink::muted,
-                        ))
-                        .child(author("External agent", ink::accent))
-                },
-            ))
             .child(prompt(text, command)),
-    );
-    if let Some(status) = pending {
-        block = block.child(caption(status));
-    }
-    block
+    )
 }
 
 pub(crate) fn message_row(message: Message, owner: Option<Store>) -> View {
@@ -306,14 +327,7 @@ pub(crate) fn message_row(message: Message, owner: Option<Store>) -> View {
     } else {
         message.text
     };
-    let mut turn = match message.source {
-        Some(source) => request(text, None, source == InputSource::ExternalAgent),
-        None => column()
-            .gap(px(2.))
-            .px(px(13.))
-            .child(author("Input", ink::muted))
-            .child(prompt(text, command)),
-    };
+    let mut turn = request(text, command, message.source);
     if let Some((_, code, output)) = message.output {
         turn = column()
             .gap(px(8.))
@@ -638,6 +652,43 @@ fn result_location(output: &str) -> Option<(&str, usize)> {
 mod tests {
     use super::*;
     use crate::model::parse_usage;
+
+    #[test]
+    fn chat_aligns_by_role_even_when_the_input_origin_is_missing_or_unknown() {
+        let messages = crate::model::parse_tape(
+            br#"{"kind":"message","role":"user","input_source":"desktop","content":"same"}
+{"kind":"message","role":"user","input_source":"external_agent","content":"same"}
+{"kind":"message","role":"user","content":"same"}
+{"kind":"message","role":"user","input_source":"future","input_intent":"command","content":"same"}
+{"kind":"message","role":"assistant","content":"same"}"#,
+            5,
+        );
+        let (mut harness, markers) = nsh_ui_sdk::AgentCoreHarness::mount_with(move || {
+            let mut chat = column().w(px(360.));
+            let mut markers = Vec::new();
+            for message in messages {
+                // A fixed-width child follows the same alignment as the bubble or reply.
+                let marker = element_ref();
+                chat = chat.child(
+                    message_row(message, None)
+                        .child(view().w(px(1.)).h(px(1.)).element_ref(&marker)),
+                );
+                markers.push(marker);
+            }
+            (column().child(chat), markers)
+        });
+        let nodes = harness.with_agent(move |_| {
+            markers
+                .into_iter()
+                .map(|m| m.node().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let x = |i: usize| harness.core().measure(nodes[i]).unwrap().frame.origin.x.0;
+        for i in 0..4 {
+            assert_eq!(x(i), 359., "input {i} should hug the trailing edge");
+        }
+        assert!(x(4) < 30., "Alan replies should stay on the left");
+    }
 
     #[test]
     fn turn_rates_need_evidence_and_do_not_use_session_totals() {

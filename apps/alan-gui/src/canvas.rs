@@ -850,7 +850,7 @@ fn transcript(store: Store) -> View {
             |(id, label, _): &(String, &'static str, String)| (id.clone(), *label),
             |item, _| {
                 let (_, label, text) = item.get();
-                message::outgoing(text, Some(label))
+                message::pending_input(text, label)
             },
         ))
 }

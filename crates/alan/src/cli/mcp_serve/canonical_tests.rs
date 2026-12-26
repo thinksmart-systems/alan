@@ -17,6 +17,31 @@ fn parse_tool_result(resp: &Value) -> (Value, bool) {
 }
 
 #[tokio::test]
+async fn mcp_client_marks_are_bounded_and_scoped_to_the_first_handshake() {
+    use alan_agent_protocol::InputClient;
+
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    for (name, expected) in [
+        ("antigravity-client", Some(InputClient::Antigravity)),
+        ("Claude-Code", Some(InputClient::ClaudeCode)),
+        ("codex-mcp-client-proxy", None),
+        ("", None),
+    ] {
+        let registry = McpRegistry::new();
+        for reported in [name, "codex-mcp-client"] {
+            let request = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"clientInfo": {"name": reported}}
+            });
+            super::handle_jsonrpc_bytes(&registry, request.to_string().as_bytes(), rx.clone())
+                .await
+                .unwrap();
+            assert_eq!(registry.client.get(), Some(&expected));
+        }
+    }
+}
+
+#[tokio::test]
 async fn attach_first_mcp_fails_closed_with_host_not_running_when_canonical_offline() {
     let offline_dir = tempfile::tempdir_in("/tmp").unwrap();
     let registry = McpRegistry::with_options(false, Some(offline_dir.path().to_path_buf()));
