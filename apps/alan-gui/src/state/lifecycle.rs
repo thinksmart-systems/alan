@@ -71,13 +71,39 @@ impl Store {
         draft: Option<(u64, bool)>,
         after_attach: Option<fn(Store, String)>,
     ) {
+        self.spawn_project_host_with_placement(
+            project_dir,
+            mode,
+            posture,
+            mounts,
+            draft,
+            after_attach,
+            None,
+        );
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal host-launch entrypoint carrying explicit optional draft placement override"
+    )]
+    pub(crate) fn spawn_project_host_with_placement(
+        &self,
+        project_dir: PathBuf,
+        mode: LaunchMode,
+        posture: Posture,
+        mounts: Vec<MountChip>,
+        draft: Option<(u64, bool)>,
+        after_attach: Option<fn(Store, String)>,
+        placement_override: Option<crate::workstation::WorkstationPlacement>,
+    ) {
         if self.quitting.get_untracked() {
             return;
         }
-        // Fail closed when Local VM Workstation placement is selected: never silently fall back
-        // to Local Host-Native (`inspect_canonical` / `spawn_canonical`).
+        // Fail closed when Local VM Workstation placement is selected (either globally or
+        // explicitly pinned by a VM-scoped draft): never silently fall back to Host-Native.
         let vm_endpoint: Option<PathBuf> = match self.workstation.with_untracked(|w| {
-            if w.placement != crate::workstation::WorkstationPlacement::LocalVm {
+            let effective_placement = placement_override.unwrap_or(w.placement);
+            if effective_placement != crate::workstation::WorkstationPlacement::LocalVm {
                 return Ok(None);
             }
             if w.is_fail_closed_blocked() {
@@ -121,6 +147,7 @@ impl Store {
                 .map(|p| p.project_key.clone())
         });
         let store = *self;
+        let launched_in_vm = vm_endpoint.is_some();
         self.settings_open.set(false);
         if draft.is_none() {
             let label = crate::host_runner::project_label(&project_dir);
@@ -254,6 +281,11 @@ impl Store {
                         store.refresh_host_grants();
                     }
                     let boot_id = candidate.status.boot_id.clone();
+                    if launched_in_vm {
+                        store
+                            .workstation
+                            .update(|w| w.remember_boot_id(boot_id.clone()));
+                    }
                     let (inputs, focus) = if let Some((id, _)) = draft {
                         let Some((body, focus)) =
                             store.finish_blank(id, Some(&boot_id), Some(&agent_path))
@@ -261,7 +293,7 @@ impl Store {
                             // Preserve ownership of the shared canonical host in case another
                             // concurrent launch already attached to it; close only `opened_pid`.
                             if let Some(host) = owned_host {
-                                store.attach_canonical_owned(host, false);
+                                store.attach_canonical_owned(host);
                             }
                             spawn_detached(async move {
                                 let _ = blocking(move || {
@@ -281,12 +313,12 @@ impl Store {
                         )
                     };
                     if let Some(host) = owned_host {
-                        store.attach_canonical_owned(host, focus);
+                        store.attach_canonical_owned(host);
                     } else if !store.instances.with_untracked(|list| {
                         list.iter()
                             .any(|i| i.key() == boot_id && !matches!(i.link, Link::Lost(_)))
                     }) {
-                        store.attach(candidate);
+                        store.attach_candidate(candidate, false);
                     }
                     let is_unbound_scratchpad = draft.is_some_and(|(_, temporary)| temporary);
                     if mode == LaunchMode::Ephemeral {
@@ -366,7 +398,7 @@ impl Store {
         });
     }
 
-    pub(crate) fn attach_canonical_owned(&self, host: ManagedHost, focus: bool) {
+    pub(crate) fn attach_canonical_owned(&self, host: ManagedHost) {
         if self.quitting.get_untracked() {
             self.drain_resources(vec![], Some(host));
             return;
@@ -406,9 +438,6 @@ impl Store {
             });
             if attach_epoch.is_some() {
                 self.clear_live_for(&key, Some(0));
-            }
-            if focus {
-                self.select_instance(&key);
             }
         });
         if let Some(epoch) = attach_epoch {
@@ -684,6 +713,7 @@ impl Store {
             }
             return;
         }
+        self.ensure_target_in_scope(&crate::desktop::Target::Project(project_key.to_string()));
         self.selected_project.set(Some(project_key.to_string()));
         self.project_inbox.set(crate::store_cli::Inbox::Unavailable);
         self.focus.set(None);
@@ -739,6 +769,11 @@ impl Store {
     }
 
     pub fn select_instance(&self, key: &str) {
+        let path = self
+            .instances
+            .with_untracked(|list| list.iter().find(|i| i.key() == key).map(|i| i.agent_path()))
+            .unwrap_or_else(|| "/agent/root".to_string());
+        self.ensure_target_in_scope(&crate::desktop::Target::Agent(key.to_string(), path));
         self.bind_instance(key);
         self.reveal_bound_agent();
     }
@@ -877,6 +912,9 @@ impl Store {
     }
 
     pub fn open_mount_picker(&self) {
+        self.desktop.menu.set(None);
+        self.desktop.scope_open.set(false);
+        self.desktop.agents_monitor.set(false);
         self.close_palette();
         self.mount_picker_query.set(String::new());
         self.mount_picker_open.set(true);

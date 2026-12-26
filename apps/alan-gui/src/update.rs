@@ -737,6 +737,8 @@ fn relaunch_app_bundle(bundle: &Path) -> Result<()> {
 
 impl Store {
     pub fn open_update_popover(self) {
+        self.desktop.scope_open.set(false);
+        self.desktop.agents_monitor.set(false);
         self.desktop.menu.set(Some("Update"));
     }
 
@@ -747,6 +749,8 @@ impl Store {
     }
 
     pub fn toggle_update_popover(self) {
+        self.desktop.scope_open.set(false);
+        self.desktop.agents_monitor.set(false);
         self.desktop
             .menu
             .update(|m| *m = (*m != Some("Update")).then_some("Update"));

@@ -31,7 +31,7 @@ pub const DEFAULT_VM_CPUS: u8 = 2;
 pub const DEFAULT_VM_MEMORY_MIB: u32 = 2048;
 
 /// User-selected Workstation placement mode (`ADR-0073` Task 3.1).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkstationPlacement {
     /// Zero-overhead local native Host (`alan host serve`) with Secret Guard + Sandboxed Workstreams.
@@ -97,7 +97,7 @@ impl AgentChoice for WorkstationPlacement {
 }
 
 /// Mirror of `alan_os_host::workstation_vm::WorkstationLifecycleState`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkstationLifecycleState {
     #[default]
@@ -122,7 +122,7 @@ impl WorkstationLifecycleState {
 }
 
 /// Mirror of `alan_os_host::workstation_vm::VmBackendKind`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VmBackendKind {
     AppleContainer,
@@ -153,7 +153,7 @@ impl VmBackendKind {
 }
 
 /// Mirror of `alan_os_host::workstation_vm::DiskCloneBacking`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiskCloneBacking {
     ApfsClonefile,
@@ -309,6 +309,7 @@ pub struct WorkstationState {
     pub snapshot_note_draft: String,
     pub reset_purge_snapshots: bool,
     pub status: Option<WorkstationStatusReport>,
+    pub known_boot_ids: Vec<String>,
     pub in_flight: Option<WorkstationInFlight>,
     pub active_request_id: u64,
     pub last_error: Option<String>,
@@ -329,6 +330,7 @@ impl Default for WorkstationState {
             snapshot_note_draft: String::new(),
             reset_purge_snapshots: false,
             status: None,
+            known_boot_ids: Vec::new(),
             in_flight: None,
             active_request_id: 0,
             last_error: None,
@@ -465,6 +467,22 @@ impl WorkstationState {
         true
     }
 
+    /// Record a `boot_id` known to belong to this Local VM Workstation so
+    /// retained tiles stay classified as Local VM across stops and reboots.
+    pub fn remember_boot_id(&mut self, boot_id: impl Into<String>) {
+        let boot_id = boot_id.into();
+        if !boot_id.is_empty() && !self.known_boot_ids.iter().any(|b| b == &boot_id) {
+            self.known_boot_ids.push(boot_id);
+        }
+    }
+
+    /// True if `boot_id` is either the live VM boot or any previously observed VM boot.
+    pub fn owns_boot(&self, boot_id: &str) -> bool {
+        !boot_id.is_empty()
+            && (self.status.as_ref().and_then(|s| s.boot_id.as_deref()) == Some(boot_id)
+                || self.known_boot_ids.iter().any(|b| b == boot_id))
+    }
+
     /// Apply a completed `status`/`boot`/`stop`/`rollback`/`reset` response only if `request_id`
     /// matches the currently active operation. Returns `false` if stale and discarded.
     pub fn apply_status_response(
@@ -479,6 +497,12 @@ impl WorkstationState {
         self.in_flight = None;
         match result {
             Ok(status) => {
+                if let Some(prev_boot) = self.status.as_ref().and_then(|s| s.boot_id.clone()) {
+                    self.remember_boot_id(prev_boot);
+                }
+                if let Some(next_boot) = status.boot_id.clone() {
+                    self.remember_boot_id(next_boot);
+                }
                 let unavailable = !status.backend_available;
                 self.status = Some(status);
                 if self.placement == WorkstationPlacement::LocalVm && unavailable {

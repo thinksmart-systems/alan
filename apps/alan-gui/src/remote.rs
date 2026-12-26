@@ -613,7 +613,7 @@ impl Store {
             match res {
                 Ok((owned_host, status, peers)) => {
                     if let Some(host) = owned_host {
-                        store.attach_canonical_owned(host, false);
+                        store.attach_canonical_owned(host);
                     }
                     let active = status.enabled;
                     store

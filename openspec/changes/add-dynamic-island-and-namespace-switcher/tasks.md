@@ -1,0 +1,31 @@
+## 1. Files Rename and Contextual Floating Ask Alan
+
+- [x] 1.1 Move `Ask Alan` out of the global System Bar into a clamped floating contextual selection pill beside the selected line/cursor inside the `Files` preview (`apps/alan-gui/src/desktop/namespace.rs` and `apps/alan-gui/src/desktop/namespace/floating_ask.rs`), with an anchored destination chevron, `mod+enter` shortcut, and a bottom status-bar fallback when selected lines scroll out of view.
+- [x] 1.2 Rename user-facing `⌘⇧B` labels from `Namespace` to `Files` across tile title bars, Alan menu, Quick Open palette, and file browser chrome while keeping `Files | History` tabs aligned.
+- [x] 1.3 Add behavior-driven unit tests in `apps/alan-gui/src/desktop/namespace/reference_tests.rs` covering floating pill visibility, line-range formatting, deselect clearing, anchored destination selection, and mount-checked non-redirecting draft insertion.
+
+## 2. Centered Alan Dynamic Island and Unified Anchored Island Drawer
+
+- [x] 2.1 Implement `apps/alan-gui/src/desktop/island.rs` and `apps/alan-gui/src/desktop/island/bar.rs` with the Swiss Plan 9 flat semantic capsule (`Quiet`, `Running`/`Paused`, `Needs You`) computed globally from `Store.instances`, honoring `System` / `Light` / `Dark` / `Klein Blue` frame tokens and macOS Reduce Motion, locking the persistent `Alan` wordmark at `0 pt` horizontal drift via symmetric balancing spacers, using graphic-first compact wings (glyph + tabular count, zero bar text/chevron) with spring enter/exit transitions, and splitting wordmark (Alan menu) and status-wing (Island Drawer) click zones.
+- [x] 2.2 Implement the unified anchored Island Drawer (`apps/alan-gui/src/desktop/island/{drawer,yield_strip}.rs`) supporting Mode A (compact floating Yield strip when collapsed with un-dismissed background Yields) and Mode B (minimalist `<= 440 pt` single-header, hairline-divided flat-row drawer with transparent click-outside dismissal pinning inline Needs You triage above priority-sorted cross-host Live Agents with non-local host tags), preserving all `nsh-agent/0.3` `ids::YIELD_*` and `ids::DESKTOP_ISLAND_DRAWER` bindings and LIFO `Esc` dismissal.
+- [x] 2.3 Add behavior-driven unit and `AgentCoreHarness` tests in `apps/alan-gui/src/desktop/island.rs` covering `IslandVisualState` classification, `0 pt` wordmark centering math across wing combinations, concurrent Needs You + Running state, accessibility labels, and host badge projection.
+
+## 3. Top-Left Namespace Switcher (Model A)
+
+- [x] 3.1 Implement `apps/alan-gui/src/desktop/scope.rs` and `apps/alan-gui/src/desktop/scope/{projection,store_bridge}.rs` with `HostScope`, `DomainKey`, and `NamespaceScope` (default `All`), projecting `This Mac · Host-Native`, `Local VM · default`, and `Alan Anywhere` paired peers directly from existing `Store` state.
+- [x] 3.2 Implement the adaptive top-left switcher capsule (`apps/alan-gui/src/desktop/scope/ui.rs`: `All Namespaces` / `All` on narrow widths, single-host prefix omission, truthful status dots) and two-level popover with inline `Boot` (Local VM), `Attach`/`Disconnect` (Alan Anywhere), active-only namespace rows, and footer links to pairing and workstation settings.
+- [x] 3.3 Implement pure non-destructive filtering for horizontal workspace tiles and the Spatial Dock minimap, empty-scope recovery banner (`apps/alan-gui/src/desktop/scope/empty_banner.rs`), lightweight title-bar host badges for non-local-native tiles in `All` mode, and scoped `⌘N` / `⌘⇧B` targeting.
+- [x] 3.4 Add unit tests (`apps/alan-gui/src/desktop/scope/tests.rs`) covering `All` / `Host` / `Domain` filtering, preservation of `Settings`/`Welcome` and hidden drafts, Local VM and remote peer state projection, and host badge omission on local Host-Native tiles (live Local VM boot and Alan Anywhere QUIC peer daemons remain verified via pure/store unit tests rather than live external daemons).
+
+## 4. System Bar Integration and Chrome Consolidation
+
+- [x] 4.1 Wire the three-zone 40 pt System Bar (`Namespace Switcher` — `window_drag` — `Alan Dynamic Island` — `window_drag` — persistent safety boundary pills, `Update`, `Settings`, `Clock`) and register the Namespace Switcher popover (`alan.desktop.scope_open`) and unified Island Drawer (`alan.desktop.island_drawer`) on `AgentLayerStack`.
+- [x] 4.2 Retire the top-left `Agents Monitor` button, top-left floating `yield_notification` card, disconnected centered `Agents Monitor` modal, right-side `Local VM` top-bar pill, and global top-bar `Ask Alan` widget; verify all touched Rust source files remain strictly under the 1,000-line cap.
+- [x] 4.3 Ensure explicit navigation (`Jump` on a Yield, `Open`/row click in the Island Drawer, or selecting a hidden target in Quick Open) switches or widens `NamespaceScope` when targeting a tile outside the current scope.
+
+## 5. Verification, PR Review, and Archive Readiness
+
+- [x] 5.1 Run `just openspec-check`, `scripts/check-rust-source-size.sh`, `scripts/check-rust-architecture.sh`, `just quality`, `cargo clippy --manifest-path apps/alan-gui/Cargo.toml --locked --all-targets -- -D warnings`, and `cargo test --manifest-path apps/alan-gui/Cargo.toml --locked` (339 lib + 1 bin passed, 0 failed).
+- [x] 5.2 Capture non-intrusive background `Alan.app` verification screenshots covering the three-zone System Bar (`Light`, `Dark`, `Klein Blue`), `0.00 px` stationary `Alan` wordmark across Quiet / amber left wing / pause right wing, expanded Namespace Switcher popover, and minimalist `<= 440 pt` flat-row Island Drawer. *(Deferred to manual interactive inspection: live animated 3-bar running equalizer motion, live Local VM / Alan Anywhere peer daemons, and live OS-clicked floating `Ask Alan` pill pixel capture because `Command::Namespace` is Channel A–gated and `nsh-desktop` prohibits OS pointer/focus injection; all underlying behavior is covered by headless `AgentCoreHarness` and unit tests.)*
+- [ ] 5.3 Open PR with retired path list, per-file line deltas, checked/unchecked commands, residual risk, and an explicit `Operated runtime:` line; pass CI and `@codex review`.
+- [ ] 5.4 After merge, sync delta specs into `openspec/specs/{alan-os-desktop-ux,alan-gui-pro-workbench,file-tree-native-alan-gui}/spec.md` and archive under `openspec/changes/archive/YYYY-MM-DD-add-dynamic-island-and-namespace-switcher/`.

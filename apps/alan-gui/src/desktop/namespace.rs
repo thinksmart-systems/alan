@@ -161,6 +161,13 @@ impl Store {
     pub(crate) fn reveal_namespace_page(&self, boot: &str, tile: u64, path: &str) -> bool {
         if self.focus.get_untracked().as_deref() != Some(boot)
             || !instance(*self, boot).is_some_and(|i| i.link == Link::Live)
+            || !untracked(|| {
+                super::scope::tile_matches_scope(
+                    *self,
+                    &Target::Namespace(boot.into()),
+                    &self.desktop.scope.get_untracked(),
+                )
+            })
             || !self.desktop.board.with_untracked(|board| {
                 !board.overview
                     && board.tile(tile).is_some_and(|t| {
@@ -234,11 +241,37 @@ impl Store {
     }
     pub(crate) fn browse_active(&self, path: &str) {
         self.desktop.menu.set(None);
-        if let Some(key) = self.focus.get_untracked() {
+        self.desktop.scope_open.set(false);
+        self.desktop.agents_monitor.set(false);
+        let scope = self.desktop.scope.get_untracked();
+        let focused = self.focus.get_untracked().filter(|key| {
+            matches!(scope, super::scope::NamespaceScope::All)
+                || untracked(|| {
+                    super::scope::tile_matches_scope(*self, &Target::Namespace(key.clone()), &scope)
+                })
+        });
+        let key = if let Some(key) = focused {
+            Some(key)
+        } else if let super::scope::NamespaceScope::Domain {
+            host,
+            domain:
+                super::scope::DomainKey::Project {
+                    key: project_key, ..
+                },
+        } = &scope
+            && let Some((boot, agent)) =
+                super::scope::find_live_scoped_agent_for_project(*self, host, project_key)
+        {
+            self.focus_agent(&boot, agent);
+            Some(boot)
+        } else {
+            super::scope::preferred_boot_for_scope(*self, &scope)
+        };
+        if let Some(key) = key {
             self.browse(key, path.into());
         } else {
             self.toast.set(Some((
-                "Start a project or attach a terminal to browse its Namespace".into(),
+                "Start a project or attach a terminal to browse Files".into(),
                 false,
             )));
         }
@@ -408,109 +441,8 @@ impl Page {
     }
 }
 
+mod floating_ask;
 pub(super) mod reference;
-
-fn file_preview(store: Store, key: String, seq: u64, f: FsPreview) -> View {
-    let k = key.clone();
-    let lines = move || {
-        store
-            .desktop
-            .pages
-            .with(|m| m.get(&key).and_then(|p| p.lines))
-    };
-    let mut body = column().py(px(10.)).gap(px(0.));
-    let initial = store
-        .desktop
-        .pages
-        .with_untracked(|m| m.get(&k).and_then(|p| p.lines.map(|(a, _)| a)));
-    let select = move |n: usize, extend: bool| {
-        store.desktop.pages.update(|m| {
-            if let Some(p) = m.get_mut(&k)
-                && p.seq == seq
-            {
-                p.lines = match p.lines {
-                    Some((a, _)) if extend => Some((a, n)),
-                    Some((a, b)) if a == n && a == b => None,
-                    _ => Some((n, n)),
-                };
-            }
-        });
-        if store.active_target() != Some(Target::Namespace(k.clone())) {
-            store.open_tile(Target::Namespace(k.clone()), false);
-        }
-    };
-    for (i, line) in f.content.lines().enumerate() {
-        let n = i + 1;
-        let click = select.clone();
-        let read = lines.clone();
-        let selected = move || read().is_some_and(|(a, b)| (a.min(b)..=a.max(b)).contains(&n));
-        let number_selected = selected.clone();
-        let mut line_row = row();
-        if initial == Some(n) {
-            let anchor = element_ref();
-            line_row = line_row.element_ref(&anchor);
-            effect(move || anchor.reveal(nsh_core::RevealOptions::default()));
-        }
-        body = body.child(
-            line_row
-                .items_start()
-                .pr(px(12.))
-                .bg(move || {
-                    if selected() {
-                        ink::accent_wash()
-                    } else {
-                        ink::clear()
-                    }
-                })
-                .child(
-                    view()
-                        .w(px(46.))
-                        .h(px(21.))
-                        .flex_shrink_0()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(ink::select()))
-                        .on_press(move |event: &nsh_core::element::PressEvent| {
-                            click(n, event.modifiers.shift)
-                        })
-                        .child(
-                            mono_small(format!("{n:>5}"))
-                                .line_height(px(21.))
-                                .text_color(move || {
-                                    if number_selected() {
-                                        ink::accent()
-                                    } else {
-                                        ink::muted()
-                                    }
-                                }),
-                        ),
-                )
-                .child(
-                    view().flex_1().min_w(px(0.)).child(
-                        mono(line.to_owned())
-                            .text_size(px(ts::CODE))
-                            .line_height(px(21.))
-                            .selectable(true),
-                    ),
-                ),
-        );
-    }
-    column()
-        .flex_1()
-        .min_h(px(0.))
-        .child(scroll().flex_1().child(body))
-        .child(divider_h())
-        .child(
-            row()
-                .h(px(29.))
-                .px(px(12.))
-                .child(caption(move || match lines() {
-                    Some((a, b)) if a == b => format!("Line {a}   ·   Read only"),
-                    Some((a, b)) => format!("{} lines selected   ·   Read only", a.abs_diff(b) + 1),
-                    None if f.truncated => "Preview limited to 16 KiB".into(),
-                    None => "Select line numbers   ·   Shift-click for a range".into(),
-                })),
-        )
-}
 
 pub(super) fn render(store: Store, id: u64, key: String) -> View {
     let k = key.clone();
@@ -558,11 +490,11 @@ pub(super) fn render(store: Store, id: u64, key: String) -> View {
                 }));
             let main = match p.content {
                 PageContent::Loading => column().p(px(18.)).child(small("Reading…")),
-                PageContent::Error(_) if p.lines.is_some() => column().p(px(18.)).gap(px(6.))
-                    .child(body("Preview unavailable in this window"))
-                    .child(small("Ask Alan adds only the reported path and line to a draft. Access is checked again for the selected chat.")),
+                PageContent::Error(_) if p.lines.is_some() => {
+                    floating_ask::error_with_lines(store, key, p.seq)
+                }
                 PageContent::Error(e) => column().p(px(18.)).child(body(e).text_color(ink::danger)),
-                PageContent::File(f) => file_preview(store, key, p.seq, f),
+                PageContent::File(f) => floating_ask::file_preview(store, key, p.seq, f),
                 PageContent::Directory(entries) => {
                     let mut list = column().gap(px(0.));
                     if let Some(agent) = store.live_agent(&key, &p.path) {
@@ -570,7 +502,7 @@ pub(super) fn render(store: Store, id: u64, key: String) -> View {
                         list = list
                             .child(inspect_agent(store, key.clone(), agent))
                             .child(row().px(px(18.)).child(button(
-                                "← Namespace root",
+                                "← Files root",
                                 Tone::Quiet,
                                 move || store.browse_from(Some(id), k.clone(), "/".into()),
                             )))

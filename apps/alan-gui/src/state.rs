@@ -699,6 +699,9 @@ impl Store {
     }
 
     pub(crate) fn open_palette(&self) {
+        self.desktop.menu.set(None);
+        self.desktop.scope_open.set(false);
+        self.desktop.agents_monitor.set(false);
         self.mount_picker_open.set(false);
         if self.choosing_boot.get_untracked().is_some() {
             self.choosing_boot.set(None);
@@ -717,6 +720,8 @@ impl Store {
 
     pub(crate) fn quick(&self, query: &str) {
         self.desktop.menu.set(None);
+        self.desktop.scope_open.set(false);
+        self.desktop.agents_monitor.set(false);
         self.mount_picker_open.set(false);
         if self.choosing_boot.get_untracked().is_some() {
             self.choosing_boot.set(None);
@@ -728,21 +733,29 @@ impl Store {
 
     pub(crate) fn delegate(&self) {
         self.desktop.menu.set(None);
+        self.desktop.scope_open.set(false);
+        self.desktop.agents_monitor.set(false);
         self.desktop.resuming.set(None);
         self.desktop.delegation.set(true);
     }
 
     pub(crate) fn open_agents_monitor(&self) {
         self.desktop.menu.set(None);
+        self.desktop.scope_open.set(false);
         self.desktop.agents_monitor.set(true);
     }
 
     pub(crate) fn toggle_agents_monitor(&self) {
         self.desktop.menu.set(None);
+        self.desktop.scope_open.set(false);
         self.desktop.agents_monitor.update(|open| *open = !*open);
     }
 
     pub fn attach(&self, candidate: Candidate) {
+        self.attach_candidate(candidate, true);
+    }
+
+    pub(crate) fn attach_candidate(&self, candidate: Candidate, focus: bool) {
         let key = candidate.status.boot_id.clone();
         self.candidates
             .update(|list| list.retain(|c| c.status.boot_id != key));
@@ -767,7 +780,9 @@ impl Store {
         if attach_epoch.is_some() {
             self.clear_live_for(&key, Some(0));
         }
-        self.select_instance(&key);
+        if focus {
+            self.select_instance(&key);
+        }
         if let Some(epoch) = attach_epoch {
             self.send(Intent::Attach { candidate, epoch });
         }
