@@ -66,7 +66,17 @@ fn disclosure(
         .hover(|s| s.bg(ink::hover()))
         .on_press(toggle)
         .child(small(label))
-        .child(caption(move || if open() { "▾" } else { "▸" }))
+        .child(dynamic(move || {
+            symbol_sized(
+                if open() {
+                    include_str!("../../assets/iconmcp/chevron-down.path")
+                } else {
+                    include_str!("../../assets/iconmcp/chevron-right.path")
+                },
+                12.,
+                ink::muted,
+            )
+        }))
 }
 
 /// Adjacent read-only tool actions collapse into concise `Action Summary` disclosures.

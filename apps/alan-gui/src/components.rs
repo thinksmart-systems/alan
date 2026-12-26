@@ -106,10 +106,10 @@ pub mod ink {
         pick(0x1f2328, 0xe7edf3)
     }
     pub fn muted() -> Hsla {
-        pick(0x646a73, 0x8b919c)
+        pick(0x565f6c, 0xa3acba)
     }
     pub fn faint() -> Hsla {
-        pick(0x878d96, 0x666b75)
+        pick(0x6c737f, 0x929aa7)
     }
     /// The single accent: primary action, current selection, "act here".
     pub fn accent() -> Hsla {
@@ -397,7 +397,7 @@ fn button_view_inner(
         BtnSize::Sm => (28.0, 12.0, ts::BODY),
         BtnSize::Md => (32.0, 14.0, ts::BODY),
     };
-    let mut b = view()
+    let b = view()
         .flex()
         .flex_row()
         .items_center()
@@ -411,16 +411,16 @@ fn button_view_inner(
         .border_color(border)
         .bg(bg)
         .cursor_pointer();
+    let mut b = crate::tactile::style_button(b, tone);
     if let Some(icon) = leading_icon {
         b = b.child(symbol_sized(icon, 14., fg));
     }
-    let b = b.child(
+    b.child(
         text(caption)
             .text_size(px(font))
             .font_weight(FontWeight::MEDIUM)
             .text_color(fg),
-    );
-    crate::tactile::style_button(b, tone)
+    )
 }
 
 pub fn button_sized(
@@ -449,10 +449,8 @@ pub fn segment_view(
     label: impl IntoReactive<SharedString>,
     active: impl Fn() -> bool + 'static,
 ) -> View {
-    let active = std::rc::Rc::new(active);
-    let active_bg = active.clone();
-    let active_border = active.clone();
-    let active_shadow = active.clone();
+    let selected = computed(active);
+    let face = move |idle: fn() -> Hsla| if selected.get() { ink::card() } else { idle() };
     view()
         .relative()
         .h(px(24.0))
@@ -464,29 +462,31 @@ pub fn segment_view(
         .justify_center()
         .cursor_pointer()
         .border_1()
+        .focus_visible(|s| s.ring(px(2.)).ring_color(ink::accent))
+        .hover(move |s| s.bg(move || face(ink::hover)))
         .border_color(move || {
-            if active_border() {
+            if selected.get() {
                 hexa(if is_dark() { 0xffffff14 } else { 0x0000000f })
             } else {
                 ink::clear()
             }
         })
-        .bg(move || {
-            if active_bg() {
-                ink::card()
-            } else {
-                ink::clear()
-            }
-        })
+        .bg(move || face(ink::clear))
         .child(when(
-            move || active_shadow(),
+            move || selected.get(),
             || crate::tactile::overlay(R_SM, crate::tactile::thumb),
         ))
         .child(
             text(label)
                 .text_size(px(ts::SMALL))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(move || if active() { ink::text() } else { ink::muted() }),
+                .text_color(move || {
+                    if selected.get() {
+                        ink::text()
+                    } else {
+                        ink::muted()
+                    }
+                }),
         )
 }
 
@@ -607,7 +607,8 @@ pub fn composer_frame() -> View {
         .rounded(px(14.))
         .border_1()
         .border_color(ink::line)
-        .bg(ink::card)
+        .focus_within(|s| s.border_color(ink::accent_border))
+        .bg(|| hex(if is_dark() { 0x15181f } else { 0xfbfcfe }))
         .child(crate::tactile::overlay(14., crate::tactile::composer))
 }
 
