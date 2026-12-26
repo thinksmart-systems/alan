@@ -34,15 +34,29 @@ The desktop SHALL present one horizontally scrolling tiled surface for attached 
 - **THEN** that window detaches into an independent native macOS/Linux window backed by the same
   live `aP` session and can re-dock back onto the desktop canvas
 
-### Requirement: `Alan.app` hosts `.nshpkg` live apps with capability-scoped `aP` access only
-`Alan.app` SHALL load `nsh` QuickJS `.nshpkg` packages inside a sandboxed host with zero ambient
-host filesystem, subprocess, or network permissions, and SHALL expose data exclusively through a
-capability-scoped `aP` bridge bound to the app's explicitly granted namespace paths.
+### Requirement: `Alan.app` hosts `.nshpkg` Tile views in per-Tile isolated QuickJS contexts
+`Alan.app` SHALL load `nsh 0.10.0` `nsh publish --extension` `.nshpkg` Tile views in dedicated per-Tile `nsh-js` QuickJS contexts (never sharing a global `nsh/extensions` `Extensions.activate(api)` context) with empty `nsh_core::access::Capabilities` (zero host `fs`, `process`, `network`, or `webview`) and a capability-scoped `aP` handle restricted to Quartermaster-authorized `/mnt/*` paths.
 
-#### Scenario: Live app reads granted `aP` paths and cannot escape sandbox
-- **WHEN** an agent-generated `.nshpkg` app is mounted with read-only access to `/mnt/metrics/*`
-- **THEN** the app reads `/mnt/metrics/summary.json` and streams `/mnt/metrics/events` cleanly
-- **AND** any attempt to read host `$HOME`, spawn processes, or open direct network sockets is denied
+#### Scenario: Live Tile reads granted `aP` paths and cannot escape sandbox
+- **WHEN** a `.nshpkg` Tile view is mounted with read-only access to `/mnt/metrics/*`
+- **THEN** the Tile reads `/mnt/metrics/summary.json` and streams `/mnt/metrics/events` cleanly
+- **AND** any attempt to read host `$HOME`, spawn processes, open webviews, or open direct network sockets is denied
+
+#### Scenario: Distinct Tiles execute in isolated QuickJS contexts
+- **WHEN** two `.nshpkg` Tile views are mounted concurrently with different `/mnt/*` grants
+- **THEN** each Tile runs in its own isolated `nsh-js` QuickJS context rather than a shared global `nsh/extensions` context
+- **AND** neither Tile can read the other's JS globals, memory, or capability-scoped `aP` handle
+
+### Requirement: Build-time `nshm` base stays separate from `nsh-package` extensions and Quartermaster `[views]`
+`nshm` (`nsh add`/`nsh.lock`) SHALL serve strictly as `Alan.app`'s build-time shared module base declared in `HostProfile` (`requires`). Runtime `.nshpkg` views SHALL distribute solely via Quartermaster (`q`) `[views]` packages (unified TUF/Tap/`q.lock`/Permission-Diff/`allowed_mounts`, zero second store) and pass `nsh-package` `TrustStore`, monotonic `Revocations`, `BYTECODE_VERSION`, `HostProfile::check`, and `ExtensionState` crash rollback.
+
+#### Scenario: Incompatible, revoked, or crashing extension view fails closed and rolls back
+- **WHEN** a `.nshpkg` view fails `TrustStore` verification, `Revocations`/anti-rollback, `BYTECODE_VERSION`, or `HostProfile::check`, or crashes during `ExtensionState::Trial`
+- **THEN** `Alan.app` rejects or transitions the view to `Incompatible`/`Failed` and rolls back safely without affecting the host or sibling Tiles
+
+#### Scenario: Composable Quartermaster package bundles views with manuals and services
+- **WHEN** a user installs a signed `q` package combining `manuals`, `services`, and `views`
+- **THEN** Quartermaster manages all facets under one `q.lock` entry, Capability Bill, Upgrade Permission-Diff gate, and `allowed_mounts` boundary with zero second package store
 
 ### Requirement: Mounted `nsh-ui-sdk` apps project bi-directionally to `/mnt/ui/<app>`
 An explicitly enabled `.nshpkg` app SHALL expose its `nsh-agent/0.3`
@@ -56,9 +70,7 @@ semantic bridge as an `aP` `FileServer` at `/mnt/ui/<app-id>/` for authorized pe
   a trusted Host prompt confirms the exact action and issues a single-use token
 
 ### Requirement: Agent-grown apps pass `nsh check` and `nsh test` before surfacing and starter apps dogfood `.nshpkg`
-Agent-generated TSX apps SHALL pass pinned `nsh check`, headless `nsh test` and `nsh build` before launching onto the
-Alan desktop, and the flagship Workstreams/Spec Tracker and Live Metrics apps SHALL ship as
-default-installed, uninstallable `.nshpkg` packages written with the same TSX + `nsh-ui-sdk` stack.
+Agent-generated TSX extension views SHALL pass pinned `nsh check`, headless `nsh test`, and `nsh publish --extension` before launching onto the Alan desktop, and the flagship Workstreams/Spec Tracker and Live Metrics apps SHALL ship as default-installed, uninstallable Quartermaster `[views]` `.nshpkg` packages using the same TSX + `nsh-ui-sdk` stack.
 
 #### Scenario: Failing TSX app is caught before reaching the user
 - **WHEN** an agent generates a TSX app with a type error or failing headless UI test
