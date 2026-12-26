@@ -701,9 +701,9 @@ impl PackageService {
         let pinning_notes = risk::analyze_runner_pinning(&preview_record.facets, &preview_files);
 
         let is_bound = self
-            .load_bindings_under_lock()
-            .ok()
-            .and_then(|map| map.get(&package_id).map(|b| b.mode))
+            .load_bindings_under_lock()?
+            .get(&package_id)
+            .map(|b| b.mode)
             .is_some_and(|mode| mode != RootBindingMode::Catalog);
         if diff.expands_authority && is_bound {
             return self.hold_expanding_upgrade_locked(

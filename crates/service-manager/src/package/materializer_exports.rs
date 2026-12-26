@@ -35,207 +35,223 @@ pub(super) fn build_content_exports(
     generated_files: &mut BTreeSet<String>,
     max_source_file_bytes: usize,
 ) -> Result<ComputedExports> {
-    let Some(parsed) = parsed_manifest else {
-        // Bare manifestless SKILL.md / skills/*/SKILL.md / commands/*.md package.
-        let manuals = materialize_skill_exports_in_map(
-            snapshot,
-            content_files,
-            generated_files,
-            max_source_file_bytes,
-        )?;
-        let facets = PackageFacets {
-            manuals,
-            commands: Vec::new(),
-            services: Vec::new(),
-            llm_drivers: Vec::new(),
-        };
-        let risk_flags = detect_risk_flags(&facets, content_files);
-        return Ok(ComputedExports {
-            manifest_version: None,
-            description: None,
-            source_kind: "local".to_string(),
-            facets,
-            risk_flags,
-        });
-    };
+    let (manifest_version, description, source_kind, manuals, commands, services, llm_drivers) =
+        if let Some(parsed) = parsed_manifest {
+            let ParsedPackageManifest {
+                version: manifest_version,
+                description,
+                source_kind,
+                manuals: manual_spec,
+                mut commands,
+                mut services,
+                llm_drivers,
+                generated_launchers,
+            } = parsed;
 
-    let ParsedPackageManifest {
-        version: manifest_version,
-        description,
-        source_kind,
-        manuals: manual_spec,
-        mut commands,
-        mut services,
-        llm_drivers,
-        generated_launchers,
-    } = parsed;
+            // 1. Manuals facet
+            let manuals = match manual_spec {
+                ManualCollectionSpec::None => Vec::new(),
+                ManualCollectionSpec::CompanionSkillsDir => materialize_companion_skills_in_map(
+                    snapshot,
+                    content_files,
+                    generated_files,
+                    max_source_file_bytes,
+                )?,
+                ManualCollectionSpec::AutoDiscover { require_non_empty } => {
+                    let exports = materialize_skill_exports_in_map(
+                        snapshot,
+                        content_files,
+                        generated_files,
+                        max_source_file_bytes,
+                    )?;
+                    if require_non_empty && exports.is_empty() {
+                        bail!(
+                            "manuals facet requires at least one SKILL.md, skills/*.md, or commands/*.md export"
+                        );
+                    }
+                    exports
+                }
+                ManualCollectionSpec::Explicit { paths, entries } => materialize_explicit_manuals(
+                    snapshot,
+                    &paths,
+                    &entries,
+                    content_files,
+                    generated_files,
+                    max_source_file_bytes,
+                )?,
+            };
 
-    // 1. Manuals facet
-    let manuals = match manual_spec {
-        ManualCollectionSpec::None => Vec::new(),
-        ManualCollectionSpec::CompanionSkillsDir => materialize_companion_skills_in_map(
-            snapshot,
-            content_files,
-            generated_files,
-            max_source_file_bytes,
-        )?,
-        ManualCollectionSpec::AutoDiscover { require_non_empty } => {
-            let exports = materialize_skill_exports_in_map(
+            // 2. Commands facet (`/bin/<name>`)
+            for tool in &mut commands {
+                let source_rel = tool
+                    .entrypoint
+                    .strip_prefix("source/")
+                    .context("internal error: invalid command entrypoint prefix")?;
+                let bytes = snapshot
+                    .entries
+                    .iter()
+                    .find(|entry| entry.path == source_rel)
+                    .map(|entry| entry.bytes.clone())
+                    .with_context(|| format!("missing snapshot entrypoint `{source_rel}`"))?;
+                let bin_rel = format!("tools/{}/bin", tool.name);
+                content_files.insert(bin_rel.clone(), (bytes, true));
+                generated_files.insert(bin_rel.clone());
+                tool.entrypoint = bin_rel;
+
+                let runtime_manifest = ToolPackageManifest {
+                    version: ToolPackageManifest::schema_version(),
+                    name: tool.name.clone(),
+                    description: tool.description.clone(),
+                    parameters: tool.parameters.clone(),
+                    capability: tool.capability,
+                    capability_is_argument_dependent: tool.capability_is_argument_dependent,
+                    timeout_secs: tool.timeout_secs,
+                    execution: ToolExecutionHints {
+                        arguments: tool.arguments.clone(),
+                        result: "stdout_json".to_string(),
+                    },
+                    network_domains: tool.network_domains.clone(),
+                    required_secrets: tool.required_secrets.clone(),
+                    required_adc: tool.required_adc.clone(),
+                };
+                runtime_manifest.validate_for_name(&tool.name)?;
+                let encoded = serde_json::to_vec_pretty(&runtime_manifest)?;
+                ensure!(
+                    encoded.len() <= max_source_file_bytes,
+                    "generated command manifest exceeds file size limit"
+                );
+                content_files.insert(tool.manifest_path.clone(), (encoded, false));
+                generated_files.insert(tool.manifest_path.clone());
+            }
+
+            // 3. Services facet (`protocol = "ap"` -> `/mnt/<id>`, `protocol = "mcp"` -> `/mnt/mcp/<id>`)
+            let launcher_by_id: BTreeMap<&str, &[u8]> = generated_launchers
+                .iter()
+                .map(|item| (item.service_id.as_str(), item.bytes.as_slice()))
+                .collect();
+            for service in &mut services {
+                match service.protocol {
+                    ServiceProtocol::Ap => {
+                        let entrypoint_src = service
+                            .entrypoint
+                            .as_deref()
+                            .and_then(|ep| ep.strip_prefix("source/"))
+                            .context("internal error: invalid ap service entrypoint prefix")?
+                            .to_string();
+                        let bytes = snapshot
+                            .entries
+                            .iter()
+                            .find(|entry| entry.path == entrypoint_src)
+                            .map(|entry| entry.bytes.clone())
+                            .with_context(|| {
+                                format!("missing snapshot fileserver binary `{entrypoint_src}`")
+                            })?;
+                        let bin_rel = format!("fileservers/{}/bin", service.id);
+                        content_files.insert(bin_rel.clone(), (bytes, true));
+                        generated_files.insert(bin_rel.clone());
+                        service.entrypoint = Some(bin_rel.clone());
+                        if let ServiceTransportSpec::Stdio { command, .. } = &mut service.transport
+                        {
+                            *command = bin_rel;
+                        }
+                        let fs_export = service
+                            .as_fileserver_export()
+                            .context("internal error: ap service conversion failed")?;
+                        let encoded = serde_json::to_vec_pretty(&fs_export)?;
+                        ensure!(
+                            encoded.len() <= max_source_file_bytes,
+                            "generated fileserver descriptor exceeds file size limit"
+                        );
+                        content_files.insert(service.descriptor_path.clone(), (encoded, false));
+                        generated_files.insert(service.descriptor_path.clone());
+                    }
+                    ServiceProtocol::Mcp => {
+                        if let ServiceTransportSpec::Stdio { command, .. } = &mut service.transport
+                        {
+                            let bytes =
+                                if let Some(generated) = launcher_by_id.get(service.id.as_str()) {
+                                    generated.to_vec()
+                                } else {
+                                    let source_rel = command.strip_prefix("source/").context(
+                                        "internal error: invalid stdio MCP command prefix",
+                                    )?;
+                                    snapshot
+                                        .entries
+                                        .iter()
+                                        .find(|entry| entry.path == source_rel)
+                                        .map(|entry| entry.bytes.clone())
+                                        .with_context(|| {
+                                            format!("missing snapshot MCP binary `{source_rel}`")
+                                        })?
+                                };
+                            let bin_rel = format!("mcp/{}/bin", service.id);
+                            content_files.insert(bin_rel.clone(), (bytes, true));
+                            generated_files.insert(bin_rel.clone());
+                            *command = bin_rel.clone();
+                            service.entrypoint = Some(bin_rel);
+                        }
+                        let mcp_export = service
+                            .as_mcp_export()
+                            .context("internal error: mcp service conversion failed")?;
+                        let encoded = serde_json::to_vec_pretty(&mcp_export)?;
+                        ensure!(
+                            encoded.len() <= max_source_file_bytes,
+                            "generated MCP server descriptor exceeds file size limit"
+                        );
+                        content_files.insert(service.descriptor_path.clone(), (encoded, false));
+                        generated_files.insert(service.descriptor_path.clone());
+                    }
+                }
+            }
+
+            // 4. LLM Drivers facet (`/mnt/llm/drivers/...`)
+            for driver in &llm_drivers {
+                let encoded = serde_json::to_vec_pretty(driver)?;
+                ensure!(
+                    encoded.len() <= max_source_file_bytes,
+                    "generated llm_driver adapter descriptor exceeds file size limit"
+                );
+                content_files.insert(driver.descriptor_path.clone(), (encoded, false));
+                generated_files.insert(driver.descriptor_path.clone());
+            }
+
+            (
+                manifest_version,
+                description,
+                source_kind,
+                manuals,
+                commands,
+                services,
+                llm_drivers,
+            )
+        } else {
+            // Bare manifestless SKILL.md / skills/*/SKILL.md / commands/*.md package.
+            let manuals = materialize_skill_exports_in_map(
                 snapshot,
                 content_files,
                 generated_files,
                 max_source_file_bytes,
             )?;
-            if require_non_empty && exports.is_empty() {
-                bail!(
-                    "manuals facet requires at least one SKILL.md, skills/*.md, or commands/*.md export"
-                );
-            }
-            exports
-        }
-        ManualCollectionSpec::Explicit { paths, entries } => materialize_explicit_manuals(
-            snapshot,
-            &paths,
-            &entries,
-            content_files,
-            generated_files,
-            max_source_file_bytes,
-        )?,
-    };
-
-    // 2. Commands facet (`/bin/<name>`)
-    for tool in &mut commands {
-        let source_rel = tool
-            .entrypoint
-            .strip_prefix("source/")
-            .context("internal error: invalid command entrypoint prefix")?;
-        let bytes = snapshot
-            .entries
-            .iter()
-            .find(|entry| entry.path == source_rel)
-            .map(|entry| entry.bytes.clone())
-            .with_context(|| format!("missing snapshot entrypoint `{source_rel}`"))?;
-        let bin_rel = format!("tools/{}/bin", tool.name);
-        content_files.insert(bin_rel.clone(), (bytes, true));
-        generated_files.insert(bin_rel.clone());
-        tool.entrypoint = bin_rel;
-
-        let runtime_manifest = ToolPackageManifest {
-            version: ToolPackageManifest::schema_version(),
-            name: tool.name.clone(),
-            description: tool.description.clone(),
-            parameters: tool.parameters.clone(),
-            capability: tool.capability,
-            capability_is_argument_dependent: tool.capability_is_argument_dependent,
-            timeout_secs: tool.timeout_secs,
-            execution: ToolExecutionHints {
-                arguments: tool.arguments.clone(),
-                result: "stdout_json".to_string(),
-            },
-            network_domains: tool.network_domains.clone(),
-            required_secrets: tool.required_secrets.clone(),
-            required_adc: tool.required_adc.clone(),
+            (
+                None,
+                None,
+                "local".to_string(),
+                manuals,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
         };
-        runtime_manifest.validate_for_name(&tool.name)?;
-        let encoded = serde_json::to_vec_pretty(&runtime_manifest)?;
-        ensure!(
-            encoded.len() <= max_source_file_bytes,
-            "generated command manifest exceeds file size limit"
-        );
-        content_files.insert(tool.manifest_path.clone(), (encoded, false));
-        generated_files.insert(tool.manifest_path.clone());
-    }
-
-    // 3. Services facet (`protocol = "ap"` -> `/mnt/<id>`, `protocol = "mcp"` -> `/mnt/mcp/<id>`)
-    let launcher_by_id: BTreeMap<&str, &[u8]> = generated_launchers
-        .iter()
-        .map(|item| (item.service_id.as_str(), item.bytes.as_slice()))
-        .collect();
-    for service in &mut services {
-        match service.protocol {
-            ServiceProtocol::Ap => {
-                let entrypoint_src = service
-                    .entrypoint
-                    .as_deref()
-                    .and_then(|ep| ep.strip_prefix("source/"))
-                    .context("internal error: invalid ap service entrypoint prefix")?
-                    .to_string();
-                let bytes = snapshot
-                    .entries
-                    .iter()
-                    .find(|entry| entry.path == entrypoint_src)
-                    .map(|entry| entry.bytes.clone())
-                    .with_context(|| {
-                        format!("missing snapshot fileserver binary `{entrypoint_src}`")
-                    })?;
-                let bin_rel = format!("fileservers/{}/bin", service.id);
-                content_files.insert(bin_rel.clone(), (bytes, true));
-                generated_files.insert(bin_rel.clone());
-                service.entrypoint = Some(bin_rel.clone());
-                if let ServiceTransportSpec::Stdio { command, .. } = &mut service.transport {
-                    *command = bin_rel;
-                }
-                let fs_export = service
-                    .as_fileserver_export()
-                    .context("internal error: ap service conversion failed")?;
-                let encoded = serde_json::to_vec_pretty(&fs_export)?;
-                ensure!(
-                    encoded.len() <= max_source_file_bytes,
-                    "generated fileserver descriptor exceeds file size limit"
-                );
-                content_files.insert(service.descriptor_path.clone(), (encoded, false));
-                generated_files.insert(service.descriptor_path.clone());
-            }
-            ServiceProtocol::Mcp => {
-                if let ServiceTransportSpec::Stdio { command, .. } = &mut service.transport {
-                    let bytes = if let Some(generated) = launcher_by_id.get(service.id.as_str()) {
-                        generated.to_vec()
-                    } else {
-                        let source_rel = command
-                            .strip_prefix("source/")
-                            .context("internal error: invalid stdio MCP command prefix")?;
-                        snapshot
-                            .entries
-                            .iter()
-                            .find(|entry| entry.path == source_rel)
-                            .map(|entry| entry.bytes.clone())
-                            .with_context(|| {
-                                format!("missing snapshot MCP binary `{source_rel}`")
-                            })?
-                    };
-                    let bin_rel = format!("mcp/{}/bin", service.id);
-                    content_files.insert(bin_rel.clone(), (bytes, true));
-                    generated_files.insert(bin_rel.clone());
-                    *command = bin_rel.clone();
-                    service.entrypoint = Some(bin_rel);
-                }
-                let mcp_export = service
-                    .as_mcp_export()
-                    .context("internal error: mcp service conversion failed")?;
-                let encoded = serde_json::to_vec_pretty(&mcp_export)?;
-                ensure!(
-                    encoded.len() <= max_source_file_bytes,
-                    "generated MCP server descriptor exceeds file size limit"
-                );
-                content_files.insert(service.descriptor_path.clone(), (encoded, false));
-                generated_files.insert(service.descriptor_path.clone());
-            }
-        }
-    }
-
-    // 4. LLM Drivers facet (`/mnt/llm/drivers/...`)
-    for driver in &llm_drivers {
-        let encoded = serde_json::to_vec_pretty(driver)?;
-        ensure!(
-            encoded.len() <= max_source_file_bytes,
-            "generated llm_driver adapter descriptor exceeds file size limit"
-        );
-        content_files.insert(driver.descriptor_path.clone(), (encoded, false));
-        generated_files.insert(driver.descriptor_path.clone());
-    }
 
     // 5. `/man` text hygiene (Trojan Source Unicode bidi override & control-char defense)
+    // Runs unconditionally for BOTH manifest-backed and bare manifestless packages.
+    if let Some(desc) = description.as_deref() {
+        validate_manual_text_hygiene("alan-package.toml:description", desc)?;
+    }
     for manual in &manuals {
+        if let Some(synopsis) = manual.synopsis.as_deref() {
+            validate_manual_text_hygiene(&format!("{}/synopsis", manual.root), synopsis)?;
+        }
         let prefix = format!("{}/", manual.root.trim_matches('/'));
         for (rel_path, (bytes, _)) in content_files.iter() {
             if rel_path.starts_with(&prefix)
@@ -243,6 +259,15 @@ pub(super) fn build_content_exports(
             {
                 validate_manual_text_hygiene(rel_path, text)?;
             }
+        }
+    }
+    for (rel_path, (bytes, _)) in content_files.iter() {
+        if (rel_path.starts_with("playbooks/")
+            || rel_path.starts_with("references/")
+            || rel_path.starts_with("templates/"))
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            validate_manual_text_hygiene(rel_path, text)?;
         }
     }
 

@@ -524,6 +524,35 @@ pub async fn run_with_service(service: &Arc<PackageService>, args: QArgs) -> Res
     if result.exit_code != 0 {
         bail!("{}", text.trim_end());
     }
+    if let Some(ref package_id) = synced_package_id
+        && text.starts_with("upgrade held")
+    {
+        let status = service.package_status_doc(package_id)?;
+        if status.upgrade_held
+            && let Some(staged_id) = status.pending_upgrade_id.as_deref()
+        {
+            let shell = Shell::new(InProcessTransport::new(service.file_server()));
+            if let Ok(bytes) = shell
+                .cat(&format!("/installed/{package_id}/pending_upgrade.json"))
+                .await
+                && let Ok(review) =
+                    serde_json::from_slice::<alan_service_manager::StagedPackageReview>(&bytes)
+            {
+                if sync_json {
+                    return Ok(format!(
+                        "{}\n",
+                        crate::cli::encode_cli_json(&serde_json::json!({
+                            "action": "upgrade_held",
+                            "locked": false,
+                            "staged_id": staged_id,
+                            "staged_review": review,
+                        }))?
+                    ));
+                }
+                return Ok(render_staged_review(&review, true));
+            }
+        }
+    }
     if sync_json {
         let payload = if let Some(package_id) = synced_package_id {
             let record = service.resolve(&package_id)?;

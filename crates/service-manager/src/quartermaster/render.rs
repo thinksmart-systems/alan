@@ -14,6 +14,15 @@ pub(super) fn render_mutation(result: PackageCommandResult) -> Result<Vec<u8>, Q
             result.action, result.message
         )));
     }
+    if result.action == "upgrade_held"
+        && let Some(review) = result.staged_review.as_ref()
+    {
+        return Ok(format!(
+            "{} (package={} staged_id={}; run `alan q approve {}` or `alan q reject {}`)\n",
+            result.message, review.package_id, review.staged_id, review.staged_id, review.staged_id
+        )
+        .into_bytes());
+    }
     let package = result.package;
     let detail = package
         .as_ref()

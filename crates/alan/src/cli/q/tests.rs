@@ -868,3 +868,122 @@ async fn cli_q_install_mcp_json_allow_network_opt_in_requires_separate_enable_gr
     .to_string();
     assert!(err.contains("mcp.json"), "{err}");
 }
+
+#[tokio::test]
+async fn cli_q_sync_local_holds_capability_expansion_in_text_and_json_modes() {
+    let service = PackageService::ephemeral().unwrap();
+    let pkg_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(pkg_dir.path().join("bin")).unwrap();
+    std::fs::write(
+        pkg_dir.path().join("alan-package.toml"),
+        r#"
+schema_version = 2
+description = "Offline command pack"
+
+[[commands]]
+name = "sync_probe"
+description = "Offline probe"
+entrypoint = "bin/probe.sh"
+parameters = { type = "object" }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pkg_dir.path().join("bin/probe.sh"),
+        "#!/bin/sh\necho '{\"ok\":true}'\n",
+    )
+    .unwrap();
+
+    install_q(&service, Some("sync-hold-pack"), false, pkg_dir.path())
+        .await
+        .unwrap();
+    enable_q(&service, "sync-hold-pack", None, false)
+        .await
+        .unwrap();
+    let rev_before = service.resolve("sync-hold-pack").unwrap().revision;
+
+    // Expand manifest with a second command + outbound network domain.
+    std::fs::write(
+        pkg_dir.path().join("alan-package.toml"),
+        r#"
+schema_version = 2
+description = "Expanded command pack"
+
+[[commands]]
+name = "sync_probe"
+description = "Offline probe"
+entrypoint = "bin/probe.sh"
+parameters = { type = "object" }
+
+[[commands]]
+name = "sync_net"
+description = "Network probe"
+entrypoint = "bin/probe.sh"
+allow_network = true
+network_domains = ["api.example.com"]
+parameters = { type = "object" }
+"#,
+    )
+    .unwrap();
+
+    let text_out = run_q(
+        &service,
+        QAction::Sync {
+            name: Some("sync-hold-pack".to_string()),
+            locked: false,
+            lock_file: None,
+            json: false,
+            path: Some(pkg_dir.path().to_path_buf()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(text_out.contains("UPGRADE HELD"), "{text_out}");
+    assert!(text_out.contains("alan q approve"), "{text_out}");
+    assert_eq!(
+        service.resolve("sync-hold-pack").unwrap().revision,
+        rev_before
+    );
+
+    let json_out = run_q(
+        &service,
+        QAction::Sync {
+            name: Some("sync-hold-pack".to_string()),
+            locked: false,
+            lock_file: None,
+            json: true,
+            path: Some(pkg_dir.path().to_path_buf()),
+        },
+    )
+    .await
+    .unwrap();
+    let parsed: Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(parsed["action"], "upgrade_held");
+    assert_eq!(parsed["locked"], false);
+    assert_eq!(parsed["staged_review"]["package_id"], "sync-hold-pack");
+    let staged_id = parsed["staged_id"].as_str().unwrap().to_string();
+    assert!(staged_id.starts_with("stg-"), "{staged_id}");
+
+    run_q(
+        &service,
+        QAction::Approve {
+            staged_id,
+            expected_tree_sha256: None,
+            json: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_ne!(
+        service.resolve("sync-hold-pack").unwrap().revision,
+        rev_before
+    );
+    assert_eq!(
+        service
+            .root_binding("sync-hold-pack")
+            .unwrap()
+            .unwrap()
+            .mode,
+        RootBindingMode::Active
+    );
+}

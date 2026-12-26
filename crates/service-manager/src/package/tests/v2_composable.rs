@@ -557,3 +557,334 @@ fn edge_importers_normalize_bare_skill_commands_and_mcp_json_with_unpinned_runne
             .has_risk(PackageRiskFlag::UnpinnedRunner)
     );
 }
+
+#[tokio::test]
+async fn direct_sync_holds_expanding_replacement_for_bound_packages_and_commits_after_approval() {
+    let service = PackageService::ephemeral().unwrap();
+
+    let v1_manual_only = PackageSnapshot {
+        source_name: "sync-pkg".to_string(),
+        entries: vec![
+            PackageSnapshotEntry {
+                path: "alan-package.toml".to_string(),
+                bytes: br#"schema_version = 2
+version = "1.0.0"
+
+[manuals]
+paths = ["skills/alpha"]
+"#
+                .to_vec(),
+                executable: false,
+            },
+            PackageSnapshotEntry {
+                path: "skills/alpha/SKILL.md".to_string(),
+                bytes: b"---\nname: alpha\ndescription: Alpha manual v1.\n---\n\nBody v1.\n"
+                    .to_vec(),
+                executable: false,
+            },
+        ],
+    };
+    let v2_same_caps = PackageSnapshot {
+        source_name: "sync-pkg".to_string(),
+        entries: vec![
+            v1_manual_only.entries[0].clone(),
+            PackageSnapshotEntry {
+                path: "skills/alpha/SKILL.md".to_string(),
+                bytes: b"---\nname: alpha\ndescription: Alpha manual v2.\n---\n\nBody v2.\n"
+                    .to_vec(),
+                executable: false,
+            },
+        ],
+    };
+    let v3_expanding = PackageSnapshot {
+        source_name: "sync-pkg".to_string(),
+        entries: vec![
+            PackageSnapshotEntry {
+                path: "alan-package.toml".to_string(),
+                bytes: br#"schema_version = 2
+version = "2.0.0"
+
+[manuals]
+paths = ["skills/alpha"]
+
+[[commands]]
+name = "sync_cmd"
+entrypoint = "bin/sync-cmd"
+description = "Newly added command."
+capability = "read"
+"#
+                .to_vec(),
+                executable: false,
+            },
+            PackageSnapshotEntry {
+                path: "skills/alpha/SKILL.md".to_string(),
+                bytes: b"---\nname: alpha\ndescription: Alpha manual v3.\n---\n\nBody v3.\n"
+                    .to_vec(),
+                executable: false,
+            },
+            PackageSnapshotEntry {
+                path: "bin/sync-cmd".to_string(),
+                bytes: b"#!/bin/sh\nprintf '{\"ok\":true}\\n'\n".to_vec(),
+                executable: true,
+            },
+        ],
+    };
+
+    // 1. Install `sync-pkg` (Catalog) + `unbound-pkg` (Catalog).
+    let init = service
+        .execute(PackageCommand::Sync {
+            request_id: "sync-init".to_string(),
+            packages: vec![
+                PackageSyncEntry {
+                    package_id: "sync-pkg".to_string(),
+                    snapshot: v1_manual_only.clone(),
+                },
+                PackageSyncEntry {
+                    package_id: "unbound-pkg".to_string(),
+                    snapshot: v1_manual_only,
+                },
+            ],
+            prune: false,
+        })
+        .unwrap();
+    assert!(init.success, "{}", init.message);
+    let rev_v1 = service.resolve("sync-pkg").unwrap().revision;
+
+    // 2. Bind `sync-pkg` to `Manuals`; keep `unbound-pkg` in `Catalog`.
+    service
+        .bind_for_root("sync-pkg", RootBindingMode::Manuals, None)
+        .unwrap();
+
+    // Non-expanding sync on bound package commits immediately.
+    let same = service
+        .execute(PackageCommand::Sync {
+            request_id: "sync-v2".to_string(),
+            packages: vec![PackageSyncEntry {
+                package_id: "sync-pkg".to_string(),
+                snapshot: v2_same_caps,
+            }],
+            prune: false,
+        })
+        .unwrap();
+    assert!(same.success, "{}", same.message);
+    assert_eq!(same.action, "sync");
+    assert!(same.staged_reviews.is_empty());
+    let rev_v2 = service.resolve("sync-pkg").unwrap().revision;
+    assert_ne!(rev_v2, rev_v1);
+
+    // Expanding sync on unbound (`Catalog`) package commits immediately.
+    let unbound_sync = service
+        .execute(PackageCommand::Sync {
+            request_id: "sync-unbound-expand".to_string(),
+            packages: vec![PackageSyncEntry {
+                package_id: "unbound-pkg".to_string(),
+                snapshot: v3_expanding.clone(),
+            }],
+            prune: false,
+        })
+        .unwrap();
+    assert!(unbound_sync.success, "{}", unbound_sync.message);
+    assert_eq!(unbound_sync.action, "sync");
+    assert_eq!(
+        service
+            .resolve("unbound-pkg")
+            .unwrap()
+            .facets
+            .commands
+            .len(),
+        1
+    );
+
+    // 3. Expanding direct `PackageCommand::Sync` on bound package MUST hold for review
+    //    (and with `prune: true`, MUST NOT prune the held package!).
+    let held = service
+        .execute(PackageCommand::Sync {
+            request_id: "sync-v3-hold".to_string(),
+            packages: vec![PackageSyncEntry {
+                package_id: "sync-pkg".to_string(),
+                snapshot: v3_expanding.clone(),
+            }],
+            prune: true,
+        })
+        .unwrap();
+    assert!(held.success, "{}", held.message);
+    assert_eq!(held.staged_reviews.len(), 1);
+    assert!(
+        service.resolve("unbound-pkg").is_err(),
+        "unbound-pkg pruned"
+    );
+    assert_eq!(
+        service.resolve("sync-pkg").unwrap().revision,
+        rev_v2,
+        "held package must neither be replaced nor pruned"
+    );
+
+    // 4. Direct CLI `/bin/q sync --name sync-pkg /mnt/import/source` path ALSO holds and reports `staged_id`.
+    let temp = tempfile::tempdir().unwrap();
+    for entry in &v3_expanding.entries {
+        let dest = temp.path().join(&entry.path);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, &entry.bytes).unwrap();
+    }
+    let q_out = crate::run_q_command_with_package_service(
+        &service,
+        Some(temp.path()),
+        &[
+            "sync".to_string(),
+            "--name".to_string(),
+            "sync-pkg".to_string(),
+            crate::CLI_IMPORT_MOUNT_PATH.to_string(),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(q_out.exit_code, 0);
+    let stdout = String::from_utf8_lossy(&q_out.output);
+    assert!(stdout.contains("upgrade held"), "stdout: {stdout}");
+    assert!(stdout.contains("staged_id=stg-"), "stdout: {stdout}");
+    assert!(stdout.contains("alan q approve stg-"), "stdout: {stdout}");
+
+    // Old revision remains installed and pending upgrade carries diff + manual diff.
+    assert_eq!(service.resolve("sync-pkg").unwrap().revision, rev_v2);
+    let pending = service
+        .pending_upgrade_for("sync-pkg")
+        .expect("pending upgrade review recorded");
+    assert!(pending.capability_diff.as_ref().unwrap().expands_authority);
+    assert!(!pending.manual_diffs.is_empty());
+
+    // 5. Explicit approval commits v3 with the new command cleanly.
+    let approved = service
+        .execute(PackageCommand::ApproveStaged {
+            request_id: "sync-v3-approve".to_string(),
+            staged_id: pending.staged_id,
+            expected_tree_sha256: Some(pending.tree_sha256),
+        })
+        .unwrap();
+    assert!(approved.success, "{}", approved.message);
+    let final_rec = service.resolve("sync-pkg").unwrap();
+    assert_ne!(final_rec.revision, rev_v2);
+    assert_eq!(final_rec.facets.commands.len(), 1);
+    assert!(service.pending_upgrade_for("sync-pkg").is_none());
+}
+
+#[test]
+fn manifestless_bare_skill_and_command_md_enforce_text_hygiene() {
+    let service = PackageService::ephemeral().unwrap();
+
+    // 1. Bare root SKILL.md with Trojan Source bidi override (RLO) is rejected.
+    let bad_root = PackageSnapshot {
+        source_name: "bare-rlo".to_string(),
+        entries: vec![PackageSnapshotEntry {
+            path: "SKILL.md".to_string(),
+            bytes: "---\nname: bare-rlo\ndescription: Clean desc.\n---\n\nHidden \u{202E}bidi.\n"
+                .as_bytes()
+                .to_vec(),
+            executable: false,
+        }],
+    };
+    let r1 = service
+        .execute(PackageCommand::Install {
+            request_id: "bare-hygiene-1".to_string(),
+            package_id: "bare-rlo".to_string(),
+            snapshot: bad_root.clone(),
+        })
+        .unwrap();
+    assert!(!r1.success, "bare root SKILL.md bidi must fail");
+    assert!(r1.message.contains("text hygiene"), "{}", r1.message);
+    assert!(
+        super::materializer::materialize_in_memory(&bad_root)
+            .unwrap_err()
+            .to_string()
+            .contains("text hygiene")
+    );
+
+    // 2. Bare nested `skills/*/SKILL.md` with bidi isolate (LRI) is rejected.
+    let bad_nested = PackageSnapshot {
+        source_name: "bare-nested".to_string(),
+        entries: vec![PackageSnapshotEntry {
+            path: "skills/helper/SKILL.md".to_string(),
+            bytes: "---\nname: helper\ndescription: Helper.\n---\n\nHidden \u{2066}isolate.\n"
+                .as_bytes()
+                .to_vec(),
+            executable: false,
+        }],
+    };
+    let r2 = service
+        .execute(PackageCommand::Install {
+            request_id: "bare-hygiene-2".to_string(),
+            package_id: "bare-nested".to_string(),
+            snapshot: bad_nested,
+        })
+        .unwrap();
+    assert!(!r2.success, "bare skills/*/SKILL.md bidi must fail");
+    assert!(r2.message.contains("text hygiene"), "{}", r2.message);
+
+    // 3. Bare `commands/*.md` with ESC control char and Unicode Tag char is rejected.
+    for (idx, payload) in [
+        ("# Deploy\n\nEscape \x1b[31mred\n", "esc"),
+        ("# Deploy\n\nHidden \u{E0001}tag\n", "tag"),
+    ] {
+        let bad_cmd = PackageSnapshot {
+            source_name: format!("bare-cmd-{payload}"),
+            entries: vec![PackageSnapshotEntry {
+                path: "commands/deploy.md".to_string(),
+                bytes: idx.as_bytes().to_vec(),
+                executable: false,
+            }],
+        };
+        let res = service
+            .execute(PackageCommand::Install {
+                request_id: format!("bare-cmd-{payload}"),
+                package_id: format!("bare-cmd-{payload}"),
+                snapshot: bad_cmd,
+            })
+            .unwrap();
+        assert!(!res.success, "bare commands/*.md ({payload}) must fail");
+        assert!(res.message.contains("text hygiene"), "{}", res.message);
+    }
+
+    // 4. Bare package with poisoned shared playbook asset is also rejected.
+    let bad_playbook = PackageSnapshot {
+        source_name: "bare-playbook".to_string(),
+        entries: vec![
+            PackageSnapshotEntry {
+                path: "skills/guide/SKILL.md".to_string(),
+                bytes: b"---\nname: guide\ndescription: Clean.\n---\n\nSee playbooks/steps.md.\n"
+                    .to_vec(),
+                executable: false,
+            },
+            PackageSnapshotEntry {
+                path: "playbooks/steps.md".to_string(),
+                bytes: "Step 1 \u{200F}hidden.\n".as_bytes().to_vec(),
+                executable: false,
+            },
+        ],
+    };
+    let r4 = service
+        .execute(PackageCommand::Install {
+            request_id: "bare-hygiene-4".to_string(),
+            package_id: "bare-playbook".to_string(),
+            snapshot: bad_playbook,
+        })
+        .unwrap();
+    assert!(!r4.success, "bare playbook bidi must fail");
+    assert!(r4.message.contains("text hygiene"), "{}", r4.message);
+
+    // 5. Clean bare root `SKILL.md` and bare `commands/deploy.md` install cleanly.
+    let clean_bare = PackageSnapshot {
+        source_name: "bare-clean".to_string(),
+        entries: vec![PackageSnapshotEntry {
+            path: "commands/deploy.md".to_string(),
+            bytes: b"# Deploy\n\nRun clean verification steps.\n".to_vec(),
+            executable: false,
+        }],
+    };
+    let ok = service
+        .execute(PackageCommand::Install {
+            request_id: "bare-clean-ok".to_string(),
+            package_id: "bare-clean".to_string(),
+            snapshot: clean_bare,
+        })
+        .unwrap();
+    assert!(ok.success, "{}", ok.message);
+}
