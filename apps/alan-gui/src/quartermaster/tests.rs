@@ -904,3 +904,79 @@ fn quartermaster_and_memory_mutations_stay_bound_to_displayed_host_and_fail_clos
         );
     });
 }
+
+#[test]
+fn agent_staged_review_resolves_pending_yield_while_operator_staged_uses_direct_ctl() {
+    use super::phase2_types::QuartermasterPhase2Op;
+    use super::types::QuartermasterOp;
+    use crate::model::PendingRequest;
+    use crate::worker::Intent;
+
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        crate::desktop::install(store);
+        (view(), store)
+    });
+
+    harness.with_agent(move |_| {
+        let mut rx = store.record_intents();
+        let mut host =
+            crate::agent_bridge::tests::mock_live_instance("boot-agent", "/agent/1", "/agent/1");
+        let yield_opts = r#"{"checkpoint_type":"package_stage_confirmation","capability":"package_stage","options":["approve","reject"],"default_option":"reject","details":{"capability":"package_stage","staged_id":"stg-agent-yield","package_id":"linear","tap":"alan-official","version":"1.1.0","tree_sha256":"sha-expected-1"}}"#;
+        host.snap.requests.push(PendingRequest::from_files(
+            "req-stage-99",
+            "confirmation",
+            "Stage linear",
+            yield_opts,
+        ));
+        store.instances.set(vec![host]);
+        store.select_instance("boot-agent");
+        store.open_quartermaster();
+        while rx.try_recv().is_ok() {}
+
+        // 1. Agent-staged review with matching pending Yield: Approve answers Yield (`Intent::Respond`)
+        //    and MUST NOT double-send direct `ApproveStaged`.
+        store.approve_quartermaster_staged("stg-agent-yield".into(), Some("sha-expected-1".into()));
+        let first = rx.try_recv().expect("approve yield intent");
+        assert!(matches!(
+            &first,
+            Intent::Respond { key, request_id, bytes, .. }
+                if key == "boot-agent"
+                    && request_id == "req-stage-99"
+                    && String::from_utf8_lossy(bytes).contains("approve")
+        ));
+        assert!(rx.try_recv().is_err(), "must not double-send ApproveStaged");
+
+        // Reject on matching pending Yield also answers Yield (`reject`).
+        store.reject_quartermaster_staged("stg-agent-yield".into());
+        let rej = rx.try_recv().expect("reject yield intent");
+        assert!(matches!(
+            &rej,
+            Intent::Respond { key, request_id, bytes, .. }
+                if key == "boot-agent"
+                    && request_id == "req-stage-99"
+                    && String::from_utf8_lossy(bytes).contains("reject")
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // Digest mismatch on Agent-staged review fails closed with zero intents.
+        store.approve_quartermaster_staged("stg-agent-yield".into(), Some("sha-tampered".into()));
+        assert!(rx.try_recv().is_err());
+
+        // 2. Operator-staged review (no matching pending Agent Yield) uses direct `ApproveStaged`/`RejectStaged`.
+        store.approve_quartermaster_staged("stg-operator-1".into(), Some("sha-op-1".into()));
+        assert!(matches!(
+            rx.try_recv().expect("operator approve"),
+            Intent::Quartermaster(qm)
+                if qm.key == "boot-agent"
+                    && matches!(qm.op, QuartermasterOp::Phase2(QuartermasterPhase2Op::ApproveStaged { .. }))
+        ));
+        store.reject_quartermaster_staged("stg-operator-1".into());
+        assert!(matches!(
+            rx.try_recv().expect("operator reject"),
+            Intent::Quartermaster(qm)
+                if qm.key == "boot-agent"
+                    && matches!(qm.op, QuartermasterOp::Phase2(QuartermasterPhase2Op::RejectStaged { .. }))
+        ));
+    });
+}

@@ -164,11 +164,21 @@ fn is_virtual_memfs_dir(name: &str) -> bool {
     matches!(name, "recall" | "search" | ".history")
 }
 
-/// Walk memory files over `aP`, grouping domain subdirectories when present.
+/// Walk memory files over `aP`, grouping domain subdirectories when present and assigning
+/// `mount_domain` (e.g. `project:<key>` or `"default"`) to single-domain flat mounts (`/memory`).
 pub async fn list_memory_entries(
     shell: &Shell,
     root: &str,
+    mount_domain: &str,
 ) -> Result<(Vec<String>, Vec<MemoryEntry>)> {
+    let flat_domain = {
+        let trimmed = mount_domain.trim();
+        if trimmed.is_empty() || trimmed == "all" {
+            "default"
+        } else {
+            trimmed
+        }
+    };
     let top = shell
         .ls(root)
         .await
@@ -192,13 +202,13 @@ pub async fn list_memory_entries(
                 domains.insert(name.clone());
                 stack.push((name, String::new(), child_ap, 1));
             } else {
-                domains.insert("default".to_string());
-                stack.push(("default".to_string(), name, child_ap, 1));
+                domains.insert(flat_domain.to_string());
+                stack.push((flat_domain.to_string(), name, child_ap, 1));
             }
         } else {
-            domains.insert("default".to_string());
+            domains.insert(flat_domain.to_string());
             entries.push(MemoryEntry {
-                domain: "default".to_string(),
+                domain: flat_domain.to_string(),
                 relative_path: name,
                 ap_path: child_ap,
                 bytes: st.length,
@@ -264,6 +274,7 @@ pub async fn search_memory(
     shell: &Shell,
     root: &str,
     domain: &str,
+    mount_domain: &str,
     query: &str,
     entries: &[MemoryEntry],
 ) -> Vec<MemorySearchHit> {
@@ -302,8 +313,13 @@ pub async fn search_memory(
             continue;
         };
         for hit in raw_hits {
-            let (hit_domain, rel_path, ap_path) =
-                resolve_hit_target(root, forced_domain.as_deref(), &hit.id, entries);
+            let (hit_domain, rel_path, ap_path) = resolve_hit_target(
+                root,
+                forced_domain.as_deref(),
+                mount_domain,
+                &hit.id,
+                entries,
+            );
             if domain != "all" && hit_domain != domain {
                 continue;
             }
@@ -416,7 +432,11 @@ pub async fn handle_intent(
 ) {
     let key = cmd.key;
     match cmd.op {
-        MemoryOp::Refresh { domain, query } => {
+        MemoryOp::Refresh {
+            domain,
+            mount_domain,
+            query,
+        } => {
             let Some(root) = resolve_memory_root(&session.shell).await else {
                 let _ = updates.send(Update::Memory(MemoryUpdate::LoadFailed {
                     key,
@@ -424,10 +444,17 @@ pub async fn handle_intent(
                 }));
                 return;
             };
-            match list_memory_entries(&session.shell, &root).await {
+            match list_memory_entries(&session.shell, &root, &mount_domain).await {
                 Ok((domains, entries)) => {
-                    let hits =
-                        search_memory(&session.shell, &root, &domain, &query, &entries).await;
+                    let hits = search_memory(
+                        &session.shell,
+                        &root,
+                        &domain,
+                        &mount_domain,
+                        &query,
+                        &entries,
+                    )
+                    .await;
                     let _ = updates.send(Update::Memory(MemoryUpdate::Loaded {
                         key,
                         mount_root: root,
@@ -483,6 +510,7 @@ pub async fn handle_intent(
 fn resolve_hit_target(
     root: &str,
     forced_domain: Option<&str>,
+    mount_domain: &str,
     raw_id: &str,
     entries: &[MemoryEntry],
 ) -> (String, String, String) {
@@ -514,8 +542,16 @@ fn resolve_hit_target(
             join_ap(&join_ap(root, first), rest),
         );
     }
+    let fallback_domain = {
+        let trimmed = mount_domain.trim();
+        if trimmed.is_empty() || trimmed == "all" {
+            "default"
+        } else {
+            trimmed
+        }
+    };
     (
-        "default".to_string(),
+        fallback_domain.to_string(),
         normalized.to_string(),
         join_ap(root, normalized),
     )

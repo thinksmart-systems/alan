@@ -236,7 +236,10 @@ pub fn render(store: Store) -> View {
 fn header(store: Store) -> View {
     let domain_options = move || {
         let project_domain = store
-            .focused_project()
+            .memory
+            .with(|m| m.bound_boot.clone())
+            .and_then(|boot| store.matched_project_for_instance(&boot))
+            .or_else(|| store.focused_project())
             .map(|p| format!("project:{}", p.project_key));
         store
             .memory

@@ -150,6 +150,7 @@ pub struct MemoryIntent {
 pub enum MemoryOp {
     Refresh {
         domain: String,
+        mount_domain: String,
         query: String,
     },
     ReadDocument {

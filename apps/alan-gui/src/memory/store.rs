@@ -36,6 +36,15 @@ impl Store {
         self.dismiss_target(&Target::Memory);
     }
 
+    /// Derives the mounted Memory domain for `boot_key` (`project:<project_key>` when the Host
+    /// is bound to a registered project, matching `crates/os-host/src/boot.rs::bind_product_memory`,
+    /// otherwise `"default"`).
+    pub(crate) fn memory_mount_domain_for_boot(&self, boot_key: &str) -> String {
+        self.matched_project_for_instance(boot_key)
+            .map(|p| format!("project:{}", p.project_key))
+            .unwrap_or_else(|| "default".to_string())
+    }
+
     /// Resolves the live Host boot key displayed by the `Memory` tile (never silently retargeting
     /// reads from a displayed list to a different focused Host).
     pub(crate) fn memory_bound_boot_key(&self) -> Option<String> {
@@ -84,6 +93,7 @@ impl Store {
         let (domain, query) = self
             .memory
             .with_untracked(|m| (m.domain.clone(), m.query.clone()));
+        let mount_domain = self.memory_mount_domain_for_boot(&key);
         self.memory.update(|m| {
             let switched = m.bound_boot.as_deref() != Some(key.as_str());
             m.bound_boot = Some(key.clone());
@@ -98,7 +108,11 @@ impl Store {
         });
         self.send(Intent::Memory(MemoryIntent {
             key,
-            op: MemoryOp::Refresh { domain, query },
+            op: MemoryOp::Refresh {
+                domain,
+                mount_domain,
+                query,
+            },
         }));
     }
 

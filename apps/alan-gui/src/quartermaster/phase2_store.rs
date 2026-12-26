@@ -196,55 +196,187 @@ impl Store {
         );
     }
 
+    /// Finds a pending Agent `package_stage_confirmation` Yield on `boot_key` matching `staged_id`.
+    pub(crate) fn pending_quartermaster_attention(
+        &self,
+        boot_key: &str,
+        staged_id: &str,
+    ) -> Option<crate::state::Attention> {
+        nsh_core::prelude::untracked(|| self.attention())
+            .into_iter()
+            .find(|a| {
+                a.key == boot_key
+                    && a.request
+                        .quartermaster
+                        .as_ref()
+                        .is_some_and(|m| m.staged_id == staged_id)
+            })
+    }
+
+    /// If `staged_id` corresponds to an active Agent `package_stage_confirmation` Yield on
+    /// `bound_boot`, resolve it by answering that Yield (resuming the paused Agent so
+    /// `resolve_package_stage_confirmation` commits/rejects atomically without a duplicate `ctl` write).
+    /// Returns `true` when handled (including fail-closed digest mismatch), `false` when no
+    /// pending Agent confirmation matches (allowing direct operator `ctl` execution).
+    fn try_resolve_agent_staged_confirmation(
+        &self,
+        boot_key: &str,
+        staged_id: &str,
+        approve: bool,
+        expected_tree_sha256: Option<&str>,
+    ) -> bool {
+        let Some(attention) = self.pending_quartermaster_attention(boot_key, staged_id) else {
+            return false;
+        };
+        if approve
+            && let Some(expected) = expected_tree_sha256.filter(|s| !s.is_empty())
+            && let Some(yield_sha) = attention
+                .request
+                .quartermaster
+                .as_ref()
+                .and_then(|m| m.tree_sha256.as_deref())
+                .filter(|s| !s.is_empty())
+            && expected != yield_sha
+        {
+            self.toast.set(Some((
+                "Staged digest mismatch with Agent confirmation — refresh Quartermaster before approving.".into(),
+                false,
+            )));
+            return true;
+        }
+        let choice = if approve {
+            attention
+                .request
+                .choices()
+                .into_iter()
+                .find(|c| !crate::model::is_reject(c))
+                .unwrap_or_else(|| "approve".to_string())
+        } else {
+            attention
+                .request
+                .choices()
+                .into_iter()
+                .find(|c| crate::model::is_reject(c))
+                .unwrap_or_else(|| "reject".to_string())
+        };
+        if self.respond(&attention, &choice) {
+            let msg = if approve {
+                format!("Approved Agent-staged `{staged_id}` — resuming Agent")
+            } else {
+                format!("Rejected Agent-staged `{staged_id}` — notifying Agent")
+            };
+            self.toast.set(Some((msg, true)));
+            true
+        } else {
+            false
+        }
+    }
+
     /// Approve and commit a staged remote package review (pinned to `expected_tree_sha256`).
+    /// Answers the originating Agent's pending Yield confirmation when present; otherwise commits
+    /// directly via `/mnt/package/ctl` for operator-staged packages.
     pub fn approve_quartermaster_staged(
         &self,
         staged_id: String,
         expected_tree_sha256: Option<String>,
     ) {
-        self.send_quartermaster_phase2(
-            QuartermasterPhase2Op::ApproveStaged {
+        let Some(key) = self.require_quartermaster_bound_boot(
+            "Connect to an Alan Host before approving staged packages.",
+        ) else {
+            return;
+        };
+        if self.try_resolve_agent_staged_confirmation(
+            &key,
+            &staged_id,
+            true,
+            expected_tree_sha256.as_deref(),
+        ) {
+            return;
+        }
+        self.quartermaster.update(|qm| qm.mutating = true);
+        self.send(Intent::Quartermaster(QuartermasterIntent {
+            key,
+            op: QuartermasterOp::Phase2(QuartermasterPhase2Op::ApproveStaged {
                 staged_id,
                 expected_tree_sha256,
-            },
-            "Connect to an Alan Host before approving staged packages.",
-        );
+            }),
+        }));
     }
 
     /// Reject and discard a staged remote package review.
+    /// Answers the originating Agent's pending Yield confirmation when present; otherwise rejects
+    /// directly via `/mnt/package/ctl` for operator-staged packages.
     pub fn reject_quartermaster_staged(&self, staged_id: String) {
-        self.send_quartermaster_phase2(
-            QuartermasterPhase2Op::RejectStaged { staged_id },
+        let Some(key) = self.require_quartermaster_bound_boot(
             "Connect to an Alan Host before rejecting staged packages.",
-        );
+        ) else {
+            return;
+        };
+        if self.try_resolve_agent_staged_confirmation(&key, &staged_id, false, None) {
+            return;
+        }
+        self.quartermaster.update(|qm| qm.mutating = true);
+        self.send(Intent::Quartermaster(QuartermasterIntent {
+            key,
+            op: QuartermasterOp::Phase2(QuartermasterPhase2Op::RejectStaged { staged_id }),
+        }));
     }
 
-    /// Approve a held capability-expanding upgrade via `/mnt/package/installed/<pkg>/ctl`.
+    /// Approve a held capability-expanding upgrade via pending Agent Yield (when Agent-staged)
+    /// or directly via `/mnt/package/installed/<pkg>/ctl`.
     pub fn approve_quartermaster_upgrade(
         &self,
         package_id: String,
         staged_id: Option<String>,
         expected_tree_sha256: Option<String>,
     ) {
-        self.send_quartermaster_phase2(
-            QuartermasterPhase2Op::ApproveUpgrade {
+        let Some(key) = self.require_quartermaster_bound_boot(
+            "Connect to an Alan Host before approving package upgrades.",
+        ) else {
+            return;
+        };
+        if let Some(sid) = staged_id.as_deref()
+            && self.try_resolve_agent_staged_confirmation(
+                &key,
+                sid,
+                true,
+                expected_tree_sha256.as_deref(),
+            )
+        {
+            return;
+        }
+        self.quartermaster.update(|qm| qm.mutating = true);
+        self.send(Intent::Quartermaster(QuartermasterIntent {
+            key,
+            op: QuartermasterOp::Phase2(QuartermasterPhase2Op::ApproveUpgrade {
                 package_id,
                 staged_id,
                 expected_tree_sha256,
-            },
-            "Connect to an Alan Host before approving package upgrades.",
-        );
+            }),
+        }));
     }
 
-    /// Reject a held capability-expanding upgrade via `/mnt/package/installed/<pkg>/ctl`.
+    /// Reject a held capability-expanding upgrade via pending Agent Yield (when Agent-staged)
+    /// or directly via `/mnt/package/installed/<pkg>/ctl`.
     pub fn reject_quartermaster_upgrade(&self, package_id: String, staged_id: Option<String>) {
-        self.send_quartermaster_phase2(
-            QuartermasterPhase2Op::RejectUpgrade {
+        let Some(key) = self.require_quartermaster_bound_boot(
+            "Connect to an Alan Host before rejecting package upgrades.",
+        ) else {
+            return;
+        };
+        if let Some(sid) = staged_id.as_deref()
+            && self.try_resolve_agent_staged_confirmation(&key, sid, false, None)
+        {
+            return;
+        }
+        self.quartermaster.update(|qm| qm.mutating = true);
+        self.send(Intent::Quartermaster(QuartermasterIntent {
+            key,
+            op: QuartermasterOp::Phase2(QuartermasterPhase2Op::RejectUpgrade {
                 package_id,
                 staged_id,
-            },
-            "Connect to an Alan Host before rejecting package upgrades.",
-        );
+            }),
+        }));
     }
 
     /// Verify all installed packages against `/mnt/package/lock` (`q.lock`) digests.

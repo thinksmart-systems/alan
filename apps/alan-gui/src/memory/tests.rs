@@ -104,21 +104,22 @@ async fn pure_ap_memory_lists_domains_reads_documents_and_queries_recall() {
     let root = resolve_memory_root(&shell).await.expect("resolve /mnt/mem");
     assert_eq!(root, "/mnt/mem");
 
-    let (domains, entries) = list_memory_entries(&shell, &root)
+    let (domains, entries) = list_memory_entries(&shell, &root, "default")
         .await
         .expect("list /mnt/mem entries");
     assert_eq!(domains, vec!["continuity", "default", "personal"]);
     assert_eq!(entries.len(), 4);
 
     // Endpoint-backed `/mnt/mem/recall/<query>` CJK search.
-    let recall_hits = search_memory(&shell, &root, "all", "架构设计", &entries).await;
+    let recall_hits = search_memory(&shell, &root, "all", "default", "架构设计", &entries).await;
     assert_eq!(recall_hits.len(), 1);
     assert_eq!(recall_hits[0].domain, "personal");
     assert_eq!(recall_hits[0].relative_path, "notes-cjk.md");
     assert!(recall_hits[0].score > 9.0);
 
     // Domain filter excludes hits outside the selected domain.
-    let filtered_hits = search_memory(&shell, &root, "default", "架构设计", &entries).await;
+    let filtered_hits =
+        search_memory(&shell, &root, "default", "default", "架构设计", &entries).await;
     assert!(filtered_hits.is_empty());
 
     // Document read over aP extracts valid `[[slug]]` wiki links.
@@ -135,16 +136,24 @@ async fn pure_ap_memory_lists_domains_reads_documents_and_queries_recall() {
 #[tokio::test]
 async fn bm25_cjk_fallback_ranks_cjk_and_english_queries_without_recall_endpoint() {
     let shell = make_memory_shell(false).await;
-    let (_, entries) = list_memory_entries(&shell, "/mnt/mem")
+    let (_, entries) = list_memory_entries(&shell, "/mnt/mem", "default")
         .await
         .expect("list entries");
 
-    let cjk_hits = search_memory(&shell, "/mnt/mem", "all", "架构设计", &entries).await;
+    let cjk_hits = search_memory(&shell, "/mnt/mem", "all", "default", "架构设计", &entries).await;
     assert_eq!(cjk_hits.len(), 1);
     assert_eq!(cjk_hits[0].domain, "personal");
     assert_eq!(cjk_hits[0].relative_path, "notes-cjk.md");
 
-    let en_hits = search_memory(&shell, "/mnt/mem", "all", "Quartermaster", &entries).await;
+    let en_hits = search_memory(
+        &shell,
+        "/mnt/mem",
+        "all",
+        "default",
+        "Quartermaster",
+        &entries,
+    )
+    .await;
     assert_eq!(en_hits.len(), 1);
     assert_eq!(en_hits[0].domain, "continuity");
     assert_eq!(en_hits[0].relative_path, "session-summary.md");
@@ -263,7 +272,7 @@ async fn production_memory_root_loads_revision_history_and_surfaces_revert() {
     let root = resolve_memory_root(&shell).await.expect("resolve /memory");
     assert_eq!(root, "/memory");
 
-    let (domains, entries) = list_memory_entries(&shell, &root)
+    let (domains, entries) = list_memory_entries(&shell, &root, "default")
         .await
         .expect("list /memory");
     assert_eq!(domains, vec!["default"]);
@@ -303,4 +312,105 @@ async fn production_memory_root_loads_revision_history_and_surfaces_revert() {
         );
     });
     harness.flush_tasks();
+}
+
+#[tokio::test]
+async fn project_scoped_memory_mount_preserves_project_domain_for_filter_and_revert() {
+    // Project-scoped Host mounts `MemoryDomain::project("proj-alpha")` flat at `/memory`.
+    let key_arch = revision_target_key("notes/arch.md");
+    let fs = Arc::new(MemFs::writable());
+    create_tree(
+        &fs,
+        &[
+            (0, 10, "memory", FileKind::Dir),
+            (10, 11, "notes", FileKind::Dir),
+            (11, 12, "arch.md", FileKind::File),
+            (10, 13, ".revisions", FileKind::Dir),
+            (13, 14, &key_arch, FileKind::Dir),
+            (14, 15, "history.json", FileKind::File),
+        ],
+    )
+    .await;
+    let shell = Shell::new(InProcessTransport::new(fs));
+    shell
+        .write("/memory/notes/arch.md", b"# Project Alpha Architecture\n")
+        .await
+        .expect("write arch.md");
+    shell
+        .write(
+            &format!("/memory/.revisions/{key_arch}/history.json"),
+            br#"{"next_seq":2,"entries":[{"revision_id":"rev-0001","bytes":12}]}"#,
+        )
+        .await
+        .expect("write history.json");
+
+    let (domains, entries) = list_memory_entries(&shell, "/memory", "project:proj-alpha")
+        .await
+        .expect("list project memory");
+    assert_eq!(domains, vec!["project:proj-alpha"]);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].domain, "project:proj-alpha");
+    assert_eq!(entries[0].relative_path, "notes/arch.md");
+
+    // Filtering by `project:proj-alpha` keeps the document AND preserves domain for Revert.
+    let hits = search_memory(
+        &shell,
+        "/memory",
+        "project:proj-alpha",
+        "project:proj-alpha",
+        "Architecture",
+        &entries,
+    )
+    .await;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].domain, "project:proj-alpha");
+
+    let doc = read_memory_document(
+        &shell,
+        "/memory",
+        &entries[0].domain,
+        &entries[0].relative_path,
+        Some(&entries[0].ap_path),
+    )
+    .await
+    .expect("read project doc");
+    assert_eq!(doc.domain, "project:proj-alpha");
+    assert_eq!(doc.revisions, 1);
+
+    // Verify Store::memory_mount_domain_for_boot emits `project:<key>` for a project-bound Host.
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        let mut rx = store.record_intents();
+        let proj_dir = std::path::PathBuf::from("/tmp/alan-proj-alpha");
+        store
+            .projects
+            .set(vec![crate::cli_bridge::ProjectRecordDto {
+                project_key: "proj-alpha".into(),
+                canonical_root_path: proj_dir.clone(),
+                grant_ref: Some("g1".into()),
+                counts: Default::default(),
+                active_non_archived: 0,
+                unread_inbox_count: 0,
+                streams: Vec::new(),
+            }]);
+        let mut host =
+            crate::agent_bridge::tests::mock_live_instance("boot-proj", "/agent/1", "/agent/1");
+        host.project_dir = Some(proj_dir);
+        store.instances.set(vec![host]);
+        store.select_instance("boot-proj");
+        assert_eq!(
+            store.memory_mount_domain_for_boot("boot-proj"),
+            "project:proj-alpha"
+        );
+        store.refresh_memory_ap();
+        match rx.try_recv().expect("memory refresh intent") {
+            crate::worker::Intent::Memory(m) => match m.op {
+                super::types::MemoryOp::Refresh { mount_domain, .. } => {
+                    assert_eq!(mount_domain, "project:proj-alpha");
+                }
+                other => panic!("expected Refresh, got {other:?}"),
+            },
+            other => panic!("expected Memory intent, got {other:?}"),
+        }
+    });
 }
