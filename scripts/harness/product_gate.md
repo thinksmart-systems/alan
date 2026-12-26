@@ -8,7 +8,8 @@ under `~/.cache`. The runtime uses temporary homes, synthetic files and local
 HTTP servers. It needs neither an installed Alan nor a paid provider.
 
 The CI workflow runs the same command for changes classified as Rust or GUI,
-including the harness and workflow files. The repository quality check
+including the harness and workflow files. PRs targeting `stack/**` run the
+same checks as PRs targeting the default branch. The repository quality check
 requires a successful result whenever the suite applies. Beta calls the same
 workflow on its own checkout before starting the release build, including
 manual dry runs. No release secrets are passed to the suite.
