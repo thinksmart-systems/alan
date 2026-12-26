@@ -2,7 +2,7 @@
 //! registration credential or granting pairing rights on the registration stream.
 
 use std::io::Read;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::Duration;
 
@@ -79,6 +79,26 @@ fn valid_capability(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+// A systemd LoadCredentialEncrypted mount can report 0440 because its
+// POSIX ACL grants the service user read access. Never extend that exception
+// to an arbitrary file outside this unit's credential directory.
+fn is_service_credential(
+    path: &Path,
+    directory: Option<&Path>,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+) -> bool {
+    let Some(dir) = directory else {
+        return false;
+    };
+    uid == 0
+        && gid == 0
+        && mode == 0o440
+        && dir.parent() == Some(Path::new("/run/credentials"))
+        && path == dir.join("alan-wake-register")
+}
+
 fn read_private_secret(path: &Path) -> Result<String> {
     ensure!(path.is_absolute(), "absolute credential path required");
     let file = std::fs::File::options()
@@ -86,8 +106,18 @@ fn read_private_secret(path: &Path) -> Result<String> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let metadata = file.metadata()?;
+    let mode = metadata.permissions().mode() & 0o777;
+    let directory = std::env::var_os("CREDENTIALS_DIRECTORY");
     ensure!(
-        metadata.is_file() && metadata.permissions().mode() & 0o077 == 0,
+        metadata.is_file()
+            && (mode & 0o077 == 0
+                || is_service_credential(
+                    path,
+                    directory.as_deref().map(Path::new),
+                    metadata.uid(),
+                    metadata.gid(),
+                    mode,
+                )),
         "private credential file required"
     );
     let mut value = String::new();

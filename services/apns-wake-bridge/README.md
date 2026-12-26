@@ -40,7 +40,10 @@ settings exist. Verify delivery separately on an opted-in iPhone.
 The workstation must opt in with `wake_notifications_enabled` in its Host
 Store remote configuration. Supply the same registration credential as
 `WAKE_BRIDGE_REGISTER_SECRET` through `ALAN_WAKE_REGISTER_SECRET_FILE`
-(an absolute, owner-only service credential) or `ALAN_WAKE_REGISTER_SECRET`.
+(an absolute, owner-only credential) or `ALAN_WAKE_REGISTER_SECRET`.
+For a systemd system service, use `LoadCredentialEncrypted=alan-wake-register:<encrypted-file>`
+and set `ALAN_WAKE_REGISTER_SECRET_FILE=%d/alan-wake-register`. The root-owned
+credential may report mode 0440 inside that unit's credential mount.
 Keep the bridge HMAC and Apple signing key exclusively on the Worker.
 
 An attached, paired `owner_mobile` device registers its APNs token on a separate

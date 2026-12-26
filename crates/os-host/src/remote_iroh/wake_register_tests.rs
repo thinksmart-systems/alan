@@ -196,3 +196,24 @@ fn registration_file_requires_private_regular_file() -> Result<()> {
     assert!(read_private_secret(&path).is_err());
     Ok(())
 }
+
+#[test]
+fn systemd_acl_mode_is_limited_to_this_units_root_owned_mount() {
+    let dir = Path::new("/run/credentials/alan-workstation.service");
+    let path = dir.join("alan-wake-register");
+    assert!(is_service_credential(&path, Some(dir), 0, 0, 0o440));
+    assert!(!is_service_credential(&path, None, 0, 0, 0o440));
+    assert!(!is_service_credential(&path, Some(dir), 1, 0, 0o440));
+    assert!(!is_service_credential(&path, Some(dir), 0, 1, 0o440));
+    assert!(!is_service_credential(&path, Some(dir), 0, 0, 0o444));
+    let other = Path::new("/tmp/alan-wake-register");
+    assert!(!is_service_credential(other, Some(dir), 0, 0, 0o440));
+    assert!(!is_service_credential(other, other.parent(), 0, 0, 0o440));
+    assert!(!is_service_credential(
+        &dir.join("other"),
+        Some(dir),
+        0,
+        0,
+        0o440
+    ));
+}
