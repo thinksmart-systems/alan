@@ -284,15 +284,13 @@ impl Store {
     }
 
     pub fn focus_agent(&self, key: &str, agent: String) {
+        let mut next_epoch = None;
+        self.edit(key, |i| next_epoch = i.select_agent(agent.clone()));
         let expected_project = self
             .matched_project_for_instance(key)
             .map(|p| p.project_key);
         let focus = self.focus.get_untracked();
         let selected = self.selected_project.get_untracked();
-        // Publish the requested process before changing the focused host. A
-        // desktop observer must never open a tile for the previous selection.
-        let mut next_epoch = None;
-        self.edit(key, |i| next_epoch = i.select_agent(agent.clone()));
         if should_sync_instance_for_focus(
             focus.as_deref(),
             selected.as_deref(),
@@ -303,6 +301,10 @@ impl Store {
         } else {
             self.settings_open.set(false);
         }
+        self.ensure_target_in_scope(&crate::desktop::Target::Agent(
+            key.to_string(),
+            agent.clone(),
+        ));
         self.reveal_bound_agent();
         if let Some(epoch) = next_epoch {
             self.clear_live_for(key, Some(0));
@@ -591,6 +593,8 @@ impl Store {
     pub fn jump_to_yield(&self, attention: &Attention) {
         batch(|| {
             self.select_yield(attention);
+            self.desktop.agents_monitor.set(false);
+            self.desktop.scope_open.set(false);
             self.settings_open.set(false);
             self.mount_picker_open.set(false);
             self.close_palette();

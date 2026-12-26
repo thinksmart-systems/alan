@@ -295,7 +295,7 @@ pub fn items(store: Store) -> Vec<Item> {
             });
         }
         for (label, path) in [
-            ("Namespace", "/".into()),
+            ("Files", "/".into()),
             ("Agent files", pid.clone()),
             (
                 "Process namespace",

@@ -13,8 +13,8 @@ use nsh_ui_sdk::nsh_ui_agent::{
     ActionContext, AgentRegistry, DEFAULT_CONFIRM_TOKEN_TTL, IpcRequest, IpcResponse,
 };
 use nsh_ui_sdk::{
-    ChannelPolicy, StatusPartsConfig, dispatch_ipc_request_with_policy, fail_closed_confirm_policy,
-    use_agent_root, use_status_parts,
+    ChannelPolicy, DisclosurePartsConfig, StatusPartsConfig, dispatch_ipc_request_with_policy,
+    fail_closed_confirm_policy, use_agent_root, use_disclosure_parts, use_status_parts,
 };
 use serde_json::Value;
 
@@ -100,6 +100,9 @@ pub mod ids {
     pub const PALETTE_OPEN: &str = "alan.palette.open";
     pub const PALETTE_QUERY: &str = "alan.palette.query";
     pub const OPEN_PROMPT_DIALOG: &str = "alan.open_prompt.open";
+    pub const DESKTOP_SCOPE_OPEN: &str = "alan.desktop.scope_open";
+    pub const DESKTOP_ISLAND_DRAWER: &str = "alan.desktop.island_drawer";
+    pub const FILES_ASK_DESTINATIONS: &str = "alan.files.ask_destinations";
     pub const CONFIRM_ACTION: &str = "alan.app.confirm_action";
     pub const CONFIRM_QUIT: &str = "alan.app.confirm_quit";
 
@@ -144,7 +147,7 @@ pub fn install_agent_bridge(store: Store) -> AgentRegistry {
 
     // Register module-owned `use_*_parts` controls and `AgentLayerStack` overlays in deterministic
     // lowest-to-highest LIFO priority order:
-    // yield_inspect -> settings -> agents_monitor -> palette -> open_prompt -> mount_picker -> confirm_quit.
+    // yield_inspect -> settings -> agents_monitor -> scope_open -> palette -> open_prompt -> mount_picker -> confirm_quit.
     crate::workstream_form::register_controls(store);
     crate::canvas::register_canvas_controls(store);
     crate::tape_view::register_tape_controls(store);
@@ -152,12 +155,20 @@ pub fn install_agent_bridge(store: Store) -> AgentRegistry {
     crate::register_yield_and_topbar_controls(store);
     crate::settings::register_settings_controls(store);
     crate::browser::viewport::register_controls(store);
+    register_desktop_shell_disclosures(store);
     if let Some(layers) = nsh_ui_sdk::use_layer_stack() {
         layers.register_layer(
             "alan.desktop.agents_monitor",
             store.desktop.agents_monitor,
             move |_reason| {
                 store.desktop.agents_monitor.set(false);
+            },
+        );
+        layers.register_layer(
+            "alan.desktop.scope_open",
+            store.desktop.scope_open,
+            move |_reason| {
+                store.desktop.scope_open.set(false);
             },
         );
     }
@@ -244,6 +255,9 @@ pub fn dispatch_external_ipc_request(registry: &AgentRegistry, req: &IpcRequest)
                         | ids::YIELD_PREV
                         | ids::YIELD_INSPECT_OPEN
                         | ids::YIELD_JUMP
+                        | ids::DESKTOP_SCOPE_OPEN
+                        | ids::DESKTOP_ISLAND_DRAWER
+                        | ids::FILES_ASK_DESTINATIONS
                 )
         },
     )
@@ -264,6 +278,75 @@ fn focus_link(store: Store, focused: Option<&crate::state::Instance>) -> &'stati
         None if store.is_starting_selected_project() => "starting",
         None => "unlaunched",
     }
+}
+
+fn register_desktop_shell_disclosures(store: Store) {
+    let _ = use_disclosure_parts(
+        DisclosurePartsConfig::new(
+            ids::DESKTOP_ISLAND_DRAWER,
+            "Alan Dynamic Island Drawer",
+            move || untracked(|| store.desktop.agents_monitor.try_get()).unwrap_or(false),
+            move |open| {
+                if open {
+                    store.open_agents_monitor();
+                } else {
+                    store.desktop.agents_monitor.set(false);
+                }
+                Ok(())
+            },
+        )
+        .section("Desktop")
+        .reveals(true)
+        .extra_state_fn(move || {
+            untracked(|| {
+                let summary = store
+                    .instances
+                    .with(|list| crate::desktop::agents_monitor::summarize(list));
+                let visual_state = match crate::desktop::island::classify_island_state(summary) {
+                    crate::desktop::island::IslandVisualState::Quiet => "quiet",
+                    crate::desktop::island::IslandVisualState::Active { .. } => "active",
+                    crate::desktop::island::IslandVisualState::NeedsYou { .. } => "needs_you",
+                };
+                let mut map = base_state(ids::DESKTOP_ISLAND_DRAWER);
+                map.insert("visual_state".into(), Value::String(visual_state.into()));
+                map.insert("live".into(), serde_json::json!(summary.total));
+                map.insert("needs_you".into(), serde_json::json!(summary.needs_you));
+                map.insert("running".into(), serde_json::json!(summary.running));
+                map.insert(
+                    "held_or_paused".into(),
+                    serde_json::json!(summary.held_or_paused),
+                );
+                map
+            })
+        }),
+    );
+
+    let _ = use_disclosure_parts(
+        DisclosurePartsConfig::new(
+            ids::DESKTOP_SCOPE_OPEN,
+            "Namespace Switcher",
+            move || untracked(|| store.desktop.scope_open.try_get()).unwrap_or(false),
+            move |open| {
+                if open {
+                    store.desktop.menu.set(None);
+                    store.desktop.agents_monitor.set(false);
+                }
+                store.desktop.scope_open.set(open);
+                Ok(())
+            },
+        )
+        .section("Desktop")
+        .reveals(true)
+        .extra_state_fn(move || {
+            untracked(|| {
+                let (kind, label) = crate::desktop::scope::active_scope_telemetry(store);
+                let mut map = base_state(ids::DESKTOP_SCOPE_OPEN);
+                map.insert("scope_kind".into(), Value::String(kind.into()));
+                map.insert("scope_label".into(), Value::String(label));
+                map
+            })
+        }),
+    );
 }
 
 fn register_session_focus(store: Store) {

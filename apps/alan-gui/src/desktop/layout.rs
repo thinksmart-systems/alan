@@ -5,8 +5,8 @@ pub(super) type Id = u64;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Environment {
     Boot(String),
-    Project(String),
-    Home,
+    Project(String, Option<crate::workstation::WorkstationPlacement>),
+    Home(Option<crate::workstation::WorkstationPlacement>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -118,10 +118,16 @@ impl Board {
     pub fn tile(&self, id: Id) -> Option<&Tile> {
         self.tiles.iter().find(|t| t.id == id)
     }
-    pub fn visible(&self) -> impl Iterator<Item = &Tile> {
-        self.tiles.iter().filter(|t| !t.hidden)
+    pub fn visible_where<'a>(
+        &'a self,
+        matches: impl Fn(&Tile) -> bool + 'a,
+    ) -> impl Iterator<Item = &'a Tile> {
+        self.tiles.iter().filter(move |t| !t.hidden && matches(t))
     }
-    pub fn dismiss(&mut self, id: Id, close: bool) {
+    pub fn visible(&self) -> impl Iterator<Item = &Tile> {
+        self.visible_where(|_| true)
+    }
+    pub fn dismiss_where(&mut self, id: Id, close: bool, matches: impl Fn(&Tile) -> bool) {
         let Some(index) = self.tiles.iter().position(|t| t.id == id) else {
             return;
         };
@@ -134,9 +140,12 @@ impl Board {
             self.active = self.tiles[index..]
                 .iter()
                 .chain(self.tiles[..index].iter().rev())
-                .find(|t| !t.hidden)
+                .find(|t| !t.hidden && matches(t))
                 .map(|t| t.id);
         }
+    }
+    pub fn dismiss(&mut self, id: Id, close: bool) {
+        self.dismiss_where(id, close, |_| true);
     }
     pub fn gap(&self) -> f32 {
         match self.look.gap {
@@ -145,9 +154,9 @@ impl Board {
             _ => 6.,
         }
     }
-    pub fn width(&self, t: &Tile) -> f32 {
+    fn tile_width(&self, t: &Tile, single_visible: bool) -> f32 {
         let max = (self.viewport - 2. * self.gap()).max(1.);
-        if t.zoom || self.visible().nth(1).is_none() {
+        if t.zoom || single_visible {
             return max;
         }
         t.width
@@ -156,9 +165,16 @@ impl Board {
             .max(374.)
             .min(max)
     }
-    pub fn resize(&mut self, id: Id, delta: f32) {
+    pub fn width_where(&self, t: &Tile, matches: impl Fn(&Tile) -> bool) -> f32 {
+        let single = self.visible_where(&matches).nth(1).is_none();
+        self.tile_width(t, single)
+    }
+    pub fn width(&self, t: &Tile) -> f32 {
+        self.width_where(t, |_| true)
+    }
+    pub fn resize_where(&mut self, id: Id, delta: f32, matches: impl Fn(&Tile) -> bool) {
         if let Some(t) = self.tile(id) {
-            let w = (self.width(t) + delta)
+            let w = (self.width_where(t, matches) + delta)
                 .max(374.)
                 .min(self.viewport - 2. * self.gap());
             if let Some(t) = self.tiles.iter_mut().find(|t| t.id == id) {
@@ -166,6 +182,10 @@ impl Board {
                 t.zoom = false;
             }
         }
+    }
+    #[cfg(test)]
+    pub fn resize(&mut self, id: Id, delta: f32) {
+        self.resize_where(id, delta, |_| true);
     }
     pub fn zoom(&mut self, id: Id) {
         if let Some(t) = self.tiles.iter_mut().find(|t| t.id == id) {
@@ -178,46 +198,79 @@ impl Board {
             t.width = None;
         }
     }
-    pub fn start(&self, id: Id) -> f32 {
+    pub fn start_where(&self, id: Id, matches: impl Fn(&Tile) -> bool) -> f32 {
+        let single = self.visible_where(&matches).nth(1).is_none();
         self.gap()
             + self
-                .visible()
+                .visible_where(&matches)
                 .take_while(|t| t.id != id)
-                .map(|t| self.width(t) + self.gap())
+                .map(|t| self.tile_width(t, single) + self.gap())
                 .sum::<f32>()
     }
+    #[cfg(test)]
+    pub fn start(&self, id: Id) -> f32 {
+        self.start_where(id, |_| true)
+    }
+    pub fn extent_where(&self, matches: impl Fn(&Tile) -> bool) -> f32 {
+        self.start_where(0, matches).max(self.viewport)
+    }
+    #[cfg(test)]
     pub fn extent(&self) -> f32 {
-        self.start(0).max(self.viewport)
+        self.extent_where(|_| true)
     }
     /// Position and width on the Dock, including desktops that fit exactly.
-    pub fn dock_viewport(&self, offset: f32, track: f32) -> Option<(f32, f32)> {
-        if self.overview || self.active.is_none() {
+    pub fn dock_viewport_where(
+        &self,
+        offset: f32,
+        track: f32,
+        scoped: bool,
+        matches: impl Fn(&Tile) -> bool,
+    ) -> Option<(f32, f32)> {
+        if self.overview
+            || (!scoped && self.active.is_none())
+            || self.visible_where(&matches).next().is_none()
+        {
             return None;
         }
-        let extent = self.extent();
+        let extent = self.extent_where(&matches);
         let width = track * (self.viewport / extent);
         Some(((track * (offset / extent)).clamp(0., track - width), width))
     }
-    pub fn reveal(&self, id: Id, x: f32) -> f32 {
-        let Some(t) = self.tile(id) else { return 0. };
-        let left = self.start(id) - self.gap();
-        let right = left + self.width(t) + 2. * self.gap();
+    #[cfg(test)]
+    pub fn dock_viewport(&self, offset: f32, track: f32) -> Option<(f32, f32)> {
+        self.dock_viewport_where(offset, track, false, |_| true)
+    }
+    pub fn reveal_where(&self, id: Id, x: f32, matches: impl Fn(&Tile) -> bool) -> f32 {
+        let Some(t) = self.tile(id).filter(|t| !t.hidden && matches(t)) else {
+            return 0.;
+        };
+        let left = self.start_where(id, &matches) - self.gap();
+        let right = left + self.width_where(t, &matches) + 2. * self.gap();
         x.max(right - self.viewport)
             .min(left)
-            .clamp(0., self.extent() - self.viewport)
+            .clamp(0., self.extent_where(&matches) - self.viewport)
     }
-    pub fn move_by(&mut self, id: Id, delta: f32) {
+    #[cfg(test)]
+    pub fn reveal(&self, id: Id, x: f32) -> f32 {
+        self.reveal_where(id, x, |_| true)
+    }
+    pub fn move_by_where(&mut self, id: Id, delta: f32, matches: impl Fn(&Tile) -> bool) {
         let Some(from) = self.tiles.iter().position(|t| t.id == id) else {
             return;
         };
-        let x = self.start(id) + self.width(&self.tiles[from]) * 0.5 + delta;
+        if self.tiles[from].hidden || !matches(&self.tiles[from]) {
+            return;
+        }
+        let x = self.start_where(id, &matches)
+            + self.width_where(&self.tiles[from], &matches) * 0.5
+            + delta;
         let to = self
             .tiles
             .iter()
             .enumerate()
-            .filter(|(_, t)| !t.hidden && t.id != id)
+            .filter(|(_, t)| !t.hidden && t.id != id && matches(t))
             .filter(|(j, t)| {
-                let mid = self.start(t.id) + self.width(t) * 0.5;
+                let mid = self.start_where(t.id, &matches) + self.width_where(t, &matches) * 0.5;
                 (*j > from && x > mid) || (*j < from && x < mid)
             })
             .map(|(i, _)| i)
@@ -226,6 +279,10 @@ impl Board {
             let tile = self.tiles.remove(from);
             self.tiles.insert(to, tile);
         }
+    }
+    #[cfg(test)]
+    pub fn move_by(&mut self, id: Id, delta: f32) {
+        self.move_by_where(id, delta, |_| true);
     }
 }
 

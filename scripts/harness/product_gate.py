@@ -18,8 +18,8 @@ GUI = ROOT / "apps/alan-gui"
 REPORT = ROOT / "target/harness/product/report.json"
 JOURNEYS = (
     "canvas::tests::journeys::product_journey_preserves_order_and_scope_at_every_commit",
-    "desktop::blank::tests::scoped_launch_keeps_one_tile_until_tape_takes_over",
-    "desktop::tests::background_work_does_not_pause_an_idle_user_queue",
+    "desktop::launch::tests::scoped_launch_keeps_one_tile_until_tape_takes_over",
+    "desktop::desktop_tests::background_work_does_not_pause_an_idle_user_queue",
     "state::tests::late_child_completion_cannot_settle_or_notify_another_boot",
     "submissions::tests::deferred_runtime_actions_do_not_require_queue_intervention",
 )
@@ -63,7 +63,7 @@ def launch(cli, tests, root):
         lab = Lab(stack, cli, root)
         lab.boot(FirstReply(root, root, None, None))
         subprocess.run([tests, "--ignored", "--exact",
-                        "desktop::blank::tests::product_launch_through_first_reply"],
+                        "desktop::launch::tests::product_launch_through_first_reply"],
                        cwd=lab.home, timeout=80, check=True,
                        env=dict(lab.env, ALAN_LAUNCH_FIXTURE=str(lab.home), ALAN_FIXTURE_BOOT=lab.boot_id))
         assert (lab.home / "launch-confirmed").is_file(), "launch test did not complete"
