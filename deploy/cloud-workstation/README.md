@@ -12,8 +12,10 @@ Workstation Host (`ADR-0072` / `ADR-0073`) on any Linux VM (`x86_64` or
 - `bootstrap.sh`: Installs Chromium, rootless container tooling, verified
   released `alan` binary (or `--local-bin` for pre-release testing), and starts
   `alan-workstation.service`.
-- `iroh-relay/`: Optional stateless `iroh-relay` + Caddy HTTPS template for
-  low-latency regional relay fallback behind restrictive firewalls.
+- `iroh-relay/`: Optional stateless `iroh-relay` template (`iroh-relay.toml.example`,
+  `alan-iroh-relay.service`, `docker-compose.yml`) with built-in Let's Encrypt TLS,
+  `EndpointId` allowlist access control, `iroh-relay-v3` enforcement, and per-client
+  rate limits.
 
 ## Google Cloud Provisioning Example
 
@@ -28,8 +30,9 @@ gcloud compute firewall-rules create alan-workstation-allow-iroh \
   --description="Allow direct Iroh QUIC/UDP connections to Alan Cloud Workstation"
 ```
 
-If co-hosting `iroh-relay` behind Caddy TLS, also allow `tcp:80,tcp:443,udp:3478`
-on tag `alan-workstation`.
+If co-hosting `iroh-relay` with built-in Let's Encrypt TLS and QUIC address
+discovery, point a DNS-only `A` record (`proxied: false`) at your VM's static IP
+and also allow `tcp:80,tcp:443,udp:3478,udp:7842` on tag `alan-workstation`.
 
 ### 2. Provision a persistent data disk and VM
 
@@ -83,7 +86,7 @@ sudo mkdir -p /var/lib/alan
 echo '/dev/disk/by-id/google-alan-data /var/lib/alan ext4 discard,defaults,nofail 0 2' | sudo tee -a /etc/fstab
 sudo mount -a
 
-sudo bash bootstrap.sh
+sudo bash bootstrap.sh --version beta
 ```
 
 ### 4. Pair Mac, Linux (`officelab`), and iPhone
@@ -91,8 +94,7 @@ sudo bash bootstrap.sh
 On the VM:
 
 ```bash
-sudo -u alan HOME=/var/lib/alan XDG_DATA_HOME=/var/lib/alan/data \
-  XDG_RUNTIME_DIR=/run/alan-workstation alan remote pair
+alan-cloud remote pair
 ```
 
 On your client device:

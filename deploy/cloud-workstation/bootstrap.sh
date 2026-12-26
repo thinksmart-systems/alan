@@ -41,6 +41,13 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
+if [[ "$DATA_DIR" != /* ]] || [[ "$DATA_DIR" == *$'\n'* ]] || [[ "$DATA_DIR" == *$'\r'* ]] || [[ "$DATA_DIR" =~ [[:space:]] ]]; then
+  echo "Invalid --data-dir '$DATA_DIR': must be an absolute path without whitespace or newlines." >&2
+  exit 1
+fi
+DATA_DIR="${DATA_DIR%/}"
+DATA_DIR="${DATA_DIR:-/var/lib/alan}"
+
 ARCH="$(uname -m)"
 case "$ARCH" in
   x86_64|amd64)
@@ -145,8 +152,33 @@ else
 fi
 /usr/local/bin/alan --version
 
-echo "[4/5] Installing systemd unit alan-workstation.service..."
-install -m 0644 "${SCRIPT_DIR}/alan-workstation.service" /etc/systemd/system/alan-workstation.service
+echo "[4/5] Installing systemd unit alan-workstation.service and alan-cloud wrapper..."
+UNIT_DEST="/etc/systemd/system/alan-workstation.service"
+DATA_DIR_ESCAPED="$DATA_DIR" awk '
+  BEGIN { dir = ENVIRON["DATA_DIR_ESCAPED"] }
+  {
+    if (dir != "/var/lib/alan" && ($0 == "StateDirectory=alan" || $0 == "StateDirectoryMode=0700")) {
+      next
+    }
+    while ((idx = index($0, "/var/lib/alan")) > 0) {
+      $0 = substr($0, 1, idx - 1) dir substr($0, idx + length("/var/lib/alan"))
+    }
+    print
+  }
+' "${SCRIPT_DIR}/alan-workstation.service" >"${UNIT_DEST}"
+chmod 0644 "${UNIT_DEST}"
+
+cat > /usr/local/bin/alan-cloud <<WRAPPER
+#!/usr/bin/env bash
+set -euo pipefail
+exec sudo -u alan \\
+  HOME="${DATA_DIR}" \\
+  XDG_DATA_HOME="${DATA_DIR}/data" \\
+  XDG_RUNTIME_DIR="/run/alan-workstation" \\
+  /usr/local/bin/alan "\$@"
+WRAPPER
+chmod 0755 /usr/local/bin/alan-cloud
+
 systemctl daemon-reload
 systemctl enable alan-workstation.service
 
@@ -154,14 +186,13 @@ echo "[5/5] Starting alan-workstation.service..."
 systemctl restart alan-workstation.service
 systemctl --no-pager --full status alan-workstation.service || true
 
-cat <<'EOF'
+cat <<EOF
 
-Bootstrap complete. Next steps:
-  1. Configure an LLM connection as user `alan`:
-       sudo -u alan HOME=/var/lib/alan XDG_DATA_HOME=/var/lib/alan/data alan connection list
+Bootstrap complete (DATA_DIR=${DATA_DIR}). Next steps:
+  1. Configure an LLM connection as user \`alan\`:
+       alan-cloud login openai              # or: alan-cloud login chatgpt --no-browser
   2. Issue a short-lived pairing token/QR for Mac, Linux, or iPhone:
-       sudo -u alan HOME=/var/lib/alan XDG_DATA_HOME=/var/lib/alan/data \
-         XDG_RUNTIME_DIR=/run/alan-workstation alan remote pair
+       alan-cloud remote pair
   3. Inspect logs:
        journalctl -u alan-workstation.service -f
 EOF

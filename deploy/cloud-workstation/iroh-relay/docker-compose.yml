@@ -1,32 +1,17 @@
-# Optional co-located stateless iroh-relay + automatic HTTPS reverse proxy.
-# Forwards ciphertext only; stores zero accounts, sessions, or plaintext task data.
+# Co-located stateless iroh-relay (supports x86_64 and arm64) with native Let's Encrypt TLS.
+# Forwards ciphertext only; enforces EndpointId allowlist and per-client rate limits from iroh-relay.toml.
 #
 # Usage:
-#   cp Caddyfile.example Caddyfile   # edit RELAY_DOMAIN
-#   podman compose up -d             # or: docker compose up -d
+#   cp iroh-relay.toml.example iroh-relay.toml   # set hostname, contact, and allowlist NodeIds
+#   mkdir -p /var/lib/alan/iroh-relay/certs
+#   podman compose up -d                         # or: docker compose up -d
 
 services:
   iroh-relay:
-    image: ghcr.io/n0-computer/iroh-relay:latest
+    image: docker.io/n0computer/iroh-relay:latest
     restart: unless-stopped
-    command: ["--dev"]
-    ports:
-      - "127.0.0.1:3340:3340"
-      - "3478:3478/udp"
-
-  caddy:
-    image: docker.io/library/caddy:2-alpine
-    restart: unless-stopped
-    depends_on:
-      - iroh-relay
-    ports:
-      - "80:80"
-      - "443:443"
+    network_mode: host
+    command: ["--config-path", "/etc/iroh-relay/config.toml"]
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy_data:/data
-      - caddy_config:/config
-
-volumes:
-  caddy_data:
-  caddy_config:
+      - ./iroh-relay.toml:/etc/iroh-relay/config.toml:ro
+      - /var/lib/alan/iroh-relay/certs:/var/lib/iroh-relay/certs
