@@ -169,14 +169,6 @@ pub(super) fn accept_slash_item(store: Store, cmd: &str, group: &str) {
     }
 }
 
-pub(super) fn local_command_footer_label(draft: &str) -> &'static str {
-    if draft.trim_start().starts_with('!') {
-        "·   Local command"
-    } else {
-        ""
-    }
-}
-
 pub(super) fn last_whitespace_end(draft: &str) -> usize {
     draft
         .rfind(char::is_whitespace)
@@ -804,31 +796,34 @@ pub(super) fn composer(store: Store) -> View {
                     )
                     .child(
                         composer_tools()
-                            .child(project_tool(
-                                || "Mount".to_string(),
-                                format!(
-                                    "Mount a folder  {}",
-                                    crate::platform_chrome::PlatformChrome::current()
-                                        .shift_mod_key("M")
-                                ),
-                                move || store.open_mount_picker(),
-                            ))
-                            .child(view().flex_1())
+                            .gap(px(3.))
+                            .child(
+                                row()
+                                    .w(px(28.))
+                                    .h(px(28.))
+                                    .justify_center()
+                                    .rounded(px(R_SM))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(ink::hover()))
+                                    .accessible(true)
+                                    .role(AccessibilityRole::Button)
+                                    .label("Mount a folder")
+                                    .tooltip(crate::desktop::hint(format!(
+                                        "Mount a folder  {}",
+                                        crate::platform_chrome::PlatformChrome::current()
+                                            .shift_mod_key("M")
+                                    )))
+                                    .on_press(move || store.open_mount_picker())
+                                    .child(symbol(
+                                        include_str!("../../assets/iconmcp/plus.path"),
+                                        ink::text,
+                                    )),
+                            )
+                            .child(approval_control(store, true))
+                            .child(message::usage_footer(store))
                             .child(send::controls(store, move || running.get(), is_cmd, frame)),
                     ),
             ),
-        )
-        .child(
-            row()
-                .h(px(30.))
-                .items_center()
-                .pr(px(8.))
-                .gap(px(4.))
-                .child(approval_control(store, true))
-                .child(small(move || {
-                    store.draft.with(|d| local_command_footer_label(d))
-                }))
-                .child(message::usage_footer(store)),
         )
 }
 
@@ -848,9 +843,6 @@ mod composer_foundation_tests {
             accept_slash_item(store, "/posture", "Core");
             assert_eq!(store.draft.get_untracked(), "/posture ");
         });
-        assert_eq!(local_command_footer_label(""), "");
-        assert_eq!(local_command_footer_label("hello"), "");
-        assert_eq!(local_command_footer_label("  !git"), "·   Local command");
     }
 
     #[test]

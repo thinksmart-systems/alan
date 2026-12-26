@@ -518,7 +518,7 @@ pub(super) fn usage_footer(store: Store) -> View {
         .min_w(px(0.))
         .justify_end()
         .on_layout(move |b: &Bounds<Points>| {
-            let narrow = b.size.width.0 < 440.;
+            let narrow = b.size.width.0 < 210.;
             if compact.get_untracked() != narrow {
                 compact.set(narrow);
             }
@@ -543,27 +543,30 @@ pub(super) fn usage_footer(store: Store) -> View {
                         .items_center()
                         .flex_shrink_0()
                         .child(context_ring(usage))
-                        .child(
-                            mono_small(move || {
-                                usage
-                                    .with(|u| u.as_ref().and_then(context_fill_ratio))
-                                    .map(|r| format!("ctx {:.0}%", r * 100.0))
-                                    .unwrap_or_default()
-                            })
-                            .text_color(move || {
-                                let sev = usage
-                                    .with(|u| u.as_ref().and_then(context_fill_ratio))
-                                    .map(context_severity)
-                                    .unwrap_or(ContextSeverity::Quiet);
-                                match sev {
-                                    ContextSeverity::Warn => ink::wait(),
-                                    ContextSeverity::Danger => ink::danger(),
-                                    ContextSeverity::Quiet | ContextSeverity::Normal => {
-                                        ink::muted()
+                        .child(when(
+                            move || !compact.get(),
+                            move || {
+                                mono_small(move || {
+                                    usage
+                                        .with(|u| u.as_ref().and_then(context_fill_ratio))
+                                        .map(|r| format!("{:.0}%", r * 100.0))
+                                        .unwrap_or_default()
+                                })
+                                .text_color(move || {
+                                    let sev = usage
+                                        .with(|u| u.as_ref().and_then(context_fill_ratio))
+                                        .map(context_severity)
+                                        .unwrap_or(ContextSeverity::Quiet);
+                                    match sev {
+                                        ContextSeverity::Warn => ink::wait(),
+                                        ContextSeverity::Danger => ink::danger(),
+                                        ContextSeverity::Quiet | ContextSeverity::Normal => {
+                                            ink::muted()
+                                        }
                                     }
-                                }
-                            }),
-                        )
+                                })
+                            },
+                        ))
                 }))
                 .child(when(
                     move || {

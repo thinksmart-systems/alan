@@ -568,16 +568,6 @@ pub fn status_dot(size: f32, color: impl Fn() -> Hsla + 'static) -> View {
         .bg(color)
 }
 
-/// Status dot plus the shared status word.
-pub fn status(state: impl Fn() -> String + 'static) -> View {
-    let state = std::rc::Rc::new(state);
-    let dot_state = state.clone();
-    row()
-        .gap(px(6.0))
-        .child(status_dot(6.0, move || status_led(&dot_state())))
-        .child(small(move || status_word(&state()).to_string()))
-}
-
 /// Keyboard shortcut keycap.
 pub fn kbd(value: impl IntoReactive<SharedString>) -> View {
     view()
@@ -685,6 +675,16 @@ pub fn model_tool(
         })
     };
     let source = move || selection().map(|s| s.labels().1).unwrap_or_default();
+    let meta = move || {
+        let mut info = source();
+        if let Some(e) = selection().and_then(|s| s.effort) {
+            if !info.is_empty() {
+                info.push_str(" · ");
+            }
+            info.push_str(e.as_str());
+        }
+        info
+    };
     let has_override = move || store.desktop.tile_model(draft).is_some();
     row()
         .gap(px(0.))
@@ -702,7 +702,7 @@ pub fn model_tool(
             move || {
                 let trigger = row()
                     .min_w(px(0.))
-                    .max_w(px(284.))
+                    .max_w(px(if draft.is_some() { 284. } else { 186. }))
                     .gap(px(6.))
                     .h(px(28.))
                     .rounded(px(R_SM))
@@ -710,7 +710,7 @@ pub fn model_tool(
                     .hover(|s| s.bg(ink::hover()))
                     .cursor_pointer()
                     .tooltip(crate::desktop::hint(move || {
-                        let src = source();
+                        let src = meta();
                         if src.is_empty() {
                             format!("{} · This chat only", label())
                         } else {
@@ -725,17 +725,8 @@ pub fn model_tool(
                             label()
                         })
                     }))
-                    .child(body(label).min_w(px(0.)).truncate())
-                    .child(small(move || {
-                        let mut meta = source();
-                        if let Some(e) = selection().and_then(|s| s.effort) {
-                            if !meta.is_empty() {
-                                meta.push_str(" · ");
-                            }
-                            meta.push_str(e.as_str());
-                        }
-                        meta
-                    }))
+                    .child(small(label).text_color(ink::text).min_w(px(0.)).truncate())
+                    .child(when(move || draft.is_some(), move || small(meta)))
                     .child(when(has_override, || {
                         view()
                             .w(px(5.))
