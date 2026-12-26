@@ -18,7 +18,7 @@ pub enum Role {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Message {
-    pub source: Option<alan_agent_protocol::InputSource>,
+    pub source: Option<alan_agent_protocol::InputOrigin>,
     pub command_id: Option<String>,
     pub output: Option<(String, i32, String)>,
     pub role: Role,
@@ -260,7 +260,7 @@ pub(crate) fn tape_with_ids(bytes: &[u8], limit: usize) -> (Vec<Message>, Vec<St
                 ids.push(id.to_owned());
             }
             Some(Message {
-                source: serde_json::from_value(v["input_source"].clone()).ok(),
+                source: serde::Deserialize::deserialize(&v).ok(),
                 command_id: submission
                     .filter(|_| role == Role::Command)
                     .map(str::to_owned),

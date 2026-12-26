@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub(super) const STATUS_VERSION: u16 = 2;
-pub(super) const LOCAL_ATTACHMENT_PROTOCOL_VERSION: u16 = 4;
+const LOCAL_INPUT_CLIENT_PROTOCOL_VERSION: u16 = 5;
+pub(super) const LOCAL_ATTACHMENT_PROTOCOL_VERSION: u16 = LOCAL_INPUT_CLIENT_PROTOCOL_VERSION;
 pub(super) const LOCAL_PROCESSLESS_ATTACHMENT_PROTOCOL_VERSION: u16 = 2;
 pub(super) const LOCAL_PROJECT_MOUNT_PROTOCOL_VERSION: u16 = 4;
 pub(super) const LEGACY_LOCAL_ATTACHMENT_PROTOCOL_VERSION: u16 = 1;
@@ -256,6 +257,11 @@ impl HostStatus {
     /// Whether this Host supports processless local client attachments.
     pub fn supports_processless_attachment(&self) -> bool {
         self.local_attachment_protocol_version >= LOCAL_PROCESSLESS_ATTACHMENT_PROTOCOL_VERSION
+    }
+
+    /// Earlier Hosts reject unknown fields in versioned input.
+    pub fn supports_input_client(&self) -> bool {
+        self.local_attachment_protocol_version >= LOCAL_INPUT_CLIENT_PROTOCOL_VERSION
     }
 
     /// Whether the Host can mount a user-selected project in the Root Agent.

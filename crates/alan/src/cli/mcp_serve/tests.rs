@@ -143,6 +143,18 @@ async fn call_tool<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + U
     parse_tool_payload(&recv_rpc(reader).await)
 }
 
+async fn close_mcp_io(
+    writer: tokio::io::DuplexStream,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    drop(writer);
+    tokio::time::timeout(TEST_TIMEOUT, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 fn spawn_mcp_io(
     registry: &Arc<McpRegistry>,
 ) -> (
@@ -258,12 +270,7 @@ async fn mcp_initialize_tools_list_and_fail_closed_guardrails() {
     assert!(cwd_is_err);
     assert!(cwd_payload["error"].as_str().unwrap().contains("grant"));
 
-    drop(writer);
-    tokio::time::timeout(TEST_TIMEOUT, server_task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    close_mcp_io(writer, server_task).await;
 }
 
 #[tokio::test]
@@ -302,6 +309,15 @@ async fn mcp_full_lifecycle_resources_and_control_ceiling() {
     let registry = Arc::new(McpRegistry::new());
     let (mut writer, mut reader, _sig_tx, server_task) = spawn_mcp_io(&registry);
 
+    send_rpc(
+        &mut writer,
+        &json!({
+            "jsonrpc":"2.0", "id":9, "method":"initialize",
+            "params":{"clientInfo":{"name":"codex-mcp-client","version":"1"}}
+        }),
+    )
+    .await;
+    assert!(recv_rpc(&mut reader).await.get("result").is_some());
     let (started, is_err) = call_tool(
         &mut writer,
         &mut reader,
@@ -347,6 +363,28 @@ async fn mcp_full_lifecycle_resources_and_control_ceiling() {
         assert_eq!(waited["actions"][0]["call_id"], call);
     }
 
+    let resource = |id, file: &str| {
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "resources/read",
+            "params": { "uri": format!("alan://{instance_id}/agent/root/machine/{file}") }
+        })
+    };
+    send_rpc(&mut writer, &resource(23, "tape")).await;
+    let tape = recv_rpc(&mut reader).await;
+    let inputs: Vec<Value> = tape["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str::<Value>(s).unwrap())
+        .filter(|r| r["role"] == "user")
+        .collect();
+    assert_eq!(inputs.len(), 2);
+    for input in inputs {
+        assert_eq!(input["input_source"], "external_agent");
+        assert_eq!(input["input_client"], "codex");
+        assert_eq!(input["content"], "run mcp_echo");
+    }
+
     // alan_control(compact) succeeds; unsafe-host-account is rejected.
     let (ctl_ok, is_err) = call_tool(
         &mut writer,
@@ -390,16 +428,7 @@ async fn mcp_full_lifecycle_resources_and_control_ceiling() {
     );
     assert!(uris.contains(&format!("alan://{instance_id}/agent/root/machine/tape").as_str()));
 
-    send_rpc(
-        &mut writer,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 17,
-            "method": "resources/read",
-            "params": { "uri": format!("alan://{instance_id}/agent/root/machine/ui/activity") }
-        }),
-    )
-    .await;
+    send_rpc(&mut writer, &resource(17, "ui/activity")).await;
     let res_read = recv_rpc(&mut reader).await;
     assert_eq!(
         res_read["result"]["contents"][0]["mimeType"],
@@ -417,12 +446,7 @@ async fn mcp_full_lifecycle_resources_and_control_ceiling() {
     assert!(!is_err);
     assert_eq!(stopped["stopped"], true);
 
-    drop(writer);
-    tokio::time::timeout(TEST_TIMEOUT, server_task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    close_mcp_io(writer, server_task).await;
     let _ = host_stop_tx.send(());
     host_task.await.unwrap().unwrap();
 }
@@ -522,12 +546,7 @@ async fn mcp_yield_respond_yield_and_posture_ceiling_enforced() {
     assert_eq!(settled["status"], "settled");
     assert_eq!(settled["answer"], "yield-approved");
 
-    drop(writer);
-    tokio::time::timeout(TEST_TIMEOUT, server_task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    close_mcp_io(writer, server_task).await;
     app.shutdown().await.unwrap();
 }
 
@@ -603,12 +622,7 @@ async fn mcp_turn_finished_followed_by_second_submit_ignores_stale_settled() {
     assert_eq!(second["status"], "settled");
     assert_eq!(second["answer"], "second-turn-answer");
 
-    drop(writer);
-    tokio::time::timeout(TEST_TIMEOUT, server_task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    close_mcp_io(writer, server_task).await;
     app.shutdown().await.unwrap();
 }
 
@@ -765,12 +779,7 @@ async fn mcp_attach_ignores_already_resolved_historical_yield() {
     );
     assert_eq!(waited["pending_yields"], json!([]));
 
-    drop(writer);
-    tokio::time::timeout(TEST_TIMEOUT, server_task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    close_mcp_io(writer, server_task).await;
     app.shutdown().await.unwrap();
 }
 
@@ -863,12 +872,7 @@ async fn mcp_wait_surfaces_failed_turn_status_and_error() {
             "{waited}"
         );
 
-        drop(writer);
-        tokio::time::timeout(TEST_TIMEOUT, server_task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        close_mcp_io(writer, server_task).await;
         app.shutdown().await.unwrap();
     }
 }
@@ -947,12 +951,7 @@ async fn mcp_attach_returns_agent_root_pid_and_honors_default_target() {
     .await;
     assert!(!is_err && waited["answer"] == "pid-target-reply");
 
-    drop(writer);
-    tokio::time::timeout(TEST_TIMEOUT, server_task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    close_mcp_io(writer, server_task).await;
     let _ = shutdown_tx.send(());
     host_task.await.unwrap().unwrap();
 }
@@ -989,11 +988,6 @@ async fn mcp_stop_wakes_outstanding_wait_promptly() {
     }
     let wait_resp = responses.iter().find(|r| r["id"] == 1).unwrap();
     assert_eq!(parse_tool_payload(wait_resp).0["status"], "closed");
-    drop(writer);
-    tokio::time::timeout(TEST_TIMEOUT, server_task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    close_mcp_io(writer, server_task).await;
     app.shutdown().await.unwrap();
 }

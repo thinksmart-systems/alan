@@ -236,7 +236,9 @@ async fn recovered_dialogue_preserves_command_intent_without_requeueing_or_new_r
         parts: vec![crate::tape::ContentPart::text("pwd")],
         mode: alan_agent_protocol::InputMode::FollowUp,
     });
-    input.input_source = Some(alan_agent_protocol::InputSource::ExternalAgent);
+    input.input_source = Some(alan_agent_protocol::InputOrigin::ExternalAgent {
+        input_client: Some(alan_agent_protocol::InputClient::Codex),
+    });
     source.accept_input(&input);
     source.add_command_message(vec![crate::tape::ContentPart::text("pwd")]);
     source.flush().await;
@@ -275,6 +277,8 @@ async fn recovered_dialogue_preserves_command_intent_without_requeueing_or_new_r
     assert_eq!(records[1]["input_intent"], "command");
     assert!(records[0].get("input_source").is_none());
     assert_eq!(records[1]["input_source"], "external_agent");
+    assert_eq!(records[1]["input_client"], "codex");
+    assert!(records[0].get("input_client").is_none());
     assert!(
         records
             .iter()
