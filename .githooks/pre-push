@@ -2,12 +2,10 @@
 set -euo pipefail
 
 ROOT="$(git rev-parse --show-toplevel)"
+# Strip git-hook repository overrides so child quality/test scripts resolve git
+# state from $ROOT (or their own temp repos) and never mutate the caller's .git/config.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
+    GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
 cd "$ROOT"
-
-# A linked worktree exports GIT_DIR to hooks. Quality tests create their
-# own repositories and must never commit against the caller's index.
-while IFS= read -r name; do
-    unset "$name"
-done < <(git rev-parse --local-env-vars)
 
 "$ROOT/scripts/check-quality.sh"
