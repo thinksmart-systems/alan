@@ -34,6 +34,15 @@ impl Store {
         staged_id: Option<String>,
     ) {
         self.desktop.menu.set(None);
+        self.quartermaster_open.set(true);
+        self.open_tile(Target::Quartermaster, false);
+        // Bind/reset the Host BEFORE setting the requested `staged_id`, so first-open and
+        // cross-Host transitions preserve the requested review selection when `RemoteStateLoaded` arrives.
+        if let Some(key) = boot_key.filter(|k| self.is_live_boot_key(k)) {
+            self.refresh_quartermaster_for_boot(key);
+        } else {
+            self.refresh_quartermaster();
+        }
         self.quartermaster.update(|qm| {
             qm.install_open = false;
             qm.phase2.section = QuartermasterSection::Reviews;
@@ -41,13 +50,6 @@ impl Store {
                 qm.phase2.selected_review_id = Some(id);
             }
         });
-        self.quartermaster_open.set(true);
-        self.open_tile(Target::Quartermaster, false);
-        if let Some(key) = boot_key.filter(|k| self.is_live_boot_key(k)) {
-            self.refresh_quartermaster_for_boot(key);
-        } else {
-            self.refresh_quartermaster();
-        }
     }
 
     /// Dispatch a Phase 2 remote-distribution operation over `/mnt/package` `aP`
@@ -480,5 +482,91 @@ impl Store {
                 self.toast.set(Some((message, ok)));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod review_selection_tests {
+    use nsh_core::prelude::*;
+
+    use super::*;
+    use crate::quartermaster::phase2_types::StagedPackageReviewDto;
+
+    fn mk_review(staged_id: &str, pkg: &str) -> StagedPackageReviewDto {
+        StagedPackageReviewDto {
+            staged_id: staged_id.into(),
+            kind: "install".into(),
+            package_id: pkg.into(),
+            requested_by: "agent".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn open_quartermaster_review_preserves_requested_staged_id_on_first_open_and_host_switch() {
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            crate::desktop::install(store);
+            (view(), store)
+        });
+
+        harness.with_agent(move |_| {
+            let host_a =
+                crate::agent_bridge::tests::mock_live_instance("boot-a", "/agent/1", "/agent/1");
+            let host_b =
+                crate::agent_bridge::tests::mock_live_instance("boot-b", "/agent/2", "/agent/2");
+            store.instances.set(vec![host_a, host_b]);
+            store.select_instance("boot-a");
+
+            // 1. First-open (Quartermaster previously unbound): request 2nd staged review directly.
+            store.open_quartermaster_review_for_boot(Some("boot-a".into()), Some("stg-a2".into()));
+            assert_eq!(
+                store
+                    .quartermaster
+                    .with_untracked(|qm| qm.phase2.selected_review_id.clone()),
+                Some("stg-a2".into())
+            );
+            store.apply_quartermaster_phase2_update(QuartermasterPhase2Update::RemoteStateLoaded {
+                key: "boot-a".into(),
+                taps: Vec::new(),
+                lock_doc: None,
+                staged_reviews: vec![mk_review("stg-a1", "pkg1"), mk_review("stg-a2", "pkg2")],
+            });
+            assert_eq!(
+                store
+                    .quartermaster
+                    .with_untracked(|qm| qm.phase2.selected_review_id.clone()),
+                Some("stg-a2".into()),
+                "RemoteStateLoaded must preserve requested 2nd review on first open"
+            );
+
+            // 2. Cross-Host jump (currently bound to Host A -> open review on Host B): request 2nd review.
+            store.open_quartermaster_review_for_boot(Some("boot-b".into()), Some("stg-b2".into()));
+            assert_eq!(
+                store
+                    .quartermaster
+                    .with_untracked(|qm| qm.bound_boot.clone()),
+                Some("boot-b".into())
+            );
+            assert_eq!(
+                store
+                    .quartermaster
+                    .with_untracked(|qm| qm.phase2.selected_review_id.clone()),
+                Some("stg-b2".into())
+            );
+            store.apply_quartermaster_phase2_update(QuartermasterPhase2Update::RemoteStateLoaded {
+                key: "boot-b".into(),
+                taps: Vec::new(),
+                lock_doc: None,
+                staged_reviews: vec![mk_review("stg-b1", "pkg3"), mk_review("stg-b2", "pkg4")],
+            });
+            assert_eq!(
+                store
+                    .quartermaster
+                    .with_untracked(|qm| qm.phase2.selected_review_id.clone()),
+                Some("stg-b2".into()),
+                "RemoteStateLoaded must preserve requested 2nd review after cross-Host rebind"
+            );
+        });
     }
 }

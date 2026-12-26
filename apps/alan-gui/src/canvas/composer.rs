@@ -105,29 +105,43 @@ pub(super) fn slash_popover_items(
     store.quartermaster.with(|qm| {
         for pkg in &qm.packages {
             for manual in &pkg.manual_paths {
-                let slug = manual
-                    .trim_end_matches(".md")
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(manual);
-                if slug.eq_ignore_ascii_case("skill") || slug.is_empty() {
-                    let cmd = format!("/{}", pkg.id);
-                    if cmd.to_ascii_lowercase().starts_with(&lower) {
-                        let desc = format!("{} ({})", pkg.id, pkg.effective_binding_mode().label());
-                        out.push((cmd, desc, "Manual".into(), format!("${}", pkg.id)));
-                    }
-                } else {
-                    let cmd = format!("/{slug}");
-                    if cmd.to_ascii_lowercase().starts_with(&lower) {
-                        let desc = format!("{} ({})", pkg.id, pkg.effective_binding_mode().label());
-                        out.push((cmd, desc, "Manual".into(), format!("${slug}")));
-                    }
+                let slug = manual_skill_slug(&pkg.id, manual);
+                if slug.is_empty() {
+                    continue;
+                }
+                let cmd = format!("/{slug}");
+                if cmd.to_ascii_lowercase().starts_with(&lower)
+                    && !out.iter().any(|(existing, _, _, _)| existing == &cmd)
+                {
+                    let desc = format!("{} ({})", pkg.id, pkg.effective_binding_mode().label());
+                    out.push((cmd, desc, "Manual".into(), format!("${slug}")));
                 }
             }
         }
     });
     out.truncate(12);
     out
+}
+
+fn manual_skill_slug<'a>(pkg_id: &'a str, manual_path: &'a str) -> &'a str {
+    let clean = manual_path
+        .trim()
+        .trim_start_matches('/')
+        .trim_end_matches('/');
+    let file = clean.rsplit('/').next().unwrap_or(clean);
+    let stem = file
+        .strip_suffix(".md")
+        .or_else(|| file.strip_suffix(".MD"))
+        .unwrap_or(file);
+    if stem.eq_ignore_ascii_case("skill") || stem.is_empty() {
+        clean
+            .rsplit_once('/')
+            .map(|(dir, _)| dir.rsplit('/').next().unwrap_or(dir))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(pkg_id)
+    } else {
+        stem
+    }
 }
 
 pub(super) fn run_local_slash_command(store: Store, raw_cmd: &str) -> bool {
@@ -861,24 +875,34 @@ mod composer_foundation_tests {
             store.quartermaster.update(|qm| {
                 qm.packages
                     .push(crate::quartermaster::InstalledPackageView {
-                        id: "github".into(),
-                        manual_paths: vec!["github/SKILL.md".into(), "deploy.md".into()],
+                        id: "omni-suite".into(),
+                        manual_paths: vec![
+                            "guide/SKILL.md".into(),
+                            "quick-ref/SKILL.md".into(),
+                            "deploy.md".into(),
+                        ],
+                        ..Default::default()
+                    });
+                qm.packages
+                    .push(crate::quartermaster::InstalledPackageView {
+                        id: "solo-pkg".into(),
+                        manual_paths: vec!["SKILL.md".into()],
                         ..Default::default()
                     });
             });
-            let gh_hits = slash_popover_items(store, "/git");
-            assert_eq!(gh_hits.len(), 1);
-            assert_eq!(gh_hits[0].0, "/github");
-            assert_eq!(gh_hits[0].2, "Manual");
-            accept_slash_item(store, &gh_hits[0].0, &gh_hits[0].2);
-            assert_eq!(store.draft.get_untracked(), "$github ");
-
-            let deploy_hits = slash_popover_items(store, "/dep");
-            assert_eq!(deploy_hits.len(), 1);
-            assert_eq!(deploy_hits[0].0, "/deploy");
-            assert_eq!(deploy_hits[0].2, "Manual");
-            accept_slash_item(store, &deploy_hits[0].0, &deploy_hits[0].2);
-            assert_eq!(store.draft.get_untracked(), "$deploy ");
+            for (query, expected_cmd, expected_draft) in [
+                ("/gui", "/guide", "$guide "),
+                ("/qui", "/quick-ref", "$quick-ref "),
+                ("/dep", "/deploy", "$deploy "),
+                ("/solo", "/solo-pkg", "$solo-pkg "),
+            ] {
+                let hits = slash_popover_items(store, query);
+                assert_eq!(hits.len(), 1, "query {query}: {hits:?}");
+                assert_eq!(hits[0].0, expected_cmd);
+                assert_eq!(hits[0].2, "Manual");
+                accept_slash_item(store, &hits[0].0, &hits[0].2);
+                assert_eq!(store.draft.get_untracked(), expected_draft);
+            }
 
             store.draft.set("/my-skill".into());
             accept_slash_item(store, "/my-skill", "Skill");
