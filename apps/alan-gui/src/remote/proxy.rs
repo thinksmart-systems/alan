@@ -20,9 +20,130 @@ pub(crate) use crate::host_runner::MAX_STDERR_TAIL_BYTES;
 pub(crate) use crate::host_runner::spawn_stderr_drain;
 use crate::host_runner::{await_exit, cleanup_child_on_drop, resolve_alan_bin};
 
-use super::{
-    PairedPeerDto, PairingTokenDto, RemotePeersReport, RemoteRevokeReport, RemoteStatusReport,
-};
+use super::{PairedPeerDto, RemotePeersReport, RemoteRevokeReport, RemoteStatusReport};
+
+/// Mirror of `alan_os_host::remote_iroh::SleepAssertionStatus`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SleepGuardState {
+    Active,
+    SkippedOnBattery,
+    #[default]
+    Disabled,
+    UnsupportedPlatform,
+}
+
+impl SleepGuardState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Active => "Awake on AC",
+            Self::SkippedOnBattery => "On battery (sleep allowed)",
+            Self::Disabled => "Sleep guard off",
+            Self::UnsupportedPlatform => "Sleep guard unavailable",
+        }
+    }
+
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::SkippedOnBattery => "skipped_on_battery",
+            Self::Disabled => "disabled",
+            Self::UnsupportedPlatform => "unsupported_platform",
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        self == Self::Active
+    }
+}
+
+/// Role explicitly authorized by a single-use pairing token issued from Settings → Remote.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PairingRole {
+    /// Standard remote peer (least-privilege default).
+    #[default]
+    Standard,
+    /// Alan iOS mobile companion (`owner_mobile`).
+    OwnerMobile,
+    /// Owner Companion Mac (`owner_companion`).
+    OwnerCompanion,
+}
+
+impl PairingRole {
+    pub const ALL: [Self; 3] = [Self::Standard, Self::OwnerMobile, Self::OwnerCompanion];
+
+    pub fn cli_arg(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::OwnerMobile => "owner-mobile",
+            Self::OwnerCompanion => "owner-companion",
+        }
+    }
+
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::OwnerMobile => "owner_mobile",
+            Self::OwnerCompanion => "owner_companion",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard Peer",
+            Self::OwnerMobile => "Alan iOS",
+            Self::OwnerCompanion => "Owner Companion",
+        }
+    }
+
+    pub fn parse_wire(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "standard" => Some(Self::Standard),
+            "owner_mobile" | "owner-mobile" => Some(Self::OwnerMobile),
+            "owner_companion" | "owner-companion" => Some(Self::OwnerCompanion),
+            _ => None,
+        }
+    }
+}
+
+/// Short-lived single-use pairing token & vector QR path from `alan remote pair --json`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct PairingTokenDto {
+    pub token: String,
+    #[serde(default)]
+    pub role: String,
+    pub host_node_id: String,
+    #[serde(default)]
+    pub relay_hint: Option<String>,
+    #[serde(default)]
+    pub ttl_secs: u64,
+    #[serde(default)]
+    pub qr_size: usize,
+    #[serde(default)]
+    pub qr_svg_path: String,
+}
+
+impl PairingTokenDto {
+    pub fn cli_join_command(&self) -> String {
+        if self.role == "owner_companion" {
+            format!("alan remote pair --join \"{}\" --companion", self.token)
+        } else {
+            format!("alan remote pair --join \"{}\"", self.token)
+        }
+    }
+
+    pub fn is_owner_mobile(&self) -> bool {
+        self.role == "owner_mobile"
+    }
+
+    pub fn role_label(&self) -> &'static str {
+        match self.role.as_str() {
+            "owner_mobile" => "Alan iOS · Owner Mobile",
+            "owner_companion" => "Owner Companion",
+            _ => "Standard Peer",
+        }
+    }
+}
 
 const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const PROXY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -127,6 +248,16 @@ pub(crate) fn build_proxy_args(peer: &str, lease_id: Option<&str>) -> Vec<String
     args.push("--".to_string());
     args.push(peer.trim().to_string());
     args
+}
+
+pub(crate) fn build_issue_pairing_token_args(role: PairingRole) -> Vec<String> {
+    vec![
+        "remote".to_string(),
+        "pair".to_string(),
+        "--role".to_string(),
+        role.cli_arg().to_string(),
+        "--json".to_string(),
+    ]
 }
 
 pub(crate) fn build_join_peer_args(
@@ -381,8 +512,10 @@ pub fn set_remote_reachability_sync(enabled: bool) -> Result<RemoteStatusReport>
     serde_json::from_str(&raw).with_context(|| format!("decode `alan remote {sub} --json`"))
 }
 
-pub fn issue_pairing_token_sync() -> Result<PairingTokenDto> {
-    let raw = run_alan_sync(&["remote", "pair", "--json"])?;
+pub fn issue_pairing_token_sync(role: PairingRole) -> Result<PairingTokenDto> {
+    let args = build_issue_pairing_token_args(role);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let raw = run_alan_sync(&refs)?;
     serde_json::from_str(&raw).context("decode `alan remote pair --json`")
 }
 

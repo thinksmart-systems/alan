@@ -8,7 +8,9 @@ use nsh_ui_sdk::{InputParts, SwitchParts, use_part};
 
 use crate::agent_bridge::ids;
 use crate::components::*;
-use crate::remote::{PairedPeerDto, PairingTokenDto, RemoteAttachPhase, SleepGuardState};
+use crate::remote::{
+    PairedPeerDto, PairingRole, PairingTokenDto, RemoteAttachPhase, SleepGuardState,
+};
 use crate::state::Store;
 
 use super::{page_header, page_shell, pill_tag, section_head, setting_row, status_pill};
@@ -19,6 +21,16 @@ fn qr_card(store: Store, token: PairingTokenDto) -> View {
     let encoded = token.token.clone();
     let copy_token = encoded.clone();
     let copy_cmd = token.cli_join_command();
+    let is_owner_mobile = token.is_owner_mobile();
+    let role_badge = token.role_label();
+    let pairing_hint = if is_owner_mobile {
+        "Scan this QR code in Alan iOS to pair as Owner Mobile.".to_string()
+    } else if token.role == "owner_companion" {
+        "On your Owner Companion Mac, paste this token or run the CLI command with --companion."
+            .to_string()
+    } else {
+        crate::platform_chrome::PlatformChrome::current().remote_pairing_hint()
+    };
     let ttl_label = if token.ttl_secs >= 60 {
         format!(
             "Single-use · expires in {} min",
@@ -62,11 +74,10 @@ fn qr_card(store: Store, token: PairingTokenDto) -> View {
                     row()
                         .gap(px(8.0))
                         .child(body("Pairing QR & Token").font_weight(FontWeight::SEMIBOLD))
+                        .child(pill_tag(role_badge, true))
                         .child(pill_tag(ttl_label, true)),
                 )
-                .child(small(
-                    crate::platform_chrome::PlatformChrome::current().remote_pairing_hint(),
-                ))
+                .child(small(pairing_hint))
                 .child(
                     view()
                         .w_full()
@@ -89,18 +100,17 @@ fn qr_card(store: Store, token: PairingTokenDto) -> View {
                                 store.toast.set(Some(("Copied pairing token".into(), true)));
                             },
                         ))
-                        .child(button_sized(
-                            "Copy CLI Command",
-                            Tone::Plain,
-                            BtnSize::Sm,
-                            move || {
+                        .child(if is_owner_mobile {
+                            view()
+                        } else {
+                            button_sized("Copy CLI Command", Tone::Plain, BtnSize::Sm, move || {
                                 drop(set_clipboard_text(copy_cmd.clone()));
                                 store.toast.set(Some((
                                     "Copied `alan remote pair --join` command".into(),
                                     true,
                                 )));
-                            },
-                        ))
+                            })
+                        })
                         .child(view().flex_1())
                         .child(button_sized("Clear", Tone::Quiet, BtnSize::Sm, move || {
                             store.clear_remote_pairing_token();
@@ -440,6 +450,36 @@ pub fn render(store: Store) -> View {
         .child(section_head(
             "Pair a Device",
             Some("Zero-account Ed25519 · alan/pair/1"),
+        ))
+        .child(setting_row(
+            "Device role for QR & token",
+            move || {
+                match store.remote.with(|r| r.pair_role) {
+                    PairingRole::Standard => {
+                        "Standard peer access (least privilege). Choose Alan iOS when pairing from iPhone."
+                            .to_string()
+                    }
+                    PairingRole::OwnerMobile => {
+                        "Authorizes Alan iOS (`owner_mobile`) to scan this QR code for mobile yield and wake."
+                            .to_string()
+                    }
+                    PairingRole::OwnerCompanion => {
+                        "Authorizes an Owner Companion Mac (`owner_companion`) with companion bridge authority."
+                            .to_string()
+                    }
+                }
+            },
+            row().gap(px(6.0)).children(PairingRole::ALL.into_iter().map(move |role| {
+                dynamic(move || {
+                    let selected = store.remote.with(|r| r.pair_role == role);
+                    button_sized(
+                        role.short_label(),
+                        if selected { Tone::Primary } else { Tone::Plain },
+                        BtnSize::Xs,
+                        move || store.set_remote_pairing_role(role),
+                    )
+                })
+            })),
         ))
         .child(setting_row(
             crate::platform_chrome::PlatformChrome::current().remote_share_heading(),

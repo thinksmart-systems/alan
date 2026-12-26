@@ -9,7 +9,7 @@
 
 use anyhow::Result;
 use nsh_core::prelude::*;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::discovery::Candidate;
 use crate::host_runner::ManagedHost;
@@ -20,45 +20,11 @@ mod proxy;
 use proxy::shutdown_proxies;
 pub(crate) use proxy::spawn_stderr_drain;
 pub use proxy::{
-    ParsedRemoteReady, RemoteProxy, fetch_remote_peers_sync, fetch_remote_status_sync,
-    issue_pairing_token_sync, join_remote_peer_sync, parse_proxy_error_line,
-    parse_proxy_ready_line, revoke_remote_peer_sync, set_remote_reachability_sync,
+    PairingRole, PairingTokenDto, ParsedRemoteReady, RemoteProxy, SleepGuardState,
+    fetch_remote_peers_sync, fetch_remote_status_sync, issue_pairing_token_sync,
+    join_remote_peer_sync, parse_proxy_error_line, parse_proxy_ready_line, revoke_remote_peer_sync,
+    set_remote_reachability_sync,
 };
-
-/// Mirror of `alan_os_host::remote_iroh::SleepAssertionStatus`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SleepGuardState {
-    Active,
-    SkippedOnBattery,
-    #[default]
-    Disabled,
-    UnsupportedPlatform,
-}
-
-impl SleepGuardState {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Active => "Awake on AC",
-            Self::SkippedOnBattery => "On battery (sleep allowed)",
-            Self::Disabled => "Sleep guard off",
-            Self::UnsupportedPlatform => "Sleep guard unavailable",
-        }
-    }
-
-    pub fn wire(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::SkippedOnBattery => "skipped_on_battery",
-            Self::Disabled => "disabled",
-            Self::UnsupportedPlatform => "unsupported_platform",
-        }
-    }
-
-    pub fn is_active(self) -> bool {
-        self == Self::Active
-    }
-}
 
 /// Live Remote Reachability status returned by `alan remote status|enable|disable --json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -117,27 +83,6 @@ pub struct RemotePeersReport {
     pub node_id: Option<String>,
     #[serde(default)]
     pub peers: Vec<PairedPeerDto>,
-}
-
-/// Short-lived single-use pairing token & vector QR path from `alan remote pair --json`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub struct PairingTokenDto {
-    pub token: String,
-    pub host_node_id: String,
-    #[serde(default)]
-    pub relay_hint: Option<String>,
-    #[serde(default)]
-    pub ttl_secs: u64,
-    #[serde(default)]
-    pub qr_size: usize,
-    #[serde(default)]
-    pub qr_svg_path: String,
-}
-
-impl PairingTokenDto {
-    pub fn cli_join_command(&self) -> String {
-        format!("alan remote pair --join \"{}\"", self.token)
-    }
 }
 
 /// Live revocation receipt from `alan remote revoke <peer> --json`.
@@ -222,6 +167,7 @@ pub struct RemoteState {
     pub peers: Vec<PairedPeerDto>,
     pub local_node_id: Option<String>,
     pub pairing: Option<PairingTokenDto>,
+    pub pair_role: PairingRole,
     pub join_token_draft: String,
     pub join_as_companion: bool,
     pub attachments: Vec<RemoteAttachmentEntry>,
@@ -334,6 +280,13 @@ impl RemoteState {
         }
         self.status = status;
         self.last_error = None;
+    }
+
+    pub fn set_pair_role(&mut self, role: PairingRole) {
+        self.pair_role = role;
+        if self.pairing.as_ref().is_some_and(|t| t.role != role.wire()) {
+            self.pairing = None;
+        }
     }
 
     pub fn apply_pairing_token(&mut self, token: PairingTokenDto) {
@@ -680,14 +633,24 @@ impl Store {
         });
     }
 
+    pub fn set_remote_pairing_role(&self, role: PairingRole) {
+        self.remote.update(|r| r.set_pair_role(role));
+    }
+
     pub fn generate_remote_pairing_token(&self) {
+        let role = self.remote.with_untracked(|r| r.pair_role);
+        self.generate_remote_pairing_token_for_role(role);
+    }
+
+    pub fn generate_remote_pairing_token_for_role(&self, role: PairingRole) {
         let store = *self;
         store.remote.update(|r| {
+            r.set_pair_role(role);
             r.begin_op();
             r.last_error = None;
         });
         spawn_detached(async move {
-            let res = blocking(issue_pairing_token_sync)
+            let res = blocking(move || issue_pairing_token_sync(role))
                 .await
                 .map_err(|err| format!("{err}"))
                 .and_then(|inner| inner.map_err(|err| format!("{err:#}")));
@@ -699,7 +662,10 @@ impl Store {
                 Ok(token) => {
                     store.remote.update(|r| r.apply_pairing_token(token));
                     store.toast.set(Some((
-                        "Generated single-use pairing QR & token".into(),
+                        format!(
+                            "Generated single-use {} pairing QR & token",
+                            role.short_label()
+                        ),
                         true,
                     )));
                 }
