@@ -731,11 +731,11 @@ impl Store {
                     if self.quartermaster_open.get_untracked()
                         || self.quartermaster.with_untracked(|qm| qm.loading)
                     {
-                        self.refresh_quartermaster();
+                        self.refresh_quartermaster_preserving_live_bound();
                     }
                     if self.memory_open.get_untracked() || self.memory.with_untracked(|m| m.loading)
                     {
-                        self.refresh_memory_ap();
+                        self.refresh_memory_preserving_live_bound();
                     }
                 }
             }

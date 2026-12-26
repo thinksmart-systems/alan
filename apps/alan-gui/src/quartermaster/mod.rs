@@ -645,7 +645,7 @@ pub fn render(store: Store) -> View {
             Tone::Quiet,
             BtnSize::Xs,
             move || {
-                store.refresh_quartermaster();
+                store.refresh_quartermaster_preserving_live_bound();
             },
         ))
         .child(button_sized(
@@ -691,7 +691,7 @@ pub fn render(store: Store) -> View {
                     .flex_1(),
                 )
                 .child(button_sized("Retry", Tone::Plain, BtnSize::Xs, move || {
-                    store.refresh_quartermaster();
+                    store.refresh_quartermaster_preserving_live_bound();
                 }))
         },
     );

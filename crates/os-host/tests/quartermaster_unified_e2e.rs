@@ -935,6 +935,64 @@ async fn local_client_attachment_projects_all_memory_domains_read_only_without_e
         .unwrap_err();
     assert_eq!(write_err, ErrorCode::NoAccess);
 
+    // Domains created AFTER Host startup become immediately readable without restarting the Host.
+    let late_project_dir = stores_root.join("project/late-proj");
+    let late_app_dir = stores_root.join("app/slowpage");
+    std::fs::create_dir_all(&late_project_dir).unwrap();
+    std::fs::create_dir_all(&late_app_dir).unwrap();
+    std::fs::write(late_project_dir.join("notes.md"), "# Late Project\n").unwrap();
+    std::fs::write(late_app_dir.join("prefs.md"), "# Slowpage Prefs\n").unwrap();
+
+    let mut updated_domains = shell.ls("/mnt/mem").await.unwrap();
+    updated_domains.sort();
+    assert_eq!(
+        updated_domains,
+        vec![
+            "app:slowpage".to_string(),
+            "continuity".to_string(),
+            "default".to_string(),
+            "personal".to_string(),
+            "project:demo-proj".to_string(),
+            "project:late-proj".to_string(),
+        ]
+    );
+    let late_project_md = String::from_utf8(
+        shell
+            .cat("/mnt/mem/project:late-proj/notes.md")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        late_project_md.contains("Late Project"),
+        "{late_project_md}"
+    );
+    let late_app_md =
+        String::from_utf8(shell.cat("/mnt/mem/app:slowpage/prefs.md").await.unwrap()).unwrap();
+    assert!(late_app_md.contains("Slowpage Prefs"), "{late_app_md}");
+    assert_eq!(
+        shell
+            .write("/mnt/mem/project:late-proj/notes.md", b"no write")
+            .await
+            .unwrap_err(),
+        ErrorCode::NoAccess
+    );
+    // Root Agent remains strictly confined and still cannot observe `/mnt/mem`.
+    assert_eq!(
+        root_shell.ls("/mnt/mem").await.unwrap_err(),
+        ErrorCode::NotFound
+    );
+    // Removing a post-boot domain unmounts it immediately on the next read.
+    std::fs::remove_dir_all(&late_project_dir).unwrap();
+    assert!(
+        !shell
+            .ls("/mnt/mem")
+            .await
+            .unwrap()
+            .iter()
+            .any(|name| name == "project:late-proj")
+    );
+
     shutdown.cancel();
     server.await.unwrap().unwrap();
 }

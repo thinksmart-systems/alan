@@ -234,6 +234,16 @@ impl Store {
         self.refresh_quartermaster_for_boot(key);
     }
 
+    /// Refresh `Quartermaster` keeping the currently displayed Host if it is still live,
+    /// and rebinding to the active live Host only when unbound or after that Host disconnected.
+    pub fn refresh_quartermaster_preserving_live_bound(&self) {
+        if let Some(key) = self.quartermaster_bound_boot_key() {
+            self.refresh_quartermaster_for_boot(key);
+        } else {
+            self.refresh_quartermaster();
+        }
+    }
+
     /// Refresh `/mnt/package/installed/*` strictly on `key` (preserving the displayed Host).
     pub(crate) fn refresh_quartermaster_for_boot(&self, key: String) {
         if !self.is_live_boot_key(&key) {
@@ -528,13 +538,8 @@ impl Store {
             return;
         }
         let Some(key) = self
-            .quartermaster_bound_boot_key()
-            .or_else(|| self.live_system_boot_key())
+            .require_quartermaster_bound_boot("Connect to a running Alan Host to browse mounts")
         else {
-            self.toast.set(Some((
-                "Connect to a running Alan Host to browse mounts".into(),
-                false,
-            )));
             return;
         };
         self.browse(key, clean.to_string());

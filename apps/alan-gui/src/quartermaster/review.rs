@@ -51,7 +51,7 @@ pub(super) fn held_upgrade_banner(store: Store, pkg: &InstalledPackageView) -> V
                 )
                 .child(view().flex_1())
                 .child(button_sized("Open Full Diff ↗", Tone::Plain, BtnSize::Xs, move || {
-                    store.open_quartermaster_review(jump_id.clone());
+                    store.open_bound_quartermaster_review(jump_id.clone());
                 })),
         )
         .child(small(

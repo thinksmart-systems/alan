@@ -14,6 +14,8 @@ use alan_service_manager::{
 };
 use anyhow::{Context, Result, bail};
 
+#[path = "boot/local_memory.rs"]
+mod local_memory;
 #[path = "boot/workstation.rs"]
 mod workstation;
 
@@ -415,10 +417,11 @@ impl HostBootConfig {
         self
     }
 
-    /// Mount every existing Memory domain under `stores_root` read-only onto Local Entry
-    /// (`/mnt/mem/<domain.label()>`) without expanding Agent Process namespaces.
+    /// Mount every existing (and future) Memory domain under `stores_root` read-only onto Local
+    /// Entry (`/mnt/mem/<domain.label()>`) without expanding Agent Process namespaces.
     pub fn with_local_memory_stores(mut self, stores_root: &Path) -> Result<Self> {
-        self.service_manager.local_memory_fs = build_multi_domain_memory_fs(stores_root)?;
+        self.service_manager.local_memory_fs =
+            Some(local_memory::build_multi_domain_memory_fs(stores_root)?);
         Ok(self)
     }
 
@@ -805,35 +808,11 @@ fn bind_product_memory(store: &SystemStorePaths, manager: &mut ServiceManagerCon
         &domain,
     )?;
     if manager.local_memory_fs.is_none() {
-        manager.local_memory_fs = build_multi_domain_memory_fs(&store.memory_stores()?)?;
+        manager.local_memory_fs = Some(local_memory::build_multi_domain_memory_fs(
+            &store.memory_stores()?,
+        )?);
     }
     Ok(())
-}
-
-fn build_multi_domain_memory_fs(
-    stores_root: &Path,
-) -> Result<Option<Arc<dyn alan_ap::FileServer>>> {
-    let domains = alan_agent_engine::list_existing_memory_domains(stores_root)?;
-    if domains.is_empty() {
-        return Ok(None);
-    }
-    let mut ns = Namespace::new();
-    for domain in domains {
-        let dir = alan_agent_engine::resolve_domain_store_dir(stores_root, &domain)?;
-        let fs = alan_hostfs::HostDirFs::new(&dir, alan_hostfs::HostDirAccess::ReadOnly)
-            .with_context(|| {
-                format!(
-                    "failed to open read-only Memory Store backing for domain `{}`",
-                    domain.label()
-                )
-            })?;
-        ns.mount(
-            &format!("/{}", domain.label()),
-            InProcessTransport::new(Arc::new(fs)),
-            Access::ReadOnly,
-        );
-    }
-    Ok(Some(Arc::new(alan_kernel::MountFs::new(ns))))
 }
 
 fn bind_memory(

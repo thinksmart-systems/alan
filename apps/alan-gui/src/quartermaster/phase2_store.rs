@@ -23,26 +23,57 @@ impl Store {
     }
 
     /// Open `Quartermaster` directly on the `Reviews` sub-view, optionally focusing one
-    /// Agent-staged package or held upgrade by `staged_id` (used from Yield confirmation cards).
+    /// staged package or held upgrade by `staged_id`. Preserves an already-bound Host when set
+    /// (failing closed if disconnected) rather than silently switching to another focused Host.
     pub fn open_quartermaster_review(&self, staged_id: Option<String>) {
-        self.open_quartermaster_review_for_boot(None, staged_id);
+        let bound = self
+            .quartermaster
+            .with_untracked(|qm| qm.bound_boot.clone());
+        if bound.is_some() {
+            self.open_bound_quartermaster_review(staged_id);
+        } else {
+            self.open_quartermaster_review_for_boot(None, staged_id);
+        }
+    }
+
+    /// Navigate from an in-tile Quartermaster control (e.g. `"Open Full Diff ↗"`) to `Reviews`,
+    /// strictly preserving the tile's currently displayed Host (`bound_boot`) and failing closed
+    /// if that Host is disconnected rather than rebinding to another focused Host.
+    pub fn open_bound_quartermaster_review(&self, staged_id: Option<String>) {
+        let Some(key) = self.require_quartermaster_bound_boot(
+            "Connect to an Alan Host before opening package reviews.",
+        ) else {
+            return;
+        };
+        self.open_quartermaster_review_for_boot(Some(key), staged_id);
     }
 
     /// Open `Quartermaster` directly on `Reviews`, binding strictly to `boot_key` when provided
-    /// (so Yield confirmation cards always inspect the exact Host that emitted the Yield).
+    /// (so Yield confirmation cards and in-tile links always inspect the exact originating Host
+    /// and fail closed if that Host disconnected).
     pub fn open_quartermaster_review_for_boot(
         &self,
         boot_key: Option<String>,
         staged_id: Option<String>,
     ) {
-        self.desktop.menu.set(None);
-        self.quartermaster_open.set(true);
-        self.open_tile(Target::Quartermaster, false);
-        // Bind/reset the Host BEFORE setting the requested `staged_id`, so first-open and
-        // cross-Host transitions preserve the requested review selection when `RemoteStateLoaded` arrives.
-        if let Some(key) = boot_key.filter(|k| self.is_live_boot_key(k)) {
+        if let Some(key) = boot_key {
+            if !self.is_live_boot_key(&key) {
+                self.toast.set(Some((
+                    "The Host for this review is no longer connected — refresh to rebind.".into(),
+                    false,
+                )));
+                return;
+            }
+            self.desktop.menu.set(None);
+            self.quartermaster_open.set(true);
+            self.open_tile(Target::Quartermaster, false);
+            // Bind/reset the Host BEFORE setting the requested `staged_id`, so first-open and
+            // cross-Host transitions preserve the requested review selection when `RemoteStateLoaded` arrives.
             self.refresh_quartermaster_for_boot(key);
         } else {
+            self.desktop.menu.set(None);
+            self.quartermaster_open.set(true);
+            self.open_tile(Target::Quartermaster, false);
             self.refresh_quartermaster();
         }
         self.quartermaster.update(|qm| {
@@ -68,15 +99,17 @@ impl Store {
     }
 
     /// Refresh `/mnt/package/{taps,lock,staged}` over `aP` on the tile's bound Host.
+    /// Fails closed when the displayed Host disconnected instead of silently switching Hosts.
     pub fn refresh_quartermaster_remote(&self) {
-        if let Some(key) = self.quartermaster_bound_boot_key() {
-            self.send(Intent::Quartermaster(QuartermasterIntent {
-                key,
-                op: QuartermasterOp::Phase2(QuartermasterPhase2Op::RefreshRemoteState),
-            }));
-        } else {
-            self.refresh_quartermaster();
-        }
+        let Some(key) = self.require_quartermaster_bound_boot(
+            "Connect to an Alan Host before refreshing remote Taps and reviews.",
+        ) else {
+            return;
+        };
+        self.send(Intent::Quartermaster(QuartermasterIntent {
+            key,
+            op: QuartermasterOp::Phase2(QuartermasterPhase2Op::RefreshRemoteState),
+        }));
     }
 
     /// Register a signed Git-backed Tap. Without `confirm_fingerprint`, Package Service
@@ -773,6 +806,112 @@ mod review_selection_tests {
                     .quartermaster
                     .with_untracked(|qm| qm.manual_content.clone()),
                 Some("# Fresh A".into())
+            );
+        });
+    }
+
+    #[test]
+    fn in_tile_open_full_diff_and_actions_preserve_displayed_host_and_fail_closed_on_disconnect() {
+        use crate::state::Link;
+
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            crate::desktop::install(store);
+            (view(), store)
+        });
+
+        harness.with_agent(move |_| {
+            let mut rx = store.record_intents();
+            let host_a =
+                crate::agent_bridge::tests::mock_live_instance("boot-a", "/agent/1", "/agent/1");
+            let host_b =
+                crate::agent_bridge::tests::mock_live_instance("boot-b", "/agent/2", "/agent/2");
+            store.instances.set(vec![host_a, host_b]);
+            store.select_instance("boot-a");
+
+            // Bind Quartermaster & Memory to Host A, then focus an Agent on Host B.
+            store.open_quartermaster();
+            store.open_memory();
+            while rx.try_recv().is_ok() {}
+            store.select_instance("boot-b");
+            assert_eq!(store.focus.get_untracked().as_deref(), Some("boot-b"));
+
+            // 1. Clicking "Open Full Diff ↗" on Host A's held upgrade while Host B is focused
+            //    must keep Host A bound and select Host A's staged review.
+            store.open_bound_quartermaster_review(Some("stg-upg-a".into()));
+            store.quartermaster.with_untracked(|qm| {
+                assert_eq!(qm.bound_boot.as_deref(), Some("boot-a"));
+                assert_eq!(qm.phase2.section, QuartermasterSection::Reviews);
+                assert_eq!(qm.phase2.selected_review_id.as_deref(), Some("stg-upg-a"));
+            });
+            // Header Refresh + Namespace jump + Memory search submit while live all stay on Host A.
+            store.refresh_quartermaster_preserving_live_bound();
+            store.jump_to_namespace_mount("/mnt/github");
+            store.refresh_memory_preserving_live_bound();
+            store.refresh_bound_memory_ap();
+
+            let mut keys = Vec::new();
+            while let Ok(intent) = rx.try_recv() {
+                match intent {
+                    Intent::Quartermaster(qm) => keys.push(qm.key),
+                    Intent::Memory(mem) => keys.push(mem.key),
+                    Intent::Namespace { key, .. } => keys.push(key),
+                    _ => {}
+                }
+            }
+            assert_eq!(keys.len(), 5, "expected 5 Host-A intents, got {keys:?}");
+            assert!(
+                keys.iter().all(|k| k == "boot-a"),
+                "in-tile actions must stay bound to live Host A, never focused Host B: {keys:?}"
+            );
+
+            // 2. Disconnect Host A while Host B stays live -> every in-tile action fails closed!
+            store.instances.update(|list| {
+                if let Some(a) = list.iter_mut().find(|i| i.key() == "boot-a") {
+                    a.link = Link::Lost("disconnected".into());
+                }
+            });
+            store.quartermaster.update(|qm| {
+                qm.phase2.section = QuartermasterSection::Installed;
+                qm.phase2.selected_review_id = None;
+            });
+            store.open_bound_quartermaster_review(Some("stg-upg-a".into()));
+            store.open_quartermaster_review_for_boot(
+                Some("boot-a".into()),
+                Some("stg-upg-a".into()),
+            );
+            store.jump_to_namespace_mount("/mnt/github");
+            store.refresh_quartermaster_remote();
+            store.set_memory_domain("personal".into());
+            store.set_memory_query("release".into());
+            store.refresh_bound_memory_ap();
+
+            assert!(
+                rx.try_recv().is_err(),
+                "disconnected bound Host must fail closed with zero intents to Host B"
+            );
+            store.quartermaster.with_untracked(|qm| {
+                assert_eq!(qm.bound_boot.as_deref(), Some("boot-a"));
+                assert_eq!(qm.phase2.section, QuartermasterSection::Installed);
+                assert_eq!(qm.phase2.selected_review_id, None);
+            });
+            assert_eq!(
+                store.memory.with_untracked(|m| m.bound_boot.clone()),
+                Some("boot-a".into())
+            );
+
+            // 3. Explicit header Refresh after disconnect rebinds cleanly to live Host B.
+            store.refresh_quartermaster_preserving_live_bound();
+            store.refresh_memory_preserving_live_bound();
+            assert_eq!(
+                store
+                    .quartermaster
+                    .with_untracked(|qm| qm.bound_boot.clone()),
+                Some("boot-b".into())
+            );
+            assert_eq!(
+                store.memory.with_untracked(|m| m.bound_boot.clone()),
+                Some("boot-b".into())
             );
         });
     }

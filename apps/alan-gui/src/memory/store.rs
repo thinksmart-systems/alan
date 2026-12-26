@@ -89,11 +89,7 @@ impl Store {
         self.memory.update(|m| {
             m.domain = domain;
         });
-        if let Some(key) = self.memory_bound_boot_key() {
-            self.refresh_memory_ap_for_boot(key);
-        } else {
-            self.refresh_memory_ap();
-        }
+        self.refresh_bound_memory_ap();
     }
 
     /// Update the Memory search query and refresh BM25/CJK results over `aP` on the tile's bound Host.
@@ -101,6 +97,30 @@ impl Store {
         self.memory.update(|m| {
             m.query = query;
         });
+        self.refresh_bound_memory_ap();
+    }
+
+    /// Refresh `/mnt/mem` strictly on the tile's bound Host, failing closed when a previously
+    /// bound Host disconnected instead of silently switching to another focused Host.
+    pub fn refresh_bound_memory_ap(&self) {
+        if let Some(key) = self.memory_bound_boot_key() {
+            self.refresh_memory_ap_for_boot(key);
+            return;
+        }
+        let had_bound = self.memory.with_untracked(|m| m.bound_boot.is_some());
+        if had_bound {
+            self.toast.set(Some((
+                "The Host shown in Memory is no longer connected — refresh to rebind.".into(),
+                false,
+            )));
+        } else {
+            self.refresh_memory_ap();
+        }
+    }
+
+    /// Refresh `Memory` keeping the currently displayed Host if it is still live,
+    /// and rebinding to the active live Host only when unbound or after that Host disconnected.
+    pub fn refresh_memory_preserving_live_bound(&self) {
         if let Some(key) = self.memory_bound_boot_key() {
             self.refresh_memory_ap_for_boot(key);
         } else {

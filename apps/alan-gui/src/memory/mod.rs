@@ -281,7 +281,7 @@ fn header(store: Store) -> View {
                 )
                 .child(view().flex_1())
                 .child(button_sized("Refresh", Tone::Plain, BtnSize::Xs, move || {
-                    store.refresh_memory_ap()
+                    store.refresh_memory_preserving_live_bound()
                 })),
         )
         .child(
@@ -314,7 +314,7 @@ fn header(store: Store) -> View {
                 .text_size(px(ts::BODY))
                 .placeholder("Search memory (BM25 + CJK)…")
                 .value(move || store.memory.with(|m| m.query.clone()))
-                .on_submit(move |_: &str| store.refresh_memory_ap());
+                .on_submit(move |_: &str| store.refresh_bound_memory_ap());
             let bound = if let Some(parts) = use_part::<InputParts>(ids::MEMORY_QUERY) {
                 parts.bind_input(search_field)
             } else {
