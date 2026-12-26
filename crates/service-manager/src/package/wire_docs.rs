@@ -63,6 +63,9 @@ pub struct PackageCapabilityBill {
     /// Sorted unique outbound network domains declared across all facets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network_domains: Vec<String>,
+    /// Sorted mount/command paths declaring `allow_network = true` without a domain allowlist.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unrestricted_network_targets: Vec<String>,
     /// Sorted unique Host Store credentials required across all facets (never raw values).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_secrets: Vec<RequiredSecretBill>,

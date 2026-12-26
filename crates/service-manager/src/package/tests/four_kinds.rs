@@ -419,3 +419,170 @@ credential_id = "{bad_cred}"
         assert!(!res.success, "expected rejection for {bad_cred}");
     }
 }
+
+#[test]
+fn removing_service_domain_allowlist_holds_sync_and_remote_upgrade_for_review() {
+    use chrono::{Duration, Utc};
+
+    use super::phase2_tuf_and_taps::{MockRemoteFixture, SignedTapHarness};
+    use crate::package::materializer::materialize_in_memory;
+    use crate::package::tuf::TapTargetEntry;
+
+    let make_mcp_snap = |version: &str, domains_line: &str| PackageSnapshot {
+        source_name: "net-mcp".to_string(),
+        entries: vec![
+            PackageSnapshotEntry {
+                path: "alan-package.toml".to_string(),
+                bytes: format!(
+                    r#"schema_version = 2
+version = "{version}"
+
+[[services]]
+id = "bridge"
+protocol = "mcp"
+allow_network = true
+{domains_line}
+
+[services.transport]
+type = "stdio"
+command = "bin/server.sh"
+"#
+                )
+                .into_bytes(),
+                executable: false,
+            },
+            PackageSnapshotEntry {
+                path: "bin/server.sh".to_string(),
+                bytes: b"#!/bin/sh\nexit 0\n".to_vec(),
+                executable: true,
+            },
+        ],
+    };
+
+    let restricted = make_mcp_snap("1.0.0", r#"network_domains = ["api.example.com"]"#);
+    let unrestricted = make_mcp_snap("2.0.0", "network_domains = []");
+
+    // 1. Bound Active package replaced via direct `sync` dropping `network_domains` -> HELD!
+    let service = PackageService::ephemeral().unwrap();
+    let inst = service
+        .execute(PackageCommand::Install {
+            request_id: "dom-inst".into(),
+            package_id: "net-mcp".into(),
+            snapshot: restricted.clone(),
+        })
+        .unwrap();
+    assert!(inst.success, "{}", inst.message);
+    let rev_v1 = service.resolve("net-mcp").unwrap().revision;
+    service
+        .bind_for_root("net-mcp", RootBindingMode::Active, None)
+        .unwrap();
+
+    let held_sync = service
+        .execute(PackageCommand::Sync {
+            request_id: "dom-sync-unrestrict".into(),
+            packages: vec![PackageSyncEntry {
+                package_id: "net-mcp".into(),
+                snapshot: unrestricted.clone(),
+            }],
+            prune: false,
+        })
+        .unwrap();
+    assert!(held_sync.success, "{}", held_sync.message);
+    assert_eq!(held_sync.action, "upgrade_held");
+    let diff = held_sync
+        .capability_diff
+        .as_ref()
+        .expect("capability_diff present");
+    assert!(diff.expands_authority);
+    assert!(diff.network_unrestricted);
+    assert_eq!(service.resolve("net-mcp").unwrap().revision, rev_v1);
+
+    // 2. Signed remote `upgrade_remote` dropping `network_domains` -> ALSO HELD!
+    let tap = SignedTapHarness::new("https://tap.dom.example", 83);
+    let fixture = Arc::new(MockRemoteFixture::default());
+    let (_, m1) = materialize_in_memory(&restricted).unwrap();
+    let (_, m2) = materialize_in_memory(&unrestricted).unwrap();
+    let t1 = TapTargetEntry {
+        id: "net-mcp".into(),
+        version: "1.0.0".into(),
+        description: None,
+        facets: vec!["mcp_bridge".into()],
+        network_domains: vec!["api.example.com".into()],
+        artifact_url: "https://tap.dom.example/artifacts/net-mcp-1.0.0".into(),
+        commit: "1111111111111111111111111111111111111111".into(),
+        tree_sha256: m1.tree_fingerprint,
+        attestation: None,
+    };
+    let t2 = TapTargetEntry {
+        id: "net-mcp".into(),
+        version: "2.0.0".into(),
+        description: None,
+        facets: vec!["mcp_bridge".into()],
+        network_domains: Vec::new(),
+        artifact_url: "https://tap.dom.example/artifacts/net-mcp-2.0.0".into(),
+        commit: "2222222222222222222222222222222222222222".into(),
+        tree_sha256: m2.tree_fingerprint,
+        attestation: None,
+    };
+    fixture.put_snapshot(&t1.artifact_url, restricted);
+    fixture.put_snapshot(&t2.artifact_url, unrestricted);
+    tap.publish(
+        &fixture,
+        1,
+        Utc::now() + Duration::hours(12),
+        BTreeMap::from([("net-mcp".into(), t1)]),
+    );
+    let remote_svc = PackageService::ephemeral()
+        .unwrap()
+        .with_remote_fetcher(fixture.clone());
+    assert!(
+        remote_svc
+            .execute(PackageCommand::TapAdd {
+                request_id: "dom-tap-add".into(),
+                alias: "domtap".into(),
+                url: tap.base_url.clone(),
+                confirm_fingerprint: Some(tap.root_fp.clone()),
+            })
+            .unwrap()
+            .success
+    );
+    assert!(
+        remote_svc
+            .execute(PackageCommand::InstallRemote {
+                request_id: "dom-remote-inst".into(),
+                package_ref: "domtap/net-mcp".into(),
+                expected_tree_sha256: None,
+            })
+            .unwrap()
+            .success
+    );
+    let remote_rev_v1 = remote_svc.resolve("domtap-net-mcp").unwrap().revision;
+    tap.publish(
+        &fixture,
+        2,
+        Utc::now() + Duration::hours(12),
+        BTreeMap::from([("net-mcp".into(), t2)]),
+    );
+    assert!(
+        remote_svc
+            .execute(PackageCommand::TapSync {
+                request_id: "dom-tap-sync".into(),
+                alias: Some("domtap".into()),
+            })
+            .unwrap()
+            .success
+    );
+    let held_remote = remote_svc
+        .execute(PackageCommand::UpgradeRemote {
+            request_id: "dom-remote-upg".into(),
+            package_ref: "domtap/net-mcp".into(),
+        })
+        .unwrap();
+    assert!(held_remote.success, "{}", held_remote.message);
+    assert_eq!(held_remote.action, "upgrade_held");
+    assert!(held_remote.capability_diff.unwrap().network_unrestricted);
+    assert_eq!(
+        remote_svc.resolve("domtap-net-mcp").unwrap().revision,
+        remote_rev_v1
+    );
+}

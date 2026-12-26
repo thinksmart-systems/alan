@@ -48,6 +48,9 @@ pub struct CapabilityDiff {
     /// True when `allow_network` widened from `false` to `true`.
     #[serde(default)]
     pub network_enabled: bool,
+    /// True when a network-enabled target dropped its `network_domains` allowlist (restricted -> unrestricted).
+    #[serde(default)]
+    pub network_unrestricted: bool,
     /// Newly required Host Store credentials.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub added_secrets: Vec<RequiredSecretBill>,
@@ -69,6 +72,23 @@ pub struct CapabilityDiff {
     /// Risk flags eliminated by the upgrade.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_risk_flags: Vec<PackageRiskFlag>,
+}
+
+/// Returns sorted mount/command paths that enable outbound networking without a `network_domains`
+/// allowlist (meaning runtime confinement permits unrestricted outbound egress).
+pub fn unrestricted_network_targets_for_facets(facets: &PackageFacets) -> Vec<String> {
+    let mut targets = BTreeSet::new();
+    for cmd in &facets.commands {
+        if cmd.allow_network && cmd.network_domains.is_empty() {
+            targets.insert(format!("/bin/{}", cmd.name));
+        }
+    }
+    for svc in &facets.services {
+        if svc.allow_network && svc.network_domains.is_empty() {
+            targets.insert(svc.mount_path());
+        }
+    }
+    targets.into_iter().collect()
 }
 
 /// Derives the conservative `requested_access` tier (`"none"`, `"read_only"`, or `"read_write"`)
@@ -175,6 +195,28 @@ pub fn compute_capability_diff(
     let removed_risk_flags: Vec<PackageRiskFlag> =
         old_risks.difference(&new_risks).copied().collect();
 
+    let old_unrestricted: BTreeSet<&str> = old
+        .unrestricted_network_targets
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let new_unrestricted: BTreeSet<&str> = new
+        .unrestricted_network_targets
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let added_unrestricted: Vec<String> = new_unrestricted
+        .difference(&old_unrestricted)
+        .map(|s| (*s).to_string())
+        .collect();
+    let legacy_dropped_allowlist = old.unrestricted_network_targets.is_empty()
+        && new.unrestricted_network_targets.is_empty()
+        && old.allow_network
+        && new.allow_network
+        && !old.network_domains.is_empty()
+        && new.network_domains.is_empty();
+    let network_unrestricted = !added_unrestricted.is_empty() || legacy_dropped_allowlist;
+
     let network_enabled = !old.allow_network && new.allow_network;
     let old_access = old.requested_access.as_str();
     let new_access = new.requested_access.as_str();
@@ -215,6 +257,14 @@ pub fn compute_capability_diff(
             added_network_domains.join(", ")
         ));
     }
+    if !added_unrestricted.is_empty() {
+        reasons.push(format!(
+            "removes outbound domain allowlist (unrestricted network): {}",
+            added_unrestricted.join(", ")
+        ));
+    } else if legacy_dropped_allowlist {
+        reasons.push("removes outbound domain allowlist (unrestricted network)".to_string());
+    }
     if !added_secrets.is_empty() {
         let ids: Vec<&str> = added_secrets
             .iter()
@@ -244,6 +294,7 @@ pub fn compute_capability_diff(
         added_network_domains,
         removed_network_domains,
         network_enabled,
+        network_unrestricted,
         added_secrets,
         removed_secrets,
         access_escalated,
@@ -251,5 +302,76 @@ pub fn compute_capability_diff(
         new_requested_access,
         added_risk_flags,
         removed_risk_flags,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removing_domain_allowlist_from_network_enabled_bill_expands_authority() {
+        // 1. Legacy bill without `unrestricted_network_targets`: restricted -> unrestricted is expansion.
+        let old = PackageCapabilityBill {
+            allow_network: true,
+            network_domains: vec!["api.example.com".to_string()],
+            ..Default::default()
+        };
+        let new = PackageCapabilityBill {
+            allow_network: true,
+            network_domains: Vec::new(),
+            ..Default::default()
+        };
+        let diff = compute_capability_diff(&old, &new);
+        assert!(diff.expands_authority);
+        assert!(diff.network_unrestricted);
+        assert!(
+            diff.expansion_reasons
+                .iter()
+                .any(|r| r.contains("unrestricted network")),
+            "{:?}",
+            diff.expansion_reasons
+        );
+
+        // 2. Narrowing (disabling network altogether) is NOT an expansion.
+        let offline = PackageCapabilityBill {
+            allow_network: false,
+            network_domains: Vec::new(),
+            ..Default::default()
+        };
+        let narrowed = compute_capability_diff(&old, &offline);
+        assert!(!narrowed.expands_authority);
+        assert!(!narrowed.network_unrestricted);
+
+        // 3. Multi-service package: dropping allowlist on ONE service while another stays restricted
+        //    still detects expansion via `unrestricted_network_targets`.
+        let old_multi = PackageCapabilityBill {
+            allow_network: true,
+            network_domains: vec!["a.example".to_string(), "b.example".to_string()],
+            unrestricted_network_targets: Vec::new(),
+            ..Default::default()
+        };
+        let new_multi = PackageCapabilityBill {
+            allow_network: true,
+            network_domains: vec!["a.example".to_string()],
+            unrestricted_network_targets: vec!["/mnt/mcp/svc-b".to_string()],
+            ..Default::default()
+        };
+        let multi_diff = compute_capability_diff(&old_multi, &new_multi);
+        assert!(multi_diff.expands_authority);
+        assert!(multi_diff.network_unrestricted);
+        assert!(
+            multi_diff
+                .expansion_reasons
+                .iter()
+                .any(|r| r.contains("/mnt/mcp/svc-b")),
+            "{:?}",
+            multi_diff.expansion_reasons
+        );
+
+        // 4. Keeping the same unrestricted target is NOT an expansion.
+        let same_unrestricted = compute_capability_diff(&new_multi, &new_multi);
+        assert!(!same_unrestricted.expands_authority);
+        assert!(!same_unrestricted.network_unrestricted);
     }
 }

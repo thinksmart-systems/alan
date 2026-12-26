@@ -8,7 +8,7 @@ use alan_agent_engine::tools::ToolCapability;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::diff::requested_access_for_facets;
+use super::diff::{requested_access_for_facets, unrestricted_network_targets_for_facets};
 use super::wire_docs::{PackageCapabilityBill, RequiredSecretBill, RequiredSecretKind};
 
 /// Materializer schema tag written on pre-existing manifestless skill packages.
@@ -428,7 +428,7 @@ pub struct McpPackageExport {
     pub transport: McpTransportSpec,
     /// Conservative Tool governance capability assigned to calls on this server.
     pub capability: ToolCapability,
-    /// Declared outbound host/domain allowlist enforced by the loopback proxy when networking is enabled.
+    /// Declared outbound domain allowlist enforced by the loopback proxy when networking is enabled.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network_domains: Vec<String>,
     /// Named Host Store secrets projected into the confined subprocess environment.
@@ -718,6 +718,7 @@ impl PackageFacets {
                 .collect(),
             allow_network: self.allows_network(),
             network_domains: self.network_domains(),
+            unrestricted_network_targets: unrestricted_network_targets_for_facets(self),
             required_secrets: self.required_secrets_bill(),
             requested_access: requested_access_for_facets(self).to_string(),
             risk_flags: risk_flags.to_vec(),
