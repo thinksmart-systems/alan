@@ -1,5 +1,5 @@
 //! Main pane: the Root-First conversation
-//! stage (collapsed action summaries, subagent rows, honest Handoff Receipts)
+//! stage (collapsed action summaries, honest Handoff Receipts)
 //! and the keyboard-first Composer.
 
 use std::path::{Path, PathBuf};
@@ -521,7 +521,6 @@ fn stage_conversation(store: Store) -> View {
                                     move || {
                                         column()
                                             .gap(px(0.))
-                                            .child(process_receipts(store))
                                             .child(transcript(store))
                                             .child(handoff_receipt(store))
                                     },
@@ -693,93 +692,6 @@ fn project_launchpad(store: Store) -> View {
         .child(starting_banner)
         .child(when(is_missing, move || missing_card.clone()))
         .child(when(move || !is_missing(), move || ready_body.clone()))
-}
-
-/// Live child Agent Processes, one row each; click to focus.
-fn process_receipts(store: Store) -> View {
-    let children = computed(move || {
-        store
-            .with_focused(|i| {
-                let fk = i.key().to_string();
-                let active_agent = i.agent_path();
-                i.snap
-                    .processes
-                    .iter()
-                    .filter(|p| p.agent_path != i.snap.root_agent && p.status != "exited")
-                    .map(|p| {
-                        let mut row = p.clone();
-                        row.status = i.agent_status(&p.agent_path).into();
-                        (fk.clone(), active_agent.clone(), row)
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-    });
-    view().child(when(
-        move || !children.with(Vec::is_empty),
-        move || {
-            column()
-                .gap(px(8.0))
-                .child(section("Subagents"))
-                .child(card().overflow_hidden().child(each(
-                    move || children.get(),
-                    |(fk, cur, p)| {
-                        (
-                            fk.clone(),
-                            cur.clone(),
-                            p.agent_path.clone(),
-                            p.title.clone(),
-                            p.status.clone(),
-                        )
-                    },
-                    move |proc_item, idx| {
-                        let (fk, cur, p) = proc_item.get();
-                        let target = p.agent_path.clone();
-                        let seed = p.agent_path.clone();
-                        let p_status = p.status.clone();
-                        let p_status_badge = p.status.clone();
-                        let active = cur == p.agent_path;
-                        let title_text = if p.title.trim().is_empty() {
-                            "Process".to_string()
-                        } else {
-                            p.title.clone()
-                        };
-                        let pid_tip = format!("Process #{} · {}", p.pid, p.agent_path);
-                        column()
-                            .gap(px(0.0))
-                            .child(when(move || idx.get() > 0, divider_h))
-                            .child(
-                                row()
-                                    .px(px(12.0))
-                                    .h(px(40.0))
-                                    .gap(px(10.0))
-                                    .cursor_pointer()
-                                    .tooltip(crate::desktop::hint(pid_tip))
-                                    .bg(move || {
-                                        if active {
-                                            ink::accent_wash()
-                                        } else {
-                                            ink::clear()
-                                        }
-                                    })
-                                    .hover(|s| s.bg(ink::hover()))
-                                    .on_press(move || store.reveal_process(&fk, &target))
-                                    .child(avatar::agent_avatar(
-                                        seed,
-                                        move || p_status.clone(),
-                                        16.0,
-                                    ))
-                                    .child(
-                                        body(title_text).font_weight(FontWeight::MEDIUM).truncate(),
-                                    )
-                                    .child(view().flex_1())
-                                    .child(status(move || p_status_badge.clone()))
-                                    .child(caption(if active { "Viewing" } else { "Open" })),
-                            )
-                    },
-                )))
-        },
-    ))
 }
 
 fn lost_banner(store: Store) -> View {

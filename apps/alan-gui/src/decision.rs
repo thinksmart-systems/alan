@@ -96,7 +96,7 @@ fn format_request_copy(request: &PendingRequest) -> (String, Option<String>, Opt
 
 /// Named child Workstream label when the request originates from a sibling/child
 /// agent with a meaningful name (omits generic "Subagent"/"Process" placeholders).
-fn child_workstream_name(store: Store, attention: &Attention) -> (bool, Option<String>) {
+pub(crate) fn child_workstream_name(store: Store, attention: &Attention) -> (bool, Option<String>) {
     store
         .with_focused(|inst| {
             let is_child = inst.key() == attention.key && inst.agent_path() != attention.agent;
