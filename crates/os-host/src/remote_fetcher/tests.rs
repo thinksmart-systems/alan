@@ -273,7 +273,7 @@ fn confined_fetcher_blocks_host_secret_reads_and_direct_non_proxy_network() {
         "secret contents leaked into stdout"
     );
 
-    // 2. Subprocess cannot bypass the proxy to hit another TCP port directly (Seatbelt blocks it).
+    // 2. Subprocess cannot bypass the proxy to hit another TCP port directly (Seatbelt/Landlock blocks it).
     let bypass_out = fetcher
         .run_confined_subprocess(
             Path::new("/usr/bin/curl"),

@@ -379,9 +379,12 @@ async fn phase2_cli_tofu_anti_typosquatting_stage_approve_verify_and_sync_locked
     .unwrap();
     assert!(
         tofu_out.contains("TOFU verification required"),
-        "{tofu_out}"
+        "expected TOFU verification prompt for third-party tap"
     );
-    assert!(tofu_out.contains(&community_tap.fingerprint), "{tofu_out}");
+    assert!(
+        tofu_out.contains(&community_tap.fingerprint),
+        "expected TOFU verification prompt to include root fingerprint"
+    );
 
     // Untrusted tap packages are NOT searchable or installable.
     let search_untrusted = run_q(
@@ -445,7 +448,7 @@ async fn phase2_cli_tofu_anti_typosquatting_stage_approve_verify_and_sync_locked
     .unwrap();
     assert!(
         trusted_out.contains("trusted tap `community`"),
-        "{trusted_out}"
+        "expected trust confirmation for community tap"
     );
 
     let list_taps = run_q(
@@ -458,7 +461,7 @@ async fn phase2_cli_tofu_anti_typosquatting_stage_approve_verify_and_sync_locked
     .unwrap();
     assert!(
         list_taps.contains("community [community] trust=trusted"),
-        "{list_taps}"
+        "expected trusted community tap in tap list output"
     );
 
     // 3. Anti-typosquatting: unqualified `hello` does NOT resolve from third-party `community` Tap.
