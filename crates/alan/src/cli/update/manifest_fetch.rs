@@ -1,8 +1,8 @@
 //! Bounded transient retry for release manifest fetching.
 
 use super::archive::is_valid_sha256_hex;
-use super::semver::SemVer;
-use super::{ReleaseChannel, ReleaseManifest, validate_http_url, validate_manifest_metadata};
+use super::semver::{SemVer, parse_semver};
+use super::{ReleaseChannel, ReleaseManifest, validate_http_url};
 use anyhow::{Context, Result, anyhow, ensure};
 use reqwest::StatusCode;
 use std::time::Duration;
@@ -128,6 +128,80 @@ fn validate_manifest(
     }
 
     Ok(())
+}
+
+pub(crate) fn validate_manifest_metadata(
+    manifest: &ReleaseManifest,
+    requested_ver: Option<&SemVer>,
+    expected_channel: Option<ReleaseChannel>,
+) -> Result<(SemVer, ReleaseChannel)> {
+    ensure!(
+        manifest.schema_version == 1,
+        "unsupported release manifest schema_version `{}` (expected 1)",
+        manifest.schema_version
+    );
+    ensure!(
+        manifest.product == "alan",
+        "unexpected release manifest product `{}` (expected `alan`)",
+        manifest.product
+    );
+    let manifest_channel = ReleaseChannel::parse(&manifest.channel)
+        .with_context(|| format!("invalid release manifest channel `{}`", manifest.channel))?;
+    if let Some(expected) = expected_channel {
+        ensure!(
+            manifest_channel == expected,
+            "release manifest channel `{}` does not match expected channel `{}`",
+            manifest_channel.as_str(),
+            expected.as_str()
+        );
+    }
+
+    let manifest_ver = parse_semver(&manifest.version)
+        .with_context(|| format!("invalid manifest version `{}`", manifest.version))?;
+    ensure!(
+        !manifest.tag.trim().is_empty(),
+        "release manifest `tag` cannot be empty"
+    );
+
+    match manifest_channel {
+        ReleaseChannel::Stable => {
+            let tag_ver = parse_semver(&manifest.tag)
+                .with_context(|| format!("invalid manifest tag `{}`", manifest.tag))?;
+            ensure!(
+                tag_ver == manifest_ver,
+                "release manifest tag `{}` does not match version `{}`",
+                manifest.tag,
+                manifest.version
+            );
+        }
+        ReleaseChannel::Beta => {
+            ensure!(
+                !manifest_ver.pre.is_empty(),
+                "beta release manifest version `{}` must include a pre-release identifier",
+                manifest.version
+            );
+            if manifest.tag.trim() != "beta" {
+                let tag_ver = parse_semver(&manifest.tag)
+                    .with_context(|| format!("invalid beta manifest tag `{}`", manifest.tag))?;
+                ensure!(
+                    tag_ver == manifest_ver,
+                    "beta release manifest tag `{}` does not match version `{}`",
+                    manifest.tag,
+                    manifest.version
+                );
+            }
+        }
+    }
+
+    if let Some(req) = requested_ver {
+        ensure!(
+            &manifest_ver == req,
+            "requested version `{req}` does not match release manifest version `{}`",
+            manifest.version
+        );
+    }
+
+    Ok((manifest_ver, manifest_channel))
 }
 
 #[cfg(test)]

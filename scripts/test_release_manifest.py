@@ -790,6 +790,145 @@ class ReleaseManifestTests(unittest.TestCase):
                 require_host_targets=(target,),
             )
 
+    def test_channel_neutral_beta_app_and_promoted_stable_metadata(self) -> None:
+        beta_version = "0.1.15-beta.20261226.400"
+        target_sha = "c33f4bb86" + ("0" * 31)
+        self.populate_all_targets(version=beta_version, with_apple_proofs=True)
+        app_asset = f"Alan-{beta_version}-aarch64-apple-darwin.zip"
+        app_path = self.assets_dir / app_asset
+        # Channel-neutral beta Alan.app records base SemVer 0.1.15 in Info.plist + nsh/app.json.
+        app_sha, _ = self.make_app_zip(
+            app_path,
+            version="0.1.15",
+            extra_entry=(
+                "Alan.app/Contents/Resources/nsh/app.json",
+                json.dumps({"name": "Alan", "version": "0.1.15", "build": 400}).encode("utf-8"),
+            ),
+        )
+        (self.assets_dir / f"{app_asset}.sha256").write_text(
+            f"{app_sha}  {app_asset}\n", encoding="utf-8"
+        )
+        (self.assets_dir / "signing-proof-app-aarch64-apple-darwin.txt").write_text(
+            "app=Alan.app\nsigned=true\nnotarized=true\nnotary_status=Accepted\n",
+            encoding="utf-8",
+        )
+        (self.assets_dir / "notary-app-aarch64-apple-darwin.json").write_text(
+            json.dumps({"id": "app-neutral-1", "status": "Accepted"}) + "\n",
+            encoding="utf-8",
+        )
+
+        beta_manifest, _ = manifest_mod.build_release_manifest(
+            assets_dir=self.assets_dir,
+            version=beta_version,
+            tag="beta",
+            channel="beta",
+            commit="c33f4bb",
+            target_sha=target_sha,
+            require_app_targets=("aarch64-apple-darwin",),
+            require_apple_notarized=True,
+            verify_archives=True,
+        )
+        self.assertEqual(beta_manifest["commit"], "c33f4bb")
+        self.assertEqual(beta_manifest["target_sha"], target_sha)
+        self.assertNotIn("promoted_from", beta_manifest)
+
+        # Mismatched target_sha vs commit prefix fails closed.
+        with self.assertRaisesRegex(manifest_mod.ManifestError, "does not start with commit"):
+            manifest_mod.build_release_manifest(
+                assets_dir=self.assets_dir,
+                version=beta_version,
+                tag="beta",
+                channel="beta",
+                commit="abcdef0",
+                target_sha=target_sha,
+            )
+
+        # promoted_from is forbidden on beta channel.
+        with self.assertRaisesRegex(manifest_mod.ManifestError, "only valid for stable"):
+            manifest_mod.build_release_manifest(
+                assets_dir=self.assets_dir,
+                version=beta_version,
+                tag="beta",
+                channel="beta",
+                promoted_from=beta_version,
+            )
+
+        # Build promoted stable assets and validate binary_sha256 + promoted_from checks.
+        stable_dir = self.root / "stable-assets"
+        stable_dir.mkdir()
+        for target in manifest_mod.SUPPORTED_TARGETS:
+            bin_bytes = f"stable-bin-{target}\n".encode("utf-8")
+            bin_sha = hashlib.sha256(bin_bytes).hexdigest()
+            asset = f"alan-0.1.15-{target}.tar.gz"
+            digest, _ = make_tarball(
+                stable_dir / asset,
+                version="0.1.15",
+                target=target,
+                binary_bytes=bin_bytes,
+                manifest_override={
+                    "product": "alan-cli",
+                    "version": "0.1.15",
+                    "channel": "stable",
+                    "commit": "c33f4bb",
+                    "target": target,
+                    "binaries": ["alan"],
+                    "binary_sha256": bin_sha,
+                    "promoted_from": beta_version,
+                },
+            )
+            (stable_dir / f"{asset}.sha256").write_text(
+                f"{digest}  {asset}\n", encoding="utf-8"
+            )
+        stable_app_asset = "Alan-0.1.15-aarch64-apple-darwin.zip"
+        stable_app_sha, _ = self.make_app_zip(stable_dir / stable_app_asset, version="0.1.15")
+        (stable_dir / f"{stable_app_asset}.sha256").write_text(
+            f"{stable_app_sha}  {stable_app_asset}\n", encoding="utf-8"
+        )
+
+        stable_manifest, _ = manifest_mod.build_release_manifest(
+            assets_dir=stable_dir,
+            version="0.1.15",
+            tag="v0.1.15",
+            channel="stable",
+            commit="c33f4bb",
+            target_sha=target_sha,
+            promoted_from=beta_version,
+            require_app_targets=("aarch64-apple-darwin",),
+            verify_archives=True,
+        )
+        self.assertEqual(stable_manifest["target_sha"], target_sha)
+        self.assertEqual(stable_manifest["promoted_from"], beta_version)
+
+        # Tampered binary_sha256 in archive manifest.json fails verify_archives.
+        bad_asset = "alan-0.1.15-x86_64-unknown-linux-gnu.tar.gz"
+        bad_digest, _ = make_tarball(
+            stable_dir / bad_asset,
+            version="0.1.15",
+            target="x86_64-unknown-linux-gnu",
+            binary_bytes=b"actual-binary\n",
+            manifest_override={
+                "product": "alan-cli",
+                "version": "0.1.15",
+                "channel": "stable",
+                "target": "x86_64-unknown-linux-gnu",
+                "binaries": ["alan"],
+                "binary_sha256": "f" * 64,
+                "promoted_from": beta_version,
+            },
+        )
+        (stable_dir / f"{bad_asset}.sha256").write_text(
+            f"{bad_digest}  {bad_asset}\n", encoding="utf-8"
+        )
+        with self.assertRaisesRegex(manifest_mod.ManifestError, "binary_sha256"):
+            manifest_mod.build_release_manifest(
+                assets_dir=stable_dir,
+                version="0.1.15",
+                tag="v0.1.15",
+                channel="stable",
+                promoted_from=beta_version,
+                verify_archives=True,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -227,6 +227,11 @@ install:
 standalone-distribution-test:
     ./scripts/test-standalone-cli-distribution.sh
 
+# Run offline zero-rebuild beta-to-stable promotion tests
+promote-test:
+    python3 scripts/test_release_manifest.py
+    python3 scripts/test-promote-release.py
+
 # Check standalone release inputs without assembling an app bundle
 release-check:
     python3 scripts/build_artifacts.py run -- cargo check --locked -p alan --bin alan
