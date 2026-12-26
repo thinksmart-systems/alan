@@ -155,15 +155,26 @@ fi
 echo "[4/5] Installing systemd unit alan-workstation.service and alan-cloud wrapper..."
 UNIT_DEST="/etc/systemd/system/alan-workstation.service"
 DATA_DIR_ESCAPED="$DATA_DIR" awk '
-  BEGIN { dir = ENVIRON["DATA_DIR_ESCAPED"] }
+  BEGIN {
+    from = "/var/lib/alan"
+    from_len = length(from)
+    dir = ENVIRON["DATA_DIR_ESCAPED"]
+  }
   {
-    if (dir != "/var/lib/alan" && ($0 == "StateDirectory=alan" || $0 == "StateDirectoryMode=0700")) {
+    if (dir != from && ($0 == "StateDirectory=alan" || $0 == "StateDirectoryMode=0700")) {
       next
     }
-    while ((idx = index($0, "/var/lib/alan")) > 0) {
-      $0 = substr($0, 1, idx - 1) dir substr($0, idx + length("/var/lib/alan"))
+    if (dir == from) {
+      print
+      next
     }
-    print
+    rest = $0
+    out = ""
+    while ((idx = index(rest, from)) > 0) {
+      out = out substr(rest, 1, idx - 1) dir
+      rest = substr(rest, idx + from_len)
+    }
+    print out rest
   }
 ' "${SCRIPT_DIR}/alan-workstation.service" >"${UNIT_DEST}"
 chmod 0644 "${UNIT_DEST}"
@@ -171,7 +182,14 @@ chmod 0644 "${UNIT_DEST}"
 cat > /usr/local/bin/alan-cloud <<WRAPPER
 #!/usr/bin/env bash
 set -euo pipefail
-exec sudo -u alan \\
+if [[ "\$(id -un)" == "alan" ]]; then
+  exec env \\
+    HOME="${DATA_DIR}" \\
+    XDG_DATA_HOME="${DATA_DIR}/data" \\
+    XDG_RUNTIME_DIR="/run/alan-workstation" \\
+    /usr/local/bin/alan "\$@"
+fi
+exec sudo -u alan env \\
   HOME="${DATA_DIR}" \\
   XDG_DATA_HOME="${DATA_DIR}/data" \\
   XDG_RUNTIME_DIR="/run/alan-workstation" \\
