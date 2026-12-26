@@ -261,6 +261,7 @@ pub(crate) fn server_config(
     mcp_export: &crate::McpPackageExport,
     scratch: &std::path::Path,
     binding_allow_network: bool,
+    secret_resolver: Option<&dyn alan_agent_engine::tools::ToolSecretResolver>,
 ) -> anyhow::Result<McpServerConfig> {
     use crate::McpTransportSpec;
     use alan_agent_engine::runtime::mcp::{
@@ -273,15 +274,31 @@ pub(crate) fn server_config(
             args,
             env,
             allow_network,
-        } => McpTransportKind::Stdio(McpStdioTransportConfig {
-            executable: lease.content_file_path(command)?,
-            args: args.clone(),
-            env: env.clone(),
-            cwd: scratch_dir.clone(),
-            scratch_dir,
-            allow_network: *allow_network && binding_allow_network,
-        }),
+        } => {
+            let resolved_creds = crate::service_credentials::resolve_service_credentials(
+                &mcp_export.server_id,
+                &mcp_export.required_secrets,
+                mcp_export.required_adc.as_ref(),
+                secret_resolver,
+                &scratch_dir,
+            )?;
+            let mut merged_env = env.clone();
+            merged_env.extend(resolved_creds.env_pairs);
+            McpTransportKind::Stdio(McpStdioTransportConfig {
+                executable: lease.content_file_path(command)?,
+                args: args.clone(),
+                env: merged_env,
+                cwd: scratch_dir.clone(),
+                scratch_dir,
+                allow_network: *allow_network && binding_allow_network,
+            })
+        }
         McpTransportSpec::StreamableHttp { url, headers } => {
+            anyhow::ensure!(
+                mcp_export.required_secrets.is_empty() && mcp_export.required_adc.is_none(),
+                "MCP HTTP service `{}` does not support subprocess secret/ADC env injection",
+                mcp_export.server_id
+            );
             anyhow::ensure!(
                 binding_allow_network
                     || crate::connection::provider_packages::is_loopback_base_url(url),

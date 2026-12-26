@@ -479,7 +479,8 @@ command = "bin/mcp.sh"
         .as_mcp_export()
         .unwrap();
 
-    let denied_cfg = server_config(&stdio_lease, &stdio_export, scratch.path(), false).unwrap();
+    let denied_cfg =
+        server_config(&stdio_lease, &stdio_export, scratch.path(), false, None).unwrap();
     match denied_cfg.transport {
         McpTransportKind::Stdio(stdio) => assert!(
             !stdio.allow_network,
@@ -488,7 +489,8 @@ command = "bin/mcp.sh"
         other => panic!("expected stdio transport, got {other:?}"),
     }
 
-    let granted_cfg = server_config(&stdio_lease, &stdio_export, scratch.path(), true).unwrap();
+    let granted_cfg =
+        server_config(&stdio_lease, &stdio_export, scratch.path(), true, None).unwrap();
     match granted_cfg.transport {
         McpTransportKind::Stdio(stdio) => assert!(stdio.allow_network),
         other => panic!("expected stdio transport, got {other:?}"),
@@ -551,9 +553,9 @@ url = "http://127.0.0.1:9999/mcp"
         .unwrap();
 
     assert!(
-        server_config(&http_lease, &remote_export, scratch.path(), false).is_err(),
+        server_config(&http_lease, &remote_export, scratch.path(), false, None).is_err(),
         "non-loopback MCP HTTP endpoint must fail closed when binding.allow_network == false"
     );
-    assert!(server_config(&http_lease, &remote_export, scratch.path(), true).is_ok());
-    assert!(server_config(&http_lease, &local_export, scratch.path(), false).is_ok());
+    assert!(server_config(&http_lease, &remote_export, scratch.path(), true, None).is_ok());
+    assert!(server_config(&http_lease, &local_export, scratch.path(), false, None).is_ok());
 }

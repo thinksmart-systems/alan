@@ -671,6 +671,8 @@ for line in sys.stdin:
         entrypoint: "bin/server.py".into(),
         allow_network: true,
         network_domains: Vec::new(),
+        required_secrets: Vec::new(),
+        required_adc: None,
         timeout_secs: 5,
         max_message_bytes: 65536,
         descriptor_path: "fileservers/github/server.json".into(),

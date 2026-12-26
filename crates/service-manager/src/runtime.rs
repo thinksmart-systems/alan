@@ -852,10 +852,10 @@ async fn assemble_environment(inputs: AssembleInputs) -> Result<SupervisorEnviro
     })
     .await
     .context("join initial Package references")??;
-    let fileserver_manager = Arc::new(crate::FileserverManager::new(
-        package_service.clone(),
-        srvfs.clone(),
-    ));
+    let fileserver_manager = Arc::new(
+        crate::FileserverManager::new(package_service.clone(), srvfs.clone())
+            .with_secret_resolver(launch_context.tool_secret_resolver.clone()),
+    );
     let catalog = init_and_mount_catalog(
         &host_mount_service,
         &fileserver_manager,

@@ -8,7 +8,7 @@ use crate::{
     PackageService, ProcessLaunchContext, RootBindingMode, RootPackageBinding,
     temporary_store::TemporaryStore,
 };
-use alan_agent_engine::tools::{Sandbox, SandboxSpec};
+use alan_agent_engine::tools::{Sandbox, SandboxSpec, ToolSecretResolver};
 use alan_ap::InProcessTransport;
 use alan_kernel::{Access, Namespace, Resolved};
 use anyhow::{Context, Result, ensure};
@@ -22,6 +22,7 @@ pub(crate) struct Bridge {
     lease: Arc<PackageReferenceLease>,
     export: McpPackageExport,
     allow_network: bool,
+    secret_resolver: Option<Arc<dyn ToolSecretResolver>>,
     endpoint: Option<InProcessTransport>,
     slot: Option<Slot>,
 }
@@ -74,6 +75,7 @@ impl Bridge {
             &self.export,
             scratch.path(),
             self.allow_network,
+            self.secret_resolver.as_deref(),
         )?;
         let sandbox = Sandbox::from_spec(SandboxSpec::seed(scratch.path().to_owned()));
         let mut pinned = self.clone();
@@ -152,6 +154,7 @@ pub(crate) fn stage(
             lease: lease.clone(),
             export,
             allow_network: svc.allow_network && binding.allow_network,
+            secret_resolver: context.tool_secret_resolver.clone(),
             endpoint: None,
             slot: allow_calls.then(Slot::default),
         };
@@ -191,6 +194,7 @@ pub(crate) fn mount_readonly_on_context(
             lease: lease.clone(),
             export,
             allow_network: svc.allow_network && allow_network,
+            secret_resolver: context.tool_secret_resolver.clone(),
             endpoint: None,
             slot: None,
         };

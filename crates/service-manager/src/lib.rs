@@ -32,6 +32,7 @@ mod process_spawn;
 mod quartermaster;
 pub mod remote_access;
 mod runtime;
+mod service_credentials;
 mod supervised_handle;
 mod temporary_store;
 

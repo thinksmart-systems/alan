@@ -282,6 +282,8 @@ impl ServicePackageExport {
             transport,
             allow_network: self.allow_network,
             network_domains: self.network_domains.clone(),
+            required_secrets: self.required_secrets.clone(),
+            required_adc: self.required_adc.clone(),
             timeout_secs: self.timeout_secs,
             max_message_bytes: self.max_message_bytes,
             descriptor_path: self.descriptor_path.clone(),
@@ -313,6 +315,8 @@ impl ServicePackageExport {
             description: self.description.clone(),
             transport,
             capability: self.capability,
+            required_secrets: self.required_secrets.clone(),
+            required_adc: self.required_adc.clone(),
             timeout_secs: self.timeout_secs,
             descriptor_path: self.descriptor_path.clone(),
         })
@@ -337,8 +341,8 @@ impl ServicePackageExport {
             capability: ToolCapability::Unknown,
             allow_network: fs.allow_network,
             network_domains: fs.network_domains,
-            required_secrets: Vec::new(),
-            required_adc: None,
+            required_secrets: fs.required_secrets,
+            required_adc: fs.required_adc,
             timeout_secs: fs.timeout_secs,
             max_message_bytes: fs.max_message_bytes,
             descriptor_path: fs.descriptor_path,
@@ -373,8 +377,8 @@ impl ServicePackageExport {
             capability: mcp.capability,
             allow_network,
             network_domains: Vec::new(),
-            required_secrets: Vec::new(),
-            required_adc: None,
+            required_secrets: mcp.required_secrets,
+            required_adc: mcp.required_adc,
             timeout_secs: mcp.timeout_secs,
             max_message_bytes: alan_ap::MAX_WIRE_FRAME_BYTES,
             descriptor_path: mcp.descriptor_path,
@@ -423,6 +427,12 @@ pub struct McpPackageExport {
     pub transport: McpTransportSpec,
     /// Conservative Tool governance capability assigned to calls on this server.
     pub capability: ToolCapability,
+    /// Named Host Store secrets projected into the confined subprocess environment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_secrets: Vec<ToolSecretRef>,
+    /// Optional Host Store ADC JSON credential projected as an ephemeral `0600` file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_adc: Option<ToolSecretRef>,
     /// Per-RPC timeout in seconds (`1..=300`).
     pub timeout_secs: usize,
     /// Content-relative normalized JSON descriptor path.
@@ -512,6 +522,12 @@ pub struct FileserverPackageExport {
     /// Declared outbound network domain expectations.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network_domains: Vec<String>,
+    /// Named Host Store secrets projected into the confined subprocess environment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_secrets: Vec<ToolSecretRef>,
+    /// Optional Host Store ADC JSON credential projected as an ephemeral `0600` file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_adc: Option<ToolSecretRef>,
     /// Per-RPC and startup timeout bound in seconds (`1..=300`).
     pub timeout_secs: usize,
     /// Maximum aP wire frame size in bytes.

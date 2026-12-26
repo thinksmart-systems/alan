@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use alan_agent_engine::TrustPosture;
-use alan_agent_engine::tools::{ReifiedMountAccess, Sandbox, SandboxHostMount, SandboxSpec};
+use alan_agent_engine::tools::{
+    ReifiedMountAccess, Sandbox, SandboxHostMount, SandboxSpec, ToolSecretResolver,
+};
 use alan_ap::{Fid, FileServer, ImportedFileServer, InProcessTransport, WireTransportClient};
 use alan_kernel::{Access, LiveNamespace, Namespace, SrvFs};
 use anyhow::{Context, Result, bail, ensure};
@@ -20,6 +22,12 @@ use tokio::task::JoinHandle;
 
 use crate::package::validate_package_id;
 use crate::runtime::embed_mounts::RESERVED_MNT_ROOTS;
+#[cfg(test)]
+use crate::service_credentials::BAD_RUNTIME_ENV as BAD_ENV;
+use crate::service_credentials::{
+    resolve_github_fileserver_token_with_timeout, resolve_service_credentials, scrub_secret_values,
+    validate_runtime_env,
+};
 use crate::temporary_store::TemporaryStore;
 use crate::{
     FileserverPackageExport, FileserverTransportSpec, PackageReferenceLease, PackageService,
@@ -152,6 +160,7 @@ impl Drop for StartingReservation {
 pub struct FileserverManager {
     packages: Arc<PackageService>,
     srvfs: Arc<SrvFs>,
+    secret_resolver: Option<Arc<dyn ToolSecretResolver>>,
     instances: Arc<StdMutex<BTreeMap<String, ServiceSlot>>>,
     next_launch_id: AtomicU64,
 }
@@ -162,9 +171,16 @@ impl FileserverManager {
         Self {
             packages,
             srvfs,
+            secret_resolver: None,
             instances: Arc::new(StdMutex::new(BTreeMap::new())),
             next_launch_id: AtomicU64::new(1),
         }
+    }
+
+    /// Attach an optional Host-owned secret resolver for `required_secrets` / `required_adc`.
+    pub fn with_secret_resolver(mut self, resolver: Option<Arc<dyn ToolSecretResolver>>) -> Self {
+        self.secret_resolver = resolver;
+        self
     }
 
     /// Underlying Quartermaster package registry used to resolve `fileserver` packages.
@@ -227,7 +243,9 @@ impl FileserverManager {
             "/srv/{sid} is already occupied"
         );
 
-        let running = RunningFileserver::launch(lease, export, &grant).await?;
+        let running =
+            RunningFileserver::launch(lease, export, &grant, self.secret_resolver.as_deref())
+                .await?;
         let (meta, child) = running.snapshot_parts();
         let status = complete_status(meta, &child).await;
         let still_reserved = {
@@ -551,11 +569,19 @@ impl RunningFileserver {
         lease: Arc<PackageReferenceLease>,
         export: FileserverPackageExport,
         grant: &FileserverLaunchGrant,
+        secret_resolver: Option<&dyn ToolSecretResolver>,
     ) -> Result<Self> {
         validate_runtime_env(&grant.runtime_env)?;
         let content_root = lease.disk_content_root()?;
         let runtime_dir = TemporaryStore::new("fileserver")?;
         let runtime_path = fs_canonical_or_owned(runtime_dir.path());
+        let resolved_creds = resolve_service_credentials(
+            &export.service_id,
+            &export.required_secrets,
+            export.required_adc.as_ref(),
+            secret_resolver,
+            &runtime_path,
+        )?;
         let allow_network = export.allow_network && grant.allow_network;
         let timeout = Duration::from_secs(export.timeout_secs.max(1) as u64);
 
@@ -606,6 +632,9 @@ impl RunningFileserver {
             socket_path.as_deref(),
             injected_gh_token.as_deref(),
         )?;
+        for (env_name, env_value) in &resolved_creds.env_pairs {
+            command.env(env_name, env_value);
+        }
         if let Some(key) = host_confirm_key.as_ref() {
             command.env(
                 crate::browserfs::BROWSER_HOST_CONFIRM_KEY_ENV,
@@ -673,7 +702,10 @@ impl RunningFileserver {
             Err(elapsed) => Err(anyhow::anyhow!("timed out: {elapsed}")),
         } {
             guard.shutdown().await;
-            let stderr = read_stderr_lines(&stderr_lines).await;
+            let stderr = scrub_secret_values(
+                &read_stderr_lines(&stderr_lines).await,
+                &resolved_creds.scrub_needles,
+            );
             return Err(err.context(format!("fileserver `{sid}` startup failed ({stderr})")));
         }
 
@@ -737,52 +769,6 @@ fn create_private_socket_dir() -> Result<tempfile::TempDir> {
     Ok(dir)
 }
 
-async fn resolve_github_fileserver_token_with_timeout(
-    export: &FileserverPackageExport,
-    grant: &FileserverLaunchGrant,
-    timeout: Duration,
-) -> Option<String> {
-    if !grant.allow_host_gh_token
-        || export.service_id != "github"
-        || !export.allow_network
-        || !grant.allow_network
-        || ["GH_TOKEN", "GITHUB_TOKEN"]
-            .into_iter()
-            .any(|k| grant.runtime_env.get(k).is_some_and(|v| !v.is_empty()))
-    {
-        return None;
-    }
-
-    let gh_bin = grant
-        .runtime_env
-        .get("ALAN_GITHUBFS_GH_BIN")
-        .map(String::as_str)
-        .filter(|val| !val.is_empty())
-        .unwrap_or("gh");
-    let mut cmd = Command::new(gh_bin);
-    cmd.args(["auth", "token"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    for key in ["GH_HOST", "GH_CONFIG_DIR"] {
-        if let Some(val) = grant.runtime_env.get(key).filter(|val| !val.is_empty()) {
-            cmd.env(key, val);
-        }
-    }
-
-    let output = tokio::time::timeout(timeout, cmd.output())
-        .await
-        .ok()?
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8(output.stdout).ok()?;
-    let token = stdout.trim();
-    (!token.is_empty() && !token.contains(['\0', '\n', '\r'])).then(|| token.to_string())
-}
-
 fn prepare_confined_command(
     grant: &FileserverLaunchGrant,
     export: &FileserverPackageExport,
@@ -844,29 +830,6 @@ fn prepare_confined_command(
     #[cfg(unix)]
     command.process_group(0);
     Ok(command)
-}
-
-const BAD_ENV: &[&str] = &[
-    "ALAN_BROWSERFS_HOST_CONFIRM_KEY",
-    "ALAN_FILESERVER_ID",
-    "ALAN_FILESERVER_SOCKET",
-    "HOME",
-    "TMPDIR",
-    "PATH",
-];
-
-fn validate_runtime_env(env: &BTreeMap<String, String>) -> Result<()> {
-    for (key, value) in env {
-        let ok =
-            !key.trim().is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        ensure!(ok, "invalid runtime env `{key}`");
-        ensure!(!value.contains('\0'), "runtime env `{key}` has null bytes");
-        ensure!(
-            !BAD_ENV.contains(&key.as_str()),
-            "runtime env must not override `{key}`"
-        );
-    }
-    Ok(())
 }
 
 async fn connect_unix_until_ready(
