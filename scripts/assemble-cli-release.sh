@@ -14,6 +14,7 @@ Usage: scripts/assemble-cli-release.sh [options]
 Options:
   --target <triple>          Target triple (env: ALAN_TARGET)
   --version <version>        Release version string (env: ALAN_RELEASE_VERSION)
+  --channel <stable|beta>    Release channel recorded in outer manifest.json (env: ALAN_RELEASE_CHANNEL)
   --variant <cli|host>       Release variant: `cli` (default) or trimmed `host` bundle (env: ALAN_RELEASE_VARIANT)
   --out-dir <dir>            Output directory (env: ALAN_RELEASE_OUT_DIR)
   --binary <path>            Prebuilt alan executable to package (env: ALAN_RELEASE_BINARY)
@@ -52,6 +53,7 @@ fi
 TARGET_DIR="$(alan_cli_target_dir "$PROJECT_ROOT")"
 TARGET="${ALAN_TARGET:-}"
 VERSION="${ALAN_RELEASE_VERSION:-}"
+CHANNEL="${ALAN_RELEASE_CHANNEL:-}"
 VARIANT="${ALAN_RELEASE_VARIANT:-cli}"
 OUT_DIR="${ALAN_RELEASE_OUT_DIR:-$PROJECT_ROOT/target/distributions}"
 RELEASE_BINARY="${ALAN_RELEASE_BINARY:-}"
@@ -79,6 +81,11 @@ while [[ $# -gt 0 ]]; do
         --version)
             [[ $# -ge 2 ]] || fail "--version requires a value"
             VERSION="$2"
+            shift 2
+            ;;
+        --channel)
+            [[ $# -ge 2 ]] || fail "--channel requires a value"
+            CHANNEL="$2"
             shift 2
             ;;
         --variant)
@@ -158,6 +165,17 @@ done
 [[ -n "$VERSION" ]] || VERSION="$(git describe --tags --always --dirty)"
 [[ -n "$TARGET" ]] || fail "could not resolve Rust target"
 [[ -n "$VERSION" ]] || fail "could not resolve release version"
+if [[ -z "$CHANNEL" ]]; then
+    if [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)- ]]; then
+        CHANNEL="beta"
+    else
+        CHANNEL="stable"
+    fi
+fi
+case "$CHANNEL" in
+    stable|beta) ;;
+    *) fail "invalid --channel '$CHANNEL' (expected 'stable' or 'beta')" ;;
+esac
 case "$VARIANT" in
     cli)
         product_name="alan-cli"
@@ -182,6 +200,14 @@ mkdir -p "$OUT_DIR"
 if [[ -n "$RELEASE_BINARY" ]]; then
     CLI_SOURCE="$RELEASE_BINARY"
 else
+    # Compile channel-neutrally with base SemVer X.Y.Z so beta binaries can be
+    # promoted byte-for-byte to Stable without rebuilding, re-signing, or re-notarizing.
+    base_version="${VERSION%%+*}"
+    base_version="${base_version%%-*}"
+    if [[ -z "${ALAN_BUILD_VERSION:-}" && "$base_version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+        export ALAN_BUILD_VERSION="$base_version"
+    fi
+    export ALAN_BUILD_CHANNEL="${ALAN_BUILD_CHANNEL:-stable}"
     CLI_SOURCE="$(alan_build_cli "$PROJECT_ROOT" "$TARGET_DIR" --release ${cargo_extra_args[@]+"${cargo_extra_args[@]}"} --target "$TARGET")"
 fi
 [[ -x "$CLI_SOURCE" ]] || fail "missing release binary: $CLI_SOURCE"
@@ -223,9 +249,21 @@ if [[ "$TARGET" == *-apple-darwin && -n "$SIGN_IDENTITY" ]]; then
     bash "$sign_script" "${sign_args[@]}"
 fi
 
+if command -v shasum >/dev/null 2>&1; then
+    binary_sha256="$(shasum -a 256 "$stage/alan" | awk '{print tolower($1)}')"
+else
+    binary_sha256="$(sha256sum "$stage/alan" | awk '{print tolower($1)}')"
+fi
+
 manifest="$stage/manifest.json"
-printf '{\n  "product": "%s",\n  "version": "%s",\n  "target": "%s",\n  "binaries": ["alan"]\n}\n' \
-    "$product_name" "$VERSION" "$TARGET" >"$manifest"
+build_commit="${ALAN_BUILD_COMMIT:-}"
+if [[ -n "$build_commit" ]]; then
+    printf '{\n  "product": "%s",\n  "version": "%s",\n  "channel": "%s",\n  "commit": "%s",\n  "target": "%s",\n  "binaries": ["alan"],\n  "binary_sha256": "%s"\n}\n' \
+        "$product_name" "$VERSION" "$CHANNEL" "$build_commit" "$TARGET" "$binary_sha256" >"$manifest"
+else
+    printf '{\n  "product": "%s",\n  "version": "%s",\n  "channel": "%s",\n  "target": "%s",\n  "binaries": ["alan"],\n  "binary_sha256": "%s"\n}\n' \
+        "$product_name" "$VERSION" "$CHANNEL" "$TARGET" "$binary_sha256" >"$manifest"
+fi
 
 archive_name="$archive_prefix-$VERSION-$TARGET.tar.gz"
 archive="$OUT_DIR/$archive_name"

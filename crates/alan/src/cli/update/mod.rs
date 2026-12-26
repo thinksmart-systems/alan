@@ -8,24 +8,25 @@ mod manifest_fetch;
 mod ownership;
 pub mod passive_check;
 mod progress;
+mod receipt;
 pub mod semver;
 
 #[cfg(test)]
 mod tests;
 
 use app_bundle::{
-    atomic_install_app_bundle, detect_enclosing_app_bundle, inspect_and_extract_app_zip,
-    resolve_app_update_plan,
+    AppVersionContext, atomic_install_app_bundle, detect_enclosing_app_bundle,
+    inspect_and_extract_app_zip, resolve_app_update_plan,
 };
 use archive::{TempStagingDir, download_and_verify_archive, inspect_and_extract_alan, sha256_file};
-use manifest_fetch::fetch_and_validate_manifest;
+use manifest_fetch::{fetch_and_validate_manifest, validate_manifest_metadata};
 use ownership::{
     InstallLock, atomic_install_binary, detect_invoked_cli_symlink, ensure_writable_install_dir,
     is_already_linked_to_bundle, is_owned_app_bundle_symlink, link_bundled_cli,
     preflight_ownership, resolve_install_dir,
 };
 use progress::UpdateProgress;
-use semver::{SemVer, current_target_triple, display_tag, normalize_version_str, parse_semver};
+use semver::{current_target_triple, display_tag, normalize_version_str, parse_semver};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, ValueEnum};
@@ -99,6 +100,11 @@ pub fn current_binary_channel() -> ReleaseChannel {
     }
 }
 
+/// Return the Git commit SHA compiled into the running `alan` binary, if set.
+pub(crate) fn current_build_commit() -> &'static str {
+    env!("ALAN_BUILD_COMMIT")
+}
+
 pub(crate) fn default_channel() -> String {
     "stable".to_string()
 }
@@ -161,6 +167,12 @@ pub struct ReleaseManifest {
     /// Optional short Git commit SHA for the release build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    /// Optional full 40-char Git commit SHA for the release build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_sha: Option<String>,
+    /// Optional source beta release version when promoted byte-for-byte to stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted_from: Option<String>,
     /// RFC-3339 release timestamp, if supplied.
     #[serde(default)]
     pub published_at: Option<String>,
@@ -307,21 +319,38 @@ pub async fn run(args: UpdateArgs) -> Result<()> {
     let system_store = alan_os_host::SystemStorePaths::detect().ok();
     let configured_channel = system_store.as_ref().and_then(read_configured_channel);
     let had_configured_channel = configured_channel.is_some();
+    let current_commit = current_build_commit();
+    let matching_receipt = system_store
+        .as_ref()
+        .and_then(|s| receipt::read_matching_receipt_in(s, env!("ALAN_VERSION"), current_commit));
+    let manifest_env = std::env::var("ALAN_MANIFEST_URL").ok();
+    let release_manifest_env = std::env::var("ALAN_RELEASE_MANIFEST_URL").ok();
+    let release_base_env = std::env::var("ALAN_RELEASE_BASE_URL").ok();
+    let channel_env = std::env::var("ALAN_CHANNEL").ok();
+    let check_only = args.check;
 
-    let report = run_with_configured_channel(
+    let report = run_with_full_options(
         args,
         env!("ALAN_VERSION"),
+        current_commit,
         current_binary_channel(),
         configured_channel,
+        matching_receipt.as_ref(),
+        system_store.as_ref(),
         target_triple,
         current_exe.as_deref(),
         home_dir.as_deref(),
+        manifest_env.as_deref(),
+        release_manifest_env.as_deref(),
+        release_base_env.as_deref(),
+        channel_env.as_deref(),
     )
     .await?;
 
-    if report.updated
+    if !check_only
         && explicit_channel_override
         && had_configured_channel
+        && (report.updated || report.status == "up_to_date")
         && let Some(store) = system_store.as_ref()
         && let Ok(installed_channel) = ReleaseChannel::parse(&report.channel)
     {
@@ -449,36 +478,11 @@ fn validate_http_url(label: &str, url: &str) -> Result<()> {
     Ok(())
 }
 
-async fn run_with_configured_channel(
-    args: UpdateArgs,
-    current_version: &str,
-    current_channel: ReleaseChannel,
-    configured_channel: Option<ReleaseChannel>,
-    target_triple: &str,
-    current_exe: Option<&Path>,
-    home_dir: Option<&Path>,
-) -> Result<UpdateReport> {
-    let manifest_env = std::env::var("ALAN_MANIFEST_URL").ok();
-    let release_manifest_env = std::env::var("ALAN_RELEASE_MANIFEST_URL").ok();
-    let release_base_env = std::env::var("ALAN_RELEASE_BASE_URL").ok();
-    let channel_env = std::env::var("ALAN_CHANNEL").ok();
-    run_with_options_and_configured_channel(
-        args,
-        current_version,
-        current_channel,
-        configured_channel,
-        target_triple,
-        current_exe,
-        home_dir,
-        manifest_env.as_deref(),
-        release_manifest_env.as_deref(),
-        release_base_env.as_deref(),
-        channel_env.as_deref(),
-    )
-    .await
-}
-
 /// Pure testable implementation of `alan update` with explicit persisted channel input.
+#[allow(
+    dead_code,
+    reason = "called via lib crate by update_channel_integration_test"
+)]
 #[expect(
     clippy::too_many_arguments,
     reason = "pure test helper accepts explicit channel, persisted preference, and env inputs"
@@ -496,7 +500,59 @@ pub async fn run_with_options_and_configured_channel(
     release_base_env: Option<&str>,
     channel_env: Option<&str>,
 ) -> Result<UpdateReport> {
-    let current_ver = parse_semver(current_version)
+    run_with_full_options(
+        args,
+        current_version,
+        "",
+        current_channel,
+        configured_channel,
+        None,
+        None,
+        target_triple,
+        current_exe,
+        home_dir,
+        manifest_env,
+        release_manifest_env,
+        release_base_env,
+        channel_env,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "full testable update pipeline accepting explicit provenance, store, and env inputs"
+)]
+async fn run_with_full_options(
+    args: UpdateArgs,
+    current_version: &str,
+    current_commit: &str,
+    current_channel: ReleaseChannel,
+    configured_channel: Option<ReleaseChannel>,
+    matching_receipt: Option<&(receipt::InstallReceipt, ReleaseChannel)>,
+    system_store: Option<&alan_os_host::SystemStorePaths>,
+    target_triple: &str,
+    current_exe: Option<&Path>,
+    home_dir: Option<&Path>,
+    manifest_env: Option<&str>,
+    release_manifest_env: Option<&str>,
+    release_base_env: Option<&str>,
+    channel_env: Option<&str>,
+) -> Result<UpdateReport> {
+    let sibling_receipt = if matching_receipt.is_none() {
+        receipt::read_matching_sibling_manifest_for_exe(
+            current_exe,
+            current_version,
+            current_commit,
+        )
+    } else {
+        None
+    };
+    let effective_receipt = matching_receipt.or(sibling_receipt.as_ref());
+    let installed_channel = effective_receipt
+        .map(|(_, ch)| *ch)
+        .unwrap_or(current_channel);
+    let _current_ver = parse_semver(current_version)
         .with_context(|| format!("invalid current binary version `{current_version}`"))?;
     let requested_ver = args
         .version
@@ -543,7 +599,7 @@ pub async fn run_with_options_and_configured_channel(
         release_base_env,
         channel_env,
         configured_channel,
-        current_channel,
+        installed_channel,
     )?;
 
     let explicit_channel_arg = args.channel;
@@ -565,7 +621,7 @@ pub async fn run_with_options_and_configured_channel(
     } else if has_url_override {
         None
     } else {
-        Some(selected_channel.unwrap_or(current_channel))
+        Some(selected_channel.unwrap_or(installed_channel))
     };
 
     let mut progress = UpdateProgress::new(!args.json && !args.quiet);
@@ -589,20 +645,34 @@ pub async fn run_with_options_and_configured_channel(
         .targets
         .get(target_triple)
         .context("validated target artifact missing")?;
-    let target_ver = parse_semver(&manifest.version)?;
-    let is_newer = target_ver > current_ver;
-    let is_same = target_ver == current_ver;
-    let is_older = target_ver < current_ver;
-
-    let is_channel_switch = selected_channel == Some(manifest_channel)
-        && manifest_channel != current_channel
-        && !(args.version.is_some() && explicit_channel_arg.is_none());
-    let previous_channel =
-        (manifest_channel != current_channel).then(|| current_channel.as_str().to_string());
+    let decision = receipt::evaluate_update_decision(
+        current_version,
+        current_commit,
+        current_channel,
+        configured_channel,
+        selected_channel,
+        effective_receipt.map(|(r, ch)| (r.version.as_str(), *ch)),
+        &manifest.version,
+        manifest_channel,
+        manifest
+            .commit
+            .as_deref()
+            .or(manifest.target_sha.as_deref()),
+        args.version.is_some(),
+        explicit_channel_arg,
+    )?;
+    let effective_current_version = decision.effective_current_version.as_str();
+    let is_newer = decision.is_newer;
+    let is_same = decision.is_same;
+    let is_older = decision.is_older;
+    let is_channel_switch = decision.is_channel_switch;
+    let previous_channel = (!decision.same_commit_build
+        && manifest_channel != decision.effective_current_channel)
+        .then(|| decision.effective_current_channel.as_str().to_string());
 
     if is_older && !is_channel_switch && !(args.version.is_some() && args.force) {
         bail!(
-            "refusing to downgrade `alan` from `{current_version}` to `{}` (pass both `--version {}` and `--force` to allow downgrade)",
+            "refusing to downgrade `alan` from `{effective_current_version}` to `{}` (pass both `--version {}` and `--force` to allow downgrade)",
             manifest.version,
             manifest.version
         );
@@ -635,15 +705,29 @@ pub async fn run_with_options_and_configured_channel(
         home_dir,
         args.force,
         is_channel_switch,
+        AppVersionContext {
+            manifest_channel: Some(manifest_channel),
+            manifest_commit: manifest
+                .commit
+                .as_deref()
+                .or(manifest.target_sha.as_deref()),
+            configured_channel,
+            selected_channel,
+            explicit_channel_arg,
+            enclosing_commit: (!current_commit.trim().is_empty()).then_some(current_commit),
+            enclosing_receipt: effective_receipt
+                .map(|(r, ch)| (r.version.as_str(), *ch, r.commit.as_deref())),
+            system_store,
+        },
     )?;
 
     let switching_to_standalone = no_app && is_owned_app_bundle_symlink(&installed_binary);
     let cli_needs_update = !is_same || is_channel_switch || args.force || switching_to_standalone;
     let app_needs_install = app_plan.as_ref().is_some_and(|p| p.needs_install);
     let any_update_available = is_newer || app_needs_install || switching_to_standalone;
-    let use_bundled_app_cli = app_plan.as_ref().is_some_and(|plan| {
-        plan.needs_install || plan.current_version.as_deref() == Some(manifest.version.as_str())
-    });
+    let use_bundled_app_cli = app_plan
+        .as_ref()
+        .is_some_and(|plan| plan.needs_install || plan.matches_candidate);
 
     if args.check {
         let status = if is_newer || switching_to_standalone || (is_same && app_needs_install) {
@@ -660,7 +744,7 @@ pub async fn run_with_options_and_configured_channel(
             status,
             &manifest_channel,
             previous_channel,
-            current_version,
+            effective_current_version,
             &manifest,
             target_triple,
             any_update_available,
@@ -683,11 +767,37 @@ pub async fn run_with_options_and_configured_channel(
 
     if !cli_needs_update && !app_needs_install {
         let existing_sha = existing_regular_file_sha256(&installed_binary);
+        if decision.same_commit_build
+            && let Some(store) = system_store
+        {
+            let matched_app = app_plan.as_ref().filter(|p| p.matches_candidate);
+            receipt::persist_receipt_best_effort(
+                store,
+                &manifest,
+                manifest_channel,
+                &archive_sha256,
+                existing_sha.as_deref(),
+                matched_app.map(|p| p.app_path.as_path()),
+                &installed_binary,
+            );
+            if let Some(plan) = matched_app {
+                let bundled_sha =
+                    sha256_file(&plan.app_path.join("Contents/Resources/bin/alan")).ok();
+                receipt::persist_app_receipt_best_effort(
+                    store,
+                    &manifest,
+                    manifest_channel,
+                    &plan.sha256,
+                    bundled_sha.as_deref(),
+                    &plan.app_path,
+                );
+            }
+        }
         return Ok(channel::build_update_report(
             "up_to_date",
             &manifest_channel,
             None,
-            current_version,
+            effective_current_version,
             &manifest,
             target_triple,
             false,
@@ -805,11 +915,42 @@ pub async fn run_with_options_and_configured_channel(
             let final_sha = existing_regular_file_sha256(&installed_binary).or(new_sha);
             (final_sha, retired, None, app_updated, cli_updated)
         };
+    if any_updated && let Some(store) = system_store {
+        let receipt_archive_sha = if use_bundled_app_cli {
+            app_plan
+                .as_ref()
+                .map(|p| p.sha256.as_str())
+                .unwrap_or(archive_sha256.as_str())
+        } else {
+            archive_sha256.as_str()
+        };
+        receipt::persist_receipt_best_effort(
+            store,
+            &manifest,
+            manifest_channel,
+            receipt_archive_sha,
+            final_binary_sha.as_deref(),
+            use_bundled_app_cli
+                .then(|| app_plan.as_ref().map(|p| p.app_path.as_path()))
+                .flatten(),
+            &installed_binary,
+        );
+        if use_bundled_app_cli && let Some(plan) = app_plan.as_ref() {
+            receipt::persist_app_receipt_best_effort(
+                store,
+                &manifest,
+                manifest_channel,
+                &plan.sha256,
+                final_binary_sha.as_deref(),
+                &plan.app_path,
+            );
+        }
+    }
     Ok(channel::build_update_report(
         "updated",
         &manifest_channel,
         previous_channel,
-        current_version,
+        effective_current_version,
         &manifest,
         target_triple,
         is_newer || app_needs_install,
@@ -828,80 +969,6 @@ pub async fn run_with_options_and_configured_channel(
         app_plan.as_ref(),
         app_updated,
     ))
-}
-
-pub(crate) fn validate_manifest_metadata(
-    manifest: &ReleaseManifest,
-    requested_ver: Option<&SemVer>,
-    expected_channel: Option<ReleaseChannel>,
-) -> Result<(SemVer, ReleaseChannel)> {
-    ensure!(
-        manifest.schema_version == 1,
-        "unsupported release manifest schema_version `{}` (expected 1)",
-        manifest.schema_version
-    );
-    ensure!(
-        manifest.product == "alan",
-        "unexpected release manifest product `{}` (expected `alan`)",
-        manifest.product
-    );
-    let manifest_channel = ReleaseChannel::parse(&manifest.channel)
-        .with_context(|| format!("invalid release manifest channel `{}`", manifest.channel))?;
-    if let Some(expected) = expected_channel {
-        ensure!(
-            manifest_channel == expected,
-            "release manifest channel `{}` does not match expected channel `{}`",
-            manifest_channel.as_str(),
-            expected.as_str()
-        );
-    }
-
-    let manifest_ver = parse_semver(&manifest.version)
-        .with_context(|| format!("invalid manifest version `{}`", manifest.version))?;
-    ensure!(
-        !manifest.tag.trim().is_empty(),
-        "release manifest `tag` cannot be empty"
-    );
-
-    match manifest_channel {
-        ReleaseChannel::Stable => {
-            let tag_ver = parse_semver(&manifest.tag)
-                .with_context(|| format!("invalid manifest tag `{}`", manifest.tag))?;
-            ensure!(
-                tag_ver == manifest_ver,
-                "release manifest tag `{}` does not match version `{}`",
-                manifest.tag,
-                manifest.version
-            );
-        }
-        ReleaseChannel::Beta => {
-            ensure!(
-                !manifest_ver.pre.is_empty(),
-                "beta release manifest version `{}` must include a pre-release identifier",
-                manifest.version
-            );
-            if manifest.tag.trim() != "beta" {
-                let tag_ver = parse_semver(&manifest.tag)
-                    .with_context(|| format!("invalid beta manifest tag `{}`", manifest.tag))?;
-                ensure!(
-                    tag_ver == manifest_ver,
-                    "beta release manifest tag `{}` does not match version `{}`",
-                    manifest.tag,
-                    manifest.version
-                );
-            }
-        }
-    }
-
-    if let Some(req) = requested_ver {
-        ensure!(
-            &manifest_ver == req,
-            "requested version `{req}` does not match release manifest version `{}`",
-            manifest.version
-        );
-    }
-
-    Ok((manifest_ver, manifest_channel))
 }
 
 fn existing_regular_file_sha256(path: &Path) -> Option<String> {

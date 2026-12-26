@@ -209,6 +209,10 @@ pub fn display_tag(version_or_tag: &str) -> String {
 }
 
 /// Return `true` when `candidate` is strictly newer than `current` under SemVer 2.0.0.
+#[allow(
+    dead_code,
+    reason = "public SemVer comparison helper used by unit tests and library callers"
+)]
 pub fn is_newer_version(current: &str, candidate: &str) -> Result<bool> {
     let current = parse_semver(current)?;
     let candidate = parse_semver(candidate)?;
