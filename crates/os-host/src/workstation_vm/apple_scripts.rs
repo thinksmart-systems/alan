@@ -179,6 +179,7 @@ pub(crate) const APPLE_MIGRATE_VOLUMES_FN_SH: &str = r#"migrate_writable_volume(
         find "$vol" -xdev -type d -perm -0200 ! -perm -0002 -exec chmod a+rwx {} + 2>/dev/null || true
         find "$vol" -xdev -type d ! -perm -0005 -exec chmod a+rx {} + 2>/dev/null || true
         find "$vol" -xdev -type f -perm -0200 ! -perm -0002 -exec chmod a+rw {} + 2>/dev/null || true
+        find "$vol" -xdev -type f -perm -0100 ! -perm -0001 -exec chmod a+rx {} + 2>/dev/null || true
         find "$vol" -xdev -type f ! -perm -0004 -exec chmod a+r {} + 2>/dev/null || true
     fi
 }
@@ -409,10 +410,14 @@ mod tests {
         let readme = project.join("README.md");
         let cookies = priv_dir.join("Cookies");
         let script = project.join("run.sh");
+        let owner_exec = project.join("owner-only.sh");
+        let ro_exec = project.join("readonly-exec.sh");
         let ro_obj = project.join("git-obj");
         fs::write(&readme, "existing project\n").unwrap();
         fs::write(&cookies, "profile-data\n").unwrap();
         fs::write(&script, "#!/bin/sh\necho ok\n").unwrap();
+        fs::write(&owner_exec, "#!/bin/sh\necho owner\n").unwrap();
+        fs::write(&ro_exec, "#!/bin/sh\necho ro\n").unwrap();
         fs::write(&ro_obj, "immutable-object\n").unwrap();
         std::os::unix::fs::symlink(&outside, vol.join("escape-link")).unwrap();
 
@@ -422,6 +427,8 @@ mod tests {
         fs::set_permissions(&readme, fs::Permissions::from_mode(0o644)).unwrap();
         fs::set_permissions(&cookies, fs::Permissions::from_mode(0o600)).unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&owner_exec, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&ro_exec, fs::Permissions::from_mode(0o500)).unwrap();
         fs::set_permissions(&ro_obj, fs::Permissions::from_mode(0o400)).unwrap();
 
         // Mock `chown` + `setpriv` to exercise BOTH:
@@ -481,6 +488,16 @@ mod tests {
         assert_eq!(fs::metadata(&readme).unwrap().mode() & 0o777, 0o666);
         assert_eq!(fs::metadata(&cookies).unwrap().mode() & 0o777, 0o666);
         assert_eq!(fs::metadata(&script).unwrap().mode() & 0o777, 0o777);
+        assert_eq!(
+            fs::metadata(&owner_exec).unwrap().mode() & 0o777,
+            0o777,
+            "owner-only 0700 executable must retain execute access for workload UID"
+        );
+        assert_eq!(
+            fs::metadata(&ro_exec).unwrap().mode() & 0o777,
+            0o555,
+            "read-only 0500 executable must become 0555 without becoming writable"
+        );
         assert_eq!(fs::metadata(&ro_obj).unwrap().mode() & 0o777, 0o444);
         assert_eq!(
             fs::metadata(&outside).unwrap().mode() & 0o777,

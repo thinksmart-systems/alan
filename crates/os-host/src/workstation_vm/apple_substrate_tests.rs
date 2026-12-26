@@ -190,8 +190,9 @@ fn apple_container_create_args_enforce_controlled_init_and_capability_drop() {
         "must preserve populated dirs on tar restore without --unlink-first"
     );
     assert!(
-        no_proj_init.contains("chmod 0777 \"$d\""),
-        "non-projection init must fall back to chmod 0777 if VirtioFS rejects or ignores chown"
+        no_proj_init.contains("migrate_writable_volume \"$d\" 65534 65534")
+            && no_proj_init.contains("chmod a+rwx \"$vol\""),
+        "non-projection init must recursively migrate volume ownership and fall back to chmod if VirtioFS rejects or ignores chown"
     );
     let drop_pos = no_proj_init
         .find("exec setpriv --reuid=65534 --regid=65534 --clear-groups --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs")
@@ -235,7 +236,10 @@ fn apple_container_create_args_enforce_controlled_init_and_capability_drop() {
     assert!(with_proj_init.contains(
         "setpriv --reuid=65534 --regid=65534 --clear-groups --bounding-set=-all,+sys_admin --inh-caps=-all,+sys_admin --ambient-caps=-all,+sys_admin -- /bin/sh -c"
     ));
-    assert!(with_proj_init.contains("chmod 0777 \"$d\""));
+    assert!(
+        with_proj_init.contains("migrate_writable_volume \"$d\" 65534 65534")
+            && with_proj_init.contains("chmod a+rwx \"$vol\"")
+    );
     assert!(with_proj_init.contains("ALAN_MOUNT_HELPER_PID"));
     assert!(
         proj_args
