@@ -37,7 +37,7 @@ pub(super) fn action_group_key(entry: &(String, ActionGroup)) -> (String, String
 pub(super) fn group_actions(actions: Vec<ActionReceipt>) -> Vec<ActionGroup> {
     let mut groups: Vec<ActionGroup> = Vec::new();
     for action in actions {
-        let ro = !action.running() && is_read_only_action(&action.name);
+        let ro = action.succeeded() && is_read_only_action(&action.name);
         if let Some(last) = groups.last_mut()
             && last.read_only == ro
         {
@@ -88,8 +88,10 @@ pub(super) fn actions(store: Store) -> View {
                 let scope = format!("{}|{}", i.key(), i.agent_path());
                 let snap = &i.snap;
                 let inline = snap.messages.iter().filter_map(|m| m.output.as_ref());
-                let raw = snap.actions[snap.actions.len().saturating_sub(16)..]
+                let raw = snap
+                    .actions
                     .iter()
+                    .filter(|a| a.in_current_turn)
                     .filter(|a| !inline.clone().any(|(id, _, _)| id == &a.id))
                     .filter(|a| !snap.completed.iter().any(|item| item.action_id == a.id))
                     .cloned()
@@ -114,7 +116,14 @@ pub(super) fn actions(store: Store) -> View {
                     let toggle_gid = gid.clone();
                     let is_ro = g.read_only;
                     let running = g.items.iter().filter(|a| a.running()).count();
-                    let label = if is_ro {
+                    let failed = g.items.iter().filter(|a| a.failed()).count();
+                    let label = if failed > 0 {
+                        if g.items.len() == 1 {
+                            format!("Failed · {}", preview(&g.items[0].title, 48))
+                        } else {
+                            format!("{} actions · {failed} failed", g.items.len())
+                        }
+                    } else if is_ro {
                         format!(
                             "Read {} {}",
                             g.items.len(),

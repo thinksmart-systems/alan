@@ -5,6 +5,7 @@ mod blank;
 pub(crate) use blank::empty_conversation;
 pub(crate) mod delegation;
 pub(crate) mod island;
+mod launch;
 mod layout;
 mod look;
 mod menu;
@@ -155,6 +156,14 @@ fn current(store: Store) -> Target {
 }
 
 impl Desktop {
+    // Keep terminal evidence available for a one-off child whose Tape is gone.
+    fn results_for(&self, store: Store, id: Id) -> Vec<String> {
+        match self.board.with(|b| b.tile(id).map(|t| t.target.clone())) {
+            Some(Target::Agent(boot, agent)) => store.child_results(&boot, &agent),
+            _ => Vec::new(),
+        }
+    }
+
     pub(crate) fn contains(&self, target: &Target) -> bool {
         self.board
             .with(|b| b.tiles.iter().any(|t| &t.target == target))
@@ -259,7 +268,7 @@ pub(crate) fn install(store: Store) {
         untracked(|| {
             if let Target::Agent(boot, path) = &next
                 && let Some(i) = store.focused()
-                && (i.agent.is_none() || i.snap.root_agent.is_empty() || i.snap.root_agent == *path)
+                && (i.agent.is_none() || i.snap.root_agent == *path)
             {
                 if i.managed
                     && let Some(project) = store.matched_project_for_instance(boot)

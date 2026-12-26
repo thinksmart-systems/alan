@@ -326,6 +326,7 @@ impl Store {
                 if let Some(k) = boot {
                     let path = agent_path.unwrap_or("/agent/root");
                     let target = Target::Agent(k.into(), path.into());
+                    t.launch_preview = d.blank_text.with_untracked(|m| m.get(&id).cloned());
                     t.target = target.clone();
                     active = b.active == Some(id) && !b.overview;
                     bound_target = Some(target);

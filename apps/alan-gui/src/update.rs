@@ -5,6 +5,7 @@
 //! duplicates release logic.
 
 mod idle;
+mod stream;
 #[cfg(test)]
 mod tests;
 
@@ -609,10 +610,9 @@ impl UpdateState {
                 crate::platform_chrome::PlatformChrome::current().restart_to_apply_copy(ver)
             }
         } else if self.applying {
-            format!(
-                "Downloading and verifying {} update…",
-                self.channel.as_str()
-            )
+            self.progress_stage
+                .clone()
+                .unwrap_or_else(|| "Updating Alan…".into())
         } else if self.checking {
             format!("Checking {} channel for updates…", self.channel.as_str())
         } else if let Some(err) = &self.last_error {
@@ -660,11 +660,6 @@ pub fn set_channel_sync(channel: ReleaseChannel) -> Result<ChannelReport> {
 pub fn check_update_sync(channel: ReleaseChannel) -> Result<UpdateReport> {
     let out = run_alan_sync(&["update", "--channel", channel.as_str(), "--check", "--json"])?;
     serde_json::from_str(&out).context("decode `alan update --check --json`")
-}
-
-pub fn apply_update_sync(channel: ReleaseChannel) -> Result<UpdateReport> {
-    let out = run_alan_sync(&["update", "--channel", channel.as_str(), "--json"])?;
-    serde_json::from_str(&out).context("decode `alan update --json`")
 }
 
 fn update_check_disabled_by_env() -> bool {
@@ -899,10 +894,7 @@ impl Store {
             st.check_seq = st.check_seq.wrapping_add(1);
             st.applying = true;
             st.progress_percent = None;
-            st.progress_stage = Some(format!(
-                "Downloading & verifying {} update…",
-                channel.as_str()
-            ));
+            st.progress_stage = Some("Preparing update…".into());
             st.auto_apply_in_flight = auto;
             if !auto {
                 st.deferred_when_idle = false;
@@ -913,7 +905,15 @@ impl Store {
         });
         Owner::detached().run(move || {
             drop(spawn(async move {
-                let res = blocking(move || apply_update_sync(channel)).await;
+                let (tx, mut rx) = tokio::sync::watch::channel(None);
+                let task = blocking(move || stream::install(channel, tx));
+                // Drain the last progress notification before publishing the terminal result.
+                while rx.changed().await.is_ok() {
+                    if let Some(progress) = rx.borrow_and_update().as_ref() {
+                        self.update.update(|st| progress.apply(st));
+                    }
+                }
+                let res = task.await;
                 let flat = match res {
                     Ok(Ok(report)) => Ok(report),
                     Ok(Err(err)) => Err(format!("{err:#}")),

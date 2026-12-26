@@ -22,6 +22,7 @@ fn groups_adjacent_read_only_actions_into_action_summary() {
         title: name.into(),
         command: None,
         diff_stats: None,
+        input_number: Some(1),
         in_current_turn: true,
     };
     let grouped = group_actions(vec![
@@ -533,4 +534,67 @@ fn action_receipt_extracts_diff_line_counts_from_protocol_presentation_and_patch
     );
     assert_eq!(from_diff.diff_stats, Some((2, 1)));
     assert!(from_diff.failed());
+}
+
+#[test]
+fn queued_followup_stays_after_live_output_and_tools_keep_their_input() {
+    let (mut h, (store, chat, tape)) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        crate::agent_bridge::install_agent_bridge(store);
+        let chat = element_ref();
+        let tape = element_ref();
+        let tree = column()
+            .child(transcript(store).element_ref(&chat))
+            .child(view().element_ref(&tape).child(tape_view::render(store)));
+        (tree, (store, chat, tape))
+    });
+    h.with_agent(move |_| {
+        let mut i = crate::agent_bridge::tests::mock_live_instance("b", "/agent/9", "/agent/1");
+        i.snap.activity = Activity::Running;
+        i.snap.messages = vec![mk_msg(Role::User, "first request")];
+        i.snap.actions = (0..19)
+            .map(|n| {
+                let mut a =
+                    ActionReceipt::from_files(&format!("a{n}"), "list_dir", "completed", "{}");
+                a.title = format!("step-{n}");
+                a.in_current_turn = n != 0;
+                a.input_number = Some(if n == 0 { 1 } else { 2 });
+                a
+            })
+            .collect();
+        i.snap.action_count = 41;
+        let mut w =
+            crate::submissions::InputWrite::from_result("/agent/9", "queued".into(), Ok(()))
+                .unwrap();
+        w.preview = "next request".into();
+        i.writes.push(w);
+        store.instances.set(vec![i]);
+        store.focus.set(Some("b".into()));
+        store.live_output.update(|m| {
+            m.insert("b".into(), "live answer".into());
+        });
+        store.tape_filter.set(crate::state::TapeFilter::Tools);
+    });
+    let texts = std::rc::Rc::new(std::cell::RefCell::new((String::new(), String::new())));
+    let got = texts.clone();
+    h.with_agent(move |_| {
+        let (c, t) = (chat.text_content(), tape.text_content());
+        drop(spawn(async move {
+            let pair = (c.await, t.await);
+            got.replace(pair);
+        }));
+    });
+    h.flush_tasks();
+    let texts = texts.borrow();
+    let (c, t) = &*texts;
+    assert!(c.contains("Read 18 items"), "{c}");
+    assert!(
+        c.find("live answer").unwrap() < c.find("next request").unwrap(),
+        "{c}"
+    );
+    assert!(
+        t.contains("step-0") && t.contains("step-18") && t.contains("19 of 41"),
+        "{t}"
+    );
+    assert!(!t.contains("No matching tape frames"));
 }

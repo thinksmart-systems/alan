@@ -100,7 +100,7 @@ pub(crate) fn binding<'a>(rows: &'a [Value], role: &str) -> Option<(&'a str, Opt
     Some((row["target"].as_str()?, row["reasoning_effort"].as_str()))
 }
 
-fn finish_alan_output(args: &[&str], out: Output) -> Result<String> {
+pub(crate) fn finish_alan_output(args: &[&str], out: Output) -> Result<String> {
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     if !out.status.success() {

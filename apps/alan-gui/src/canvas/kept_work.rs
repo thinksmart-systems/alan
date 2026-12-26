@@ -20,11 +20,15 @@ fn visible(store: Store) -> Vec<(ProjectRoot, Completion)> {
     {
         return vec![];
     }
-    let recent = &i.snap.actions[i.snap.actions.len().saturating_sub(16)..];
     i.snap
         .completed
         .iter()
-        .filter(|item| recent.iter().any(|a| a.id == item.action_id))
+        .filter(|item| {
+            i.snap
+                .actions
+                .iter()
+                .any(|a| a.in_current_turn && a.id == item.action_id)
+        })
         .map(|item| (root.clone(), item.clone()))
         .collect()
 }

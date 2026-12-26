@@ -96,7 +96,7 @@ impl ChildReceipt {
             UiInputStatus::Cancelled => "cancelled",
             UiInputStatus::Failed => "failed",
         };
-        format!("{} · input {label} · {}", self.agent, self.id)
+        format!("Message {label}")
     }
 }
 
@@ -106,6 +106,17 @@ impl Store {
             items
                 .iter()
                 .filter(|r| r.boot == boot && r.agent == agent)
+                .take(1)
+                .filter(|r| {
+                    r.status != UiInputStatus::Completed
+                        || self
+                            .with_focused(|i| {
+                                i.key() == boot
+                                    && i.agent_path() == agent
+                                    && i.snap.child_issue.is_some()
+                            })
+                            .unwrap_or(false)
+                })
                 .map(ChildReceipt::label)
                 .collect()
         })
@@ -446,15 +457,12 @@ fn summary(snap: &Snapshot, writes: &[InputWrite], live: bool) -> String {
         .filter(|id| !active || !mine().any(|w| w.steer && w.id == **id))
         .count();
     let mut text = if active { "Running" } else { "" }.to_owned();
-    if q.paused || q.deferred {
+    // Deferred runtime work isn't a paused user input queue.
+    if q.paused {
         if active {
             text.push_str(" · ");
         }
-        text.push_str(if q.paused {
-            "Queue paused"
-        } else {
-            "Queue deferred"
-        });
+        text.push_str("Queue paused");
     }
     if waiting > 0 {
         if !text.is_empty() {
@@ -715,6 +723,16 @@ fn only_unconsumed_steering_is_recoverable() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deferred_runtime_actions_do_not_require_queue_intervention() {
+        let mut snap = Snapshot::default();
+        snap.queue.deferred = true;
+        snap.activity = crate::model::Activity::Idle;
+        assert_eq!(summary(&snap, &[], true), "");
+        snap.activity = crate::model::Activity::Running;
+        assert_eq!(summary(&snap, &[], true), "Running");
+    }
+
     #[test]
     fn only_matching_owner_evidence_replaces_a_write_hint() {
         let mut writes = vec![InputWrite::from_result("/agent/1", "job".into(), Ok(())).unwrap()];

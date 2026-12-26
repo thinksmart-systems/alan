@@ -687,8 +687,7 @@ impl Sandbox {
             .collect()
     }
 
-    /// List directory contents
-    pub async fn list_dir(&self, path: &Path) -> Result<Vec<tokio::fs::DirEntry>> {
+    async fn open_directory(&self, path: &Path) -> Result<tokio::fs::ReadDir> {
         if !self.is_readable(path) {
             return Err(anyhow!(
                 "Path outside host_mount roots: {} (allowed roots: {})",
@@ -698,8 +697,19 @@ impl Sandbox {
         }
         self.ensure_path_not_read_denied(path, "list directory")?;
 
+        Ok(tokio::fs::read_dir(path).await?)
+    }
+
+    /// Verify directory readability without returning any entry names.
+    pub async fn check_directory(&self, path: &Path) -> Result<()> {
+        self.open_directory(path).await?.next_entry().await?;
+        Ok(())
+    }
+
+    /// List directory contents
+    pub async fn list_dir(&self, path: &Path) -> Result<Vec<tokio::fs::DirEntry>> {
+        let mut dir = self.open_directory(path).await?;
         let mut entries = Vec::new();
-        let mut dir = tokio::fs::read_dir(path).await?;
         while let Some(entry) = dir.next_entry().await? {
             if self
                 .ensure_path_not_read_denied(&entry.path(), "list directory")

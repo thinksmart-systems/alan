@@ -43,7 +43,11 @@ pub(crate) fn mood_for_phase(phase: AgentPhase, instance: &Instance, has_live: b
                 return MascotMood::RunGear1;
             }
             let snap = &instance.snap;
-            let running_tools = snap.actions.iter().filter(|a| a.running()).count();
+            let running_tools = snap
+                .actions
+                .iter()
+                .filter(|a| a.running_in_current_turn())
+                .count();
             let running_peers = snap
                 .peers
                 .iter()
