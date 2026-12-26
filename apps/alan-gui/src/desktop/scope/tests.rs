@@ -125,6 +125,7 @@ fn sample_multi_host_snapshot() -> ScopeSnapshot {
             substrate_unavailable: false,
             busy_label: None,
             boot_id: Some("boot-vm".to_string()),
+            known_boot_ids: vec!["boot-vm".to_string()],
             has_endpoint: true,
             detail: None,
         },

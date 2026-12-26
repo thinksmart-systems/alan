@@ -152,12 +152,7 @@ pub(crate) fn host_label_for_boot(
             label.to_string()
         });
     }
-    if workstation
-        .status
-        .as_ref()
-        .and_then(|s| s.boot_id.as_deref())
-        == Some(boot_id)
-    {
+    if workstation.owns_boot(boot_id) {
         return Some(WorkstationPlacement::LocalVm.short_label().to_string());
     }
     None

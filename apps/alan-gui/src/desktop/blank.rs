@@ -198,9 +198,7 @@ impl Store {
         match env {
             Environment::Home(pin) | Environment::Project(_, pin) => *pin,
             Environment::Boot(key) => {
-                let is_vm = self.workstation.with_untracked(|w| {
-                    w.status.as_ref().and_then(|s| s.boot_id.as_deref()) == Some(key.as_str())
-                });
+                let is_vm = self.workstation.with_untracked(|w| w.owns_boot(key));
                 Some(if is_vm {
                     WorkstationPlacement::LocalVm
                 } else {

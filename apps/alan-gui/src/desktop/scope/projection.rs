@@ -48,6 +48,7 @@ pub(crate) struct VmFact {
     pub substrate_unavailable: bool,
     pub busy_label: Option<&'static str>,
     pub boot_id: Option<String>,
+    pub known_boot_ids: Vec<String>,
     pub has_endpoint: bool,
     pub detail: Option<String>,
 }
@@ -62,6 +63,7 @@ impl Default for VmFact {
             substrate_unavailable: false,
             busy_label: None,
             boot_id: None,
+            known_boot_ids: Vec::new(),
             has_endpoint: false,
             detail: None,
         }
@@ -69,6 +71,12 @@ impl Default for VmFact {
 }
 
 impl VmFact {
+    pub(crate) fn owns_boot(&self, boot_id: &str) -> bool {
+        !boot_id.is_empty()
+            && (self.boot_id.as_deref() == Some(boot_id)
+                || self.known_boot_ids.iter().any(|b| b == boot_id))
+    }
+
     pub(crate) fn status_label(&self) -> &'static str {
         if let Some(busy) = self.busy_label {
             busy
@@ -162,7 +170,7 @@ pub(crate) fn classify_boot_host_pure(snap: &ScopeSnapshot, boot_id: &str) -> Ho
     {
         return peer.host_scope();
     }
-    if snap.vm.boot_id.as_deref() == Some(boot_id) {
+    if snap.vm.owns_boot(boot_id) {
         return HostScope::LocalVm;
     }
     HostScope::LocalNative

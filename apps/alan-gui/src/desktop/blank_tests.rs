@@ -813,3 +813,94 @@ fn find_live_scoped_agent_skips_lost_instances_and_exited_agents() {
         );
     });
 }
+
+#[test]
+fn stopped_and_rebooted_local_vm_tiles_retain_vm_host_ownership() {
+    use crate::agent_bridge::tests::mock_live_instance;
+    use crate::workstation::{
+        WorkstationLifecycleState, WorkstationOperation, WorkstationStatusReport,
+    };
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        let mut vm_inst = mock_live_instance("boot-vm-1", "/agent/1", "/agent/1");
+        vm_inst.link = Link::Lost("vm stopped".into());
+        store.instances.set(vec![vm_inst]);
+
+        // Initial running status registers `boot-vm-1`.
+        store.workstation.update(|w| {
+            let req = w.begin_operation(WorkstationOperation::Boot);
+            assert!(w.apply_status_response(
+                req,
+                WorkstationOperation::Boot,
+                Ok(WorkstationStatusReport {
+                    backend_available: true,
+                    state: WorkstationLifecycleState::Running,
+                    boot_id: Some("boot-vm-1".into()),
+                    ..Default::default()
+                }),
+            ));
+        });
+
+        let tile = Target::Agent("boot-vm-1".into(), "/agent/1".into());
+        let vm_scope = NamespaceScope::Host(HostScope::LocalVm);
+        let native_scope = NamespaceScope::Host(HostScope::LocalNative);
+
+        // Stop clears `status.boot_id` -> retained VM tile must stay under LocalVm, NOT LocalNative.
+        store.workstation.update(|w| {
+            let req = w.begin_operation(WorkstationOperation::Stop);
+            assert!(w.apply_status_response(
+                req,
+                WorkstationOperation::Stop,
+                Ok(WorkstationStatusReport {
+                    backend_available: true,
+                    state: WorkstationLifecycleState::Stopped,
+                    boot_id: None,
+                    ..Default::default()
+                }),
+            ));
+        });
+        assert!(crate::desktop::scope::tile_matches_scope(
+            store, &tile, &vm_scope
+        ));
+        assert!(!crate::desktop::scope::tile_matches_scope(
+            store,
+            &tile,
+            &native_scope
+        ));
+        assert_eq!(
+            crate::desktop::scope::host_badge_for_target(store, &tile).as_deref(),
+            Some("Local VM")
+        );
+        assert_eq!(
+            store.draft_placement(&Environment::Boot("boot-vm-1".into())),
+            Some(WorkstationPlacement::LocalVm)
+        );
+
+        // Rebooting with a fresh `boot-vm-2` keeps BOTH `boot-vm-1` and `boot-vm-2` under LocalVm.
+        store.workstation.update(|w| {
+            let req = w.begin_operation(WorkstationOperation::Boot);
+            assert!(w.apply_status_response(
+                req,
+                WorkstationOperation::Boot,
+                Ok(WorkstationStatusReport {
+                    backend_available: true,
+                    state: WorkstationLifecycleState::Running,
+                    boot_id: Some("boot-vm-2".into()),
+                    ..Default::default()
+                }),
+            ));
+        });
+        let tile2 = Target::Agent("boot-vm-2".into(), "/agent/1".into());
+        assert!(crate::desktop::scope::tile_matches_scope(
+            store, &tile, &vm_scope
+        ));
+        assert!(crate::desktop::scope::tile_matches_scope(
+            store, &tile2, &vm_scope
+        ));
+        assert!(!crate::desktop::scope::tile_matches_scope(
+            store,
+            &tile,
+            &native_scope
+        ));
+    });
+}

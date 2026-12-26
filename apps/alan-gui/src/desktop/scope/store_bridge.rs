@@ -201,6 +201,7 @@ fn snapshot_facts(store: Store, open_targets: Vec<Target>) -> ScopeSnapshot {
             substrate_unavailable: w.is_substrate_unavailable(),
             busy_label,
             boot_id: w.status.as_ref().and_then(|s| s.boot_id.clone()),
+            known_boot_ids: w.known_boot_ids.clone(),
             has_endpoint: w.status.as_ref().is_some_and(|s| {
                 s.state == WorkstationLifecycleState::Running && s.endpoint_dir.is_some()
             }),
@@ -325,11 +326,9 @@ fn focus_fallback_environment(store: Store) -> Environment {
         .board
         .with_untracked(|b| b.active.and_then(|id| b.tile(id)).map(|t| t.target.clone()))
         .unwrap_or_else(|| untracked(|| current(store)));
-    let vm_boot = store
-        .workstation
-        .with_untracked(|w| w.status.as_ref().and_then(|s| s.boot_id.clone()));
+    let is_vm_boot = |boot_id: &str| store.workstation.with_untracked(|w| w.owns_boot(boot_id));
     let boot_pin = |boot_id: &str| {
-        Some(if vm_boot.as_deref() == Some(boot_id) {
+        Some(if is_vm_boot(boot_id) {
             crate::workstation::WorkstationPlacement::LocalVm
         } else {
             crate::workstation::WorkstationPlacement::LocalHostNative
@@ -341,7 +340,7 @@ fn focus_fallback_environment(store: Store) -> Environment {
             .with_untracked(|r| r.attachment_for_boot(&boot_id).is_some())
         {
             Environment::Home(None)
-        } else if vm_boot.as_deref() == Some(boot_id.as_str()) {
+        } else if is_vm_boot(&boot_id) {
             Environment::Home(Some(crate::workstation::WorkstationPlacement::LocalVm))
         } else {
             Environment::Boot(boot_id)

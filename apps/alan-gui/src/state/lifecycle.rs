@@ -147,6 +147,7 @@ impl Store {
                 .map(|p| p.project_key.clone())
         });
         let store = *self;
+        let launched_in_vm = vm_endpoint.is_some();
         self.settings_open.set(false);
         if draft.is_none() {
             let label = crate::host_runner::project_label(&project_dir);
@@ -280,6 +281,11 @@ impl Store {
                         store.refresh_host_grants();
                     }
                     let boot_id = candidate.status.boot_id.clone();
+                    if launched_in_vm {
+                        store
+                            .workstation
+                            .update(|w| w.remember_boot_id(boot_id.clone()));
+                    }
                     let (inputs, focus) = if let Some((id, _)) = draft {
                         let Some((body, focus)) =
                             store.finish_blank(id, Some(&boot_id), Some(&agent_path))
