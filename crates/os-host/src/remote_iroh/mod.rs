@@ -13,6 +13,7 @@ pub mod sleep_guard;
 pub mod store;
 pub mod transport;
 pub mod wake;
+mod wake_register;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

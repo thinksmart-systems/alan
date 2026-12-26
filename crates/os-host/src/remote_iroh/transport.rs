@@ -561,8 +561,8 @@ async fn handle_ap_connection(
 ) {
     let peer_id = conn.remote_id().to_string();
     let peer_record = match store.find_peer_async(peer_id.clone()).await {
-        Ok(Some(record)) => record,
-        Ok(None) | Err(_) => {
+        Ok(Some(record)) if record.peer_id == peer_id => record,
+        _ => {
             tracing::warn!(peer_id = %peer_id, "rejected unpaired remote NodeId on alan/ap/1");
             conn.close(VarInt::from_u32(QUIC_CLOSE_UNAUTHORIZED), b"unpaired peer");
             return;
@@ -592,6 +592,7 @@ async fn handle_ap_connection(
         let provenance = provenance.clone();
         let store = store.clone();
         let peer_id_check = peer_id.clone();
+        let paired_at = peer_record.paired_at.clone();
         tokio::spawn(async move {
             // Re-verify allowlist off the async runtime before opening any stream.
             if !store.is_allowed_async(peer_id_check).await.unwrap_or(false) {
@@ -599,6 +600,8 @@ async fn handle_ap_connection(
             }
             if let Err(error) = handle_ap_stream_with_timeout(
                 service,
+                &store,
+                &paired_at,
                 provenance,
                 recv,
                 send,
@@ -616,6 +619,8 @@ async fn handle_ap_connection(
 
 async fn handle_ap_stream_with_timeout(
     service: Arc<RemoteAccessService>,
+    store: &RemoteHostStore,
+    paired_at: &str,
     provenance: RemotePeerProvenance,
     recv: iroh::endpoint::RecvStream,
     mut send: iroh::endpoint::SendStream,
@@ -625,6 +630,12 @@ async fn handle_ap_stream_with_timeout(
     let header = tokio::time::timeout(header_timeout, read_stream_header(&mut reader))
         .await
         .map_err(|_| anyhow::anyhow!("timed out reading aP stream header"))??;
+    if let Some(token) = header.strip_prefix("wake-register ") {
+        let reply = super::wake_register::register(store, &provenance, paired_at, token).await;
+        send.write_all(reply).await?;
+        send.finish()?;
+        return Ok(());
+    }
     if header == "bootstrap" {
         let bootstrap_server = service.bootstrap_server_for_peer(provenance);
         send.write_all(b"ok\n").await?;

@@ -245,8 +245,12 @@ async fn ap_stream_header_read_times_out_when_peer_stalls() {
                 transport_path: "direct".into(),
                 role: PeerRole::Standard,
             };
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = RemoteHostStore::from_root(dir.path().join("remote")).expect("store");
             handle_ap_stream_with_timeout(
                 service,
+                &store,
+                "stalled",
                 provenance,
                 recv,
                 send,
@@ -286,4 +290,99 @@ async fn ap_stream_header_read_times_out_when_peer_stalls() {
 
     client_ep.close().await;
     server_ep.close().await;
+}
+
+#[tokio::test]
+async fn wake_register_on_existing_quic_connection_rechecks_owner_and_keeps_ap_online()
+-> anyhow::Result<()> {
+    use super::super::pairing::MobilePairingCredentials;
+    use super::super::store::RemoteHostConfig;
+    use super::IrohRemoteClient;
+    use tokio_util::sync::CancellationToken;
+
+    let (dir, mut host, _service) = dummy_service().await;
+    let store = RemoteHostStore::from_root(dir.path().join("host"))?;
+    let phone = RemoteHostStore::from_root(dir.path().join("phone"))?;
+    let control = crate::HostCommandPlane::new(HostEndpointPaths::from_runtime_dir(dir.path())?);
+    let info = host
+        .enable_remote_reachability(
+            store.clone(),
+            IrohTransportConfig {
+                relay: IrohRelayConfig::Disabled,
+                host_label: "host".into(),
+                prevent_idle_sleep_on_ac: false,
+            },
+        )
+        .await?;
+    let stop = CancellationToken::new();
+    let server = tokio::spawn(host.serve_until(stop.clone().cancelled_owned()));
+
+    let pairing = control
+        .issue_remote_pair_token_for_role(60, None, PeerRole::OwnerMobile)
+        .await?;
+    assert_eq!(pairing.host_node_id, info.node_id);
+    let token = "fe".repeat(32);
+    let paired = IrohRemoteClient::pair_mobile_with_token(
+        &phone,
+        &pairing,
+        "Phone",
+        MobilePairingCredentials {
+            apns_token: token.clone(),
+            wake_secret: format!("wk1.{}.{}", "n".repeat(16), "m".repeat(43)),
+            wake_bridge_url: None,
+        },
+        IrohRelayConfig::Disabled,
+        Duration::from_secs(5),
+    )
+    .await?;
+    let attached = IrohRemoteClient::connect_peer(
+        &phone,
+        &paired.peer_id,
+        IrohRelayConfig::Disabled,
+        None,
+        Duration::from_secs(5),
+    )
+    .await?;
+    let conn = attached.connection();
+    let request = async |header: &str| -> anyhow::Result<Vec<u8>> {
+        let (mut send, mut recv) = conn.open_bi().await?;
+        send.write_all(header.as_bytes()).await?;
+        send.finish()?;
+        Ok(tokio::time::timeout(Duration::from_secs(3), recv.read_to_end(128)).await??)
+    };
+    let mut record = store.list_peers()?.remove(0);
+    assert_eq!(record.peer_id, phone.node_id()?.to_string());
+    assert_eq!(record.role, PeerRole::OwnerMobile);
+    let header = format!("wake-register {token}\n");
+    // Default opt-out must deny even the idempotent fast path. The same live
+    // connection observes host opt-in without the phone pairing again.
+    assert_eq!(request(&header).await?, b"err wake_unavailable\n");
+    store.save_config(&RemoteHostConfig {
+        wake_notifications_enabled: true,
+        ..Default::default()
+    })?;
+    assert_eq!(request(&header).await?, b"ok\n");
+    assert_eq!(store.list_peers()?, [record.clone()]);
+    assert_eq!(conn.remote_id().to_string(), info.node_id);
+    let status = control.remote_status().await?;
+    assert_eq!(status.node_id, Some(info.node_id));
+    assert_eq!(status.active_lease_count, 1);
+    assert_eq!(status.paired_peer_count, 1);
+
+    record.role = PeerRole::Standard;
+    record.apns_token = None;
+    record.wake_secret = None;
+    store.upsert_peer(record)?;
+    assert_eq!(request(&header).await?, b"err wake_unavailable\n");
+    let shell = alan_shell::Shell::new(attached.root.clone());
+    let peer =
+        tokio::time::timeout(Duration::from_secs(3), shell.cat("/mnt/remote/peer_id")).await??;
+    assert_eq!(
+        String::from_utf8(peer)?.trim(),
+        phone.node_id()?.to_string()
+    );
+    attached.disconnect().await;
+    stop.cancel();
+    server.await??;
+    Ok(())
 }
