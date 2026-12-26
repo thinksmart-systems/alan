@@ -58,7 +58,7 @@ jobs:
             fi
           }
           {
-            echo "rust=$(match '^(justfile$|ast-grep/|\.cargo/|\.config/|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|clippy\.toml|rustfmt\.toml|deploy/|packaging/|crates/|fuzz/|docs/harness/scenarios/|docs/harness/self_eval/.*[.]env$|scripts/|\.github/workflows/ci\.yml)')"
+            echo "rust=$(match '^(justfile$|ast-grep/|\.cargo/|\.config/|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|clippy\.toml|rustfmt\.toml|deploy/|packaging/|crates/|fuzz/|docs/harness/scenarios/|docs/harness/self_eval/.*[.]env$|scripts/|\.github/workflows/(ci|_product-gate|release-beta)\.yml)')"
             echo "gui=$(match '^(Cargo\.toml|Cargo\.lock|\.cargo/|apps/alan-gui/|crates/ap/|crates/shell/|crates/agent-protocol/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
             echo "ios=$(match '^(Cargo\.toml|Cargo\.lock|\.cargo/|apps/alan-ios/|crates/ap/|crates/shell/|crates/agent-protocol/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
             echo "apns=$(match '^(services/apns-wake-bridge/|\.github/workflows/ci\.yml)')"
@@ -178,6 +178,11 @@ jobs:
       - if: needs.changes.outputs.rust != 'true'
         name: Skip macOS Rust quality on non-Rust PR
         run: echo "No Rust/script changes; skipping macOS Rust quality."
+
+  product:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.gui == 'true'
+    uses: ./.github/workflows/_product-gate.yml
 
   alan-gui-macos:
     name: Alan GUI Check (macos-latest)
@@ -571,7 +576,7 @@ jobs:
   required-quality:
     name: Repository Quality Gate
     if: always()
-    needs: [changes, quality, test, harness-autonomy, self-eval, alan-gui-macos, alan-gui-linux, alan-ios, apns-wake-bridge, formal-check, openspec, build]
+    needs: [changes, quality, test, harness-autonomy, self-eval, product, alan-gui-macos, alan-gui-linux, alan-ios, apns-wake-bridge, formal-check, openspec, build]
     runs-on: ubuntu-slim
     steps:
       - name: Require verification and the applicable release builds
@@ -586,6 +591,7 @@ jobs:
             .test.result == "success" and
             gate(.changes.outputs.rust == "true"; ."harness-autonomy") and
             gate(.changes.outputs.rust == "true"; ."self-eval") and
+            gate(.changes.outputs.rust == "true" or .changes.outputs.gui == "true"; .product) and
             gate(.changes.outputs.gui == "true"; ."alan-gui-macos") and
             gate(.changes.outputs.gui == "true"; ."alan-gui-linux") and
             gate(.changes.outputs.ios == "true"; ."alan-ios") and
